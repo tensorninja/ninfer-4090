@@ -19,12 +19,14 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #    include <io.h>
 #    include <windows.h>
 #else
 #    include <fcntl.h>
+#    include <malloc.h>
 #    include <sys/stat.h>
 #    include <unistd.h>
 #endif
@@ -603,6 +605,12 @@ Alias decode_alias(const Bytes& bytes, std::size_t history_depth) {
     return alias;
 }
 
+void release_free_host_memory() noexcept {
+#ifdef __GLIBC__
+    (void)malloc_trim(0);
+#endif
+}
+
 std::int64_t millis(Clock::time_point point) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(point.time_since_epoch()).count();
 }
@@ -684,7 +692,24 @@ public:
             config_.persist_interval < std::chrono::seconds::zero() ||
             (l3_enabled() && config_.root.empty()))
             throw std::invalid_argument("invalid continuation cache config");
-        if (!l3_enabled()) return;
+        if (l3_enabled()) start_l3();
+        if (config_.l2_byte_budget != 0) expiry_worker_ = std::thread([this] { expiry_loop(); });
+    }
+
+    ~Impl() {
+        {
+            std::lock_guard lock(mu_);
+            persistence_stopping_ = true;
+            expiry_stopping_      = true;
+        }
+        persistence_cv_.notify_all();
+        expiry_cv_.notify_all();
+        if (persistence_worker_.joinable()) persistence_worker_.join();
+        if (expiry_worker_.joinable()) expiry_worker_.join();
+    }
+
+private:
+    void start_l3() {
         chunks_    = config_.root / "chunks";
         manifests_ = config_.root / "manifests";
         aliases_   = config_.root / "aliases";
@@ -701,15 +726,7 @@ public:
         persistence_worker_ = std::thread([this] { persistence_loop(); });
     }
 
-    ~Impl() {
-        {
-            std::lock_guard lock(mu_);
-            persistence_stopping_ = true;
-        }
-        persistence_cv_.notify_all();
-        if (persistence_worker_.joinable()) persistence_worker_.join();
-    }
-
+public:
     // The alias work a publication performs under the admission lock. Admitting an image and
     // taking its alias are one operation: a stable prefix is reachable only through its alias, so
     // a split would leave an unreachable image in L2 whenever the alias step failed.
@@ -1876,6 +1893,44 @@ private:
         l2_.erase(hot);
     }
 
+    // Lookups expire L2 only for the image they touch, so an idle server would otherwise hold every
+    // expired image indefinitely. Most payload segments fall below glibc's dynamic mmap threshold
+    // and live in malloc arenas, which keep freed pages resident until trimmed.
+    void expiry_loop() noexcept {
+        std::unique_lock lock(mu_);
+        while (!expiry_stopping_) {
+            const std::int64_t now = millis(config_.now());
+            std::int64_t next      = std::numeric_limits<std::int64_t>::max();
+            std::vector<std::shared_ptr<const ContinuationImage>> released;
+            for (auto it = l2_.begin(); it != l2_.end();) {
+                const std::int64_t expires = it->second.expires_ms;
+                if (expires == 0 || pins_.contains(it->first)) {
+                    ++it;
+                } else if (expires > now) {
+                    next = std::min(next, expires);
+                    ++it;
+                } else {
+                    l2_bytes_ -= it->second.bytes;
+                    released.push_back(std::move(it->second.image));
+                    it = l2_.erase(it);
+                }
+            }
+            if (!released.empty()) {
+                lock.unlock();
+                released.clear();
+                release_free_host_memory();
+                lock.lock();
+                continue;
+            }
+            if (next == std::numeric_limits<std::int64_t>::max()) {
+                expiry_cv_.wait(lock);
+            } else {
+                expiry_cv_.wait_for(lock, std::min(std::chrono::milliseconds(next - now),
+                                                   std::chrono::milliseconds(std::chrono::hours(1))));
+            }
+        }
+    }
+
     void touch(Manifest& m) {
         const double size = std::max<std::uint64_t>(1, m.image_bytes);
         m.score           = std::max(m.score, inflation_) + m.cost / size + (++tick_ * 1e-15);
@@ -1900,6 +1955,7 @@ private:
         l2_.emplace(id, Hot{std::move(image), bytes, tick_, score, idle_ttl,
                             expiration_ms(config_.now(), idle_ttl)});
         l2_bytes_ += bytes;
+        expiry_cv_.notify_one();
     }
 
     std::shared_ptr<const ContinuationImage>
@@ -2006,6 +2062,7 @@ private:
         auto it = pins_.find(id);
         if (it == pins_.end() || --it->second != 0) return;
         pins_.erase(it);
+        if (l2_.contains(id)) expiry_cv_.notify_one();
         if (pending_l3_drops_.erase(id) != 0) {
             const auto found = catalog_.find(id);
             if (found != catalog_.end()) drop_l3(found);
@@ -2196,6 +2253,9 @@ private:
     std::condition_variable persistence_cv_;
     bool persistence_stopping_ = false;
     std::thread persistence_worker_;
+    std::condition_variable expiry_cv_;
+    bool expiry_stopping_ = false;
+    std::thread expiry_worker_;
 };
 
 ContinuationCache::ContinuationCache(CacheConfig config)

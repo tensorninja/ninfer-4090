@@ -589,6 +589,33 @@ void test_independent_idle_ttls_and_refresh() {
     check(permanent.get(permanent_id).has_value(), "zero L2/L3 TTL means no expiry");
 }
 
+void test_idle_l2_expires_without_lookup() {
+    using SystemClock = std::chrono::system_clock;
+    std::atomic<SystemClock::rep> ticks{
+        (SystemClock::time_point{} + std::chrono::hours(1)).time_since_epoch().count()};
+    CacheConfig config{.l2_idle_ttl = std::chrono::seconds(1), .now = [&] {
+                           return SystemClock::time_point(SystemClock::duration(ticks.load()));
+                       }};
+    ContinuationCache cache(config);
+    const auto wait_for_l2_entries = [&](std::size_t entries) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (cache.stats().l2_entries != entries && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return cache.stats().l2_entries == entries;
+    };
+    const auto pinned = cache.admit(image(90));
+    (void)cache.admit(image(91));
+    check(cache.pin(pinned), "an admitted L2 image can be pinned");
+    ticks += std::chrono::duration_cast<SystemClock::duration>(std::chrono::seconds(2)).count();
+    check(wait_for_l2_entries(1), "an idle L2 image expires without any lookup");
+    check(cache.stats().l2_bytes == continuation_image_bytes(image(90)),
+          "idle expiry releases the expired image's L2 bytes");
+    cache.unpin(pinned);
+    check(wait_for_l2_entries(0) && cache.stats().l2_bytes == 0,
+          "a pinned idle image expires once its pin is released");
+}
+
 void test_corrupt_truncated_and_remnants() {
     TempDir corrupt_dir;
     CacheConfig config{
@@ -1282,6 +1309,7 @@ int main() {
     test_pin_protects_from_l3_eviction();
     test_l3_expiry_defers_cleanup_until_restore_and_explicit_pins_release();
     test_independent_idle_ttls_and_refresh();
+    test_idle_l2_expires_without_lookup();
     test_corrupt_truncated_and_remnants();
     test_oversized_manifest_chunk_and_orphan_cleanup();
     test_sessions_history_and_rollback();
