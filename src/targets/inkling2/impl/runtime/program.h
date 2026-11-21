@@ -10,6 +10,7 @@
 
 #include "core/arena.h"
 #include "core/cyclic_kv_cache.h"
+#include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
 #include "ninfer/ops/block_attention_residual.h"
@@ -97,6 +98,34 @@ build_sequence_plan(const PlanInputs& inputs, std::uint32_t page_groups) {
         plan->persistent_bytes + plan->workspace_bytes + plan->graph_allowance_bytes;
     return plan;
 }
+
+// Decode graph envelopes: the largest execution frontier each captured profile serves (its
+// attention envelope is that frontier plus one). Ranges follow the relative-attention split policy:
+// the sliding grid saturates at 1088 visible keys, the global grid is 32-key splits below 4096 and
+// 256-key splits above, so later ranges double.
+[[nodiscard]] inline std::vector<std::uint32_t> decode_graph_frontiers(std::uint32_t capacity) {
+    std::vector<std::uint32_t> out;
+    for (const std::uint32_t end : {127U, 511U, 1087U, 2047U, 4095U, 8191U, 16383U, 32767U, 65535U,
+                                    131071U, 262143U, 524287U, 1048575U}) {
+        if (end >= capacity - 1U) { break; }
+        out.push_back(end);
+    }
+    out.push_back(capacity - 1U);
+    return out;
+}
+
+// One captured decode round for B rows whose largest frontier is at most `max_frontier`.
+struct DecodeGraphProfile {
+    std::uint32_t max_frontier = 0;
+    DecodeGraphDefinition definition;
+};
+
+// The executable of one batch size and the profile currently installed in it.
+struct DecodeGraphFamily {
+    std::vector<DecodeGraphProfile> profiles;
+    DecodeGraphExecutable executable;
+    std::size_t installed = 0;
+};
 
 enum class Lifecycle : std::uint8_t {
     Empty,
@@ -195,6 +224,7 @@ public:
         egress   = static_cast<std::int32_t*>(egress_host.data());
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) { lanes[lane] = LaneState{}; }
         device.synchronize();
+        if (inputs.use_cuda_graph) { prepare_decode_graphs(); }
     }
 
     ProgramImpl(const ProgramImpl&)            = delete;
@@ -424,8 +454,11 @@ public:
             }
             CUDA_CHECK(cudaMemcpyAsync(ingress_device.data, ingress, sizeof(DecodeIngress),
                                        cudaMemcpyHostToDevice, device.stream));
-            SpanControl span = decode_span(rows, max_visible);
-            run_span_and_sample(span);
+            if (inputs.use_cuda_graph) {
+                launch_decode_graph(rows, static_cast<std::uint32_t>(max_visible - 1));
+            } else {
+                run_span_and_sample(decode_span(rows, max_visible));
+            }
             device.synchronize();
             const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
             for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
@@ -638,6 +671,7 @@ public:
         out.workspace =
             ArenaMemorySummary{workspace.capacity(), workspace.used(), workspace.peak_used()};
         out.cuda_graph_allowance_bytes = graph_allowance_bytes;
+        out.cuda_graph_observed_bytes  = graph_observed_bytes;
         out.kv_payload_bytes           = layout.pool.payload_bytes() + layout.rings.payload_bytes();
         out.text_kv_bytes              = layout.pool.payload_bytes();
         return out;
@@ -682,6 +716,10 @@ public:
     std::int32_t* egress   = nullptr;
 
     std::array<LaneState, kMaximumConcurrency> lanes{};
+
+    // Decode graphs by batch size (index B-1), captured at construction.
+    std::array<DecodeGraphFamily, kMaximumConcurrency> decode_graphs{};
+    std::size_t graph_observed_bytes = 0;
 
 private:
     static void require_lane_index(std::uint32_t lane, std::uint32_t lanes_count) {
@@ -894,6 +932,53 @@ private:
         span.sampling          = sampling_device();
         span.purpose           = ops::kSamplePurposeDecode;
         return span;
+    }
+
+    // Captures every decode profile of every batch size and instantiates one executable per batch
+    // size. Profiles of one batch size share their topology and differ only in the attention
+    // envelope, so switching profiles is an executable update. The workspace is empty here and at
+    // every decode round, so the captured scratch addresses are the replayed ones.
+    void prepare_decode_graphs() {
+        std::size_t free_before = 0;
+        std::size_t total       = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
+        const std::vector<std::uint32_t> frontiers = decode_graph_frontiers(capacity);
+        for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+            DecodeGraphFamily& family = decode_graphs[batch - 1];
+            family.profiles.resize(frontiers.size());
+            for (std::size_t index = 0; index < frontiers.size(); ++index) {
+                DecodeGraphProfile& profile = family.profiles[index];
+                profile.max_frontier        = frontiers[index];
+                const SpanControl span =
+                    decode_span(static_cast<std::int32_t>(batch),
+                                static_cast<std::int32_t>(frontiers[index] + 1));
+                profile.definition.capture(device.stream, [&] { run_span_and_sample(span); });
+            }
+            family.executable.instantiate(family.profiles.front().definition);
+            family.installed = 0;
+            family.executable.upload(device.stream);
+        }
+        device.synchronize();
+        std::size_t free_after = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
+        graph_observed_bytes = free_before > free_after ? free_before - free_after : 0;
+    }
+
+    void launch_decode_graph(std::int32_t rows, std::uint32_t max_frontier) {
+        DecodeGraphFamily& family = decode_graphs[static_cast<std::size_t>(rows - 1)];
+        const auto it             = std::find_if(family.profiles.begin(), family.profiles.end(),
+                                                 [&](const DecodeGraphProfile& profile) {
+                                         return max_frontier <= profile.max_frontier;
+                                     });
+        if (it == family.profiles.end()) {
+            throw std::logic_error("decode frontier exceeds CUDA Graph coverage");
+        }
+        const auto index = static_cast<std::size_t>(it - family.profiles.begin());
+        if (family.installed != index) {
+            family.executable.update(it->definition);
+            family.installed = index;
+        }
+        family.executable.launch(device.stream);
     }
 
     // Runs the span and samples its readout columns into `egress` (host, after the caller's

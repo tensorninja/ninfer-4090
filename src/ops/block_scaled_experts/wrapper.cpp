@@ -2,6 +2,7 @@
 #include "ops/block_scaled_experts/launch.h"
 #include "ops/block_scaled_experts/expert_launch.h"
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
 
 namespace ninfer::ops {
@@ -58,6 +59,10 @@ void sigmoid_top8_router(const Tensor& x, const Tensor& w, const Tensor& b, Tens
     view(ids, DType::I32, 8, t);
     view(weights, DType::FP32, 8, t);
     disjoint({&x, &w, &b, &ids, &weights});
+    if (reinterpret_cast<std::uintptr_t>(x.data) % 16 != 0 ||
+        reinterpret_cast<std::uintptr_t>(w.data) % 16 != 0) {
+        throw std::invalid_argument("sigmoid_top8_router: x and w must be 16-byte aligned");
+    }
     detail::launch_sigmoid_router(static_cast<const __nv_bfloat16*>(x.data),
                                   static_cast<const __nv_bfloat16*>(w.data),
                                   static_cast<const float*>(b.data), static_cast<int*>(ids.data),
