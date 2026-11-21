@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "runtime/contract/types.h"
 #include "runtime/engine/request_memory.h"
 #if NINFER_BUILD_QWEN3_8_27B
 #    include <ninfer/targets/qwen3_8_27b/package.h>
@@ -8,10 +9,14 @@
 #if NINFER_BUILD_QWEN3_6_35B_A3B
 #    include <ninfer/targets/qwen3_6_35b_a3b/package.h>
 #endif
+#if NINFER_BUILD_INKLING2_MINI
+#    include <ninfer/targets/inkling2_mini/package.h>
+#endif
 
 #include <memory>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 
 namespace ninfer {
@@ -92,14 +97,134 @@ struct Qwen3_6_35BA3BInstance {
 };
 #endif
 
-#if NINFER_BUILD_QWEN3_8_27B && NINFER_BUILD_QWEN3_6_35B_A3B
-using ActiveTarget =
-    std::variant<std::unique_ptr<Qwen3_8_27BInstance>, std::unique_ptr<Qwen3_6_35BA3BInstance>>;
-#elif NINFER_BUILD_QWEN3_8_27B
-using ActiveTarget = std::variant<std::unique_ptr<Qwen3_8_27BInstance>>;
-#else
-using ActiveTarget = std::variant<std::unique_ptr<Qwen3_6_35BA3BInstance>>;
+#if NINFER_BUILD_INKLING2_MINI
+using Inkling2Mini = inkling2_mini::Package;
+
+// Registered for loading and validation only: its family runtime has no Program yet, so
+// construct_target binds, materializes and validates the artifact and then refuses at the Program
+// boundary. No executor is ever instantiated for it.
+struct Inkling2MiniInstance {
+    using Package = Inkling2Mini;
+
+    std::unique_ptr<Inkling2Mini::LoadedModel> model;
+};
 #endif
+
+// The closed registry as a compile-time list of instance types.
+template <class... Instances>
+struct InstanceList {};
+
+namespace registry_detail {
+
+template <class... Lists>
+struct Concat;
+
+template <>
+struct Concat<> {
+    using type = InstanceList<>;
+};
+
+template <class... A>
+struct Concat<InstanceList<A...>> {
+    using type = InstanceList<A...>;
+};
+
+template <class... A, class... B, class... Rest>
+struct Concat<InstanceList<A...>, InstanceList<B...>, Rest...> {
+    using type = typename Concat<InstanceList<A..., B...>, Rest...>::type;
+};
+
+template <class Instance>
+using Executable =
+    std::conditional_t<runtime::ExecutableTarget<Instance>, InstanceList<Instance>, InstanceList<>>;
+
+template <class List>
+struct FilterExecutable;
+
+template <class... Instances>
+struct FilterExecutable<InstanceList<Instances...>> {
+    using type = typename Concat<Executable<Instances>...>::type;
+};
+
+template <class List>
+struct ActiveVariant;
+
+template <class... Instances>
+struct ActiveVariant<InstanceList<Instances...>> {
+    using type = std::variant<std::unique_ptr<Instances>...>;
+};
+
+// std::variant<std::monostate, T...> over the distinct T, in first-seen order.
+template <class Variant, class... T>
+struct UniqueVariant {
+    using type = Variant;
+};
+
+template <class... Seen, class Head, class... Tail>
+struct UniqueVariant<std::variant<Seen...>, Head, Tail...> {
+    using type = typename UniqueVariant<
+        std::conditional_t<(std::is_same_v<Seen, Head> || ...), std::variant<Seen...>,
+                           std::variant<Seen..., Head>>,
+        Tail...>::type;
+};
+
+template <class Instance>
+using PreparedPromptOf = typename Instance::Package::FamilyTypes::PreparedPrompt;
+
+template <class List>
+struct PreparedPromptVariant;
+
+template <class... Instances>
+struct PreparedPromptVariant<InstanceList<Instances...>> {
+    using type =
+        typename UniqueVariant<std::variant<std::monostate>, PreparedPromptOf<Instances>...>::type;
+};
+
+template <class Instance>
+using DecisionPromptList = std::conditional_t<Instance::Package::supports_decisions,
+                                              InstanceList<Instance>, InstanceList<>>;
+
+template <class List>
+struct DecisionPromptVariant;
+
+template <class... Instances>
+struct DecisionPromptVariant<InstanceList<Instances...>> {
+    using type =
+        typename UniqueVariant<std::variant<std::monostate>,
+                               typename Instances::Package::FamilyTypes::DecisionPrompt...>::type;
+};
+
+template <class List>
+struct DecisionInstances;
+
+template <class... Instances>
+struct DecisionInstances<InstanceList<Instances...>> {
+    using type = typename Concat<DecisionPromptList<Instances>...>::type;
+};
+
+} // namespace registry_detail
+
+using RegisteredInstances = typename registry_detail::Concat<
+#if NINFER_BUILD_QWEN3_8_27B
+    InstanceList<Qwen3_8_27BInstance>,
+#endif
+#if NINFER_BUILD_QWEN3_6_35B_A3B
+    InstanceList<Qwen3_6_35BA3BInstance>,
+#endif
+#if NINFER_BUILD_INKLING2_MINI
+    InstanceList<Inkling2MiniInstance>,
+#endif
+    InstanceList<>>::type;
+
+using ExecutableInstances = typename registry_detail::FilterExecutable<RegisteredInstances>::type;
+
+using ActiveTarget = typename registry_detail::ActiveVariant<RegisteredInstances>::type;
+
+// The family prompt values an executable target prepares, with std::monostate standing for none.
+using PreparedPromptValue =
+    typename registry_detail::PreparedPromptVariant<ExecutableInstances>::type;
+using DecisionPromptValue = typename registry_detail::DecisionPromptVariant<
+    typename registry_detail::DecisionInstances<ExecutableInstances>::type>::type;
 
 struct ConstructedTarget {
     ActiveTarget active;

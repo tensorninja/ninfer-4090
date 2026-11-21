@@ -3,6 +3,7 @@
 #include "ninfer/types.h"
 #include "runtime/contract/types.h"
 #include "runtime/contract/transient_region.h"
+#include <ninfer/targets/qwen3_8/family_types.h>
 #include <ninfer/targets/qwen3_8/frontend.h>
 #include <ninfer/targets/qwen3_8/runtime.h>
 
@@ -83,8 +84,11 @@ struct Package {
     static constexpr std::string_view target_key = "qwen3_6_35b_a3b";
     // Mirrors the package's `DecisionConfig::supported`.
     static constexpr bool supports_decisions = false;
+    // This identity registers no LoRA site table.
+    static constexpr bool supports_lora = false;
     static constexpr DecisionLimits decision_limits{};
 
+    using FamilyTypes     = qwen3_8::FamilyTypes;
     using WeightsProfile  = detail::WeightsProfile;
     using LoadPlan        = detail::LoadPlan;
     using LoadedModel     = detail::LoadedModel;
@@ -103,9 +107,6 @@ struct Package {
                                             WeightsProfile weights_profile);
     [[nodiscard]] static std::unique_ptr<LoadedModel>
     construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&& materialized);
-    // This identity registers no LoRA site table, so any registered adapter is rejected.
-    [[nodiscard]] static LoraAttachment attach_lora(LoadedModel& model, const EngineOptions& options,
-                                                    DeviceContext& device);
     [[nodiscard]] static Frontend make_frontend(
         const LoadedModel& model,
         PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool);

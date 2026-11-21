@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace ninfer::runtime {
 
@@ -133,6 +134,21 @@ struct KvCapacityResolution {
     std::size_t available_after_startup_bytes        = 0;
     std::size_t automatic_headroom_bytes             = 0;
     std::size_t planned_slack_bytes                  = 0;
+};
+
+// A registered target instance the concurrent executor can run: its package exposes a Program.
+// A package whose family runtime has no Program yet is registered for loading and validation
+// only, and the Engine refuses to construct an executor for it.
+template <class Instance>
+concept ExecutableTarget = requires { typename Instance::Package::Program; };
+
+// One retained lane's complete session image (host bytes) for save/restore persistence. The
+// byte layout is a target-private format; callers treat it as opaque and durable only across
+// processes serving the identical model and KV configuration.
+struct RetainedSessionSnapshot {
+    std::vector<std::uint8_t> bytes;
+    std::uint32_t tokens = 0;
+    std::string session_digest;
 };
 
 } // namespace ninfer::runtime

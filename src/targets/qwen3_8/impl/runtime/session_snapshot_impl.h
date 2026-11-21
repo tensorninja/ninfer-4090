@@ -339,7 +339,7 @@ ProgramImplCore::retained_lane_checkpoints(std::uint32_t lane) const {
     return out;
 }
 
-qwen3_8::RetainedSessionSnapshot
+runtime::RetainedSessionSnapshot
 ProgramImplCore::save_retained_lane(std::uint32_t lane, std::string_view model_binding) {
     if (lane >= max_concurrency) { throw std::out_of_range("request lane is out of range"); }
     const RequestControl& request = requests[lane];
@@ -445,7 +445,7 @@ ProgramImplCore::save_retained_lane(std::uint32_t lane, std::string_view model_b
         }
     }
 
-    qwen3_8::RetainedSessionSnapshot snapshot;
+    runtime::RetainedSessionSnapshot snapshot;
     snapshot.tokens         = session.tokens;
     snapshot.session_digest = ledger_digest(sequence.ledger);
     SnapshotWriter writer(snapshot.bytes);

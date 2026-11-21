@@ -89,18 +89,6 @@ Package::construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&
     return std::unique_ptr<LoadedModel>(new LoadedModel(std::move(impl)));
 }
 
-LoraAttachment Package::attach_lora(LoadedModel& model, const EngineOptions& options,
-                                    DeviceContext& device) {
-    (void)model;
-    (void)device;
-    if (!options.lora.directory.empty()) {
-        throw std::invalid_argument("target '" + std::string(target_key) +
-                                    "' registers no LoRA site table, so it cannot load adapters"
-                                    " from '" + options.lora.directory.string() + "'");
-    }
-    return {};
-}
-
 Package::Frontend Package::make_frontend(const LoadedModel& model,
                                          PrefixCheckpointPolicy prefix_checkpoint_policy) {
     if (model.impl_ == nullptr) { throw std::invalid_argument("loaded model is empty"); }

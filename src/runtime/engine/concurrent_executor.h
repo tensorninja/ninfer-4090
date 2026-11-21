@@ -14,9 +14,6 @@
 #include "runtime/generation/generation_budget.h"
 #include "runtime/generation/repetition_guard.h"
 #include "runtime/generation/row_commit.h"
-#include "targets/qwen3_8/export/ninfer/targets/qwen3_8/frontend.h"
-#include "targets/qwen3_8/export/ninfer/targets/qwen3_8/prepared_prompt.h"
-#include "targets/qwen3_8/export/ninfer/targets/qwen3_8/runtime.h"
 
 #include <algorithm>
 #include <array>
@@ -41,9 +38,27 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace ninfer::runtime {
+
+// Cache scope of the base weights; every alias of a package without LoRA is in it.
+inline constexpr std::string_view kBaseAdapterScope = "base";
+
+// The decision value types of a package that serves System One decisions, or placeholders a
+// package without decisions never constructs.
+template <class Package, bool = Package::supports_decisions>
+struct DecisionTypes {
+    using Prompt  = std::monostate;
+    using Outcome = std::monostate;
+};
+
+template <class Package>
+struct DecisionTypes<Package, true> {
+    using Prompt  = typename Package::FamilyTypes::DecisionPrompt;
+    using Outcome = typename Package::FamilyTypes::DecisionOutcome;
+};
 
 // Namespaces a continuation-cache alias by the adapter that produced it. Every alias is scoped,
 // including the base weights, so no unscoped key exists and two adapters can never collide. The
@@ -70,6 +85,20 @@ public:
     using BasePlan = typename Package::RequestBasePlan;
     using Plan     = typename Package::RequestPlan;
     using Clock    = std::chrono::steady_clock;
+
+    // Family value types the executor moves between the frontend, the cache and the Program.
+    using FamilyTypes         = typename Package::FamilyTypes;
+    using PreparedPrompt      = typename FamilyTypes::PreparedPrompt;
+    using OutputSession       = typename FamilyTypes::OutputSession;
+    using PublishedOutput     = typename FamilyTypes::PublishedOutput;
+    using DecodedContinuation = typename FamilyTypes::DecodedContinuation;
+    using DecisionPrompt      = typename DecisionTypes<Package>::Prompt;
+    using DecisionOutcome     = typename DecisionTypes<Package>::Outcome;
+
+    // Compile-time capabilities. A package without one declares no Program method for it, and
+    // every path that would call one is discarded.
+    static constexpr bool kDecisions = Package::supports_decisions;
+    static constexpr bool kLora      = Package::supports_lora;
 
     // `adapters` is the LoRA pool in index order; telemetry names a lane's or a bank slot's adapter
     // through it.
@@ -232,10 +261,12 @@ public:
 
     // A System One decision joins the same bounded FIFO as a generation and is admitted under the
     // same lane, KV and adapter-slot rules. `adapter_name` is echoed in the result.
-    DecisionSubmission submit_decision(targets::qwen3_8::DecisionPrompt prompt,
-                                       ResolvedDecisionOptions options, std::string adapter_name,
+    DecisionSubmission submit_decision(DecisionPrompt prompt, ResolvedDecisionOptions options,
+                                       std::string adapter_name,
                                        Clock::time_point pending_deadline = {},
-                                       HostInputLease host_input          = {}) {
+                                       HostInputLease host_input          = {})
+        requires kDecisions
+    {
         const Clock::time_point submitted = Clock::now();
         pending_deadline                  = resolve_pending_deadline(submitted, pending_deadline);
         const std::uint64_t request_id    = claim_outstanding();
@@ -250,8 +281,7 @@ public:
                                             options.allow_prefix_reuse)) {
                 if (std::optional<std::string> alias =
                         instance_.program->decision_state_alias(prompt)) {
-                    state_alias = adapter_scoped_alias(
-                        instance_.program->adapter_scope(options.adapter), *alias);
+                    state_alias = adapter_scoped_alias(adapter_scope(options.adapter), *alias);
                     state_continuation = lookup_continuation(
                         state_alias, ContinuationAliasKind::StablePrefix, false, true);
                 }
@@ -281,9 +311,9 @@ public:
         return DecisionSubmission(*this, std::move(request));
     }
 
-    Submission submit(targets::qwen3_8::PreparedPrompt prompt, PromptSummary prompt_summary,
-                      double prepare_seconds, ResolvedRequestOptions options,
-                      Clock::time_point pending_deadline = {}, HostInputLease host_input = {}) {
+    Submission submit(PreparedPrompt prompt, PromptSummary prompt_summary, double prepare_seconds,
+                      ResolvedRequestOptions options, Clock::time_point pending_deadline = {},
+                      HostInputLease host_input = {}) {
         const Clock::time_point submitted = Clock::now();
         pending_deadline                  = resolve_pending_deadline(submitted, pending_deadline);
         const std::uint64_t request_id    = claim_outstanding();
@@ -291,8 +321,7 @@ public:
         // A continuation produced under one adapter encodes that adapter's weights in its KV and
         // GDN recurrent state, so every cache alias is namespaced by the selected adapter. This
         // is a correctness requirement, not an optimization.
-        const std::string adapter_scope =
-            instance_.program->adapter_scope(options.execution.adapter);
+        const std::string adapter_scope = this->adapter_scope(options.execution.adapter);
         if (options.routing_hint) {
             options.routing_hint = adapter_scoped_alias(adapter_scope, *options.routing_hint);
         }
@@ -321,8 +350,7 @@ public:
                         pending_session_publication = publication_after;
                     }
                 }
-                for (targets::qwen3_8::PromptBoundaryAlias& boundary :
-                     instance_.program->boundary_aliases(prompt)) {
+                for (auto& boundary : instance_.program->boundary_aliases(prompt)) {
                     // Descriptors only. Materialising here would put a full L3 image read plus
                     // verification on the caller's thread, ahead of the queue, for a prefix that
                     // may not even beat what a lane already holds.
@@ -477,9 +505,10 @@ public:
     // session_path is the file the operation targets; a successful save or restore binds the
     // lane to it so an involuntary eviction can spill the session back (see
     // spill_retained_lane).
-    [[nodiscard]] targets::qwen3_8::RetainedSessionSnapshot
-    save_retained_lane(std::uint32_t lane, std::string_view model_binding,
-                       std::string_view expected_digest, std::string_view session_path = {}) {
+    [[nodiscard]] RetainedSessionSnapshot save_retained_lane(std::uint32_t lane,
+                                                             std::string_view model_binding,
+                                                             std::string_view expected_digest,
+                                                             std::string_view session_path = {}) {
         std::scoped_lock lock(execution_mutex_);
         require_idle_lane(lane);
         require_session_digest(lane, expected_digest);
@@ -532,9 +561,8 @@ public:
 
     // Installs the auto-save sink: the model binding save_retained_lane needs, and a consumer
     // that receives (path, snapshot) for each spilled session and writes the file off-thread.
-    void set_eviction_sink(
-        std::string model_binding,
-        std::function<void(std::string, targets::qwen3_8::RetainedSessionSnapshot&&)> sink) {
+    void set_eviction_sink(std::string model_binding,
+                           std::function<void(std::string, RetainedSessionSnapshot&&)> sink) {
         std::scoped_lock lock(execution_mutex_);
         eviction_model_binding_ = std::move(model_binding);
         eviction_sink_          = std::move(sink);
@@ -564,6 +592,91 @@ private:
         names.reserve(adapters.size());
         for (const LoraAdapterInfo& adapter : adapters) { names.push_back(adapter.name); }
         return names;
+    }
+
+    // Capability-gated Program queries. A package without LoRA runs every lane on the base
+    // weights, and one without decisions never retains a decision state.
+    [[nodiscard]] std::string adapter_scope(std::int32_t adapter) const {
+        if constexpr (kLora) {
+            return instance_.program->adapter_scope(adapter);
+        } else {
+            return std::string(kBaseAdapterScope);
+        }
+    }
+
+    [[nodiscard]] std::int32_t retained_lane_adapter(std::uint32_t lane) const noexcept {
+        if constexpr (kLora) {
+            return instance_.program->retained_lane_adapter(lane);
+        } else {
+            return -1;
+        }
+    }
+
+    [[nodiscard]] bool retained_lane_holds_decision(std::uint32_t lane) const noexcept {
+        if constexpr (kDecisions) {
+            return instance_.program->retained_lane_holds_decision(lane);
+        } else {
+            return false;
+        }
+    }
+
+    [[nodiscard]] cache::ContinuationImage export_lane_background(std::uint32_t lane,
+                                                                  bool decision_state) const {
+        if constexpr (kDecisions) {
+            if (decision_state) {
+                return instance_.program->export_decision_state_background(lane);
+            }
+        }
+        return instance_.program->export_continuation_lane_background(lane);
+    }
+
+    // Restore-path Program calls. A decision restores its cached exact state; every other request
+    // restores a generative continuation.
+    [[nodiscard]] std::uint32_t preflight_restore(const cache::ContinuationImage& image,
+                                                  const Request& request,
+                                                  std::uint32_t* divergence) const {
+        if constexpr (kDecisions) {
+            if (request.decision) {
+                return instance_.program->preflight_decision_state(
+                    image, request.decision->prompt, request.options.execution.adapter, divergence);
+            }
+        }
+        return instance_.program->preflight_continuation(image, request.prompt, divergence);
+    }
+
+    [[nodiscard]] std::uint32_t
+    preflight_restore_metadata(const cache::SessionCandidateDescriptor& item,
+                               const Request& request) const {
+        if constexpr (kDecisions) {
+            if (request.decision) {
+                return instance_.program->preflight_decision_state_metadata(
+                    item, request.decision->prompt);
+            }
+        }
+        return instance_.program->preflight_continuation_metadata(item, request.prompt);
+    }
+
+    [[nodiscard]] std::shared_ptr<DecodedContinuation>
+    decode_restore(const cache::ContinuationImage& image, const Request& request) const {
+        if constexpr (kDecisions) {
+            if (request.decision) { return instance_.program->decode_decision_state(image); }
+        }
+        return instance_.program->decode_continuation(image);
+    }
+
+    [[nodiscard]] ContinuationRestoreFailure
+    import_restore(std::uint32_t lane, const cache::ContinuationImage& image,
+                   const DecodedContinuation& decoded, const Request& request,
+                   const runtime::KvPageFootprint& required) {
+        if constexpr (kDecisions) {
+            if (request.decision) {
+                return instance_.program->import_decision_state_lane(
+                    lane, image, decoded, request.decision->prompt,
+                    request.options.execution.adapter, required);
+            }
+        }
+        return instance_.program->import_continuation_lane(
+            lane, image, decoded, request.prompt, request.options.execution.adapter, required);
     }
 
     // Empty for the base weights (-1).
@@ -1138,11 +1251,7 @@ private:
                 // waits on the pending flag before reusing or releasing it.
                 const auto export_started = Clock::now();
                 try {
-                    item.image = item.decision_state
-                                     ? instance_.program->export_decision_state_background(
-                                           *item.export_lane)
-                                     : instance_.program->export_continuation_lane_background(
-                                           *item.export_lane);
+                    item.image = export_lane_background(*item.export_lane, item.decision_state);
                 } catch (...) { export_failed = true; }
                 continuation_stats_.export_operations.fetch_add(1, std::memory_order_relaxed);
                 continuation_stats_.export_microseconds.fetch_add(
@@ -1260,7 +1369,7 @@ private:
                 job = std::move(preparation_queue_.front());
                 preparation_queue_.pop_front();
             }
-            std::shared_ptr<targets::qwen3_8::DecodedContinuation> payload;
+            std::shared_ptr<DecodedContinuation> payload;
             cache::ContentId prepared_id;
             try {
                 // Newest first, which is the head admission reconciles to.
@@ -1298,7 +1407,7 @@ private:
 
     // Claim the payload decoded for exactly this image. A payload is valid solely for the content
     // it was decoded from, so content identity is the whole matching rule.
-    [[nodiscard]] std::shared_ptr<targets::qwen3_8::DecodedContinuation>
+    [[nodiscard]] std::shared_ptr<DecodedContinuation>
     take_prepared_continuation(const std::optional<cache::ContentId>& chosen) noexcept {
         if (!chosen || !chosen->valid()) { return nullptr; }
         std::lock_guard lock(preparation_mutex_);
@@ -1388,8 +1497,10 @@ private:
             if (slots_[lane]->decode_ready) { ++snapshot.decode_ready_requests; }
         }
 
-        snapshot.lora_stages        = instance_.program->lora_stage_count();
-        snapshot.lora_stage_seconds = instance_.program->lora_stage_seconds();
+        if constexpr (kLora) {
+            snapshot.lora_stages        = instance_.program->lora_stage_count();
+            snapshot.lora_stage_seconds = instance_.program->lora_stage_seconds();
+        }
 
         // Per-lane occupancy for /slots-style readers. Digests come from the cache the
         // completion and restore paths maintain, so publishing costs no ledger hashing.
@@ -1409,17 +1520,18 @@ private:
                 state.cached_tokens  = state.prompt_tokens;
                 state.session_digest = retained_digest_cache_[lane];
                 state.checkpoints    = retained_checkpoints_cache_[lane];
-                state.work           = instance_.program->retained_lane_holds_decision(lane)
-                                           ? SlotWork::Decision
-                                           : SlotWork::Generation;
-                state.adapter        = adapter_name(instance_.program->retained_lane_adapter(lane));
+                state.work =
+                    retained_lane_holds_decision(lane) ? SlotWork::Decision : SlotWork::Generation;
+                state.adapter = adapter_name(retained_lane_adapter(lane));
             }
         }
 
         std::vector<AdapterSlotState> adapter_snapshot;
-        for (const targets::qwen3_8::LoraSlotState& slot : instance_.program->lora_slot_states()) {
-            adapter_snapshot.push_back(
-                AdapterSlotState{.adapter = adapter_name(slot.adapter), .pinned = slot.pinned});
+        if constexpr (kLora) {
+            for (const auto& slot : instance_.program->lora_slot_states()) {
+                adapter_snapshot.push_back(
+                    AdapterSlotState{.adapter = adapter_name(slot.adapter), .pinned = slot.pinned});
+            }
         }
 
         MemorySummary memory                     = instance_.program->memory_summary();
@@ -1563,7 +1675,7 @@ private:
     // and a budget. `prompt` moves into the Program at admission; `summary` stays for the result.
     struct DecisionWork {
         DecisionSummary summary;
-        targets::qwen3_8::DecisionPrompt prompt;
+        DecisionPrompt prompt;
         ResolvedDecisionOptions options;
         std::string adapter;
         // Adapter-scoped alias of the exact state row, empty when the cache is not consulted. The
@@ -1604,14 +1716,14 @@ private:
             }
         }
 
-        Request(std::uint64_t request_identity, targets::qwen3_8::PreparedPrompt input,
-                targets::qwen3_8::OutputSession output_session, PromptSummary summary,
-                double frontend_seconds, ResolvedRequestOptions request_options,
-                Clock::time_point limit, Clock::time_point submit_time, HostInputLease input_lease,
-                 CachedContinuation routed_cached_continuation,
-                 CachedContinuation stable_cached_continuation,
-                 std::vector<StableBoundary> prompt_boundaries,
-                 std::optional<PendingSessionPublication> pending_publication)
+        Request(std::uint64_t request_identity, PreparedPrompt input, OutputSession output_session,
+                PromptSummary summary, double frontend_seconds,
+                ResolvedRequestOptions request_options, Clock::time_point limit,
+                Clock::time_point submit_time, HostInputLease input_lease,
+                CachedContinuation routed_cached_continuation,
+                CachedContinuation stable_cached_continuation,
+                std::vector<StableBoundary> prompt_boundaries,
+                std::optional<PendingSessionPublication> pending_publication)
             : id(request_identity), host_input(std::move(input_lease)), prompt(std::move(input)),
               output(std::move(output_session)), prompt_summary(summary),
               prepare_seconds(frontend_seconds), options(std::move(request_options)),
@@ -1654,8 +1766,8 @@ private:
 
         const std::uint64_t id;
         HostInputLease host_input;
-        targets::qwen3_8::PreparedPrompt prompt;
-        targets::qwen3_8::OutputSession output;
+        PreparedPrompt prompt;
+        OutputSession output;
         PromptSummary prompt_summary;
         double prepare_seconds = 0.0;
         ResolvedRequestOptions options;
@@ -1763,8 +1875,7 @@ private:
         bool evict_retained = false;
     };
 
-    void append_output(const std::shared_ptr<Request>& request,
-                       targets::qwen3_8::PublishedOutput output) {
+    void append_output(const std::shared_ptr<Request>& request, PublishedOutput output) {
         if (output.empty()) { return; }
         {
             std::lock_guard lock(request->mutex);
@@ -2580,7 +2691,9 @@ private:
     // the lane hands back the probabilities and keeps the state [0, Ls) as a retained decision
     // state for the next decision of the same adapter.
     void resolve_decision_step(const std::shared_ptr<Request>& request,
-                               const PrefillStepResult& step, bool cancel_at_boundary) {
+                               const PrefillStepResult& step, bool cancel_at_boundary)
+        requires kDecisions
+    {
         if (!request->lane) { throw std::logic_error("decision step has no request lane"); }
         if (step.host_input_consumed || step.complete) { request->host_input.reset(); }
         const std::uint32_t lane = *request->lane;
@@ -2603,7 +2716,7 @@ private:
 
         leave_prefill(lane);
         request->begin = step.summary;
-        targets::qwen3_8::DecisionOutcome outcome = instance_.program->take_decision_lane(lane);
+        DecisionOutcome outcome                   = instance_.program->take_decision_lane(lane);
         const Clock::time_point completed         = Clock::now();
         DecisionWork& work                        = *request->decision;
         DecisionResult& result                    = work.result;
@@ -2656,7 +2769,9 @@ private:
     // The execution thread fences the lane and queues the export; the publication worker copies
     // it out, and every path that reuses or releases the lane first waits on wait_lane_export.
     void publish_decision_state(const std::shared_ptr<Request>& request,
-                                std::uint32_t lane) noexcept {
+                                std::uint32_t lane) noexcept
+        requires kDecisions
+    {
         const DecisionWork& work = *request->decision;
         lane_provenance_[lane]   = completion_publication_provenance(
             lane_provenance_[lane], work.state_alias.empty() ? ContinuationAliasKind::None
@@ -2699,9 +2814,11 @@ private:
 
     void resolve_prefill_step(const std::shared_ptr<Request>& request,
                               const PrefillStepResult& step, bool cancel_at_boundary) {
-        if (request->decision) {
-            resolve_decision_step(request, step, cancel_at_boundary);
-            return;
+        if constexpr (kDecisions) {
+            if (request->decision) {
+                resolve_decision_step(request, step, cancel_at_boundary);
+                return;
+            }
         }
         cumulative_stats_.computed_prefill_tokens += step.processed_prompt_tokens;
         request->prefill_processed.fetch_add(step.processed_prompt_tokens,
@@ -2713,7 +2830,7 @@ private:
         if (continuation_cache_ && request->options.execution.allow_prefix_reuse && request->lane &&
             !request->boundaries.empty()) {
             try {
-                for (targets::qwen3_8::CapturedContinuation& captured :
+                for (auto& captured :
                      instance_.program->take_captured_continuations_lane(*request->lane)) {
                     const auto boundary = std::ranges::find_if(
                         request->boundaries, [&](const StableBoundary& candidate) {
@@ -2913,12 +3030,16 @@ private:
 
     void ensure_base_plan(const std::shared_ptr<Request>& request) {
         if (!request->base_plan) {
-            request->base_plan.emplace(
-                request->decision
-                    ? instance_.program->plan_decision_base(request->decision->prompt,
-                                                            request->decision->options)
-                    : instance_.program->plan_request_base(request->prompt,
-                                                           request->options.execution));
+            if constexpr (kDecisions) {
+                if (request->decision) {
+                    request->base_plan.emplace(instance_.program->plan_decision_base(
+                        request->decision->prompt, request->decision->options));
+                }
+            }
+            if (!request->base_plan) {
+                request->base_plan.emplace(instance_.program->plan_request_base(
+                    request->prompt, request->options.execution));
+            }
         }
         const RequestPlanSummary& summary = request->base_plan->summary();
         if (summary.admission.active_lanes != 1 || summary.service_work_quanta == 0) {
@@ -2933,13 +3054,16 @@ private:
             return;
         }
         request->lane_plans[lane].reset();
-        request->lane_plans[lane].emplace(
-            request->decision
-                ? instance_.program->plan_decision_for_lane(lane, request->decision->prompt,
-                                                            *request->base_plan)
-                : instance_.program->plan_request_for_lane(lane, request->prompt,
-                                                           *request->base_plan,
-                                                           capture_depths(*request)));
+        if constexpr (kDecisions) {
+            if (request->decision) {
+                request->lane_plans[lane].emplace(instance_.program->plan_decision_for_lane(
+                    lane, request->decision->prompt, *request->base_plan));
+            }
+        }
+        if (!request->lane_plans[lane]) {
+            request->lane_plans[lane].emplace(instance_.program->plan_request_for_lane(
+                lane, request->prompt, *request->base_plan, capture_depths(*request)));
+        }
         request->lane_plan_versions[lane] = lane_plan_versions_[lane];
     }
 
@@ -2955,15 +3079,20 @@ private:
     // temporal block like a full KV pool: the request stays queued until a lane frees, subject to
     // its own deadline. It cannot deadlock, because an idle engine holds no slot.
     [[nodiscard]] bool ensure_adapter_resident(const std::shared_ptr<Request>& request) {
-        PhaseTimer timer(cumulative_stats_.worker_admission_plan_seconds);
-        const bool resident = instance_.program->ensure_adapter_resident(
-            request->options.execution.adapter,
-            [this](std::uint32_t lane) { evict_retained_lane(lane); });
-        if (!resident && !request->adapter_slot_waited) {
-            request->adapter_slot_waited = true;
-            ++cumulative_stats_.lora_slot_waits;
+        if constexpr (!kLora) {
+            (void)request;
+            return true;
+        } else {
+            PhaseTimer timer(cumulative_stats_.worker_admission_plan_seconds);
+            const bool resident = instance_.program->ensure_adapter_resident(
+                request->options.execution.adapter,
+                [this](std::uint32_t lane) { evict_retained_lane(lane); });
+            if (!resident && !request->adapter_slot_waited) {
+                request->adapter_slot_waited = true;
+                ++cumulative_stats_.lora_slot_waits;
+            }
+            return resident;
         }
-        return resident;
     }
 
     void try_restore_continuation(const std::shared_ptr<Request>& request) noexcept {
@@ -3059,13 +3188,7 @@ private:
                 const auto started = Clock::now();
                 ++request->continuation_preflight_operations;
                 std::uint32_t divergence = 0;
-                const std::uint32_t depth =
-                    request->decision
-                        ? instance_.program->preflight_decision_state(
-                              image, request->decision->prompt, request->options.execution.adapter,
-                              &divergence)
-                        : instance_.program->preflight_continuation(image, request->prompt,
-                                                                    &divergence);
+                const std::uint32_t depth = preflight_restore(image, *request, &divergence);
                 request->continuation.preflight_microseconds += static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started)
                         .count());
@@ -3090,12 +3213,7 @@ private:
                 ContinuationAliasKind alias_kind) {
                 const auto started = Clock::now();
                 ++request->continuation_preflight_operations;
-                const std::uint32_t depth =
-                    request->decision
-                        ? instance_.program->preflight_decision_state_metadata(
-                              item, request->decision->prompt)
-                        : instance_.program->preflight_continuation_metadata(item,
-                                                                             request->prompt);
+                const std::uint32_t depth = preflight_restore_metadata(item, *request);
                 request->continuation.preflight_microseconds += static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started)
                         .count());
@@ -3168,22 +3286,14 @@ private:
                 // Decoding is the largest CPU term in a restore. The preparation thread decodes
                 // ahead for the queue head, so the common path here is a move; decoding inline is
                 // the same work in the same order, just charged to the executor.
-                std::shared_ptr<targets::qwen3_8::DecodedContinuation> decoded =
+                std::shared_ptr<DecodedContinuation> decoded =
                     take_prepared_continuation(candidate.id);
                 if (!decoded) {
                     continuation_preparation_inline_.fetch_add(1, std::memory_order_relaxed);
-                    decoded = request->decision
-                                  ? instance_.program->decode_decision_state(*candidate.image)
-                                  : instance_.program->decode_continuation(*candidate.image);
+                    decoded = decode_restore(*candidate.image, *request);
                 }
                 const ContinuationRestoreFailure failure =
-                    request->decision
-                        ? instance_.program->import_decision_state_lane(
-                              lane, *candidate.image, *decoded, request->decision->prompt,
-                              request->options.execution.adapter, required)
-                        : instance_.program->import_continuation_lane(
-                              lane, *candidate.image, *decoded, request->prompt,
-                              request->options.execution.adapter, required);
+                    import_restore(lane, *candidate.image, *decoded, *request, required);
                 const bool restored = failure == ContinuationRestoreFailure::None;
                 const std::uint64_t restore_microseconds = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() -
@@ -3601,13 +3711,17 @@ private:
             target_started                = true;
             const auto unit_started       = Clock::now();
             const auto opening_watts      = sample_board_watts();
-            const PrefillStepResult first =
-                request->decision
-                    ? instance_.program->start_decision_lane(lane,
-                                                             std::move(request->decision->prompt),
-                                                             std::move(selected_plan), transient)
-                    : instance_.program->start_prefill_lane(lane, std::move(request->prompt),
-                                                            std::move(selected_plan), transient);
+            const PrefillStepResult first = [&] {
+                if constexpr (kDecisions) {
+                    if (request->decision) {
+                        return instance_.program->start_decision_lane(
+                            lane, std::move(request->decision->prompt), std::move(selected_plan),
+                            transient);
+                    }
+                }
+                return instance_.program->start_prefill_lane(lane, std::move(request->prompt),
+                                                             std::move(selected_plan), transient);
+            }();
             const auto unit_ended    = Clock::now();
             const auto closing_watts = sample_board_watts();
             cumulative_stats_.prefill_seconds_total +=
@@ -4232,7 +4346,7 @@ private:
     // unbound. Guarded by execution_mutex_ like the lane state it describes.
     std::array<std::string, kMaximumConcurrency> lane_session_path_{};
     std::string eviction_model_binding_;
-    std::function<void(std::string, targets::qwen3_8::RetainedSessionSnapshot&&)> eviction_sink_;
+    std::function<void(std::string, RetainedSessionSnapshot&&)> eviction_sink_;
     bool stopping_ = false;
     bool failed_   = false;
     std::thread worker_;
@@ -4274,7 +4388,7 @@ private:
         std::string session;
     };
     struct PreparedContinuationEntry {
-        std::shared_ptr<targets::qwen3_8::DecodedContinuation> payload;
+        std::shared_ptr<DecodedContinuation> payload;
         Clock::time_point prepared_at{};
     };
     static constexpr std::size_t kPreparationDepth = 2;

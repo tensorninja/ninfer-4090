@@ -394,7 +394,9 @@ add_library(ninfer_engine STATIC
 ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
-add_subdirectory(targets/qwen3_8)
+if(NINFER_BUILD_QWEN3_8_FAMILY)
+  add_subdirectory(targets/qwen3_8)
+endif()
 if(NINFER_BUILD_QWEN3_8_27B)
   add_subdirectory(targets/qwen3_8_27b)
 endif()
@@ -407,6 +409,7 @@ if(NINFER_BUILD_INKLING2_MINI)
   # test builds without the engine.
   add_library(ninfer_inkling_tool_call_parser STATIC serve/inkling_tool_call_parser.cpp)
   ninfer_internal_includes(ninfer_inkling_tool_call_parser)
+  add_subdirectory(targets/inkling2_mini)
 endif()
 
 target_link_libraries(ninfer_engine

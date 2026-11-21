@@ -8,3 +8,10 @@ add_library(ninfer_inkling2_frontend STATIC
   impl/frontend/utf8.cpp)
 ninfer_internal_includes(ninfer_inkling2_frontend)
 target_link_libraries(ninfer_inkling2_frontend PUBLIC ninfer_text ninfer_sha256)
+
+# Family load-time mechanisms compiled into the engine.
+target_sources(ninfer_engine PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/load/frontend_resources.cpp)
+target_include_directories(ninfer_engine PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/export)
+target_link_libraries(ninfer_engine PRIVATE ninfer_inkling2_frontend)
