@@ -17,11 +17,31 @@ void view(const Tensor& x, DType dt, int k, int t, int e = 1) {
 void disjoint(std::initializer_list<const Tensor*> tensors) {
     for (auto i = tensors.begin(); i != tensors.end(); ++i)
         for (auto j = i + 1; j != tensors.end(); ++j) {
+            if (!(*i)->data || !(*j)->data) continue;
             auto a = reinterpret_cast<uintptr_t>((*i)->data),
                  b = reinterpret_cast<uintptr_t>((*j)->data);
             if (a <= b ? b - a < (*i)->bytes() : a - b < (*j)->bytes())
                 throw std::invalid_argument("Overlapping block-scaled tensors");
         }
+}
+
+bool format_nv(ExpertBlockFormat f) {
+    if (f != ExpertBlockFormat::Nvfp4 && f != ExpertBlockFormat::Mxfp8)
+        throw std::invalid_argument("Unknown expert block format");
+    return f == ExpertBlockFormat::Nvfp4;
+}
+
+detail::Codes activation(const BlockScaledActivation& x, int t, bool nv) {
+    view(x.codes, nv ? DType::U8 : DType::FP8_E4M3FN, nv ? 1152 : 2304, t);
+    view(x.scales, nv ? DType::FP8_E4M3FN : DType::U8, nv ? 144 : 72, t);
+    if (reinterpret_cast<uintptr_t>(x.codes.data) % (nv ? 2 : 4))
+        throw std::invalid_argument("Unaligned expert activation codes");
+    if (nv)
+        view(x.amax, DType::FP32, t, 1);
+    else if (x.amax.data)
+        throw std::invalid_argument("MXFP8 has no outer planes");
+    return {static_cast<uint8_t*>(x.codes.data), static_cast<uint8_t*>(x.scales.data),
+            static_cast<float*>(x.amax.data)};
 }
 } // namespace
 
@@ -50,32 +70,43 @@ void mxfp8_activation_quant(const Tensor& x, Tensor& q, Tensor& s, cudaStream_t 
                                nullptr, t, k, stream);
 }
 
-void sigmoid_top8_router(const Tensor& x, const Tensor& w, const Tensor& b, Tensor& ids,
-                         Tensor& weights, cudaStream_t stream) {
+BlockScaledActivation alloc_expert_activation(WorkspaceArena& arena, ExpertBlockFormat f, int t) {
+    bool nv = format_nv(f);
+    return {arena.alloc(nv ? DType::U8 : DType::FP8_E4M3FN, {nv ? 1152 : 2304, t}),
+            arena.alloc(nv ? DType::FP8_E4M3FN : DType::U8, {nv ? 144 : 72, t}),
+            nv ? arena.alloc(DType::FP32, {t}) : Tensor{}};
+}
+
+size_t sigmoid_top8_quant_workspace_capacity_bytes(int lo, int hi) {
+    if (lo < 1 || hi < lo) throw std::invalid_argument("Invalid router token interval");
+    return size_t(hi) * 128 * sizeof(float);
+}
+
+void sigmoid_top8_quant(const Tensor& x, const Tensor& w, const Tensor& b, Tensor& ids,
+                        Tensor& weights, ExpertBlockFormat f, BlockScaledActivation& act,
+                        WorkspaceArena& workspace, cudaStream_t stream) {
     int t = x.ne[1];
     view(x, DType::BF16, 2304, t);
     view(w, DType::BF16, 2304, 128);
     view(b, DType::FP32, 128, 1);
     view(ids, DType::I32, 8, t);
     view(weights, DType::FP32, 8, t);
-    disjoint({&x, &w, &b, &ids, &weights});
+    auto a      = activation(act, t, format_nv(f));
+    auto scope  = workspace.scope();
+    auto scores = workspace.alloc(DType::FP32, {128, t});
+    disjoint({&x, &w, &b, &ids, &weights, &act.codes, &act.scales, &act.amax, &scores});
     if (reinterpret_cast<std::uintptr_t>(x.data) % 16 != 0 ||
         reinterpret_cast<std::uintptr_t>(w.data) % 16 != 0) {
-        throw std::invalid_argument("sigmoid_top8_router: x and w must be 16-byte aligned");
+        throw std::invalid_argument("sigmoid_top8_quant: x and w must be 16-byte aligned");
     }
     detail::launch_sigmoid_router(static_cast<const __nv_bfloat16*>(x.data),
                                   static_cast<const __nv_bfloat16*>(w.data),
                                   static_cast<const float*>(b.data), static_cast<int*>(ids.data),
-                                  static_cast<float*>(weights.data), t, stream);
+                                  static_cast<float*>(weights.data), a.q, a.s, a.a,
+                                  static_cast<float*>(scores.data), t, stream);
 }
 
 namespace {
-bool format_nv(ExpertBlockFormat f) {
-    if (f != ExpertBlockFormat::Nvfp4 && f != ExpertBlockFormat::Mxfp8)
-        throw std::invalid_argument("Unknown expert block format");
-    return f == ExpertBlockFormat::Nvfp4;
-}
-
 detail::Matrix matrix(const ExpertBank& bank, int k, bool nv) {
     view(bank.codes, nv ? DType::U8 : DType::FP8_E4M3FN, k / (nv ? 2 : 1), 2304, 128);
     view(bank.scales, nv ? DType::FP8_E4M3FN : DType::U8, k / (nv ? 16 : 32), 2304, 128);
@@ -105,7 +136,6 @@ size_t layout(int t, bool nv, std::byte* base, detail::ExpertScratch& p) {
                              reinterpret_cast<uint8_t*>(take(rows * k / (nv ? 16 : 32))),
                              nv ? reinterpret_cast<float*>(take(rows * 4)) : nullptr};
     };
-    p.x = codes(t, 2304);
     p.y = codes(8 * t, 1152);
     if (detail::group_experts(t)) {
         p.group.slots  = reinterpret_cast<int*>(take(t * 128 * 4));
@@ -124,12 +154,12 @@ size_t block_scaled_experts_workspace_capacity_bytes(ExpertBlockFormat f, int lo
     return layout(std::min(hi, detail::kExpertChunk), format_nv(f), nullptr, p);
 }
 
-void block_scaled_experts(const Tensor& x, const Tensor& ids, const Tensor& gammas,
+void block_scaled_experts(const BlockScaledActivation& x, const Tensor& ids, const Tensor& gammas,
                           ExpertBlockFormat f, const ExpertBank& up, const ExpertBank& down,
                           Tensor& dst, WorkspaceArena& workspace, cudaStream_t stream) {
-    int t   = x.ne[1];
+    int t   = ids.ne[1];
     bool nv = format_nv(f);
-    view(x, DType::BF16, 2304, t);
+    auto a  = activation(x, t, nv);
     view(ids, DType::I32, 8, t);
     view(gammas, DType::FP32, 8, t);
     bool fp = dst.dtype == DType::FP32;
@@ -139,18 +169,15 @@ void block_scaled_experts(const Tensor& x, const Tensor& ids, const Tensor& gamm
     auto bytes   = block_scaled_experts_workspace_capacity_bytes(f, t, t);
     auto scratch = workspace.alloc_bytes(bytes);
     Tensor arena(scratch.data, DType::U8, {int(bytes)});
-    if (nv)
-        disjoint({&x, &ids, &gammas, &dst, &up.codes, &up.scales, &down.codes, &down.scales,
-                  &up.amax, &up.denominator, &down.amax, &down.denominator, &arena});
-    else
-        disjoint(
-            {&x, &ids, &gammas, &dst, &up.codes, &up.scales, &down.codes, &down.scales, &arena});
+    disjoint({&x.codes, &x.scales, &x.amax, &ids, &gammas, &dst, &up.codes, &up.scales, &down.codes,
+              &down.scales, &up.amax, &up.denominator, &down.amax, &down.denominator, &arena});
     for (int64_t i = 0; i < t; i += detail::kExpertChunk) {
         int n = std::min<int64_t>(detail::kExpertChunk, t - i);
         detail::ExpertScratch p{};
         layout(n, nv, static_cast<std::byte*>(scratch.data), p);
-        detail::launch_block_experts(nv, static_cast<const __nv_bfloat16*>(x.data) + i * 2304,
-                                     static_cast<const int*>(ids.data) + i * 8,
+        detail::Codes chunk{a.q + i * x.codes.ne[0], a.s + i * x.scales.ne[0],
+                            nv ? a.a + i : nullptr};
+        detail::launch_block_experts(nv, chunk, static_cast<const int*>(ids.data) + i * 8,
                                      static_cast<const float*>(gammas.data) + i * 8, u, d,
                                      static_cast<std::byte*>(dst.data) + i * 2304 * (fp ? 4 : 2),
                                      fp, p, n, stream);

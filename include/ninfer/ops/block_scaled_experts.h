@@ -20,23 +20,36 @@ void nvfp4_activation_quant(const Tensor& x, Tensor& codes, Tensor& scales, Tens
 // Round clamp(x/2^(e-127),-448,448) to E4M3 RN-even, preserving signed zero;
 // NaN lanes encode canonical 0x7f. Outputs E4M3[T,K], U8[T,K/32]. No scratch.
 void mxfp8_activation_quant(const Tensor& x, Tensor& codes, Tensor& scales, cudaStream_t stream);
+enum class ExpertBlockFormat { Nvfp4, Mxfp8 };
+
+struct BlockScaledActivation {
+    Tensor codes, scales, amax; // MX has no amax plane.
+};
+
+// Allocate the three (NV) or two (MX) public codec output planes for x[T,2304].
+BlockScaledActivation alloc_expert_activation(WorkspaceArena& arena, ExpertBlockFormat format,
+                                              int t);
+
 // Finite BF16 x[T,2304], BF16 w[128,2304] (both 16-byte aligned), FP32 bias[128].
 // s=sigmoid(x @ w.T).
 // Sort by descending s+bias, ties by ascending expert id. Return first 8 ids (I32[T,8])
-// and FP32[T,8] weights 8*s_i/(sum(selected s)+1e-20). No scratch. Against FP64
+// and FP32[T,8] weights 8*s_i/(sum(selected s)+1e-20), and encode x using the
+// corresponding activation codec above. Caller-owned workspace, stream ordered. Against FP64
 // logits, selection can differ in near ties: for bounded logit dot products a
 // conservative score margin per expert is 80*2^-24*sum(abs(w*x))/4 + 2^-22
 // (72 products per partial, 5 tree levels, sigmoid Lipschitz 1/4, FP32 score
 // and bias rounding for |bias|<=1). Compare the sum of both candidates' margins.
-void sigmoid_top8_router(const Tensor& x, const Tensor& w, const Tensor& bias, Tensor& ids,
-                         Tensor& weights, cudaStream_t stream);
-enum class ExpertBlockFormat { Nvfp4, Mxfp8 };
+size_t sigmoid_top8_quant_workspace_capacity_bytes(int min_tokens, int max_tokens);
+void sigmoid_top8_quant(const Tensor& x, const Tensor& w, const Tensor& bias, Tensor& ids,
+                        Tensor& weights, ExpertBlockFormat format,
+                        BlockScaledActivation& activation, WorkspaceArena& workspace,
+                        cudaStream_t stream);
 
 struct ExpertBank {
     Tensor codes, scales, amax, denominator;
 };
 
-// Block-scaled top-8 SwiGLU. BF16 x[T,2304], I32 ids and FP32 gammas[T,8];
+// Block-scaled top-8 SwiGLU. Encoded x[T,2304], I32 ids and FP32 gammas[T,8];
 // each row has eight distinct ids in [0,128). BF16 or FP32 destination[T,2304].
 // gate_up has (N,K)=(2304,2304) with gate/up in even/odd rows; down=(2304,1152).
 // Both banks are native row-major. NV planes: U8[128,N,K/2], E4M3[128,N,K/16],
@@ -44,14 +57,14 @@ struct ExpertBank {
 // MX: E4M3[128,N,K], UE8M0 (U8)[128,N,K/32], empty outer planes. Read the
 // scale for each output row; values can differ within a nominal 32x32 tile.
 // NV and MX code-plane bases must be aligned to 2 and 4 bytes, respectively.
-// Use the corresponding activation codec above on x. Project and round g,u to BF16;
-// compute BF16((4*tanh(g/4)*sigmoid(g))*(25*tanh(u/25))*gamma), quantize this
-// row with the same codec, then project down. Sum BF16 expert rows in rank order
-// in FP32; cast once to the destination dtype. Finite inference domain. No aliasing.
-// Enqueued on stream. Caller-owned workspace from a 256-byte aligned arena cursor.
+// x uses the corresponding activation codec above (codes aligned as for weights). Project and round
+// g,u to BF16; compute BF16((4*tanh(g/4)*sigmoid(g))*(25*tanh(u/25))*gamma), quantize this row with
+// the same codec, then project down. Sum BF16 expert rows in rank order in FP32; cast once to the
+// destination dtype. Finite inference domain. No aliasing. Enqueued on stream. Caller-owned
+// workspace from a 256-byte aligned arena cursor.
 size_t block_scaled_experts_workspace_capacity_bytes(ExpertBlockFormat format, int min_tokens,
                                                      int max_tokens);
-void block_scaled_experts(const Tensor& x, const Tensor& ids, const Tensor& gammas,
+void block_scaled_experts(const BlockScaledActivation& x, const Tensor& ids, const Tensor& gammas,
                           ExpertBlockFormat format, const ExpertBank& gate_up,
                           const ExpertBank& down, Tensor& destination, WorkspaceArena& workspace,
                           cudaStream_t stream);

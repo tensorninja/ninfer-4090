@@ -42,32 +42,45 @@ __device__ Candidate candidate(float v, float b, float enc, float dec, float out
     return {q, scale.__x, err};
 }
 
+constexpr int kQuantThreads = 128;
+
+// Each tile independently finds the row maximum. For short expert rows this avoids
+// a global reduction and lets many SMs encode disjoint groups in the same launch.
 template <bool Nv>
-__global__ void quant(const __nv_bfloat16* x, uint8_t* q, uint8_t* sc, float* amax, int k) {
+__device__ void quant_tile(const __nv_bfloat16* x, uint8_t* q, uint8_t* sc, float* amax, int k,
+                           int tile, int tiles) {
     size_t row = blockIdx.x;
     x += row * k;
     q += row * (Nv ? k / 2 : k);
     sc += row * (Nv ? k / 16 : k / 32);
-    __shared__ float sm[8];
+    __shared__ unsigned sm[kQuantThreads / 32];
     float enc = 0, dec = 0, outer = 0;
     bool valid = true;
     if constexpr (Nv) {
-        float m = 0;
-        for (int64_t i = threadIdx.x; i < k; i += 256) {
-            float v = float(x[i]);
-            m       = fmaxf(m, isfinite(v) ? fabsf(v) : CUDART_INF_F);
+        unsigned mag = 0;
+        if (reinterpret_cast<uintptr_t>(x) % 16 == 0) {
+            unsigned pair = 0;
+            for (int64_t i = threadIdx.x; i < k / 8; i += kQuantThreads) {
+                uint4 p = reinterpret_cast<const uint4*>(x)[i];
+                for (unsigned v : {p.x, p.y, p.z, p.w}) pair = __vmaxu2(pair, v & 0x7fff7fffu);
+            }
+            mag = max(pair >> 16, pair & 0xffff);
+        } else {
+            for (int64_t i = threadIdx.x; i < k; i += kQuantThreads)
+                mag = max(mag, __bfloat16_as_ushort(x[i]) & 0x7fffu);
         }
-        m = group_max<32>(m, ~0u);
-        if (!(threadIdx.x % 32)) sm[threadIdx.x / 32] = m;
+        mag = __reduce_max_sync(~0u, mag);
+        if (!(threadIdx.x % 32)) sm[threadIdx.x / 32] = mag;
         __syncthreads();
-        m     = group_max<32>(threadIdx.x % 32 < 8 ? sm[threadIdx.x % 32] : 0.f, ~0u);
-        valid = isfinite(m);
-        if (!threadIdx.x) amax[row] = valid ? m : __uint_as_float(0x7fc00000);
+        mag     = __reduce_max_sync(~0u, sm[threadIdx.x % (kQuantThreads / 32)]);
+        float m = __uint_as_float(mag << 16);
+        valid   = mag < 0x7f80;
+        if (!threadIdx.x && !tile) amax[row] = valid ? m : __uint_as_float(0x7fc00000);
         enc   = fminf(__fdiv_rn(1536.f, m), FLT_MAX);
         dec   = __fdiv_rn(1.f, enc);
         outer = __fmul_rn(m, 1.f / 1536);
     }
-    for (int64_t i = threadIdx.x; i < k; i += 256) {
+    for (int64_t i = tile * kQuantThreads + threadIdx.x; i < k; i += tiles * kQuantThreads) {
         float v       = float(x[i]);
         unsigned mask = __activemask();
         if constexpr (Nv) {
@@ -94,14 +107,10 @@ __global__ void quant(const __nv_bfloat16* x, uint8_t* q, uint8_t* sc, float* am
     }
 }
 
-// One block of 16 warps per token. Warp w owns experts w+16c (c<8) and runs their eight dot
-// products as independent chains over 16-byte loads: lane l accumulates, in ascending order, the
-// 72 products k = 8(l+32i)+j (i<9, j<8), then the shuffle-down tree adds the 32 partials. Warp 0
-// selects the top 8 with ties to the lower expert id.
-constexpr int kRouterThreads = 512;
-constexpr int kRouterWarps   = kRouterThreads / 32;
-constexpr int kRouterChains  = 128 / kRouterWarps;
-constexpr int kRouterSteps   = 2304 / (8 * 32);
+template <bool Nv>
+__global__ void quant(const __nv_bfloat16* x, uint8_t* q, uint8_t* sc, float* amax, int k) {
+    quant_tile<Nv>(x, q, sc, amax, k, blockIdx.y, gridDim.y);
+}
 
 __device__ __forceinline__ void bf16x8(const uint4& raw, float (&out)[8]) {
     const auto* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
@@ -113,46 +122,54 @@ __device__ __forceinline__ void bf16x8(const uint4& raw, float (&out)[8]) {
     }
 }
 
-__global__ void __launch_bounds__(kRouterThreads)
-    router(const __nv_bfloat16* x, const __nv_bfloat16* w, const float* bias, int* ids,
-           float* weights) {
-    const size_t t = blockIdx.x;
-    const int lane = threadIdx.x % 32;
-    const int warp = threadIdx.x / 32;
-    __shared__ float score[128], rank[128];
-    const auto* xv         = reinterpret_cast<const uint4*>(x + t * 2304);
-    const auto* wv         = reinterpret_cast<const uint4*>(w);
-    float v[kRouterChains] = {};
+// One SM can start on each expert immediately. Adjacent token warps share
+// the weight loads but preserve the same 72 FMAs/lane and shuffle tree.
+__global__ void router_scores(const __nv_bfloat16* x, const __nv_bfloat16* w, float* scores,
+                              int tokens) {
+    const size_t t = size_t(blockIdx.x) * blockDim.y + threadIdx.y;
+    if (t >= tokens) return;
+    int e = blockIdx.y, lane = threadIdx.x;
+    const auto* xv = reinterpret_cast<const uint4*>(x + t * 2304);
+    const auto* wv = reinterpret_cast<const uint4*>(w + e * 2304);
+    float v        = 0;
 #pragma unroll
-    for (int i = 0; i < kRouterSteps; ++i) {
-        float xs[8];
+    for (int i = 0; i < 9; ++i) {
+        float xs[8], ws[8];
         bf16x8(xv[lane + 32 * i], xs);
+        bf16x8(wv[lane + 32 * i], ws);
 #pragma unroll
-        for (int c = 0; c < kRouterChains; ++c) {
-            float ws[8];
-            bf16x8(wv[(warp + kRouterWarps * c) * (2304 / 8) + lane + 32 * i], ws);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) v[c] = fmaf(xs[j], ws[j], v[c]);
-        }
+        for (int j = 0; j < 8; ++j) v = fmaf(xs[j], ws[j], v);
     }
-#pragma unroll
-    for (int c = 0; c < kRouterChains; ++c) {
-        for (int d = 16; d; d /= 2) v[c] += __shfl_down_sync(~0u, v[c], d);
-        if (!lane) {
-            const int e = warp + kRouterWarps * c;
-            score[e]    = 1.f / (1.f + expf(-v[c]));
-            rank[e]     = score[e] + bias[e];
-        }
+    for (int d = 16; d; d /= 2) v += __shfl_down_sync(~0u, v, d);
+    if (!lane) scores[t * 128 + e] = 1.f / (1.f + expf(-v));
+}
+
+template <bool Nv>
+__global__ void select_quant(const float* scores, const float* bias, int* ids, float* weights,
+                             const __nv_bfloat16* x, uint8_t* q, uint8_t* sc, float* amax) {
+    if (blockIdx.y) {
+        quant_tile<Nv>(x, q, sc, amax, 2304, blockIdx.y - 1, gridDim.y - 1);
+        return;
     }
+    size_t t = blockIdx.x;
+    int lane = threadIdx.x % 32;
+    __shared__ float score[128], rank[128];
+    score[threadIdx.x] = scores[t * 128 + threadIdx.x];
+    rank[threadIdx.x]  = score[threadIdx.x] + bias[threadIdx.x];
     __syncthreads();
-    if (warp != 0) { return; }
-    float r[4];
+    if (threadIdx.x >= 32) return;
+    unsigned r[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) r[j] = rank[lane + 32 * j];
+    for (int j = 0; j < 4; ++j) {
+        // An unsigned max reduction ranks all finite FP32 values. Canonicalize signed zero.
+        float v       = rank[lane + 32 * j];
+        unsigned bits = v == 0.f ? 0u : __float_as_uint(v);
+        r[j]          = bits ^ ((bits >> 31) ? ~0u : 0x80000000u);
+    }
     float sum = 0;
     int mine  = 0;
     for (int round = 0; round < 8; ++round) {
-        float best = r[0];
+        unsigned best = r[0];
         int id     = lane;
 #pragma unroll
         for (int j = 1; j < 4; ++j) {
@@ -161,17 +178,13 @@ __global__ void __launch_bounds__(kRouterThreads)
                 id   = lane + 32 * j;
             }
         }
-        for (int d = 16; d; d /= 2) {
-            const float other  = __shfl_xor_sync(~0u, best, d);
-            const int other_id = __shfl_xor_sync(~0u, id, d);
-            if (other > best || (other == best && other_id < id)) {
-                best = other;
-                id   = other_id;
-            }
-        }
+        unsigned winner = __reduce_max_sync(~0u, best);
+        id              = __reduce_min_sync(~0u, best == winner ? id : 128);
         sum += score[id];
         if (lane == round) { mine = id; }
-        if (id % 32 == lane) { r[id / 32] = -CUDART_INF_F; }
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (id == lane + 32 * j) r[j] = 0;
     }
     if (lane < 8) {
         ids[t * 8 + lane]     = mine;
@@ -182,16 +195,26 @@ __global__ void __launch_bounds__(kRouterThreads)
 
 void launch_block_quant(const __nv_bfloat16* x, uint8_t* q, uint8_t* s, float* a, int t, int k,
                         cudaStream_t stream) {
+    dim3 grid(t, min(18, 1 + (k - 1) / kQuantThreads));
     if (a)
-        quant<true><<<t, 256, 0, stream>>>(x, q, s, a, k);
+        quant<true><<<grid, kQuantThreads, 0, stream>>>(x, q, s, a, k);
     else
-        quant<false><<<t, 256, 0, stream>>>(x, q, s, nullptr, k);
+        quant<false><<<grid, kQuantThreads, 0, stream>>>(x, q, s, nullptr, k);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_sigmoid_router(const __nv_bfloat16* x, const __nv_bfloat16* w, const float* b, int* ids,
-                           float* weights, int t, cudaStream_t stream) {
-    router<<<t, kRouterThreads, 0, stream>>>(x, w, b, ids, weights);
+                           float* weights, uint8_t* q, uint8_t* s, float* a, float* scores, int t,
+                           cudaStream_t stream) {
+    int warps = min(t, 8);
+    router_scores<<<dim3(1 + (t - 1) / warps, 128), dim3(32, warps), 0, stream>>>(x, w, scores, t);
+    CUDA_CHECK(cudaGetLastError());
+    dim3 grid(t, 1 + 2304 / kQuantThreads);
+    if (a)
+        select_quant<true><<<grid, kQuantThreads, 0, stream>>>(scores, b, ids, weights, x, q, s, a);
+    else
+        select_quant<false>
+            <<<grid, kQuantThreads, 0, stream>>>(scores, b, ids, weights, x, q, s, nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 } // namespace ninfer::ops::detail
