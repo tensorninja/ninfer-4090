@@ -548,7 +548,24 @@ vocabulary (`V:nvidia/dspark.py:569-570`).
 
 ## 12. Speculative round semantics
 
-Each round drafts 7 tokens after the anchor, and the target verifies the block in one forward.
+Each round drafts `K` tokens after the anchor, and the target verifies the anchor and the `K`
+proposals in one forward of `K+1` positions. vLLM fixes `K = 7`. NInfer takes `K` in `1..7` at
+startup. The draft block is always the anchor plus seven `mask_embed` columns, and proposal `i`
+depends only on proposals `< i`. A smaller `K` therefore verifies a prefix of the same proposals.
+
+Acceptance follows the standard speculative rule:
+
+- **Greedy.** The round keeps the longest prefix of proposals that equal the target's argmax. It
+  then appends the target's token at the first mismatch, or its bonus token after the last
+  position.
+- **Sampled.** Proposal `i` survives with probability `min(1, p/q)`, where `q` is its draft
+  distribution and `p` the target's, both under the request's sampling parameters. The first
+  rejection resamples from the normalized `max(p - q, 0)`, and full acceptance samples the bonus
+  from `p`.
+
+Either way the target's own distribution decides every committed token, so greedy output with
+DSpark equals greedy output without it.
+
 After acceptance, every visit's state must equal the state after exactly the accepted tokens:
 
 - each of the 48 KV histories (sliding rings keep the last 1023 positions);
@@ -557,6 +574,39 @@ After acceptance, every visit's state must equal the state after exactly the acc
 The draft KV must cover exactly the committed tokens, and `f_rnn` comes from the last committed
 token's taps (`V:speculator.py:49-58`). The oracle provides snapshot/restore of the whole
 per-visit state for this (`state.py`).
+
+### 12.1 Program realization
+
+The family Program (`src/targets/inkling2/impl/runtime/program.h`, drafter schedule in `dspark.h`)
+realizes these rules with no recomputation after a rejection:
+
+- **Draft context.** Draft layers 0 and 2 are two extra layers of the target's sliding-ring
+  cache, so they share its capacity, rollback slack and lane-state transfer. Draft layer 1 keeps
+  its context in two BF16 planes of the paged global pool, so its pages follow the lane's target
+  pages. Every span (prefill, ordinary decode, verify) captures the four taps of each column. It
+  appends draft K/V only for committed columns, and keeps the lane's `f_rnn` from the last
+  committed column.
+- **Conv commit.** The verify span writes each column's conv history into its own snapshot slot.
+  Commit selects the slot after the last licensed column. Target KV written for rejected columns
+  lies past the committed frontier and is never read before the next round overwrites it.
+- **Readout fold.** `unembed @ hidden_out` and `unembed @ hidden_out.bias` are folded once at
+  startup, in FP64 and rounded to BF16, as in the oracle.
+- **Capacity.** A round runs only when `K+1` positions fit in the lane's capacity, and a lane's
+  page entitlement includes the `K` extra positions. A row that cannot fit takes an ordinary W=1
+  round, which counts as a `fallback_steps` entry in the speculative statistics.
+- **Graphs.** The whole round is captured per batch size `1..max_concurrency` and per frontier
+  profile, next to the decode graphs. This covers draft, verify, acceptance and the draft-context
+  commit.
+- **Continuation.** Image version 3 adds the draft rings to the lane state. The global draft planes
+  travel with the paged KV, and the compatibility key's DSpark flag separates the two layouts.
+  The image does not store `f_rnn`, because every restore prefills at least the last prompt token,
+  which recomputes it.
+- **Call invariance.** Every verify column's logits equal, bitwise, a W=1 decode step's logits at
+  that position. Expert projection uses the per-slot route through 24 tokens per call and the
+  grouped route above that. Both routes accumulate in the same order.
+
+DSpark is an Engine-level mode. Every request speculates with the startup `K`, at every batch
+size.
 
 ## 13. Vision
 
@@ -686,8 +736,10 @@ Sliding KV is at most `40 x 1023 x 4` KiB, about 160 MiB.
 | greedy/compare CLI and profiles (`a4`, `a16`, `a4-gamma-output`) | `tools/reference/inkling2_mini/cli.py` |
 | fixtures (48 visit outputs, final hidden, FP32 logits) | `tools/reference/inkling2_mini/fixtures.py` |
 | codec tests | `tests/targets/inkling2_mini/test_quant.py` |
+| DSpark drafter oracle and its fixture (taps, anchor, 7 draft logits) | `tools/reference/inkling2_mini/dspark.py` |
+| Program DSpark round against that fixture; verify-span call invariance | `tests/targets/inkling2_mini/test_dspark.cpp` |
 
 The oracle keeps packed experts resident on the GPU and decodes only selected experts at the
 point of use. The whole checkpoint occupies 17.6 GiB, and no FP32 copy of the expert tables
-exists. It does not implement DSpark or Vision; sections 11 and 13 specify them for the target
-implementation.
+exists. The DSpark and Vision oracles (`dspark.py`, `vision.py`) are separate modules beside the
+Text forward.

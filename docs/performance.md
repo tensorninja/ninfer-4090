@@ -511,9 +511,61 @@ Each category contains three fixtures and five seeds per fixture, for 15 samples
 The baseline and speculative-decode suites intentionally measure different supported workloads.
 No per-scenario baseline/speculative speedup is reported.
 
+## `inkling2_mini`
+
+### DSpark decode
+
+Measured on one RTX 4090 (`sm_89`, CUDA 13.4) on 2026-11-21. Setup: the Inkling 2 Mini `.ninfer`
+artifact, `rk4v4` KV, CUDA Graphs, the continuation cache off, and 4,096-token prompts. Each
+request generates 256 tokens. One B=3 batch submits three prompts taken from different offsets of
+the same corpus. The prompt kinds are:
+
+- **docs**: the repository's Markdown, asked to continue;
+- **code**: its C++ sources, asked to continue;
+- **chat**: the docs, with a step-by-step reasoning question appended.
+
+```bash
+build/bench/ninfer_inkling2_decode_bench --weights inkling2_mini.ninfer \
+  -b 1 -n 256 --prompt code [--greedy] [--dspark 3]
+```
+
+Decode tok/s, aggregate over the batch. "Sampled" uses the model's default sampling parameters.
+
+| Prompt | Sampling | B=1, no drafter | B=1, K=3 | B=3, no drafter | B=3, K=3 |
+|---|---|---:|---:|---:|---:|
+| docs | greedy | 130.8 | 170.5 (+30%) | 266.2 | 278.3 (+5%) |
+| code | greedy | 130.6 | 190.9 (+46%) | 258.4 | 335.9 (+30%) |
+| chat | greedy | 131.0 | 209.6 (+60%) | 266.3 | 333.8 (+25%) |
+| docs | sampled | 130.7 | 174.4 (+33%) | 264.4 | 318.1 (+20%) |
+| code | sampled | 130.7 | 145.9 (+12%) | 261.1 | 308.8 (+18%) |
+| chat | sampled | 130.8 | 179.5 (+37%) | 265.4 | 294.7 (+11%) |
+
+Without a drafter, a decode round costs 7.66 ms at B=1 and 11.3 ms at B=3. With K=3, a round of
+one draft and one four-position verify costs 14.5 ms at B=1 and 24 to 26 ms at B=3. Each round
+yields 2.1 to 3.1 tokens per request. Each cell is one 256-token generation per request, so the
+sampled cells carry sampling noise. For example, code at B=1 measured 2.13 tokens per round with
+K=3 and 2.54 with K=2. In every greedy cell, the tokens with DSpark were identical to the tokens
+without it.
+
+The verify width sets the cost. A round's verify of `K+1` positions routes each position to its
+own eight experts, so it reads the union of their weights. At B=1, the expert projection of a K=7
+round takes 8.4 ms, against 1.9 ms for one decode token. The draft itself takes about 2.6 ms.
+Draft-length sweep, greedy, on docs unless the row says code:
+
+| B | No drafter | K=1 | K=2 | K=3 | K=4 | K=5 | K=7 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 130.8 | 150.2 | 168.3 | 170.5 | 170.0 | 164.0 | 150.6 |
+| 3 | 266.2 | 280.0 | 288.6 | 278.3 | | | 212.1 |
+| 3, code | 258.4 | | 322.8 | 335.9 | | | |
+
+K=3 is the recommended setting at both batch sizes. K=2 leads by 4% on docs at B=3 and trails
+elsewhere. K=7 loses to plain decoding at B=3. The expert route that makes small verifies cheap is
+the per-slot projection, which the Op uses through 24 tokens per call. The grouped route,
+previously used above 8 tokens, cost 28.4 ms per B=3, K=2 round against 22.3 ms.
+
 ## RTX 4090 (`sm_89`) long-context prefill
 
-The sections above characterize one RTX 5090. This section is a separate hardware target: the
+The Qwen sections above characterize one RTX 5090. This section is a separate hardware target: the
 `sm_89` build of `qwen3.8-27b/groupwise-int` on one NVIDIA GeForce RTX 4090, and it reports prefill
 throughput only.
 
