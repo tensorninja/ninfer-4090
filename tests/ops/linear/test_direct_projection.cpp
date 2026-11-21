@@ -9,8 +9,8 @@ using namespace ninfer;
 using namespace ninfer::test;
 using namespace ninfer::test::direct_bf16_weight;
 
-int check(int jobs, int k, int n, bool distinct) {
-    const bool fp32   = n == 201024;
+int check(int jobs, int k, int n, bool distinct, bool draft = false) {
+    const bool fp32   = n == 201024 && !draft;
     const int streams = distinct ? 3 : 1;
     constexpr int group_rows[]{3072, 1024, 1024, 384, 3072, 24, 32, 32};
     constexpr int stream_id[]{0, 1, 2, 0, 0, 0, 1, 2};
@@ -110,7 +110,11 @@ int check(int jobs, int k, int n, bool distinct) {
         }
     };
     for (int c = 0; c < 3; ++c) run(1, 1, c, true);
-    for (int t : {2, 3, 8, 17, 64, 257, 4096}) run(t, fp32 && t == 4096 ? 1 : t, 1, false);
+    if (draft) {
+        for (int t : {7, 8, 21, 24, 65}) run(t, t, 1, false);
+    } else {
+        for (int t : {2, 3, 8, 17, 64, 257, 4096}) run(t, fp32 && t == 4096 ? 1 : t, 1, false);
+    }
     return failures;
 }
 } // namespace
@@ -124,6 +128,8 @@ int main() {
         failures += check(1, 3072, 2304, false);
         failures += check(1, 2304, 32, false);
         failures += check(1, 2304, 201024, false);
+        for (int n : {3072, 1024, 9216, 201024}) failures += check(1, 2304, n, false, true);
+        failures += check(1, 9216, 2304, false, true);
         if (!failures) std::cout << "OK: FP64 oracle and exact column invariance\n";
         return failures ? 1 : 0;
     } catch (const std::exception& e) {

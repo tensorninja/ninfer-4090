@@ -52,6 +52,8 @@ ninfer_add_op_bench(ninfer_causal_softmax_attention_bench
 ninfer_add_op_bench(ninfer_gqa_attention_segmented_bench
   SOURCES ops/gqa_attention_segmented_bench.cu)
 ninfer_add_op_bench(ninfer_relative_attention_bench SOURCES ops/relative_attention_bench.cu)
+ninfer_add_op_bench(ninfer_block_draft_bench SOURCES ops/block_draft_bench.cu)
+target_link_libraries(ninfer_block_draft_bench PRIVATE ninfer_artifact)
 ninfer_add_op_bench(ninfer_context_softmax_attention_bench
   SOURCES ops/context_softmax_attention_bench.cu)
 ninfer_add_op_bench(ninfer_sliding_window_attention_bench
