@@ -95,7 +95,7 @@ detail::LoadInventory Package::inventory(const LoadedModel& model) {
 
 Package::Frontend Package::make_frontend(const LoadedModel& model, PrefixCheckpointPolicy) {
     const detail::LoadedModelData& data = model.impl().data;
-    return inkling2::make_frontend(data.frontend, data.tokenizer);
+    return inkling2::make_frontend(data.frontend, data.tokenizer, data.runtime.features);
 }
 
 Package::SequencePlanner Package::make_sequence_planner(DeviceContext& device,

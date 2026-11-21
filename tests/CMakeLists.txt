@@ -189,6 +189,10 @@ if(NINFER_BUILD_INKLING2_MINI)
     SOURCES targets/inkling2_mini/test_engine_real.cpp
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_inkling2_mini_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_inkling2_mini_vision_real_test
+    SOURCES targets/inkling2_mini/test_vision_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_inkling2_mini_vision_real_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 if(NINFER_BUILD_QWEN3_8_27B)
   ninfer_add_test(ninfer_qwen3_8_27b_prefix_real_test

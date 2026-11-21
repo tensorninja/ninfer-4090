@@ -34,7 +34,8 @@ select or alter the artifact.
 
 Build with `-DNINFER_BUILD_INKLING2_MINI=ON` to serve `inkling-2-mini`. It supports text
 generation on Chat Completions, Responses, and Messages. It has no LoRA or decision adapters.
-Image requests, including token counts, return HTTP 400 `vision_disabled`.
+With `--vision` it also accepts still images, including in token-count requests. Without the
+flag, image requests return HTTP 400 `vision_disabled`. Inkling does not accept video.
 
 Vision is disabled by default: its weights, Vision scratch phase, and frozen request-transient
 buffer are not allocated, and media
@@ -252,6 +253,17 @@ Later entries carry only `index` and an argument fragment. See [Tool calls](#too
 announcement, argument conversion, and the finish reason of a call the output cut short.
 
 ### Multimodal request
+
+Inkling keeps the decoded resolution. It pads the right and bottom edges to multiples of 40
+pixels using the model's pad value, rather than replicating edge pixels. An image contributes
+one marker followed by `ceil(height / 40) * ceil(width / 40)` image tokens. Only the latter
+count toward `--vision-max-tokens`, summed across the request. Both generation and token
+counts reject images over that budget.
+
+For Inkling Chat Completions, `image_url.detail` values `low`, `high`, `auto` (the default),
+and `original` all use this native grid. Inkling has no low-resolution or tiled profile. To
+reduce token use, resize the image before sending it. The Qwen Decisions detail profiles below
+do not apply to Inkling; Responses still accepts only omitted or `auto` detail.
 
 Start the server with `--vision` before sending media:
 

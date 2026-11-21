@@ -8,6 +8,7 @@
 #include "targets/inkling2/impl/frontend/output_session.h"
 #include "targets/inkling2/impl/frontend/python_json.h"
 #include "targets/inkling2/impl/frontend/tokenizer.h"
+#include <ninfer/targets/inkling2/frontend.h>
 
 #include <nlohmann/json.hpp>
 
@@ -614,6 +615,36 @@ int main() {
     const fi::ChatTemplate chat_template =
         fi::ChatTemplate::resolve(read_file(root / "chat_template.jinja"), tokenizer);
     test_chat_template(chat_template);
+    // A single media-only turn, with transparent pixels spanning several checker tiles and a
+    // partial trailing cell. Re-encoding the same visible pixels must preserve identity.
+    using namespace ninfer::targets::inkling2;
+    FrontendResources resources{.chat_template_jinja = read_file(root / "chat_template.jinja")};
+    auto frontend = make_frontend(resources, tokenizer, {.vision = true, .vision_max_tokens = 2});
+    ninfer::PromptInput input;
+    input.messages.push_back({.role = "user", .parts = {{.kind = ninfer::MessagePartKind::Media}}});
+    auto& bytes = input.messages.front().parts.front().media.bytes;
+    // PNG for 41 x 1 transparent RGBA pixels.
+    bytes = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0,    0,    0,    0x0d, 0x49, 0x48,
+             0x44, 0x52, 0,    0,    0,    0x29, 0,    0,    0,    1,    8,    6,    0,    0,
+             0,    0x43, 0x9f, 0x87, 0xad, 0,    0,    0,    0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+             0x9c, 0x63, 0x60, 0x18, 2,    0,    0,    0,    0xa5, 0,    1,    0x4d, 0x31, 0xd8,
+             0xeb, 0,    0,    0,    0,    0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+    const auto transparent = frontend.prepare(input);
+    CHECK(frontend.prompt_capabilities().media_input);
+    CHECK(!make_frontend(resources, tokenizer).prompt_capabilities().media_input);
+    CHECK(transparent.media.size() == 1 && transparent.summary().has_media);
+    const auto first = transparent.media.at(0).first_pad;
+    CHECK(transparent.token_ids.at(first - 1) == 200005 &&
+          transparent.token_ids.at(first) == 200054 &&
+          transparent.token_ids.at(first + 1) == 200054 &&
+          transparent.token_ids.at(first + 2) != 200054);
+    CHECK(frontend.count_tokens(input) == transparent.token_ids.size());
+    const std::string ppm = "P6\n41 1\n255\n";
+    bytes.assign(ppm.begin(), ppm.end());
+    for (int x = 0; x < 41; ++x) { bytes.insert(bytes.end(), 3, x / 8 % 2 == 0 ? 204 : 153); }
+    CHECK(frontend.prepare(input).media == transparent.media);
+    --bytes.back();
+    CHECK(frontend.prepare(input).media != transparent.media);
     test_output_session(tokenizer, generation_json);
 
     if (g_failures != 0) {
