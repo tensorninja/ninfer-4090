@@ -3,7 +3,7 @@
 This reference defines the current `.ninfer` version-2 framing, embedded JSON object directory,
 payload geometry, registries, and boundary between the generic reader and a registered model
 binder. Numeric formats are defined in [`tensor-formats.md`](tensor-formats.md), physical layouts
-in [`storage-layouts.md`](storage-layouts.md), and exact object inventories in the two target
+in [`storage-layouts.md`](storage-layouts.md), and exact object inventories in the target
 artifact references.
 
 ## 1. Format overview
@@ -197,10 +197,10 @@ The version-2 registry contains:
 
 | Namespace | Registered identities | Authority |
 |---|---|---|
-| tensor numeric format | `BF16`, `FP32`, `I32`, `Q4G64_F16S`, `Q5G64_F16S`, `Q6G64_F16S`, `W8G32_F16S`, `NVFP4` | [`tensor-formats.md`](tensor-formats.md) |
-| `model_id` | `qwen3.8-27b`, `qwen3.6-35b-a3b` | respective [Qwen3.8-27B](qwen3.8-27b-artifact.md) or [Qwen3.6-35B-A3B](qwen3.6-35b-a3b-artifact.md) artifact reference |
-| `(model_id, weights_id)` | `qwen3.8-27b/groupwise-int`, `qwen3.8-27b/nvfp4`, `qwen3.6-35b-a3b/groupwise-int` | respective [Qwen3.8-27B](qwen3.8-27b-artifact.md) or [Qwen3.6-35B-A3B](qwen3.6-35b-a3b-artifact.md) artifact reference |
-| tensor layout | `contiguous-le-v1`, `row-split-k128-v1`, `blockscale-k16-m128x4-v1` | [`storage-layouts.md`](storage-layouts.md) |
+| tensor numeric format | `BF16`, `FP32`, `I32`, `Q4G64_F16S`, `Q5G64_F16S`, `Q6G64_F16S`, `W8G32_F16S`, `NVFP4`, `E2M1`, `E4M3FN`, `UE8M0` | [`tensor-formats.md`](tensor-formats.md) |
+| `model_id` | `qwen3.8-27b`, `qwen3.6-35b-a3b`, `inkling-2-mini` | target artifact references |
+| `(model_id, weights_id)` | `qwen3.8-27b/groupwise-int`, `qwen3.8-27b/nvfp4`, `qwen3.6-35b-a3b/groupwise-int`, `inkling-2-mini/native` | [27B](qwen3.8-27b-artifact.md), [35B-A3B](qwen3.6-35b-a3b-artifact.md), [Inkling 2 Mini](inkling-2-mini-artifact.md) |
+| tensor layout | `contiguous-le-v1`, `row-split-k128-v1`, `blockscale-k16-m128x4-v1`, `expert-plane-row-major-v1` | [`storage-layouts.md`](storage-layouts.md) |
 | resource encoding | `raw-bytes-v1` | [`storage-layouts.md`](storage-layouts.md) |
 
 There are no retired tombstones at this revision.

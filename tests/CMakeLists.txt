@@ -58,6 +58,10 @@ ninfer_add_test(ninfer_sha256_test
 ninfer_add_test(ninfer_artifact_reader_test
   SOURCES test_ninfer_artifact_reader.cpp
   LIBRARIES ninfer_artifact)
+ninfer_add_test(ninfer_inkling2_mini_artifact_test NEEDS_SOURCE_DIR
+  SOURCES targets/inkling2_mini/test_artifact.cpp
+  LIBRARIES ninfer_artifact)
+set_tests_properties(ninfer_inkling2_mini_artifact_test PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_add_test(ninfer_artifact_materialization_test
   SOURCES test_artifact_materialization.cpp
   LIBRARIES ninfer_artifact)
