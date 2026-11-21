@@ -1,8 +1,14 @@
 // Inkling 2 Mini decode throughput over the public Engine: B concurrent requests, each a chat
-// prompt of about P tokens of natural text (the repository's docs), decode G tokens with the
-// model's stop tokens disabled. The steady-state window is the span in which every request is
-// decoding (from the last first token to the first last token); the aggregate rate is the tokens
-// published inside it divided by its length. Continuation cache and prefix reuse are off.
+// prompt of about P tokens, decode G tokens with the model's stop tokens disabled. The prompt is a
+// document of the repository's docs to continue (`docs`), a slice of its sources to continue
+// (`code`) or a docs excerpt with a question to reason about (`chat`). The steady-state window is
+// the span in which every request is decoding (from the last first token to the first last
+// token); the aggregate rate is the tokens published inside it divided by its length. That counts
+// one token per publish, so it is reported only without a drafter. With `--dspark K` every round
+// verifies K DSpark proposals and publishes up to K + 1 tokens; the report gives each request's
+// decode rate (its tokens over the summed duration of the rounds it took part in, the aggregate is
+// their sum), the mean tokens per round and the decode time per round. Continuation cache and
+// prefix reuse are off.
 
 #include "ninfer/engine.h"
 
@@ -34,6 +40,9 @@ struct Options {
     bool graph                = true;
     bool greedy               = false;
     bool prefix_reuse         = false;
+    std::uint32_t dspark      = 0;
+    std::string prompt        = "docs";
+    std::filesystem::path dump;
 };
 
 ninfer::KvCacheStorage parse_kv(const std::string& name) {
@@ -71,13 +80,23 @@ Options parse(int argc, char** argv) {
             options.greedy = true;
         } else if (arg == "--prefix-reuse") {
             options.prefix_reuse = true;
+        } else if (arg == "--dspark") {
+            options.dspark = static_cast<std::uint32_t>(std::stoul(value()));
+        } else if (arg == "--prompt") {
+            options.prompt = value();
+        } else if (arg == "--dump") {
+            options.dump = value();
         } else {
             throw std::invalid_argument(
                 "usage: " + std::string(argv[0]) +
                 " --weights <inkling2_mini.ninfer> [-b B] [-p prompt_tokens] [-n gen_tokens]"
                 " [--prefill-chunk N] [--kv-dtype bf16|int8|rk8v4|rk4v4|rk2v4-e8]"
-                " [--no-cuda-graph] [--greedy] [--prefix-reuse]");
+                " [--no-cuda-graph] [--greedy] [--prefix-reuse] [--dspark K]"
+                " [--prompt docs|code|chat] [--dump token_file]");
         }
+    }
+    if (options.prompt != "docs" && options.prompt != "code" && options.prompt != "chat") {
+        throw std::invalid_argument("unknown --prompt " + options.prompt);
     }
     if (options.weights.empty() || options.batch == 0 || options.gen < 2) {
         throw std::invalid_argument(
@@ -86,12 +105,16 @@ Options parse(int argc, char** argv) {
     return options;
 }
 
-std::string corpus() {
+// The concatenated docs (`*.md` under docs/) or sources (`*.h` and `*.cpp` under src/).
+std::string corpus(bool code) {
     std::string text;
     std::vector<std::filesystem::path> files;
-    for (const auto& entry :
-         std::filesystem::recursive_directory_iterator(std::string(NINFER_SOURCE_DIR) + "/docs")) {
-        if (entry.path().extension() == ".md") { files.push_back(entry.path()); }
+    const std::string root = std::string(NINFER_SOURCE_DIR) + (code ? "/src" : "/docs");
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+        const auto extension = entry.path().extension();
+        if (code ? extension == ".h" || extension == ".cpp" : extension == ".md") {
+            files.push_back(entry.path());
+        }
     }
     std::sort(files.begin(), files.end());
     for (const auto& file : files) {
@@ -115,15 +138,20 @@ std::size_t boundary(const std::string& text, std::size_t index) {
 
 // The longest corpus slice starting at `offset` whose prompt has at most `target` tokens.
 ninfer::PromptInput prompt_for(const ninfer::Engine& engine, const std::string& text,
-                               std::size_t offset, std::uint32_t target) {
+                               std::size_t offset, std::uint32_t target, const std::string& kind) {
+    const std::string request =
+        kind == "chat"   ? "\n\nThink it through step by step: which three design decisions in "
+                           "this text matter most for performance, and what would break if each "
+                           "were reversed?"
+        : kind == "code" ? "\n\nContinue this file."
+                         : "\n\nContinue this document.";
     offset          = boundary(text, offset);
     const auto make = [&](std::size_t chars) {
         chars = boundary(text, offset + chars) - offset;
         ninfer::PromptInput input;
         ninfer::ChatMessage message;
         message.role = "user";
-        message.parts.push_back(ninfer::MessagePart{.text = text.substr(offset, chars) +
-                                                            "\n\nContinue this document."});
+        message.parts.push_back(ninfer::MessagePart{.text = text.substr(offset, chars) + request});
         input.messages.push_back(std::move(message));
         return input;
     };
@@ -166,15 +194,19 @@ int main(int argc, char** argv) {
                                                       ? ninfer::ContinuationCacheTiers::L1
                                                       : ninfer::ContinuationCacheTiers::Off;
         engine_options.max_pending_requests     = std::max(16U, options.batch);
+        if (options.dspark != 0) {
+            engine_options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
+            engine_options.speculative.draft_tokens = options.dspark;
+        }
         ninfer::Engine engine(engine_options);
 
-        const std::string text = corpus();
+        const std::string text = corpus(options.prompt == "code");
         std::vector<ninfer::GenerationHandle> handles;
         std::vector<std::uint32_t> prompt_tokens;
         for (std::uint32_t row = 0; row < options.batch; ++row) {
             const std::size_t offset = (text.size() / (options.batch + 1)) * row;
             ninfer::PreparedPrompt prompt =
-                engine.prepare(prompt_for(engine, text, offset, options.context));
+                engine.prepare(prompt_for(engine, text, offset, options.context, options.prompt));
             prompt_tokens.push_back(prompt.summary().prompt_tokens);
             ninfer::RequestOptions request;
             request.execution.requested_output_tokens = options.gen;
@@ -214,18 +246,56 @@ int main(int argc, char** argv) {
         for (std::size_t row = 0; row < prompt_tokens.size(); ++row) {
             std::printf("%s%u", row == 0 ? "" : ",", prompt_tokens[row]);
         }
-        std::printf(" gen=%u graph=%d greedy=%d prefix_reuse=%d\n", options.gen,
-                    options.graph ? 1 : 0, options.greedy ? 1 : 0, options.prefix_reuse ? 1 : 0);
-        std::printf("steady window %.3f s, %zu tokens: aggregate %.2f tok/s, per request %.2f "
-                    "tok/s (%.3f ms/round)\n",
-                    window, tokens, tokens / window, tokens / window / options.batch,
-                    1000.0 * window * options.batch / static_cast<double>(tokens));
+        std::printf(" gen=%u graph=%d greedy=%d prefix_reuse=%d prompt=%s dspark=%u\n", options.gen,
+                    options.graph ? 1 : 0, options.greedy ? 1 : 0, options.prefix_reuse ? 1 : 0,
+                    options.prompt.c_str(), options.dspark);
+        if (options.dspark == 0) {
+            std::printf("steady window %.3f s, %zu tokens: aggregate %.2f tok/s, per request %.2f "
+                        "tok/s (%.3f ms/token)\n",
+                        window, tokens, tokens / window, tokens / window / options.batch,
+                        1000.0 * window * options.batch / static_cast<double>(tokens));
+        }
+        double decode_rate = 0.0;
+        for (const auto& result : results) {
+            decode_rate += static_cast<double>(result.generated_token_ids.size() - 1) /
+                           result.timings.decode_seconds;
+        }
+        std::printf("decode aggregate %.2f tok/s, per request %.2f tok/s\n", decode_rate,
+                    decode_rate / options.batch);
         for (std::uint32_t row = 0; row < options.batch; ++row) {
             const auto& result = results[row];
             std::printf("request %u: generated %zu, decode %.3f s (%.2f tok/s), prefill %.3f s\n",
                         row, result.generated_token_ids.size(), result.timings.decode_seconds,
                         (result.generated_token_ids.size() - 1) / result.timings.decode_seconds,
                         result.timings.prefill_seconds);
+            const ninfer::SpeculativeStats& spec = result.speculative;
+            if (!spec.enabled) { continue; }
+            // Each request's decode time is the sum of the rounds it took part in.
+            const std::uint64_t rounds = spec.rounds + spec.fallback_steps;
+            std::printf("  dspark: %llu rounds (+%llu ordinary), %.3f tokens/round, accepted "
+                        "%llu of %llu drafts, %.3f ms/round, per position",
+                        static_cast<unsigned long long>(spec.rounds),
+                        static_cast<unsigned long long>(spec.fallback_steps),
+                        static_cast<double>(spec.accepted_tokens + spec.rounds) /
+                            static_cast<double>(std::max<std::uint64_t>(spec.rounds, 1)),
+                        static_cast<unsigned long long>(spec.accepted_tokens),
+                        static_cast<unsigned long long>(spec.drafted_tokens),
+                        1000.0 * result.timings.decode_seconds /
+                            static_cast<double>(std::max<std::uint64_t>(rounds, 1)));
+            for (const std::uint64_t count : spec.accepted_per_position) {
+                std::printf(" %.3f",
+                            static_cast<double>(count) /
+                                static_cast<double>(std::max<std::uint64_t>(spec.rounds, 1)));
+            }
+            std::printf("\n");
+        }
+        if (!options.dump.empty()) {
+            std::ofstream out(options.dump);
+            for (const auto& result : results) {
+                for (const ninfer::TokenId id : result.generated_token_ids) { out << id << ' '; }
+                out << '\n';
+            }
+            if (!out) { throw std::runtime_error("could not write " + options.dump.string()); }
         }
         std::printf("cuda graph observed %.1f MiB of %.1f MiB allowance\n",
                     memory.cuda_graph_observed_bytes / 1048576.0,

@@ -164,10 +164,10 @@ void run(bool nv, bool bench, const std::string& fixture) {
     if (!bench)
         for (int i = 0; i < (real ? 1 : 16); i++) ref.push_back(oracle(up, down, p, i));
     double peak = 0, norm = 0;
-    for (int t :
-         (real    ? std::vector<int>{1}
-          : bench ? std::vector<int>{1, 8, 4096}
-                  : std::vector<int>{1, 2, 3, 7, 8, 9, 17, 64, 127, 128, 129, 257, 1024, 1025})) {
+    for (int t : (real    ? std::vector<int>{1}
+                  : bench ? std::vector<int>{1, 8, 4096}
+                          : std::vector<int>{1, 2, 3, 7, 8, 9, 17, 24, 25, 64, 127, 128, 129, 257,
+                                             1024, 1025})) {
         std::vector<uint16_t> x(t * H);
         std::vector<int> ids(t * 8);
         std::vector<float> gammas(t * 8);

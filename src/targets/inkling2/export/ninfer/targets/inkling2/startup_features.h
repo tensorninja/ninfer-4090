@@ -11,7 +11,9 @@ namespace ninfer::targets::inkling2 {
 struct StartupFeatures {
     bool vision = false;
     bool dspark = false;
-    std::uint32_t vision_max_tokens = 8192;
+    // Proposals per DSpark round, K in [1,7]; the verify span is K+1 columns. Zero without DSpark.
+    std::uint32_t dspark_draft_tokens = 0;
+    std::uint32_t vision_max_tokens   = 8192;
 
     bool operator==(const StartupFeatures&) const = default;
 };
@@ -42,9 +44,11 @@ inline constexpr std::uint32_t kMaximumDSparkDraftTokens = 7;
     if (options.enable_vision && options.vision_max_tokens == 0) {
         throw std::invalid_argument("Inkling2 vision_max_tokens must be positive");
     }
-    return StartupFeatures{.vision            = options.enable_vision,
-                           .dspark            = speculative.backend == SpeculativeBackend::DSpark,
-                           .vision_max_tokens = options.vision_max_tokens};
+    const bool dspark = speculative.backend == SpeculativeBackend::DSpark;
+    return StartupFeatures{.vision              = options.enable_vision,
+                           .dspark              = dspark,
+                           .dspark_draft_tokens = dspark ? speculative.draft_tokens : 0U,
+                           .vision_max_tokens   = options.vision_max_tokens};
 }
 
 } // namespace ninfer::targets::inkling2

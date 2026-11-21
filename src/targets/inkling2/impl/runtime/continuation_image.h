@@ -7,12 +7,14 @@
 //
 // An image at frontier F holds the global-visit KV [0, F) in logical page order, the lane state
 // at F and, when the retained lane holds a turn checkpoint at C <= F, the lane state at C. The KV
-// below C is a prefix of the KV below F, so the checkpoint needs only its lane state.
+// below C is a prefix of the KV below F, so the checkpoint needs only its lane state. With DSpark
+// the global KV carries the global draft layer's context K and V as two more BF16 planes.
 //
-// Lane state at frontier F: for every sliding visit, K then V as BF16 [head_dim, n, kv_heads]
-// holding absolute positions [F - n, F) in order, n = min(F, sliding_window); then every visit's
-// four conv streams (K, V, attention, MoE) as BF16 [channels, kernel - 1] of the committed slot.
-// The ring rows are stored by absolute position, so an image restores into any lane.
+// Lane state at frontier F: for every sliding visit, then (with DSpark) for draft layers 0 and 2,
+// K then V as BF16 [head_dim, n, kv_heads] holding absolute positions [F - n, F) in order,
+// n = min(F, sliding_window); then every visit's four conv streams (K, V, attention, MoE) as BF16
+// [channels, kernel - 1] of the committed slot. The ring rows are stored by absolute position, so
+// an image restores into any lane. The compatibility key's DSpark flag separates the two layouts.
 
 #include "artifact/sha256.h"
 #include "core/paged_kv_cache.h"
@@ -56,7 +58,7 @@ struct DecodedContinuation {
 namespace ninfer::targets::inkling2::detail::image {
 
 // ContinuationImage::format_version of every Inkling2 image.
-inline constexpr std::uint32_t kImageVersion = 2;
+inline constexpr std::uint32_t kImageVersion = 3;
 
 // Message-boundary aliases older than this many are not looked up: each costs a prefix hash and
 // a cache probe, and a conversation's reusable state sits at its recent turns.

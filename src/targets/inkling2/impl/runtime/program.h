@@ -14,6 +14,7 @@
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
 #include "core/pinned_transfer.h"
+#include "runtime/generation/row_commit.h"
 #include "ninfer/ops/block_attention_residual.h"
 #include "ninfer/ops/embedding_rmsnorm.h"
 #include "ninfer/ops/linear.h"
@@ -21,8 +22,11 @@
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/short_conv.h"
+#include "ninfer/ops/scatter.h"
 #include "ninfer/ops/softcap.h"
+#include "ninfer/ops/speculative_round.h"
 #include "targets/inkling2/impl/runtime/continuation_image.h"
+#include "targets/inkling2/impl/runtime/dspark.h"
 #include "targets/inkling2/impl/runtime/layout.h"
 
 #include <cuda_runtime.h>
@@ -153,6 +157,7 @@ enum class PendingKind : std::uint8_t {
     None,
     Begin,
     Ordinary,
+    Speculative,
 };
 
 // The decode schedule's weight prefetches, one side stream each.
@@ -186,9 +191,16 @@ struct LaneState {
     std::vector<ImageIdentity> media;
     bool retained = false;
     TurnCheckpoint checkpoint;
+    // The committed conv slot among the lane's slots. A DSpark round snapshots every verify column
+    // into the lane's other slots and commits by selecting one.
+    std::uint32_t conv_slot = 0;
 
     PendingKind pending        = PendingKind::None;
     std::uint32_t pending_base = 0;
+    // A pending DSpark round: its licensed tokens and the slot of its first column's snapshot.
+    std::uint32_t pending_produced = 0;
+    std::uint32_t pending_snapshot = 0;
+    SpeculativeStats speculative;
     ops::SamplingConfig sampling;
     GenerationTimings timings;
     std::uint32_t kv_page_ceiling = 0;
@@ -268,7 +280,15 @@ struct SpanControl {
     Tensor tokens;     // I32 [W*B]
     Tensor positions;  // I32 [W,B]
     Tensor selectors;  // I32 [B]: lane = ring lane = block-table row
-    Tensor conv_slots; // I32 [B]
+    Tensor conv_slots; // I32 [B]: each row's initial conv slot
+    Tensor conv_bases; // I32 [B]: the slot of each row's first column snapshot
+    // DSpark: the columns whose draft context each row commits (`ring_counts` of them from
+    // `ring_first` on in the sliding draft layers) and, for W > 1, the column whose feature it
+    // keeps.
+    Tensor draft_counts;
+    Tensor ring_counts;
+    std::int32_t ring_first = 0;
+    Tensor feature_columns;
     std::int32_t max_visible   = 1;
     std::int32_t readout_first = 0;
     std::int32_t readout       = 1;
@@ -286,6 +306,9 @@ public:
     virtual ~SpanObserver()                                          = default;
     virtual void visit_output(int visit, const Tensor& partial)      = 0;
     virtual void readout(const Tensor& hidden, const Tensor& logits) = 0;
+
+    // A DSpark round's proposals: drafts I32 [B,K] and their BF16 logits [vocab_rows,B,K].
+    virtual void draft(const Tensor& /*drafts*/, const Tensor& /*logits*/) {}
 };
 
 template <class Variant>
@@ -299,8 +322,18 @@ public:
     using Clock        = std::chrono::steady_clock;
     using BasePlan     = RequestBasePlan<Variant>;
     using Plan         = RequestPlan<Variant>;
+    using Drafter      = DSpark<Variant>;
 
     static constexpr float kEps = Text::rms_epsilon;
+    // Egress: a round's licensed tokens [W,B], then its per-row counts [B].
+    static constexpr std::size_t kEgressCounts = kMaximumConcurrency * kDSparkBlock;
+
+    static_assert(Variant::DSparkConfig::block_size == static_cast<int>(kDSparkBlock) &&
+                      Variant::DSparkConfig::markov_rank == kDSparkMarkovRank &&
+                      Variant::DSparkConfig::kv_heads == Text::kv_heads &&
+                      Variant::DSparkConfig::head_dim == Text::head_dim &&
+                      kDSparkBlock <= Text::verify_columns,
+                  "the DSpark state shares the family's KV geometry and verify slack");
 
     ProgramImpl(const Model& model_in, const SequencePlanImpl<Variant>& plan,
                 DeviceContext& device_in, std::string_view model_id_in,
@@ -311,9 +344,10 @@ public:
           max_concurrency(plan.inputs.max_concurrency), prefill_chunk(plan.inputs.prefill_chunk),
           codec(plan.inputs.codec), layout(plan_persistent<Text>(plan.inputs, plan.page_groups)),
           persistent(layout.bytes), workspace(plan.workspace_bytes),
-          graph_allowance_bytes(plan.graph_allowance_bytes), ingress_host(sizeof(DecodeIngress)),
-          prefill_host(layout.prefill_io.region.bytes),
-          egress_host(sizeof(std::int32_t) * kMaximumConcurrency) {
+          graph_allowance_bytes(plan.graph_allowance_bytes),
+          draft_tokens(plan.inputs.features.dspark_draft_tokens),
+          ingress_host(sizeof(DecodeIngress)), prefill_host(layout.prefill_io.region.bytes),
+          egress_host(sizeof(std::int32_t) * (kEgressCounts + kMaximumConcurrency)) {
         const DeviceSpan backing = persistent.alloc_bytes(layout.bytes, 256);
         rings.emplace(backing, layout.rings);
         pool.emplace(backing, layout.pool);
@@ -326,6 +360,7 @@ public:
         if (inputs.features.vision) { image_rows = layout.image_rows.bind(backing); }
         ingress_device = layout.decode_ingress.bind(backing);
         CUDA_CHECK(cudaMemsetAsync(backing.data, 0, backing.bytes, device.stream));
+        if (inputs.features.dspark) { bind_dspark(backing); }
         ingress  = static_cast<DecodeIngress*>(ingress_host.data());
         *ingress = DecodeIngress{};
         egress   = static_cast<std::int32_t*>(egress_host.data());
@@ -403,9 +438,13 @@ public:
         const std::uint32_t full_output      = base->summary.effective_output_tokens == 0
                                                    ? 0U
                                                    : base->summary.effective_output_tokens - 1U;
-        base->kv_page_entitlement            = pages_for_tokens(
-            base->summary.prompt_tokens + std::min(full_output, kDecodeReservationWindow));
-        base->kv_page_ceiling   = pages_for_tokens(base->summary.prompt_tokens + full_output);
+        // A DSpark round writes up to `draft_tokens` positions past the committed frontier.
+        const auto reach = [&](std::uint32_t output) {
+            return pages_for_tokens(
+                std::min(capacity, base->summary.prompt_tokens + output + draft_tokens));
+        };
+        base->kv_page_entitlement = reach(std::min(full_output, kDecodeReservationWindow));
+        base->kv_page_ceiling     = reach(full_output);
         base->summary.admission = runtime::AdmissionResources{
             .active_lanes = 1, .main_kv_pages = base->kv_page_entitlement, .backend_kv_pages = 0};
         base->summary.service_work_quanta =
@@ -528,6 +567,7 @@ public:
                 state.checkpoint = {};
                 state.kv.emplace(pool->reserve(plan.kv_page_entitlement));
                 state.kv->bind_row(static_cast<std::int32_t>(lane), device.stream);
+                state.conv_slot = 0;
                 reset_conv(lane);
             } else {
                 const bool append = plan.reuse == PrefixReusePath::AppendAtFrontier;
@@ -555,6 +595,7 @@ public:
             state.execution_frontier = 0;
             state.ledger_frontier    = 0;
             state.timings            = {};
+            state.speculative        = initial_speculative_stats();
             state.kv_page_ceiling    = plan.kv_page_ceiling;
             state.pending            = PendingKind::None;
             state.prompt_tokens      = prompt_tokens;
@@ -633,42 +674,95 @@ public:
             max_visible =
                 std::max(max_visible, static_cast<std::int32_t>(state.execution_frontier) + 1);
         }
-        const auto start = Clock::now();
+        // A DSpark round verifies `draft_tokens` proposals in a span one wider; a batch with a row
+        // too close to the context end runs an ordinary round instead.
+        const std::int32_t width =
+            dspark && static_cast<std::uint32_t>(max_visible) - 1U + draft_tokens + 1U <= capacity
+                ? static_cast<std::int32_t>(draft_tokens) + 1
+                : 1;
+        const bool speculative = width > 1;
+        const auto start       = Clock::now();
         try {
             for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
                 const std::uint32_t lane = batch_lanes[row];
                 LaneState& state         = lanes[lane];
                 const auto frontier      = static_cast<std::int32_t>(state.execution_frontier);
+                stage_dspark_row(row, rows, lane, frontier, width);
                 ingress->tokens[row]     = state.ledger.back();
                 ingress->positions[row]  = frontier;
                 ingress->selectors[row]  = static_cast<std::int32_t>(lane);
                 ingress->conv_slots[row] = committed_conv_slot(lane);
                 ingress->logical_positions[row] = frontier + 1;
                 ingress->sampling[row]          = state.sampling;
-                state.kv->materialize_tokens(state.execution_frontier + 1, device.stream);
-                order_decode_after_checkpoint(state, lane);
+                state.kv->materialize_tokens(
+                    state.execution_frontier + static_cast<std::uint32_t>(width), device.stream);
+                order_decode_after_checkpoint(state, lane, width);
             }
             CUDA_CHECK(cudaMemcpyAsync(ingress_device.data, ingress, sizeof(DecodeIngress),
                                        cudaMemcpyHostToDevice, device.stream));
+            // The last position a row's span writes bounds the graph's attention envelope.
+            const auto reach = static_cast<std::uint32_t>(max_visible - 1 + width - 1);
             if (inputs.use_cuda_graph) {
-                launch_decode_graph(rows, static_cast<std::uint32_t>(max_visible - 1));
+                launch_graph(speculative ? speculative_graphs : decode_graphs, rows, reach);
+            } else if (speculative) {
+                run_speculative_round(rows, static_cast<std::int32_t>(reach) + 1);
             } else {
                 run_span_and_sample(decode_span(rows, max_visible));
             }
             device.synchronize();
             const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
             for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
-                LaneState& state    = lanes[batch_lanes[row]];
-                const TokenId token = egress[row];
-                validate_token(token);
+                LaneState& state   = lanes[batch_lanes[row]];
                 state.pending_base = state.execution_frontier;
-                state.ledger.push_back(token);
-                state.pending   = PendingKind::Ordinary;
-                state.lifecycle = Lifecycle::Pending;
+                state.lifecycle    = Lifecycle::Pending;
                 state.timings.decode_seconds += seconds;
+                if (!speculative) {
+                    const TokenId token = egress[row];
+                    validate_token(token);
+                    state.ledger.push_back(token);
+                    state.pending = PendingKind::Ordinary;
+                    if (dspark) { state.speculative.fallback_steps += 1; }
+                    continue;
+                }
+                const std::int32_t count = egress[kEgressCounts + row];
+                if (count < 1 || count > width) {
+                    throw RoundFault("DSpark round licensed " + std::to_string(count) +
+                                     " tokens for a verify span of " + std::to_string(width));
+                }
+                // A round verifies its whole span; the row produces no more than its budget.
+                const auto verified = static_cast<std::uint32_t>(count);
+                const std::uint32_t produced =
+                    std::min(verified, budgets[row].generated_tokens_remaining);
+                for (std::uint32_t column = 0; column < produced; ++column) {
+                    const TokenId token = egress[row * static_cast<std::size_t>(width) + column];
+                    validate_token(token);
+                    state.ledger.push_back(token);
+                }
+                state.pending           = PendingKind::Speculative;
+                state.pending_produced  = produced;
+                state.pending_snapshot  = snapshot_index(state.conv_slot);
+                SpeculativeStats& stats = state.speculative;
+                stats.rounds += 1;
+                stats.drafted_tokens += draft_tokens;
+                stats.accepted_tokens += verified - 1U;
+                for (std::uint32_t i = 0; i + 1U < verified; ++i) {
+                    stats.accepted_per_position[i] += 1;
+                }
+            }
+            if (!speculative) {
+                return runtime::BatchedGeneratedRound{
+                    .tokens = std::span<const TokenId>(egress, batch_lanes.size())};
+            }
+            for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
+                egress[kEgressCounts + row] =
+                    static_cast<std::int32_t>(lanes[batch_lanes[row]].pending_produced);
             }
             return runtime::BatchedGeneratedRound{
-                .tokens = std::span<const TokenId>(egress, batch_lanes.size())};
+                .tokens = std::span<const TokenId>(egress, static_cast<std::size_t>(width) *
+                                                               batch_lanes.size()),
+                .row_counts =
+                    std::span<const std::int32_t>(egress + kEgressCounts, batch_lanes.size()),
+                .row_stride = static_cast<std::uint32_t>(width)};
         } catch (...) {
             try {
                 device.synchronize();
@@ -692,18 +786,31 @@ public:
         for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
             const std::uint32_t lane = batch_lanes[row];
             require_lane(lane);
-            if (lanes[lane].lifecycle != Lifecycle::Pending ||
-                lanes[lane].pending != PendingKind::Ordinary) {
+            LaneState& state = lanes[lane];
+            if (state.lifecycle != Lifecycle::Pending ||
+                (state.pending != PendingKind::Ordinary &&
+                 state.pending != PendingKind::Speculative)) {
                 throw std::logic_error("pending batch no longer matches Program state");
             }
             if (cancelled[row] != 0) {
                 clear_lane(lane);
                 continue;
             }
-            if (accepted[row] != 1) {
-                throw std::logic_error("a non-speculative round commits its single token");
+            if (state.pending == PendingKind::Ordinary) {
+                if (accepted[row] != 1) {
+                    throw std::logic_error("a non-speculative round commits its single token");
+                }
+                resolve_pending(lane, terminal[row] != 0);
+                continue;
             }
-            resolve_pending(lane, terminal[row] != 0);
+            // Only a terminal row may keep a strict prefix: the drafter's feature and context
+            // describe the whole licensed run.
+            if (!runtime::row_commit_is_licensed(false, accepted[row], state.pending_produced,
+                                                 terminal[row] != 0)) {
+                throw RoundFault("DSpark row committed " + std::to_string(accepted[row]) + " of " +
+                                 std::to_string(state.pending_produced) + " licensed tokens");
+            }
+            resolve_speculative(lane, accepted[row], terminal[row] != 0);
         }
     }
 
@@ -725,7 +832,7 @@ public:
         LaneState& state = lanes[lane];
         if (!state.kv || !state.kv->valid()) { return false; }
         const auto required_tokens   = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            capacity, static_cast<std::uint64_t>(state.execution_frontier) + 1ULL));
+            capacity, static_cast<std::uint64_t>(state.execution_frontier) + 1ULL + draft_tokens));
         const std::uint32_t required = pages_for_tokens(required_tokens);
         const std::uint32_t current  = state.kv->page_entitlement();
         if (required <= current) { return true; }
@@ -996,8 +1103,8 @@ public:
         return lane < max_concurrency ? lanes[lane].timings : GenerationTimings{};
     }
 
-    [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t) const noexcept {
-        return {};
+    [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t lane) const {
+        return lane < max_concurrency ? lanes[lane].speculative : SpeculativeStats{};
     }
 
     [[nodiscard]] MemorySummary memory_summary() const noexcept {
@@ -1047,8 +1154,11 @@ public:
     DeviceArena persistent;
     WorkspaceArena workspace;
     const std::size_t graph_allowance_bytes;
+    // DSpark proposals per round (zero without the drafter); its verify span is one wider.
+    const std::uint32_t draft_tokens;
     std::optional<CyclicKVCache> rings;
     std::optional<PagedKVPool> pool;
+    std::optional<DSparkState> dspark;
     std::array<Tensor, PersistentLayout<Text>::kConvTensors> conv{};
     Tensor token_counts;
     Tensor blend_sync; // zeroed with the persistent region; every blend leaves it zero
@@ -1064,8 +1174,9 @@ public:
 
     std::array<LaneState, kMaximumConcurrency> lanes{};
 
-    // Decode graphs by batch size (index B-1), captured at construction.
+    // Decode and DSpark-round graphs by batch size (index B-1), captured at construction.
     std::array<DecodeGraphFamily, kMaximumConcurrency> decode_graphs{};
+    std::array<DecodeGraphFamily, kMaximumConcurrency> speculative_graphs{};
     std::size_t graph_observed_bytes = 0;
 
     SpanObserver* observer = nullptr;
@@ -1099,8 +1210,24 @@ private:
                state.lifecycle == Lifecycle::Pending;
     }
 
-    [[nodiscard]] static std::int32_t committed_conv_slot(std::uint32_t lane) noexcept {
-        return static_cast<std::int32_t>(lane * Geometry::conv_slots);
+    [[nodiscard]] std::int32_t committed_conv_slot(std::uint32_t lane) const noexcept {
+        return static_cast<std::int32_t>(lane * Geometry::conv_slots + lanes[lane].conv_slot);
+    }
+
+    // The lane-relative slot of a DSpark round's first column snapshot: the verify columns take
+    // `verify_columns` consecutive slots that leave the committed one to their own column (the
+    // snapshot form reads a row's initial state before any of its writes).
+    [[nodiscard]] static std::uint32_t snapshot_index(std::uint32_t committed) noexcept {
+        return committed == 0 ? 1U : 0U;
+    }
+
+    [[nodiscard]] SpeculativeStats initial_speculative_stats() const {
+        if (!dspark) { return {}; }
+        return SpeculativeStats{.backend      = SpeculativeBackend::DSpark,
+                                .enabled      = true,
+                                .draft_window = draft_tokens,
+                                .accepted_per_position =
+                                    std::vector<std::uint64_t>(draft_tokens, 0)};
     }
 
     [[nodiscard]] std::uint64_t service_work(const runtime::RequestPlanSummary& summary,
@@ -1213,9 +1340,11 @@ private:
         return std::min(frontier, static_cast<std::uint32_t>(Text::sliding_window));
     }
 
-    [[nodiscard]] static std::size_t lane_state_bytes(std::uint32_t frontier) noexcept {
-        return static_cast<std::size_t>(kSlidingVisits<Text>) * 2U * lane_rows(frontier) *
-                   Geometry::kv_row_bytes +
+    // The ring rows of every ring layer (sliding visits, then the sliding draft layers) and the
+    // committed conv slot.
+    [[nodiscard]] std::size_t lane_state_bytes(std::uint32_t frontier) const noexcept {
+        return static_cast<std::size_t>(ring_layers<Text>(inputs.features)) * 2U *
+                   lane_rows(frontier) * Geometry::kv_row_bytes +
                Geometry::conv_slot_bytes;
     }
 
@@ -1336,15 +1465,17 @@ private:
         }
     }
 
-    // A decode round rewrites the conv state at once and, from `frontier + verify_columns` on, a
-    // ring row the checkpoint holds.
-    void order_decode_after_checkpoint(LaneState& state, std::uint32_t lane) {
+    // A decode round of `width` columns rewrites the conv state at once and, from
+    // `frontier + verify_columns + 1 - width` on, a ring row the checkpoint holds.
+    void order_decode_after_checkpoint(LaneState& state, std::uint32_t lane,
+                                       std::int32_t width = 1) {
         TurnCheckpoint& checkpoint = state.checkpoint;
         if (checkpoint.conv_pending) {
             CUDA_CHECK(cudaStreamWaitEvent(device.stream, events[lane].checkpoint_conv.get(), 0));
             checkpoint.conv_pending = false;
         }
-        constexpr std::uint32_t slack = Geometry::ring_rows - Text::sliding_window;
+        const std::uint32_t slack =
+            Geometry::ring_rows - Text::sliding_window + 1U - static_cast<std::uint32_t>(width);
         if (checkpoint.ring_pending && state.execution_frontier >= checkpoint.frontier + slack) {
             CUDA_CHECK(cudaStreamWaitEvent(device.stream, events[lane].checkpoint_ring.get(), 0));
             checkpoint.ring_pending = false;
@@ -1472,8 +1603,8 @@ private:
         return 0;
     }
 
-    [[nodiscard]] static cache::Bytes lane_segment(const cache::ContinuationImage& candidate,
-                                                   std::string_view name, std::uint32_t frontier) {
+    [[nodiscard]] cache::Bytes lane_segment(const cache::ContinuationImage& candidate,
+                                            std::string_view name, std::uint32_t frontier) const {
         const auto found = candidate.segments.find(std::string(name));
         if (found == candidate.segments.end() ||
             found->second.size() != lane_state_bytes(frontier)) {
@@ -1492,6 +1623,7 @@ private:
         state.kv.emplace(pool->reserve(pages));
         import_paged_kv_logical(*state.kv, decoded.global_kv, continuation_transfer, device.stream);
         state.kv->bind_row(static_cast<std::int32_t>(lane), device.stream);
+        state.conv_slot = 0;
         bytes_to_lane(lane, facts.frontier, decoded.lane, continuation_transfer, device.stream);
         device.synchronize();
         if (facts.boundary) {
@@ -1534,6 +1666,24 @@ private:
         state.lifecycle = Lifecycle::Active;
     }
 
+    // Commits the first `committed` columns of a DSpark round: their tokens execute, the last
+    // committed token becomes the next anchor and the lane selects that column's conv snapshot.
+    // Ring rows, global KV and draft context past the new frontier are dead until rewritten.
+    void resolve_speculative(std::uint32_t lane, std::uint32_t committed, bool terminal) {
+        LaneState& state         = lanes[lane];
+        state.execution_frontier = state.pending_base + committed;
+        state.ledger_frontier    = state.execution_frontier + 1U;
+        state.ledger.resize(state.ledger_frontier);
+        state.conv_slot = state.pending_snapshot + committed - 1U;
+        state.pending   = PendingKind::None;
+        if (terminal) {
+            complete_lane(lane);
+            return;
+        }
+        state.kv->trim_tokens(state.execution_frontier);
+        state.lifecycle = Lifecycle::Active;
+    }
+
     [[nodiscard]] runtime::PrefillStepResult advance_prefill(std::uint32_t lane) {
         LaneState& state          = lanes[lane];
         const auto started        = Clock::now();
@@ -1561,7 +1711,12 @@ private:
             host[column]                 = ids[begin + static_cast<std::uint32_t>(column)];
             host[prefill_chunk + column] = static_cast<std::int32_t>(begin) + column;
         }
-        host[2 * prefill_chunk] = static_cast<std::int32_t>(lane);
+        // The selector, then the drafter's counts and feature column (see SpanControl).
+        const std::int32_t ring_first = std::max(0, width - Text::sliding_window);
+        host[2 * prefill_chunk]       = static_cast<std::int32_t>(lane);
+        host[2 * prefill_chunk + 1]   = width;
+        host[2 * prefill_chunk + 2]   = width - ring_first;
+        host[2 * prefill_chunk + 3]   = width - 1;
         CUDA_CHECK(cudaMemcpyAsync(prefill_io.data, host, prefill_io.bytes(),
                                    cudaMemcpyHostToDevice, device.stream));
         if (last) {
@@ -1586,6 +1741,10 @@ private:
         span.tokens            = Tensor(io, DType::I32, {width});
         span.positions         = Tensor(io + base, DType::I32, {width, 1});
         span.selectors         = Tensor(io + 2 * base, DType::I32, {1});
+        span.draft_counts      = Tensor(io + 2 * base + 1, DType::I32, {1});
+        span.ring_counts       = Tensor(io + 2 * base + 2, DType::I32, {1});
+        span.ring_first        = ring_first;
+        span.feature_columns   = Tensor(io + 2 * base + 3, DType::I32, {1});
         span.max_visible       = static_cast<std::int32_t>(end);
         span.readout_first     = width - 1;
         span.readout           = 1;
@@ -1639,20 +1798,26 @@ private:
             static_cast<std::uint8_t*>(ingress_device.data) + offsetof(DecodeIngress, sampling));
     }
 
+    // An I32 view of `shape` at `offset` in the device ingress.
+    [[nodiscard]] Tensor ingress_i32(std::size_t offset,
+                                     std::initializer_list<std::int32_t> shape) const {
+        auto* base = static_cast<std::uint8_t*>(ingress_device.data) + offset;
+        return Tensor(base, DType::I32, shape);
+    }
+
     [[nodiscard]] SpanControl decode_span(std::int32_t rows, std::int32_t max_visible) const {
-        auto* base       = static_cast<std::uint8_t*>(ingress_device.data);
-        const auto field = [&](std::size_t offset) {
-            return reinterpret_cast<std::int32_t*>(base + offset);
-        };
         SpanControl span;
-        span.width       = 1;
-        span.batch       = rows;
-        span.sequence    = false;
-        span.tokens      = Tensor(field(offsetof(DecodeIngress, tokens)), DType::I32, {rows});
-        span.positions   = Tensor(field(offsetof(DecodeIngress, positions)), DType::I32, {1, rows});
-        span.selectors   = Tensor(field(offsetof(DecodeIngress, selectors)), DType::I32, {rows});
-        span.conv_slots  = Tensor(field(offsetof(DecodeIngress, conv_slots)), DType::I32, {rows});
-        span.max_visible = max_visible;
+        span.width             = 1;
+        span.batch             = rows;
+        span.sequence          = false;
+        span.tokens            = ingress_i32(offsetof(DecodeIngress, tokens), {rows});
+        span.positions         = ingress_i32(offsetof(DecodeIngress, positions), {1, rows});
+        span.selectors         = ingress_i32(offsetof(DecodeIngress, selectors), {rows});
+        span.conv_slots        = ingress_i32(offsetof(DecodeIngress, conv_slots), {rows});
+        span.conv_bases        = span.conv_slots;
+        span.draft_counts      = ingress_i32(offsetof(DecodeIngress, draft_counts), {rows});
+        span.ring_counts       = span.draft_counts;
+        span.max_visible       = max_visible;
         span.readout_first     = 0;
         span.readout           = rows;
         span.logical_positions = logical_positions_tensor(rows);
@@ -1661,29 +1826,79 @@ private:
         return span;
     }
 
-    // Captures every decode profile of every batch size and instantiates one executable per batch
-    // size. Profiles of one batch size share their topology and differ only in the attention
-    // envelope, so switching profiles is an executable update. The workspace is empty here and at
-    // every decode round, so the captured scratch addresses are the replayed ones.
+    // The verify span of a DSpark round over the ingress: `draft_tokens + 1` columns per row from
+    // each row's committed conv slot into its snapshot slots. The tokens, and the counts and
+    // feature columns of its draft commit, come from the round itself.
+    [[nodiscard]] SpanControl verify_span(std::int32_t rows, std::int32_t max_visible) const {
+        const auto width  = static_cast<std::int32_t>(draft_tokens) + 1;
+        SpanControl span  = decode_span(rows, max_visible);
+        span.width        = width;
+        span.positions    = ingress_i32(offsetof(DecodeIngress, verify_positions), {width, rows});
+        span.conv_bases   = ingress_i32(offsetof(DecodeIngress, snapshot_slots), {rows});
+        span.readout      = width * rows;
+        span.draft_counts = Tensor();
+        span.ring_counts  = Tensor();
+        return span;
+    }
+
+    // Stages row `row` of a `rows`-row round at `frontier` for the drafter: its conv snapshot
+    // slots, a W = 1 round's draft counts, and a DSpark round's positions and proposal parameters.
+    void stage_dspark_row(std::size_t row, std::int32_t rows, std::uint32_t lane,
+                          std::int32_t frontier, std::int32_t width) {
+        if (!dspark) { return; }
+        const LaneState& state       = lanes[lane];
+        ingress->snapshot_slots[row] = static_cast<std::int32_t>(lane * Geometry::conv_slots +
+                                                                 snapshot_index(state.conv_slot));
+        ingress->draft_counts[row]   = 1;
+        for (std::int32_t column = 0; column < width; ++column) {
+            ingress->verify_positions[row * static_cast<std::size_t>(width) + column] =
+                frontier + column;
+        }
+        for (std::int32_t column = 0; column < static_cast<std::int32_t>(kDSparkBlock); ++column) {
+            ingress->block_positions[row * kDSparkBlock + column] = frontier + column;
+        }
+        for (std::uint32_t step = 0; step < draft_tokens; ++step) {
+            ingress->step_positions[step * static_cast<std::size_t>(rows) + row] =
+                frontier + 1 + static_cast<std::int32_t>(step);
+        }
+        ingress->draft_sampling[row]              = state.sampling;
+        ingress->draft_sampling[row].token_counts = nullptr;
+    }
+
+    // Captures every decode profile (and with DSpark every round profile) of every batch size and
+    // instantiates one executable per kind and batch size. Profiles of one batch size share their
+    // topology and differ only in the attention envelope (the last position a round writes), so
+    // switching profiles is an executable update. The workspace is empty here and at every decode
+    // round, so the captured scratch addresses are the replayed ones.
     void prepare_decode_graphs() {
         std::size_t free_before = 0;
         std::size_t total       = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
         const std::vector<std::uint32_t> frontiers = decode_graph_frontiers(capacity);
-        for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
-            DecodeGraphFamily& family = decode_graphs[batch - 1];
-            family.profiles.resize(frontiers.size());
-            for (std::size_t index = 0; index < frontiers.size(); ++index) {
-                DecodeGraphProfile& profile = family.profiles[index];
-                profile.max_frontier        = frontiers[index];
-                const SpanControl span =
-                    decode_span(static_cast<std::int32_t>(batch),
-                                static_cast<std::int32_t>(frontiers[index] + 1));
-                profile.definition.capture(device.stream, [&] { run_span_and_sample(span); });
+        const auto capture = [&](std::array<DecodeGraphFamily, kMaximumConcurrency>& families,
+                                 auto&& run) {
+            for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+                DecodeGraphFamily& family = families[batch - 1];
+                family.profiles.resize(frontiers.size());
+                for (std::size_t index = 0; index < frontiers.size(); ++index) {
+                    DecodeGraphProfile& profile = family.profiles[index];
+                    profile.max_frontier        = frontiers[index];
+                    const auto rows             = static_cast<std::int32_t>(batch);
+                    const auto visible          = static_cast<std::int32_t>(frontiers[index] + 1);
+                    profile.definition.capture(device.stream, [&] { run(rows, visible); });
+                }
+                family.executable.instantiate(family.profiles.front().definition);
+                family.installed = 0;
+                family.executable.upload(device.stream);
             }
-            family.executable.instantiate(family.profiles.front().definition);
-            family.installed = 0;
-            family.executable.upload(device.stream);
+        };
+        capture(decode_graphs, [&](std::int32_t rows, std::int32_t visible) {
+            run_span_and_sample(decode_span(rows, visible));
+        });
+        if (dspark) {
+            capture(speculative_graphs, [&](std::int32_t rows, std::int32_t visible) {
+                run_speculative_round(rows, visible);
+            });
         }
         device.synchronize();
         std::size_t free_after = 0;
@@ -1691,8 +1906,9 @@ private:
         graph_observed_bytes = free_before > free_after ? free_before - free_after : 0;
     }
 
-    void launch_decode_graph(std::int32_t rows, std::uint32_t max_frontier) {
-        DecodeGraphFamily& family = decode_graphs[static_cast<std::size_t>(rows - 1)];
+    void launch_graph(std::array<DecodeGraphFamily, kMaximumConcurrency>& families,
+                      std::int32_t rows, std::uint32_t max_frontier) {
+        DecodeGraphFamily& family = families[static_cast<std::size_t>(rows - 1)];
         const auto it             = std::find_if(family.profiles.begin(), family.profiles.end(),
                                                  [&](const DecodeGraphProfile& profile) {
                                          return max_frontier <= profile.max_frontier;
@@ -1712,9 +1928,13 @@ private:
     // synchronization).
     void run_span_and_sample(const SpanControl& span) {
         auto scope          = workspace.scope();
-        SpanBuffers buffers = allocate_span<Text>(workspace, span.width, span.batch, span.readout);
+        SpanBuffers buffers = allocate_span<Variant>(workspace, span.width, span.batch,
+                                                     span.readout, dspark.has_value());
         run_visits(span, buffers);
-        readout(span, buffers);
+        compute_logits(buffers);
+        ops::sample(buffers.logits, buffers.sampled, Text::token_domain, span.sampling,
+                    span.logical_positions, span.purpose, workspace, device.stream);
+        if (dspark) { commit_draft(span, buffers); }
         CUDA_CHECK(cudaMemcpyAsync(egress, buffers.sampled.data,
                                    sizeof(std::int32_t) * static_cast<std::size_t>(span.readout),
                                    cudaMemcpyDeviceToHost, device.stream));
@@ -1722,8 +1942,137 @@ private:
 
     void run_span(const SpanControl& span, SpanBuffers*) {
         auto scope          = workspace.scope();
-        SpanBuffers buffers = allocate_span<Text>(workspace, span.width, span.batch, span.readout);
+        SpanBuffers buffers = allocate_span<Variant>(workspace, span.width, span.batch,
+                                                     span.readout, dspark.has_value());
         run_visits(span, buffers);
+        if (dspark) { commit_draft(span, buffers); }
+    }
+
+    // One DSpark round of `rows` rows over the staged ingress: propose, verify the anchor and the
+    // proposals in one span, accept, and commit the draft context of every licensed column. The
+    // licensed tokens and counts land in `egress`.
+    void run_speculative_round(std::int32_t rows, std::int32_t max_visible) {
+        const auto k             = static_cast<std::int32_t>(draft_tokens);
+        const auto width         = k + 1;
+        cudaStream_t stream      = device.stream;
+        auto scope               = workspace.scope();
+        SpeculativeBuffers round = allocate_speculative<Variant>(workspace, k, rows);
+        SpanControl span         = verify_span(rows, max_visible);
+        const Tensor anchors     = ingress_i32(offsetof(DecodeIngress, tokens), {rows});
+        const Tensor lengths     = ingress_i32(offsetof(DecodeIngress, positions), {rows});
+        Drafter::propose(
+            model, *dspark,
+            typename Drafter::ProposeInputs{
+                .anchors        = anchors,
+                .lengths        = lengths,
+                .lanes          = span.selectors,
+                .positions      = ingress_i32(offsetof(DecodeIngress, block_positions),
+                                              {static_cast<std::int32_t>(kDSparkBlock), rows}),
+                .step_positions = ingress_i32(offsetof(DecodeIngress, step_positions), {rows, k}),
+                .sampling       = draft_sampling_device(),
+                .max_context    = max_visible - width},
+            k, rows, workspace, round.drafts, round.draft_logits, stream);
+        if (observer != nullptr) { observer->draft(round.drafts, round.draft_logits); }
+        ops::speculative_prepare_block_verify_ids(anchors, round.drafts, round.verify_ids, stream);
+        span.tokens = round.verify_ids.view({width * rows});
+        {
+            auto inner = workspace.scope();
+            SpanBuffers buffers =
+                allocate_span<Variant>(workspace, width, rows, width * rows, true);
+            run_visits(span, buffers);
+            compute_logits(buffers);
+            ops::speculative_accept_block_drafts(
+                buffers.logits.view({Text::vocab_rows, width, rows}), round.draft_logits,
+                round.drafts, lengths, round.licensed_tokens, round.licensed_counts, round.accepted,
+                Text::token_domain, span.sampling, draft_sampling_device(), workspace, stream);
+            span.draft_counts    = round.licensed_counts;
+            span.ring_counts     = round.licensed_counts;
+            span.feature_columns = round.accepted;
+            commit_draft(span, buffers);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(egress, round.licensed_tokens.data,
+                                   round.licensed_tokens.bytes(), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(egress + kEgressCounts, round.licensed_counts.data,
+                                   round.licensed_counts.bytes(), cudaMemcpyDeviceToHost, stream));
+    }
+
+    [[nodiscard]] const ops::SamplingConfig* draft_sampling_device() const {
+        return reinterpret_cast<const ops::SamplingConfig*>(
+            static_cast<std::uint8_t*>(ingress_device.data) +
+            offsetof(DecodeIngress, draft_sampling));
+    }
+
+    [[nodiscard]] std::array<Tensor, 4> draft_taps(const SpanBuffers& b) const {
+        const std::int32_t t = b.taps.ne[1];
+        std::array<Tensor, 4> out;
+        for (std::int32_t index = 0; index < 4; ++index) {
+            out[static_cast<std::size_t>(index)] =
+                b.taps.slice(2, index, 1).view({Text::hidden, t});
+        }
+        return out;
+    }
+
+    // Appends the draft context of the span's committed columns and keeps each row's feature.
+    void commit_draft(const SpanControl& span, SpanBuffers& b) {
+        cudaStream_t stream              = device.stream;
+        const std::array<Tensor, 4> taps = draft_taps(b);
+        Drafter::append_context(model, taps, span.positions, span.draft_counts, span.ring_counts,
+                                span.ring_first, span.selectors, span.width, span.batch, *dspark,
+                                b.context, stream);
+        Drafter::features(model, taps, b.context, stream);
+        Tensor features = dspark->features;
+        if (span.width == 1) {
+            ops::scatter(b.context.mix, span.selectors, features, stream);
+            return;
+        }
+        ops::speculative_select_accepted_hidden(
+            b.context.mix.view({Text::hidden, span.width, span.batch}), span.feature_columns,
+            b.context.rows, stream);
+        ops::scatter(b.context.rows, span.selectors, features, stream);
+    }
+
+    // Binds the drafter's state, folds its readout and fills its mask block (construction only).
+    void bind_dspark(const DeviceSpan& backing) {
+        if (!model.dspark) {
+            throw std::invalid_argument("DSpark is enabled but the model view holds no drafter");
+        }
+        const auto first = static_cast<std::uint32_t>(kSlidingVisits<Text>);
+        const std::size_t plane =
+            static_cast<std::size_t>(kGlobalVisits<Text>) * (codec.quantized() ? 4U : 2U);
+        DSparkState state;
+        state.rings          = {rings->layer_view(first), rings->layer_view(first + 1U)};
+        state.global         = PagedKVBatchLayerView{.k_pages      = pool->plane(plane),
+                                                     .v_pages      = pool->plane(plane + 1U),
+                                                     .block_tables = pool->block_tables(),
+                                                     .head_dim     = Text::head_dim,
+                                                     .num_kv_heads = Text::kv_heads,
+                                                     .dtype        = DType::BF16};
+        state.features       = layout.dspark_features.bind(backing);
+        state.folded_weight  = layout.dspark_folded_weight.bind(backing);
+        state.folded_bias    = layout.dspark_folded_bias.bind(backing);
+        state.block          = layout.dspark_block.bind(backing);
+        state.roots          = layout.dspark_roots.bind(backing);
+        state.steps          = layout.dspark_steps.bind(backing);
+        constexpr auto block = static_cast<std::int32_t>(kDSparkBlock);
+        std::vector<std::int32_t> roots(max_concurrency);
+        std::vector<std::int32_t> steps;
+        for (std::uint32_t row = 0; row < max_concurrency; ++row) {
+            roots[row] = static_cast<std::int32_t>(row) * block;
+        }
+        for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(max_concurrency); ++batch) {
+            for (std::int32_t step = 0; step + 1 < block; ++step) {
+                for (std::int32_t row = 0; row < batch; ++row) {
+                    steps.push_back(row * block + 1 + step);
+                }
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(state.roots.data, roots.data(), state.roots.bytes(),
+                                   cudaMemcpyHostToDevice, device.stream));
+        CUDA_CHECK(cudaMemcpyAsync(state.steps.data, steps.data(), state.steps.bytes(),
+                                   cudaMemcpyHostToDevice, device.stream));
+        dspark.emplace(state);
+        Drafter::fold(model, *dspark, device.stream);
+        device.synchronize();
     }
 
     // ------------------------------------------------------------------ the visit schedule
@@ -1794,10 +2143,19 @@ private:
         }
     }
 
-    // DSpark seam: the drafter's target features are the outputs of visits 4, 22 and 40 and the
-    // final normed hidden of every committed position. Nothing consumes them without a drafter.
-    void capture_visit_output(const SpanControl&, int visit, const Tensor& partial) {
+    // The drafter's target taps are the outputs of the visits before its target visits (4, 22
+    // and 40) and the final normed hidden of every span column.
+    void capture_visit_output(SpanBuffers& b, int visit, const Tensor& partial) {
         if (observer != nullptr) { observer->visit_output(visit, partial); }
+        if (b.taps.data == nullptr) { return; }
+        constexpr auto& targets = Variant::DSparkConfig::target_visits;
+        for (std::size_t tap = 0; tap + 1 < targets.size(); ++tap) {
+            if (visit + 1 == targets[tap]) {
+                CUDA_CHECK(cudaMemcpyAsync(b.taps.slice(2, static_cast<std::int32_t>(tap), 1).data,
+                                           partial.data, partial.bytes(), cudaMemcpyDeviceToDevice,
+                                           device.stream));
+            }
+        }
     }
 
     void run_visits(const SpanControl& span, SpanBuffers& b) {
@@ -1829,29 +2187,37 @@ private:
                 run_visit(model.sliding[static_cast<std::size_t>(Text::sliding_index(visit.layer))],
                           visit, index, span, b, stack);
             }
-            capture_visit_output(span, index, slab(b, stack.partial));
+            capture_visit_output(b, index, slab(b, stack.partial));
         }
         if (stack.blocks != 4 || stack.partial != 4) {
             throw std::logic_error("coda ended with an unexpected stack");
         }
         join_prefetches(span);
-        // Final read over [E, b0, c^2, P^2, d] for the readout columns only.
+        // Final read over [E, b0, c^2, P^2, d]: for the readout columns only, or for every column
+        // as the drafter's last tap, of which the readout columns are a slice.
+        const std::array<Tensor, 1> norm{model.final_norm};
+        if (b.taps.data != nullptr) {
+            Tensor all = b.taps.slice(2, 3, 1).view({Text::hidden, span.width * span.batch});
+            ops::block_attention_residual(slabs(b, 0, stack.blocks), slab(b, stack.partial),
+                                          Tensor(), model.queries.output, norm, kEps, kEps, all,
+                                          stream);
+            b.hidden = all.slice(1, span.readout_first, span.readout);
+            return;
+        }
         const Tensor blocks = slabs(b, 0, stack.blocks).slice(1, span.readout_first, span.readout);
         const Tensor last   = slab(b, stack.partial).slice(1, span.readout_first, span.readout);
-        const std::array<Tensor, 1> norm{model.final_norm};
-        Tensor hidden = b.hidden;
+        Tensor hidden       = b.hidden;
         ops::block_attention_residual(blocks, last, Tensor(), model.queries.output, norm, kEps,
                                       kEps, hidden, stream);
     }
 
-    void readout(const SpanControl& span, SpanBuffers& b) {
+    // The softcapped FP32 logits of the readout columns.
+    void compute_logits(SpanBuffers& b) {
         cudaStream_t stream = device.stream;
         ops::linear_fp32(b.hidden, model.unembed, b.logits, stream);
         Tensor real = b.logits.slice(0, 0, Text::token_domain);
         ops::tanh_softcap(real, Text::logit_softcap, real, stream);
         if (observer != nullptr) { observer->readout(b.hidden, b.logits); }
-        ops::sample(b.logits, b.sampled, Text::token_domain, span.sampling, span.logical_positions,
-                    span.purpose, workspace, stream);
     }
 
     // Decode overlaps each attention projection's weight transfer with the latency-bound kernels
@@ -1901,7 +2267,7 @@ private:
                                                .residual = shaped(residual),
                                                .addend   = shaped(addend),
                                                .out      = shaped(out)};
-        ops::short_conv_snapshot({&one, 1}, Tensor(), span.conv_slots, span.conv_slots,
+        ops::short_conv_snapshot({&one, 1}, Tensor(), span.conv_slots, span.conv_bases,
                                  device.stream);
     }
 
@@ -1946,10 +2312,10 @@ private:
             stream(kConvKey, b.k_lin, key_weight, b.key_taps, b.k_conv),
             stream(kConvValue, b.v_lin, value_weight, b.value_taps, b.v_conv)};
         if constexpr (Dynamic) {
-            ops::dynamic_short_conv_snapshot(streams, Tensor(), span.conv_slots, span.conv_slots,
+            ops::dynamic_short_conv_snapshot(streams, Tensor(), span.conv_slots, span.conv_bases,
                                              device.stream);
         } else {
-            ops::short_conv_snapshot(streams, Tensor(), span.conv_slots, span.conv_slots,
+            ops::short_conv_snapshot(streams, Tensor(), span.conv_slots, span.conv_bases,
                                      device.stream);
         }
     }

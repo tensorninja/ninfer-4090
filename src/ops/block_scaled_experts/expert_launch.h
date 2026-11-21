@@ -30,7 +30,10 @@ struct ExpertScratch {
 
 inline constexpr int kExpertChunk = 1024;
 
-inline constexpr bool group_experts(int t) { return t > 8; }
+// Both routes accumulate in the same K order, so the crossover is a pure speed choice. Per-slot
+// projection rereads an expert shared by several slots but outruns grouping through T=20 on RTX
+// 4090 (DSpark verify spans; 28 vs 32 ms per B=2 W=8 round); the two tie at T=24.
+inline constexpr bool group_experts(int t) { return t > 24; }
 
 __host__ __device__ inline constexpr int tile_capacity(int t) {
     return t + 112;

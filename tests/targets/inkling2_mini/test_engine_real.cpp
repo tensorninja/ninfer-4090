@@ -5,6 +5,10 @@
 // to its turn checkpoint, and a slot snapshot or an L2 image of that lane restores the very same
 // state, so the next turn's greedy tokens are identical.
 //
+// The suite runs without a drafter and again with DSpark (K=3), whose greedy tokens must equal the
+// first run's and whose lane state, draft context included, must survive the same transactions.
+// A sampled DSpark request then checks that the rejection rule accepts a sane share of drafts.
+//
 // Needs NINFER_INKLING2_MINI_WEIGHTS and about 20 GB of free device memory; skips otherwise.
 
 #include "ninfer/engine.h"
@@ -46,7 +50,15 @@ const std::vector<ninfer::TokenId> kPrompt{200002, 200004, 34182,  279,    15455
                                            220,    15,     200010, 200000, 200004, 1775,   149884,
                                            149876, 151451, 149879, 151194, 30,     200010};
 
-void chat_answers_and_stops(ninfer::Engine& engine) {
+constexpr std::uint32_t kDSparkDrafts = 3;
+
+// The greedy tokens of the first run, which the DSpark run must reproduce.
+struct GreedyTokens {
+    std::vector<ninfer::TokenId> chat;
+    std::vector<ninfer::TokenId> solo;
+};
+
+std::vector<ninfer::TokenId> chat_answers_and_stops(ninfer::Engine& engine) {
     ninfer::PromptInput input;
     ninfer::ChatMessage message;
     message.role = "user";
@@ -60,9 +72,10 @@ void chat_answers_and_stops(ninfer::Engine& engine) {
            "chat did not finish on the model's stop token");
     expect(result.reasoning_tokens > 0 && !result.reasoning.empty(), "chat did not think");
     expect(result.content.find("Paris") != std::string::npos, "chat did not answer Paris");
+    return result.generated_token_ids;
 }
 
-void batch_invariant(ninfer::Engine& engine) {
+std::vector<ninfer::TokenId> batch_invariant(ninfer::Engine& engine) {
     constexpr std::uint32_t kOutputs = 32;
     const ninfer::GenerationResult solo =
         engine.generate(engine.prepare_tokens(kPrompt, false), greedy(kOutputs, false));
@@ -84,6 +97,7 @@ void batch_invariant(ninfer::Engine& engine) {
         expect(rows[row].generated_token_ids == solo.generated_token_ids,
                "batched row " + std::to_string(row) + " differs from the solo run");
     }
+    return solo.generated_token_ids;
 }
 
 ninfer::ChatMessage text_message(std::string role, std::string text, std::string reasoning = {}) {
@@ -200,6 +214,39 @@ void turn_checkpoint(ninfer::Engine& engine, const std::filesystem::path& scratc
     erase_all(engine, 2);
 }
 
+// Default sampling with DSpark: every round drafts K and licenses a prefix of them, and a sane
+// share survives the rejection rule (greedy acceptance on this kind of text is about 50%).
+void sampled_acceptance(ninfer::Engine& engine) {
+    constexpr std::uint32_t kOutputs = 256;
+    ninfer::RequestOptions options;
+    options.execution.requested_output_tokens = kOutputs;
+    options.execution.allow_prefix_reuse      = false;
+    options.stop.include_model_defaults       = false;
+    const ninfer::GenerationResult result     = engine.generate(
+        engine.prepare(conversation(
+            {text_message("user", "Explain step by step how a hash map resolves collisions.")})),
+        options);
+    const ninfer::SpeculativeStats& stats = result.speculative;
+    const double per_round = static_cast<double>(stats.accepted_tokens + stats.rounds) /
+                             static_cast<double>(std::max<std::uint64_t>(stats.rounds, 1));
+    std::cout << "sampled dspark: " << stats.rounds << " rounds, " << stats.accepted_tokens
+              << " of " << stats.drafted_tokens << " drafts accepted, " << per_round
+              << " tokens/round\n";
+    expect(result.generated_token_ids.size() == kOutputs, "sampled dspark run is short");
+    expect(stats.enabled && stats.backend == ninfer::SpeculativeBackend::DSpark &&
+               stats.draft_window == kDSparkDrafts && stats.rounds > 0,
+           "sampled dspark run did not draft");
+    expect(stats.drafted_tokens == stats.rounds * kDSparkDrafts &&
+               stats.accepted_tokens <= stats.drafted_tokens,
+           "sampled dspark counts are inconsistent");
+    bool prefix = stats.accepted_per_position.size() == kDSparkDrafts;
+    for (std::size_t i = 1; prefix && i < stats.accepted_per_position.size(); ++i) {
+        prefix = stats.accepted_per_position[i] <= stats.accepted_per_position[i - 1];
+    }
+    expect(prefix, "sampled dspark acceptance is not prefix-shaped");
+    expect(per_round > 1.3, "sampled dspark accepts too few drafts");
+}
+
 } // namespace
 
 int main() {
@@ -209,27 +256,42 @@ int main() {
         return kSkip;
     }
     try {
-        ninfer::EngineOptions options;
-        options.artifact_path            = weights;
-        options.max_context              = 4096;
-        options.kv_capacity              = ninfer::KvCapacityPolicy::explicit_capacity(8192);
-        options.max_concurrency          = 2;
-        options.prefill_chunk            = 1024;
-        options.kv_cache                 = ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
-        options.continuation_cache.tiers = ninfer::ContinuationCacheTiers::L1L2;
-        options.continuation_cache.l2_capacity_mib = 2048;
-        options.use_cuda_graph                     = true;
-        ninfer::Engine engine(options);
-        expect(engine.load_summary().target == "inkling2_mini", "wrong target");
+        GreedyTokens reference;
+        for (const bool dspark : {false, true}) {
+            std::cout << (dspark ? "with DSpark\n" : "without a drafter\n");
+            ninfer::EngineOptions options;
+            options.artifact_path   = weights;
+            options.max_context     = 4096;
+            options.kv_capacity     = ninfer::KvCapacityPolicy::explicit_capacity(8192);
+            options.max_concurrency = 2;
+            options.prefill_chunk   = 1024;
+            options.kv_cache        = ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
+            options.continuation_cache.tiers           = ninfer::ContinuationCacheTiers::L1L2;
+            options.continuation_cache.l2_capacity_mib = 2048;
+            options.use_cuda_graph                     = true;
+            if (dspark) {
+                options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
+                options.speculative.draft_tokens = kDSparkDrafts;
+            }
+            ninfer::Engine engine(options);
+            expect(engine.load_summary().target == "inkling2_mini", "wrong target");
 
-        chat_answers_and_stops(engine);
-        batch_invariant(engine);
-        const std::filesystem::path scratch =
-            std::filesystem::temp_directory_path() / "ninfer_inkling2_engine_real";
-        std::filesystem::create_directories(scratch);
-        append_at_frontier(engine, scratch);
-        turn_checkpoint(engine, scratch);
-        std::filesystem::remove_all(scratch);
+            GreedyTokens tokens{.chat = chat_answers_and_stops(engine),
+                                .solo = batch_invariant(engine)};
+            if (dspark) {
+                expect(tokens.chat == reference.chat && tokens.solo == reference.solo,
+                       "DSpark greedy tokens differ from decoding without a drafter");
+            } else {
+                reference = std::move(tokens);
+            }
+            const std::filesystem::path scratch =
+                std::filesystem::temp_directory_path() / "ninfer_inkling2_engine_real";
+            std::filesystem::create_directories(scratch);
+            append_at_frontier(engine, scratch);
+            turn_checkpoint(engine, scratch);
+            std::filesystem::remove_all(scratch);
+            if (dspark) { sampled_acceptance(engine); }
+        }
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;
