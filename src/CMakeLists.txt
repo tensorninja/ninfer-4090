@@ -399,6 +399,9 @@ endif()
 if(NINFER_BUILD_QWEN3_6_35B_A3B)
   add_subdirectory(targets/qwen3_6_35b_a3b)
 endif()
+if(NINFER_BUILD_INKLING2_MINI)
+  add_subdirectory(targets/inkling2)
+endif()
 
 target_link_libraries(ninfer_engine
   PRIVATE

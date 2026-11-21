@@ -20,6 +20,7 @@ option(BUILD_TESTING "Build NInfer tests" OFF)
 option(NINFER_BUILD_BENCHMARKS "Build NInfer benchmarks" OFF)
 option(NINFER_BUILD_QWEN3_8_27B "Build the Qwen3.8-27B target package" ON)
 option(NINFER_BUILD_QWEN3_6_35B_A3B "Build the Qwen3.6-35B-A3B target package" OFF)
+option(NINFER_BUILD_INKLING2_MINI "Build the Inkling 2 Mini target package" OFF)
 
 if(NOT NINFER_BUILD_QWEN3_8_27B AND NOT NINFER_BUILD_QWEN3_6_35B_A3B)
   message(FATAL_ERROR "At least one NInfer target package must be enabled")
