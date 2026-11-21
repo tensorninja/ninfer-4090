@@ -401,6 +401,10 @@ if(NINFER_BUILD_QWEN3_6_35B_A3B)
 endif()
 if(NINFER_BUILD_INKLING2_MINI)
   add_subdirectory(targets/inkling2)
+  # Serving's Inkling tool-call parser. Host-only and header-coupled to serve/request.h, so its
+  # test builds without the engine.
+  add_library(ninfer_inkling_tool_call_parser STATIC serve/inkling_tool_call_parser.cpp)
+  ninfer_internal_includes(ninfer_inkling_tool_call_parser)
 endif()
 
 target_link_libraries(ninfer_engine

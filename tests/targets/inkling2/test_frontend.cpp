@@ -3,6 +3,7 @@
 // semantics against vLLM's Inkling parser behaviour. The golden fixtures come from
 // tools/parity/inkling2_mini/frontend_fixtures.py. The checkpoint's tokenizer resources are
 // read from NINFER_INKLING2_CHECKPOINT; without it the test skips.
+#include "serve/inkling_tool_call_parser.h"
 #include "targets/inkling2/impl/frontend/chat_template.h"
 #include "targets/inkling2/impl/frontend/output_session.h"
 #include "targets/inkling2/impl/frontend/python_json.h"
@@ -538,6 +539,45 @@ void test_output_session(const std::shared_ptr<const fi::Tokenizer>& tokenizer,
         Collected tail;
         collect(tail, session.commit_preview(), 0);
         CHECK(tail.content.empty() && tail.reasoning.empty());
+    }
+
+    // Content deltas published token by token parse into the calls the model wrote.
+    {
+        const std::vector<TokenId> ids =
+            encode("<|message_model|><|content_thinking|>weather?<|end_message|>"
+                   "<|message_model|><|content_text|>Checking 🦩.<|end_message|>"
+                   "<|message_model|>get_weather<|content_invoke_tool_json|>"
+                   R"({"name":"get_weather","args":{"city":"Zürich","days":2}})"
+                   "<|end_message|><|message_model|>t<|content_invoke_tool_json|>"
+                   R"({"name":"t","args":{}})"
+                   "<|end_message|><|content_model_end_sampling|>");
+        fi::OutputSession session(tokenizer, fi::merge_stop_policy(*tokenizer, {}), {});
+        ninfer::serve::InklingToolCallStream stream(64);
+        std::string reasoning;
+        for (std::size_t index = 0; index < ids.size(); ++index) {
+            const auto decision = session.preview(std::span<const TokenId>(ids).subspan(index, 1),
+                                                  static_cast<std::uint32_t>(ids.size() - index),
+                                                  FinishReason::OutputLimit);
+            for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+                if (delta.channel == ninfer::OutputChannel::Content) {
+                    stream.feed(delta.text);
+                } else {
+                    reasoning += delta.text;
+                }
+            }
+            if (decision.finish_reason != FinishReason::None) { break; }
+        }
+        const ninfer::serve::ToolCallStreamResult result = stream.finish();
+        ++cases;
+        CHECK(reasoning == "weather?" && result.content == "Checking 🦩." &&
+              result.discarded_bytes == 0);
+        CHECK(result.tool_calls.size() == 2 &&
+              ninfer::serve::tool_calls_completed(result.tool_calls));
+        if (result.tool_calls.size() == 2) {
+            CHECK(result.tool_calls[0].name == "get_weather" &&
+                  result.tool_calls[0].arguments_json == R"({"city":"Zürich","days":2})");
+            CHECK(result.tool_calls[1].name == "t" && result.tool_calls[1].arguments_json == "{}");
+        }
     }
 
     const ninfer::ModelSamplingDefaults defaults = fi::sampling_defaults(generation_json);
