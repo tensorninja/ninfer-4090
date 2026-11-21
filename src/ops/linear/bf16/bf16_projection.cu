@@ -44,7 +44,13 @@ void launch_bf16_projections(Bf16ProjectionGroup group, int count, int tokens, i
         launch_shape<2304, true>(group, count, tokens, stream);
     else if (k == 3072)
         launch_shape<3072, false>(group, count, tokens, stream);
-    else
+    else if (k == 9216) {
+        // The 32-column narrow kernel's partials exceed Ada's shared-memory budget.
+        if (tokens <= 8)
+            launch<9216, 8, false, true>(group, count, tokens, stream);
+        else
+            launch<9216, 64, false, false>(group, count, tokens, stream);
+    } else
         launch_shape<2304, false>(group, count, tokens, stream);
 }
 } // namespace ninfer::ops::detail

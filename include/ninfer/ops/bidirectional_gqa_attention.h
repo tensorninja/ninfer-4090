@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/cyclic_kv_cache.h"
 #include "core/paged_kv_cache.h"
 #include "core/tensor.h"
 
@@ -8,8 +9,24 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <variant>
 
 namespace ninfer::ops {
+
+// Anchored bidirectional block, D128, 24:8 heads, BF16. q/out [128,24,W,B],
+// k/v [128,8,W,B], W=1..8,B=1..8. Each query sees ALL block columns plus prior
+// positions [max(0,L-1024),L) for cyclic KV, [0,L) for paged KV. Score=q.k/sqrt(128).
+// No causal mask or sink. L=lengths[b], in [0,max_context]; selectors[b] indexes a
+// materialized table row (paged) or lane (cyclic). Contiguous device I32 [B] metadata.
+// BF16 page-major [128,64,8,pages] or [128,padded_capacity,8,lanes] ring (p mod 1032).
+// Cache and inputs read-only; output and workspace disjoint from all other views.
+using BlockContextCache = std::variant<CyclicKVCacheLayerView, PagedKVBatchLayerView>;
+void bidirectional_gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                                 const Tensor& lengths, const Tensor& selectors,
+                                 const BlockContextCache& cache, int max_context,
+                                 WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
+[[nodiscard]] std::size_t block_context_workspace_bytes(bool cyclic, int max_context, int width,
+                                                        int batch);
 
 /**
  * Host execution-resource promise for bidirectional_gqa_attention.

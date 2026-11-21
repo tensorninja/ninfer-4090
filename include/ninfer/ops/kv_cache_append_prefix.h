@@ -29,7 +29,7 @@ struct KVCacheAppendPrefixExecutionEnvelope {
  * k/v[:, :, i, b] bit-for-bit into logical cache position positions[i,b] through table row
  * table_rows[b]. No cache byte for any rejected physical tail is written. Inputs are unchanged,
  * and the Op neither decides nor publishes a frontier. The paged K/V planes use the DFlash Full
- * head-major order [128,64,Nphysical,8].
+ * head-major order [128,64,Nphysical,8] or explicit page-major order [128,64,8,Nphysical].
  *
  * The caller guarantees positive W, 0 <= counts[b] <= W within the declared envelope, valid
  * sequential nonnegative positions, pairwise non-aliasing, and materialized block-table entries
@@ -38,16 +38,17 @@ struct KVCacheAppendPrefixExecutionEnvelope {
 void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& positions,
                             const Tensor& counts, const Tensor& table_rows,
                             KVCacheAppendPrefixExecutionEnvelope envelope,
-                            PagedKVBatchLayerView cache, cudaStream_t stream);
+                            PagedKVBatchLayerView cache, cudaStream_t stream,
+                            PagedKVPlaneOrder order = PagedKVPlaneOrder::HeadMajor);
 
 /**
  * Op: append device-selected exact K/V prefixes to lane-owned cyclic cache storage.
  *
  * k/v, positions, and counts have the same batch geometry as the paged overload; lanes[b] selects
- * the destination cache lane. Absolute position p maps to physical slot p mod 4096. The caller
- * guarantees that each row's live interval ends immediately before positions[0,b] and that
- * advancing it by counts[b] makes every overwritten old slot dead. One row may commit at most the
- * ring capacity, so no two live writes race for one physical slot.
+ * the destination cache lane. Absolute position p maps to physical slot p mod capacity (4096 or
+ * 1032). The caller guarantees that each row's live interval ends immediately before positions[0,b]
+ * and that advancing it by counts[b] makes every overwritten old slot dead. One row may commit at
+ * most the ring capacity, so no two live writes race for one physical slot.
  */
 void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& positions,
                             const Tensor& counts, const Tensor& lanes,

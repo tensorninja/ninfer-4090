@@ -97,6 +97,8 @@ add_library(ninfer_ops STATIC
   ops/launcher/block_attention_residual.cu
   ops/launcher/swa.cu
   ops/launcher/relative_attention.cu
+  ops/launcher/recurrent_readout.cu
+  ops/launcher/block_context.cu
   ops/launcher/gqa_attention_decode.cu
   ops/launcher/gqa_attention_prefill.cu
   ops/launcher/gqa_attention_segmented.cu
@@ -257,6 +259,8 @@ add_library(ninfer_ops STATIC
   ops/wrapper/swa.cpp
   ops/wrapper/gqa_attention.cpp
   ops/wrapper/relative_attention.cpp
+  ops/wrapper/block_context.cpp
+  ops/wrapper/recurrent_readout.cpp
   ops/wrapper/kv_cache_append_prefix.cpp
   ops/wrapper/attn_input_proj.cpp
   ops/wrapper/l2norm.cpp
