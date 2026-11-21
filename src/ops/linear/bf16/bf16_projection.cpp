@@ -1,5 +1,6 @@
 #include "ops/linear/bf16/bf16_projection.h"
 #include "ninfer/ops/attn_input_proj.h"
+#include "ninfer/ops/linear.h"
 
 #include <array>
 #include <stdexcept>
@@ -62,6 +63,16 @@ void detail::bf16_direct_linear(const Tensor& x, const Weight& w, Tensor& out,
                                 cudaStream_t stream) {
     Bf16ProjectionGroup group{{job(x, w, out, w.k, w.n, x.ne[1])}};
     launch_bf16_projections(group, 1, x.ne[1], w.k, false, stream);
+}
+
+void linear_bias(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out,
+                 cudaStream_t stream) {
+    if (!((w.k == 1024 && (w.n == 1024 || w.n == 4096)) || (w.k == 4096 && w.n == 1024)))
+        throw std::invalid_argument("linear_bias: unsupported dimensions");
+    check_matrix(bias, w.n, 1, DType::BF16);
+    detail::Bf16ProjectionGroup group{{job(x, w, out, w.k, w.n, x.ne[1])}};
+    group.jobs[0].bias = bias.data;
+    detail::launch_bf16_projections(group, 1, x.ne[1], w.k, false, stream);
 }
 
 void linear_fp32(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
