@@ -13,6 +13,7 @@
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
+#include "core/pinned_transfer.h"
 #include "ninfer/ops/block_attention_residual.h"
 #include "ninfer/ops/embedding_rmsnorm.h"
 #include "ninfer/ops/linear.h"
@@ -21,6 +22,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/short_conv.h"
 #include "ninfer/ops/softcap.h"
+#include "targets/inkling2/impl/runtime/continuation_image.h"
 #include "targets/inkling2/impl/runtime/layout.h"
 
 #include <cuda_runtime.h>
@@ -29,7 +31,9 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -46,6 +50,8 @@ inline constexpr std::uint32_t kDecodeReservationWindow = 4096;
 inline constexpr std::uint32_t kDecodeGrowthChunkTokens = 512;
 // Device memory held back for instantiated decode graphs.
 inline constexpr std::size_t kGraphAllowanceBytes = std::size_t{192} << 20;
+// Pinned staging of each continuation transfer pipeline (two slots).
+inline constexpr std::size_t kContinuationTransferBytes = std::size_t{16} << 20;
 
 template <class Variant>
 struct SequencePlanImpl {
@@ -70,7 +76,11 @@ struct RequestBasePlanImpl {
     ops::SamplingConfig sampling;
     std::uint32_t kv_page_entitlement = 0;
     std::uint32_t kv_page_ceiling     = 0;
-    bool allow_prefix_reuse           = false;
+    // The caller allows prefix reuse and the prompt carries its identity: the request may continue
+    // a resident state, captures and retains its own, and publishes.
+    bool reusable = false;
+    // Depths of the prompt's publish boundaries strictly inside the prompt.
+    std::vector<std::uint32_t> publish_depths;
 };
 
 template <class Variant>
@@ -81,6 +91,10 @@ struct RequestPlanImpl {
     std::uint32_t kv_page_ceiling     = 0;
     // Resident prefix the request continues (zero for a cold prefill).
     std::uint32_t reuse_base = 0;
+    PrefixReusePath reuse    = PrefixReusePath::FullReset;
+    bool reusable            = false;
+    // Publish boundaries this lane prefills through, each exported as a prefix image.
+    std::vector<std::uint32_t> capture_frontiers;
 };
 
 template <class Variant>
@@ -141,9 +155,22 @@ enum class PendingKind : std::uint8_t {
     Ordinary,
 };
 
-// One lane: its model continuation (KV pages, frontiers, ledger) and the request it serves. The
-// lane's fixed state (rings and conv slots) lives in the Program's persistent region at the lane
-// index.
+// The lane state at the end of the lane's latest prompt, held in the lane's pinned host buffer
+// (the rings cannot rewind past `verify_columns` positions and decode rewrites the conv state in
+// place). The global KV below it stays in the lane's pages. A capture is two ordered copies on the
+// checkpoint stream: the conv state, which the lane's first decode round rewrites, then the ring
+// window, which the round at `frontier + verify_columns` starts to overwrite.
+struct TurnCheckpoint {
+    bool valid             = false;
+    std::uint32_t frontier = 0;
+    // The device has not yet been ordered after the capture's conv / ring copies.
+    bool conv_pending = false;
+    bool ring_pending = false;
+};
+
+// One lane: its model continuation (KV pages, frontiers, ledger, turn checkpoint) and the request
+// it serves. The lane's fixed state (rings and conv slots) lives in the Program's persistent
+// region at the lane index.
 struct LaneState {
     Lifecycle lifecycle = Lifecycle::Empty;
     std::optional<PagedKVAllocation> kv;
@@ -151,6 +178,7 @@ struct LaneState {
     std::uint32_t ledger_frontier    = 0;
     std::vector<TokenId> ledger;
     bool retained = false;
+    TurnCheckpoint checkpoint;
 
     PendingKind pending        = PendingKind::None;
     std::uint32_t pending_base = 0;
@@ -162,6 +190,52 @@ struct LaneState {
     std::uint32_t cursor        = 0;
     std::uint32_t prompt_tokens = 0;
     std::uint32_t reuse_base    = 0;
+    PrefixReusePath reuse       = PrefixReusePath::FullReset;
+    // The request allows reuse: its prompt end is checkpointed and the lane retained at the end.
+    bool reusable = false;
+    std::vector<std::uint32_t> capture_frontiers;
+    std::vector<CapturedContinuation> captured;
+};
+
+// Owning CUDA stream and event handles.
+class CudaStream {
+public:
+    CudaStream() { CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking)); }
+
+    ~CudaStream() {
+        (void)cudaStreamSynchronize(stream_);
+        (void)cudaStreamDestroy(stream_);
+    }
+
+    CudaStream(const CudaStream&)            = delete;
+    CudaStream& operator=(const CudaStream&) = delete;
+
+    [[nodiscard]] cudaStream_t get() const noexcept { return stream_; }
+
+private:
+    cudaStream_t stream_ = nullptr;
+};
+
+class CudaEvent {
+public:
+    CudaEvent() { CUDA_CHECK(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming)); }
+
+    ~CudaEvent() { (void)cudaEventDestroy(event_); }
+
+    CudaEvent(const CudaEvent&)            = delete;
+    CudaEvent& operator=(const CudaEvent&) = delete;
+
+    [[nodiscard]] cudaEvent_t get() const noexcept { return event_; }
+
+private:
+    cudaEvent_t event_ = nullptr;
+};
+
+// The per-lane synchronization of continuation transfers.
+struct LaneEvents {
+    CudaEvent checkpoint_conv;
+    CudaEvent checkpoint_ring;
+    CudaEvent export_fence;
 };
 
 // The rows and addressing of one forward span: W columns for each of B lanes.
@@ -181,6 +255,17 @@ struct SpanControl {
     Tensor logical_positions; // I32 [R]
     const ops::SamplingConfig* sampling = nullptr;
     std::int32_t purpose                = ops::kSamplePurposeDecode;
+};
+
+// Qualification hook (tests and parity tools): receives every visit's output partial (BF16
+// [hidden, W*B]) and each readout's final hidden (BF16 [hidden, R]) and softcapped logits (FP32
+// [vocab_rows, R]) as stream-ordered device views, during eager spans only. Serving leaves it
+// unset.
+class SpanObserver {
+public:
+    virtual ~SpanObserver()                                          = default;
+    virtual void visit_output(int visit, const Tensor& partial)      = 0;
+    virtual void readout(const Tensor& hidden, const Tensor& logits) = 0;
 };
 
 template <class Variant>
@@ -223,6 +308,25 @@ public:
         *ingress = DecodeIngress{};
         egress   = static_cast<std::int32_t*>(egress_host.data());
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) { lanes[lane] = LaneState{}; }
+        continuation_key = image::compatibility_key(
+            image::KeyInputs{.model_id             = model_id,
+                             .weights_id           = weights_id,
+                             .artifact_fingerprint = artifact_fingerprint,
+                             .kv_storage           = static_cast<std::uint8_t>(codec.storage),
+                             .page_tokens          = static_cast<std::uint32_t>(kPagedKVPageSize),
+                             .window       = static_cast<std::uint32_t>(Text::sliding_window),
+                             .ring_rows    = Geometry::ring_rows,
+                             .sliding      = static_cast<std::uint32_t>(kSlidingVisits<Text>),
+                             .global       = static_cast<std::uint32_t>(kGlobalVisits<Text>),
+                             .kv_heads     = static_cast<std::uint32_t>(Text::kv_heads),
+                             .head_dim     = static_cast<std::uint32_t>(Text::head_dim),
+                             .conv_bytes   = Geometry::conv_slot_bytes,
+                             .token_domain = static_cast<std::uint32_t>(Text::token_domain),
+                             .dspark       = inputs.features.dspark});
+        checkpoint_host.reserve(max_concurrency);
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            checkpoint_host.emplace_back(lane_state_bytes(Text::sliding_window));
+        }
         device.synchronize();
         if (inputs.use_cuda_graph) { prepare_decode_graphs(); }
     }
@@ -265,7 +369,12 @@ public:
         base->summary.transient_alignment    = 1;
         base->summary.transient_bytes        = 0;
         base->sampling                       = translate_sampling(options.sampling);
-        base->allow_prefix_reuse             = options.allow_prefix_reuse;
+        base->reusable                       = options.allow_prefix_reuse && prompt.reusable;
+        for (const PromptBoundary& boundary : prompt.boundaries) {
+            if (boundary.publish && boundary.depth != 0 && boundary.depth < size) {
+                base->publish_depths.push_back(boundary.depth);
+            }
+        }
         const std::uint32_t full_output      = base->summary.effective_output_tokens == 0
                                                    ? 0U
                                                    : base->summary.effective_output_tokens - 1U;
@@ -278,11 +387,13 @@ public:
         return BasePlan(std::move(base));
     }
 
+    // Continues the lane's retained state when the prompt extends it: at the execution frontier
+    // when the prompt repeats the whole ledger, else at the turn checkpoint (the previous prompt's
+    // end) when the client re-rendered the generated turn differently. The rings cannot rewind,
+    // so there is no other resident depth.
     [[nodiscard]] Plan plan_request_for_lane(std::uint32_t lane, const PreparedPrompt& prompt,
                                              const BasePlan& base_plan,
                                              std::span<const std::uint32_t> capture_depths) {
-        (void)prompt;
-        (void)capture_depths;
         require_lane(lane);
         if (running(lanes[lane])) {
             throw std::logic_error("cannot plan a request while the lane is active");
@@ -294,7 +405,35 @@ public:
         plan->sampling                           = base.sampling;
         plan->kv_page_entitlement                = base.kv_page_entitlement;
         plan->kv_page_ceiling                    = base.kv_page_ceiling;
-        plan->reuse_base                         = 0;
+        plan->reusable                           = base.reusable;
+        const LaneState& state                   = lanes[lane];
+        const std::span<const TokenId> tokens(prompt.token_ids);
+        if (base.reusable && state.retained && state.kv) {
+            if (image::continues(tokens, state.ledger, state.execution_frontier)) {
+                plan->reuse      = PrefixReusePath::AppendAtFrontier;
+                plan->reuse_base = state.execution_frontier;
+            } else if (state.checkpoint.valid &&
+                       image::continues(tokens, state.ledger, state.checkpoint.frontier)) {
+                plan->reuse      = PrefixReusePath::RestoreTurnCheckpoint;
+                plan->reuse_base = state.checkpoint.frontier;
+            }
+        }
+        std::uint32_t previous = 0;
+        for (const std::uint32_t depth : capture_depths) {
+            if (depth <= previous) {
+                throw std::invalid_argument("capture depths must be strictly ascending");
+            }
+            previous = depth;
+            if (std::find(base.publish_depths.begin(), base.publish_depths.end(), depth) ==
+                base.publish_depths.end()) {
+                throw std::invalid_argument(
+                    "capture depth is not a publish boundary of the prompt");
+            }
+            if (depth > plan->reuse_base) { plan->capture_frontiers.push_back(depth); }
+        }
+        plan->summary.reusable_prompt_tokens = plan->reuse_base;
+        plan->summary.service_work_quanta =
+            service_work(plan->summary, plan->reuse_base) + plan->capture_frontiers.size();
         return Plan(std::move(plan));
     }
 
@@ -354,12 +493,32 @@ public:
         }
         const auto started = Clock::now();
         try {
-            state.kv.reset();
+            if (plan.reuse == PrefixReusePath::FullReset) {
+                state.kv.reset();
+                state.checkpoint = {};
+                state.kv.emplace(pool->reserve(plan.kv_page_entitlement));
+                state.kv->bind_row(static_cast<std::int32_t>(lane), device.stream);
+                reset_conv(lane);
+            } else {
+                const bool append = plan.reuse == PrefixReusePath::AppendAtFrontier;
+                if (!state.retained || !state.kv ||
+                    (append ? state.execution_frontier != plan.reuse_base
+                            : !state.checkpoint.valid ||
+                                  state.checkpoint.frontier != plan.reuse_base)) {
+                    throw std::logic_error("request plan no longer matches the retained lane");
+                }
+                order_after_checkpoint(lane);
+                if (!append) {
+                    pinned_to_lane(lane, plan.reuse_base, checkpoint_host[lane].data(),
+                                   device.stream);
+                }
+                state.kv->trim_tokens(plan.reuse_base);
+                state.kv->set_page_entitlement(
+                    std::max(state.kv->mapped_page_count(), plan.kv_page_entitlement));
+                state.checkpoint = {};
+            }
             state.retained = false;
-            state.kv.emplace(pool->reserve(plan.kv_page_entitlement));
-            state.kv->bind_row(static_cast<std::int32_t>(lane), device.stream);
             state.kv->materialize_tokens(prompt_tokens, device.stream);
-            reset_conv(lane);
             install_sampling(lane, plan.sampling);
             state.ledger.assign(prompt.token_ids.begin(), prompt.token_ids.end());
             state.execution_frontier = 0;
@@ -369,6 +528,10 @@ public:
             state.pending            = PendingKind::None;
             state.prompt_tokens      = prompt_tokens;
             state.reuse_base         = plan.reuse_base;
+            state.reuse              = plan.reuse;
+            state.reusable           = plan.reusable;
+            state.capture_frontiers  = plan.capture_frontiers;
+            state.captured.clear();
             state.cursor             = plan.reuse_base;
             state.prompt.emplace(std::move(prompt));
             state.lifecycle = Lifecycle::Prefilling;
@@ -451,6 +614,7 @@ public:
                 ingress->logical_positions[row] = frontier + 1;
                 ingress->sampling[row]          = state.sampling;
                 state.kv->materialize_tokens(state.execution_frontier + 1, device.stream);
+                order_decode_after_checkpoint(state, lane);
             }
             CUDA_CHECK(cudaMemcpyAsync(ingress_device.data, ingress, sizeof(DecodeIngress),
                                        cudaMemcpyHostToDevice, device.stream));
@@ -556,13 +720,23 @@ public:
         return lane < max_concurrency && lanes[lane].retained;
     }
 
-    [[nodiscard]] std::size_t retained_lane_resident_bytes(std::uint32_t) const noexcept {
-        return 0;
+    [[nodiscard]] std::size_t retained_lane_resident_bytes(std::uint32_t lane) const noexcept {
+        if (!has_retained_lane(lane) || !lanes[lane].kv) { return 0; }
+        const LaneState& state = lanes[lane];
+        return static_cast<std::size_t>(state.kv->mapped_page_count()) *
+                   pool->page_payload_bytes() +
+               lane_state_bytes(state.execution_frontier);
     }
 
-    [[nodiscard]] std::size_t retained_lane_reused_bytes(std::uint32_t,
-                                                         const Plan&) const noexcept {
-        return 0;
+    [[nodiscard]] std::size_t retained_lane_reused_bytes(std::uint32_t lane,
+                                                         const Plan& plan) const noexcept {
+        if (!has_retained_lane(lane) || plan.impl_ == nullptr ||
+            plan.impl_->reuse == PrefixReusePath::FullReset) {
+            return 0;
+        }
+        const std::uint32_t depth = plan.impl_->reuse_base;
+        return static_cast<std::size_t>(pages_for_tokens(depth)) * pool->page_payload_bytes() +
+               lane_state_bytes(depth);
     }
 
     void evict_retained_lane(std::uint32_t lane) noexcept {
@@ -576,73 +750,207 @@ public:
     }
 
     [[nodiscard]] std::uint32_t retained_lane_depth(std::uint32_t lane) const noexcept {
-        return has_retained_lane(lane) ? lanes[lane].execution_frontier : 0U;
+        return has_retained_lane(lane) ? static_cast<std::uint32_t>(lanes[lane].ledger.size()) : 0U;
     }
 
-    [[nodiscard]] std::uint32_t retained_lane_boundary_tokens(std::uint32_t) const noexcept {
-        return 0;
+    [[nodiscard]] std::uint32_t retained_lane_boundary_tokens(std::uint32_t lane) const noexcept {
+        return has_retained_lane(lane) && lanes[lane].checkpoint.valid
+                   ? lanes[lane].checkpoint.frontier
+                   : 0U;
     }
 
-    [[nodiscard]] std::string retained_lane_digest(std::uint32_t) const { return {}; }
-
-    [[nodiscard]] std::vector<SlotCheckpoint> retained_lane_checkpoints(std::uint32_t) const {
-        return {};
+    [[nodiscard]] std::string retained_lane_digest(std::uint32_t lane) const {
+        return has_retained_lane(lane) ? image::ledger_digest(lanes[lane].ledger) : std::string();
     }
 
-    [[nodiscard]] cache::ContinuationImage export_continuation_lane(std::uint32_t) const {
-        throw std::logic_error("the Inkling2 Program retains no continuation to export");
+    [[nodiscard]] std::vector<SlotCheckpoint> retained_lane_checkpoints(std::uint32_t lane) const {
+        if (retained_lane_boundary_tokens(lane) == 0) { return {}; }
+        const LaneState& state = lanes[lane];
+        return {SlotCheckpoint{
+            .frontier       = state.checkpoint.frontier,
+            .session_digest = image::ledger_digest(
+                std::span<const TokenId>(state.ledger).first(state.checkpoint.frontier))}};
     }
 
-    void fence_lane_for_export(std::uint32_t) {}
+    [[nodiscard]] cache::ContinuationImage export_continuation_lane(std::uint32_t lane) const {
+        return export_lane_image(lane, continuation_transfer, device.stream);
+    }
 
+    void fence_lane_for_export(std::uint32_t lane) {
+        require_lane(lane);
+        CUDA_CHECK(cudaEventRecord(events[lane].export_fence.get(), device.stream));
+    }
+
+    // Runs on the publication worker against the lane's fenced, untouched state.
     [[nodiscard]] cache::ContinuationImage
-    export_continuation_lane_background(std::uint32_t) const {
-        throw std::logic_error("the Inkling2 Program retains no continuation to export");
+    export_continuation_lane_background(std::uint32_t lane) const {
+        require_lane(lane);
+        CUDA_CHECK(cudaStreamWaitEvent(export_stream.get(), events[lane].export_fence.get(), 0));
+        return export_lane_image(lane, export_transfer, export_stream.get());
     }
 
-    [[nodiscard]] std::vector<PromptBoundaryAlias> boundary_aliases(const PreparedPrompt&) const {
-        return {};
+    [[nodiscard]] std::vector<PromptBoundaryAlias>
+    boundary_aliases(const PreparedPrompt& prompt) const {
+        return image::boundary_aliases(continuation_key, prompt);
     }
 
     [[nodiscard]] std::vector<CapturedContinuation>
-    take_captured_continuations_lane(std::uint32_t) {
-        return {};
+    take_captured_continuations_lane(std::uint32_t lane) {
+        if (lane >= max_concurrency) { return {}; }
+        return std::exchange(lanes[lane].captured, {});
     }
 
+    // A negative filter over the descriptor's prefix digests; never authorizes an import.
     [[nodiscard]] std::uint32_t
-    preflight_continuation_metadata(const cache::SessionCandidateDescriptor&,
-                                    const PreparedPrompt&) const noexcept {
+    preflight_continuation_metadata(const cache::SessionCandidateDescriptor& candidate,
+                                    const PreparedPrompt& prompt) const {
+        constexpr std::size_t kDigest = artifact::Sha256Digest{}.size();
+        if (!prompt.reusable || candidate.status != cache::CacheLookupStatus::Hit ||
+            candidate.image_format_version != image::kImageVersion ||
+            candidate.compatibility_key != continuation_key || candidate.frontier_tokens == 0 ||
+            candidate.frontier_tokens > capacity ||
+            candidate.frontier_prefix_digest.size() != kDigest ||
+            candidate.boundary_tokens > candidate.frontier_tokens ||
+            (candidate.boundary_tokens == 0) != candidate.boundary_prefix_digest.empty() ||
+            (candidate.boundary_tokens != 0 &&
+             candidate.boundary_prefix_digest.size() != kDigest)) {
+            return 0;
+        }
+        const std::span<const TokenId> tokens(prompt.token_ids);
+        const auto frontier = static_cast<std::uint32_t>(candidate.frontier_tokens);
+        const auto boundary = static_cast<std::uint32_t>(candidate.boundary_tokens);
+        if (frontier < tokens.size() &&
+            image::prefix_digest(tokens, frontier) == candidate.frontier_prefix_digest) {
+            return frontier;
+        }
+        if (boundary != 0 && boundary < tokens.size() &&
+            image::prefix_digest(tokens, boundary) == candidate.boundary_prefix_digest) {
+            return boundary;
+        }
         return 0;
     }
 
-    [[nodiscard]] std::uint32_t preflight_continuation(const cache::ContinuationImage&,
-                                                       const PreparedPrompt&,
-                                                       std::uint32_t* divergence) const noexcept {
+    // The depth an import of `candidate` would let the prompt continue from (zero: none). Checks
+    // identity, metadata, digests and segment inventory; the payload is decoded only by
+    // decode_continuation.
+    [[nodiscard]] std::uint32_t preflight_continuation(const cache::ContinuationImage& candidate,
+                                                       const PreparedPrompt& prompt,
+                                                       std::uint32_t* divergence) const {
         if (divergence != nullptr) { *divergence = 0; }
-        return 0;
+        if (!prompt.reusable) { return 0; }
+        const ImageFacts facts = validate_image(candidate);
+        const std::span<const TokenId> tokens(prompt.token_ids);
+        if (divergence != nullptr) { *divergence = image::common_prefix(tokens, facts.ledger); }
+        return reusable_depth(facts, tokens);
     }
 
     [[nodiscard]] std::shared_ptr<DecodedContinuation>
-    decode_continuation(const cache::ContinuationImage&) const {
-        throw std::runtime_error("the Inkling2 Program has no continuation image codec");
+    decode_continuation(const cache::ContinuationImage& candidate) const {
+        const image::FrontierMetadata metadata =
+            image::decode_frontier(candidate.frontier_metadata);
+        const std::optional<std::uint32_t> boundary =
+            image::decode_boundary(candidate.boundary_metadata);
+        const std::uint32_t frontier = metadata.execution_frontier;
+        if (frontier > capacity || (boundary && *boundary > frontier)) {
+            throw std::invalid_argument("continuation image frontier exceeds the context");
+        }
+        auto out       = std::make_shared<DecodedContinuation>();
+        out->global_kv = image::decode_paged(candidate.segments, *pool, frontier);
+        out->lane      = lane_segment(candidate, image::kLaneSegment, frontier);
+        if (boundary) {
+            out->checkpoint = lane_segment(candidate, image::kCheckpointSegment, *boundary);
+        }
+        return out;
     }
 
     [[nodiscard]] ContinuationRestoreFailure
-    import_continuation_lane(std::uint32_t, const cache::ContinuationImage&,
-                             const DecodedContinuation&, const PreparedPrompt&, std::int32_t,
-                             runtime::KvPageFootprint) noexcept {
-        return ContinuationRestoreFailure::MetadataMismatch;
+    import_continuation_lane(std::uint32_t lane, const cache::ContinuationImage& candidate,
+                             const DecodedContinuation& decoded, const PreparedPrompt& prompt,
+                             std::int32_t adapter, runtime::KvPageFootprint entitlement) {
+        using Failure = ContinuationRestoreFailure;
+        if (lane >= max_concurrency || running(lanes[lane]) || lanes[lane].retained ||
+            lanes[lane].kv) {
+            return Failure::LaneUnavailable;
+        }
+        if (adapter != -1) { return Failure::MetadataMismatch; }
+        ImageFacts facts;
+        try {
+            facts = validate_image(candidate);
+        } catch (const std::exception&) { return Failure::MetadataMismatch; }
+        if (reusable_depth(facts, prompt.token_ids) == 0) { return Failure::VerifyDepthMismatch; }
+        if (decoded.global_kv.valid_tokens != facts.frontier ||
+            decoded.lane.size() != lane_state_bytes(facts.frontier) ||
+            decoded.checkpoint.has_value() != facts.boundary.has_value() ||
+            (facts.boundary && decoded.checkpoint->size() != lane_state_bytes(*facts.boundary))) {
+            return Failure::MetadataMismatch;
+        }
+        const std::uint32_t pages =
+            std::max(pages_for_tokens(facts.frontier), entitlement.text_pages);
+        if (!kv_reservation_fits(pages, 0)) { return Failure::KvReservationExhausted; }
+        try {
+            install_image(lane, std::move(facts), decoded, pages);
+        } catch (...) {
+            try {
+                device.synchronize();
+            } catch (...) {}
+            clear_lane(lane);
+            return Failure::DecodeFailed;
+        }
+        return Failure::None;
     }
 
-    [[nodiscard]] runtime::RetainedSessionSnapshot save_retained_lane(std::uint32_t,
-                                                                      std::string_view) {
-        throw std::runtime_error("the Inkling2 Program retains no session to save");
+    // A slot snapshot is the lane's continuation image in the cache's wire form, bound to the
+    // caller's model binding.
+    [[nodiscard]] runtime::RetainedSessionSnapshot save_retained_lane(std::uint32_t lane,
+                                                                      std::string_view binding) {
+        require_lane(lane);
+        if (running(lanes[lane])) {
+            throw std::logic_error("cannot snapshot a lane with an active request");
+        }
+        if (!lanes[lane].retained || !lanes[lane].kv) {
+            throw std::invalid_argument("lane holds no retained session");
+        }
+        if (binding.size() > image::kMaximumBinding) {
+            throw std::invalid_argument("session snapshot model binding is too long");
+        }
+        runtime::RetainedSessionSnapshot snapshot;
+        snapshot.bytes = image::encode_snapshot(
+            binding, export_lane_image(lane, continuation_transfer, device.stream));
+        snapshot.tokens         = static_cast<std::uint32_t>(lanes[lane].ledger.size());
+        snapshot.session_digest = image::ledger_digest(lanes[lane].ledger);
+        return snapshot;
     }
 
-    [[nodiscard]] std::uint32_t restore_retained_lane(std::uint32_t, std::span<const std::uint8_t>,
-                                                      std::string_view,
+    [[nodiscard]] std::uint32_t restore_retained_lane(std::uint32_t lane,
+                                                      std::span<const std::uint8_t> snapshot,
+                                                      std::string_view binding,
                                                       const std::function<void(std::uint32_t)>&) {
-        throw std::runtime_error("the Inkling2 Program cannot restore saved sessions");
+        require_lane(lane);
+        if (running(lanes[lane])) {
+            throw std::logic_error("cannot restore into a lane with an active request");
+        }
+        if (lanes[lane].retained || lanes[lane].kv) {
+            throw std::logic_error("cannot restore into a lane holding a retained session");
+        }
+        const cache::ContinuationImage restored = image::decode_snapshot(snapshot, binding);
+        ImageFacts facts                        = validate_image(restored);
+        const std::shared_ptr<DecodedContinuation> decoded = decode_continuation(restored);
+        const std::uint32_t pages                          = pages_for_tokens(facts.frontier);
+        if (!kv_reservation_fits(pages, 0)) {
+            throw std::invalid_argument(
+                "session snapshot does not fit the free KV capacity; evict other sessions first");
+        }
+        const auto tokens = static_cast<std::uint32_t>(facts.ledger.size());
+        try {
+            install_image(lane, std::move(facts), *decoded, pages);
+        } catch (...) {
+            try {
+                device.synchronize();
+            } catch (...) {}
+            clear_lane(lane);
+            throw;
+        }
+        return tokens;
     }
 
     // -------------------------------------------------------------------------- telemetry
@@ -721,6 +1029,20 @@ public:
     std::array<DecodeGraphFamily, kMaximumConcurrency> decode_graphs{};
     std::size_t graph_observed_bytes = 0;
 
+    SpanObserver* observer = nullptr;
+
+    // Continuation identity and transfers.
+    cache::Bytes continuation_key;
+    // Turn-checkpoint lane states, one pinned buffer per lane, declared before the streams that
+    // write them so the streams drain first on destruction.
+    std::vector<PinnedHostBuffer> checkpoint_host;
+    mutable PinnedTransferBuffer continuation_transfer{kContinuationTransferBytes};
+    mutable PinnedTransferBuffer export_transfer{kContinuationTransferBytes};
+    CudaStream checkpoint_stream;
+    CudaStream export_stream;
+    CudaEvent checkpoint_fork;
+    std::array<LaneEvents, kMaximumConcurrency> events;
+
 private:
     static void require_lane_index(std::uint32_t lane, std::uint32_t lanes_count) {
         if (lane >= lanes_count) { throw std::out_of_range("request lane is out of range"); }
@@ -787,6 +1109,8 @@ private:
         }
     }
 
+    // An in-flight checkpoint capture may still read the lane; its bytes are simply never used,
+    // and every later host access to the buffer first settles the lane's last capture.
     void clear_lane(std::uint32_t lane) noexcept {
         LaneState& state = lanes[lane];
         state.kv.reset();
@@ -795,17 +1119,339 @@ private:
         state.execution_frontier = 0;
         state.ledger_frontier    = 0;
         state.retained           = false;
-        state.pending            = PendingKind::None;
-        state.lifecycle          = Lifecycle::Empty;
+        state.checkpoint         = {};
+        state.reusable           = false;
+        state.capture_frontiers.clear();
+        state.captured.clear();
+        state.pending   = PendingKind::None;
+        state.lifecycle = Lifecycle::Empty;
     }
 
-    // A finished request: the lane releases its pages. Retention of finished sessions joins with
-    // the continuation-state transactions.
+    // A finished request. A reusable one leaves the lane retained: its pages through the
+    // execution frontier, its ledger (with the sampled, unexecuted last token) and its turn
+    // checkpoint. Otherwise the lane releases everything.
     void complete_lane(std::uint32_t lane) noexcept {
-        GenerationTimings timings = lanes[lane].timings;
+        LaneState& state                = lanes[lane];
+        const GenerationTimings timings = state.timings;
+        if (state.reusable && state.kv && state.execution_frontier != 0) {
+            try {
+                state.kv->trim_tokens(state.execution_frontier);
+                state.kv->cancel_unmapped_entitlement();
+                state.prompt.reset();
+                state.capture_frontiers.clear();
+                state.pending   = PendingKind::None;
+                state.retained  = true;
+                state.lifecycle = Lifecycle::Complete;
+                return;
+            } catch (...) {}
+        }
         clear_lane(lane);
-        lanes[lane].timings   = timings;
-        lanes[lane].lifecycle = Lifecycle::Complete;
+        state.timings   = timings;
+        state.lifecycle = Lifecycle::Complete;
+    }
+
+    // ------------------------------------------------------------ continuation state transfer
+
+    // One strided run of a lane's state: `height` rows of `width` bytes, at `device_pitch` on the
+    // device and `host_pitch` in the lane-state bytes (see continuation_image.h for the layout).
+    struct LanePiece {
+        std::uint8_t* device     = nullptr;
+        std::size_t device_pitch = 0;
+        std::size_t offset       = 0;
+        std::size_t host_pitch   = 0;
+        std::size_t width        = 0;
+        std::size_t height       = 0;
+        bool conv                = false;
+    };
+
+    [[nodiscard]] static std::uint32_t lane_rows(std::uint32_t frontier) noexcept {
+        return std::min(frontier, static_cast<std::uint32_t>(Text::sliding_window));
+    }
+
+    [[nodiscard]] static std::size_t lane_state_bytes(std::uint32_t frontier) noexcept {
+        return static_cast<std::size_t>(kSlidingVisits<Text>) * 2U * lane_rows(frontier) *
+                   Geometry::kv_row_bytes +
+               Geometry::conv_slot_bytes;
+    }
+
+    [[nodiscard]] std::vector<LanePiece> lane_pieces(std::uint32_t lane,
+                                                     std::uint32_t frontier) const {
+        constexpr std::size_t row   = static_cast<std::size_t>(Text::head_dim) * 2U;
+        constexpr auto heads        = static_cast<std::size_t>(Text::kv_heads);
+        const std::uint32_t ring    = rings->capacity();
+        const std::size_t pitch     = static_cast<std::size_t>(rings->padded_capacity()) * row;
+        const std::uint32_t rows    = lane_rows(frontier);
+        const std::uint32_t first   = (frontier - rows) % ring;
+        const std::uint32_t leading = std::min(rows, ring - first);
+        std::vector<LanePiece> out;
+        std::size_t offset = 0;
+        for (std::uint32_t layer = 0; layer < rings->layer_count(); ++layer) {
+            const CyclicKVCacheLayerView view = rings->layer_view(layer);
+            for (const Tensor& plane : {view.k, view.v}) {
+                auto* base = static_cast<std::uint8_t*>(plane.data) + lane * heads * pitch;
+                out.push_back(
+                    {base + first * row, pitch, offset, rows * row, leading * row, heads});
+                if (leading < rows) {
+                    out.push_back({base, pitch, offset + leading * row, rows * row,
+                                   (rows - leading) * row, heads});
+                }
+                offset += heads * rows * row;
+            }
+        }
+        for (const Tensor& states : conv) {
+            const Tensor slot = states.slice(2, committed_conv_slot(lane), 1);
+            out.push_back({static_cast<std::uint8_t*>(slot.data), slot.bytes(), offset,
+                           slot.bytes(), slot.bytes(), 1, true});
+            offset += slot.bytes();
+        }
+        if (offset != lane_state_bytes(frontier)) {
+            throw std::logic_error("lane state layout does not match its byte count");
+        }
+        return out;
+    }
+
+    void lane_to_bytes(std::uint32_t lane, std::uint32_t frontier, cache::Bytes& out,
+                       PinnedTransferBuffer& transfer, cudaStream_t stream) const {
+        out.resize(lane_state_bytes(frontier));
+        std::vector<DeviceToHostTransfer> copies;
+        for (const LanePiece& piece : lane_pieces(lane, frontier)) {
+            for (std::size_t row = 0; row < piece.height; ++row) {
+                copies.push_back({&out, piece.offset + row * piece.host_pitch,
+                                  piece.device + row * piece.device_pitch, piece.width});
+            }
+        }
+        transfer.copy_device_to_host(copies, stream);
+    }
+
+    void bytes_to_lane(std::uint32_t lane, std::uint32_t frontier, const cache::Bytes& in,
+                       PinnedTransferBuffer& transfer, cudaStream_t stream) {
+        if (in.size() != lane_state_bytes(frontier)) {
+            throw std::invalid_argument("continuation lane state has an incompatible extent");
+        }
+        std::vector<HostToDeviceTransfer> copies;
+        for (const LanePiece& piece : lane_pieces(lane, frontier)) {
+            for (std::size_t row = 0; row < piece.height; ++row) {
+                copies.push_back({piece.device + row * piece.device_pitch, &in,
+                                  piece.offset + row * piece.host_pitch, piece.width});
+            }
+        }
+        transfer.copy_host_to_device(copies, stream);
+    }
+
+    // Asynchronous copies between the lane and a pinned lane-state buffer; `conv` selects the
+    // conv or the ring pieces.
+    void lane_to_pinned(std::uint32_t lane, std::uint32_t frontier, void* host, bool conv,
+                        cudaStream_t stream) const {
+        auto* base = static_cast<std::uint8_t*>(host);
+        for (const LanePiece& piece : lane_pieces(lane, frontier)) {
+            if (piece.conv != conv) { continue; }
+            CUDA_CHECK(cudaMemcpy2DAsync(base + piece.offset, piece.host_pitch, piece.device,
+                                         piece.device_pitch, piece.width, piece.height,
+                                         cudaMemcpyDeviceToHost, stream));
+        }
+    }
+
+    void pinned_to_lane(std::uint32_t lane, std::uint32_t frontier, const void* host,
+                        cudaStream_t stream) {
+        const auto* base = static_cast<const std::uint8_t*>(host);
+        for (const LanePiece& piece : lane_pieces(lane, frontier)) {
+            CUDA_CHECK(cudaMemcpy2DAsync(piece.device, piece.device_pitch, base + piece.offset,
+                                         piece.host_pitch, piece.width, piece.height,
+                                         cudaMemcpyHostToDevice, stream));
+        }
+    }
+
+    // ------------------------------------------------------------------- turn checkpoints
+
+    // Captures the lane state at `frontier` (the prompt end) into the lane's pinned buffer on the
+    // checkpoint stream, overlapping the first decode rounds.
+    void capture_checkpoint(std::uint32_t lane, std::uint32_t frontier) {
+        cudaStream_t stream = checkpoint_stream.get();
+        void* host          = checkpoint_host[lane].data();
+        CUDA_CHECK(cudaEventRecord(checkpoint_fork.get(), device.stream));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, checkpoint_fork.get(), 0));
+        lane_to_pinned(lane, frontier, host, true, stream);
+        CUDA_CHECK(cudaEventRecord(events[lane].checkpoint_conv.get(), stream));
+        lane_to_pinned(lane, frontier, host, false, stream);
+        CUDA_CHECK(cudaEventRecord(events[lane].checkpoint_ring.get(), stream));
+        lanes[lane].checkpoint = TurnCheckpoint{
+            .valid = true, .frontier = frontier, .conv_pending = true, .ring_pending = true};
+    }
+
+    // Orders the device stream after a pending capture before the lane's state is rewritten.
+    void order_after_checkpoint(std::uint32_t lane) {
+        TurnCheckpoint& checkpoint = lanes[lane].checkpoint;
+        if (checkpoint.conv_pending) {
+            CUDA_CHECK(cudaStreamWaitEvent(device.stream, events[lane].checkpoint_conv.get(), 0));
+            checkpoint.conv_pending = false;
+        }
+        if (checkpoint.ring_pending) {
+            CUDA_CHECK(cudaStreamWaitEvent(device.stream, events[lane].checkpoint_ring.get(), 0));
+            checkpoint.ring_pending = false;
+        }
+    }
+
+    // A decode round rewrites the conv state at once and, from `frontier + verify_columns` on, a
+    // ring row the checkpoint holds.
+    void order_decode_after_checkpoint(LaneState& state, std::uint32_t lane) {
+        TurnCheckpoint& checkpoint = state.checkpoint;
+        if (checkpoint.conv_pending) {
+            CUDA_CHECK(cudaStreamWaitEvent(device.stream, events[lane].checkpoint_conv.get(), 0));
+            checkpoint.conv_pending = false;
+        }
+        constexpr std::uint32_t slack = Geometry::ring_rows - Text::sliding_window;
+        if (checkpoint.ring_pending && state.execution_frontier >= checkpoint.frontier + slack) {
+            CUDA_CHECK(cudaStreamWaitEvent(device.stream, events[lane].checkpoint_ring.get(), 0));
+            checkpoint.ring_pending = false;
+        }
+    }
+
+    // The lane's checkpoint bytes once its capture has landed, for a host reader or writer.
+    [[nodiscard]] std::uint8_t* settled_checkpoint_host(std::uint32_t lane) const {
+        CUDA_CHECK(cudaEventSynchronize(events[lane].checkpoint_ring.get()));
+        return static_cast<std::uint8_t*>(checkpoint_host[lane].data());
+    }
+
+    // ------------------------------------------------------------------- continuation images
+
+    // The state of the lane at `frontier` as an image whose ledger is `ledger` (the executed
+    // tokens, plus the sampled token of a completed turn), with the turn checkpoint at `boundary`.
+    [[nodiscard]] cache::ContinuationImage build_image(std::uint32_t lane, std::uint32_t frontier,
+                                                       std::span<const TokenId> ledger,
+                                                       std::optional<std::uint32_t> boundary,
+                                                       PinnedTransferBuffer& transfer,
+                                                       cudaStream_t stream) const {
+        const LaneState& state = lanes[lane];
+        cache::ContinuationImage out;
+        out.format_version         = image::kImageVersion;
+        out.compatibility_key      = continuation_key;
+        out.frontier_tokens        = frontier;
+        out.boundary_tokens        = boundary.value_or(0);
+        out.prefix_identity        = image::encode_prefix(ledger);
+        out.frontier_prefix_digest = image::prefix_digest(ledger, frontier);
+        if (boundary) { out.boundary_prefix_digest = image::prefix_digest(ledger, *boundary); }
+        out.frontier_metadata = image::encode_frontier(
+            image::FrontierMetadata{.execution_frontier = frontier,
+                                    .ledger_frontier = static_cast<std::uint32_t>(ledger.size())});
+        out.boundary_metadata = image::encode_boundary(boundary);
+        image::emit_paged(out.segments,
+                          export_paged_kv_logical(*state.kv, frontier, transfer, stream));
+        cache::Bytes current;
+        lane_to_bytes(lane, frontier, current, transfer, stream);
+        out.segments.emplace(image::kLaneSegment, std::move(current));
+        if (boundary) {
+            const std::uint8_t* host = settled_checkpoint_host(lane);
+            out.segments.emplace(image::kCheckpointSegment,
+                                 cache::Bytes(host, host + lane_state_bytes(*boundary)));
+        }
+        return out;
+    }
+
+    [[nodiscard]] cache::ContinuationImage export_lane_image(std::uint32_t lane,
+                                                             PinnedTransferBuffer& transfer,
+                                                             cudaStream_t stream) const {
+        require_lane(lane);
+        const LaneState& state       = lanes[lane];
+        const std::uint32_t frontier = state.execution_frontier;
+        if (!state.retained || !state.kv || frontier == 0 ||
+            (state.ledger.size() != frontier && state.ledger.size() != frontier + 1U) ||
+            (state.checkpoint.valid && state.checkpoint.frontier > frontier)) {
+            throw std::logic_error("lane is not a complete exportable continuation");
+        }
+        return build_image(lane, frontier, state.ledger,
+                           state.checkpoint.valid ? std::optional(state.checkpoint.frontier)
+                                                  : std::nullopt,
+                           transfer, stream);
+    }
+
+    struct ImageFacts {
+        std::uint32_t frontier = 0;
+        std::optional<std::uint32_t> boundary;
+        std::vector<TokenId> ledger;
+    };
+
+    // Identity, metadata, prefix digests and segment inventory of an image; throws on mismatch.
+    [[nodiscard]] ImageFacts validate_image(const cache::ContinuationImage& candidate) const {
+        if (candidate.format_version != image::kImageVersion ||
+            candidate.compatibility_key != continuation_key) {
+            throw std::invalid_argument("continuation image is incompatible with this Engine");
+        }
+        const image::FrontierMetadata metadata =
+            image::decode_frontier(candidate.frontier_metadata);
+        ImageFacts facts;
+        facts.frontier = metadata.execution_frontier;
+        facts.boundary = image::decode_boundary(candidate.boundary_metadata);
+        if (facts.frontier > capacity || candidate.frontier_tokens != facts.frontier ||
+            candidate.boundary_tokens != facts.boundary.value_or(0) ||
+            (facts.boundary && *facts.boundary > facts.frontier)) {
+            throw std::invalid_argument("continuation image frontiers are inconsistent");
+        }
+        facts.ledger = image::decode_prefix(candidate.prefix_identity,
+                                            static_cast<std::size_t>(capacity) + 1U);
+        if (facts.ledger.size() != metadata.ledger_frontier ||
+            std::any_of(facts.ledger.begin(), facts.ledger.end(),
+                        [](TokenId token) { return token < 0 || token >= Text::token_domain; })) {
+            throw std::invalid_argument("continuation image ledger is invalid");
+        }
+        if (image::prefix_digest(facts.ledger, facts.frontier) !=
+                candidate.frontier_prefix_digest ||
+            (facts.boundary ? image::prefix_digest(facts.ledger, *facts.boundary) !=
+                                  candidate.boundary_prefix_digest
+                            : !candidate.boundary_prefix_digest.empty())) {
+            throw std::invalid_argument("continuation image prefix digests do not match");
+        }
+        if (!image::has_inventory(
+                candidate,
+                image::segment_inventory(pool->plane_count(), facts.boundary.has_value()))) {
+            throw std::invalid_argument("continuation image segment inventory differs");
+        }
+        return facts;
+    }
+
+    [[nodiscard]] static std::uint32_t reusable_depth(const ImageFacts& facts,
+                                                      std::span<const TokenId> prompt) noexcept {
+        if (image::continues(prompt, facts.ledger, facts.frontier)) { return facts.frontier; }
+        if (facts.boundary && image::continues(prompt, facts.ledger, *facts.boundary)) {
+            return *facts.boundary;
+        }
+        return 0;
+    }
+
+    [[nodiscard]] static cache::Bytes lane_segment(const cache::ContinuationImage& candidate,
+                                                   std::string_view name, std::uint32_t frontier) {
+        const auto found = candidate.segments.find(std::string(name));
+        if (found == candidate.segments.end() ||
+            found->second.size() != lane_state_bytes(frontier)) {
+            throw std::invalid_argument("continuation lane state is missing or missized");
+        }
+        return found->second;
+    }
+
+    // Installs a validated, decoded image into a free lane as its retained continuation: the
+    // global KV, the lane state at the frontier and the turn checkpoint.
+    void install_image(std::uint32_t lane, ImageFacts&& facts, const DecodedContinuation& decoded,
+                       std::uint32_t pages) {
+        LaneState& state         = lanes[lane];
+        std::uint8_t* checkpoint = settled_checkpoint_host(lane);
+        state.checkpoint         = {};
+        state.kv.emplace(pool->reserve(pages));
+        import_paged_kv_logical(*state.kv, decoded.global_kv, continuation_transfer, device.stream);
+        state.kv->bind_row(static_cast<std::int32_t>(lane), device.stream);
+        bytes_to_lane(lane, facts.frontier, decoded.lane, continuation_transfer, device.stream);
+        device.synchronize();
+        if (facts.boundary) {
+            std::memcpy(checkpoint, decoded.checkpoint->data(), decoded.checkpoint->size());
+            state.checkpoint = TurnCheckpoint{.valid = true, .frontier = *facts.boundary};
+        }
+        state.ledger             = std::move(facts.ledger);
+        state.execution_frontier = facts.frontier;
+        state.ledger_frontier    = static_cast<std::uint32_t>(state.ledger.size());
+        state.prompt.reset();
+        state.pending   = PendingKind::None;
+        state.timings   = {};
+        state.reusable  = false;
+        state.retained  = true;
+        state.lifecycle = Lifecycle::Complete;
     }
 
     void resolve_pending(std::uint32_t lane, bool terminal) {
@@ -836,7 +1482,12 @@ private:
         LaneState& state          = lanes[lane];
         const auto started        = Clock::now();
         const std::uint32_t begin = state.cursor;
-        const std::uint32_t end   = std::min(state.prompt_tokens, begin + prefill_chunk);
+        std::uint32_t end         = std::min(state.prompt_tokens, begin + prefill_chunk);
+        // A chunk ends on every capture frontier so the lane's state there can be exported.
+        const auto capture =
+            std::find_if(state.capture_frontiers.begin(), state.capture_frontiers.end(),
+                         [&](std::uint32_t depth) { return depth > begin; });
+        if (capture != state.capture_frontiers.end()) { end = std::min(end, *capture); }
         const auto width          = static_cast<std::int32_t>(end - begin);
         const bool last           = end == state.prompt_tokens;
 
@@ -879,13 +1530,20 @@ private:
         }
         device.synchronize();
         state.cursor = end;
+        if (capture != state.capture_frontiers.end() && *capture == end) {
+            state.captured.push_back(CapturedContinuation{
+                .depth = end,
+                .image = build_image(lane, end, std::span<const TokenId>(ids).first(end),
+                                     std::nullopt, continuation_transfer, device.stream)});
+        }
+        if (last && state.reusable) { capture_checkpoint(lane, end); }
         state.timings.prefill_seconds +=
             std::chrono::duration<double>(Clock::now() - started).count();
 
         runtime::PrefillStepResult result;
         result.summary                 = runtime::BeginSummary{.prompt_tokens        = state.prompt_tokens,
                                                                .reused_prompt_tokens = state.reuse_base,
-                                                               .prefix_reuse_path    = PrefixReusePath::FullReset};
+                                                               .prefix_reuse_path    = state.reuse};
         result.processed_prompt_tokens = end - begin;
         result.host_input_consumed     = true;
         if (!last) { return result; }
@@ -1021,7 +1679,9 @@ private:
 
     // DSpark seam: the drafter's target features are the outputs of visits 4, 22 and 40 and the
     // final normed hidden of every committed position. Nothing consumes them without a drafter.
-    void capture_visit_output(const SpanControl&, int, const Tensor&) {}
+    void capture_visit_output(const SpanControl&, int visit, const Tensor& partial) {
+        if (observer != nullptr) { observer->visit_output(visit, partial); }
+    }
 
     void run_visits(const SpanControl& span, SpanBuffers& b) {
         cudaStream_t stream = device.stream;
@@ -1071,6 +1731,7 @@ private:
         ops::linear_fp32(b.hidden, model.unembed, b.logits, stream);
         Tensor real = b.logits.slice(0, 0, Text::token_domain);
         ops::tanh_softcap(real, Text::logit_softcap, real, stream);
+        if (observer != nullptr) { observer->readout(b.hidden, b.logits); }
         ops::sample(b.logits, b.sampled, Text::token_domain, span.sampling, span.logical_positions,
                     span.purpose, workspace, stream);
     }

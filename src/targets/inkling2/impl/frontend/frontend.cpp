@@ -101,7 +101,9 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
     for (const frontend_internal::ChatBoundary& boundary : rendered.boundaries) {
         const auto depth = static_cast<std::uint32_t>(boundary.token_offset);
         if (depth <= previous || depth > prompt.token_ids.size()) { continue; }
-        prompt.boundaries.push_back(PromptBoundary{.depth = depth});
+        prompt.boundaries.push_back(PromptBoundary{
+            .depth   = depth,
+            .publish = boundary.kind == frontend_internal::ChatBoundaryKind::ReasoningEffort});
         previous = depth;
     }
     prompt.prepare_seconds_ = std::chrono::duration<double>(Clock::now() - start).count();

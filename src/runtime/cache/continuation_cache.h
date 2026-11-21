@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -293,5 +294,9 @@ private:
 
 [[nodiscard]] ContentId content_id(const ContinuationImage& image);
 [[nodiscard]] std::size_t continuation_image_bytes(const ContinuationImage& image);
+// The cache's own self-describing wire form of one image, for a target that stores an image
+// outside the cache (a slot snapshot file). Decoding validates framing only.
+[[nodiscard]] Bytes encode_continuation_image(const ContinuationImage& image);
+[[nodiscard]] ContinuationImage decode_continuation_image(std::span<const std::uint8_t> bytes);
 
 } // namespace ninfer::cache

@@ -174,6 +174,21 @@ if(NINFER_BUILD_INKLING2_MINI)
     ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
   target_link_libraries(ninfer_inkling2_mini_load_test PRIVATE CUDA::cudart)
   set_tests_properties(ninfer_inkling2_mini_load_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Program qualification against the reference oracle's fixtures, opt-in through
+  # NINFER_INKLING2_MINI_WEIGHTS and NINFER_INKLING2_MINI_FIXTURES.
+  ninfer_add_test(ninfer_inkling2_mini_program_parity_test
+    SOURCES targets/inkling2_mini/test_program_parity.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_inkling2_mini_program_parity_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+  target_link_libraries(ninfer_inkling2_mini_program_parity_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_inkling2_mini_program_parity_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Real-artifact Engine route, opt-in through NINFER_INKLING2_MINI_WEIGHTS.
+  ninfer_add_test(ninfer_inkling2_mini_engine_real_test
+    SOURCES targets/inkling2_mini/test_engine_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_inkling2_mini_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 if(NINFER_BUILD_QWEN3_8_27B)
   ninfer_add_test(ninfer_qwen3_8_27b_prefix_real_test

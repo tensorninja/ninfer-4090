@@ -21,8 +21,12 @@ using PublishedOutput = frontend_internal::PublishedOutput;
 
 // One content-addressed prompt boundary: the rendered prefix [0, depth) ends after a complete
 // template block, so a later prompt that renders the same prefix may continue its state.
+// `publish` marks the end of the shared preamble (tool declaration, system messages and the
+// reasoning-effort block), the prefix other conversations are expected to share; a request that
+// prefills through it publishes its state there.
 struct PromptBoundary {
     std::uint32_t depth = 0;
+    bool publish        = false;
 };
 
 // An owning prepared prompt. The token row is the complete model input: the chat rendering, or the
