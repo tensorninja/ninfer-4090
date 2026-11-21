@@ -15,6 +15,7 @@
 #include <ninfer/targets/inkling2/lane_state.h>
 #include <ninfer/targets/inkling2/schedule.h>
 #include <ninfer/targets/inkling2/startup_features.h>
+#include <ninfer/targets/inkling2/vision.h>
 
 #include <algorithm>
 #include <array>
@@ -102,6 +103,7 @@ struct PersistentLayout {
     std::array<TensorRegion, kConvTensors> conv{};
     TensorRegion token_counts;   // I32 [token_domain, lanes]
     TensorRegion prefill_io;     // I32 [2 * prefill_chunk + 4]: tokens, positions, selector
+    TensorRegion image_rows;     // projected BF16 rows, kept across interleaved prefill chunks
     LayoutRegion decode_ingress; // DecodeIngress
     TensorRegion blend_sync;     // I32 [kLoopMessageBlendSyncInts]: loop_message_blend counters
     std::size_t bytes = 0;
@@ -155,6 +157,12 @@ template <class Text>
     }
     layout.token_counts = builder.add_tensor(DType::I32, {Text::token_domain, lanes}, 256,
                                              "inkling2 sampling token counts");
+    if (inputs.features.vision) {
+        const int cells =
+            static_cast<int>(std::min(inputs.capacity, inputs.features.vision_max_tokens));
+        layout.image_rows = builder.add_tensor(DType::BF16, {Text::hidden, cells, lanes}, 256,
+                                               "inkling2 projected image rows");
+    }
     layout.prefill_io =
         builder.add_tensor(DType::I32, {static_cast<std::int32_t>(2 * inputs.prefill_chunk + 4)},
                            256, "inkling2 prefill ingress");
@@ -251,8 +259,16 @@ template <class Variant>
 [[nodiscard]] std::size_t workspace_bytes(const PlanInputs& inputs) {
     const auto chunk = static_cast<std::int32_t>(inputs.prefill_chunk);
     const auto lanes = static_cast<std::int32_t>(inputs.max_concurrency);
-    return std::max(span_workspace_bytes<Variant>(inputs, chunk, 1, 1),
-                    span_workspace_bytes<Variant>(inputs, 1, lanes, lanes));
+    std::size_t vision_bytes = 0;
+    if (inputs.features.vision) {
+        const int cells =
+            static_cast<int>(std::min(inputs.capacity, inputs.features.vision_max_tokens));
+        WorkspaceLayoutBuilder upload;
+        (void)upload.alloc(DType::BF16, {1200, 4 * cells});
+        vision_bytes = upload.peak_bytes(256) + vision_workspace_bytes(2, 2 * cells);
+    }
+    return std::max({span_workspace_bytes<Variant>(inputs, chunk, 1, 1),
+                     span_workspace_bytes<Variant>(inputs, 1, lanes, lanes), vision_bytes});
 }
 
 } // namespace ninfer::targets::inkling2::detail

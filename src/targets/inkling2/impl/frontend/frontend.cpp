@@ -1,4 +1,5 @@
 #include <ninfer/targets/inkling2/frontend.h>
+#include "media/decode/decode.h"
 
 #include "targets/inkling2/impl/frontend/chat_template.h"
 #include "targets/inkling2/impl/frontend/tokenizer.h"
@@ -15,13 +16,15 @@ namespace ninfer::targets::inkling2 {
 class Frontend::Impl {
 public:
     Impl(const FrontendResources& resources,
-         std::shared_ptr<const frontend_internal::Tokenizer> tokenizer_in)
+         std::shared_ptr<const frontend_internal::Tokenizer> tokenizer_in,
+         StartupFeatures features_in)
         : tokenizer(std::move(tokenizer_in)),
-          chat(frontend_internal::ChatTemplate::resolve(resources.chat_template_jinja, tokenizer)) {
-    }
+          chat(frontend_internal::ChatTemplate::resolve(resources.chat_template_jinja, tokenizer)),
+          features(features_in) {}
 
     std::shared_ptr<const frontend_internal::Tokenizer> tokenizer;
     frontend_internal::ChatTemplate chat;
+    StartupFeatures features;
 };
 
 namespace {
@@ -75,22 +78,20 @@ std::vector<frontend_internal::ChatMessage> chat_messages(const std::vector<Chat
             converted.tool_calls.push_back(frontend_internal::ChatToolCall{
                 .id = call.id, .name = call.name, .arguments_json = call.arguments_json});
         }
-        for (const MessagePart& part : message.parts) {
-            if (part.kind == MessagePartKind::Media) {
-                throw RequestError(RequestErrorKind::Unavailable,
-                                   "Inkling 2 Mini image input is not available in this build");
-            }
-        }
         if (message.parts.empty()) {
             converted.form = frontend_internal::ContentForm::Absent;
-        } else if (message.parts.size() == 1) {
+        } else if (message.parts.size() == 1 &&
+                   message.parts.front().kind == MessagePartKind::Text) {
             converted.form    = frontend_internal::ContentForm::String;
             converted.content = message.parts.front().text;
         } else {
             converted.form = frontend_internal::ContentForm::Parts;
             for (const MessagePart& part : message.parts) {
-                converted.parts.push_back(frontend_internal::ChatPart{
-                    .kind = frontend_internal::ChatPartKind::Text, .text = part.text});
+                converted.parts.push_back(
+                    frontend_internal::ChatPart{.kind = part.kind == MessagePartKind::Media
+                                                            ? frontend_internal::ChatPartKind::Image
+                                                            : frontend_internal::ChatPartKind::Text,
+                                                .text = part.text});
             }
         }
         out.push_back(std::move(converted));
@@ -98,27 +99,70 @@ std::vector<frontend_internal::ChatMessage> chat_messages(const std::vector<Chat
     return out;
 }
 
-frontend_internal::RenderedChat render(const Frontend::Impl& impl, const PromptInput& input) {
+frontend_internal::RenderedChat render(const Frontend::Impl& impl, const PromptInput& input,
+                                       PreparedPrompt* prompt) {
     if (input.messages.empty()) { throw std::invalid_argument("prompt has no messages"); }
     frontend_internal::ChatRenderOptions options;
     options.tool_jsons       = input.options.tool_jsons;
     options.reasoning_effort = reasoning_effort(input.options);
-    return impl.chat.render(chat_messages(input.messages, input.options.preserve_thinking),
-                            options);
+    std::vector<std::uint32_t> counts;
+    std::uint32_t remaining = impl.features.vision_max_tokens;
+    for (const auto& message : input.messages) {
+        for (const auto& part : message.parts) {
+            if (part.kind != MessagePartKind::Media) { continue; }
+            if (!impl.features.vision) {
+                throw RequestError(RequestErrorKind::Unavailable,
+                                   "Vision is disabled for this Engine");
+            }
+            if (part.media.kind != MediaKind::Image) {
+                throw std::invalid_argument("Inkling2 supports still images only");
+            }
+            media::decode::Image image;
+            try {
+                image = media::decode::decode_image(
+                    part.media.bytes,
+                    {.image_alpha = media::decode::AlphaBackground::Checkerboard8});
+            } catch (const media::decode::Error& error) {
+                throw RequestError(RequestErrorKind::MediaBudgetExceeded, error.what());
+            }
+            const auto cells = (1ULL + (image.width - 1) / 40) * (1ULL + (image.height - 1) / 40);
+            if (cells > remaining) {
+                throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                                   "images exceed the Inkling2 Vision token budget");
+            }
+            counts.push_back(static_cast<std::uint32_t>(cells));
+            remaining -= counts.back();
+            if (prompt) {
+                artifact::Sha256 hash;
+                const std::array<std::uint32_t, 2> dimensions{
+                    static_cast<std::uint32_t>(image.width),
+                    static_cast<std::uint32_t>(image.height)};
+                hash.update(std::as_bytes(std::span(dimensions)));
+                hash.update(std::as_bytes(std::span(image.rgb)));
+                prompt->media.push_back({0, hash.finish()});
+                prompt->images.push_back(preprocess_rgb(image.rgb, image.width, image.height));
+            }
+        }
+    }
+    return impl.chat.render(chat_messages(input.messages, input.options.preserve_thinking), options,
+                            counts);
 }
 
 } // namespace
 
 PreparedPrompt Frontend::prepare(PromptInput input) const {
-    const auto start                         = Clock::now();
-    frontend_internal::RenderedChat rendered = render(*impl_, input);
+    const auto start = Clock::now();
     PreparedPrompt prompt;
+    frontend_internal::RenderedChat rendered = render(*impl_, input, &prompt);
     prompt.token_ids = std::move(rendered.token_ids);
     if (prompt.token_ids.empty()) { throw std::invalid_argument("prompt rendered no tokens"); }
     if (prompt.token_ids.size() > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("prompt token count exceeds uint32");
     }
     std::uint32_t previous = 0;
+    for (std::size_t i = 0; i < rendered.images.size(); ++i) {
+        prompt.media[i].first_pad = static_cast<std::uint32_t>(rendered.images[i].first_pad);
+    }
     for (const frontend_internal::ChatBoundary& boundary : rendered.boundaries) {
         const auto depth = static_cast<std::uint32_t>(boundary.token_offset);
         if (depth <= previous || depth > prompt.token_ids.size()) { continue; }
@@ -132,7 +176,7 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input) const {
-    return static_cast<std::uint32_t>(render(*impl_, input).token_ids.size());
+    return static_cast<std::uint32_t>(render(*impl_, input, nullptr).token_ids.size());
 }
 
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
@@ -161,6 +205,7 @@ PromptCapabilities Frontend::prompt_capabilities() const noexcept {
                              .max     = true,
                              .numeric = true},
         .tool_call_format = ToolCallFormat::Inkling,
+        .media_input      = impl_->features.vision,
     };
 }
 
@@ -177,8 +222,10 @@ OutputSession Frontend::make_output_session(const PreparedPrompt&, const StopPol
 }
 
 Frontend make_frontend(const FrontendResources& resources,
-                       std::shared_ptr<const frontend_internal::Tokenizer> tokenizer) {
-    return Frontend(std::make_shared<const Frontend::Impl>(resources, std::move(tokenizer)));
+                       std::shared_ptr<const frontend_internal::Tokenizer> tokenizer,
+                       StartupFeatures features) {
+    return Frontend(
+        std::make_shared<const Frontend::Impl>(resources, std::move(tokenizer), features));
 }
 
 } // namespace ninfer::targets::inkling2

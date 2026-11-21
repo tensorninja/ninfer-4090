@@ -12,6 +12,7 @@ namespace ninfer::targets::inkling2 {
 struct StartupFeatures {
     bool vision = false;
     bool dspark = false;
+    std::uint32_t vision_max_tokens = 8192;
 
     bool operator==(const StartupFeatures&) const = default;
 };
@@ -22,7 +23,12 @@ struct StartupFeatures {
             "the Inkling2 family has no MTP or DFlash drafter; its DSpark drafter is not "
             "selectable yet");
     }
-    return StartupFeatures{.vision = options.enable_vision, .dspark = false};
+    if (options.enable_vision && options.vision_max_tokens == 0) {
+        throw std::invalid_argument("Inkling2 vision_max_tokens must be positive");
+    }
+    return StartupFeatures{.vision            = options.enable_vision,
+                           .dspark            = false,
+                           .vision_max_tokens = options.vision_max_tokens};
 }
 
 } // namespace ninfer::targets::inkling2

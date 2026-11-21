@@ -56,7 +56,7 @@ struct DecodedContinuation {
 namespace ninfer::targets::inkling2::detail::image {
 
 // ContinuationImage::format_version of every Inkling2 image.
-inline constexpr std::uint32_t kImageVersion = 1;
+inline constexpr std::uint32_t kImageVersion = 2;
 
 // Message-boundary aliases older than this many are not looked up: each costs a prefix hash and
 // a cache probe, and a conversation's reusable state sits at its recent turns.
@@ -176,18 +176,31 @@ inline void read_header(Reader& in, std::string_view kind) {
 
 // --------------------------------------------------------------------------- exact prefixes
 
-// The canonical exact prefix: the token row. Inkling2 prompts carry no positions or media
-// identity beyond their tokens (position p is the token index).
-[[nodiscard]] inline cache::Bytes encode_prefix(std::span<const TokenId> tokens) {
+// The first replaced row makes its image digest part of this and every deeper prefix.
+using Media = std::span<const ImageIdentity>;
+
+inline Media prefix_media(Media media, std::size_t depth) {
+    return media.first(std::ranges::lower_bound(media, depth, {}, &ImageIdentity::first_pad) -
+                       media.begin());
+}
+
+[[nodiscard]] inline cache::Bytes encode_prefix(std::span<const TokenId> tokens, Media media) {
     Writer out;
     write_header(out, "inkling-prefix");
     out.u64(tokens.size());
     for (const TokenId token : tokens) { out.i32(token); }
+    media = prefix_media(media, tokens.size());
+    out.u32(static_cast<std::uint32_t>(media.size()));
+    for (const auto& item : media) {
+        out.u32(item.first_pad);
+        out.blob(item.digest);
+    }
     return std::move(out).finish();
 }
 
 [[nodiscard]] inline std::vector<TokenId> decode_prefix(std::span<const std::uint8_t> bytes,
-                                                        std::size_t maximum_tokens) {
+                                                        std::size_t maximum_tokens,
+                                                        std::vector<ImageIdentity>& media) {
     Reader in(bytes);
     read_header(in, "inkling-prefix");
     const std::uint64_t count = in.u64();
@@ -196,44 +209,68 @@ inline void read_header(Reader& in, std::string_view kind) {
     }
     std::vector<TokenId> out(static_cast<std::size_t>(count));
     for (TokenId& token : out) { token = in.i32(); }
+    const auto images = in.u32();
+    if (images > count) { throw std::invalid_argument("invalid continuation image count"); }
+    for (std::uint32_t i = 0; i < images; ++i) {
+        ImageIdentity item{.first_pad = in.u32()};
+        const auto bytes = in.blob(item.digest.size());
+        if (bytes.size() != item.digest.size() || item.first_pad >= count || item.first_pad == 0 ||
+            out[item.first_pad - 1] != 200005 || out[item.first_pad] != 200054 ||
+            (!media.empty() && item.first_pad <= media.back().first_pad)) {
+            throw std::invalid_argument("invalid continuation image identity");
+        }
+        std::ranges::copy(bytes, item.digest.begin());
+        media.push_back(item);
+    }
     in.finish();
     return out;
 }
 
 // SHA-256 of the canonical prefix [0, depth): the negative filter the cache carries per depth.
-[[nodiscard]] inline cache::Bytes prefix_digest(std::span<const TokenId> tokens,
+[[nodiscard]] inline cache::Bytes prefix_digest(std::span<const TokenId> tokens, Media media,
                                                 std::uint32_t depth) {
     if (depth == 0 || depth > tokens.size()) {
         throw std::invalid_argument("continuation prefix digest depth is out of bounds");
     }
-    return sha256(encode_prefix(tokens.first(depth)));
+    return sha256(encode_prefix(tokens.first(depth), media));
 }
 
 // Number of leading tokens two rows share.
 [[nodiscard]] inline std::uint32_t common_prefix(std::span<const TokenId> a,
-                                                 std::span<const TokenId> b) noexcept {
+                                                 std::span<const TokenId> b, Media a_media,
+                                                 Media b_media) noexcept {
     const auto end = std::mismatch(
         a.begin(), a.begin() + static_cast<std::ptrdiff_t>(std::min(a.size(), b.size())),
         b.begin());
-    return static_cast<std::uint32_t>(end.first - a.begin());
+    auto depth          = static_cast<std::uint32_t>(end.first - a.begin());
+    const auto mismatch = std::ranges::mismatch(a_media, b_media);
+    if (mismatch.in1 != a_media.end()) { depth = std::min(depth, mismatch.in1->first_pad); }
+    if (mismatch.in2 != b_media.end()) { depth = std::min(depth, mismatch.in2->first_pad); }
+    return depth;
 }
 
 // Whether a lane's state at `depth` continues `prompt`: the prompt must extend strictly past the
 // depth, since the next prefill needs at least one token to produce logits.
 [[nodiscard]] inline bool continues(std::span<const TokenId> prompt,
-                                    std::span<const TokenId> ledger, std::uint32_t depth) noexcept {
+                                    std::span<const TokenId> ledger, std::uint32_t depth,
+                                    Media prompt_media, Media ledger_media) noexcept {
     return depth != 0 && depth < prompt.size() && depth <= ledger.size() &&
-           std::equal(ledger.begin(), ledger.begin() + depth, prompt.begin());
+           std::equal(ledger.begin(), ledger.begin() + depth, prompt.begin()) &&
+           std::ranges::equal(prefix_media(prompt_media, depth), prefix_media(ledger_media, depth));
 }
 
 // FNV-1a 64 over the ledger's token bytes as 16 hex characters: the session digest slot
 // endpoints show and compare.
-[[nodiscard]] inline std::string ledger_digest(std::span<const TokenId> ledger) {
+[[nodiscard]] inline std::string ledger_digest(std::span<const TokenId> ledger, Media media) {
     std::uint64_t hash      = 1469598103934665603ULL;
     const auto* bytes       = reinterpret_cast<const unsigned char*>(ledger.data());
     const std::size_t count = ledger.size() * sizeof(TokenId);
     for (std::size_t index = 0; index < count; ++index) {
         hash = (hash ^ bytes[index]) * 1099511628211ULL;
+    }
+    for (const auto& item : prefix_media(media, ledger.size())) {
+        hash = (hash ^ item.first_pad) * 1099511628211ULL;
+        for (const auto byte : item.digest) { hash = (hash ^ byte) * 1099511628211ULL; }
     }
     char text[17];
     std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
@@ -283,17 +320,17 @@ struct KeyInputs {
 // Content-addressed alias of the exact prefix [0, depth) under one compatibility key: any prompt
 // rendering that prefix derives the same name.
 [[nodiscard]] inline std::string stable_alias(std::span<const std::uint8_t> key,
-                                              std::span<const TokenId> tokens,
+                                              std::span<const TokenId> tokens, Media media,
                                               std::uint32_t depth) {
     Writer canonical;
     canonical.string("ninfer/inkling2/stable-prefix-alias");
     canonical.u32(kImageVersion);
     canonical.blob(key);
     canonical.u32(depth);
-    canonical.blob(encode_prefix(tokens.first(depth)));
+    canonical.blob(encode_prefix(tokens.first(depth), media));
     const cache::Bytes digest = sha256(std::move(canonical).finish());
     constexpr char hex[]      = "0123456789abcdef";
-    std::string alias("@stable/inkling2/v1/");
+    std::string alias("@stable/inkling2/v2/");
     for (const std::uint8_t byte : digest) {
         alias.push_back(hex[byte >> 4]);
         alias.push_back(hex[byte & 0x0f]);
@@ -318,10 +355,13 @@ boundary_aliases(std::span<const std::uint8_t> key, const PreparedPrompt& prompt
         if (boundary.depth == 0 || boundary.depth > size) { continue; }
         const bool end = boundary.depth == size;
         if (!boundary.publish && !end && index < skip) { continue; }
-        out.push_back(PromptBoundaryAlias{.depth            = boundary.depth,
+        // A completed image turn checkpoints just before its closing token. Look up that
+        // same depth when this message is repeated inside a longer conversation.
+        const auto depth = boundary.depth - !prefix_media(prompt.media, boundary.depth).empty();
+        out.push_back(PromptBoundaryAlias{.depth            = depth,
                                           .publish          = boundary.publish || end,
                                           .rewrite_frontier = end,
-                                          .alias = stable_alias(key, tokens, boundary.depth)});
+                                          .alias = stable_alias(key, tokens, prompt.media, depth)});
     }
     return out;
 }

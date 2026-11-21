@@ -25,12 +25,15 @@ private:
     ErrorKind kind_;
 };
 
+enum class AlphaBackground { Discard, White, Checkerboard8 };
+
 struct Policy {
     std::size_t max_bytes                  = 256ULL << 20;
     std::uint64_t max_decoded_pixels       = 64ULL * 1024ULL * 1024ULL;
     std::uint64_t max_decoded_video_pixels = 128ULL * 1024ULL * 1024ULL;
     int max_video_source_frames            = 100'000;
     double max_video_duration_seconds      = 600.0;
+    AlphaBackground image_alpha            = AlphaBackground::Discard;
 };
 
 struct Image {

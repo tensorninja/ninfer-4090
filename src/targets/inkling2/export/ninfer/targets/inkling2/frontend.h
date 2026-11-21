@@ -1,6 +1,9 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "artifact/sha256.h"
+#include <ninfer/targets/inkling2/image.h>
+#include <ninfer/targets/inkling2/startup_features.h>
 #include "targets/inkling2/impl/frontend/output_session.h"
 #include <ninfer/targets/inkling2/frontend_resources.h>
 
@@ -29,18 +32,26 @@ struct PromptBoundary {
     bool publish        = false;
 };
 
-// An owning prepared prompt. The token row is the complete model input: the chat rendering, or the
+struct ImageIdentity {
+    std::uint32_t first_pad;
+    artifact::Sha256Digest digest;
+    bool operator==(const ImageIdentity&) const = default;
+};
+
+// An owning prepared prompt. The token row holds the expanded chat rendering, or the
 // caller's raw ids. `boundaries` ascend strictly inside the prompt; `reusable` is false when the
 // caller withheld prefix identity, in which case nothing is published or reused.
 struct PreparedPrompt {
     std::vector<TokenId> token_ids;
     std::vector<PromptBoundary> boundaries;
+    std::vector<ImageIdentity> media;
+    std::vector<PatchImage> images; // parallel to media; never retained in a prefix ledger
     bool reusable           = true;
     double prepare_seconds_ = 0.0;
 
     [[nodiscard]] PromptSummary summary() const noexcept {
         return PromptSummary{.prompt_tokens = static_cast<std::uint32_t>(token_ids.size()),
-                             .has_media     = false};
+                             .has_media     = !media.empty()};
     }
 
     [[nodiscard]] double prepare_seconds() const noexcept { return prepare_seconds_; }
@@ -68,11 +79,13 @@ private:
     std::shared_ptr<const Impl> impl_;
 
     friend Frontend make_frontend(const FrontendResources& resources,
-                                  std::shared_ptr<const frontend_internal::Tokenizer> tokenizer);
+                                  std::shared_ptr<const frontend_internal::Tokenizer> tokenizer,
+                                  StartupFeatures features);
 };
 
 // `tokenizer` is the load-time tokenizer built from the same resources.
 [[nodiscard]] Frontend make_frontend(const FrontendResources& resources,
-                                     std::shared_ptr<const frontend_internal::Tokenizer> tokenizer);
+                                     std::shared_ptr<const frontend_internal::Tokenizer> tokenizer,
+                                     StartupFeatures features = {});
 
 } // namespace ninfer::targets::inkling2
