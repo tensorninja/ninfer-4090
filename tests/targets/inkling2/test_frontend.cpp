@@ -4,11 +4,13 @@
 // tools/parity/inkling2_mini/frontend_fixtures.py. The checkpoint's tokenizer resources are
 // read from NINFER_INKLING2_CHECKPOINT; without it the test skips.
 #include "targets/inkling2/impl/frontend/chat_template.h"
+#include "targets/inkling2/impl/frontend/output_session.h"
 #include "targets/inkling2/impl/frontend/python_json.h"
 #include "targets/inkling2/impl/frontend/tokenizer.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -17,6 +19,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -316,6 +319,237 @@ void test_chat_template(const fi::ChatTemplate& chat_template) {
               << fixture.at("errors").size() << " error cases\n";
 }
 
+struct Collected {
+    std::string reasoning;
+    std::string content;
+    ninfer::FinishReason finish = ninfer::FinishReason::None;
+    std::uint32_t accepted      = 0;
+    // Index of the round in which each byte of content was published.
+    std::vector<std::size_t> content_round;
+};
+
+void collect(Collected& into, const fi::PublishedOutput& published, std::size_t round) {
+    for (const ninfer::OutputDelta& delta : published) {
+        if (delta.channel == ninfer::OutputChannel::Reasoning) {
+            into.reasoning += delta.text;
+        } else {
+            into.content += delta.text;
+            into.content_round.insert(into.content_round.end(), delta.text.size(), round);
+        }
+    }
+}
+
+// Feeds `ids` in rounds of the given sizes; the remaining budget is exactly the input, so the
+// last round ends with OutputLimit unless a stop decides first.
+Collected run_session(const std::shared_ptr<const fi::Tokenizer>& tokenizer,
+                      const std::vector<TokenId>& ids, const std::vector<std::size_t>& rounds,
+                      ninfer::StopPolicy caller = {}, ninfer::OutputOptions output = {}) {
+    fi::OutputSession session(tokenizer, fi::merge_stop_policy(*tokenizer, caller), output);
+    Collected collected;
+    std::size_t at = 0;
+    for (std::size_t round = 0; round < rounds.size() && at < ids.size(); ++round) {
+        const std::size_t size = std::min(rounds[round], ids.size() - at);
+        const auto decision    = session.preview(std::span<const TokenId>(ids).subspan(at, size),
+                                                 static_cast<std::uint32_t>(ids.size() - at),
+                                                 ninfer::FinishReason::OutputLimit);
+        collect(collected, session.commit_preview(), round);
+        collected.accepted += decision.accepted_tokens;
+        at += size;
+        if (decision.finish_reason != ninfer::FinishReason::None) {
+            collected.finish = decision.finish_reason;
+            break;
+        }
+    }
+    return collected;
+}
+
+Collected run_tokenwise(const std::shared_ptr<const fi::Tokenizer>& tokenizer,
+                        const std::vector<TokenId>& ids, ninfer::StopPolicy caller = {},
+                        ninfer::OutputOptions output = {}) {
+    return run_session(tokenizer, ids, std::vector<std::size_t>(ids.size(), 1), std::move(caller),
+                       output);
+}
+
+TokenId byte_token(const fi::Tokenizer& tokenizer, unsigned char byte) {
+    const std::string wanted(1, static_cast<char>(byte));
+    for (TokenId id = 0; id < 199998; ++id) {
+        if (tokenizer.token_bytes(id) == wanted) { return id; }
+    }
+    throw std::runtime_error("no single-byte token");
+}
+
+void test_output_session(const std::shared_ptr<const fi::Tokenizer>& tokenizer,
+                         std::string_view generation_json) {
+    using ninfer::FinishReason;
+    const auto encode = [&](std::string_view text) { return tokenizer->encode(text); };
+    std::size_t cases = 0;
+    const auto expect = [&](std::string_view name, const Collected& got, std::string_view reasoning,
+                            std::string_view content, FinishReason finish) {
+        ++cases;
+        if (got.reasoning != reasoning || got.content != content || got.finish != finish) {
+            std::cerr << "output case " << name << ": reasoning " << Json(got.reasoning).dump()
+                      << " content " << Json(got.content).dump() << " finish "
+                      << static_cast<int>(got.finish) << '\n';
+            ++g_failures;
+        }
+    };
+    // Every way of splitting the output into two rounds, and one token per round, publishes the
+    // same channels as a single round.
+    const auto expect_all_splits = [&](std::string_view name, const std::vector<TokenId>& ids,
+                                       std::string_view reasoning, std::string_view content,
+                                       FinishReason finish, ninfer::StopPolicy caller = {}) {
+        expect(name, run_session(tokenizer, ids, {ids.size()}, caller), reasoning, content, finish);
+        expect(name, run_tokenwise(tokenizer, ids, caller), reasoning, content, finish);
+        for (std::size_t split = 1; split < ids.size(); ++split) {
+            expect(name, run_session(tokenizer, ids, {split, ids.size() - split}, caller),
+                   reasoning, content, finish);
+        }
+    };
+
+    const std::string call = R"({"name":"get_weather","args":{"city":"SF"}})";
+    expect_all_splits("reasoning then text",
+                      encode("<|message_model|><|content_thinking|>Let me think 🤔 about it"
+                             "<|end_message|><|message_model|><|content_text|>Hello 世界!"
+                             "<|end_message|><|content_model_end_sampling|>"),
+                      "Let me think 🤔 about it", "Hello 世界!", FinishReason::StopToken);
+    expect_all_splits("tool call drops the author header",
+                      encode("<|message_model|><|content_thinking|>need weather<|end_message|>"
+                             "<|message_model|>get_weather<|content_invoke_tool_json|>" +
+                             call + "<|end_message|><|content_model_end_sampling|>"),
+                      "need weather",
+                      std::string(fi::kToolCallOpen) + call + std::string(fi::kToolCallClose),
+                      FinishReason::StopToken);
+    expect_all_splits("bare header closed by a block end",
+                      encode("<|message_model|>bare words<|end_message|>tail"), "",
+                      "bare wordstail", FinishReason::OutputLimit);
+    expect_all_splits("header held to the end of output",
+                      encode("<|message_model|>unfinished header"), "", "unfinished header",
+                      FinishReason::OutputLimit);
+    expect_all_splits("tool text and tool error are visible text",
+                      encode("<|message_model|><|content_invoke_tool_text|>raw call"
+                             "<|end_message|><|message_model|><|content_tool_error|>oops"
+                             "<|end_message|>"),
+                      "", "raw calloops", FinishReason::OutputLimit);
+    expect_all_splits("content kinds without a message start",
+                      encode("<|content_thinking|>r<|end_message|><|content_text|>c"
+                             "<|content_model_end_sampling|>"),
+                      "r", "c", FinishReason::StopToken);
+    expect_all_splits("non-framing added tokens are text",
+                      encode("<|message_model|><|content_text|>a<|content_xml|>b"
+                             "<|message_model|>c<|end_message|>"),
+                      "", "a<|content_xml|>b<|message_model|>c", FinishReason::OutputLimit);
+    expect_all_splits("reasoning cut by the budget",
+                      encode("<|message_model|><|content_thinking|>still thinking"),
+                      "still thinking", "", FinishReason::OutputLimit);
+
+    // EOS is the model's default stop token and is never published unless asked for.
+    {
+        const std::vector<TokenId> ids =
+            encode("<|message_model|><|content_text|>done<|content_model_end_sampling|>more");
+        const Collected stopped = run_tokenwise(tokenizer, ids);
+        expect("eos stop", stopped, "", "done", FinishReason::StopToken);
+        CHECK(stopped.accepted ==
+              std::find(ids.begin(), ids.end(), TokenId{200006}) - ids.begin() + 1);
+        ninfer::StopPolicy no_defaults;
+        no_defaults.include_model_defaults = false;
+        expect("eos without model defaults", run_tokenwise(tokenizer, ids, no_defaults), "",
+               "donemore", FinishReason::OutputLimit);
+        ninfer::StopPolicy published;
+        published.publish_stop_token = true;
+        expect("published eos is a block end", run_tokenwise(tokenizer, ids, published), "", "done",
+               FinishReason::StopToken);
+        expect("raw", run_tokenwise(tokenizer, ids, {}, {.raw = true}), "",
+               "<|message_model|><|content_text|>done<|content_model_end_sampling|>",
+               FinishReason::StopToken);
+        CHECK(fi::merge_stop_policy(*tokenizer, {}).token_ids == std::vector<TokenId>{200006});
+    }
+
+    // A code point split across byte tokens is published only once complete; a framing token
+    // inside it ends the run with one U+FFFD.
+    {
+        const TokenId text                  = tokenizer->token_id("<|content_text|>");
+        const TokenId end                   = tokenizer->token_id("<|end_message|>");
+        const std::vector<TokenId> flamingo = {text,
+                                               byte_token(*tokenizer, 0xF0),
+                                               byte_token(*tokenizer, 0x9F),
+                                               byte_token(*tokenizer, 0xA6),
+                                               byte_token(*tokenizer, 0xA9),
+                                               end};
+        const Collected whole               = run_tokenwise(tokenizer, flamingo);
+        expect("utf8 split", whole, "", "🦩", FinishReason::OutputLimit);
+        CHECK(whole.content_round == std::vector<std::size_t>(4, 4));
+        const std::vector<TokenId> cut = {text, flamingo[1], flamingo[2], end};
+        expect("utf8 cut by a block end", run_tokenwise(tokenizer, cut), "", "\xEF\xBF\xBD",
+               FinishReason::OutputLimit);
+        const std::vector<TokenId> tail = {text, flamingo[1], flamingo[2]};
+        expect("utf8 cut by the end of output", run_tokenwise(tokenizer, tail), "", "\xEF\xBF\xBD",
+               FinishReason::OutputLimit);
+    }
+
+    // Stop strings match within their channel's published text, across token boundaries.
+    {
+        ninfer::StopPolicy stop;
+        stop.strings.push_back({.text = "STOP"});
+        const std::vector<TokenId> ids = encode(
+            "<|content_thinking|>no STOP here<|end_message|><|content_text|>keep ST then STOP!");
+        expect_all_splits("content stop string", ids, "no STOP here", "keep ST then ",
+                          FinishReason::StopString, stop);
+        stop.strings.front().include_in_output = true;
+        expect_all_splits("included stop string", ids, "no STOP here", "keep ST then STOP",
+                          FinishReason::StopString, stop);
+        ninfer::StopPolicy reasoning_stop;
+        reasoning_stop.strings.push_back(
+            {.text = "STOP", .channel = ninfer::OutputChannel::Reasoning});
+        expect_all_splits("reasoning stop string", ids, "no ", "", FinishReason::StopString,
+                          reasoning_stop);
+        ninfer::StopPolicy partial;
+        partial.strings.push_back({.text = "ST!"});
+        expect_all_splits("partial stop string released", ids, "no STOP here", "keep ST then STOP!",
+                          FinishReason::OutputLimit, partial);
+    }
+
+    // A stop that lands mid-round accepts only the tokens through it.
+    {
+        const std::vector<TokenId> ids =
+            encode("<|content_text|>a<|content_model_end_sampling|>b c d");
+        fi::OutputSession session(tokenizer, fi::merge_stop_policy(*tokenizer, {}), {});
+        const auto decision = session.preview(ids, static_cast<std::uint32_t>(ids.size() + 8),
+                                              FinishReason::OutputLimit);
+        CHECK(decision.accepted_tokens == 3 && decision.finish_reason == FinishReason::StopToken);
+        (void)session.commit_preview();
+        bool threw = false;
+        try {
+            (void)session.preview(ids, 100, FinishReason::OutputLimit);
+        } catch (const std::logic_error&) { threw = true; }
+        CHECK(threw);
+    }
+
+    // Reasoning tokens cover <|content_thinking|> through its <|end_message|>.
+    {
+        const std::vector<TokenId> ids =
+            encode("<|message_model|><|content_thinking|>abc<|end_message|><|content_text|>x");
+        fi::OutputSession session(tokenizer, fi::merge_stop_policy(*tokenizer, {}), {});
+        (void)session.preview(ids, static_cast<std::uint32_t>(ids.size() + 1),
+                              FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        CHECK(session.reasoning_tokens() == ids.size() - 3);
+        const auto terminal = session.preview_terminal(FinishReason::Cancelled);
+        CHECK(terminal.accepted_tokens == 0 && terminal.finish_reason == FinishReason::Cancelled);
+        Collected tail;
+        collect(tail, session.commit_preview(), 0);
+        CHECK(tail.content.empty() && tail.reasoning.empty());
+    }
+
+    const ninfer::ModelSamplingDefaults defaults = fi::sampling_defaults(generation_json);
+    for (const ninfer::SamplingPreset& preset : {defaults.thinking, defaults.non_thinking}) {
+        CHECK(preset.temperature == 1.0F && preset.top_k == 0 && preset.top_p == 1.0F &&
+              preset.min_p == 0.0F);
+    }
+    CHECK(fi::sampling_defaults(R"({"do_sample":false,"temperature":0.6})").thinking.temperature ==
+          0.0F);
+    std::cout << "output session: " << cases << " checks\n";
+}
+
 } // namespace
 
 int main() {
@@ -340,6 +574,7 @@ int main() {
     const fi::ChatTemplate chat_template =
         fi::ChatTemplate::resolve(read_file(root / "chat_template.jinja"), tokenizer);
     test_chat_template(chat_template);
+    test_output_session(tokenizer, generation_json);
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
