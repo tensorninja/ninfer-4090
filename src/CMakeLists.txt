@@ -412,7 +412,11 @@ endif()
 add_library(ninfer_engine STATIC
   targets/registry.cpp
   runtime/contract/sampling.cpp
-  runtime/engine/engine.cpp)
+  runtime/decision/decision.cpp
+  runtime/decision/plan.cpp
+  runtime/engine/engine.cpp
+  runtime/lora/bank.cpp
+  runtime/lora/slot_residency.cpp)
 ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
 

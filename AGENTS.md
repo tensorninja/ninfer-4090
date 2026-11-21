@@ -284,7 +284,7 @@ them, but must update the corresponding active authorities and affected implemen
 - `src/targets/qwen3_8` owns only the Qwen3.8-family invariants shared by the 27B and 35B-A3B
   targets: tokenizer/template and output semantics, media preprocessing and MRoPE prompt
   construction, owning prepared-prompt/output-session types, semantic weight-view schemas, passive
-  Vision definitions, the System One decision layout, and the fixed
+  Vision definitions, the System One decision delimiter names, and the fixed
   planning/Program/Text/Vision/speculative/decision/state/workspace/CUDA-Graph algorithms. It has
   no target identity, registry entry, artifact binder, target leaf implementation, or storage for a
   live Program instance.
@@ -309,6 +309,12 @@ them, but must update the corresponding active authorities and affected implemen
   rollback handling belong to `src/runtime/engine`. The serialization, compatibility, preflight,
   and import/export of actual continuation state belong to the family (`src/targets/qwen3_8` or
   `src/targets/inkling2`); the cache moves opaque images and never interprets model state.
+- `src/runtime/lora` owns the target-independent adapter machinery: pool discovery against a
+  package-supplied `PoolSpec` (site table, including per-expert sites, and optional pointer-head
+  geometry), the union-profile `Bank` with its staging, the `BankView` a model view binds, and the
+  LRU `SlotResidency`. `src/runtime/decision` owns the decision prompt layout, delimiter resolution
+  from package-supplied names, pass planning, readout geometry and probability storage. Packages
+  supply data and bindings; neither directory holds model mathematics.
 - `src/media/decode` consumes already-owned bytes. URL/path/data acquisition belongs to
   `src/product/media_acquire`, CLI, or serving and is not linked into a target.
 - `src/product/prompt_input` owns the shared product-side JSON/message-to-owning-input adapter.
@@ -322,8 +328,8 @@ them, but must update the corresponding active authorities and affected implemen
 - `tools/convert/qwen3_8_27b` owns LoRA adapter conversion, including a decision adapter's pointer
   head; `src/ops/lora` owns the low-rank correction Op and `src/ops/pointer_head` the decision
   readout Op; the adapter pool and its device slots are package-owned persistent state, and serving
-  owns the model-name route table. Slot residency policy belongs to the family Program; the
-  executor decides only when to ask for it.
+  owns the model-name route table. The family Program drives `runtime::lora::SlotResidency` with
+  its lane facts; the executor decides only when to ask for it.
 - `src/serve` owns protocol translation and transport. CLI, server, and benchmark call only the
   public Engine for inference.
 - `tools/convert/<target>`, `tools/reference/<target>`, and `tools/parity/<target>` remain

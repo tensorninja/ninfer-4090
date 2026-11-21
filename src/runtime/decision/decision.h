@@ -1,0 +1,93 @@
+#pragma once
+
+#include "ninfer/types.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer::runtime::decision {
+
+// System One decision layout (kev model.encode with its serving limits), shared by every family
+// that serves decisions. A decision is the state row [state delimiter, state...] followed, per
+// question in request order, by the branch [question delimiter, instructions..., (option open,
+// option..., option close)..., decide delimiter]. Every branch sees the state and itself only.
+// Readouts are the final-norm hidden states at each option close and at the decide delimiter.
+// The delimiter tokens are the family's: only their roles and order are shared.
+
+// The state row holds at most this many tokens including its delimiter. A state plus one branch
+// holds at most kMaxRowTokens.
+inline constexpr std::uint32_t kMaxStateTokens = 65536;
+inline constexpr std::uint32_t kMaxRowTokens   = kMaxStateTokens + 8192;
+inline constexpr DecisionLimits kLimits{kMaxStateTokens, kMaxRowTokens};
+
+// Delimiter token names in kev's order: state, question, option open, option close, decide.
+using DelimiterNames = std::array<std::string_view, 5>;
+
+struct Delimiters {
+    TokenId state        = -1;
+    TokenId question     = -1;
+    TokenId option_open  = -1;
+    TokenId option_close = -1;
+    TokenId decide       = -1;
+};
+
+// The branch tape of a prepared decision and its accounting. The state itself is the family's
+// prepared prompt, held beside this by DecisionPrompt.
+struct DecisionLayout {
+    std::vector<TokenId> branch_tokens;
+    std::vector<DecisionBranch> branches;
+    DecisionSummary summary;
+
+    [[nodiscard]] std::uint32_t state_tokens() const noexcept { return summary.state_tokens; }
+};
+
+template <class State>
+struct DecisionPrompt : DecisionLayout {
+    State state;
+    double prepare_seconds = 0.0;
+};
+
+// What one completed decision produced.
+struct DecisionOutcome {
+    // Per question in request order, the option probabilities in option order.
+    std::vector<std::vector<float>> probabilities;
+    // State tokens restored from the lane instead of computed.
+    std::uint32_t reused_state_tokens = 0;
+    std::uint32_t branch_passes       = 0;
+    std::uint32_t long_branch_chunks  = 0;
+    double state_seconds              = 0.0;
+    double vision_seconds             = 0.0;
+    double branch_seconds             = 0.0;
+};
+
+// Context a decision occupies: every branch continues the state at positions state, state + 1,
+// ..., so the lane must hold the state plus its longest branch.
+[[nodiscard]] std::uint64_t decision_context_tokens(const DecisionLayout& layout) noexcept;
+
+// kev's user-text rule: every `<|name|>` whose name is one or more ASCII word characters is
+// rewritten to `<¦name¦>` (U+00A6) before tokenization, so caller text can never produce the
+// delimiters or any other `<|...|>` control token.
+[[nodiscard]] std::string escape_decision_text(std::string_view text);
+
+// The family tokenizer seen by the layout: token ids of one already-escaped text, and the id of
+// one named added token (throwing std::out_of_range when it is absent).
+using TextEncoder = std::function<std::vector<TokenId>(std::string_view)>;
+using TokenLookup = std::function<TokenId(std::string_view)>;
+
+[[nodiscard]] Delimiters resolve_delimiters(const DelimiterNames& names,
+                                            const TokenLookup& token_id);
+
+// Lays out every question's branch after a state of `state_tokens` tokens: escapes and encodes
+// the texts, records the option and decide readouts, and rejects a branch that does not fit
+// kMaxRowTokens with the state. Fills every summary member except the state's own media and
+// truncation facts.
+void layout_decision_branches(const TextEncoder& encode, const Delimiters& delimiters,
+                              const DecisionInput& input, std::size_t state_tokens,
+                              DecisionLayout& layout);
+
+} // namespace ninfer::runtime::decision

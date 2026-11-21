@@ -51,7 +51,7 @@ namespace {
 // never has to declare the leaf.
 template <class V, class Weights>
 [[nodiscard]] bool post_mixer_with_lora(const Tensor& hidden, const Weights& weights,
-                                        Tensor& residual, const qwen3_8::LoraApplication& lora,
+                                        Tensor& residual, const runtime::lora::Application& lora,
                                         qwen3_8::TextPhase phase, WorkspaceArena& workspace,
                                         cudaStream_t stream) {
     if constexpr (V::supports_lora) {
@@ -1075,7 +1075,7 @@ void TextContext::mlp_tail(const Tensor* post_norm, const MlpW& m, Tensor& x, Ph
     // The down-projection delta acts on the SwiGLU activation, which never leaves the package
     // leaf, so the correction is applied inside that leaf rather than after it.
     if (m.lora_down != nullptr && active_adapters_ != nullptr && weights_.lora) {
-        const qwen3_8::LoraApplication lora{
+        const runtime::lora::Application lora{
             .site          = m.lora_down,
             .adapter_index = active_adapters_,
             .rank          = weights_.lora->rank,
@@ -1460,7 +1460,8 @@ PrefillChunkResult TextContext::prefill_chunk(const qwen3_8::PreparedPromptData&
                         finalize_at_end);
 }
 
-void TextContext::decision_pass(std::span<const int> ids, std::span<const DecisionSegment> segments,
+void TextContext::decision_pass(std::span<const int> ids,
+                                std::span<const runtime::decision::Segment> segments,
                                 std::uint32_t prefix) {
     if (ids.empty() || ids.size() > prefill_chunk_ || segments.empty()) {
         throw std::invalid_argument("decision pass must hold 1 to prefill_chunk columns");
@@ -1477,7 +1478,7 @@ void TextContext::decision_pass(std::span<const int> ids, std::span<const Decisi
     std::vector<std::int32_t> table_host;
     table_host.reserve(2 * segments.size());
     std::int32_t column = 0;
-    for (const DecisionSegment& segment : segments) {
+    for (const runtime::decision::Segment& segment : segments) {
         if (segment.column != column || segment.length <= 0 || segment.length > T - column) {
             throw std::invalid_argument("decision pass segments must tile its columns in order");
         }

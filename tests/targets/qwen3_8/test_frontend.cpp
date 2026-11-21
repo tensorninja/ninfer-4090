@@ -1465,7 +1465,7 @@ int test_decision_layout() {
                           image.summary.options == 3 && image.summary.images == 1 &&
                           image.summary.vision_tokens == 4 && !image.summary.state_truncated &&
                           image.summary.input_tokens() == 20 &&
-                          ninfer::targets::qwen3_8::decision_context_tokens(image) == 14 &&
+                          ninfer::runtime::decision::decision_context_tokens(image) == 14 &&
                           state.prepare.raw_patches == 16 && state.prepare.attention_pairs == 256 &&
                           state.prepare.patch_bytes == 16 * 1536 * sizeof(float) &&
                           state.identity.reusable && !state.starts_in_reasoning,
@@ -1717,9 +1717,9 @@ int test_decision_budgets() {
     failures += check(frontend.prepare_decision(text).summary.state_tokens == 65536,
                       "multimodal state at the exact token limit must fit");
     text.questions = {{.instructions = std::string(8188, 'x'), .options = {""}}};
-    failures += check(
-        ninfer::targets::qwen3_8::decision_context_tokens(frontend.prepare_decision(text)) == 73728,
-        "decision row limit must count state and longest branch, not total branches");
+    failures += check(ninfer::runtime::decision::decision_context_tokens(
+                          frontend.prepare_decision(text)) == 73728,
+                      "decision row limit must count state and longest branch, not total branches");
     text.questions[0].instructions.push_back('x');
     failures += check(throws_invalid_argument([&] { (void)frontend.prepare_decision(text); }),
                       "multimodal decision must reject an overbudget branch");

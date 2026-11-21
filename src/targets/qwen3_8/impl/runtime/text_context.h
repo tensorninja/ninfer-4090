@@ -11,6 +11,7 @@
 #include "core/weight.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/gqa_attention.h"
+#include "runtime/decision/plan.h"
 #include <ninfer/targets/qwen3_8/decoder_state.h>
 #include <ninfer/targets/qwen3_8/prepared_prompt.h>
 #include <ninfer/targets/qwen3_8/round_state.h>
@@ -76,7 +77,7 @@ inline constexpr std::uint32_t kPrefillChunkAlignment = 128;
 
 // One registered site paired with the destination it corrects.
 struct LoraDestination {
-    const qwen3_8::LoraSiteWeights* site = nullptr;
+    const runtime::lora::SiteWeights* site = nullptr;
     Tensor* destination                  = nullptr;
 };
 
@@ -84,7 +85,7 @@ struct MlpW {
     const MlpWeights* payload = nullptr;
     // Registered down-projection site. The delta acts on the SwiGLU activation, which the
     // package post-mixer leaf owns, so this view is consumed inside that leaf.
-    const qwen3_8::LoraSiteWeights* lora_down = nullptr;
+    const runtime::lora::SiteWeights* lora_down = nullptr;
 };
 
 struct FullLayerW {
@@ -136,14 +137,6 @@ struct NullTap {
 struct PrefillChunkResult {
     std::uint32_t processed_tokens = 0;
     bool finalized                 = false;
-};
-
-// One segment of a System One branch pass (decision.h): the pass columns
-// [column, column + length), which continue the resident prefix on their own at positions
-// prefix, prefix + 1, ...
-struct DecisionSegment {
-    std::int32_t column = 0;
-    std::int32_t length = 0;
 };
 
 struct DFlashFeatureSink {
@@ -248,8 +241,8 @@ public:
     // at BF16; its GDN convolution and recurrence start from the current state slot, which the
     // segmented mixers only read. The pass writes no KV page. The final-norm hidden of every
     // column lands in prefill_hidden; no lm_head runs and nothing is sampled.
-    void decision_pass(std::span<const int> ids, std::span<const DecisionSegment> segments,
-                       std::uint32_t prefix);
+    void decision_pass(std::span<const int> ids,
+                       std::span<const runtime::decision::Segment> segments, std::uint32_t prefix);
     void ordinary_decode_batch(const Tensor& ids, const Tensor& cache_positions,
                                const Tensor& rope_positions, const Tensor& kv_table_rows,
                                const Tensor& linear_state_slots, ops::GqaExecutionEnvelope envelope,

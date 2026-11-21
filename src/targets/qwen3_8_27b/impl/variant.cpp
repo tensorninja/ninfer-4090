@@ -1,7 +1,5 @@
 #include "targets/qwen3_8_27b/impl/variant.h"
 
-#include "targets/qwen3_8_27b/impl/load/lora_bindings.h"
-
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
@@ -297,7 +295,7 @@ void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, 
 }
 
 void Variant::post_mixer_lora(const Tensor& hidden, const PostMixerWeights& weights,
-                              Tensor& residual, const qwen3_8::LoraApplication& lora,
+                              Tensor& residual, const runtime::lora::Application& lora,
                               qwen3_8::TextPhase phase, WorkspaceArena& workspace,
                               cudaStream_t stream) {
     if (!lora.active()) {
@@ -329,20 +327,6 @@ void Variant::post_mixer_lora(const Tensor& hidden, const PostMixerWeights& weig
     };
     std::array<Tensor*, 1> destinations{&residual};
     ops::lora_delta_add(activation, group, *lora.adapter_index, destinations, workspace, stream);
-}
-
-void Variant::lora_prepare_slot(const ModelView& model, std::size_t index) {
-    if (!model.lora || model.lora->pool == nullptr) {
-        throw std::logic_error("no LoRA bank is attached to this model");
-    }
-    model.lora->pool->prepare(index);
-}
-
-void Variant::lora_commit_slot(const ModelView& model, std::uint32_t slot, DeviceContext& device) {
-    if (!model.lora || model.lora->pool == nullptr) {
-        throw std::logic_error("no LoRA bank is attached to this model");
-    }
-    model.lora->pool->commit(slot, device);
 }
 
 std::size_t Variant::post_mixer_lora_workspace_capacity_bytes(WeightsProfile weights_profile,
