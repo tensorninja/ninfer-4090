@@ -29,7 +29,7 @@ struct Problem {
     bool dynamic   = false;
     std::int32_t C = 0;
     std::int32_t H = 0; // dynamic heads
-    std::vector<float> weight;      // [4][C]: static tap-major (oldest first) / dynamic lag-major
+    std::vector<float> weight;      // static: [C][4] native (oldest first); dynamic: [4][C] lag-major
     std::vector<float> taps_matrix; // dynamic: [tokens][x_rows] fused matrix, rows C..C+4H
 };
 
@@ -54,7 +54,7 @@ std::vector<double> oracle(const Problem& p, std::int32_t T, XAt x_at, TapAt tap
                 y[static_cast<std::size_t>(t) * p.C + c] = (acc + xv) / 3.0;
             } else {
                 const double win[4] = {u[0], u[1], u[2], xv};
-                for (int j = 0; j < 4; ++j) { acc += static_cast<double>(p.weight[j * p.C + c]) * win[j]; }
+                for (int j = 0; j < 4; ++j) { acc += static_cast<double>(p.weight[static_cast<std::size_t>(c) * 4 + j]) * win[j]; }
                 y[static_cast<std::size_t>(t) * p.C + c] = (acc + xv) / std::sqrt(5.0);
             }
             u[0] = u[1];
@@ -150,7 +150,8 @@ int run_sequence(const SequenceCase& sc, std::uint32_t seed) {
     d_out.fill(0xff);
 
     const std::vector<std::int32_t> chunks = sc.chunks.empty() ? std::vector<std::int32_t>{sc.T} : sc.chunks;
-    Tensor weight(d_weight.p, DType::BF16, {sc.C, 4});
+    Tensor weight = sc.dynamic ? Tensor(d_weight.p, DType::BF16, {sc.C, 4})
+                               : Tensor(d_weight.p, DType::BF16, {4, sc.C});
     void* state_cur = d_state_a.p;
     void* state_nxt = sc.alias_state ? d_state_a.p : d_state_b.p;
     std::int32_t t0 = 0;
@@ -198,43 +199,144 @@ int run_sequence(const SequenceCase& sc, std::uint32_t seed) {
     return failures;
 }
 
-// Chunked calls reproduce the single call bit-for-bit (call invariance of the conv route).
-int run_chunk_invariance(bool dynamic, std::int32_t C, std::int32_t T,
-                         const std::vector<std::int32_t>& chunks, std::uint32_t seed) {
+// Call invariance: every token's output bits (and the carried state) are independent of the call
+// width, the chunk boundaries, the token's column inside a call, and the form (sequence or
+// snapshot row). Every call is compared bit-for-bit with one single sequence call over all tokens.
+int run_call_invariance(bool dynamic, std::int32_t C, bool epilogue, std::uint32_t seed) {
     const std::string label = std::string(dynamic ? "dynamic" : "static") + " invariance C=" +
-                              std::to_string(C) + " T=" + std::to_string(T);
-    const std::int32_t H    = 8;
-    const std::int32_t rows = dynamic ? C + 4 * H : C;
+                              std::to_string(C) + (epilogue ? " residual+addend" : "");
+    constexpr std::int32_t T = 4700;
+    const std::int32_t H     = 8;
+    const std::int32_t rows  = dynamic ? C + 4 * H : C + 6;
     std::vector<float> matrix = random_bf16(static_cast<std::size_t>(rows) * T, seed, -4.0F, 4.0F);
-    std::vector<float> w      = random_bf16(static_cast<std::size_t>(4) * C, seed + 1, -1.0F, 1.0F);
-    std::vector<float> s0     = random_bf16(static_cast<std::size_t>(3) * C, seed + 2, -4.0F, 4.0F);
-    DeviceBuffer d_matrix = to_device_bf16(matrix);
-    DeviceBuffer d_w      = to_device_bf16(w);
-    std::vector<std::vector<std::uint16_t>> outs;
-    for (int pass = 0; pass < 2; ++pass) {
-        DeviceBuffer d_state = to_device_bf16(s0);
-        DeviceBuffer d_out(static_cast<std::size_t>(C) * T * 2);
-        const std::vector<std::int32_t> plan = pass == 0 ? std::vector<std::int32_t>{T} : chunks;
-        std::int32_t t0 = 0;
-        for (const std::int32_t len : plan) {
-            Tensor cols = Tensor(d_matrix.p, DType::BF16, {rows, T}).slice(1, t0, len);
-            Tensor x    = cols.slice(0, 0, C);
-            Tensor out(static_cast<std::uint16_t*>(d_out.p) + static_cast<std::size_t>(t0) * C, DType::BF16, {C, len});
-            Tensor s(d_state.p, DType::BF16, {C, 3});
-            Tensor weight(d_w.p, DType::BF16, {C, 4});
-            if (dynamic) {
-                Tensor taps = cols.slice(0, C, 4 * H);
-                ops::dynamic_short_conv(x, taps, weight, s, s, out, nullptr);
-            } else {
-                Tensor none;
-                ops::short_conv(x, weight, s, s, none, none, out, nullptr);
+    if (dynamic) {
+        for (std::int32_t t = 0; t < T; ++t) {
+            for (int k = 0; k < 4 * H; ++k) {
+                float& v = matrix[static_cast<std::size_t>(t) * rows + C + k];
+                v        = bf16_to_f32(f32_to_bf16(v * 0.125F));
             }
-            t0 += len;
+        }
+    }
+    const std::size_t plane = static_cast<std::size_t>(C) * T;
+    DeviceBuffer d_matrix   = to_device_bf16(matrix);
+    DeviceBuffer d_w        = to_device_bf16(random_bf16(static_cast<std::size_t>(4) * C, seed + 1, -1.0F, 1.0F));
+    DeviceBuffer d_res      = to_device_bf16(random_bf16(plane, seed + 3, -8.0F, 8.0F));
+    DeviceBuffer d_add      = to_device_bf16(random_bf16(plane, seed + 4, -8.0F, 8.0F));
+    const std::vector<float> s0 = random_bf16(static_cast<std::size_t>(3) * C, seed + 2, -4.0F, 4.0F);
+    const Tensor weight = dynamic ? Tensor(d_w.p, DType::BF16, {C, 4}) : Tensor(d_w.p, DType::BF16, {4, C});
+    const Tensor full(d_matrix.p, DType::BF16, {rows, T});
+
+    // One sequence call over [t0, t0+len) writing out columns [t0, t0+len).
+    const auto call = [&](std::int32_t t0, std::int32_t len, void* state, void* out_base) {
+        Tensor cols = full.slice(1, t0, len);
+        Tensor x    = cols.slice(0, 0, C);
+        Tensor out(static_cast<std::uint16_t*>(out_base) + static_cast<std::size_t>(t0) * C, DType::BF16, {C, len});
+        Tensor st(state, DType::BF16, {C, 3});
+        if (dynamic) {
+            ops::dynamic_short_conv(x, cols.slice(0, C, 4 * H), weight, st, st, out, nullptr);
+        } else {
+            Tensor res, add;
+            res.data = add.data = nullptr;
+            if (epilogue) {
+                res = Tensor(static_cast<std::uint16_t*>(d_res.p) + static_cast<std::size_t>(t0) * C, DType::BF16, {C, len});
+                add = Tensor(static_cast<std::uint16_t*>(d_add.p) + static_cast<std::size_t>(t0) * C, DType::BF16, {C, len});
+            }
+            ops::short_conv(x, weight, st, st, res, add, out, nullptr);
+        }
+    };
+
+    DeviceBuffer ref_state = to_device_bf16(s0);
+    DeviceBuffer ref_out(plane * 2);
+    call(0, T, ref_state.p, ref_out.p);
+    cuda_synchronize();
+    const std::vector<std::uint16_t> want     = from_device<std::uint16_t>(ref_out, plane);
+    const std::vector<std::uint16_t> want_end = from_device<std::uint16_t>(ref_state, s0.size());
+
+    int failures = 0;
+    for (const std::int32_t width : {1, 2, 63, 64, 65, 513, 4096}) {
+        for (const std::int32_t offset : {0, 5, 1000}) {
+            DeviceBuffer state = to_device_bf16(s0);
+            DeviceBuffer out(plane * 2);
+            std::int32_t t0 = 0;
+            if (offset > 0) {
+                call(0, offset, state.p, out.p);
+                t0 = offset;
+            }
+            for (; t0 < T; t0 += width) { call(t0, std::min(width, T - t0), state.p, out.p); }
+            cuda_synchronize();
+            const std::string what = label + " width=" + std::to_string(width) + " offset=" + std::to_string(offset);
+            failures += verify_exact(what.c_str(), from_device<std::uint16_t>(out, plane), want);
+            failures += verify_exact((what + " state").c_str(), from_device<std::uint16_t>(state, s0.size()), want_end);
+        }
+    }
+
+    // Snapshot rows: row b covers tokens [start + b*W, start + (b+1)*W) and starts from the state
+    // the sequence held before them (the three preceding inputs, or s0 near the start).
+    const std::vector<std::uint16_t> s0_bits = to_bits(s0);
+    const std::vector<std::uint16_t> m_bits  = to_bits(matrix);
+    const auto window_before = [&](std::int32_t t, std::vector<std::uint16_t>& dst, std::size_t at) {
+        for (int j = 0; j < 3; ++j) {
+            const std::int32_t src = t - 3 + j;
+            for (std::int32_t c = 0; c < C; ++c) {
+                dst[at + static_cast<std::size_t>(j) * C + c] =
+                    src >= 0 ? m_bits[static_cast<std::size_t>(src) * rows + c] : s0_bits[static_cast<std::size_t>(3 + src) * C + c];
+            }
+        }
+    };
+    struct Placement { std::int32_t W, B, start; };
+    for (const Placement pl : {Placement{1, 1, 0}, Placement{1, 8, 2}, Placement{2, 3, 777},
+                               Placement{8, 8, 4031}, Placement{16, 2, 1}, Placement{16, 8, 4572}}) {
+        const std::size_t slot  = static_cast<std::size_t>(3) * C;
+        const std::int32_t slots = pl.B + pl.B * pl.W;
+        std::vector<std::uint16_t> states(slot * slots, 0);
+        std::vector<std::int32_t> initial(pl.B), base(pl.B);
+        for (std::int32_t b = 0; b < pl.B; ++b) {
+            initial[b] = b;
+            base[b]    = pl.B + b * pl.W;
+            window_before(pl.start + b * pl.W, states, slot * b);
+        }
+        std::vector<std::uint16_t> want_states = states;
+        for (std::int32_t b = 0; b < pl.B; ++b) {
+            for (std::int32_t col = 0; col < pl.W; ++col) {
+                window_before(pl.start + b * pl.W + col + 1, want_states, slot * (base[b] + col));
+            }
+        }
+        DeviceBuffer d_states  = to_device(states);
+        DeviceBuffer d_initial = to_device_i32(initial);
+        DeviceBuffer d_base    = to_device_i32(base);
+        const std::int32_t cols = pl.W * pl.B;
+        DeviceBuffer d_out(static_cast<std::size_t>(C) * cols * 2);
+        Tensor view = full.slice(1, pl.start, cols);
+        Tensor x    = view.slice(0, 0, C);
+        x.ne[1] = pl.W; x.ne[2] = pl.B; x.nb[2] = x.nb[1] * pl.W;
+        Tensor states_t(d_states.p, DType::BF16, {C, 3, slots});
+        Tensor none;
+        none.data = nullptr;
+        Tensor initial_t(d_initial.p, DType::I32, {pl.B});
+        Tensor base_t(d_base.p, DType::I32, {pl.B});
+        Tensor out(d_out.p, DType::BF16, {C, pl.W, pl.B});
+        if (dynamic) {
+            Tensor taps = view.slice(0, C, 4 * H);
+            taps.ne[1] = pl.W; taps.ne[2] = pl.B; taps.nb[2] = taps.nb[1] * pl.W;
+            ops::dynamic_short_conv_snapshot(x, taps, weight, states_t, none, initial_t, base_t, out, nullptr);
+        } else {
+            Tensor res = none, add = none;
+            if (epilogue) {
+                res = Tensor(static_cast<std::uint16_t*>(d_res.p) + static_cast<std::size_t>(pl.start) * C, DType::BF16, {C, pl.W, pl.B});
+                add = Tensor(static_cast<std::uint16_t*>(d_add.p) + static_cast<std::size_t>(pl.start) * C, DType::BF16, {C, pl.W, pl.B});
+            }
+            ops::short_conv_snapshot(x, weight, states_t, none, initial_t, base_t, res, add, out, nullptr);
         }
         cuda_synchronize();
-        outs.push_back(from_device<std::uint16_t>(d_out, static_cast<std::size_t>(C) * T));
+        const std::string what = label + " snapshot W=" + std::to_string(pl.W) + " B=" +
+                                 std::to_string(pl.B) + " start=" + std::to_string(pl.start);
+        const std::vector<std::uint16_t> want_cols(want.begin() + static_cast<std::ptrdiff_t>(pl.start) * C,
+                                                   want.begin() + static_cast<std::ptrdiff_t>(pl.start + cols) * C);
+        failures += verify_exact(what.c_str(), from_device<std::uint16_t>(d_out, want_cols.size()), want_cols);
+        failures += verify_exact((what + " states").c_str(), from_device<std::uint16_t>(d_states, want_states.size()), want_states);
     }
-    return verify_exact(label.c_str(), outs[1], outs[0]);
+    std::cout << "    " << label << ": " << (failures ? "FAIL" : "bit-identical") << " across widths {1,2,63,64,65,513,4096}, offsets and snapshot rows\n";
+    return failures;
 }
 
 // --- snapshot forms -------------------------------------------------------------------------
@@ -321,7 +423,8 @@ int run_snapshot(const SnapshotCase& sc, std::uint32_t seed) {
 
     Tensor full = Tensor(d_matrix.p, DType::BF16, {rows, sc.W, sc.B});
     Tensor x    = full.slice(0, 0, sc.C);
-    Tensor weight(d_weight.p, DType::BF16, {sc.C, 4});
+    Tensor weight = sc.dynamic ? Tensor(d_weight.p, DType::BF16, {sc.C, 4})
+                               : Tensor(d_weight.p, DType::BF16, {4, sc.C});
     Tensor states_t(d_states.p, DType::BF16, {sc.C, 3, slots});
     Tensor valid_t = sc.masked ? Tensor(d_valid.p, DType::I32, {sc.B}) : Tensor();
     if (!sc.masked) { valid_t.data = nullptr; }
@@ -396,8 +499,9 @@ int main() {
     failures += run_sequence({false, 2304, 8, 2304, Epilogue::Addend, false, {}}, seed++);
     failures += run_sequence({false, 2304, 513, 2304, Epilogue::Addend, true, {100, 1, 2, 410}}, seed++);
     failures += run_sequence({true, 1024, 513, 1056, Epilogue::None, true, {1, 255, 257}}, seed++);
-    failures += run_chunk_invariance(false, 2304, 600, {17, 1, 2, 3, 64, 513}, seed++);
-    failures += run_chunk_invariance(true, 1024, 600, {16, 1, 583}, seed++);
+    failures += run_call_invariance(false, 2304, true, seed++);
+    failures += run_call_invariance(false, 1024, false, seed++);
+    failures += run_call_invariance(true, 1024, false, seed++);
     // Snapshot: batched decode (W=1) and speculative verify (W up to 8, masked tails).
     for (const bool dynamic : {false, true}) {
         const std::int32_t C = dynamic ? 1024 : 2304;

@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -64,6 +65,50 @@ int run_case(std::int32_t physical, std::int32_t rows, std::int32_t cols, float 
     return failures;
 }
 
+// A logit's output bits do not depend on the call width or on the column it occupies.
+int run_call_invariance(std::int32_t physical, std::int32_t rows, std::int32_t total,
+                        std::initializer_list<std::int32_t> widths, std::uint32_t seed) {
+    const std::string label = "tanh_softcap invariance rows=" + std::to_string(rows) + "/" +
+                              std::to_string(physical);
+    const std::size_t n = static_cast<std::size_t>(physical) * total;
+    std::vector<float> x(n);
+    fill_uniform(x, seed, -60.0F, 60.0F);
+    DeviceBuffer d_x = to_device_f32(x);
+    DeviceBuffer d_full(n * 4);
+    Tensor all_x(d_x.p, DType::FP32, {physical, total});
+    Tensor all_out(d_full.p, DType::FP32, {physical, total});
+    Tensor full_out = all_out.slice(0, 0, rows);
+    ops::tanh_softcap(all_x.slice(0, 0, rows), 30.0F, full_out, nullptr);
+    cuda_synchronize();
+    const std::vector<std::uint32_t> full = from_device<std::uint32_t>(d_full, n);
+    for (const std::int32_t width : widths) {
+        for (const std::int32_t offset : {0, 5, 601}) {
+            if (offset + width > total) continue;
+            DeviceBuffer d_part(static_cast<std::size_t>(physical) * width * 4);
+            Tensor part_out =
+                Tensor(d_part.p, DType::FP32, {physical, width}).slice(0, 0, rows);
+            ops::tanh_softcap(all_x.slice(1, offset, width).slice(0, 0, rows), 30.0F,
+                              part_out, nullptr);
+            cuda_synchronize();
+            const std::vector<std::uint32_t> part =
+                from_device<std::uint32_t>(d_part, static_cast<std::size_t>(physical) * width);
+            for (std::int32_t c = 0; c < width; ++c) {
+                for (std::int32_t r = 0; r < rows; ++r) {
+                    if (part[static_cast<std::size_t>(c) * physical + r] !=
+                        full[static_cast<std::size_t>(offset + c) * physical + r]) {
+                        std::cerr << label << ": width " << width << " offset " << offset
+                                  << " column " << c << " row " << r
+                                  << " differs from the full call\n";
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "    " << label << ": bit-identical across widths and offsets\n";
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -76,6 +121,9 @@ int main() {
     failures += run_case(201024, 200058, 8, 30.0F, false, 12U);
     failures += run_case(201024, 200058, 64, 30.0F, true, 13U);
     failures += run_case(1000, 1000, 3, 4.0F, false, 14U);
+    // The Inkling unembedding geometry at decode/verify widths, and every width on fewer rows.
+    failures += run_call_invariance(201024, 200058, 70, {1, 2, 63, 64, 65}, 15U);
+    failures += run_call_invariance(8192, 8000, 4700, {1, 2, 63, 64, 65, 513, 4096}, 16U);
     std::cout << (failures ? "FAIL" : "OK") << " tanh_softcap\n";
     return failures ? 1 : 0;
 }

@@ -1,6 +1,7 @@
 // Implements: include/ninfer/ops/loop_message_blend.h
-// Launch policy: grid (ceil(T/8), S) of 256-thread CTAs with loop_blend_smem_bytes(D) dynamic
-// shared memory (opted in once per process).
+// Launch policy: T*S > 512 is the fused grid (ceil(T/8), S) of 256-thread CTAs with
+// loop_blend_smem_bytes(D) dynamic shared memory (opted in once per process); T*S <= 512 is the
+// split route (down, gate, norm), faster up to that row count on RTX 4090 at D=2304. Both evaluate the kernel header's canonical arithmetic.
 #include "ops/launcher/loop_message_blend.h"
 
 #include "ops/common/math.h"
@@ -28,7 +29,7 @@ void loop_message_blend_launch(const Tensor& dest, Tensor& message, const Tensor
     LoopBlendArgs args{};
     args.dest               = static_cast<const float*>(dest.data);
     args.dest_stream_stride = dest.ne[2] == 1 ? 0 : static_cast<std::int64_t>(D) * T;
-    args.message            = static_cast<const float*>(message.data);
+    args.message            = static_cast<float*>(message.data);
     args.down               = static_cast<const __nv_bfloat16*>(down.data);
     args.gain               = static_cast<const __nv_bfloat16*>(gain.data);
     args.forget             = static_cast<const __nv_bfloat16*>(forget.data);
@@ -41,19 +42,18 @@ void loop_message_blend_launch(const Tensor& dest, Tensor& message, const Tensor
     args.norm_eps           = norm_eps;
 
     const auto tiles = static_cast<unsigned>(div_up(T, kLoopBlendTokens));
-    if (T > kLoopBlendSplitMaxTokens) {
+    if (T * S > kLoopBlendSplitMaxRows) {
         loop_message_blend_kernel<<<dim3(tiles, S), kLoopBlendThreads, smem, stream>>>(args);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    auto* blended = static_cast<float*>(message.data);
-    loop_message_blend_down_kernel<<<dim3(tiles, S, 2 * D / kLoopBlendKSlice), kLoopBlendThreads,
-                                     0, stream>>>(args);
+    loop_message_blend_down_kernel<<<dim3(tiles, S, 2 * D / kLoopBlendKSlice),
+                                     kLoopBlendDownThreads, 0, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
-    loop_message_blend_gate_kernel<<<dim3(D / kLoopBlendGateRows, S, tiles), kLoopBlendThreads, 0,
-                                     stream>>>(args, blended);
+    loop_message_blend_gate_kernel<<<dim3(D / kLoopBlendSliceRows, S, tiles), kLoopBlendThreads, 0,
+                                     stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
-    loop_message_blend_norm_kernel<<<dim3(T, S), kLoopBlendThreads, 0, stream>>>(args, blended);
+    loop_message_blend_norm_kernel<<<dim3(T, S), kLoopBlendThreads, 0, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
 }
 

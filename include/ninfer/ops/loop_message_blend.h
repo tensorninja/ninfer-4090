@@ -37,7 +37,9 @@ namespace ninfer::ops {
  *   boundaries above; the blend is unfused. Output storage rounding belongs to the numerical
  *   criterion. Accumulation precision and order of the projections and norms are private (the
  *   CUDA route uses BF16 tensor-core products with FP32 accumulation and an FP32 blend without
- *   FMA contraction).
+ *   FMA contraction). Both launch shapes below evaluate one canonical per-token association, so
+ *   a token's output bits do not depend on T or on its column (prefix reuse and continuation
+ *   restore replay a cached prefix through calls of different widths).
  *
  * Effects:
  *   Writes all of out. `message` is consumed: its contents are unspecified on return (the
@@ -45,8 +47,8 @@ namespace ninfer::ops {
  *   message and the other tensors do not overlap (dest may not alias message).
  *
  * Workspace: none (the decode route keeps its partial sums in out before the final write).
- * Execution: on `stream`; capturable. T > 64 is one fused launch (CTA = one stream x 8 tokens);
- *   T <= 64 is three weight-parallel launches (down K-slices, gate row slices, norm).
+ * Execution: on `stream`; capturable. T*S > 512 is one fused launch (CTA = one stream x 8
+ *   tokens); T*S <= 512 is three weight-parallel launches (down K-slices, gate row slices, norm).
  */
 void loop_message_blend(const Tensor& dest, Tensor& message, const Tensor& down,
                         const Tensor& gain, const Tensor& forget, const Tensor& norm_weight,

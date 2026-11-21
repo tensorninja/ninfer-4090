@@ -107,6 +107,7 @@ std::vector<double> oracle(const Case& c, const std::vector<float>& src,
 
 struct Run {
     std::vector<double> got;
+    std::vector<std::uint32_t> bits; // raw output storage bits (BF16 widened or FP32)
     int failures = 0;
 };
 
@@ -151,6 +152,12 @@ Run run_device(const Case& c, const std::vector<float>& src, const std::vector<f
                              const auto f = from_device<float>(d_out.data(), plane * c.Q);
                              return std::vector<double>(f.begin(), f.end());
                          }();
+    if (c.normed) {
+        const auto b = from_device<std::uint16_t>(d_out.data(), plane * c.Q);
+        run.bits.assign(b.begin(), b.end());
+    } else {
+        run.bits = from_device<std::uint32_t>(d_out.data(), plane * c.Q);
+    }
     run.failures += d_out.verify_guards(label + " out");
     return run;
 }
@@ -171,32 +178,59 @@ int run_case(const Case& c, std::uint32_t seed) {
     run.failures += verify_reduction(label, run.got, ref,
                                      c.normed ? normed_bf16_criterion() : mix_fp32_criterion());
 
-    // Call invariance: the last token computed alone matches its column in the wide call.
-    if (c.T > 1) {
-        Case one                  = c;
-        one.T                     = 1;
-        one.capacity              = 1;
-        const std::size_t plane   = static_cast<std::size_t>(c.D) * c.T;
-        std::vector<float> single(static_cast<std::size_t>(c.D) * (c.N + 2));
-        for (int n = 0; n < c.N + 2; ++n) {
-            for (std::int32_t d = 0; d < c.D; ++d) {
-                single[n * c.D + d] = src[n * plane + static_cast<std::size_t>(c.T - 1) * c.D + d];
+    return run.failures;
+}
+
+// A token's output bits do not depend on the call width or on the column it occupies.
+int run_call_invariance(const Case& base, std::uint32_t seed) {
+    const std::string label = "attn_res invariance N=" + std::to_string(base.N) +
+                              " Q=" + std::to_string(base.Q) + (base.addend ? " addend" : "") +
+                              (base.normed ? " normed" : " fp32");
+    Case c                       = base;
+    c.T                          = 4700;
+    c.capacity                   = 4703;
+    const std::vector<float> src = make_sources(c, seed);
+    std::vector<float> queries(static_cast<std::size_t>(c.D) * c.Q);
+    std::vector<float> weight(static_cast<std::size_t>(c.D) * c.Q);
+    fill_uniform(queries, seed + 101U, -2.0F, 2.0F);
+    fill_uniform(weight, seed + 102U, 0.25F, 1.75F);
+    round_to_bf16(weight);
+    const Run full          = run_device(c, src, queries, weight, label);
+    int failures            = full.failures;
+    const std::size_t plane = static_cast<std::size_t>(c.D) * c.T;
+    for (const std::int32_t width : {1, 2, 63, 64, 65, 513, 4096}) {
+        for (const std::int32_t offset : {0, 5, 601}) {
+            Case part                = c;
+            part.T                   = width;
+            part.capacity            = width + 2;
+            const std::size_t pplane = static_cast<std::size_t>(c.D) * width;
+            std::vector<float> sub(pplane * (c.N + 2));
+            for (int n = 0; n < c.N + 2; ++n) {
+                const auto first = src.begin() + static_cast<std::ptrdiff_t>(
+                                                     n * plane + static_cast<std::size_t>(offset) * c.D);
+                std::copy(first, first + static_cast<std::ptrdiff_t>(pplane),
+                          sub.begin() + static_cast<std::ptrdiff_t>(n * pplane));
             }
-        }
-        const Run alone = run_device(one, single, queries, weight, label + " single");
-        run.failures += alone.failures;
-        for (std::int32_t q = 0; q < c.Q; ++q) {
-            for (std::int32_t d = 0; d < c.D; ++d) {
-                const double wide =
-                    run.got[(static_cast<std::size_t>(q) * c.T + c.T - 1) * c.D + d];
-                if (wide != alone.got[static_cast<std::size_t>(q) * c.D + d]) {
-                    std::cerr << label << ": call-invariance mismatch q=" << q << " d=" << d << '\n';
-                    return run.failures + 1;
+            const Run got = run_device(part, sub, queries, weight, label + " part");
+            failures += got.failures;
+            for (std::int32_t q = 0; q < c.Q; ++q) {
+                for (std::size_t i = 0; i < pplane; ++i) {
+                    const std::uint32_t want =
+                        full.bits[(static_cast<std::size_t>(q) * c.T + offset) * c.D + i];
+                    const std::uint32_t have = got.bits[q * pplane + i];
+                    if (want != have) {
+                        std::cerr << label << ": width " << width << " offset " << offset
+                                  << " q " << q << " element " << i << " bits " << have
+                                  << " != full-call bits " << want << '\n';
+                        return failures + 1;
+                    }
                 }
             }
         }
     }
-    return run.failures;
+    std::cout << "    " << label
+              << ": bit-identical across widths {1,2,63,64,65,513,4096} and offsets\n";
+    return failures;
 }
 
 } // namespace
@@ -222,6 +256,9 @@ int main() {
     failures += run_case({2304, 7, 0, 1, true, true, 7}, seed++);
     failures += run_case({2304, 7, 7, 2, true, false, 9}, seed++);
     failures += run_case({256, 5, 5, 3, true, true, 5}, seed++);
+    failures += run_call_invariance({2304, 0, 4, 1, true, true, 0}, seed++);
+    failures += run_call_invariance({2304, 0, 2, 3, false, true, 0}, seed++);
+    failures += run_call_invariance({2304, 0, 1, 4, false, false, 0}, seed++);
     std::cout << (failures ? "FAIL" : "OK") << " block_attention_residual\n";
     return failures ? 1 : 0;
 }

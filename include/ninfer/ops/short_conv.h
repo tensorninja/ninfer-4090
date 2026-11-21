@@ -17,8 +17,10 @@ namespace ninfer::ops {
  *   A sequence starts from an all-zero state.
  *
  * Static convolution (`short_conv`):
- *   y[c,t] = (sum_{j=0..3} weight[c,j] * u[c,t-3+j] + x[c,t]) / sqrt(5),
- *   `weight` is BF16 [C,4] with tap j=0 the oldest (j*C+c in memory: tap-major).
+ *   y[c,t] = (sum_{j=0..3} weight[j,c] * u[c,t-3+j] + x[c,t]) / sqrt(5),
+ *   `weight` is BF16 ne = [4,C], the checkpoint-native torch [C,1,4] conv1d layout of
+ *   attn_sconv/mlp_sconv and the local layers' k_sconv/v_sconv `.weight`: the 4 taps of channel
+ *   c are contiguous at c*4+j, tap j=0 the oldest. 8-byte aligned.
  *   Epilogue: without `addend`, out = y. With `addend` (and optionally `residual`),
  *     out[c,t] = (residual[c,t] + addend[c,t]) + bf16(y[c,t]),
  *   so y is rounded to BF16 before the residual update (the declared BF16 boundary of the
@@ -27,9 +29,10 @@ namespace ninfer::ops {
  * Dynamic convolution (`dynamic_short_conv`):
  *   With H heads of size P = C/H and h(c) = floor(c/P),
  *   y[c,t] = (sum_{l=0..3} (static_taps[c,l] + taps[4*h(c)+l, t]) * u[c,t-l] + x[c,t]) / 3,
- *   where l is the backward distance (l=0 weights the current input). `static_taps` is BF16 [C,4]
- *   in lag-major memory order (l*C+c); `taps` is BF16 [4H,T] (the per-token, per-head deltas),
- *   out = y.
+ *   where l is the backward distance (l=0 weights the current input). `static_taps` is BF16
+ *   ne = [C,4], the checkpoint-native torch [4,C] `k_sconv.static_w`/`v_sconv.static_w` of the
+ *   global layers (memory l*C+c); `taps` is BF16 [4H,T], row 4h+l the per-token delta of head h
+ *   and lag l (the native weight_proj [4H,D] output order), out = y.
  *
  * Logical shapes and forms:
  *   C channels (even), T tokens (any positive value). Sequence forms: x [C,T], out (and residual,

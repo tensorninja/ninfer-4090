@@ -124,6 +124,49 @@ std::vector<int> make_ids(std::int32_t T, std::int32_t V, std::uint32_t seed) {
     return ids;
 }
 
+// BF16 output bits of one call over `ids`.
+std::vector<std::uint16_t> embed_bits(const Table& table, const std::vector<int>& ids,
+                                      const std::vector<float>& weight) {
+    const std::int32_t T = static_cast<std::int32_t>(ids.size());
+    DeviceBuffer d_ids   = to_device_i32(ids);
+    DeviceBuffer d_w     = to_device_bf16(weight);
+    DeviceBuffer d_out(static_cast<std::size_t>(table.D) * T * 2);
+    Tensor t_ids(d_ids.p, DType::I32, {T});
+    Tensor t_table(table.ptr, DType::BF16, {table.D, table.V});
+    Tensor t_w(d_w.p, DType::BF16, {table.D});
+    Tensor t_out(d_out.p, DType::BF16, {table.D, T});
+    ops::embedding_rmsnorm(t_ids, t_table, t_w, kEps, t_out, nullptr);
+    cuda_synchronize();
+    return from_device<std::uint16_t>(d_out.p, static_cast<std::size_t>(table.D) * T);
+}
+
+// A token's output bits do not depend on the call width or on the column it occupies.
+int run_call_invariance(const Table& table, std::uint32_t seed) {
+    const std::string label = "embedding_rmsnorm invariance D=" + std::to_string(table.D);
+    std::vector<float> weight(table.D);
+    fill_uniform(weight, seed, 0.25F, 1.75F);
+    round_to_bf16(weight);
+    const std::vector<int> ids              = make_ids(4700, table.V, seed);
+    const std::vector<std::uint16_t> full   = embed_bits(table, ids, weight);
+    const std::size_t D                     = static_cast<std::size_t>(table.D);
+    for (const std::int32_t width : {1, 2, 63, 64, 65, 513, 4096}) {
+        for (const std::int32_t offset : {0, 5, 601}) {
+            const std::vector<int> sub(ids.begin() + offset, ids.begin() + offset + width);
+            const std::vector<std::uint16_t> part = embed_bits(table, sub, weight);
+            for (std::size_t i = 0; i < part.size(); ++i) {
+                if (part[i] != full[offset * D + i]) {
+                    std::cerr << label << ": width " << width << " offset " << offset
+                              << " element " << i << " differs from the full call\n";
+                    return 1;
+                }
+            }
+        }
+    }
+    std::cout << "    " << label
+              << ": bit-identical across widths {1,2,63,64,65,513,4096} and offsets\n";
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -146,6 +189,7 @@ int main() {
         const Table host(kD, kV, true);
         failures += run_case(host, make_ids(4096, kV, seed), seed);
         failures += run_case(host, make_ids(2, kV, seed + 1), seed + 1);
+        failures += run_call_invariance(host, seed + 3);
     }
     {
         const Table small(256, 300, false);

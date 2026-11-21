@@ -1,7 +1,8 @@
 #pragma once
 
 // Implements: include/ninfer/ops/short_conv.h
-// Match: even C, BF16x2 channel pairs, 4-byte aligned x columns and 8-byte aligned tap columns.
+// Match: even C, BF16x2 channel pairs, 4-byte aligned x columns, 8-byte aligned tap columns and
+// static weights.
 // Every thread owns one channel pair and walks a run of consecutive tokens with the width-3
 // window in registers, so each input is read once. The arithmetic of one output depends only on
 // its window, weights and taps, never on the run partition, so every form and extent produce the
@@ -21,7 +22,7 @@ inline constexpr int kShortConvThreads = 128;
 struct ShortConvArgs {
     const __nv_bfloat16* x;
     std::int64_t x_stride; // elements between token columns
-    const __nv_bfloat16* weight;   // [C,4] tap-major (static) or lag-major (dynamic)
+    const __nv_bfloat16* weight;   // static [4,C] channel-major taps; dynamic [C,4] lag-major
     const __nv_bfloat16* taps;     // dynamic: [4H, tokens]
     std::int64_t taps_stride;      // elements between token columns
     std::int32_t head_dim;
@@ -55,10 +56,28 @@ struct SconvPairWeights {
     float2 w[4];
 };
 
+// Static: checkpoint-native channel-major taps, weight[4c+j] (j = 0 oldest), one 8-byte load per
+// channel. Dynamic: lag-major static taps, static_taps[l*C+c] (l = 0 current).
+template <bool Dynamic>
 __device__ __forceinline__ SconvPairWeights sconv_weights(const ShortConvArgs& a, int c) {
     SconvPairWeights w;
+    if constexpr (Dynamic) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) { w.w[j] = sconv_load2(a.weight + static_cast<std::int64_t>(j) * a.C + c); }
+        for (int j = 0; j < 4; ++j) {
+            w.w[j] = sconv_load2(a.weight + static_cast<std::int64_t>(j) * a.C + c);
+        }
+    } else {
+        const uint2 lo = load_vec<uint2>(a.weight + static_cast<std::int64_t>(c) * 4);
+        const uint2 hi = load_vec<uint2>(a.weight + static_cast<std::int64_t>(c + 1) * 4);
+        const float2 lo01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&lo.x));
+        const float2 lo23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&lo.y));
+        const float2 hi01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hi.x));
+        const float2 hi23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hi.y));
+        w.w[0] = make_float2(lo01.x, hi01.x);
+        w.w[1] = make_float2(lo01.y, hi01.y);
+        w.w[2] = make_float2(lo23.x, hi23.x);
+        w.w[3] = make_float2(lo23.y, hi23.y);
+    }
     return w;
 }
 
@@ -133,7 +152,7 @@ __global__ __launch_bounds__(kShortConvThreads) void short_conv_sequence_kernel(
         u[j] = src >= 0 ? sconv_load2(a.x + src * a.x_stride + c)
                         : sconv_load2(a.state_in + (3 + src) * C + c);
     }
-    const SconvPairWeights w = sconv_weights(a, c);
+    const SconvPairWeights w = sconv_weights<Dynamic>(a, c);
     for (std::int32_t t = t0; t < t1; ++t) {
         const float2 xv = sconv_load2(a.x + t * a.x_stride + c);
         const float2 y  = sconv_output<Dynamic>(a, w, c, t, u[0], u[1], u[2], xv);
@@ -177,7 +196,7 @@ __global__ __launch_bounds__(kShortConvThreads) void short_conv_snapshot_kernel(
     float2 u[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) { u[j] = sconv_load2(init + j * C + c); }
-    const SconvPairWeights w = sconv_weights(a, c);
+    const SconvPairWeights w = sconv_weights<Dynamic>(a, c);
     __nv_bfloat16* base      = a.states + static_cast<std::int64_t>(a.base_slots[b]) * slot;
     for (std::int32_t col = 0; col < W; ++col) {
         const std::int64_t token = static_cast<std::int64_t>(b) * W + col;

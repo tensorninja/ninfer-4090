@@ -653,6 +653,81 @@ int fp32_distribution_contract() {
            verify_distribution("sample FP32 Inkling token-domain B=8", result.tokens, oracle);
 }
 
+// A row's token does not depend on the batch width (and so on the single-block or multi-block
+// route) or on the column it occupies: one FP32 call over 4700 Inkling-geometry rows against
+// calls over every window of the listed widths. Rows mix greedy and filtered stochastic configs
+// whose top candidates differ by less than one BF16 step.
+int fp32_call_invariance_contract() {
+    constexpr int physical_rows = 201024;
+    constexpr int token_domain  = 200058;
+    constexpr int total         = 4700;
+    std::vector<float> base(physical_rows);
+    fill_uniform(base, 4242U, -30.0f, 0.0f);
+    std::vector<float> logits(static_cast<std::size_t>(physical_rows) * total);
+    std::vector<ops::SamplingConfig> configs(total);
+    std::vector<int> positions(total);
+    for (int col = 0; col < total; ++col) {
+        float* column = logits.data() + static_cast<std::size_t>(col) * physical_rows;
+        std::copy(base.begin(), base.end(), column);
+        std::uint32_t h = 2654435761U * static_cast<std::uint32_t>(col + 1);
+        for (int k = 0; k < 24; ++k) {
+            h                 = h * 1664525U + 1013904223U;
+            const int token   = static_cast<int>(h % static_cast<std::uint32_t>(token_domain));
+            column[token]     = 20.0f - 0.03125f * static_cast<float>(k) - 1.0e-3f * static_cast<float>(col % 7);
+        }
+        column[token_domain]      = 40.0f;
+        column[physical_rows - 1] = 40.0f;
+        ops::SamplingConfig& config = configs[static_cast<std::size_t>(col)];
+        config.temperature          = col % 5 == 0 ? 0.0f : 0.25f + 0.25f * static_cast<float>(col % 4);
+        config.top_k                = col % 3 == 0 ? 0 : 3 + col % 11;
+        config.top_p                = col % 4 == 1 ? 0.8f : 1.0f;
+        config.min_p                = col % 6 == 2 ? 0.05f : 0.0f;
+        config.seed                 = 1000003ULL * static_cast<std::uint64_t>(col % 13);
+        positions[static_cast<std::size_t>(col)] = 77 + col;
+    }
+    DeviceBuffer device_logits    = to_device(logits);
+    DeviceBuffer device_configs   = to_device(configs);
+    DeviceBuffer device_positions = to_device(positions);
+    const auto call = [&](int offset, int width) {
+        DeviceBuffer out(static_cast<std::size_t>(width) * sizeof(std::int32_t));
+        Tensor logits_tensor(static_cast<float*>(device_logits.p) +
+                                 static_cast<std::size_t>(offset) * physical_rows,
+                             DType::FP32, {physical_rows, width});
+        Tensor out_tensor(out.p, DType::I32, {width});
+        Tensor positions_tensor(static_cast<std::int32_t*>(device_positions.p) + offset, DType::I32,
+                                {width});
+        WorkspaceArena workspace(std::max<std::size_t>(
+            256, ops::sampling_workspace_capacity_bytes(token_domain, width, width)));
+        ops::sample(logits_tensor, out_tensor, token_domain,
+                    static_cast<const ops::SamplingConfig*>(device_configs.p) + offset,
+                    positions_tensor, ops::kSamplePurposeDecode, workspace, nullptr);
+        cuda_synchronize();
+        return from_device<int>(out, static_cast<std::size_t>(width));
+    };
+    const std::vector<int> full = call(0, total);
+    int failures                = 0;
+    for (const int width : {1, 2, 8, 16, 17, 63, 64, 65, 513, 4096}) {
+        for (const int offset : {0, 5, 601}) {
+            const std::vector<int> part = call(offset, width);
+            for (int i = 0; i < width; ++i) {
+                if (part[static_cast<std::size_t>(i)] != full[static_cast<std::size_t>(offset + i)]) {
+                    std::cerr << "sample FP32 call invariance: width " << width << " offset "
+                              << offset << " row " << i << " token " << part[static_cast<std::size_t>(i)]
+                              << " != full-call token " << full[static_cast<std::size_t>(offset + i)]
+                              << '\n';
+                    ++failures;
+                    break;
+                }
+            }
+        }
+    }
+    if (failures == 0) {
+        std::cout << "    sample FP32 call invariance: identical tokens across widths "
+                     "{1,2,8,16,17,63,64,65,513,4096} and offsets\n";
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -684,6 +759,7 @@ int main() {
     failures += workspace_route_boundary_contract();
     failures += fp32_greedy_contract();
     failures += fp32_distribution_contract();
+    failures += fp32_call_invariance_contract();
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " sample public contract\n";
     return failures == 0 ? 0 : 1;

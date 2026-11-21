@@ -45,6 +45,12 @@ void require_dense(const Tensor& t, DType dtype, std::int32_t a, std::int32_t b,
     }
 }
 
+// Checkpoint-native [C,1,4] static taps: ne = [4,C], the 4 taps of one channel contiguous.
+void require_static_weight(const Tensor& weight, std::int32_t C) {
+    require_dense(weight, DType::BF16, 4, C, 1, "weight");
+    if (!aligned(weight.data, 8)) { fail("weight must be 8-byte aligned"); }
+}
+
 void require_epilogue(const Tensor& residual, const Tensor& addend, std::int32_t C,
                       std::int32_t cols, std::int32_t batch) {
     if (residual.data != nullptr && addend.data == nullptr) { fail("residual requires addend"); }
@@ -105,7 +111,7 @@ void require_snapshot(const Tensor& x, const Tensor& states, const Tensor& valid
 void short_conv(const Tensor& x, const Tensor& weight, const Tensor& state_in, Tensor& state_out,
                 const Tensor& residual, const Tensor& addend, Tensor& out, cudaStream_t stream) {
     require_sequence(x, state_in, state_out, out);
-    require_dense(weight, DType::BF16, x.ne[0], 4, 1, "weight");
+    require_static_weight(weight, x.ne[0]);
     require_epilogue(residual, addend, x.ne[0], x.ne[1], 1);
     const detail::ShortConvLaunch launch{&x,         &weight,   nullptr, 0,       &residual,
                                          &addend,    &out,      x.ne[1], 1,       &state_in,
@@ -118,7 +124,7 @@ void short_conv_snapshot(const Tensor& x, const Tensor& weight, Tensor& states,
                          const Tensor& snapshot_base_slots, const Tensor& residual,
                          const Tensor& addend, Tensor& out, cudaStream_t stream) {
     require_snapshot(x, states, valid_columns, initial_state_slots, snapshot_base_slots, out);
-    require_dense(weight, DType::BF16, x.ne[0], 4, 1, "weight");
+    require_static_weight(weight, x.ne[0]);
     require_epilogue(residual, addend, x.ne[0], x.ne[1], x.ne[2]);
     const detail::ShortConvLaunch launch{&x,       &weight,         nullptr,
                                          0,        &residual,       &addend,
