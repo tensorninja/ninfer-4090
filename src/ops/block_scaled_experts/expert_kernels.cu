@@ -174,7 +174,7 @@ __global__ void project_single(Codes a, Matrix w, const int* ids, const float* g
     const uint8_t* weight = w.q + size_t(row) * K / 2;
     const uint8_t* act    = a.q + ar * K / 2;
     float sum[2]          = {};
-#pragma unroll 3
+#pragma unroll 9
     for (int base = 0; base < K / 16; base += 8) {
         int g = base + m, k = 16 * g + 4 * quad;
         unsigned a0 = streaming_operand(weight + k / 2),
