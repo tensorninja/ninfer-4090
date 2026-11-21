@@ -43,6 +43,23 @@ class Weights:
         if mxfp8 != CFG.mxfp8_layers:
             raise ValueError(f"MXFP8 expert layers are {mxfp8}, expected {CFG.mxfp8_layers}")
         self.expert_format = formats
+        # Byte -> decoded value tables, built from the exact codec decoders. Indexing
+        # them yields the same FP32 values as decoding each code, at a fraction of
+        # the cost (the oracle decodes every routed expert on every visit).
+        byte = torch.arange(256, dtype=torch.int64)
+        self._e2m1_pair = torch.stack(
+            (quant.e2m1_decode(byte & 0xF), quant.e2m1_decode(byte >> 4)), -1
+        ).to(self.device)  # [256, 2]: low nibble (element 2j), high nibble (2j + 1)
+        self._e4m3 = quant.e4m3_decode(byte.to(torch.uint8)).to(self.device)
+        self._global_scales = {
+            (i, p): (
+                self.t[f"layers.{i}.mlp.experts.{p}_weight_amax"].double()
+                / float(self.t[f"layers.{i}.mlp.experts.{p}_weight_outer_scale_denominator"][0])
+            ).tolist()
+            for i, f in formats.items()
+            if f == "nvfp4"
+            for p in ("w13", "w2")
+        }
 
     def __getitem__(self, name: str) -> torch.Tensor:
         return self.t[name]
@@ -60,10 +77,11 @@ class Weights:
         codes, scales = self.t[base][expert], self.t[f"{base}_scale"][expert]
         if self.expert_format[layer] == "mxfp8":
             return quant.mxfp8_weight_values(codes, scales).to(dtype)
-        block = quant.nvfp4_weight_block_values(codes, scales).to(dtype)
+        n, k = codes.shape[0], 2 * codes.shape[1]
+        values = self._e2m1_pair[codes.view(torch.uint8).long()].view(n, k // quant.NVFP4_BLOCK, quant.NVFP4_BLOCK)
+        block = (values * self._e4m3[scales.view(torch.uint8).long()][..., None]).view(n, k).to(dtype)
         return block * self.expert_global_scale(layer, projection, expert)
 
     def expert_global_scale(self, layer: int, projection: str, expert: int) -> float:
-        base = f"layers.{layer}.mlp.experts.{projection}_weight"
-        amax = float(self.t[f"{base}_amax"][expert])
-        return amax / float(self.t[f"{base}_outer_scale_denominator"][0])
+        """`weight_amax[e] / outer_scale_denominator` (Python double, as the amax is FP32)."""
+        return self._global_scales[(layer, projection)][expert]

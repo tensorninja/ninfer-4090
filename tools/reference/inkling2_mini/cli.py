@@ -7,7 +7,8 @@
 and decodes greedily under each requested profile. `compare` teacher-forces
 one token sequence (the prompt plus the first profile's greedy
 continuation) through every profile and reports per-position top-1
-agreement and KL divergence against the first profile.
+agreement and KL divergence against the first profile. `--lora` applies a PEFT
+adapter (`lora.py`) under every profile.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from pathlib import Path
 import torch
 
 from .config import DEFAULT_CHECKPOINT
+from .lora import LoraAdapter
 from .model import Oracle
 from .state import SequenceState
 from .weights import Weights
@@ -56,6 +58,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--chunk", type=int, default=512)
     parser.add_argument("--profiles", default="a4,a16")
     parser.add_argument("--dtype", choices=("float32", "float64"), default="float32")
+    parser.add_argument("--lora", type=Path, help="PEFT adapter directory")
     args = parser.parse_args(argv)
     dtype = getattr(torch, args.dtype)
     profiles = args.profiles.split(",")
@@ -63,7 +66,8 @@ def main(argv: list[str] | None = None) -> None:
     start = time.time()
     weights = Weights(args.checkpoint)
     print(f"loaded weights in {time.time() - start:.0f}s, {torch.cuda.memory_allocated() / 2**30:.2f} GiB")
-    oracles = {name: Oracle(weights, dtype, **PROFILES[name]) for name in profiles}
+    lora = LoraAdapter(args.lora, weights.device) if args.lora else None
+    oracles = {name: Oracle(weights, dtype, lora=lora, **PROFILES[name]) for name in profiles}
     for prompt in args.prompt:
         ids = torch.tensor(render(tok, prompt, args.effort))
         print(f"\n=== {prompt!r} ({ids.numel()} prompt tokens)")

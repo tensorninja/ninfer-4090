@@ -3,6 +3,7 @@
 Run from the checkout with PYTHONPATH=.; pass the case directory as
 NINFER_INKLING2_MINI_FIXTURES and a fresh NINFER_INKLING2_MINI_CAPTURE output
 directory to ninfer_inkling2_mini_program_parity_test to produce a capture.
+`--lora` makes the case under a PEFT adapter (the reference's `lora.py`).
 """
 
 import argparse
@@ -14,6 +15,7 @@ from safetensors.torch import load_file, save_file
 from tokenizers import Tokenizer
 
 from tools.reference.inkling2_mini.cli import PROFILES
+from tools.reference.inkling2_mini.lora import LoraAdapter
 from tools.reference.inkling2_mini.model import Oracle
 from tools.reference.inkling2_mini.state import SequenceState
 from tools.reference.inkling2_mini.weights import Weights
@@ -47,7 +49,9 @@ def make(args):
         + [special[2]]
     )
     assert len(body) == 224 and None not in ids
-    oracle = Oracle(Weights(args.checkpoint), **PROFILES["a4"])
+    weights = Weights(args.checkpoint)
+    lora = LoraAdapter(args.lora, weights.device) if args.lora else None
+    oracle = Oracle(weights, lora=lora, **PROFILES["a4"])
     state = SequenceState(oracle.device)
     output = oracle.forward(torch.tensor(ids), state, logits="last")
     forced, logits, visits = [], [], []
@@ -69,6 +73,7 @@ def make(args):
                 "continuation_ids": forced,
                 "chunk": len(ids),
                 "source": path,
+                "lora": None if args.lora is None else str(args.lora),
             }
         )
     )
@@ -112,6 +117,7 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--case", type=int, choices=range(len(CASES)))
     group.add_argument("--capture", type=Path)
+    parser.add_argument("--lora", type=Path, help="PEFT adapter directory (with --case)")
     args = parser.parse_args()
     if args.case is not None:
         make(args)
