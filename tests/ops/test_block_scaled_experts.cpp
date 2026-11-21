@@ -186,8 +186,14 @@ void run(bool nv, bool bench, const std::string& fixture) {
             gt(dg.p, DType::FP32, {8, t}), ot(out.p, DType::FP32, {H, t});
         size_t bytes = ops::block_scaled_experts_workspace_capacity_bytes(f, 1, t);
         WorkspaceArena arena(bytes);
+        WorkspaceArena planes(size_t(t) * 2400 + 3 * 256);
+        auto act = ops::alloc_expert_activation(planes, f, t);
+        if (nv)
+            ops::nvfp4_activation_quant(xt, act.codes, act.scales, act.amax, ctx.stream);
+        else
+            ops::mxfp8_activation_quant(xt, act.codes, act.scales, ctx.stream);
         auto launch = [&] {
-            ops::block_scaled_experts(xt, it, gt, f, up.view, down.view, ot, arena, ctx.stream);
+            ops::block_scaled_experts(act, it, gt, f, up.view, down.view, ot, arena, ctx.stream);
         };
         launch();
         ctx.synchronize();

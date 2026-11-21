@@ -80,11 +80,14 @@ void Variant::blend(const LoopControllerPayload& weights,
 }
 
 std::size_t Variant::post_mixer_workspace_bytes(int max_tokens) {
-    const std::size_t routes = 2U * 256U + static_cast<std::size_t>(max_tokens) * 8U * 8U;
-    return routes + std::max(ops::block_scaled_experts_workspace_capacity_bytes(
-                                 ops::ExpertBlockFormat::Nvfp4, 1, max_tokens),
-                             ops::block_scaled_experts_workspace_capacity_bytes(
-                                 ops::ExpertBlockFormat::Mxfp8, 1, max_tokens));
+    // Two route planes and at most three activation planes. MX has the largest payload.
+    const std::size_t planes =
+        5U * 256U + static_cast<std::size_t>(max_tokens) * (8U * 8U + 2304 + 72);
+    return planes + std::max({ops::sigmoid_top8_quant_workspace_capacity_bytes(1, max_tokens),
+                              ops::block_scaled_experts_workspace_capacity_bytes(
+                                  ops::ExpertBlockFormat::Nvfp4, 1, max_tokens),
+                              ops::block_scaled_experts_workspace_capacity_bytes(
+                                  ops::ExpertBlockFormat::Mxfp8, 1, max_tokens)});
 }
 
 void Variant::post_mixer(const PostMixerPayload& weights, const Tensor& x, Tensor& out,
@@ -93,9 +96,12 @@ void Variant::post_mixer(const PostMixerPayload& weights, const Tensor& x, Tenso
     auto scope                = workspace.scope();
     Tensor ids    = workspace.alloc(DType::I32, {TextConfig::experts_per_token, tokens});
     Tensor gammas = workspace.alloc(DType::FP32, {TextConfig::experts_per_token, tokens});
-    ops::sigmoid_top8_router(x, weights.router_weight, weights.router_bias, ids, gammas, stream);
-    ops::block_scaled_experts(x, ids, gammas, format(weights.codec), bank(weights.gate_up),
-                              bank(weights.down), out, workspace, stream);
+    auto f                    = format(weights.codec);
+    auto activation           = ops::alloc_expert_activation(workspace, f, tokens);
+    ops::sigmoid_top8_quant(x, weights.router_weight, weights.router_bias, ids, gammas, f,
+                            activation, workspace, stream);
+    ops::block_scaled_experts(activation, ids, gammas, f, bank(weights.gate_up), bank(weights.down),
+                              out, workspace, stream);
 }
 
 } // namespace ninfer::targets::inkling2_mini::detail
