@@ -79,6 +79,48 @@ std::size_t current_free_device_bytes() {
     return free_bytes;
 }
 
+// A package without LoRA refuses an adapter directory before any weights are read.
+template <class Target>
+void validate_lora_support(const EngineOptions& options) {
+    if constexpr (!Target::supports_lora) {
+        if (!options.lora.directory.empty()) {
+            throw std::invalid_argument("target '" + std::string(Target::target_key) +
+                                        "' registers no LoRA site table, so it cannot load "
+                                        "adapters from '" +
+                                        options.lora.directory.string() + "'");
+        }
+    }
+}
+
+// A registered package whose family runtime has no Program yet. Its artifact is resolved, bound,
+// preflighted against free device memory, materialized and validated exactly as an executable
+// target's, and the load then stops at the Program boundary instead of serving.
+template <class Target>
+[[noreturn]] void load_without_program(const EngineOptions& options, DeviceContext& device,
+                                       artifact::Reader& reader) {
+    const auto& identity       = reader.identity();
+    const auto weights_profile = Target::resolve_weights(identity);
+    (void)Target::sampling_defaults(identity.model_id);
+    validate_lora_support<Target>(options);
+
+    artifact::Binder binder(reader);
+    auto load_plan = Target::plan_load(binder, options, weights_profile);
+    (void)runtime_bytes_after_planned_weights(load_plan.materialization().device_capacity_bytes);
+    auto progress     = artifact_progress(options.load_progress);
+    auto materialized = artifact::materialize(reader, load_plan.materialization(), device,
+                                              progress.callback ? &progress : nullptr);
+    const artifact::MaterializationStats stats = materialized.stats();
+    auto model = Target::construct_loaded_model(std::move(load_plan), std::move(materialized));
+    device.synchronize();
+    model.reset();
+    throw std::runtime_error("target '" + std::string(Target::target_key) + "' validated '" +
+                             identity.model_id + "/" + identity.weights_id + "' (" +
+                             std::to_string(stats.tensor_count) + " tensors, " +
+                             std::to_string(stats.h2d_bytes) +
+                             " device bytes), but its family runtime has no Program yet, so "
+                             "this build cannot run inference on it");
+}
+
 template <class Target, class Loaded, class Instance>
 ConstructedTarget construct_registered(const EngineOptions& options, DeviceContext& device,
                                        artifact::Reader& reader, Clock::time_point load_start,
@@ -86,6 +128,7 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
     const auto& identity                          = reader.identity();
     const auto weights_profile                    = Target::resolve_weights(identity);
     const ModelSamplingDefaults sampling_defaults = Target::sampling_defaults(identity.model_id);
+    validate_lora_support<Target>(options);
 
     artifact::Binder binder(reader);
     auto load_plan        = Target::plan_load(binder, options, weights_profile);
@@ -104,8 +147,11 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
     device.synchronize();
     // The bank is committed before capacity is resolved, so the authoritative resolution below
     // reads free memory that already excludes it.
-    LoraAttachment lora = Target::attach_lora(*model, options, device);
-    device.synchronize();
+    LoraAttachment lora;
+    if constexpr (Target::supports_lora) {
+        lora = Target::attach_lora(*model, options, device);
+        device.synchronize();
+    }
     runtime::KvCapacityResolution capacity_resolution =
         runtime::resolve_kv_capacity(options.kv_capacity, curve, current_free_device_bytes());
     auto sequence_plan = std::move(sequence_planner).finalize(capacity_resolution.main_page_groups);
@@ -223,6 +269,11 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     if (identity.model_id == Qwen3_6_35BA3B::model_id) {
         return construct_registered<Qwen3_6_35BA3B, LoadedQwen3_6_35BA3B, Qwen3_6_35BA3BInstance>(
             options, device, reader, load_start, Qwen3_6_35BA3B::target_key);
+    }
+#endif
+#if NINFER_BUILD_INKLING2_MINI
+    if (identity.model_id == Inkling2Mini::model_id) {
+        load_without_program<Inkling2Mini>(options, device, reader);
     }
 #endif
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +

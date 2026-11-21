@@ -492,7 +492,7 @@ public:
     [[nodiscard]] std::string retained_lane_digest(std::uint32_t lane) const;
     [[nodiscard]] std::vector<SlotCheckpoint>
     retained_lane_checkpoints(std::uint32_t lane) const;
-    [[nodiscard]] qwen3_8::RetainedSessionSnapshot
+    [[nodiscard]] runtime::RetainedSessionSnapshot
     save_retained_lane(std::uint32_t lane, std::string_view model_binding);
     [[nodiscard]] std::uint32_t
     restore_retained_lane(std::uint32_t lane, std::span<const std::uint8_t> snapshot,

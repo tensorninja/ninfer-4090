@@ -79,19 +79,38 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     return resolved;
 }
 
+// Runs `f` on the active target's instance. A target registered without a Program never becomes
+// active (construct_target stops at its Program boundary), so every visited instance is
+// executable.
+template <class R, class Active, class F>
+R visit_executable(Active& active, F&& f) {
+    return std::visit(
+        [&](auto& target_ptr) -> R {
+            using Instance = typename std::remove_cvref_t<decltype(target_ptr)>::element_type;
+            if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
+            if constexpr (runtime::ExecutableTarget<Instance>) {
+                return f(*target_ptr);
+            } else {
+                throw std::logic_error("Engine target has no Program");
+            }
+        },
+        active);
+}
+
 } // namespace
 
 class PreparedPrompt::Impl {
 public:
+    template <class FamilyPrompt>
     Impl(PromptSummary prompt_summary, double frontend_seconds, SamplingMode mode,
-         targets::qwen3_8::PreparedPrompt prepared)
+         FamilyPrompt prepared)
         : summary(std::move(prompt_summary)), prepare_seconds(frontend_seconds),
-          sampling_mode(mode), value(std::move(prepared)) {}
+          sampling_mode(mode), value(std::in_place_type<FamilyPrompt>, std::move(prepared)) {}
 
     PromptSummary summary;
     double prepare_seconds     = 0.0;
     SamplingMode sampling_mode = SamplingMode::Thinking;
-    targets::qwen3_8::PreparedPrompt value;
+    targets::PreparedPromptValue value;
 };
 
 PreparedPrompt::PreparedPrompt() noexcept                            = default;
@@ -110,9 +129,26 @@ PreparedPrompt::operator bool() const noexcept { return impl_ != nullptr; }
 
 class PreparedDecision::Impl {
 public:
-    explicit Impl(targets::qwen3_8::DecisionPrompt prepared) : value(std::move(prepared)) {}
+    template <class FamilyDecision>
+    explicit Impl(FamilyDecision prepared)
+        : value(std::in_place_type<FamilyDecision>, std::move(prepared)) {}
 
-    targets::qwen3_8::DecisionPrompt value;
+    // `f` of the held family decision, or `empty` when the build has no decision family.
+    template <class R, class F>
+    R read(R empty, F&& f) const {
+        return std::visit(
+            [&](const auto& prepared) -> R {
+                if constexpr (std::is_same_v<std::remove_cvref_t<decltype(prepared)>,
+                                             std::monostate>) {
+                    return empty;
+                } else {
+                    return f(prepared);
+                }
+            },
+            value);
+    }
+
+    targets::DecisionPromptValue value;
 };
 
 PreparedDecision::PreparedDecision() noexcept                              = default;
@@ -124,24 +160,31 @@ PreparedDecision::PreparedDecision(std::unique_ptr<Impl> impl) noexcept : impl_(
 
 const DecisionSummary& PreparedDecision::summary() const noexcept {
     static const DecisionSummary empty;
-    return impl_ != nullptr ? impl_->value.summary : empty;
+    if (impl_ == nullptr) { return empty; }
+    return *impl_->read(&empty, [](const auto& prepared) { return &prepared.summary; });
 }
 
 PreparedDecision::operator bool() const noexcept { return impl_ != nullptr; }
 
 std::span<const TokenId> PreparedDecision::state_token_ids() const noexcept {
-    return impl_ != nullptr ? std::span<const TokenId>(impl_->value.state.token_ids)
-                            : std::span<const TokenId>();
+    if (impl_ == nullptr) { return {}; }
+    return impl_->read(std::span<const TokenId>(), [](const auto& prepared) {
+        return std::span<const TokenId>(prepared.state.token_ids);
+    });
 }
 
 std::span<const TokenId> PreparedDecision::branch_token_ids() const noexcept {
-    return impl_ != nullptr ? std::span<const TokenId>(impl_->value.branch_tokens)
-                            : std::span<const TokenId>();
+    if (impl_ == nullptr) { return {}; }
+    return impl_->read(std::span<const TokenId>(), [](const auto& prepared) {
+        return std::span<const TokenId>(prepared.branch_tokens);
+    });
 }
 
 std::span<const DecisionBranch> PreparedDecision::branches() const noexcept {
-    return impl_ != nullptr ? std::span<const DecisionBranch>(impl_->value.branches)
-                            : std::span<const DecisionBranch>();
+    if (impl_ == nullptr) { return {}; }
+    return impl_->read(std::span<const DecisionBranch>(), [](const auto& prepared) {
+        return std::span<const DecisionBranch>(prepared.branches);
+    });
 }
 
 class GenerationHandle::Impl {
@@ -273,22 +316,20 @@ std::string slot_model_binding(const LoadSummary& load) {
 
 } // namespace
 
+// std::variant<std::monostate, std::unique_ptr<ConcurrentExecutor<I>>...> over the executable
+// registered instances.
+template <class List>
+struct ExecutorVariant;
+
+template <class... Instances>
+struct ExecutorVariant<targets::InstanceList<Instances...>> {
+    using type =
+        std::variant<std::monostate, std::unique_ptr<runtime::ConcurrentExecutor<Instances>>...>;
+};
+
 class Engine::Impl {
 public:
-#if NINFER_BUILD_QWEN3_8_27B && NINFER_BUILD_QWEN3_6_35B_A3B
-    using Executor = std::variant<
-        std::monostate,
-        std::unique_ptr<runtime::ConcurrentExecutor<targets::Qwen3_8_27BInstance>>,
-        std::unique_ptr<runtime::ConcurrentExecutor<targets::Qwen3_6_35BA3BInstance>>>;
-#elif NINFER_BUILD_QWEN3_8_27B
-    using Executor = std::variant<
-        std::monostate,
-        std::unique_ptr<runtime::ConcurrentExecutor<targets::Qwen3_8_27BInstance>>>;
-#else
-    using Executor = std::variant<
-        std::monostate,
-        std::unique_ptr<runtime::ConcurrentExecutor<targets::Qwen3_6_35BA3BInstance>>>;
-#endif
+    using Executor = typename ExecutorVariant<targets::ExecutableInstances>::type;
 
     explicit Impl(EngineOptions engine_options)
         : options(std::move(engine_options)), device(options.device) {
@@ -296,14 +337,11 @@ public:
         active            = std::move(constructed.active);
         load              = std::move(constructed.load);
         sampling_defaults = constructed.sampling_defaults;
-        executor          = std::visit(
-            [&](auto& target_ptr) -> Executor {
-                using Instance =
-                    typename std::remove_reference_t<decltype(target_ptr)>::element_type;
-                using TargetExecutor = runtime::ConcurrentExecutor<Instance>;
-                return std::make_unique<TargetExecutor>(*target_ptr, options, load.lora_adapters);
-            },
-            active);
+        executor          = visit_executable<Executor>(active, [&](auto& instance) -> Executor {
+            using Instance       = std::remove_cvref_t<decltype(instance)>;
+            using TargetExecutor = runtime::ConcurrentExecutor<Instance>;
+            return std::make_unique<TargetExecutor>(instance, options, load.lora_adapters);
+        });
         if (options.auto_save_evicted) {
             std::visit(
                 [&](auto& constructed_executor) {
@@ -311,8 +349,7 @@ public:
                     if constexpr (!std::is_same_v<ExecutorPtr, std::monostate>) {
                         constructed_executor->set_eviction_sink(
                             slot_model_binding(load),
-                            [this](std::string path,
-                                   targets::qwen3_8::RetainedSessionSnapshot&& snapshot) {
+                            [this](std::string path, runtime::RetainedSessionSnapshot&& snapshot) {
                                 enqueue_write(std::move(path), std::move(snapshot));
                             });
                     }
@@ -333,10 +370,10 @@ public:
     // publishes each file with the same write-then-rename discipline as an explicit save.
     struct PendingWrite {
         std::string path;
-        targets::qwen3_8::RetainedSessionSnapshot snapshot;
+        runtime::RetainedSessionSnapshot snapshot;
     };
 
-    void enqueue_write(std::string path, targets::qwen3_8::RetainedSessionSnapshot&& snapshot) {
+    void enqueue_write(std::string path, runtime::RetainedSessionSnapshot&& snapshot) {
         std::unique_lock lock(writer_mutex);
         if (!writer.joinable()) { writer = std::thread([this] { writer_loop(); }); }
         pending_writes.push_back(PendingWrite{std::move(path), std::move(snapshot)});
@@ -431,50 +468,43 @@ PreparedPrompt Engine::prepare(PromptInput input) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     const SamplingMode sampling_mode =
         input.options.enable_thinking ? SamplingMode::Thinking : SamplingMode::NonThinking;
-    return std::visit(
-        [&](const auto& target_ptr) -> PreparedPrompt {
-            if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            auto prepared      = target_ptr->loaded->frontend.prepare(std::move(input));
+    return visit_executable<PreparedPrompt>(
+        impl_->active, [&](auto& target) -> PreparedPrompt {
+            auto prepared      = target.loaded->frontend.prepare(std::move(input));
             PromptSummary info = prepared.summary();
-            if (info.prompt_tokens > target_ptr->capacity) {
+            if (info.prompt_tokens > target.capacity) {
                 throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                    "prepared prompt exceeds Engine context capacity");
             }
             const double seconds = prepared.prepare_seconds();
             return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
                 info, seconds, sampling_mode, std::move(prepared)));
-        },
-        impl_->active);
+        });
 }
 
 PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
                                       bool allow_prefix_identity) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
-        [&](const auto& target_ptr) -> PreparedPrompt {
-            if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            auto prepared      = target_ptr->loaded->frontend.prepare_tokens(std::move(token_ids),
-                                                                             allow_prefix_identity);
+    return visit_executable<PreparedPrompt>(
+        impl_->active, [&](auto& target) -> PreparedPrompt {
+            auto prepared =
+                target.loaded->frontend.prepare_tokens(std::move(token_ids), allow_prefix_identity);
             PromptSummary info = prepared.summary();
-            if (info.prompt_tokens > target_ptr->capacity) {
+            if (info.prompt_tokens > target.capacity) {
                 throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                    "prepared prompt exceeds Engine context capacity");
             }
             const double seconds = prepared.prepare_seconds();
             return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
                 info, seconds, SamplingMode::Thinking, std::move(prepared)));
-        },
-        impl_->active);
+        });
 }
 
 std::uint32_t Engine::count_tokens(PromptInput input) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
-        [&](const auto& target_ptr) {
-            if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            return target_ptr->loaded->frontend.count_tokens(std::move(input));
-        },
-        impl_->active);
+    return visit_executable<std::uint32_t>(impl_->active, [&](auto& target) {
+        return target.loaded->frontend.count_tokens(std::move(input));
+    });
 }
 
 PreparedDecision Engine::prepare_decision(DecisionInput input) const {
@@ -490,13 +520,15 @@ PreparedDecision Engine::prepare_decision(DecisionInput input) const {
         throw RequestError(RequestErrorKind::Unavailable,
                            "image decisions are unavailable for this Engine");
     }
-    return std::visit(
-        [&](const auto& target_ptr) -> PreparedDecision {
-            if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            targets::qwen3_8::DecisionPrompt prepared =
-                target_ptr->loaded->frontend.prepare_decision(input);
-            const std::uint32_t capacity = target_ptr->capacity;
-            const std::uint64_t context  = targets::qwen3_8::decision_context_tokens(prepared);
+    return visit_executable<PreparedDecision>(impl_->active, [&](auto& target) -> PreparedDecision {
+        using Package = typename std::remove_cvref_t<decltype(target)>::Package;
+        if constexpr (!Package::supports_decisions) {
+            throw std::logic_error("decision target does not declare decisions");
+        } else {
+            typename Package::FamilyTypes::DecisionPrompt prepared =
+                target.loaded->frontend.prepare_decision(input);
+            const std::uint32_t capacity = target.capacity;
+            const std::uint64_t context  = decision_context_tokens(prepared);
             if (context > capacity) {
                 throw DecisionInputError(
                     "decision needs " + std::to_string(context) + " tokens of context (a " +
@@ -504,28 +536,21 @@ PreparedDecision Engine::prepare_decision(DecisionInput input) const {
                     "question); this server's lanes hold " + std::to_string(capacity));
             }
             return PreparedDecision(std::make_unique<PreparedDecision::Impl>(std::move(prepared)));
-        },
-        impl_->active);
+        }
+    });
 }
 
 std::uint32_t Engine::count_text_tokens(std::string_view text) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
-        [&](const auto& target_ptr) {
-            if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            return target_ptr->loaded->frontend.count_text_tokens(text);
-        },
-        impl_->active);
+    return visit_executable<std::uint32_t>(impl_->active, [&](auto& target) {
+        return target.loaded->frontend.count_text_tokens(text);
+    });
 }
 
 PromptCapabilities Engine::prompt_capabilities() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
-        [](const auto& target_ptr) {
-            if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            return target_ptr->loaded->frontend.prompt_capabilities();
-        },
-        impl_->active);
+    return visit_executable<PromptCapabilities>(
+        impl_->active, [](auto& target) { return target.loaded->frontend.prompt_capabilities(); });
 }
 
 ModelSamplingDefaults Engine::sampling_defaults() const {
@@ -588,9 +613,12 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             if constexpr (std::is_same_v<Executor, std::monostate>) {
                 throw std::logic_error("concurrent Engine executor is unavailable");
             } else {
-                auto submission = executor->submit(std::move(prompt.impl_->value), prompt_summary,
-                                                   prepare_seconds, std::move(resolved_options),
-                                                   pending_deadline, std::move(host_input));
+                using FamilyPrompt =
+                    typename std::remove_cvref_t<decltype(*executor)>::PreparedPrompt;
+                auto submission =
+                    executor->submit(std::get<FamilyPrompt>(std::move(prompt.impl_->value)),
+                                     prompt_summary, prepare_seconds, std::move(resolved_options),
+                                     pending_deadline, std::move(host_input));
                 return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
                     impl_, std::move(submission), resolved_sampling));
             }
@@ -612,7 +640,9 @@ DecisionHandle Engine::submit_decision(PreparedDecision decision, DecisionOption
         throw RequestError(RequestErrorKind::Unavailable,
                            "target '" + impl_->load.target + "' does not serve decisions");
     }
-    if (decision.impl_->value.state.has_media() && !impl_->load.decision_images_supported) {
+    if (decision.impl_->read(false,
+                             [](const auto& prepared) { return prepared.state.has_media(); }) &&
+        !impl_->load.decision_images_supported) {
         throw RequestError(RequestErrorKind::Unavailable,
                            "image decisions are unavailable for this Engine");
     }
@@ -627,11 +657,18 @@ DecisionHandle Engine::submit_decision(PreparedDecision decision, DecisionOption
             if constexpr (std::is_same_v<Executor, std::monostate>) {
                 throw std::logic_error("concurrent Engine executor is unavailable");
             } else {
-                auto submission = executor->submit_decision(
-                    std::move(decision.impl_->value), resolved, std::move(options.adapter),
-                    pending_deadline, std::move(host_input));
-                return DecisionHandle(
-                    std::make_unique<DecisionHandle::Impl>(impl_, std::move(submission)));
+                using TargetExecutor = std::remove_cvref_t<decltype(*executor)>;
+                if constexpr (!TargetExecutor::kDecisions) {
+                    throw std::logic_error("decision target does not declare decisions");
+                } else {
+                    auto submission =
+                        executor->submit_decision(std::get<typename TargetExecutor::DecisionPrompt>(
+                                                      std::move(decision.impl_->value)),
+                                                  resolved, std::move(options.adapter),
+                                                  pending_deadline, std::move(host_input));
+                    return DecisionHandle(
+                        std::make_unique<DecisionHandle::Impl>(impl_, std::move(submission)));
+                }
             }
         },
         impl_->executor);
@@ -714,8 +751,8 @@ SlotSaveResult Engine::save_slot(std::uint32_t lane, const std::string& path,
     // A pending auto-save of the same path must not land after this explicit save.
     impl_->drain_writes();
     const std::string binding = slot_model_binding(impl_->load);
-    targets::qwen3_8::RetainedSessionSnapshot snapshot = std::visit(
-        [&](auto& executor) -> targets::qwen3_8::RetainedSessionSnapshot {
+    runtime::RetainedSessionSnapshot snapshot = std::visit(
+        [&](auto& executor) -> runtime::RetainedSessionSnapshot {
             using Executor = std::remove_cvref_t<decltype(executor)>;
             if constexpr (std::is_same_v<Executor, std::monostate>) {
                 throw std::logic_error("concurrent Engine executor is unavailable");

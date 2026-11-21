@@ -119,6 +119,7 @@ set_tests_properties(
   ninfer_state_store_test
   PROPERTIES SKIP_RETURN_CODE 77)
 # Family frontend and one opt-in real-artifact prefix/MTP integration test.
+if(NINFER_BUILD_QWEN3_8_FAMILY)
 ninfer_add_test(ninfer_qwen3_8_frontend_test
   SOURCES targets/qwen3_8/test_frontend.cpp
   NEEDS_SOURCE_DIR
@@ -141,6 +142,12 @@ ninfer_add_test(ninfer_qwen3_8_decision_layout_real_test
 target_include_directories(ninfer_qwen3_8_decision_layout_real_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export)
 set_tests_properties(ninfer_qwen3_8_decision_layout_real_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_add_test(ninfer_qwen3_8_runtime_mechanisms_test
+  SOURCES targets/qwen3_8/test_runtime_mechanisms.cpp
+  LIBRARIES ninfer_engine ninfer_core)
+target_include_directories(ninfer_qwen3_8_runtime_mechanisms_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export)
+endif()
 # Inkling 2 family frontend: host-only, opt-in through NINFER_INKLING2_CHECKPOINT.
 if(NINFER_BUILD_INKLING2_MINI)
   ninfer_add_test(ninfer_inkling2_frontend_test
@@ -151,12 +158,16 @@ if(NINFER_BUILD_INKLING2_MINI)
   ninfer_add_test(ninfer_inkling_tool_call_parser_test
     SOURCES test_inkling_tool_call_parser.cpp
     LIBRARIES ninfer_inkling_tool_call_parser)
+  # Real-artifact package load, opt-in through NINFER_INKLING2_MINI_WEIGHTS.
+  ninfer_add_test(ninfer_inkling2_mini_load_test
+    SOURCES targets/inkling2_mini/test_load.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_inkling2_mini_load_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+  target_link_libraries(ninfer_inkling2_mini_load_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_inkling2_mini_load_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
-ninfer_add_test(ninfer_qwen3_8_runtime_mechanisms_test
-  SOURCES targets/qwen3_8/test_runtime_mechanisms.cpp
-  LIBRARIES ninfer_engine ninfer_core)
-target_include_directories(ninfer_qwen3_8_runtime_mechanisms_test PRIVATE
-  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export)
 if(NINFER_BUILD_QWEN3_8_27B)
   ninfer_add_test(ninfer_qwen3_8_27b_prefix_real_test
   SOURCES targets/qwen3_8_27b/test_engine_prefix_real.cpp

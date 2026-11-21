@@ -442,8 +442,8 @@ Program<Variant>::retained_lane_checkpoints(std::uint32_t lane) const {
 }
 
 template <>
-RetainedSessionSnapshot Program<Variant>::save_retained_lane(std::uint32_t lane,
-                                                             std::string_view model_binding) {
+runtime::RetainedSessionSnapshot
+Program<Variant>::save_retained_lane(std::uint32_t lane, std::string_view model_binding) {
     return impl_->save_retained_lane(lane, model_binding);
 }
 

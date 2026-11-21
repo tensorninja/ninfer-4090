@@ -42,15 +42,6 @@ struct GraphExecutionProfile {
     std::uint32_t topology_class = 0;
 };
 
-// One retained lane's complete session image (host bytes) for save/restore persistence. The
-// byte layout is a target-private format; callers treat it as opaque and durable only across
-// processes serving the identical model and KV configuration.
-struct RetainedSessionSnapshot {
-    std::vector<std::uint8_t> bytes;
-    std::uint32_t tokens = 0;
-    std::string session_digest;
-};
-
 // One prompt boundary with its content-addressed continuation alias. Every entry is a lookup
 // candidate. A `publish` entry below the rewrite frontier is captured during prefill by the
 // request that builds it; the entry at the rewrite frontier is where the lane keeps its turn
@@ -368,8 +359,8 @@ public:
     // Session persistence for one idle retained lane. `model_binding` pins the snapshot to the
     // serving weights identity; restore rejects a mismatched binding or configuration. Both
     // synchronize the device before returning and require the lane to hold no active request.
-    [[nodiscard]] RetainedSessionSnapshot save_retained_lane(std::uint32_t lane,
-                                                             std::string_view model_binding);
+    [[nodiscard]] runtime::RetainedSessionSnapshot
+    save_retained_lane(std::uint32_t lane, std::string_view model_binding);
     // `release_retained` is used only when the snapshot names a LoRA adapter that is not
     // resident and a slot must be freed for it; see ensure_adapter_resident.
     [[nodiscard]] std::uint32_t
