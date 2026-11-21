@@ -189,8 +189,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
     ResponseContext previous_context;
     PreparedRequest prepared;
     try {
-        RequestLimits limits;
-        limits.default_max_tokens = options_.default_max_tokens;
+        const RequestLimits limits = service_->request_limits();
         Json body                 = parse_json_body(req);
         resolve_response_item_references(body, response_store_);
         request                   = parse_responses_request(body, limits);
@@ -368,8 +367,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
 
 void HttpServer::handle_response_input_tokens(const httplib::Request& req, httplib::Response& res) {
     try {
-        RequestLimits limits;
-        limits.default_max_tokens = options_.default_max_tokens;
+        const RequestLimits limits = service_->request_limits();
         Json body                 = parse_json_body(req);
         resolve_response_item_references(body, response_store_);
         ResponsesRequest request = parse_response_input_tokens_request(body, limits);

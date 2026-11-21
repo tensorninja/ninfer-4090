@@ -685,7 +685,7 @@ void parse_tool_choice(const Json& body, ResponsesRequest& out) {
     }
 }
 
-void parse_reasoning(const Json& body, ResponsesRequest& out) {
+void parse_reasoning(const Json& body, ResponsesRequest& out, const RequestLimits& limits) {
     if (!body.contains("reasoning") || body.at("reasoning").is_null()) { return; }
     const Json& reasoning = body.at("reasoning");
     if (!reasoning.is_object()) { bad_request("reasoning must be an object", "reasoning"); }
@@ -704,18 +704,22 @@ void parse_reasoning(const Json& body, ResponsesRequest& out) {
         out.reasoning_summary = reasoning.at("summary").get<std::string>();
     }
     if (!reasoning.contains("effort") || reasoning.at("effort").is_null()) { return; }
+    out.generation.reasoning_effort_param = "reasoning.effort";
+    if (auto effort = parse_numeric_effort(reasoning.at("effort"), limits, "reasoning.effort")) {
+        out.generation.reasoning_effort = effort;
+        return;
+    }
     if (!reasoning.at("effort").is_string()) {
         bad_request("reasoning.effort must be a string", "reasoning");
     }
     const std::string value = reasoning.at("effort").get<std::string>();
-    const std::optional<RequestedReasoningEffort> effort = parse_requested_reasoning_effort(value);
+    const std::optional<ReasoningEffort> effort = parse_requested_reasoning_effort(value);
     if (!effort) {
         bad_request("reasoning.effort must be one of none, minimal, low, medium, high, xhigh, or "
                     "max",
                     "reasoning");
     }
-    out.generation.reasoning_effort       = *effort;
-    out.generation.reasoning_effort_param = "reasoning.effort";
+    out.generation.reasoning_effort = *effort;
 }
 
 void validate_metadata(const Json& body, ResponsesRequest& out) {
@@ -943,7 +947,7 @@ ResponsesRequest parse_request_impl(const Json& body, const RequestLimits& limit
     validate_metadata(body, out);
     parse_tools(body, out);
     parse_tool_choice(body, out);
-    parse_reasoning(body, out);
+    parse_reasoning(body, out, limits);
     out.generation.preserve_thinking = parse_openai_preserve_thinking(body);
 
     if (const std::optional<double> temperature = optional_number(body, "temperature")) {
@@ -1004,18 +1008,19 @@ std::string response_status(ninfer::FinishReason reason) {
     return "failed";
 }
 
-struct ItemIds {
-    std::string reasoning;
-    std::string message;
-    std::vector<std::string> function_calls;
-};
-
 Json response_common(const std::string& id, std::int64_t created_at,
                      const ResponsesRequest& request, const ResponsesRuntimeValues& runtime) {
+    Json effort = nullptr;
+    if (const auto& requested = request.generation.reasoning_effort) {
+        if (const auto* number = std::get_if<double>(&requested->value)) {
+            effort = *number;
+        } else {
+            effort =
+                requested_reasoning_effort_name(std::get<ReasoningEffort::Level>(requested->value));
+        }
+    }
     const Json reasoning = {
-        {"effort", request.generation.reasoning_effort
-                       ? Json(requested_reasoning_effort_name(*request.generation.reasoning_effort))
-                       : Json(nullptr)},
+        {"effort", std::move(effort)},
         {"summary", request.reasoning_summary ? Json(*request.reasoning_summary) : Json("auto")}};
     return Json{
         {"id", id},
@@ -1044,44 +1049,33 @@ Json response_common(const std::string& id, std::int64_t created_at,
         {"truncation", "disabled"}};
 }
 
-BuiltResponse build_response(const std::string& id, std::int64_t created_at,
-                             const ResponsesRequest& request, const ResponsesRuntimeValues& runtime,
-                             const GenerationOutcome& outcome, ItemIds ids) {
-    BuiltResponse built;
-    const std::string status      = response_status(outcome.finish_reason);
-    const std::string item_status = status == "completed" ? "completed" : "incomplete";
-
+std::vector<Json> output_items(const GenerationOutcome& outcome) {
+    std::vector<Json> items;
+    const std::string item_status =
+        response_status(outcome.finish_reason) == "completed" ? "completed" : "incomplete";
     // Generated reasoning is always public through the native summary_text representation.
     if (!outcome.reasoning.empty()) {
-        if (ids.reasoning.empty()) { ids.reasoning = new_response_item_id("rs"); }
-        Json item = {{"id", ids.reasoning},
+        Json item = {{"id", new_response_item_id("rs")},
                      {"type", "reasoning"},
                      {"summary",
                       Json::array({Json{{"type", "summary_text"}, {"text", outcome.reasoning}}})}};
-        built.output_items.push_back(std::move(item));
+        items.push_back(std::move(item));
     }
 
     if (!outcome.text.empty() || outcome.tool_calls.empty()) {
-        if (ids.message.empty()) { ids.message = new_response_item_id("msg"); }
         // A message followed by calls ended when the model began calling.
-        built.output_items.push_back(
-            Json{{"id", ids.message},
-                 {"type", "message"},
-                 {"status", outcome.tool_calls.empty() ? item_status : "completed"},
-                 {"role", "assistant"},
-                 {"content", Json::array({Json{{"type", "output_text"},
-                                               {"annotations", Json::array()},
-                                               {"text", outcome.text}}})}});
+        items.push_back(Json{{"id", new_response_item_id("msg")},
+                             {"type", "message"},
+                             {"status", outcome.tool_calls.empty() ? item_status : "completed"},
+                             {"role", "assistant"},
+                             {"content", Json::array({Json{{"type", "output_text"},
+                                                           {"annotations", Json::array()},
+                                                           {"text", outcome.text}}})}});
     }
 
-    ids.function_calls.resize(outcome.tool_calls.size());
-    for (std::size_t index = 0; index < outcome.tool_calls.size(); ++index) {
-        if (ids.function_calls[index].empty()) {
-            ids.function_calls[index] = new_response_item_id("fc");
-        }
-        const ToolCall& call = outcome.tool_calls[index];
-        built.output_items.push_back(
-            Json{{"id", ids.function_calls[index]},
+    for (const ToolCall& call : outcome.tool_calls) {
+        items.push_back(
+            Json{{"id", new_response_item_id("fc")},
                  {"type", "function_call"},
                  {"status", call.state == ToolCallState::Complete ? "completed" : "incomplete"},
                  {"call_id", call.id},
@@ -1089,6 +1083,15 @@ BuiltResponse build_response(const std::string& id, std::int64_t created_at,
                  {"arguments", call.arguments_json}});
     }
 
+    return items;
+}
+
+BuiltResponse build_response(const std::string& id, std::int64_t created_at,
+                             const ResponsesRequest& request, const ResponsesRuntimeValues& runtime,
+                             const GenerationOutcome& outcome, std::vector<Json> items) {
+    BuiltResponse built;
+    built.output_items       = std::move(items);
+    const std::string status = response_status(outcome.finish_reason);
     // Stored context must render on a previous_response_id continuation, and the template
     // renders only calls whose arguments are a JSON object. A call cut short or written as
     // invalid JSON stays visible in the output Items but is not replayed.
@@ -1137,6 +1140,11 @@ BuiltResponse build_response(const std::string& id, std::int64_t created_at,
 std::string sse(const Json& event) {
     return "event: " + event.at("type").get<std::string>() + "\n" + "data: " + event.dump() +
            "\n\n";
+}
+
+void append_events(std::vector<std::string>& events, std::vector<std::string> next) {
+    events.insert(events.end(), std::make_move_iterator(next.begin()),
+                  std::make_move_iterator(next.end()));
 }
 
 Json in_progress_response(const std::string& id, std::int64_t created_at,
@@ -1206,7 +1214,7 @@ BuiltResponse make_response_object(const std::string& id, std::int64_t created_a
                                    const ResponsesRequest& request,
                                    const ResponsesRuntimeValues& runtime,
                                    const GenerationOutcome& outcome) {
-    return build_response(id, created_at, request, runtime, outcome, {});
+    return build_response(id, created_at, request, runtime, outcome, output_items(outcome));
 }
 
 std::string make_response_input_tokens_body(int input_tokens) {
@@ -1226,53 +1234,61 @@ public:
         return fields;
     }
 
+    std::string item_done(int index, Json item) {
+        if (completed_items.size() <= static_cast<std::size_t>(index)) {
+            completed_items.resize(index + 1);
+        }
+        completed_items[index] = item;
+        return sse(event("response.output_item.done",
+                         Json{{"output_index", index}, {"item", std::move(item)}}));
+    }
+
     std::vector<std::string> ensure_reasoning() {
-        if (reasoning_started) { return {}; }
+        if (reasoning_started && !reasoning_done) { return {}; }
+        reasoning_text.clear();
+        reasoning_done    = false;
         reasoning_started = true;
-        ids.reasoning     = new_response_item_id("rs");
+        reasoning_id      = new_response_item_id("rs");
         reasoning_index   = next_output_index++;
-        const Json item   = {
-            {"id", ids.reasoning}, {"type", "reasoning"}, {"summary", Json::array()}};
+        const Json item = {{"id", reasoning_id}, {"type", "reasoning"}, {"summary", Json::array()}};
         std::vector<std::string> events = {
             sse(event("response.output_item.added",
                       Json{{"output_index", reasoning_index}, {"item", item}}))};
         events.push_back(sse(
-            event("response.reasoning_summary_part.added", Json{{"item_id", ids.reasoning},
+            event("response.reasoning_summary_part.added", Json{{"item_id", reasoning_id},
                                                                 {"output_index", reasoning_index},
                                                                 {"summary_index", 0}})));
         return events;
     }
 
-    std::vector<std::string> close_reasoning(const std::string& final_text) {
+    std::vector<std::string> close_reasoning() {
         if (!reasoning_started || reasoning_done) { return {}; }
         reasoning_done  = true;
-        reasoning_text  = final_text;
-        const Json item = {
-            {"id", ids.reasoning}, {"type", "reasoning"}, {"summary", Json::array()}};
+        const Json item = {{"id", reasoning_id}, {"type", "reasoning"}, {"summary", Json::array()}};
         Json done_item = item;
         std::vector<std::string> events;
         done_item["summary"].push_back(Json{{"type", "summary_text"}, {"text", reasoning_text}});
         events.push_back(sse(
-            event("response.reasoning_summary_text.done", Json{{"item_id", ids.reasoning},
+            event("response.reasoning_summary_text.done", Json{{"item_id", reasoning_id},
                                                                {"output_index", reasoning_index},
                                                                {"summary_index", 0},
                                                                {"text", reasoning_text}})));
         events.push_back(sse(
-            event("response.reasoning_summary_part.done", Json{{"item_id", ids.reasoning},
+            event("response.reasoning_summary_part.done", Json{{"item_id", reasoning_id},
                                                                {"output_index", reasoning_index},
                                                                {"summary_index", 0}})));
-        events.push_back(
-            sse(event("response.output_item.done",
-                      Json{{"output_index", reasoning_index}, {"item", std::move(done_item)}})));
+        events.push_back(item_done(reasoning_index, std::move(done_item)));
         return events;
     }
 
     std::vector<std::string> ensure_message() {
-        if (message_started) { return {}; }
+        if (message_started && !message_done) { return {}; }
+        content_text.clear();
+        message_done    = false;
         message_started = true;
-        ids.message     = new_response_item_id("msg");
+        message_id      = new_response_item_id("msg");
         message_index   = next_output_index++;
-        const Json item = {{"id", ids.message},
+        const Json item = {{"id", message_id},
                            {"type", "message"},
                            {"status", "in_progress"},
                            {"role", "assistant"},
@@ -1280,35 +1296,32 @@ public:
         const Json part = {{"type", "output_text"}, {"annotations", Json::array()}, {"text", ""}};
         return {sse(event("response.output_item.added",
                           Json{{"output_index", message_index}, {"item", item}})),
-                sse(event("response.content_part.added", Json{{"item_id", ids.message},
+                sse(event("response.content_part.added", Json{{"item_id", message_id},
                                                               {"output_index", message_index},
                                                               {"content_index", 0},
                                                               {"part", part}}))};
     }
 
-    std::vector<std::string> close_message(const std::string& final_text,
-                                           const char* item_status = "completed") {
+    std::vector<std::string> close_message(const char* item_status = "completed") {
         if (!message_started || message_done) { return {}; }
         message_done    = true;
-        content_text    = final_text;
         const Json part = {
             {"type", "output_text"}, {"annotations", Json::array()}, {"text", content_text}};
-        const Json item = {{"id", ids.message},
+        const Json item = {{"id", message_id},
                            {"type", "message"},
                            {"status", item_status},
                            {"role", "assistant"},
                            {"content", Json::array({part})}};
-        return {sse(event("response.output_text.done", Json{{"item_id", ids.message},
+        return {sse(event("response.output_text.done", Json{{"item_id", message_id},
                                                             {"output_index", message_index},
                                                             {"content_index", 0},
                                                             {"text", content_text},
                                                             {"logprobs", Json::array()}})),
-                sse(event("response.content_part.done", Json{{"item_id", ids.message},
+                sse(event("response.content_part.done", Json{{"item_id", message_id},
                                                              {"output_index", message_index},
                                                              {"content_index", 0},
                                                              {"part", part}})),
-                sse(event("response.output_item.done",
-                          Json{{"output_index", message_index}, {"item", item}}))};
+                item_done(message_index, item)};
     }
 
     struct StreamedCall {
@@ -1330,8 +1343,7 @@ public:
                                {"output_index", call.output_index},
                                {"name", call.name},
                                {"arguments", call.arguments}})),
-                sse(event("response.output_item.done",
-                          Json{{"output_index", call.output_index}, {"item", item}}))};
+                item_done(call.output_index, item)};
     }
 
     StreamedCall& open_call(std::size_t index) {
@@ -1339,6 +1351,13 @@ public:
             throw std::logic_error("invalid function call event state");
         }
         return calls[index];
+    }
+
+    // An Inkling frame can end malformed and be followed by another block. Such a call gets
+    // no parser completion event; close its Item before opening the next one.
+    std::vector<std::string> close_abandoned_call() {
+        if (calls.empty() || calls.back().done) { return {}; }
+        return close_function_call(calls.back(), "incomplete");
     }
 
     std::string id;
@@ -1358,8 +1377,10 @@ public:
     bool terminal_emitted  = false;
     std::string reasoning_text;
     std::string content_text;
+    std::vector<Json> completed_items;
     std::vector<StreamedCall> calls;
-    ItemIds ids;
+    std::string reasoning_id;
+    std::string message_id;
 };
 
 ResponsesEventStream::ResponsesEventStream(std::string response_id, std::int64_t created_at,
@@ -1402,10 +1423,12 @@ std::vector<std::string> ResponsesEventStream::reasoning_delta(const std::string
         throw std::logic_error("invalid reasoning delta event state");
     }
     if (text.empty()) { return {}; }
+    std::vector<std::string> events = impl_->close_abandoned_call();
+    append_events(events, impl_->close_message());
+    append_events(events, impl_->ensure_reasoning());
     impl_->reasoning_text += text;
-    std::vector<std::string> events = impl_->ensure_reasoning();
     events.push_back(sse(impl_->event("response.reasoning_summary_text.delta",
-                                      Json{{"item_id", impl_->ids.reasoning},
+                                      Json{{"item_id", impl_->reasoning_id},
                                            {"output_index", impl_->reasoning_index},
                                            {"summary_index", 0},
                                            {"delta", text}})));
@@ -1413,18 +1436,16 @@ std::vector<std::string> ResponsesEventStream::reasoning_delta(const std::string
 }
 
 std::vector<std::string> ResponsesEventStream::content_delta(const std::string& text) {
-    if (!impl_->started || impl_->finish_built || !impl_->calls.empty()) {
+    if (!impl_->started || impl_->finish_built) {
         throw std::logic_error("invalid content delta event state");
     }
     if (text.empty()) { return {}; }
-    std::vector<std::string> events;
-    events                         = impl_->close_reasoning(impl_->reasoning_text);
-    std::vector<std::string> added = impl_->ensure_message();
-    events.insert(events.end(), std::make_move_iterator(added.begin()),
-                  std::make_move_iterator(added.end()));
+    std::vector<std::string> events = impl_->close_abandoned_call();
+    append_events(events, impl_->close_reasoning());
+    append_events(events, impl_->ensure_message());
     impl_->content_text += text;
     events.push_back(
-        sse(impl_->event("response.output_text.delta", Json{{"item_id", impl_->ids.message},
+        sse(impl_->event("response.output_text.delta", Json{{"item_id", impl_->message_id},
                                                             {"output_index", impl_->message_index},
                                                             {"content_index", 0},
                                                             {"delta", text},
@@ -1437,19 +1458,15 @@ std::vector<std::string> ResponsesEventStream::tool_call_begin(std::size_t index
     if (!impl_->started || impl_->finish_built || index != impl_->calls.size()) {
         throw std::logic_error("invalid function call event state");
     }
-    // Output Items stay contiguous: the parser publishes no content after a call, so the
-    // reasoning and message Items are finished once the first call begins.
-    std::vector<std::string> events = impl_->close_reasoning(impl_->reasoning_text);
-    std::vector<std::string> closed = impl_->close_message(impl_->content_text);
-    events.insert(events.end(), std::make_move_iterator(closed.begin()),
-                  std::make_move_iterator(closed.end()));
+    std::vector<std::string> events = impl_->close_abandoned_call();
+    append_events(events, impl_->close_reasoning());
+    append_events(events, impl_->close_message());
 
     Impl::StreamedCall streamed;
     streamed.item_id      = new_response_item_id("fc");
     streamed.output_index = impl_->next_output_index++;
     streamed.call_id      = call.id;
     streamed.name         = call.name;
-    impl_->ids.function_calls.push_back(streamed.item_id);
     const Json item = {{"id", streamed.item_id},     {"type", "function_call"},
                        {"status", "in_progress"},    {"call_id", streamed.call_id},
                        {"name", streamed.name},      {"arguments", ""}};
@@ -1485,7 +1502,7 @@ ResponsesStreamFinish ResponsesEventStream::finish(const GenerationOutcome& outc
         throw std::logic_error("invalid Responses stream finish state");
     }
     // Content and calls went out live, so the terminal outcome is exactly what streamed.
-    if (outcome.text != impl_->content_text || outcome.tool_calls.size() != impl_->calls.size()) {
+    if (outcome.tool_calls.size() != impl_->calls.size()) {
         throw std::logic_error("streamed output does not match terminal output");
     }
     impl_->finish_built = true;
@@ -1502,24 +1519,32 @@ ResponsesStreamFinish ResponsesEventStream::finish(const GenerationOutcome& outc
         append(impl_->ensure_reasoning());
         impl_->reasoning_text = outcome.reasoning;
         finished.events_before_terminal.push_back(sse(impl_->event(
-            "response.reasoning_summary_text.delta", Json{{"item_id", impl_->ids.reasoning},
+            "response.reasoning_summary_text.delta", Json{{"item_id", impl_->reasoning_id},
                                                           {"output_index", impl_->reasoning_index},
                                                           {"summary_index", 0},
                                                           {"delta", outcome.reasoning}})));
     }
-    append(impl_->close_reasoning(outcome.reasoning));
+    append(impl_->close_reasoning());
 
-    if (impl_->calls.empty()) {
-        append(impl_->ensure_message());
-        append(impl_->close_message(outcome.text, item_status));
-    }
+    if (impl_->calls.empty() && !impl_->message_started) { append(impl_->ensure_message()); }
+    append(impl_->close_message(item_status));
     // A call the output cut short keeps exactly the arguments it streamed.
     for (Impl::StreamedCall& call : impl_->calls) {
         if (!call.done) { append(impl_->close_function_call(call, "incomplete")); }
     }
 
+    std::string_view remaining = outcome.text;
+    for (const Json& item : impl_->completed_items) {
+        if (item.at("type") != "message") { continue; }
+        const auto& segment = item.at("content")[0].at("text").get_ref<const std::string&>();
+        if (!remaining.starts_with(segment)) {
+            throw std::logic_error("streamed text does not match terminal text");
+        }
+        remaining.remove_prefix(segment.size());
+    }
+    if (!remaining.empty()) { throw std::logic_error("missing streamed text"); }
     finished.response = build_response(impl_->id, impl_->created_at, impl_->request, impl_->runtime,
-                                       outcome, impl_->ids);
+                                       outcome, std::move(impl_->completed_items));
     return finished;
 }
 

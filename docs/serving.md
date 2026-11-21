@@ -32,6 +32,10 @@ When `--model-id` is omitted, the server advertises and accepts the loaded conta
 `identity.model_id`. An explicit `--model-id` remains a public HTTP alias override and does not
 select or alter the artifact.
 
+Build with `-DNINFER_BUILD_INKLING2_MINI=ON` to serve `inkling-2-mini`. It supports text
+generation on Chat Completions, Responses, and Messages. It has no LoRA or decision adapters.
+Image requests, including token counts, return HTTP 400 `vision_disabled`.
+
 Vision is disabled by default: its weights, Vision scratch phase, and frozen request-transient
 buffer are not allocated, and media
 requests and token-count requests fail with HTTP 400 `vision_disabled`. Add `--vision` when the
@@ -216,7 +220,7 @@ fields are rejected rather than silently ignored.
 
 At startup, NInfer resolves prompt capabilities from the exact `frontend/chat_template.jinja`
 resource embedded in the loaded artifact. It does not infer them from the request's `model` field,
-the artifact identity, or a target profile. A recognized effort-capable template exposes `low`,
+the artifact identity, or a target profile. The effort-capable Qwen template exposes `low`,
 `medium`, and `xhigh`; omitting effort uses that template's declared default. An explicit effort
 not exposed by the loaded template returns HTTP 400 with code
 `reasoning_effort_not_supported` before prompt preparation.
@@ -226,6 +230,11 @@ select the corresponding template effort when available. The other OpenAI protoc
 `minimal`, `high`, and `max` are parsed but rejected when the loaded template does not expose them.
 `enable_thinking` controls the same new-turn thinking switch; a contradictory combination with
 `reasoning_effort` returns `conflicting_template_option`.
+
+Inkling accepts all seven names. Its template writes a system message with level `0` (none),
+`0.1` (minimal), `0.2` (low), `0.7` (medium), `0.9` (high), or `0.99` (xhigh and max).
+The default is `0.9`. Chat `reasoning_effort` and Responses `reasoning.effort` also accept a JSON
+number between `0` and `0.99` inclusive. Zero selects the same prompt as `none`.
 
 `preserve_thinking` controls whether reasoning from closed assistant turns remains in later
 prompts. It defaults to the server setting, which is on, as in the model's chat template, unless
@@ -321,7 +330,7 @@ wire response contains typed `output` Items.
 | `temperature` | finite number in `[0,2]` |
 | `top_p` | finite number in `[0,1]` |
 | `metadata` | at most 16 string pairs; keys at most 64 characters and values at most 512 |
-| `reasoning.effort` | `none` disables thinking; `low`, `medium`, or `xhigh` selects an effort exposed by the loaded chat template; `minimal`, `high`, and `max` return `reasoning_effort_not_supported` for the registered templates |
+| `reasoning.effort` | Same named levels as Chat Completions; Inkling also accepts a number in `[0, 0.99]` |
 | `reasoning.summary` | optional `auto` or `detailed`; omitted uses the effective default `auto`; generated Qwen thinking is always disclosed as native Responses `summary_text` Items and SSE events |
 | `chat_template_kwargs.preserve_thinking` | optional boolean controlling whether closed-turn reasoning remains in reconstructed prompts |
 | `preserve_thinking` | top-level alias for the same option; conflicting values are rejected |
@@ -631,7 +640,9 @@ concatenate to the call's input and stops when the model closes the call. See
 
 Anthropic `output_config.effort` accepts the protocol values `low`, `medium`, `high`, `xhigh`, and
 `max`. The value is then checked against the loaded chat template in the same way as the OpenAI
-endpoints; the registered effort-capable template exposes `low`, `medium`, and `xhigh`. Combining
+endpoints; Qwen's effort-capable template exposes `low`, `medium`, and `xhigh`. Inkling accepts
+all five levels. `thinking.budget_tokens` does not set a numeric effort or cap reasoning tokens;
+`thinking.type` controls whether thinking is enabled. Combining
 an effort with `thinking.type: "disabled"` is rejected as contradictory.
 
 Anthropic's `model` field is treated as a response label and does not select the loaded artifact.
@@ -1017,14 +1028,22 @@ bars here, but measured 0.031 before the segmented branch Ops, so it sits near t
 well inside it. Choose a rotated codec for chat context capacity (`rk4v4` stores about 3.8 times as
 many tokens per GiB as `bf16`) knowing that decisions served beside chat on it keep task-level
 quality but are not qualified to kev's bar. A trainer on another quantization of the
-base, such as the NF4 QLoRA base `llm-datasets` trains on, differs from any served codec by more than
+base, such as the NF4 QLoRA base the training pipeline trains on, differs from any served codec by more than
 the codec does ([adapter authority](maintainer/qwen3.8-27b-lora-adapters.md#33-revisit-decision-adapters-use-only-these-six-modules)).
 
 ## Tool calls
 
-Chat Completions, Responses, and Messages use the same tool-call parser. NInfer renders function
-definitions into the Qwen prompt and does not execute tools. It also does not use constrained
-decoding to enforce the client's JSON Schema. The model writes a call in the template's XML form:
+Chat Completions, Responses, and Messages use the loaded model's tool-call format. NInfer renders
+function definitions into the prompt. It does not execute tools or constrain decoding to the
+client's JSON Schema.
+
+Inkling puts function declarations in a `tool_declare` block with `<|content_xml|>`. A generated
+call has the form `<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris"}}<|end_message|>`.
+The server announces the call when it reads the `args` key and colon, streams the JSON object as
+written, and completes the call at the end marker. Text after a call remains visible. Inkling's
+thinking blocks stay on the reasoning channel, outside the tool parser.
+
+Qwen writes a call in the template's XML form:
 
 ```text
 <tool_call>

@@ -426,11 +426,12 @@ if(NINFER_BUILD_QWEN3_6_35B_A3B)
 endif()
 if(NINFER_BUILD_INKLING2_MINI)
   add_subdirectory(targets/inkling2)
-  # Serving's Inkling tool-call parser. Host-only and header-coupled to serve/request.h, so its
-  # test builds without the engine.
+  add_subdirectory(targets/inkling2_mini)
+endif()
+
+if(NINFER_BUILD_SERVE OR NINFER_BUILD_INKLING2_MINI)
   add_library(ninfer_inkling_tool_call_parser STATIC serve/inkling_tool_call_parser.cpp)
   ninfer_internal_includes(ninfer_inkling_tool_call_parser)
-  add_subdirectory(targets/inkling2_mini)
 endif()
 
 target_link_libraries(ninfer_engine
@@ -473,5 +474,5 @@ if(NINFER_BUILD_SERVE)
   # utilization, temperature, power and clocks from it.
   target_link_libraries(ninfer_serve
     PUBLIC ninfer_engine ninfer_product_systemone ninfer_product_openai_decisions Threads::Threads
-    PRIVATE ninfer_media_acquire ${NINFER_CUDART_TARGET} CUDA::nvml)
+    PRIVATE ninfer_media_acquire ninfer_inkling_tool_call_parser ${NINFER_CUDART_TARGET} CUDA::nvml)
 endif()

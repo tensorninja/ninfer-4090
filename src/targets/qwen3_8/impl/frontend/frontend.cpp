@@ -1009,7 +1009,10 @@ std::uint32_t Frontend::count_tokens(PromptInput input) const {
 }
 
 PromptCapabilities Frontend::prompt_capabilities() const noexcept {
-    return impl_ != nullptr ? impl_->chat_template.capabilities() : PromptCapabilities{};
+    if (!impl_) { return {}; }
+    PromptCapabilities capabilities = impl_->chat_template.capabilities();
+    capabilities.media_input        = true;
+    return capabilities;
 }
 
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,

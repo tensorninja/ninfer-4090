@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace ninfer {
@@ -382,20 +383,41 @@ struct ChatMessage {
     std::string tool_call_id;
 };
 
-enum class ReasoningEffort : std::uint8_t {
-    Low,
-    Medium,
-    XHigh,
+struct ReasoningEffort {
+    enum Level : std::uint8_t { None, Minimal, Low, Medium, High, XHigh, Max };
+
+    std::variant<Level, double> value;
+
+    constexpr ReasoningEffort(Level level) : value(level) {}
+
+    explicit constexpr ReasoningEffort(double level) : value(level) {}
+
+    bool operator==(const ReasoningEffort&) const = default;
 };
 
 struct ReasoningEffortCapabilities {
     bool low    = false;
     bool medium = false;
     bool xhigh  = false;
+    bool minimal = false;
+    bool high    = false;
+    bool max     = false;
+    bool numeric = false;
     std::optional<ReasoningEffort> default_effort;
 
     [[nodiscard]] constexpr bool supports(ReasoningEffort effort) const noexcept {
-        switch (effort) {
+        if (const auto* number = std::get_if<double>(&effort.value)) {
+            return numeric && *number >= 0.0 && *number <= 0.99;
+        }
+        switch (std::get<ReasoningEffort::Level>(effort.value)) {
+        case ReasoningEffort::None:
+            return false; // handled by the new-turn thinking switch
+        case ReasoningEffort::Minimal:
+            return minimal;
+        case ReasoningEffort::High:
+            return high;
+        case ReasoningEffort::Max:
+            return max;
         case ReasoningEffort::Low:
             return low;
         case ReasoningEffort::Medium:
@@ -407,9 +429,13 @@ struct ReasoningEffortCapabilities {
     }
 };
 
+enum class ToolCallFormat : std::uint8_t { Qwen, Inkling };
+
 struct PromptCapabilities {
     bool enable_thinking = false;
     ReasoningEffortCapabilities reasoning_effort;
+    ToolCallFormat tool_call_format = ToolCallFormat::Qwen;
+    bool media_input                = false;
 };
 
 // Which prompt-cache boundaries a request publishes and looks up. Implicit boundaries are the

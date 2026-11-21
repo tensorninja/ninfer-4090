@@ -28,6 +28,9 @@ GenerationRequest parse_chat_completion_request(const nlohmann::json& body,
 
 std::optional<bool> parse_openai_preserve_thinking(const nlohmann::json& body);
 
+std::optional<ReasoningEffort> parse_numeric_effort(const nlohmann::json& value,
+                                                    const RequestLimits& limits, const char* param);
+
 // Non-streaming chat completion response body (JSON string). When `reasoning` is
 // non-empty it is attached as `message.reasoning_content` (the DeepSeek/vLLM-style
 // convention consumed by Chatbox, Open WebUI, etc.), leaving `content` = answer.
