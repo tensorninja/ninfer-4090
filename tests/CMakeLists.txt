@@ -288,7 +288,12 @@ set(ninfer_op_tests
   scatter
   pointer_head
   relative_attention
-  position)
+  position
+  block_attention_residual
+  short_conv
+  embedding_rmsnorm
+  softcap
+  loop_message_blend)
 foreach(op IN LISTS ninfer_op_tests)
   ninfer_add_op_test(ninfer_${op}_test
     SOURCES ops/test_${op}.cpp

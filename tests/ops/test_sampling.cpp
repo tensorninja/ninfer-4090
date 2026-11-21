@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -50,6 +51,26 @@ std::vector<std::uint16_t> bf16_bits(const std::vector<float>& values) {
     std::vector<std::uint16_t> bits(values.size());
     for (std::size_t i = 0; i < values.size(); ++i) { bits[i] = f32_to_bf16(values[i]); }
     return bits;
+}
+
+// Device logits in the requested storage dtype plus the exact bytes, for read-only checks.
+struct DeviceLogits {
+    std::vector<std::uint8_t> bytes;
+    DeviceBuffer buffer;
+};
+
+DeviceLogits upload_logits(const std::vector<float>& logits, DType dtype) {
+    std::vector<std::uint8_t> bytes;
+    if (dtype == DType::FP32) {
+        bytes.resize(logits.size() * sizeof(float));
+        std::memcpy(bytes.data(), logits.data(), bytes.size());
+    } else {
+        const std::vector<std::uint16_t> bits = bf16_bits(logits);
+        bytes.resize(bits.size() * sizeof(std::uint16_t));
+        std::memcpy(bytes.data(), bits.data(), bytes.size());
+    }
+    DeviceBuffer buffer = to_device(bytes);
+    return {std::move(bytes), std::move(buffer)};
 }
 
 std::vector<float> repeat_column(const std::vector<float>& column, int columns) {
@@ -137,15 +158,15 @@ Distribution distribution_oracle(const std::vector<float>& column, int token_dom
 RunResult run_batch(const std::vector<float>& logits, int physical_rows, int token_domain,
                     std::vector<ops::SamplingConfig> configs,
                     const std::vector<int>& logical_positions, int purpose,
-                    const std::vector<std::vector<int>>& initial_counts = {}) {
+                    const std::vector<std::vector<int>>& initial_counts = {},
+                    DType logit_dtype = DType::BF16) {
     const int batch = static_cast<int>(configs.size());
     if (batch <= 0 || logical_positions.size() != configs.size() ||
         logits.size() != static_cast<std::size_t>(physical_rows) * configs.size() ||
         (!initial_counts.empty() && initial_counts.size() != configs.size())) {
         throw std::invalid_argument("invalid sample batch fixture");
     }
-    const std::vector<std::uint16_t> input_bits = bf16_bits(logits);
-    DeviceBuffer device_logits                  = to_device(input_bits);
+    const DeviceLogits device_logits = upload_logits(logits, logit_dtype);
     GuardedDeviceBuffer device_out(static_cast<std::size_t>(batch) * sizeof(std::int32_t));
     const std::vector<int> output_sentinel(static_cast<std::size_t>(batch), -777777);
     device_out.copy_from_host(output_sentinel.data(),
@@ -169,7 +190,7 @@ RunResult run_batch(const std::vector<float>& logits, int physical_rows, int tok
     DeviceBuffer device_configs                             = to_device(configs);
     DeviceBuffer device_positions                           = to_device(logical_positions);
 
-    Tensor logits_tensor(device_logits.p, DType::BF16, {physical_rows, batch});
+    Tensor logits_tensor(device_logits.buffer.p, logit_dtype, {physical_rows, batch});
     Tensor out_tensor(device_out.data(), DType::I32, {batch});
     Tensor positions_tensor(device_positions.p, DType::I32, {batch});
     const std::size_t workspace_bytes =
@@ -185,7 +206,8 @@ RunResult run_batch(const std::vector<float>& logits, int physical_rows, int tok
     result.integrity_failures += device_out.verify_guards("sample output");
     result.integrity_failures +=
         verify_exact("sample read-only logits",
-                     from_device<std::uint16_t>(device_logits, input_bits.size()), input_bits);
+                     from_device<std::uint8_t>(device_logits.buffer, device_logits.bytes.size()),
+                     device_logits.bytes);
 
     const std::vector<ops::SamplingConfig> actual_configs =
         from_device<ops::SamplingConfig>(device_configs, configs.size());
@@ -215,7 +237,8 @@ RunResult run_batch(const std::vector<float>& logits, int physical_rows, int tok
 RunResult run_homogeneous_batch(const std::vector<float>& logits, int physical_rows,
                                 int token_domain, int batch, ops::SamplingConfig config,
                                 int first_position, int purpose,
-                                const std::vector<int>* initial_counts = nullptr) {
+                                const std::vector<int>* initial_counts = nullptr,
+                                DType logit_dtype                      = DType::BF16) {
     std::vector<ops::SamplingConfig> configs(static_cast<std::size_t>(batch), config);
     std::vector<int> positions(static_cast<std::size_t>(batch));
     for (int row = 0; row < batch; ++row) {
@@ -226,18 +249,18 @@ RunResult run_homogeneous_batch(const std::vector<float>& logits, int physical_r
         row_counts.assign(static_cast<std::size_t>(batch), *initial_counts);
     }
     return run_batch(logits, physical_rows, token_domain, std::move(configs), positions, purpose,
-                     row_counts);
+                     row_counts, logit_dtype);
 }
 
 RunResult run_repeated(const std::vector<float>& column, int token_domain, int total, int batch,
-                       ops::SamplingConfig config, int position, int purpose) {
+                       ops::SamplingConfig config, int position, int purpose,
+                       DType logit_dtype = DType::BF16) {
     if (batch <= 0 || total <= 0 || total % batch != 0) {
         throw std::invalid_argument("repeated sample count must be a positive batch multiple");
     }
     const int physical_rows                     = static_cast<int>(column.size());
     const std::vector<float> logits             = repeat_column(column, batch);
-    const std::vector<std::uint16_t> input_bits = bf16_bits(logits);
-    DeviceBuffer device_logits                  = to_device(input_bits);
+    const DeviceLogits device_logits            = upload_logits(logits, logit_dtype);
     GuardedDeviceBuffer collected(static_cast<std::size_t>(total) * sizeof(std::int32_t));
     std::vector<ops::SamplingConfig> configs(static_cast<std::size_t>(batch), config);
     const std::vector<ops::SamplingConfig> expected_configs = configs;
@@ -246,7 +269,7 @@ RunResult run_repeated(const std::vector<float>& column, int token_domain, int t
     for (int i = 0; i < total; ++i) { positions[static_cast<std::size_t>(i)] = position + i; }
     DeviceBuffer device_positions = to_device(positions);
 
-    Tensor logits_tensor(device_logits.p, DType::BF16, {physical_rows, batch});
+    Tensor logits_tensor(device_logits.buffer.p, logit_dtype, {physical_rows, batch});
     const std::size_t workspace_bytes =
         ops::sampling_workspace_capacity_bytes(token_domain, batch, batch);
     WorkspaceArena workspace(std::max<std::size_t>(256, workspace_bytes));
@@ -267,7 +290,8 @@ RunResult run_repeated(const std::vector<float>& column, int token_domain, int t
     result.integrity_failures += collected.verify_guards("sample repeated output");
     result.integrity_failures +=
         verify_exact("sample repeated read-only logits",
-                     from_device<std::uint16_t>(device_logits, input_bits.size()), input_bits);
+                     from_device<std::uint8_t>(device_logits.buffer, device_logits.bytes.size()),
+                     device_logits.bytes);
     const std::vector<ops::SamplingConfig> actual_configs =
         from_device<ops::SamplingConfig>(device_configs, configs.size());
     for (std::size_t row = 0; row < configs.size(); ++row) {
@@ -579,6 +603,131 @@ int workspace_route_boundary_contract() {
     return failures;
 }
 
+// FP32 logits at the Inkling geometry: 201024 physical rows, 200058 real tokens. The winners
+// differ by less than one BF16 step, so only an exact FP32 read selects them; padding rows hold
+// larger values and must not participate.
+int fp32_greedy_contract() {
+    constexpr int physical_rows = 201024;
+    constexpr int token_domain  = 200058;
+    constexpr int batch         = 8;
+    std::vector<float> logits(static_cast<std::size_t>(physical_rows) * batch, -29.0f);
+    for (int row = 0; row < batch; ++row) {
+        const std::size_t base = static_cast<std::size_t>(row) * physical_rows;
+        const int near         = (101 + 7919 * row) % token_domain;
+        const int best         = token_domain - 1 - ((13 + 65537 * row) % token_domain);
+        logits[base + near]              = 27.5f;
+        logits[base + best]              = 27.5f + 0.01f * static_cast<float>(row + 1);
+        logits[base + token_domain]      = 30.0f;
+        logits[base + physical_rows - 1] = 30.0f;
+    }
+    ops::SamplingConfig config;
+    config.temperature = 0.0f;
+    const RunResult result =
+        run_homogeneous_batch(logits, physical_rows, token_domain, batch, config, 5,
+                              ops::kSamplePurposeDecode, nullptr, DType::FP32);
+    return result.integrity_failures +
+           verify_exact("sample FP32 greedy mathematical result", result.tokens,
+                        greedy_oracle(logits, physical_rows, token_domain, batch));
+}
+
+int fp32_distribution_contract() {
+    constexpr int physical_rows = 201024;
+    constexpr int token_domain  = 200058;
+    std::vector<float> column(physical_rows, -30.0f);
+    const int ids[]      = {3, 4099, 131071, 200057};
+    // Gaps below one BF16 step at |x| ~ 20 (0.125): the FP32 values set the distribution.
+    const float values[] = {20.0f, 19.95f, 19.9f, 19.8f};
+    for (int i = 0; i < 4; ++i) { column[ids[i]] = values[i]; }
+    column[token_domain]      = 30.0f;
+    column[physical_rows - 1] = 30.0f;
+
+    ops::SamplingConfig config;
+    config.temperature        = 0.1f;
+    config.top_k              = 4;
+    config.seed               = 2718281;
+    const Distribution oracle = distribution_oracle(column, token_domain, config);
+    constexpr int samples     = 4096;
+    const RunResult result = run_repeated(column, token_domain, samples, 8, config, 300,
+                                          ops::kSamplePurposeDecode, DType::FP32);
+    return result.integrity_failures +
+           verify_distribution("sample FP32 Inkling token-domain B=8", result.tokens, oracle);
+}
+
+// A row's token does not depend on the batch width (and so on the single-block or multi-block
+// route) or on the column it occupies: one FP32 call over 4700 Inkling-geometry rows against
+// calls over every window of the listed widths. Rows mix greedy and filtered stochastic configs
+// whose top candidates differ by less than one BF16 step.
+int fp32_call_invariance_contract() {
+    constexpr int physical_rows = 201024;
+    constexpr int token_domain  = 200058;
+    constexpr int total         = 4700;
+    std::vector<float> base(physical_rows);
+    fill_uniform(base, 4242U, -30.0f, 0.0f);
+    std::vector<float> logits(static_cast<std::size_t>(physical_rows) * total);
+    std::vector<ops::SamplingConfig> configs(total);
+    std::vector<int> positions(total);
+    for (int col = 0; col < total; ++col) {
+        float* column = logits.data() + static_cast<std::size_t>(col) * physical_rows;
+        std::copy(base.begin(), base.end(), column);
+        std::uint32_t h = 2654435761U * static_cast<std::uint32_t>(col + 1);
+        for (int k = 0; k < 24; ++k) {
+            h                 = h * 1664525U + 1013904223U;
+            const int token   = static_cast<int>(h % static_cast<std::uint32_t>(token_domain));
+            column[token]     = 20.0f - 0.03125f * static_cast<float>(k) - 1.0e-3f * static_cast<float>(col % 7);
+        }
+        column[token_domain]      = 40.0f;
+        column[physical_rows - 1] = 40.0f;
+        ops::SamplingConfig& config = configs[static_cast<std::size_t>(col)];
+        config.temperature          = col % 5 == 0 ? 0.0f : 0.25f + 0.25f * static_cast<float>(col % 4);
+        config.top_k                = col % 3 == 0 ? 0 : 3 + col % 11;
+        config.top_p                = col % 4 == 1 ? 0.8f : 1.0f;
+        config.min_p                = col % 6 == 2 ? 0.05f : 0.0f;
+        config.seed                 = 1000003ULL * static_cast<std::uint64_t>(col % 13);
+        positions[static_cast<std::size_t>(col)] = 77 + col;
+    }
+    DeviceBuffer device_logits    = to_device(logits);
+    DeviceBuffer device_configs   = to_device(configs);
+    DeviceBuffer device_positions = to_device(positions);
+    const auto call = [&](int offset, int width) {
+        DeviceBuffer out(static_cast<std::size_t>(width) * sizeof(std::int32_t));
+        Tensor logits_tensor(static_cast<float*>(device_logits.p) +
+                                 static_cast<std::size_t>(offset) * physical_rows,
+                             DType::FP32, {physical_rows, width});
+        Tensor out_tensor(out.p, DType::I32, {width});
+        Tensor positions_tensor(static_cast<std::int32_t*>(device_positions.p) + offset, DType::I32,
+                                {width});
+        WorkspaceArena workspace(std::max<std::size_t>(
+            256, ops::sampling_workspace_capacity_bytes(token_domain, width, width)));
+        ops::sample(logits_tensor, out_tensor, token_domain,
+                    static_cast<const ops::SamplingConfig*>(device_configs.p) + offset,
+                    positions_tensor, ops::kSamplePurposeDecode, workspace, nullptr);
+        cuda_synchronize();
+        return from_device<int>(out, static_cast<std::size_t>(width));
+    };
+    const std::vector<int> full = call(0, total);
+    int failures                = 0;
+    for (const int width : {1, 2, 8, 16, 17, 63, 64, 65, 513, 4096}) {
+        for (const int offset : {0, 5, 601}) {
+            const std::vector<int> part = call(offset, width);
+            for (int i = 0; i < width; ++i) {
+                if (part[static_cast<std::size_t>(i)] != full[static_cast<std::size_t>(offset + i)]) {
+                    std::cerr << "sample FP32 call invariance: width " << width << " offset "
+                              << offset << " row " << i << " token " << part[static_cast<std::size_t>(i)]
+                              << " != full-call token " << full[static_cast<std::size_t>(offset + i)]
+                              << '\n';
+                    ++failures;
+                    break;
+                }
+            }
+        }
+    }
+    if (failures == 0) {
+        std::cout << "    sample FP32 call invariance: identical tokens across widths "
+                     "{1,2,8,16,17,63,64,65,513,4096} and offsets\n";
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -608,6 +757,9 @@ int main() {
     failures += real_shape_distribution_contract();
     failures += rng_key_contract();
     failures += workspace_route_boundary_contract();
+    failures += fp32_greedy_contract();
+    failures += fp32_distribution_contract();
+    failures += fp32_call_invariance_contract();
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " sample public contract\n";
     return failures == 0 ? 0 : 1;
