@@ -61,4 +61,79 @@ void relative_attention(const Tensor& q, const Tensor& r, const Tensor& proj, co
 [[nodiscard]] std::size_t relative_attention_workspace_bytes(bool sliding, int max_visible,
                                                              int width, int batch_size);
 
+// Segmented forms (System One decision branches). N packed columns hold S branches that each
+// continue one lane's committed state of F positions. `segments` is a device I32 [2,S] of
+// (c_s,T_s) pairs tiling [0,N) in order; column c of segment s has position F+c-c_s. `selector`
+// is a device I32 [1] naming the state's ring lane or block-table row; F >= 1, F+N <=
+// kRelativeAttentionMaxContext, and a paged state maps every page below F. The table and the
+// population of [0,F) are caller promises; the host checks shapes and ranges only.
+struct RelativeSegmentedPass {
+    Tensor segments, selector;
+    int frontier = 0;
+};
+
+// The state is read-only: ring rows by position % 1032 (the window needs only [F-1023,F)), pages
+// through their codec. It is never written, so no displaced rows exist.
+using RelativeSegmentedState = std::variant<CyclicKVCacheLayerView, PagedKVBatchLayerView>;
+
+// Private K/V of the N pass columns after the prologue's storage boundaries. Ring state: BF16 k,v
+// [1024,N]. Paged state: ceil(N/64) private pages in the state's codec, column c at page c/64,
+// slot c%64 (k [128|64|32,64,8,P], v [128|64,64,8,P], FP16 scales [2,64,8,P] when quantized).
+// Branch keys therefore carry exactly the codec values an ordinary continuation prefill stores.
+struct RelativeSegmentedKV {
+    Tensor k, v, k_scale, v_scale;
+};
+
+template <class Arena>
+[[nodiscard]] RelativeSegmentedKV
+allocate_relative_segmented_kv(Arena& arena, const RelativeSegmentedState& state, int columns) {
+    if (std::holds_alternative<CyclicKVCacheLayerView>(state))
+        return {arena.alloc(DType::BF16, {1024, columns}),
+                arena.alloc(DType::BF16, {1024, columns}), Tensor(), Tensor()};
+    const auto& c    = std::get<PagedKVBatchLayerView>(state);
+    const int pages  = (columns + 63) / 64;
+    const bool quant = c.dtype != DType::BF16;
+    RelativeSegmentedKV out;
+    out.k = arena.alloc((c.packed_k || c.e8_root) ? DType::U8 : c.dtype, {c.e8_root    ? 32
+                                                                          : c.packed_k ? 64
+                                                                                       : 128,
+                                                                          64, 8, pages});
+    out.v = arena.alloc(c.packed_v ? DType::U8 : c.dtype, {c.packed_v ? 64 : 128, 64, 8, pages});
+    if (quant) {
+        out.k_scale = arena.alloc(DType::FP16, {2, 64, 8, pages});
+        out.v_scale = arena.alloc(DType::FP16, {2, 64, 8, pages});
+    }
+    return out;
+}
+
+// relative_attention_prologue for one pass: q [3072,N] and r [384,N] in place with the same clip,
+// tau (from each column's position, paged state only) and BF16 boundaries; k/v [1024,N] go through
+// the same storage boundaries into `own` only. The state and k/v are read-only.
+void relative_attention_segmented_prologue(Tensor& q, const Tensor& k, const Tensor& v, Tensor& r,
+                                           const Tensor& q_scale, const Tensor& r_scale,
+                                           const RelativeSegmentedPass& pass,
+                                           const RelativeSegmentedState& state,
+                                           const RelativeSegmentedKV& own, cudaStream_t stream);
+
+// relative_attention for one pass. Query column i of segment s at position p sees state keys
+// j < F and its own columns c_s..i (positions F..p), with the formula, sink, bias, gate and mask of
+// relative_attention (sliding: p-j < 1024). Own keys are `own` as written by the segmented
+// prologue. q,r,gate,out [3072|384|3072|3072,N] and sinks [24,N] BF16; everything but out and
+// workspace is read-only. Profile: keys are partitioned into the absolute splits of the ordinary
+// route, cut once at F, and every row's tiles, masks and merge order depend only on F and its own
+// branch: a branch is bit-identical alone or packed with any others, in any column, and when F is a
+// split start (32-aligned below 4096, 4096+256k above; any multiple of 32 for rings) bit-identical
+// to the ordinary prologue and attention continuing the same state over that branch alone.
+void relative_attention_segmented(const Tensor& q, const Tensor& r, const Tensor& proj,
+                                  const Tensor& sinks, const Tensor& gate,
+                                  const RelativeSegmentedPass& pass,
+                                  const RelativeSegmentedState& state,
+                                  const RelativeSegmentedKV& own, WorkspaceArena& workspace,
+                                  Tensor& out, cudaStream_t stream);
+
+// Arena capacity for every pass of at most max_columns columns behind a frontier of at most
+// max_frontier positions.
+[[nodiscard]] std::size_t
+relative_attention_segmented_workspace_bytes(bool sliding, int max_frontier, int max_columns);
+
 } // namespace ninfer::ops

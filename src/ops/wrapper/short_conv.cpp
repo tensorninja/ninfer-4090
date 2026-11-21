@@ -119,11 +119,28 @@ bool overlap(const Tensor& a, const Tensor& b) {
     return a0 < b0 + extent(b) && b0 < a0 + extent(a);
 }
 
-// Validates the streams of a snapshot call and returns the dynamic head size (0 when static).
+// Segmented stream: x [C,N] columns, out [C,N], one read-only [C,3] window.
+void require_segmented(const Tensor& x, const Tensor& states, const Tensor& segments,
+                       const Tensor& out) {
+    const std::int32_t C = x.ne[0];
+    const std::int32_t N = x.ne[1];
+    if (C <= 0 || C % 2 != 0) { fail("C must be positive and even"); }
+    if (N < 1) { fail("N must be positive"); }
+    require_columns(x, C, N, 1, 4, "x");
+    require_dense(states, DType::BF16, C, 3, 1, "states");
+    const std::int32_t S = segments.ne[1];
+    if (S < 1 || S > N) { fail("segments must hold 1 to N segments"); }
+    require_dense(segments, DType::I32, 2, S, 1, "segments");
+    require_dense(out, DType::BF16, C, N, 1, "out");
+}
+
+// Validates the streams of a snapshot or segmented call and returns the dynamic head size (0 when
+// static). Segmented calls pass `segments` and no slot metadata.
 std::int32_t require_snapshot_streams(std::span<const ShortConvSnapshotStream> streams,
                                       const Tensor& valid_columns,
                                       const Tensor& initial_state_slots,
-                                      const Tensor& snapshot_base_slots, bool dynamic) {
+                                      const Tensor& snapshot_base_slots, bool dynamic,
+                                      const Tensor& segments = Tensor()) {
     if (streams.empty() ||
         streams.size() > static_cast<std::size_t>(kShortConvSnapshotMaxStreams)) {
         fail("a snapshot call holds 1 to " + std::to_string(kShortConvSnapshotMaxStreams) +
@@ -136,8 +153,12 @@ std::int32_t require_snapshot_streams(std::span<const ShortConvSnapshotStream> s
         if (s.x.ne[0] != x0.ne[0] || s.x.ne[1] != x0.ne[1] || s.x.ne[2] != x0.ne[2]) {
             fail("the streams of a snapshot call must share C, W and B");
         }
-        require_snapshot(s.x, s.states, valid_columns, initial_state_slots, snapshot_base_slots,
-                         s.out);
+        if (segments.data != nullptr) {
+            require_segmented(s.x, s.states, segments, s.out);
+        } else {
+            require_snapshot(s.x, s.states, valid_columns, initial_state_slots, snapshot_base_slots,
+                             s.out);
+        }
         if (dynamic) {
             if (s.residual.data != nullptr || s.addend.data != nullptr) {
                 fail("the dynamic convolution has no residual epilogue");
@@ -226,6 +247,21 @@ void dynamic_short_conv_snapshot(std::span<const ShortConvSnapshotStream> stream
         streams, valid_columns, initial_state_slots, snapshot_base_slots, true);
     detail::short_conv_snapshot_launch(streams, head_dim, valid_columns, initial_state_slots,
                                        snapshot_base_slots, true, stream);
+}
+
+void short_conv_segmented(std::span<const ShortConvSnapshotStream> streams, const Tensor& segments,
+                          cudaStream_t stream) {
+    if (segments.data == nullptr) { fail("segments must be non-null"); }
+    require_snapshot_streams(streams, Tensor(), Tensor(), Tensor(), false, segments);
+    detail::short_conv_segmented_launch(streams, 0, segments, false, stream);
+}
+
+void dynamic_short_conv_segmented(std::span<const ShortConvSnapshotStream> streams,
+                                  const Tensor& segments, cudaStream_t stream) {
+    if (segments.data == nullptr) { fail("segments must be non-null"); }
+    const std::int32_t head_dim =
+        require_snapshot_streams(streams, Tensor(), Tensor(), Tensor(), true, segments);
+    detail::short_conv_segmented_launch(streams, head_dim, segments, true, stream);
 }
 
 } // namespace ninfer::ops

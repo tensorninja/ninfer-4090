@@ -98,6 +98,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/block_attention_residual.cu
   ops/launcher/swa.cu
   ops/launcher/relative_attention.cu
+  ops/launcher/relative_attention_segmented.cu
   ops/launcher/recurrent_readout.cu
   ops/launcher/block_context.cu
   ops/launcher/gqa_attention_decode.cu
