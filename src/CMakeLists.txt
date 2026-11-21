@@ -227,6 +227,9 @@ add_library(ninfer_ops STATIC
   ops/linear_pair/w8/w8_pair_gemm_mma.cu
   ops/linear_pair/w8/w8_pair_gemm_splitk.cu
   ops/linear_pair/w8/w8_pair_plan.cpp
+  ops/block_scaled_experts/quant_router.cu
+  ops/block_scaled_experts/expert_kernels.cu
+  ops/block_scaled_experts/wrapper.cpp
   ops/sparse_moe/decode/sparse_moe_decode_kernels.cu
   ops/sparse_moe/decode/sparse_moe_decode_plan.cpp
   ops/sparse_moe/prefill/sparse_moe_prefill_kernels.cu
