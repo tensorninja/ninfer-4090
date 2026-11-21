@@ -1,0 +1,85 @@
+#pragma once
+
+#include "core/tensor.h"
+
+#include <cuda_runtime.h>
+
+namespace ninfer::ops {
+
+/**
+ * Op family: width-4 depthwise causal short convolution with an input residual and output scale.
+ *
+ * Window and state:
+ *   For one sequence and channel c, let u[c,-3..-1] be the three values of the input state
+ *   (ordered oldest to newest) and u[c,t] = x[c,t] for t >= 0. A state is a BF16 [C,3] whose row
+ *   j holds u[:,j-3] (row 2 is the newest). The new state after columns 0..k is
+ *   (u[:,k-2], u[:,k-1], u[:,k]), the trailing width-3 window of concat(old_state, x[:,0..k]).
+ *   A sequence starts from an all-zero state.
+ *
+ * Static convolution (`short_conv`):
+ *   y[c,t] = (sum_{j=0..3} weight[c,j] * u[c,t-3+j] + x[c,t]) / sqrt(5),
+ *   `weight` is BF16 [C,4] with tap j=0 the oldest (j*C+c in memory: tap-major).
+ *   Epilogue: without `addend`, out = y. With `addend` (and optionally `residual`),
+ *     out[c,t] = (residual[c,t] + addend[c,t]) + bf16(y[c,t]),
+ *   so y is rounded to BF16 before the residual update (the declared BF16 boundary of the
+ *   convolution output); `residual` without `addend` is rejected.
+ *
+ * Dynamic convolution (`dynamic_short_conv`):
+ *   With H heads of size P = C/H and h(c) = floor(c/P),
+ *   y[c,t] = (sum_{l=0..3} (static_taps[c,l] + taps[4*h(c)+l, t]) * u[c,t-l] + x[c,t]) / 3,
+ *   where l is the backward distance (l=0 weights the current input). `static_taps` is BF16 [C,4]
+ *   in lag-major memory order (l*C+c); `taps` is BF16 [4H,T] (the per-token, per-head deltas),
+ *   out = y.
+ *
+ * Logical shapes and forms:
+ *   C channels (even), T tokens (any positive value). Sequence forms: x [C,T], out (and residual,
+ *   addend) [C,T], one state read from `state_in` and the new state after the last column written
+ *   to `state_out`. state_in and state_out are disjoint or exactly the same storage.
+ *   Snapshot forms (batched decode and speculative verify): x [C,W,B], out (and residual, addend)
+ *   [C,W,B], `states` BF16 [C,3,Slots], `initial_state_slots` and `snapshot_base_slots` I32 [B],
+ *   `valid_columns` I32 [B] with values in [1,W] or an empty Tensor (all W valid). Row b starts
+ *   from slot initial_state_slots[b]; after valid column w its new state is written to slot
+ *   snapshot_base_slots[b]+w. Invalid-tail output columns are exact BF16 zero and write no state.
+ *   The caller reserves [base,base+W) for every row; reservations are disjoint and no row writes
+ *   another row's initial slot (a row's own initial slot may lie in its reservation).
+ *   1 <= B <= 8 and 1 <= W <= 16.
+ *
+ * Supported domain:
+ *   All tensors BF16 except the I32 slot metadata. x and taps may be column views of a wider
+ *   matrix: their token stride nb[1] is arbitrary (x: a multiple of 4 bytes, 4-byte aligned data;
+ *   taps: a multiple of 8 bytes, 8-byte aligned data); in the snapshot forms x columns are dense
+ *   in (w,b) order (nb[2] = W*nb[1]). Every other tensor is contiguous. Dynamic: P even.
+ *
+ * Numeric:
+ *   The oracle evaluates y in FP64 from the represented BF16 inputs (static_taps + taps is an
+ *   exact sum); in the static epilogue it rounds y to BF16, then adds residual and addend in FP64.
+ *   Final output storage rounding belongs to the numerical criterion. State values are exact
+ *   copies of BF16 inputs and are compared bit-for-bit. Accumulation order and precision are
+ *   private.
+ *
+ * Effects:
+ *   Writes all of out and the documented state slots. Inputs are read-only; out does not overlap
+ *   an input or a state; the state storage does not overlap x, taps, weights, metadata or out.
+ *
+ * Workspace: none.
+ * Execution: on `stream`; capturable.
+ */
+void short_conv(const Tensor& x, const Tensor& weight, const Tensor& state_in, Tensor& state_out,
+                const Tensor& residual, const Tensor& addend, Tensor& out, cudaStream_t stream);
+
+void short_conv_snapshot(const Tensor& x, const Tensor& weight, Tensor& states,
+                         const Tensor& valid_columns, const Tensor& initial_state_slots,
+                         const Tensor& snapshot_base_slots, const Tensor& residual,
+                         const Tensor& addend, Tensor& out, cudaStream_t stream);
+
+void dynamic_short_conv(const Tensor& x, const Tensor& taps, const Tensor& static_taps,
+                        const Tensor& state_in, Tensor& state_out, Tensor& out,
+                        cudaStream_t stream);
+
+void dynamic_short_conv_snapshot(const Tensor& x, const Tensor& taps, const Tensor& static_taps,
+                                 Tensor& states, const Tensor& valid_columns,
+                                 const Tensor& initial_state_slots,
+                                 const Tensor& snapshot_base_slots, Tensor& out,
+                                 cudaStream_t stream);
+
+} // namespace ninfer::ops
