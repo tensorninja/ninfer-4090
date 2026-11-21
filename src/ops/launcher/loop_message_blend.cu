@@ -1,7 +1,9 @@
 // Implements: include/ninfer/ops/loop_message_blend.h
 // Launch policy: T*S > 512 is the fused grid (ceil(T/8), S) of 256-thread CTAs with
 // loop_blend_smem_bytes(D) dynamic shared memory (opted in once per process); T*S <= 512 is the
-// split route (down, gate, norm), faster up to that row count on RTX 4090 at D=2304. Both evaluate the kernel header's canonical arithmetic.
+// split route (down, gate, norm), faster up to that row count on RTX 4090 at D=2304. Both
+// evaluate the kernel header's canonical arithmetic. Streams reach the kernels as per-stream
+// base pointers in the argument block.
 #include "ops/launcher/loop_message_blend.h"
 
 #include "ops/common/math.h"
@@ -10,13 +12,11 @@
 
 namespace ninfer::ops::detail {
 
-void loop_message_blend_launch(const Tensor& dest, Tensor& message, const Tensor& down,
-                               const Tensor& gain, const Tensor& forget,
-                               const Tensor& norm_weight, float pair_eps, float norm_eps,
-                               Tensor& out, cudaStream_t stream) {
-    const int D = static_cast<int>(message.ne[0]);
-    const int T = static_cast<int>(message.ne[1]);
-    const int S = static_cast<int>(message.ne[2]);
+void loop_message_blend_launch(std::span<const LoopMessageBlendStream> streams, float pair_eps,
+                               float norm_eps, cudaStream_t stream) {
+    const int D                = streams[0].message.ne[0];
+    const int T                = streams[0].message.ne[1];
+    const int S                = static_cast<int>(streams.size());
     const std::size_t smem = loop_blend_smem_bytes(D);
     static const bool opted_in = [] {
         CUDA_CHECK(cudaFuncSetAttribute(loop_message_blend_kernel,
@@ -26,20 +26,22 @@ void loop_message_blend_launch(const Tensor& dest, Tensor& message, const Tensor
     }();
     (void)opted_in;
 
+    static_assert(kLoopBlendMaxStreams == kLoopMessageBlendMaxStreams);
     LoopBlendArgs args{};
-    args.dest               = static_cast<const float*>(dest.data);
-    args.dest_stream_stride = dest.ne[2] == 1 ? 0 : static_cast<std::int64_t>(D) * T;
-    args.message            = static_cast<float*>(message.data);
-    args.down               = static_cast<const __nv_bfloat16*>(down.data);
-    args.gain               = static_cast<const __nv_bfloat16*>(gain.data);
-    args.forget             = static_cast<const __nv_bfloat16*>(forget.data);
-    args.norm_weight        = static_cast<const __nv_bfloat16*>(norm_weight.data);
-    args.norm_stream_stride = norm_weight.ne[1] == 1 ? 0 : D;
-    args.out                = static_cast<__nv_bfloat16*>(out.data);
-    args.D                  = D;
-    args.T                  = T;
-    args.pair_eps           = pair_eps;
-    args.norm_eps           = norm_eps;
+    for (int s = 0; s < S; ++s) {
+        const LoopMessageBlendStream& in = streams[static_cast<std::size_t>(s)];
+        args.dest[s]                     = static_cast<const float*>(in.dest.data);
+        args.message[s]                  = static_cast<float*>(in.message.data);
+        args.down[s]                     = static_cast<const __nv_bfloat16*>(in.down.data);
+        args.gain[s]                     = static_cast<const __nv_bfloat16*>(in.gain.data);
+        args.forget[s]                   = static_cast<const __nv_bfloat16*>(in.forget.data);
+        args.norm_weight[s]              = static_cast<const __nv_bfloat16*>(in.norm_weight.data);
+        args.out[s]                      = static_cast<__nv_bfloat16*>(in.out.data);
+    }
+    args.D        = D;
+    args.T        = T;
+    args.pair_eps = pair_eps;
+    args.norm_eps = norm_eps;
 
     const auto tiles = static_cast<unsigned>(div_up(T, kLoopBlendTokens));
     if (T * S > kLoopBlendSplitMaxRows) {

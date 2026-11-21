@@ -29,8 +29,8 @@ void require_matrix(const Tensor& t, DType dtype, std::int32_t rows, std::int32_
 } // namespace
 
 void block_attention_residual(const Tensor& blocks, const Tensor& last, const Tensor& addend,
-                              const Tensor& queries, const Tensor& norm_weight, float eps,
-                              float norm_eps, Tensor& out, cudaStream_t stream) {
+                              const Tensor& queries, std::span<const Tensor> norm_weights,
+                              float eps, float norm_eps, Tensor& out, cudaStream_t stream) {
     if (last.data == nullptr || queries.data == nullptr || out.data == nullptr) {
         fail("last, queries and out must be non-null");
     }
@@ -57,15 +57,24 @@ void block_attention_residual(const Tensor& blocks, const Tensor& last, const Te
         }
     }
 
-    const bool normed = norm_weight.data != nullptr;
-    if (normed) { require_matrix(norm_weight, DType::BF16, D, Q, "norm_weight"); }
-    const DType out_dtype = normed ? DType::BF16 : DType::FP32;
-    if (out.dtype != out_dtype || out.ne[0] != D || out.ne[1] != T || out.ne[2] != Q ||
-        out.ne[3] != 1 || !out.is_contiguous() || !aligned16(out.data)) {
-        fail(normed ? "out must be contiguous BF16 [D,T,Q]" : "out must be contiguous FP32 [D,T,Q]");
+    const bool normed = !norm_weights.empty();
+    if (normed && norm_weights.size() != static_cast<std::size_t>(Q)) {
+        fail("norm_weights must be empty or hold one tensor per query");
     }
-    if (!(eps >= 0.0F) || !(norm_eps >= 0.0F)) { fail("eps and norm_eps must be non-negative"); }
-    detail::block_attention_residual_launch(blocks, last, addend, queries, norm_weight, eps,
+    for (const Tensor& w : norm_weights) { require_matrix(w, DType::BF16, D, 1, "norm_weight"); }
+    const DType out_dtype = normed ? DType::BF16 : DType::FP32;
+    const std::int64_t elt  = normed ? 2 : 4;
+    const std::int64_t slab = static_cast<std::int64_t>(D) * T * elt;
+    if (out.dtype != out_dtype || out.ne[0] != D || out.ne[1] != T || out.ne[2] != Q ||
+        out.ne[3] != 1 || out.nb[0] != elt || out.nb[1] != static_cast<std::int64_t>(D) * elt ||
+        (Q > 1 && (out.nb[2] < slab || out.nb[2] % 16 != 0)) || !aligned16(out.data)) {
+        fail(std::string("out must be ") + (normed ? "BF16" : "FP32") +
+             " [D,T,Q] of contiguous [D,T] slabs at a 16-byte aligned stride");
+    }
+    if (!(eps > 0.0F) || !(norm_eps >= 0.0F)) {
+        fail("eps must be positive and norm_eps non-negative");
+    }
+    detail::block_attention_residual_launch(blocks, last, addend, queries, norm_weights, eps,
                                             norm_eps, out, stream);
 }
 

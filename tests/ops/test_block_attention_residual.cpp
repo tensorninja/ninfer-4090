@@ -3,7 +3,11 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <initializer_list>
 #include <iostream>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -126,8 +130,19 @@ Run run_device(const Case& c, const std::vector<float>& src, const std::vector<f
     DeviceBuffer d_last  = to_device_bf16(last);
     DeviceBuffer d_add   = to_device_bf16(add);
     DeviceBuffer d_q     = to_device_f32(queries);
-    DeviceBuffer d_w     = to_device_bf16(weight);
-    const std::size_t out_bytes = plane * c.Q * (c.normed ? 2 : 4);
+    // One separate norm-weight tensor per query, as the checkpoint stores them.
+    std::vector<DeviceBuffer> d_w;
+    std::vector<Tensor> t_w;
+    if (c.normed) {
+        for (std::int32_t q = 0; q < c.Q; ++q) {
+            d_w.push_back(to_device_bf16(
+                std::vector<float>(weight.begin() + q * c.D, weight.begin() + (q + 1) * c.D)));
+            t_w.emplace_back(d_w.back().p, DType::BF16, std::initializer_list<std::int32_t>{c.D});
+        }
+    }
+    // out slabs at the same token capacity as the block stack; the gaps must stay untouched.
+    const std::size_t elt       = c.normed ? 2 : 4;
+    const std::size_t out_bytes = cap_slab * c.Q * elt;
     GuardedDeviceBuffer d_out(out_bytes);
     d_out.fill(0xff);
 
@@ -139,24 +154,36 @@ Run run_device(const Case& c, const std::vector<float>& src, const std::vector<f
     Tensor t_last(d_last.p, DType::BF16, {c.D, c.T});
     Tensor t_add = c.addend ? Tensor(d_add.p, DType::BF16, {c.D, c.T}) : Tensor();
     Tensor t_q(d_q.p, DType::FP32, {c.D, c.Q});
-    Tensor t_w   = c.normed ? Tensor(d_w.p, DType::BF16, {c.D, c.Q}) : Tensor();
     if (!c.addend) { t_add.data = nullptr; }
-    if (!c.normed) { t_w.data = nullptr; }
-    Tensor t_out(d_out.data(), c.normed ? DType::BF16 : DType::FP32, {c.D, c.T, c.Q});
+    Tensor t_out =
+        Tensor(d_out.data(), c.normed ? DType::BF16 : DType::FP32, {c.D, c.capacity, c.Q})
+            .slice(1, 0, c.T);
     ops::block_attention_residual(blocks, t_last, t_add, t_q, t_w, kEps, kNormEps, t_out, nullptr);
     cuda_synchronize();
 
     Run run;
-    run.got = c.normed ? from_device_bf16(d_out.data(), plane * c.Q)
-                       : [&] {
-                             const auto f = from_device<float>(d_out.data(), plane * c.Q);
-                             return std::vector<double>(f.begin(), f.end());
-                         }();
-    if (c.normed) {
-        const auto b = from_device<std::uint16_t>(d_out.data(), plane * c.Q);
-        run.bits.assign(b.begin(), b.end());
-    } else {
-        run.bits = from_device<std::uint32_t>(d_out.data(), plane * c.Q);
+    const std::vector<std::uint8_t> raw = from_device<std::uint8_t>(d_out.data(), out_bytes);
+    for (std::int32_t q = 0; q < c.Q; ++q) {
+        const std::uint8_t* slab = raw.data() + q * cap_slab * elt;
+        for (std::size_t i = 0; i < plane; ++i) {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, slab + i * elt, elt);
+            run.bits.push_back(bits);
+            if (c.normed) {
+                run.got.push_back(bf16_to_f32(static_cast<std::uint16_t>(bits)));
+            } else {
+                float f = 0.0F;
+                std::memcpy(&f, &bits, 4);
+                run.got.push_back(f);
+            }
+        }
+        for (std::size_t i = plane * elt; i < cap_slab * elt; ++i) {
+            if (slab[i] != 0xff) {
+                std::cerr << label << ": out slab " << q << " gap was written\n";
+                ++run.failures;
+                break;
+            }
+        }
     }
     run.failures += d_out.verify_guards(label + " out");
     return run;
@@ -233,6 +260,29 @@ int run_call_invariance(const Case& base, std::uint32_t seed) {
     return failures;
 }
 
+int run_rejects() {
+    DeviceBuffer buf(1 << 20);
+    auto* base = static_cast<unsigned char*>(buf.p);
+    const Tensor last(base, DType::BF16, {2304, 1});
+    const Tensor queries(base + 8192, DType::FP32, {2304, 3});
+    const Tensor w(base + 65536, DType::BF16, {2304});
+    Tensor out(base + 131072, DType::BF16, {2304, 1, 3});
+    int failures             = 0;
+    const auto expect_reject = [&](std::span<const Tensor> weights, float eps, const char* what) {
+        try {
+            ops::block_attention_residual(Tensor(), last, Tensor(), queries, weights, eps, 1e-6F,
+                                          out, nullptr);
+        } catch (const std::invalid_argument&) { return; }
+        std::cerr << "block_attention_residual: " << what << " was accepted\n";
+        ++failures;
+    };
+    const Tensor two[2]   = {w, w};
+    const Tensor three[3] = {w, w, w};
+    expect_reject(two, 1e-6F, "two norm weights for three queries");
+    expect_reject(three, 0.0F, "eps = 0");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -259,6 +309,7 @@ int main() {
     failures += run_call_invariance({2304, 0, 4, 1, true, true, 0}, seed++);
     failures += run_call_invariance({2304, 0, 2, 3, false, true, 0}, seed++);
     failures += run_call_invariance({2304, 0, 1, 4, false, false, 0}, seed++);
+    failures += run_rejects();
     std::cout << (failures ? "FAIL" : "OK") << " block_attention_residual\n";
     return failures ? 1 : 0;
 }
