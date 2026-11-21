@@ -162,6 +162,10 @@ if(NINFER_BUILD_INKLING2_MINI)
     NEEDS_SOURCE_DIR
     LIBRARIES ninfer_inkling2_frontend ninfer_inkling_tool_call_parser)
   set_tests_properties(ninfer_inkling2_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_inkling2_decision_layout_real_test
+    SOURCES targets/inkling2/test_decision_layout_real.cpp
+    LIBRARIES ninfer_inkling2_frontend)
+  set_tests_properties(ninfer_inkling2_decision_layout_real_test PROPERTIES SKIP_RETURN_CODE 77)
   ninfer_add_test(ninfer_inkling_tool_call_parser_test
     SOURCES test_inkling_tool_call_parser.cpp
     LIBRARIES ninfer_inkling_tool_call_parser)

@@ -40,6 +40,8 @@ struct CapturedContinuation {
 };
 
 struct FamilyTypes {
+    using DecisionPrompt      = inkling2::DecisionPrompt;
+    using DecisionOutcome     = inkling2::DecisionOutcome;
     using PreparedPrompt      = inkling2::PreparedPrompt;
     using OutputSession       = inkling2::OutputSession;
     using PublishedOutput     = inkling2::PublishedOutput;
