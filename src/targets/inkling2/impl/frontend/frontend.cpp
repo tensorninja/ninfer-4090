@@ -13,6 +13,23 @@
 
 namespace ninfer::targets::inkling2 {
 
+namespace {
+
+runtime::decision::Delimiters decision_delimiters(const frontend_internal::Tokenizer& tokenizer) {
+    return runtime::decision::resolve_delimiters(
+        kDecisionDelimiterNames, [&](std::string_view name) {
+            const TokenId id = tokenizer.token_id(name);
+            if (!tokenizer.is_special(id) || id < 200011 || id > 200015 ||
+                kDecisionDelimiterNames[id - 200011] != name) {
+                throw std::invalid_argument("unexpected Inkling2 decision delimiter: " +
+                                            std::string(name));
+            }
+            return id;
+        });
+}
+
+} // namespace
+
 class Frontend::Impl {
 public:
     Impl(const FrontendResources& resources,
@@ -20,11 +37,12 @@ public:
          StartupFeatures features_in)
         : tokenizer(std::move(tokenizer_in)),
           chat(frontend_internal::ChatTemplate::resolve(resources.chat_template_jinja, tokenizer)),
-          features(features_in) {}
+          features(features_in), delimiters(decision_delimiters(*tokenizer)) {}
 
     std::shared_ptr<const frontend_internal::Tokenizer> tokenizer;
     frontend_internal::ChatTemplate chat;
     StartupFeatures features;
+    runtime::decision::Delimiters delimiters;
 };
 
 namespace {
@@ -99,6 +117,28 @@ std::vector<frontend_internal::ChatMessage> chat_messages(const std::vector<Chat
     return out;
 }
 
+std::uint32_t prepare_image(std::span<const std::uint8_t> bytes, std::uint32_t& remaining,
+                            PreparedPrompt* prompt) {
+    auto image = media::decode::decode_image(
+        bytes, {.image_alpha = media::decode::AlphaBackground::Checkerboard8});
+    const auto cells = (1ULL + (image.width - 1) / 40) * (1ULL + (image.height - 1) / 40);
+    if (cells > remaining) {
+        throw media::decode::Error(media::decode::ErrorKind::BudgetExceeded,
+                                   "images exceed the Inkling2 Vision token budget");
+    }
+    remaining -= static_cast<std::uint32_t>(cells);
+    if (prompt) {
+        artifact::Sha256 hash;
+        const std::array<std::uint32_t, 2> dimensions{static_cast<std::uint32_t>(image.width),
+                                                      static_cast<std::uint32_t>(image.height)};
+        hash.update(std::as_bytes(std::span(dimensions)));
+        hash.update(std::as_bytes(std::span(image.rgb)));
+        prompt->media.push_back({0, hash.finish()});
+        prompt->images.push_back(preprocess_rgb(image.rgb, image.width, image.height));
+    }
+    return static_cast<std::uint32_t>(cells);
+}
+
 frontend_internal::RenderedChat render(const Frontend::Impl& impl, const PromptInput& input,
                                        PreparedPrompt* prompt) {
     if (input.messages.empty()) { throw std::invalid_argument("prompt has no messages"); }
@@ -117,35 +157,56 @@ frontend_internal::RenderedChat render(const Frontend::Impl& impl, const PromptI
             if (part.media.kind != MediaKind::Image) {
                 throw std::invalid_argument("Inkling2 supports still images only");
             }
-            media::decode::Image image;
             try {
-                image = media::decode::decode_image(
-                    part.media.bytes,
-                    {.image_alpha = media::decode::AlphaBackground::Checkerboard8});
+                counts.push_back(prepare_image(part.media.bytes, remaining, prompt));
             } catch (const media::decode::Error& error) {
                 throw RequestError(RequestErrorKind::MediaBudgetExceeded, error.what());
-            }
-            const auto cells = (1ULL + (image.width - 1) / 40) * (1ULL + (image.height - 1) / 40);
-            if (cells > remaining) {
-                throw RequestError(RequestErrorKind::MediaBudgetExceeded,
-                                   "images exceed the Inkling2 Vision token budget");
-            }
-            counts.push_back(static_cast<std::uint32_t>(cells));
-            remaining -= counts.back();
-            if (prompt) {
-                artifact::Sha256 hash;
-                const std::array<std::uint32_t, 2> dimensions{
-                    static_cast<std::uint32_t>(image.width),
-                    static_cast<std::uint32_t>(image.height)};
-                hash.update(std::as_bytes(std::span(dimensions)));
-                hash.update(std::as_bytes(std::span(image.rgb)));
-                prompt->media.push_back({0, hash.finish()});
-                prompt->images.push_back(preprocess_rgb(image.rgb, image.width, image.height));
             }
         }
     }
     return impl.chat.render(chat_messages(input.messages, input.options.preserve_thinking), options,
                             counts);
+}
+
+artifact::Sha256Digest decision_state_digest(const PreparedPrompt& state,
+                                             const runtime::decision::Delimiters& delimiters) {
+    artifact::Sha256 hash;
+    constexpr std::string_view domain = "inkling2.decision-state.rgb8.checker8.cell40.v1";
+    hash.update(std::as_bytes(std::span(domain)));
+    const std::array roles{delimiters.state, delimiters.question, delimiters.option_open,
+                           delimiters.option_close, delimiters.decide};
+    hash.update(std::as_bytes(std::span(roles)));
+    const std::array counts{static_cast<std::uint32_t>(state.token_ids.size()),
+                            static_cast<std::uint32_t>(state.media.size())};
+    hash.update(std::as_bytes(std::span(counts)));
+    hash.update(std::as_bytes(std::span(state.token_ids)));
+    for (const ImageIdentity& image : state.media) {
+        hash.update(std::as_bytes(std::span(&image.first_pad, 1)));
+        hash.update(std::as_bytes(std::span(image.digest)));
+    }
+    return hash.finish();
+}
+
+void append_decision_image(const DecisionPart& part, const frontend_internal::Tokenizer& tokenizer,
+                           std::uint32_t& remaining, PreparedPrompt& state) {
+    const auto index = state.media.size();
+    if (part.image.kind != MediaKind::Image || part.image.media_type.starts_with("video/")) {
+        throw DecisionMediaError(index, DecisionMediaErrorKind::InvalidMedia,
+                                 "decision state supports images, not video");
+    }
+    std::uint32_t cells;
+    try {
+        cells = prepare_image(part.image.bytes, remaining, &state);
+    } catch (const media::decode::Error& error) {
+        throw DecisionMediaError(index, DecisionMediaErrorKind::BudgetExceeded, error.what());
+    } catch (const std::invalid_argument& error) {
+        throw DecisionMediaError(index, DecisionMediaErrorKind::InvalidMedia, error.what());
+    } catch (const std::runtime_error& error) {
+        throw DecisionMediaError(index, DecisionMediaErrorKind::InvalidMedia, error.what());
+    }
+    state.token_ids.push_back(tokenizer.token_id("<|content_image|>"));
+    state.media.back().first_pad = static_cast<std::uint32_t>(state.token_ids.size());
+    state.token_ids.insert(state.token_ids.end(), cells, tokenizer.token_id("<|unused_200054|>"));
 }
 
 } // namespace
@@ -177,6 +238,59 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
 
 std::uint32_t Frontend::count_tokens(PromptInput input) const {
     return static_cast<std::uint32_t>(render(*impl_, input, nullptr).token_ids.size());
+}
+
+DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
+    const auto start  = Clock::now();
+    const auto images = std::ranges::count_if(
+        input.state, [](const DecisionPart& part) { return part.kind == DecisionPartKind::Image; });
+    if (images && !impl_->features.vision) {
+        throw RequestError(RequestErrorKind::Unavailable, "Vision is disabled for this Engine");
+    }
+    if (images > 128) {
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                           "decision state exceeds 128 images");
+    }
+    const auto& tokenizer = *impl_->tokenizer;
+    DecisionPrompt prompt;
+    auto& state = prompt.state;
+    state.token_ids.push_back(impl_->delimiters.state);
+    std::uint32_t remaining = impl_->features.vision_max_tokens;
+    std::string text;
+    const auto flush_text = [&] {
+        tokenizer.encode_into(runtime::decision::escape_decision_text(text),
+                              frontend_internal::AddedTokens::Literal, state.token_ids);
+        text.clear();
+    };
+    for (const DecisionPart& part : input.state) {
+        if (part.kind == DecisionPartKind::Text) {
+            text += part.text;
+        } else {
+            flush_text();
+            append_decision_image(part, tokenizer, remaining, state);
+        }
+    }
+    flush_text();
+    if (state.token_ids.size() > runtime::decision::kMaxStateTokens) {
+        if (images || input.overflow == DecisionStateOverflow::Reject) {
+            throw DecisionInputError("state too long: " + std::to_string(state.token_ids.size()) +
+                                     " tokens (state limit " +
+                                     std::to_string(runtime::decision::kMaxStateTokens) + ")");
+        }
+        state.token_ids.resize(runtime::decision::kMaxStateTokens);
+        prompt.summary.state_truncated = true;
+    }
+    prompt.summary.images        = static_cast<std::uint32_t>(images);
+    prompt.summary.vision_tokens = impl_->features.vision_max_tokens - remaining;
+    runtime::decision::layout_decision_branches(
+        [&](std::string_view run) {
+            return tokenizer.encode(run, frontend_internal::AddedTokens::Literal);
+        },
+        impl_->delimiters, input, state.token_ids.size(), prompt);
+    state.preprocessing_digest = decision_state_digest(state, impl_->delimiters);
+    prompt.prepare_seconds     = std::chrono::duration<double>(Clock::now() - start).count();
+    state.prepare_seconds_     = prompt.prepare_seconds;
+    return prompt;
 }
 
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,

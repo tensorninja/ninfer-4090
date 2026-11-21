@@ -408,13 +408,14 @@ if(NINFER_BUILD_APPS OR BUILD_TESTING)
   endif()
 endif()
 
+add_library(ninfer_runtime_decision STATIC runtime/decision/decision.cpp runtime/decision/plan.cpp)
+ninfer_internal_includes(ninfer_runtime_decision)
+
 # One cold closed registry plus the opaque public product Engine. Family and exact-target
 # directories contribute their sources directly to this single compile owner below.
 add_library(ninfer_engine STATIC
   targets/registry.cpp
   runtime/contract/sampling.cpp
-  runtime/decision/decision.cpp
-  runtime/decision/plan.cpp
   runtime/engine/engine.cpp
   runtime/lora/bank.cpp
   runtime/lora/slot_residency.cpp)
@@ -442,6 +443,7 @@ endif()
 
 target_link_libraries(ninfer_engine
   PRIVATE
+    ninfer_runtime_decision
     ninfer_artifact
     ninfer_continuation_cache
     ninfer_core
