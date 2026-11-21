@@ -40,6 +40,9 @@ prefill rate that NInfer streams while it reads the prompt.
   [Decisions](#decisions-openai-and-typesafe-system-one)
 - **Two adapters to start with.** `caveman-1` (a chat style adapter) and `decision-1` (a decision
   adapter) are published on Hugging Face. [Get the adapters](#get-caveman-1-and-decision-1)
+- **Inkling 2 Mini as an optional second model.** A separate build runs Inkling 2 Mini with its
+  native 4-bit experts, images, and DSpark drafting, at 131 tok/s decode and 191 tok/s with
+  DSpark. [Inkling 2 Mini](#inkling-2-mini)
 
 ## Quick start
 
@@ -342,7 +345,7 @@ On the published decision-v7 locked test, 1,200 knowable questions scored once, 
 reaches 0.856 accuracy with Brier 0.190 and ECE 0.020. Kev-27B, the reference model trained on a
 superset of that data with every linear layer adapted, publishes 0.870 on the same split. `score`
 questions are the weakest type (0.596 accuracy, against 0.913 for `choice` and 0.929 for `noul`).
-Training belongs to the separate `llm-datasets` repository.
+Training belongs to the separate training pipeline.
 
 ## Decisions: OpenAI and TypeSafe System One
 
@@ -673,6 +676,62 @@ Qwen3.6-35B-A3B package.
 
 The dashboard is a separate web build. Run `bun install` and `bun run build` in `apps/web`, then
 add `--web-dir apps/web/dist` to the server command.
+
+## Inkling 2 Mini
+
+An optional build adds Inkling 2 Mini, a looped mixture-of-experts model. Its 24 stored layers
+make 48 layer visits per token, and every layer routes to 8 of 128 experts. NInfer runs the
+checkpoint's own expert formats: 4-bit NVFP4 weights and activations in layers 0 to 19 and 8-bit
+MXFP8 in layers 20 to 23, on the 4090's INT8 and FP16 tensor cores. It supports text, images with
+`--vision` (no video), DSpark speculative decoding, prefix reuse, the tiered continuation cache,
+and OpenAI and Anthropic serving with tool calls and reasoning effort. It has no LoRA adapters,
+decisions, or MTP.
+
+Measured on an RTX 4090 at its 480 W limit with `rk4v4` KV and CUDA Graphs on
+([details](docs/performance.md#inkling2_mini)):
+
+| Workload | Result |
+|---|---:|
+| Prefill, 4,096 / 32,768 / 131,072 tokens | 4,496 / 3,631 / 2,107 tok/s |
+| Decode, 4K context, no drafter | **130.7 tok/s** (257 tok/s for 3 streams together) |
+| Decode, 128K context, no drafter | 108.2 tok/s |
+| Decode, code, greedy, DSpark with 3 draft tokens | **190.9 tok/s** (336 tok/s for 3 streams) |
+| Longest context, one request | 262,144 tokens with Vision, 190,208 with Vision and DSpark |
+
+Convert the checkpoint once. The converter copies the native weights unchanged and needs Python
+with `torch` and `safetensors`:
+
+```bash
+hf download thinkingmachines/Inkling-2-Mini \
+  --revision ed40e7da625f594fc9c4990f5f66be24873c22d7 --local-dir models/Inkling-2-Mini
+python3 -m tools.convert.inkling2_mini.convert --model models/Inkling-2-Mini \
+  --out models/inkling2_mini.ninfer
+```
+
+The artifact is about 18.8 GiB. Build into a separate directory with the package switched on:
+
+```bash
+make build BUILD_DIR=build-inkling BUILD_TESTING=OFF BUILD_QWEN3_8_27B=OFF \
+  EXTRA_CMAKE_ARGS=-DNINFER_BUILD_INKLING2_MINI=ON
+```
+
+Drop `BUILD_QWEN3_8_27B=OFF` to build both models into one binary. Then run the CLI or the server.
+The server advertises the model as `inkling-2-mini`:
+
+```bash
+./build-inkling/apps/ninfer models/inkling2_mini.ninfer --vision \
+  --messages examples/cli/messages/image_chart.json \
+  --max-context 16384 --max-new 512 --spec dspark --draft-tokens 3
+
+./build-inkling/apps/ninfer-serve models/inkling2_mini.ninfer \
+  --max-context 131072 --kv-dtype rk4v4 --vision --spec dspark --draft-tokens 3
+```
+
+`--draft-tokens` takes 1 to 7. Three is fastest at one and three concurrent requests, because a
+wider verify reads more experts. Greedy output is the same with and without DSpark. The context
+limit is 262,144 tokens even though the checkpoint advertises 1,048,576, because the attention
+kernel stops there. The [model reference](docs/maintainer/inkling-2-mini-model.md) describes the
+mathematics, the runtime, and how the port was checked against an FP32 reference.
 
 ## Dashboard and playground
 

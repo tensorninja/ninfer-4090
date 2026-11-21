@@ -105,22 +105,33 @@ intermediate artifacts are excluded unless requested or themselves the deliverab
 ## Current product contract
 
 NInfer is a from-scratch C++/CUDA inference engine for maximum single-GPU inference performance on
-a small set of explicitly registered checkpoint artifacts. The registered identities are
-`qwen3.8-27b/groupwise-int`, `qwen3.8-27b/nvfp4`, and
-`qwen3.6-35b-a3b/groupwise-int`. This fork is compiled for `sm_89` and tuned and measured on
-NVIDIA GeForce RTX 4090; `CMakeLists.txt` rejects any other `CMAKE_CUDA_ARCHITECTURES`. The
-`nvfp4` identity remains registered and its artifact contracts remain authoritative, but NVFP4 A4
-execution requires Blackwell FP4 tensor cores and throws on this target
-(`src/ops/nvfp4_sm86_stubs.cpp`); treat it as a contract to keep coherent, not an executable route
-to measure here. The executable identities run Text, image/video Vision, MTP, prefix reuse,
-tiered continuation reuse, CLI, OpenAI/Anthropic serving, and measurement through the same public
-`.ninfer` Engine route; the 35B-A3B target additionally supports text-only DFlash.
+a small set of explicitly registered checkpoint artifacts from two model families. The Qwen3.8
+family registers `qwen3.8-27b/groupwise-int`, `qwen3.8-27b/nvfp4`, and
+`qwen3.6-35b-a3b/groupwise-int`; the Inkling2 family registers `inkling-2-mini/native`. This fork
+is compiled for `sm_89` and tuned and measured on NVIDIA GeForce RTX 4090; `CMakeLists.txt`
+rejects any other `CMAKE_CUDA_ARCHITECTURES`. The Qwen `nvfp4` identity remains registered and its
+artifact contracts remain authoritative, but its NVFP4 A4 execution requires Blackwell FP4 tensor
+cores and throws on this target (`src/ops/nvfp4_sm86_stubs.cpp`); treat it as a contract to keep
+coherent, not an executable route to measure here. The executable Qwen identities run Text,
+image/video Vision, MTP, prefix reuse, tiered continuation reuse, CLI, OpenAI/Anthropic serving,
+and measurement through the same public `.ninfer` Engine route; the 35B-A3B target additionally
+supports text-only DFlash.
+
+The Inkling 2 Mini target runs Text, image Vision behind `--vision` (no video), DSpark speculative
+decoding (`--spec dspark`, `K` in 1..7, 3 recommended), prefix reuse, tiered L1/L2/L3 continuation
+reuse, CLI, OpenAI/Anthropic serving with Inkling's own tool-call and reasoning formats, and
+measurement through the same public Engine route. It executes the checkpoint's native expert
+numerics on `sm_89` INT8 and FP16 tensor-core MMA: W4A4 NVFP4 experts in layers 0-19 and W8A8
+MXFP8 experts in layers 20-23, with the A4 activation recipe pinned to vLLM PR 69028 at
+`fc144315`. Its global-visit KV is qualified and measured with BF16 and `rk4v4`. Its context limit
+is 262,144 positions, set by the relative-attention Op's visible-key envelope, although the
+checkpoint advertises 1,048,576. LoRA adapters, decisions, MTP, and DFlash are outside its product.
 
 The 27B target additionally serves externally trained LoRA adapters, discovered at startup from a
 `--lora-dir` directory and selected per request by name. The pool is unbounded and costs no device
 memory; a startup-fixed `--lora-slots` device slabs are resident and are LRU-swapped at admission.
 Adapters are normalized to the union of the pool's sites at its highest rank. Adapter training,
-target profiles, corpora and training reports belong to the separate `llm-datasets` repository.
+target profiles, corpora and training reports belong to the separate training pipeline.
 Merging into base weights, rescanning the directory after startup, and adapters for
 `qwen3.6-35b-a3b` are outside the current product.
 
@@ -145,12 +156,13 @@ state alone) whose readouts feed the pointer head; it never samples, decodes or 
 computed only for uncached state images, not once per question. Text decisions
 are qualified to kev's per-question serving tolerance on BF16 KV; the other codecs serve them with
 the measured deviation `docs/serving.md` publishes, and nothing enforces a codec. Decision
-training, its corpus and the engine-agnostic System One probe belong to `llm-datasets`; kev's
+training, its corpus and the engine-agnostic System One probe belong to the training pipeline; kev's
 `/permute` and `/separate` endpoints and decisions on `qwen3.6-35b-a3b` are outside the product.
 
 KV storage is selected at startup from BF16, INT8, and the Hadamard-rotated codecs (`rk8v4`,
 `rk4v4`, and `rk2v4-e8` with E8-root keys); every packed 4-bit plane uses one midrise codec.
-`rk4v4` is the shipping default and serves the model's full native 262,144-token context on 24 GB.
+`rk4v4` is the shipping default and serves Qwen3.8-27B's full native 262,144-token context on
+24 GB.
 
 The current workload is one GPU and one resident model instance with a startup-fixed one to eight
 active requests. The Engine forms one compact decode batch at every round boundary and uses bounded
@@ -169,11 +181,22 @@ separately owns its registered artifact identities and bindings, immutable model
 dimensions/storage facts, three closed execution-leaf families, graph frontier data, and Program
 instance bytes. No mutable state or device allocation is shared between Programs, neither package
 is defined as a delta from the other, and there is no runtime family selection or target-dependent
-branch inside family scheduling. All artifacts embed the same six frontend resources, and a
+branch inside family scheduling. All Qwen artifacts embed the same six frontend resources, and a
 prepared prompt carries no exact-target tag.
 
-The normal build enables Qwen3.8-27B and disables Qwen3.6-35B-A3B. Explicit CMake package options
-compose either package or both into the closed registry; a build with no package is invalid.
+The Inkling 2 Mini package is the one compile-time Variant of the identity-free Inkling2 family
+runtime, split the same way: the family owns the frontend, media preprocessing, the 48-visit
+schedule, `SequencePlan`/`RequestPlan`/`Program<Variant>`, the Text, Vision and DSpark schedules,
+lane state transactions, the continuation image, workspace composition, and CUDA Graph
+capture/replay; the package owns its identity, binder, dimensions, model view, and three leaf
+families. The two families share no type or mutable state; code both need lives in `src/core` or
+`src/runtime`. The executor reads family types from each Package's aliases and compiles its
+decision and LoRA paths only for packages that declare `supports_decisions` or `supports_lora`.
+
+The normal build enables Qwen3.8-27B and disables Qwen3.6-35B-A3B and Inkling 2 Mini
+(`NINFER_BUILD_INKLING2_MINI`, default OFF). Explicit CMake package options compose any non-empty
+subset of the three packages into the closed registry; a build with no package is invalid. A
+family's sources compile only when one of its packages is enabled.
 
 ## Engineering priorities
 
@@ -196,7 +219,7 @@ routing map, not a mandatory reading list:
 
 - `README.md`, `Makefile`, and executable `--help`: delivered capabilities and exact commands;
 - `docs/README.md`: public documentation map;
-- `docs/cli.md`: CLI input, output, sampling, MTP, and runtime options;
+- `docs/cli.md`: CLI input, output, sampling, MTP/DFlash/DSpark, and runtime options;
 - `docs/serving.md`: OpenAI generation/Decisions, Anthropic and TypeSafe HTTP behavior,
   prefix-reuse paths, and slot endpoints;
 - `docs/continuation-cache.md`: L1/L2/L3 tier semantics, session routing, stable-prefix aliases,
@@ -215,6 +238,12 @@ routing map, not a mandatory reading list:
   `qwen3.6-35b-a3b-artifact.md`: exact target inventories, conversion, and binding;
 - `docs/maintainer/qwen3.8-27b-model.md` and `qwen3.6-35b-a3b-model.md`: exact model mathematics,
   dimensions, and state semantics;
+- `docs/maintainer/inkling-2-mini-artifact.md`: the Inkling 2 Mini inventory, conversion, and
+  binding;
+- `docs/maintainer/inkling-2-mini-model.md`: Inkling 2 Mini mathematics, dimensions, state,
+  DSpark and Vision semantics, the family runtime's realization, and Program qualification;
+- `tools/reference/inkling2_mini`: the independent FP32 Inkling numerics oracle, including its
+  DSpark and Vision modules;
 - `docs/maintainer/op-development.md`: Op admission, contracts, implementation ownership,
   qualification, and performance evidence rules;
 - `docs/maintainer/linear-benchmark.md` and `replayssm-gdn.md`: registered linear suites, the
@@ -241,13 +270,17 @@ them, but must update the corresponding active authorities and affected implemen
   in-tree applications and owning host values. NInfer does not currently install or export a C++
   SDK. `include/ninfer/ops/` contains repository-internal semantic Op contracts.
 - `src/core` owns device primitives, tensors/views, checked layouts, arenas, graph RAII, physical
-  KV-cache containers, and raw transfer mechanisms.
+  KV-cache containers (paged pools and the cyclic rings Inkling's sliding visits use), raw transfer
+  mechanisms, and the `l2_prefetch` cache hint.
 - `src/artifact` owns generic `.ninfer` framing, descriptors, binding primitives, and
   materialization, including complete-artifact SHA-256 identity and its validated local
   fingerprint sidecars. It has no checkpoint execution semantics.
 - `src/ops` owns every semantically closed Op implementation, including fused, fixed-shape, and
   device-specialized paths. Op ownership follows the mathematical or state-transition contract,
-  not its first model caller or demonstrated cross-target reuse.
+  not its first model caller or demonstrated cross-target reuse. The Inkling Ops (relative
+  attention, short convolutions, block attention residuals, loop message blend, block-scaled
+  experts with their activation codecs, embedding RMSNorm, softcap, the DSpark tap mix and
+  Markov-head readout, and the Vision spatial-grid Ops) live there like every other Op.
 - `src/targets/qwen3_8` owns only the Qwen3.8-family invariants shared by the 27B and 35B-A3B
   targets: tokenizer/template and output semantics, media preprocessing and MRoPE prompt
   construction, owning prepared-prompt/output-session types, semantic weight-view schemas, passive
@@ -255,21 +288,27 @@ them, but must update the corresponding active authorities and affected implemen
   planning/Program/Text/Vision/speculative/decision/state/workspace/CUDA-Graph algorithms. It has
   no target identity, registry entry, artifact binder, target leaf implementation, or storage for a
   live Program instance.
+- `src/targets/inkling2` owns the identity-free Inkling2 family: tokenizer, template and output
+  semantics; image preprocessing and placeholder expansion; the 48-visit schedule; the runtime
+  Program with its Text, Vision and DSpark schedules, lane state, workspace and CUDA Graphs; and
+  the continuation image codec. Like `qwen3_8`, it has no identity, binder, or leaf implementation.
 - `src/targets/<package>` owns its registered checkpoint identities, storage profiles, binder,
   `LoadedModel`, configuration, populated family model-view values and private leaf payloads,
-  diagnostics, graph frontier values, and exactly three execution-leaf families: attention
-  projection, GDN projection/control, and post-mixer. It aliases and instantiates the family
-  runtime types; it does not own a copied Program, Text/Vision/speculative schedule, workspace
-  composition, state transaction, or graph-capture algorithm. Leaf Ops remain implemented under
-  `src/ops`.
+  diagnostics, graph frontier values, and exactly three execution-leaf families. The Qwen packages'
+  leaves are attention projection, GDN projection/control, and post-mixer. `inkling2_mini`'s are
+  attention projection (including the byte ranges its decode schedule prefetches into L2), loop
+  controller, and post-mixer (router plus block-scaled experts). A package aliases and
+  instantiates the family runtime types; it does not own a copied Program, Text/Vision/speculative
+  schedule, workspace composition, state transaction, or graph-capture algorithm. Leaf Ops remain
+  implemented under `src/ops`.
 - `src/runtime` owns common contracts, generated-token transaction/publication policy, and the
   public Engine PIMPL. It does not own model mathematics or target state.
 - `src/runtime/cache` owns the target-independent continuation tiers: L2 host images, session and
   stable-prefix aliases, bounded session history, L3 content-addressed persistence, and lazy
   descriptor resolution. Candidate selection, retained-lane (L1) policy, publication workers, and
   rollback handling belong to `src/runtime/engine`. The serialization, compatibility, preflight,
-  and import/export of actual Qwen continuation state belong to `src/targets/qwen3_8`; the cache
-  moves opaque images and never interprets model state.
+  and import/export of actual continuation state belong to the family (`src/targets/qwen3_8` or
+  `src/targets/inkling2`); the cache moves opaque images and never interprets model state.
 - `src/media/decode` consumes already-owned bytes. URL/path/data acquisition belongs to
   `src/product/media_acquire`, CLI, or serving and is not linked into a target.
 - `src/product/prompt_input` owns the shared product-side JSON/message-to-owning-input adapter.
@@ -288,7 +327,9 @@ them, but must update the corresponding active authorities and affected implemen
 - `src/serve` owns protocol translation and transport. CLI, server, and benchmark call only the
   public Engine for inference.
 - `tools/convert/<target>`, `tools/reference/<target>`, and `tools/parity/<target>` remain
-  target-private conversion, correctness, and diagnostic implementations.
+  target-private conversion, correctness, and diagnostic implementations. For Inkling these are
+  `tools/convert/inkling2_mini`, the FP32 oracle `tools/reference/inkling2_mini`, and the
+  corpus and Vision comparisons in `tools/parity/inkling2_mini`.
 
 ## Compatibility and document lifecycle
 
@@ -347,13 +388,15 @@ kev's serving tolerance against the BF16 evaluation path, and group-64 activatio
 alone exceeds it.
 
 Prefix reuse and continuation restore reproduce the input semantics of full prefill, not its
-arithmetic. They decompose a prompt into different prefill calls, so the FP32 GDN recurrence
-accumulates over different chunk boundaries. Do not write a test or a claim that asserts
-token-for-token equality between a restored path and a cold prefill; assert the observable contract
-instead. A cold prefill remains bit-reproducible across runs.
+arithmetic. They decompose a prompt into different prefill calls, so Qwen's FP32 GDN recurrence
+accumulates over different chunk boundaries, and Inkling's chunk boundaries move BF16 roundings,
+router choices and NVFP4 scales that its 48 visits amplify. Do not write a test or a claim that
+asserts token-for-token equality between a restored path and a cold prefill; assert the observable
+contract instead. A cold prefill remains bit-reproducible across runs.
 
 Where relevant to the changed behavior, account for numeric-format decode, BF16 fusion order, FP32
-GDN state, BF16/INT8/lattice-codec KV, the A8 activation boundary, MTP accept/commit state,
+GDN state, BF16/INT8/lattice-codec KV, the A8 activation boundary, Inkling's NVFP4/MXFP8
+activation codecs, sliding rings and conv slots, MTP/DSpark accept/commit state,
 continuation-image identity and serialization, arena lifetime, and CUDA Graph address stability.
 This is a risk map, not a checklist for every numerical task.
 
@@ -414,6 +457,7 @@ These are conventional project resources, not a checklist of resources every tas
 | BF16 source checkpoint | explicit local checkpoint directory |
 | product artifact | `models/qwen3_8_27b.ninfer` |
 | conversion report | `models/qwen3_8_27b.ninfer.conversion.json` |
+| Inkling artifact and checkpoint | `NINFER_INKLING2_MINI_WEIGHTS`, `NINFER_INKLING2_CHECKPOINT` |
 | normal build | `build-sm89/`, configured through `make configure` |
 | prefill measurement driver | `scripts/prefill_probe.py` |
 | profiler output | `profiles/ncu/`, `profiles/nsys/`, `profiles/bench/` |

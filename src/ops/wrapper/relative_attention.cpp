@@ -20,7 +20,7 @@ void shape(const Tensor& t, DType type, int x, int y = 1, int z = 1, int w = 1) 
 }
 
 void domain(int w, int b) {
-    check(b >= 1 && b <= 8 && w >= 1 && w <= (b == 1 ? 262144 : 8),
+    check(b >= 1 && b <= 8 && w >= 1 && w <= (b == 1 ? kRelativeAttentionMaxContext : 8),
           "unsupported width or batch size");
 }
 
@@ -93,7 +93,7 @@ RelativeParams params(const RelativeAttentionBatch& batch, const RelativeAttenti
 
 detail::RelativePlan plan(bool sliding, int visible, int w, int b) {
     domain(w, b);
-    check(visible >= 1 && visible <= 262144, "invalid visible-key envelope");
+    check(visible >= 1 && visible <= kRelativeAttentionMaxContext, "invalid visible-key envelope");
     // A group spans at most 1024+19 sliding keys and may straddle two partial splits.
     const int splits =
         std::min(1 + detail::relative_split(visible - 1, sliding), sliding ? 34 : INT32_MAX);

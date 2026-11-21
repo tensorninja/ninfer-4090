@@ -8,12 +8,12 @@ run the CLI or HTTP server.
 | Document | Purpose |
 |---|---|
 | [RTX 3090 Linux build](rtx-3090-linux.md) | Docker and native Ubuntu builds for the `sm_86` applications |
-| [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, MTP, and common runtime options |
+| [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, MTP, DFlash and DSpark, and common runtime options |
 | [HTTP serving](serving.md) | OpenAI Responses/Chat Completions and text/image Decisions, TypeSafe System One, Anthropic Messages, state, streaming, token counting, authentication, and tool calls |
 | [Dashboard](dashboard.md) | optional web UI over `/telemetry` and `/events`: throughput, queueing, cache, GPU, VRAM, and JSONL replay |
 | [Tiered continuation cache](continuation-cache.md) | implemented L1/L2/L3 semantics, OpenCode session routing, stable-prefix sharing, persistence, sizing, metrics, and current limitations |
 | [Turn checkpoint ring](turn-checkpoint-ring.md) | `--turn-checkpoints` sizing, mid-history reuse, slot listing, snapshot persistence, and eviction |
-| [Performance](performance.md) | RTX 5090 single-request and concurrent-decode results, MTP/DFlash measurements, and reproduction commands |
+| [Performance](performance.md) | RTX 5090 single-request and concurrent-decode results, MTP/DFlash measurements, RTX 4090 prefill and Inkling 2 Mini results, and reproduction commands |
 | [CLI examples](../examples/cli/) | committed text, multimodal, thinking, long-decode, and long-context inputs |
 
 The executable `--help` output is the source for command-line option spelling and defaults. The
@@ -27,6 +27,9 @@ semantics, including zero values.
 | Qwen3.8-27B | `nvfp4` | [Hugging Face](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) | [model card](../model-cards/Qwen3.8-27B-nvfp4-NInfer/README.md) |
 | Qwen3.8-27B | `groupwise-int` | [Hugging Face](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer) | [model card](../model-cards/Qwen3.8-27B-NInfer/README.md) |
 | Qwen3.6-35B-A3B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) | [model card](../model-cards/Qwen3.6-35B-A3B-NInfer/README.md) |
+
+Inkling 2 Mini (`native`) has no published artifact. Convert it from the checkpoint as the
+[project README](../README.md#inkling-2-mini) describes.
 
 ## Repository-local guides
 
@@ -64,7 +67,8 @@ Artifact and model references:
 - [Qwen3.8-27B artifact contracts, including NVFP4](maintainer/qwen3.8-27b-artifact.md)
 - [Qwen3.6-35B-A3B model semantics](maintainer/qwen3.6-35b-a3b-model.md)
 - [Qwen3.6-35B-A3B artifact contracts](maintainer/qwen3.6-35b-a3b-artifact.md)
-- [Inkling 2 Mini model semantics](maintainer/inkling-2-mini-model.md)
+- [Inkling 2 Mini model semantics, runtime realization, and qualification](maintainer/inkling-2-mini-model.md)
+- [Inkling 2 Mini artifact contract](maintainer/inkling-2-mini-artifact.md)
 
 Work record:
 

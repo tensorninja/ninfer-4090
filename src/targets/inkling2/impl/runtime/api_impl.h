@@ -34,6 +34,12 @@ template <class Variant>
                                     " exceeds the model's native context " +
                                     std::to_string(native));
     }
+    constexpr auto executable = static_cast<std::uint32_t>(ops::kRelativeAttentionMaxContext);
+    if (options.max_context > executable) {
+        throw std::invalid_argument("Inkling2 max_context " + std::to_string(options.max_context) +
+                                    " exceeds the relative-attention context limit " +
+                                    std::to_string(executable));
+    }
     return PlanInputs{
         .capacity        = options.max_context,
         .max_concurrency = options.max_concurrency,
