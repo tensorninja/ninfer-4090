@@ -49,14 +49,36 @@ namespace ninfer::ops {
  *   exponential implementation are private; one fixed per-token evaluation makes a token's output
  *   bits independent of T and of its column.
  *
+ * Grouped form:
+ *   One call evaluates 1 to kBlockAttentionResidualMaxReads independent reads, each with its own
+ *   blocks, last, addend, queries, norm_weights and out, and the shared D, T, eps and norm_eps.
+ *   Every read is exactly the single read above: its output bits do not depend on the other reads
+ *   of the call. The decode loop uses it to issue the attention and message reads of a controlled
+ *   visit together.
+ *
  * Effects:
- *   Writes the Q [D,T] slabs of out (nothing between them). Inputs are read-only and may alias
- *   each other (last may be a slab of the same stack buffer as blocks); out must not overlap any
- *   input.
+ *   Writes the Q [D,T] slabs of every read's out (nothing between them). Inputs are read-only and
+ *   may alias each other within and across reads (last may be a slab of the same stack buffer as
+ *   blocks); an out must not overlap any input or another read's out.
  *
  * Workspace: none.
- * Execution: one launch on `stream`; capturable.
+ * Execution: one launch on `stream` for the whole group; capturable.
  */
+inline constexpr int kBlockAttentionResidualMaxReads = 3;
+
+struct BlockAttentionResidualRead {
+    Tensor blocks;                        // [D,T,N], or empty for N = 0
+    Tensor last;                          // [D,T]
+    Tensor addend;                        // [D,T], or empty
+    Tensor queries;                       // [D,Q]
+    std::span<const Tensor> norm_weights; // empty or Q tensors [D]
+    Tensor out;                           // [D,T,Q]
+};
+
+void block_attention_residual(std::span<const BlockAttentionResidualRead> reads, float eps,
+                              float norm_eps, cudaStream_t stream);
+
+// One read.
 void block_attention_residual(const Tensor& blocks, const Tensor& last, const Tensor& addend,
                               const Tensor& queries, std::span<const Tensor> norm_weights,
                               float eps, float norm_eps, Tensor& out, cudaStream_t stream);

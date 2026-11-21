@@ -35,7 +35,7 @@ bool overlap(const Tensor& a, const Tensor& b) {
 } // namespace
 
 void loop_message_blend(std::span<const LoopMessageBlendStream> streams, float pair_eps,
-                        float norm_eps, cudaStream_t stream) {
+                        float norm_eps, Tensor& sync, cudaStream_t stream) {
     constexpr std::int32_t R = 64;
     const std::size_t S      = streams.size();
     if (S < 1 || S > static_cast<std::size_t>(kLoopMessageBlendMaxStreams)) {
@@ -72,7 +72,14 @@ void loop_message_blend(std::span<const LoopMessageBlendStream> streams, float p
         }
     }
     if (!(pair_eps >= 0.0F) || !(norm_eps >= 0.0F)) { fail("eps values must be non-negative"); }
-    detail::loop_message_blend_launch(streams, pair_eps, norm_eps, stream);
+    require(sync, DType::I32, kLoopMessageBlendSyncInts, 1, 4, "sync");
+    for (const LoopMessageBlendStream& s : streams) {
+        for (const Tensor* other :
+             {&s.dest, &s.message, &s.down, &s.gain, &s.forget, &s.norm_weight, &s.out}) {
+            if (overlap(sync, *other)) { fail("sync must not overlap another tensor of the call"); }
+        }
+    }
+    detail::loop_message_blend_launch(streams, pair_eps, norm_eps, sync, stream);
 }
 
 } // namespace ninfer::ops

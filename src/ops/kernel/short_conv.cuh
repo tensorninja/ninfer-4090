@@ -19,24 +19,31 @@ namespace ninfer::ops {
 inline constexpr int kShortConvRun     = 16; // tokens per thread in the sequence forms
 inline constexpr int kShortConvThreads = 128;
 
-struct ShortConvArgs {
+inline constexpr int kShortConvMaxStreams = 2;
+
+// Per-stream operands; a snapshot launch convolves up to kShortConvMaxStreams streams (grid z).
+struct ShortConvStreamArgs {
     const __nv_bfloat16* x;
-    std::int64_t x_stride; // elements between token columns
+    std::int64_t x_stride;         // elements between token columns
     const __nv_bfloat16* weight;   // static [4,C] channel-major taps; dynamic [C,4] lag-major
     const __nv_bfloat16* taps;     // dynamic: [4H, tokens]
     std::int64_t taps_stride;      // elements between token columns
-    std::int32_t head_dim;
     const __nv_bfloat16* residual; // nullable, contiguous [C, tokens]
     const __nv_bfloat16* addend;   // nullable, contiguous [C, tokens]
     __nv_bfloat16* out;            // contiguous [C, tokens]
+    __nv_bfloat16* states;         // snapshot forms
+};
+
+struct ShortConvArgs {
+    ShortConvStreamArgs stream[kShortConvMaxStreams];
+    std::int32_t head_dim;
     std::int32_t C;
-    std::int32_t T;                // tokens per sequence (sequence) or W (snapshot)
-    // Sequence forms.
+    std::int32_t T; // tokens per sequence (sequence) or W (snapshot)
+    // Sequence forms (stream 0 only).
     const __nv_bfloat16* state_in;
     __nv_bfloat16* state_out;
     bool write_state;
     // Snapshot forms.
-    __nv_bfloat16* states;
     const std::int32_t* valid_columns; // nullable
     const std::int32_t* initial_slots;
     const std::int32_t* base_slots;
@@ -59,13 +66,12 @@ struct SconvPairWeights {
 // Static: checkpoint-native channel-major taps, weight[4c+j] (j = 0 oldest), one 8-byte load per
 // channel. Dynamic: lag-major static taps, static_taps[l*C+c] (l = 0 current).
 template <bool Dynamic>
-__device__ __forceinline__ SconvPairWeights sconv_weights(const ShortConvArgs& a, int c) {
+__device__ __forceinline__ SconvPairWeights sconv_weights(const ShortConvStreamArgs& a,
+                                                          std::int64_t C, int c) {
     SconvPairWeights w;
     if constexpr (Dynamic) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            w.w[j] = sconv_load2(a.weight + static_cast<std::int64_t>(j) * a.C + c);
-        }
+        for (int j = 0; j < 4; ++j) { w.w[j] = sconv_load2(a.weight + j * C + c); }
     } else {
         const uint2 lo = load_vec<uint2>(a.weight + static_cast<std::int64_t>(c) * 4);
         const uint2 hi = load_vec<uint2>(a.weight + static_cast<std::int64_t>(c + 1) * 4);
@@ -83,12 +89,11 @@ __device__ __forceinline__ SconvPairWeights sconv_weights(const ShortConvArgs& a
 
 // One output of the channel pair. u0,u1,u2 are the window (oldest first), xv the current input.
 template <bool Dynamic>
-__device__ __forceinline__ float2 sconv_output(const ShortConvArgs& a, const SconvPairWeights& w,
-                                               int c, std::int64_t token, float2 u0, float2 u1,
-                                               float2 u2, float2 xv) {
+__device__ __forceinline__ float2 sconv_output(const ShortConvStreamArgs& a, int head_dim,
+                                               const SconvPairWeights& w, int c, std::int64_t token,
+                                               float2 u0, float2 u1, float2 u2, float2 xv) {
     if constexpr (Dynamic) {
-        const uint2 raw =
-            load_vec<uint2>(a.taps + token * a.taps_stride + 4 * (c / a.head_dim));
+        const uint2 raw  = load_vec<uint2>(a.taps + token * a.taps_stride + 4 * (c / head_dim));
         const float2 d01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
         const float2 d23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
         // w.w[l] holds static_taps[c..c+1, l]; l is the backward distance.
@@ -122,7 +127,8 @@ __device__ __forceinline__ float2 sconv_output(const ShortConvArgs& a, const Sco
 
 // Writes one output column of the pair: plain BF16 y, or the residual update of BF16(y).
 template <bool Epilogue>
-__device__ __forceinline__ void sconv_write(const ShortConvArgs& a, std::int64_t index, float2 y) {
+__device__ __forceinline__ void sconv_write(const ShortConvStreamArgs& a, std::int64_t index,
+                                            float2 y) {
     if constexpr (Epilogue) {
         const float2 yb  = __bfloat1622float2(__floats2bfloat162_rn(y.x, y.y));
         float2 acc       = sconv_load2(a.addend + index);
@@ -138,66 +144,70 @@ __device__ __forceinline__ void sconv_write(const ShortConvArgs& a, std::int64_t
 }
 
 template <bool Dynamic, bool Epilogue>
-__global__ __launch_bounds__(kShortConvThreads) void short_conv_sequence_kernel(ShortConvArgs a) {
+__global__
+__launch_bounds__(kShortConvThreads) void short_conv_sequence_kernel(ShortConvArgs args) {
     const int c = 2 * static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (c >= a.C) { return; }
-    const std::int32_t t0 = static_cast<std::int32_t>(blockIdx.y) * kShortConvRun;
-    const std::int32_t t1 = min(t0 + kShortConvRun, a.T);
-    const std::int64_t C  = a.C;
+    if (c >= args.C) { return; }
+    const ShortConvStreamArgs& a = args.stream[0];
+    const std::int32_t t0        = static_cast<std::int32_t>(blockIdx.y) * kShortConvRun;
+    const std::int32_t t1        = min(t0 + kShortConvRun, args.T);
+    const std::int64_t C         = args.C;
 
     float2 u[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const std::int32_t src = t0 - 3 + j;
-        u[j] = src >= 0 ? sconv_load2(a.x + src * a.x_stride + c)
-                        : sconv_load2(a.state_in + (3 + src) * C + c);
+        u[j]                   = src >= 0 ? sconv_load2(a.x + src * a.x_stride + c)
+                                          : sconv_load2(args.state_in + (3 + src) * C + c);
     }
-    const SconvPairWeights w = sconv_weights<Dynamic>(a, c);
+    const SconvPairWeights w = sconv_weights<Dynamic>(a, C, c);
     for (std::int32_t t = t0; t < t1; ++t) {
         const float2 xv = sconv_load2(a.x + t * a.x_stride + c);
-        const float2 y  = sconv_output<Dynamic>(a, w, c, t, u[0], u[1], u[2], xv);
+        const float2 y  = sconv_output<Dynamic>(a, args.head_dim, w, c, t, u[0], u[1], u[2], xv);
         sconv_write<Epilogue>(a, t * C + c, y);
         u[0] = u[1];
         u[1] = u[2];
         u[2] = xv;
     }
-    if (a.write_state) {
+    if (args.write_state) {
         // Single-run launch: this thread read its whole old window before writing it.
 #pragma unroll
-        for (int j = 0; j < 3; ++j) {
-            sconv_store2(a.state_out + j * C + c, u[j].x, u[j].y);
-        }
+        for (int j = 0; j < 3; ++j) { sconv_store2(args.state_out + j * C + c, u[j].x, u[j].y); }
     }
 }
 
 // Multi-run launches (T > run, hence T >= 3) take the new state entirely from x.
-__global__ __launch_bounds__(kShortConvThreads) void short_conv_state_kernel(ShortConvArgs a) {
+__global__ __launch_bounds__(kShortConvThreads) void short_conv_state_kernel(ShortConvArgs args) {
     const int c = 2 * static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (c >= a.C) { return; }
+    if (c >= args.C) { return; }
+    const ShortConvStreamArgs& a = args.stream[0];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
-        const std::int64_t src = a.T - 3 + j;
-        sconv_store_raw2(a.state_out + j * static_cast<std::int64_t>(a.C) + c,
+        const std::int64_t src = args.T - 3 + j;
+        sconv_store_raw2(args.state_out + j * static_cast<std::int64_t>(args.C) + c,
                          load_vec<__nv_bfloat162>(a.x + src * a.x_stride + c));
     }
 }
 
+// Grid (channel-pair blocks, rows, streams).
 template <bool Dynamic, bool Epilogue>
-__global__ __launch_bounds__(kShortConvThreads) void short_conv_snapshot_kernel(ShortConvArgs a) {
+__global__ __launch_bounds__(kShortConvThreads) void short_conv_snapshot_kernel(
+    const __grid_constant__ ShortConvArgs args) {
     const int c = 2 * static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (c >= a.C) { return; }
-    const int b              = static_cast<int>(blockIdx.y);
-    const std::int32_t W     = a.T;
-    const std::int32_t valid = a.valid_columns != nullptr ? a.valid_columns[b] : W;
-    const std::int64_t C     = a.C;
-    const std::int64_t slot  = 3 * C;
+    if (c >= args.C) { return; }
+    const ShortConvStreamArgs& a = args.stream[blockIdx.z];
+    const int b                  = static_cast<int>(blockIdx.y);
+    const std::int32_t W         = args.T;
+    const std::int32_t valid     = args.valid_columns != nullptr ? args.valid_columns[b] : W;
+    const std::int64_t C         = args.C;
+    const std::int64_t slot      = 3 * C;
 
-    const __nv_bfloat16* init = a.states + static_cast<std::int64_t>(a.initial_slots[b]) * slot;
+    const __nv_bfloat16* init = a.states + static_cast<std::int64_t>(args.initial_slots[b]) * slot;
     float2 u[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) { u[j] = sconv_load2(init + j * C + c); }
-    const SconvPairWeights w = sconv_weights<Dynamic>(a, c);
-    __nv_bfloat16* base      = a.states + static_cast<std::int64_t>(a.base_slots[b]) * slot;
+    const SconvPairWeights w = sconv_weights<Dynamic>(a, C, c);
+    __nv_bfloat16* base      = a.states + static_cast<std::int64_t>(args.base_slots[b]) * slot;
     for (std::int32_t col = 0; col < W; ++col) {
         const std::int64_t token = static_cast<std::int64_t>(b) * W + col;
         if (col >= valid) {
@@ -205,12 +215,12 @@ __global__ __launch_bounds__(kShortConvThreads) void short_conv_snapshot_kernel(
             continue;
         }
         const float2 xv = sconv_load2(a.x + token * a.x_stride + c);
-        const float2 y  = sconv_output<Dynamic>(a, w, c, token, u[0], u[1], u[2], xv);
+        const float2 y = sconv_output<Dynamic>(a, args.head_dim, w, c, token, u[0], u[1], u[2], xv);
         sconv_write<Epilogue>(a, token * C + c, y);
-        u[0]                 = u[1];
-        u[1]                 = u[2];
-        u[2]                 = xv;
-        __nv_bfloat16* snap  = base + col * slot;
+        u[0]                = u[1];
+        u[1]                = u[2];
+        u[2]                = xv;
+        __nv_bfloat16* snap = base + col * slot;
 #pragma unroll
         for (int j = 0; j < 3; ++j) { sconv_store2(snap + j * C + c, u[j].x, u[j].y); }
     }

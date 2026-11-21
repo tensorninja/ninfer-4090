@@ -8,6 +8,7 @@
 #include "core/cyclic_kv_cache.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
+#include "ninfer/ops/loop_message_blend.h"
 #include "ninfer/ops/relative_attention.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/types.h"
@@ -102,6 +103,7 @@ struct PersistentLayout {
     TensorRegion token_counts;   // I32 [token_domain, lanes]
     TensorRegion prefill_io;     // I32 [2 * prefill_chunk + 4]: tokens, positions, selector
     LayoutRegion decode_ingress; // DecodeIngress
+    TensorRegion blend_sync;     // I32 [kLoopMessageBlendSyncInts]: loop_message_blend counters
     std::size_t bytes = 0;
 };
 
@@ -157,6 +159,8 @@ template <class Text>
         builder.add_tensor(DType::I32, {static_cast<std::int32_t>(2 * inputs.prefill_chunk + 4)},
                            256, "inkling2 prefill ingress");
     layout.decode_ingress = builder.add(sizeof(DecodeIngress), 256, "inkling2 decode ingress");
+    layout.blend_sync     = builder.add_tensor(DType::I32, {ops::kLoopMessageBlendSyncInts}, 256,
+                                               "inkling2 loop blend sync");
     layout.bytes          = builder.finish(256, "inkling2 persistent state");
     return layout;
 }

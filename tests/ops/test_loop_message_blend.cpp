@@ -42,6 +42,8 @@ struct Fixture {
     std::int32_t Sw = 0;
     std::vector<float> dest, message, down, gain, forget, norm;
     std::vector<DeviceBuffer> d_down, d_gain, d_forget, d_norm;
+    // Zeroed once; every call must leave it zero for the next.
+    DeviceBuffer d_sync = to_device_i32(std::vector<int>(ops::kLoopMessageBlendSyncInts, 0));
 
     explicit Fixture(const Case& cs) : c(cs) {
         const std::int32_t D  = c.D;
@@ -117,8 +119,12 @@ struct Fixture {
             st.out         = Tensor(d_out.back().data(), DType::BF16, {D, width});
             streams.push_back(st);
         }
-        ops::loop_message_blend(streams, 1.0e-6F, 1.0e-6F, nullptr);
+        Tensor sync(d_sync.p, DType::I32, {ops::kLoopMessageBlendSyncInts});
+        ops::loop_message_blend(streams, 1.0e-6F, 1.0e-6F, sync, nullptr);
         cuda_synchronize();
+        for (const int v : from_device<int>(d_sync, ops::kLoopMessageBlendSyncInts)) {
+            if (v != 0) { throw std::runtime_error("loop_message_blend left sync nonzero"); }
+        }
         std::vector<std::vector<std::uint16_t>> bits;
         for (auto& out : d_out) {
             if (out.verify_guards("loop_message_blend out") != 0) {
@@ -276,7 +282,8 @@ int run_rejects() {
     const auto expect_reject = [&](const std::vector<ops::LoopMessageBlendStream>& streams,
                                    const char* what) {
         try {
-            ops::loop_message_blend(streams, 1e-6F, 1e-6F, nullptr);
+            Tensor sync(base + 1048576 - 1024, DType::I32, {ops::kLoopMessageBlendSyncInts});
+            ops::loop_message_blend(streams, 1e-6F, 1e-6F, sync, nullptr);
         } catch (const std::invalid_argument&) { return; }
         std::cerr << "loop_message_blend: " << what << " was accepted\n";
         ++failures;

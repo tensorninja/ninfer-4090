@@ -301,6 +301,7 @@ public:
             conv[index] = layout.conv[index].bind(backing);
         }
         token_counts   = layout.token_counts.bind(backing);
+        blend_sync     = layout.blend_sync.bind(backing);
         prefill_io     = layout.prefill_io.bind(backing);
         ingress_device = layout.decode_ingress.bind(backing);
         CUDA_CHECK(cudaMemsetAsync(backing.data, 0, backing.bytes, device.stream));
@@ -1014,6 +1015,7 @@ public:
     std::optional<PagedKVPool> pool;
     std::array<Tensor, PersistentLayout<Text>::kConvTensors> conv{};
     Tensor token_counts;
+    Tensor blend_sync; // zeroed with the persistent region; every blend leaves it zero
     Tensor prefill_io;
     DeviceSpan ingress_device;
 
@@ -1751,26 +1753,63 @@ private:
         const auto shaped = [&](const Tensor& t) {
             return t.data == nullptr ? Tensor() : t.view({channels, span.width, span.batch});
         };
-        Tensor out3 = shaped(out);
-        ops::short_conv_snapshot(shaped(x), taps, states, Tensor(), span.conv_slots,
-                                 span.conv_slots, shaped(residual), shaped(addend), out3,
+        const ops::ShortConvSnapshotStream one{.x        = shaped(x),
+                                               .weight   = taps,
+                                               .states   = states,
+                                               .residual = shaped(residual),
+                                               .addend   = shaped(addend),
+                                               .out      = shaped(out)};
+        ops::short_conv_snapshot({&one, 1}, Tensor(), span.conv_slots, span.conv_slots,
                                  device.stream);
     }
 
-    void conv_dynamic(const SpanControl& span, int visit, std::size_t stream_index, const Tensor& x,
-                      const Tensor& taps, const Tensor& static_taps, Tensor& out) {
-        Tensor& states              = conv[static_cast<std::size_t>(visit) * 4 + stream_index];
-        const std::int32_t channels = x.ne[0];
+    // The key and value convolutions of one visit (k_lin -> k_conv, v_lin -> v_conv). `key_weight`
+    // and `value_weight` are the static taps; the dynamic (global) form adds the per-token taps.
+    // The snapshot form convolves both streams in one launch.
+    template <bool Dynamic>
+    void conv_key_value(const SpanControl& span, int visit, const Tensor& key_weight,
+                        const Tensor& value_weight, SpanBuffers& b) {
+        const std::int32_t channels = b.k_lin.ne[0];
+        const auto states           = [&](std::size_t stream_index) -> Tensor& {
+            return conv[static_cast<std::size_t>(visit) * 4 + stream_index];
+        };
+        const auto weight = [&](const Tensor& w) {
+            return Dynamic ? w : w.view({Text::conv_kernel, channels});
+        };
         if (span.sequence) {
-            Tensor state = states.slice(2, span.conv_slot, 1);
-            ops::dynamic_short_conv(x, taps, static_taps, state, state, out, device.stream);
+            const auto one = [&](std::size_t stream_index, const Tensor& x, const Tensor& w,
+                                 const Tensor& taps, Tensor& out) {
+                Tensor state = states(stream_index).slice(2, span.conv_slot, 1);
+                if constexpr (Dynamic) {
+                    ops::dynamic_short_conv(x, taps, w, state, state, out, device.stream);
+                } else {
+                    ops::short_conv(x, weight(w), state, state, Tensor(), Tensor(), out,
+                                    device.stream);
+                }
+            };
+            one(kConvKey, b.k_lin, key_weight, b.key_taps, b.k_conv);
+            one(kConvValue, b.v_lin, value_weight, b.value_taps, b.v_conv);
             return;
         }
-        const Tensor x3    = x.view({channels, span.width, span.batch});
-        const Tensor taps3 = taps.view({taps.ne[0], span.width, span.batch});
-        Tensor out3        = out.view({channels, span.width, span.batch});
-        ops::dynamic_short_conv_snapshot(x3, taps3, static_taps, states, Tensor(), span.conv_slots,
-                                         span.conv_slots, out3, device.stream);
+        const auto stream = [&](std::size_t stream_index, const Tensor& x, const Tensor& w,
+                                const Tensor& taps, const Tensor& out) {
+            return ops::ShortConvSnapshotStream{
+                .x      = x.view({channels, span.width, span.batch}),
+                .weight = weight(w),
+                .taps   = Dynamic ? taps.view({taps.ne[0], span.width, span.batch}) : Tensor(),
+                .states = states(stream_index),
+                .out    = out.view({channels, span.width, span.batch})};
+        };
+        const std::array<ops::ShortConvSnapshotStream, 2> streams{
+            stream(kConvKey, b.k_lin, key_weight, b.key_taps, b.k_conv),
+            stream(kConvValue, b.v_lin, value_weight, b.value_taps, b.v_conv)};
+        if constexpr (Dynamic) {
+            ops::dynamic_short_conv_snapshot(streams, Tensor(), span.conv_slots, span.conv_slots,
+                                             device.stream);
+        } else {
+            ops::short_conv_snapshot(streams, Tensor(), span.conv_slots, span.conv_slots,
+                                     device.stream);
+        }
     }
 
     [[nodiscard]] PagedKVBatchLayerView global_view(std::uint32_t slot) const {
@@ -1794,19 +1833,24 @@ private:
         };
     }
 
-    // The four messages of core layer `layer` over the bank, in stream order (k, v, q, mlp).
-    void read_messages(int layer, SpanBuffers& b) {
+    // The two reads of the four messages of core layer `layer` over the bank, in stream order
+    // (k, v, q, mlp).
+    std::array<ops::BlockAttentionResidualRead, 2> message_reads(int layer, SpanBuffers& b) {
         const std::int32_t j  = layer - Text::core_begin;
         const Tensor bank     = slabs(b, kBankSlab, 1);
         const Tensor bank_end = slab(b, kBankSlab + 1);
-        Tensor kv_out         = b.messages.slice(2, 0, 2);
-        Tensor cross_out      = b.messages.slice(2, 2, 2);
-        ops::block_attention_residual(bank, bank_end, Tensor(),
-                                      model.queries.cross_pass_kv.slice(1, 2 * j, 2), {}, kEps,
-                                      kEps, kv_out, device.stream);
-        ops::block_attention_residual(bank, bank_end, Tensor(),
-                                      model.queries.cross_pass.slice(1, 2 * j, 2), {}, kEps, kEps,
-                                      cross_out, device.stream);
+        return {ops::BlockAttentionResidualRead{
+                    .blocks  = bank,
+                    .last    = bank_end,
+                    .queries = model.queries.cross_pass_kv.slice(1, 2 * j, 2),
+                    .out     = b.messages.slice(2, 0, 2),
+                },
+                ops::BlockAttentionResidualRead{
+                    .blocks  = bank,
+                    .last    = bank_end,
+                    .queries = model.queries.cross_pass.slice(1, 2 * j, 2),
+                    .out     = b.messages.slice(2, 2, 2),
+                }};
     }
 
     template <class Layer>
@@ -1840,31 +1884,37 @@ private:
                 std::span<const Tensor>(norms.data(), static_cast<std::size_t>(queries)), kEps,
                 kEps, out, stream);
         } else {
+            // The attention read (when it runs) and the two message reads, in one launch.
+            const auto messages = message_reads(layer, b);
+            std::array<ops::BlockAttentionResidualRead, 3> reads{};
+            std::size_t read_count    = 0;
+            const auto attention_read = [&](const Tensor& out) {
+                reads[read_count++] = ops::BlockAttentionResidualRead{
+                    .blocks  = blocks,
+                    .last    = partial,
+                    .queries = model.queries.attention[static_cast<std::size_t>(layer - 1)],
+                    .out     = out,
+                };
+            };
             std::array<Tensor, 3> dest;
             if (visit.restarts_pass) {
                 // Layer 6's unnormed input over [E, P_prelude] is the same for passes 1 and 2.
                 if constexpr (kGlobal) {
                     throw std::logic_error("the first core layer must be a sliding layer");
                 }
-                if (visit.pass == 1) {
-                    Tensor out = b.prelude_mix;
-                    ops::block_attention_residual(
-                        blocks, partial, Tensor(),
-                        model.queries.attention[static_cast<std::size_t>(layer - 1)], {}, kEps,
-                        kEps, out, stream);
-                }
+                if (visit.pass == 1) { attention_read(b.prelude_mix); }
                 dest = {b.prelude_mix, b.prelude_mix, b.prelude_mix};
             } else {
-                Tensor out = b.attn_mix.slice(2, 0, queries);
-                ops::block_attention_residual(
-                    blocks, partial, Tensor(),
-                    model.queries.attention[static_cast<std::size_t>(layer - 1)], {}, kEps, kEps,
-                    out, stream);
+                attention_read(b.attn_mix.slice(2, 0, queries));
                 const auto mix = [&](std::int32_t q) { return b.attn_mix.slice(2, q, 1); };
                 dest           = kGlobal ? std::array<Tensor, 3>{mix(0), mix(1), mix(2)}
                                          : std::array<Tensor, 3>{mix(0), mix(0), mix(0)};
             }
-            read_messages(layer, b);
+            reads[read_count++] = messages[0];
+            reads[read_count++] = messages[1];
+            ops::block_attention_residual(
+                std::span<const ops::BlockAttentionResidualRead>(reads.data(), read_count), kEps,
+                kEps, stream);
             const auto message = [&](std::int32_t m) { return b.messages.slice(2, m, 1); };
             const std::array<ControllerStreamCall, 3> calls{
                 ControllerStreamCall{0, dest[0], message(2), norms[0], input(0)},
@@ -1872,7 +1922,7 @@ private:
                 ControllerStreamCall{2, dest[2], message(1), norms[2], input(2)},
             };
             Variant::blend(model.controllers[static_cast<std::size_t>(layer - Text::core_begin)],
-                           calls, stream);
+                           calls, blend_sync, stream);
         }
         const bool shared_input = layer == 0 || (!kGlobal && !visit.controlled);
         const Tensor xq         = input(0);
@@ -1890,14 +1940,9 @@ private:
                                          .value_taps = b.value_taps};
         Variant::project_attention(w.projection, xq, xk, xv, projections, stream);
         if constexpr (kGlobal) {
-            conv_dynamic(span, index, kConvKey, b.k_lin, b.key_taps, w.key_conv_static_taps,
-                         b.k_conv);
-            conv_dynamic(span, index, kConvValue, b.v_lin, b.value_taps, w.value_conv_static_taps,
-                         b.v_conv);
+            conv_key_value<true>(span, index, w.key_conv_static_taps, w.value_conv_static_taps, b);
         } else {
-            conv_static(span, index, kConvKey, b.k_lin, w.key_conv, Tensor(), Tensor(), b.k_conv);
-            conv_static(span, index, kConvValue, b.v_lin, w.value_conv, Tensor(), Tensor(),
-                        b.v_conv);
+            conv_key_value<false>(span, index, w.key_conv, w.value_conv, b);
         }
         const std::int32_t width = span.width;
         const std::int32_t rows  = span.batch;
@@ -1948,7 +1993,7 @@ private:
             const std::array<ControllerStreamCall, 1> call{ControllerStreamCall{
                 3, b.mlp_mix, b.messages.slice(2, 3, 1), w.sublayers.mlp_norm, b.mlp_in}};
             Variant::blend(model.controllers[static_cast<std::size_t>(layer - Text::core_begin)],
-                           call, stream);
+                           call, blend_sync, stream);
         }
 
         // MoE, its conv and the residual update.

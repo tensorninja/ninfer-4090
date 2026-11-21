@@ -11,6 +11,6 @@
 namespace ninfer::ops::detail {
 
 void loop_message_blend_launch(std::span<const LoopMessageBlendStream> streams, float pair_eps,
-                               float norm_eps, cudaStream_t stream);
+                               float norm_eps, Tensor& sync, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail
