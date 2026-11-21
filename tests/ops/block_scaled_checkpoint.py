@@ -9,7 +9,7 @@ import tempfile
 
 
 def main():
-    model = os.environ.get("NINFER_INKLING2_WEIGHTS")
+    model = os.environ.get("NINFER_INKLING2_CHECKPOINT")
     if not model:
         return 77
     from safetensors import safe_open
