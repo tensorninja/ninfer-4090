@@ -702,6 +702,8 @@ void validate_target_options(DeviceContext& device, const EngineOptions& options
             throw std::invalid_argument("DFlash and Vision cannot be enabled together");
         }
         break;
+    case SpeculativeBackend::DSpark:
+        throw std::invalid_argument("DSpark is not supported by the Qwen3.8 family");
     }
     if (device.sm() != 89) {
         throw std::invalid_argument("Qwen3.8 family runtime requires compute capability 8.9");

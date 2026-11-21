@@ -11,7 +11,9 @@
 #include "ninfer/ops/loop_message_blend.h"
 #include "ninfer/ops/relative_attention.h"
 #include "ninfer/ops/sampling.h"
+#include "ninfer/ops/speculative_round.h"
 #include "ninfer/types.h"
+#include "targets/inkling2/impl/runtime/dspark.h"
 #include <ninfer/targets/inkling2/lane_state.h>
 #include <ninfer/targets/inkling2/schedule.h>
 #include <ninfer/targets/inkling2/startup_features.h>
@@ -28,6 +30,12 @@ namespace ninfer::targets::inkling2::detail {
 
 inline constexpr std::uint32_t kMaximumConcurrency = 8;
 inline constexpr std::int32_t kKvQuantGroup        = 64;
+// Columns of a DSpark block, bounding every verify span.
+inline constexpr std::uint32_t kDSparkBlock = 8;
+// Sliding draft layers whose rings extend the target's ring cache.
+inline constexpr std::uint32_t kDSparkRingLayers = 2;
+// Rank of the DSpark Markov head (its folded readout's rows).
+inline constexpr std::int32_t kDSparkMarkovRank = 256;
 
 // Startup KV codec of the global visits (the sliding rings are always BF16).
 struct KvCodec {
@@ -77,6 +85,14 @@ struct DecodeIngress {
     std::array<std::int32_t, kMaximumConcurrency> conv_slots{};
     std::array<std::int32_t, kMaximumConcurrency> logical_positions{};
     std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
+    // DSpark rounds: row b, verify column j, proposal i (all compact row order).
+    std::array<std::int32_t, kMaximumConcurrency> snapshot_slots{}; // conv snapshot base slots
+    std::array<std::int32_t, kMaximumConcurrency> draft_counts{};   // a W = 1 round: all one
+    std::array<std::int32_t, kMaximumConcurrency * kDSparkBlock> verify_positions{}; // [W,B]: E+j
+    std::array<std::int32_t, kMaximumConcurrency * kDSparkBlock> block_positions{};  // [8,B]: E+j
+    std::array<std::int32_t, kMaximumConcurrency * kDSparkBlock> step_positions{};   // [B,K]: E+1+i
+    // The rows' sampling parameters without penalty counts: the proposals' distributions.
+    std::array<ops::SamplingConfig, kMaximumConcurrency> draft_sampling{};
 };
 
 template <class Text>
@@ -94,6 +110,13 @@ enum ConvStreamIndex : std::size_t {
     kConvMlp       = 3
 };
 
+// The ring cache's layers: one per sliding visit, then the drafter's sliding layers.
+template <class Text>
+[[nodiscard]] constexpr std::uint32_t ring_layers(const StartupFeatures& features) noexcept {
+    return static_cast<std::uint32_t>(kSlidingVisits<Text>) +
+           (features.dspark ? kDSparkRingLayers : 0U);
+}
+
 template <class Text>
 struct PersistentLayout {
     static constexpr std::size_t kConvTensors = static_cast<std::size_t>(kVisits<Text>) * 4U;
@@ -106,6 +129,13 @@ struct PersistentLayout {
     TensorRegion image_rows;     // projected BF16 rows, kept across interleaved prefill chunks
     LayoutRegion decode_ingress; // DecodeIngress
     TensorRegion blend_sync;     // I32 [kLoopMessageBlendSyncInts]: loop_message_blend counters
+    // DSpark (see DSparkState); empty without the drafter.
+    TensorRegion dspark_features;
+    TensorRegion dspark_folded_weight;
+    TensorRegion dspark_folded_bias;
+    TensorRegion dspark_block;
+    TensorRegion dspark_roots;
+    TensorRegion dspark_steps;
     std::size_t bytes = 0;
 };
 
@@ -133,6 +163,11 @@ template <class Text>
             spec.planes.push_back({DType::FP16, scales, Text::kv_heads, 256});
         }
     }
+    // The global draft layer's context K and V, BF16 under every codec, after the target planes.
+    if (inputs.features.dspark) {
+        spec.planes.push_back({DType::BF16, head_dim, Text::kv_heads, 256});
+        spec.planes.push_back({DType::BF16, head_dim, Text::kv_heads, 256});
+    }
     return spec;
 }
 
@@ -143,8 +178,8 @@ template <class Text>
     LayoutBuilder builder;
     PersistentLayout<Text> layout;
     const auto lanes = static_cast<std::int32_t>(inputs.max_concurrency);
-    layout.rings     = plan_cyclic_kv_cache(builder, kSlidingVisits<Text>, Geometry::ring_rows,
-                                            Text::kv_heads, Text::head_dim, lanes);
+    layout.rings     = plan_cyclic_kv_cache(builder, ring_layers<Text>(inputs.features),
+                                            Geometry::ring_rows, Text::kv_heads, Text::head_dim, lanes);
     layout.pool      = plan_paged_kv_pool(builder, global_pool_spec<Text>(inputs, page_groups));
     const std::int32_t slots = lanes * static_cast<std::int32_t>(Geometry::conv_slots);
     for (std::size_t visit = 0; visit < static_cast<std::size_t>(kVisits<Text>); ++visit) {
@@ -169,6 +204,23 @@ template <class Text>
     layout.decode_ingress = builder.add(sizeof(DecodeIngress), 256, "inkling2 decode ingress");
     layout.blend_sync     = builder.add_tensor(DType::I32, {ops::kLoopMessageBlendSyncInts}, 256,
                                                "inkling2 loop blend sync");
+    if (inputs.features.dspark) {
+        constexpr auto block = static_cast<std::int32_t>(kDSparkBlock);
+        layout.dspark_features =
+            builder.add_tensor(DType::BF16, {Text::hidden, lanes}, 256, "inkling2 dspark features");
+        layout.dspark_folded_weight =
+            builder.add_tensor(DType::BF16, {kDSparkMarkovRank, Text::vocab_rows}, 256,
+                               "inkling2 dspark folded readout");
+        layout.dspark_folded_bias = builder.add_tensor(DType::BF16, {Text::vocab_rows}, 256,
+                                                       "inkling2 dspark folded readout bias");
+        layout.dspark_block = builder.add_tensor(DType::BF16, {Text::hidden, block * lanes}, 256,
+                                                 "inkling2 dspark mask block");
+        layout.dspark_roots =
+            builder.add_tensor(DType::I32, {lanes}, 256, "inkling2 dspark anchor columns");
+        layout.dspark_steps =
+            builder.add_tensor(DType::I32, {(block - 1) * lanes * (lanes + 1) / 2}, 256,
+                               "inkling2 dspark proposal columns");
+    }
     layout.bytes          = builder.finish(256, "inkling2 persistent state");
     return layout;
 }
@@ -200,11 +252,16 @@ struct SpanBuffers {
     Tensor hidden;                   // BF16 [D,R]
     Tensor logits;                   // FP32 [vocab_rows,R]
     Tensor sampled;                  // I32 [R]
+    // With DSpark: the drafter's taps of every column, BF16 [D,T,4] (visits 4, 22 and 40 and the
+    // final normed hidden), and the draft context append's scratch.
+    Tensor taps;
+    DSparkContextBuffers context;
 };
 
-template <class Text, class Arena>
+template <class Variant, class Arena>
 [[nodiscard]] SpanBuffers allocate_span(Arena& arena, std::int32_t width, std::int32_t batch,
-                                        std::int32_t readout) {
+                                        std::int32_t readout, bool dspark) {
+    using Text           = typename Variant::TextConfig;
     const std::int32_t t = width * batch;
     const std::int32_t d = Text::hidden;
     SpanBuffers out;
@@ -236,23 +293,85 @@ template <class Text, class Arena>
     out.hidden  = arena.alloc(DType::BF16, {d, readout});
     out.logits  = arena.alloc(DType::FP32, {Text::vocab_rows, readout});
     out.sampled = arena.alloc(DType::I32, {readout});
+    if (dspark) {
+        out.taps    = arena.alloc(DType::BF16, {d, t, 4});
+        out.context = DSpark<Variant>::allocate_context(arena, width, batch);
+    }
     return out;
+}
+
+// One DSpark round's buffers that live from the proposal through acceptance (B rows, K proposals,
+// W = K + 1 verify columns).
+struct SpeculativeBuffers {
+    Tensor drafts;          // I32 [B,K], step-major
+    Tensor draft_logits;    // BF16 [vocab_rows,B,K], step-major
+    Tensor verify_ids;      // I32 [W,B]
+    Tensor licensed_tokens; // I32 [W,B]
+    Tensor licensed_counts; // I32 [B]
+    Tensor accepted;        // I32 [B]
+};
+
+template <class Variant, class Arena>
+[[nodiscard]] SpeculativeBuffers allocate_speculative(Arena& arena, std::int32_t drafts,
+                                                      std::int32_t batch) {
+    using Text = typename Variant::TextConfig;
+    SpeculativeBuffers out;
+    out.drafts          = arena.alloc(DType::I32, {batch, drafts});
+    out.draft_logits    = arena.alloc(DType::BF16, {Text::vocab_rows, batch, drafts});
+    out.verify_ids      = arena.alloc(DType::I32, {drafts + 1, batch});
+    out.licensed_tokens = arena.alloc(DType::I32, {drafts + 1, batch});
+    out.licensed_counts = arena.alloc(DType::I32, {batch});
+    out.accepted        = arena.alloc(DType::I32, {batch});
+    return out;
+}
+
+// The largest Op workspace that follows one span shape's buffers.
+template <class Variant>
+[[nodiscard]] std::size_t span_op_bytes(const PlanInputs& inputs, std::int32_t width,
+                                        std::int32_t batch, std::int32_t readout) {
+    using Text         = typename Variant::TextConfig;
+    const auto visible = static_cast<int>(inputs.capacity);
+    return std::max({ops::relative_attention_workspace_bytes(true, visible, width, batch),
+                     ops::relative_attention_workspace_bytes(false, visible, width, batch),
+                     Variant::post_mixer_workspace_bytes(width * batch),
+                     ops::sampling_workspace_capacity_bytes(Text::token_domain, readout, readout)});
 }
 
 // Workspace one span shape needs: its buffers plus the largest Op workspace that follows them.
 template <class Variant>
 [[nodiscard]] std::size_t span_workspace_bytes(const PlanInputs& inputs, std::int32_t width,
                                                std::int32_t batch, std::int32_t readout) {
-    using Text = typename Variant::TextConfig;
     WorkspaceLayoutBuilder builder;
-    (void)allocate_span<Text>(builder, width, batch, readout);
-    const auto visible = static_cast<int>(inputs.capacity);
-    const std::size_t ops =
-        std::max({ops::relative_attention_workspace_bytes(true, visible, width, batch),
-                  ops::relative_attention_workspace_bytes(false, visible, width, batch),
-                  Variant::post_mixer_workspace_bytes(width * batch),
-                  ops::sampling_workspace_capacity_bytes(Text::token_domain, readout, readout)});
-    return builder.peak_bytes(256) + ops + 4096U;
+    (void)allocate_span<Variant>(builder, width, batch, readout, inputs.features.dspark);
+    return builder.peak_bytes(256) + span_op_bytes<Variant>(inputs, width, batch, readout) + 4096U;
+}
+
+// Workspace of one DSpark round of B rows: the round's buffers, then the proposal and, after it,
+// the verify span with its acceptance.
+template <class Variant>
+[[nodiscard]] std::size_t speculative_workspace_bytes(const PlanInputs& inputs,
+                                                      std::int32_t batch) {
+    using Text               = typename Variant::TextConfig;
+    const auto drafts        = static_cast<std::int32_t>(inputs.features.dspark_draft_tokens);
+    const std::int32_t width = drafts + 1;
+    WorkspaceLayoutBuilder builder;
+    (void)allocate_speculative<Variant>(builder, drafts, batch);
+    {
+        auto scope = builder.scope();
+        (void)DSpark<Variant>::allocate_propose(builder, drafts, batch);
+        (void)builder.alloc_bytes(std::max<std::size_t>(
+            1,
+            DSpark<Variant>::propose_op_bytes(static_cast<std::int32_t>(inputs.capacity), batch)));
+    }
+    {
+        auto scope = builder.scope();
+        (void)allocate_span<Variant>(builder, width, batch, width * batch, true);
+        (void)builder.alloc_bytes(
+            std::max<std::size_t>({1, span_op_bytes<Variant>(inputs, width, batch, width * batch),
+                                   ops::speculative_accept_block_drafts_workspace_capacity_bytes(
+                                       Text::token_domain, drafts, batch)}));
+    }
+    return builder.peak_bytes(256) + 4096U;
 }
 
 template <class Variant>
@@ -267,8 +386,16 @@ template <class Variant>
         (void)upload.alloc(DType::BF16, {1200, 4 * cells});
         vision_bytes = upload.peak_bytes(256) + vision_workspace_bytes(2, 2 * cells);
     }
+    std::size_t speculative = 0;
+    if (inputs.features.dspark) {
+        for (std::int32_t batch = 1; batch <= lanes; ++batch) {
+            speculative =
+                std::max(speculative, speculative_workspace_bytes<Variant>(inputs, batch));
+        }
+    }
     return std::max({span_workspace_bytes<Variant>(inputs, chunk, 1, 1),
-                     span_workspace_bytes<Variant>(inputs, 1, lanes, lanes), vision_bytes});
+                     span_workspace_bytes<Variant>(inputs, 1, lanes, lanes), vision_bytes,
+                     speculative});
 }
 
 } // namespace ninfer::targets::inkling2::detail

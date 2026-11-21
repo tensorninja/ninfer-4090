@@ -146,6 +146,23 @@ int main() {
     } catch (const std::invalid_argument&) { dflash_vision_rejected = true; }
     failures += check(dflash_vision_rejected, "DFlash and Vision were accepted together");
 
+    const ServeOptions dspark =
+        parse({"ninfer-serve", "model.ninfer", "--spec", "dspark", "--draft-tokens", "7"});
+    failures += check(dspark.speculative.backend == ninfer::SpeculativeBackend::DSpark &&
+                          dspark.speculative.draft_tokens == 7,
+                      "--spec dspark --draft-tokens 7 did not select a 7-token DSpark window");
+    for (const std::vector<std::string>& rejected :
+         {std::vector<std::string>{"--spec", "dspark", "--draft-tokens", "8"},
+          std::vector<std::string>{"--spec", "dspark", "--draft-tokens", "3", "--lm-head-draft"}}) {
+        std::vector<std::string> args{"ninfer-serve", "model.ninfer"};
+        args.insert(args.end(), rejected.begin(), rejected.end());
+        bool thrown = false;
+        try {
+            (void)parse(args);
+        } catch (const std::invalid_argument&) { thrown = true; }
+        failures += check(thrown, "an invalid DSpark option was accepted");
+    }
+
     bool implicit_backend_rejected = false;
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--draft-tokens", "3"});

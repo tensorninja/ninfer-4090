@@ -99,6 +99,8 @@ struct DSparkConfig {
     static constexpr int markov_rank  = 256;
     static constexpr int rnn_input    = 5120;
     static constexpr float rope_theta = 1.0e6F;
+    // The proposal logits' tanh softcap (the Markov head's, equal to the target's).
+    static constexpr float logit_softcap = 30.0F;
     static constexpr std::array<int, 2> local_layer_ids{0, 2};
     // Visits whose input hidden state the drafter reads, plus the final output (48).
     static constexpr std::array<int, 4> target_visits{5, 23, 41, 48};

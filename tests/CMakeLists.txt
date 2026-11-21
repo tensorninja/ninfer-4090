@@ -184,6 +184,16 @@ if(NINFER_BUILD_INKLING2_MINI)
     ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
   target_link_libraries(ninfer_inkling2_mini_program_parity_test PRIVATE CUDA::cudart)
   set_tests_properties(ninfer_inkling2_mini_program_parity_test PROPERTIES SKIP_RETURN_CODE 77)
+  # DSpark round qualification: draft logits against the drafter oracle's fixture and verify-span
+  # call invariance, opt-in through NINFER_INKLING2_MINI_WEIGHTS and NINFER_INKLING2_MINI_FIXTURES.
+  ninfer_add_test(ninfer_inkling2_mini_dspark_test
+    SOURCES targets/inkling2_mini/test_dspark.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_inkling2_mini_dspark_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+  target_link_libraries(ninfer_inkling2_mini_dspark_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_inkling2_mini_dspark_test PROPERTIES SKIP_RETURN_CODE 77)
   # Real-artifact Engine route, opt-in through NINFER_INKLING2_MINI_WEIGHTS.
   ninfer_add_test(ninfer_inkling2_mini_engine_real_test
     SOURCES targets/inkling2_mini/test_engine_real.cpp
