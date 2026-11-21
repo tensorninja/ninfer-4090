@@ -150,6 +150,13 @@ target_include_directories(ninfer_qwen3_8_runtime_mechanisms_test PRIVATE
 endif()
 # Inkling 2 family frontend: host-only, opt-in through NINFER_INKLING2_CHECKPOINT.
 if(NINFER_BUILD_INKLING2_MINI)
+  ninfer_add_test(ninfer_inkling2_image_test SOURCES targets/inkling2/test_image.cpp LIBRARIES ninfer_inkling2_frontend)
+  target_compile_options(ninfer_inkling2_image_test PRIVATE -ffp-contract=off)
+  add_executable(ninfer_inkling2_vision_runner targets/inkling2_mini/test_vision.cpp)
+  ninfer_internal_includes(ninfer_inkling2_vision_runner)
+  target_link_libraries(ninfer_inkling2_vision_runner PRIVATE ninfer_ops ninfer_inkling2_frontend ninfer_artifact)
+  add_test(NAME ninfer_inkling2_vision_parity COMMAND ${Python3_EXECUTABLE} -m tools.parity.inkling2_mini.vision $<TARGET_FILE:ninfer_inkling2_vision_runner>)
+  set_tests_properties(ninfer_inkling2_vision_parity PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} SKIP_RETURN_CODE 77)
   ninfer_add_test(ninfer_inkling2_frontend_test
     SOURCES targets/inkling2/test_frontend.cpp
     NEEDS_SOURCE_DIR
@@ -291,6 +298,8 @@ set(ninfer_op_tests
   gdn_gating
   gdn_gating_proj
   rope
+  spatial_grid
+  spatial_linear
   vision_pos_embed
   vision_attention
   sampling

@@ -122,6 +122,8 @@ add_library(ninfer_ops STATIC
   ops/launcher/softcap.cu
   ops/launcher/sigmoid_gate_mul.cu
   ops/launcher/silu_and_mul.cu
+  ops/launcher/spatial_grid.cu
+  ops/wrapper/spatial_grid.cpp
   ops/launcher/vision_attention.cu
   ops/launcher/vision_pos_embed.cu
   # Gated DeltaNet Linear Attention core.

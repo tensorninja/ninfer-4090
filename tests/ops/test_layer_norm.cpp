@@ -14,16 +14,17 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr std::int32_t kVisionWidth = 1152;
-constexpr float kEps                = 1.0e-6F;
+
 
 constexpr ReductionCriterion layer_norm_bf16_criterion() {
     return {/*relative_l2*/ 1.9e-3, /*gross_absolute*/ 2.0e-4,
             /*gross_relative_to_max_reference*/ 2.7e-3};
 }
 
+template <int kVisionWidth>
 std::vector<double> layer_norm_oracle(const std::vector<float>& x, const std::vector<float>& weight,
-                                      const std::vector<float>& bias, std::int32_t rows) {
+                                      const std::vector<float>& bias, std::int32_t rows,
+                                      float kEps) {
     std::vector<double> output(x.size());
     for (std::int32_t row = 0; row < rows; ++row) {
         const std::size_t base = static_cast<std::size_t>(row) * kVisionWidth;
@@ -49,8 +50,9 @@ std::vector<double> layer_norm_oracle(const std::vector<float>& x, const std::ve
     return output;
 }
 
+template <int kVisionWidth = 1152>
 int run_case(const char* label, std::int32_t rows, std::uint32_t seed, bool near_constant = false,
-             bool bf16x2_unaligned = false) {
+             bool bf16x2_unaligned = false, float kEps = 1e-6f) {
     const std::size_t n = static_cast<std::size_t>(kVisionWidth) * rows;
     std::vector<float> x(n), weight(kVisionWidth), bias(kVisionWidth);
     fill_uniform(x, seed, -4.0F, 4.0F);
@@ -67,7 +69,8 @@ int run_case(const char* label, std::int32_t rows, std::uint32_t seed, bool near
     round_to_bf16(x);
     round_to_bf16(weight);
     round_to_bf16(bias);
-    const std::vector<double> reference = layer_norm_oracle(x, weight, bias, rows);
+    const std::vector<double> reference =
+        layer_norm_oracle<kVisionWidth>(x, weight, bias, rows, kEps);
 
     norm::DeviceInput device_x      = norm::make_input(x, bf16x2_unaligned);
     norm::DeviceInput device_weight = norm::make_input(weight, bf16x2_unaligned);
@@ -107,6 +110,8 @@ int main() {
     failures += run_case("layer_norm vision [1152,256]", 256, 3102U);
     failures += run_case("layer_norm vision [1152,4096]", 4096, 3103U);
     failures += run_case("layer_norm near-constant [1152,4]", 4, 3201U, true);
+
+    failures += run_case<1024>("layer_norm [1024,3073]", 3073, 4391u, false, false, 1e-5f);
 
     // Alignment is not part of the public contract; this exercises the scalar fallback at the
     // registered width rather than adding a fictitious model shape.

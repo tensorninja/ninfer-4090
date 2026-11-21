@@ -12,7 +12,7 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr std::int32_t kHeadDim = 72;
+
 constexpr std::int32_t kHeads   = 16;
 
 std::int32_t scratch_tiles(std::int32_t patches, std::int32_t segments) {
@@ -32,14 +32,14 @@ Tensor allocate_workspace(Allocator& allocator, std::int32_t patches, std::int32
     return tiles == 0 ? Tensor{} : allocator.alloc(DType::I32, {4, tiles});
 }
 
-void require_qkv(const Tensor& tensor, std::int32_t patches, const char* name) {
-    if (tensor.dtype != DType::BF16 || tensor.ne[0] != kHeadDim || tensor.ne[1] != kHeads ||
-        tensor.ne[2] != patches || tensor.ne[3] != 1) {
+void require_qkv(const Tensor& tensor, std::int32_t patches, int dim, const char* name) {
+    if (tensor.dtype != DType::BF16 || (dim != 64 && dim != 72) || tensor.ne[0] != dim ||
+        tensor.ne[1] != kHeads || tensor.ne[2] != patches || tensor.ne[3] != 1) {
         throw std::invalid_argument(std::string("vision_attention: invalid ") + name + " shape");
     }
     constexpr std::int64_t elem = 2;
-    if (tensor.nb[0] != elem || tensor.nb[1] != elem * kHeadDim ||
-        tensor.nb[2] < elem * kHeadDim * kHeads || (tensor.nb[2] % elem) != 0) {
+    if (tensor.nb[0] != elem || tensor.nb[1] != elem * dim || tensor.nb[2] < elem * dim * kHeads ||
+        (tensor.nb[2] % elem) != 0) {
         throw std::invalid_argument(std::string("vision_attention: invalid ") + name + " strides");
     }
     if (tensor.data == nullptr) {
@@ -69,10 +69,10 @@ void vision_attention(const Tensor& q, const Tensor& k, const Tensor& v, const T
     const std::int32_t patches  = q.ne[2];
     const std::int32_t segments = cu_seqlens.ne[0] - 1;
     if (patches <= 0) { throw std::invalid_argument("vision_attention: P must be positive"); }
-    require_qkv(q, patches, "q");
-    require_qkv(k, patches, "k");
-    require_qkv(v, patches, "v");
-    require_qkv(out, patches, "out");
+    require_qkv(q, patches, q.ne[0], "q");
+    require_qkv(k, patches, q.ne[0], "k");
+    require_qkv(v, patches, q.ne[0], "v");
+    require_qkv(out, patches, q.ne[0], "out");
     if (!out.is_contiguous()) {
         throw std::invalid_argument("vision_attention: out must be contiguous");
     }
@@ -91,10 +91,10 @@ void vision_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                       std::int32_t segment_length, Tensor& out, cudaStream_t stream) {
     const std::int32_t patches = q.ne[2];
     if (patches <= 0) { throw std::invalid_argument("vision_attention: P must be positive"); }
-    require_qkv(q, patches, "q");
-    require_qkv(k, patches, "k");
-    require_qkv(v, patches, "v");
-    require_qkv(out, patches, "out");
+    require_qkv(q, patches, q.ne[0], "q");
+    require_qkv(k, patches, q.ne[0], "k");
+    require_qkv(v, patches, q.ne[0], "v");
+    require_qkv(out, patches, q.ne[0], "out");
     if (!out.is_contiguous()) {
         throw std::invalid_argument("vision_attention: out must be contiguous");
     }
