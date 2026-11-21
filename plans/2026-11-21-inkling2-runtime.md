@@ -82,6 +82,17 @@ lane state: each core pass reads the previous pass's blocks of the same token.
   and one per global-attention envelope class, like Qwen's `GraphExecutionProfile`. The ring
   envelope is fixed. Only the 8 global visits grow with the frontier. Positions, selectors and
   slot indices are device tensors that are rewritten before each replay. Prefill is not captured.
+- **Weight prefetch**: decode and verify spans stage each attention projection's BF16 weights
+  into L2 during the latency-bound kernels before it, which leave DRAM idle. The input projection
+  (39.6 MB) overlaps the visit's residual reads and blends. The output projection (14.2 MB)
+  overlaps the convs and attention. The primitive is `core/l2_prefetch`: `prefetch.global.L2` per
+  128-byte line from 3 CTAs. The package leaf names the bytes
+  (`Variant::prefetch_attention_input/output`), and the Program forks each kind onto its own
+  highest-priority side stream, which joins once per span. On an RTX 4090 (rk4v4, 4k prompt, 256
+  tokens, SM clock about 2640 MHz) B=1 went from 8.18 to 7.66 ms per token and B=3 from 11.77 to
+  11.32 ms per round. The concurrent DRAM traffic slows the blend, AttnRes and attention kernels,
+  and that offsets part of the gain. The experts and the unembed get no prefetch: the experts are
+  known only after routing, and the unembed (926 MB) does not fit in L2.
 
 ## Prefix checkpoints and continuation images
 

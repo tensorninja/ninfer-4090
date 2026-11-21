@@ -5,6 +5,9 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/loop_message_blend.h"
 
+#include "core/l2_prefetch.h"
+#include "core/weight.h"
+
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -25,6 +28,11 @@ ops::ExpertBlockFormat format(ExpertCodec codec) {
 }
 
 constexpr float kEps = TextConfig::rms_epsilon;
+
+L2PrefetchRange dense_range(const Weight& weight) {
+    const Tensor dense = as_dense(weight);
+    return L2PrefetchRange{.data = dense.data, .bytes = static_cast<std::size_t>(dense.bytes())};
+}
 
 } // namespace
 
@@ -54,6 +62,35 @@ void Variant::project_output(const SlidingProjectionPayload& weights, const Tens
 void Variant::project_output(const GlobalProjectionPayload& weights, const Tensor& attention,
                              Tensor& out, cudaStream_t stream) {
     ops::linear(attention, weights.common.output, out, stream);
+}
+
+void Variant::prefetch_attention_input(const SlidingProjectionPayload& weights,
+                                       cudaStream_t stream) {
+    const std::array<L2PrefetchRange, 6> ranges{
+        dense_range(weights.query),    dense_range(weights.key),  dense_range(weights.value),
+        dense_range(weights.relative), dense_range(weights.gate), dense_range(weights.sink)};
+    l2_prefetch(ranges, stream);
+}
+
+void Variant::prefetch_attention_input(const GlobalProjectionPayload& weights,
+                                       cudaStream_t stream) {
+    const SlidingProjectionPayload& common = weights.common;
+    const std::array<L2PrefetchRange, 8> ranges{
+        dense_range(common.query),     dense_range(common.key),        dense_range(common.value),
+        dense_range(common.relative),  dense_range(common.gate),       dense_range(common.sink),
+        dense_range(weights.key_taps), dense_range(weights.value_taps)};
+    l2_prefetch(ranges, stream);
+}
+
+void Variant::prefetch_attention_output(const SlidingProjectionPayload& weights,
+                                        cudaStream_t stream) {
+    const std::array<L2PrefetchRange, 1> ranges{dense_range(weights.output)};
+    l2_prefetch(ranges, stream);
+}
+
+void Variant::prefetch_attention_output(const GlobalProjectionPayload& weights,
+                                        cudaStream_t stream) {
+    prefetch_attention_output(weights.common, stream);
 }
 
 void Variant::blend(const LoopControllerPayload& weights,

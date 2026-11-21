@@ -33,6 +33,7 @@ target_link_libraries(ninfer_continuation_cache PUBLIC ninfer_sha256)
 add_library(ninfer_core STATIC
   core/arena.cu
   core/pinned_transfer.cu
+  core/l2_prefetch.cu
   core/device.cu
   core/dtype.cpp
   core/gdn_replay_records.cpp

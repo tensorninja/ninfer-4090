@@ -28,6 +28,15 @@ struct Variant : LeafTypes {
                                Tensor& out, cudaStream_t stream);
     static void project_output(const GlobalProjectionPayload& weights, const Tensor& attention,
                                Tensor& out, cudaStream_t stream);
+    // L2 prefetches of the weights the two projections stream, for the family's decode schedule.
+    static void prefetch_attention_input(const SlidingProjectionPayload& weights,
+                                         cudaStream_t stream);
+    static void prefetch_attention_input(const GlobalProjectionPayload& weights,
+                                         cudaStream_t stream);
+    static void prefetch_attention_output(const SlidingProjectionPayload& weights,
+                                          cudaStream_t stream);
+    static void prefetch_attention_output(const GlobalProjectionPayload& weights,
+                                          cudaStream_t stream);
 
     static void blend(const LoopControllerPayload& weights,
                       std::span<const inkling2::ControllerStreamCall> streams, Tensor& sync,
