@@ -452,7 +452,7 @@ placeholder rows after this norm and are not normalized again (`V:nvidia/model.p
 
 Prefill and decode run the same visit loop over a span of `T` new tokens. Position `pos` is the
 absolute index in the sequence, and image placeholders take ordinary consecutive positions. The
-only per-sequence state carried between calls is the per-visit state in section 13. Block states,
+only per-sequence state carried between calls is the per-visit state in section 16. Block states,
 messages and the prelude snapshot are recomputed for every span. A chunked prefill over any chunk
 boundaries computes the same function as one call. Equality is exact in real arithmetic; in
 floating point, only the attention and conv reductions change shape.
@@ -724,7 +724,203 @@ A sliding visit's attention at position `t` reads keys `t-1023..t`, so the ring 
 per sequence. Global KV is `8 x 2 x 8 x 128 x 2` bytes, which is 32 KiB per token in BF16.
 Sliding KV is at most `40 x 1023 x 4` KiB, about 160 MiB.
 
-## 17. Implementation map
+## 17. Runtime realization
+
+The identity-free family runtime in `src/targets/inkling2` realizes sections 3 to 16. The
+`inkling2_mini` package supplies the dimensions (`impl/config.h`), the bound model view and three
+leaf families: attention projection, loop controller (the section 7 blend) and post-mixer (router
+plus block-scaled experts). Source paths below are under `src/targets/inkling2/`.
+
+### 17.1 Visit schedule
+
+`export/.../schedule.h` derives the 48 visits of section 3.1 at compile time from the package's
+topology. Each `Visit` records its layer and pass, whether it is global, its dense sliding slot
+(0-39) or global slot (0-7), its conv slot (the visit index), whether it starts an AttnRes block,
+whether it restarts a core pass (the first core visit of passes 1 and 2), and whether its inputs
+are controlled (passes 1 and 2). The package static-asserts 48 visits, 8 global, 40 sliding and at
+most 4 completed blocks.
+
+A span runs the 48 visits in order over one activation stack of 8 BF16 slabs per column: `E`,
+the prelude partial `b0`, `c`, a core pass's last partial, the coda partial, a scratch partial, and
+the two-slab message bank `[c^(p-1), P^(p-1)]`. At a pass restart the bank takes the previous
+pass's block and partial, and the stack restarts from `[E, b0]`. Layer 6's FP32 input over
+`[E, b0]` is computed in pass 1 and reused in pass 2. The stack, messages and bank are per-span
+workspace, not lane state. The final read over `[E, b0, c^2, P^2, d]` produces the final hidden,
+then the FP32 unembedding, the softcap and the sampler over the 200,058 real tokens.
+
+### 17.2 Lane state
+
+A lane is one of `1..8` startup-fixed request slots. Its fixed state lives in the Program's
+persistent region at the lane index (`export/.../lane_state.h`, `impl/runtime/layout.h`):
+
+| State | Layout | Bytes per lane |
+|---|---|---:|
+| sliding rings | `core` cyclic KV cache, one layer per sliding visit; position `p` at row `p % 1032` (window 1024 plus 8 verify columns), padded to 1152 rows; BF16 K and V, 8 heads x 128 | 188,743,680 (180 MiB) |
+| conv state | per visit, 4 BF16 `[C, 3]` streams (K 1024, V 1024, attention output 2304, MoE output 2304); 9 slots (1 committed + 8 verify snapshots) | 17,252,352 |
+| global KV | shared paged pool, 64-token pages, `PageMajor` planes, 8 global visits, startup codec | 32 KiB/token BF16, 8.5 KiB/token `rk4v4` |
+| DSpark context | draft layers 0 and 2 as two extra ring layers; draft layer 1 as two BF16 planes in the paged pool | 9.0 MiB + 4 KiB/token |
+
+The rings are always BF16; only the global visits use the KV codec. A round writes at most 8
+columns, so the 1024 rows a later query reads are never overwritten and the rings need no
+rollback. The committed conv state is a slot index: a verify span writes each column's conv
+history into its own slot, and commit selects a slot without copying. Global KV rolls back by
+frontier. A lane's KV page entitlement covers the prompt, up to 4,096 output tokens and the `K`
+positions a DSpark round writes past the frontier, and grows on demand up to its ceiling.
+
+The embedding table stays resident on the device. The planner's capacity curve starts from the
+fixed state of `max_concurrency` lanes, the workspace and a 192 MiB graph allowance, and each
+further page group adds the codec pages of the 8 global visits plus the draft planes with DSpark.
+The context limit is 262,144 positions, the relative-attention Op's largest visible-key envelope
+(`kRelativeAttentionMaxContext`). The planner rejects a larger `--max-context` at startup.
+
+### 17.3 Spans and CUDA Graphs
+
+Prefill runs one lane per call in chunks of the startup `--prefill-chunk`. A chunk also ends at
+every capture frontier and at the turn checkpoint, so the state there can be exported. A sliding
+visit wider than 8 columns gets the transient `[1024, W]` displaced-row pair that the attention Op
+requires. Decode is one compact batch of `B <= 8` rows at `W = 1`, with per-row selectors into the
+rings, conv slots and page tables.
+
+Decode and DSpark rounds replay CUDA Graphs; prefill is not captured. Each kind has one executable
+per batch size `1..max_concurrency`. Its profiles differ only in the attention envelope, the
+largest execution frontier they serve: 127, 511, 1087, 2047, 4095, and then doubling up to
+`capacity - 1`, which follows the relative-attention split policy. Switching profiles is an
+executable update. Tokens, positions, selectors and slot indices live in a fixed-address ingress
+that the host rewrites before each replay, and the workspace is empty at capture and at every
+round, so the captured scratch addresses are the replayed ones.
+
+### 17.4 L2 weight prefetch
+
+Decode is bandwidth-bound in the attention projections and latency-bound in the residual reads,
+blends, convolutions and attention, which leave DRAM idle. Decode and verify spans stage each
+attention projection's BF16 weights into L2 during the kernels before it: the input projection
+(about 40 MB) during the visit's AttnRes reads and controller blends, and the output
+projection (about 14 MB) during the convolutions and attention. The package names the byte
+ranges (`Variant::prefetch_attention_input/output`); `src/core/l2_prefetch` issues
+`prefetch.global.L2` for every 128-byte line. Prefill spans are compute-bound and skip it.
+
+Measured on an RTX 4090 at `rk4v4`, 4k-token prompts:
+
+- the prefetch took B=1 decode from 8.18 to 7.66 ms per token, and B=3 from 11.77 to 11.32 ms per
+  round. The concurrent DRAM traffic slows the blend, AttnRes and attention kernels, which offsets
+  part of the gain;
+- the launch uses 3 CTAs. More issuers make the memory system drop prefetches: a 40 MiB range
+  with a 20 us head start lost about 70% of its benefit at 32 CTAs, and 3 was fastest of 3-6;
+- each prefetch kind has its own side stream at the highest priority, which joins the main
+  stream once per span. With one shared stream or default priority, a prefetch could start late
+  and the next ones queued behind it and ran during the wrong visit. Timing became bimodal, and
+  decode was up to 0.8 ms per token slower than with no prefetch;
+- the experts and the unembedding get no prefetch. The experts are known only after routing, and
+  the 926 MB unembedding does not fit in L2.
+
+### 17.5 Prefix reuse and continuation images
+
+The rings cannot rewind, so a retained lane has two reusable depths.
+`AppendAtFrontier` applies when the prompt repeats the whole ledger up to the execution frontier,
+and `RestoreTurnCheckpoint` when it continues the previous prompt's end. Anything else is a
+`FullReset`. The turn checkpoint is the lane state at the prompt end of a reusable request, one
+token earlier for an image prompt so that an exact repeat still prefills its closing token. The
+last prefill chunk copies it asynchronously on a checkpoint stream into a per-lane pinned buffer,
+conv slots first, then ring rows. Decode waits on the conv copy before its first round and on the
+ring copy only once a round would overwrite a checkpointed row. There is no device checkpoint
+slot, because 180 MiB per lane would cost about 20k tokens of `rk4v4` KV per lane. A restore trims
+the pages to the checkpoint and copies the ring rows and conv state back.
+
+A continuation image (`impl/runtime/continuation_image.h`, format version 3) at frontier `F`
+holds:
+
+- `main.lane`: for every sliding visit, then with DSpark for draft layers 0 and 2, K then V as
+  BF16 `[128, n, 8]` for absolute positions `[F - n, F)`, `n = min(F, 1024)`, followed by every
+  visit's four committed conv streams. Rows are stored by absolute position, so an image restores
+  into any lane;
+- `main.global_kv.kv` (the descriptor) and one `main.global_kv.pNNN` segment per paged plane, in
+  logical page order, so content-addressed chunking shares the unchanged page prefix with the
+  previous turn's image. With DSpark the draft layer's two BF16 planes travel here;
+- `checkpoint.lane`, the lane state at the turn checkpoint, when the lane holds one.
+
+The prefix identity is the token ledger plus, for each image, its first placeholder position and
+the SHA-256 of its decoded width, height and RGB bytes. An image changes the identity of every
+deeper prefix. Restoring an image prompt requires Vision. The compatibility key covers the model
+and weights identity, the artifact fingerprint, the KV codec, page tokens, the sliding window,
+ring rows, the sliding and global visit counts, KV heads, head dimension, conv bytes, the token
+domain and the DSpark flag. The DSpark flag separates the two lane-state layouts. The image does
+not store `f_rnn` (section 12.1).
+
+Stable-prefix aliases are `@stable/inkling2/v2/<sha256>` over the key, the image version and the
+exact prefix. The end of the reasoning-effort block is the publish boundary. The prompt end
+publishes and rewrites the frontier, and only the last 8 message boundaries are looked up. A slot
+snapshot is a `ninfer/inkling2/session-snapshot` header, the binding and the encoded image.
+
+### 17.6 Vision seam
+
+The frontend decodes each image to RGB (alpha over the section 13.1 checkerboard), rejects a
+request whose images exceed the `--vision-max-tokens` cell budget (default 8,192), records the
+image identity and normalizes the pixels on the host into BF16 `[1200, patches]`. At admission,
+before the first prefill chunk, the Program encodes only the images with a cell at or past the
+reuse depth, writing their projected rows into the lane's image-row slab of
+`min(capacity, vision_max_tokens)` cells.
+The tower and the text use the same workspace at different times. Each prefill chunk's embedding
+step then copies the slab rows over the placeholder columns it covers, after `embedding_rmsnorm`.
+The slab persists across prefill chunks of other lanes, and the host pixels are released once
+encoded.
+
+### 17.7 DSpark round
+
+`impl/runtime/dspark.h` holds the drafter schedule; section 12.1 lists the rules it realizes. One
+round for `B` rows is one captured graph:
+
+1. propose `K` tokens per row from the anchor block and the row's committed draft context;
+2. build the verify ids (anchor plus proposals) and run the target over `K + 1` columns per row,
+   writing each column's conv state into its snapshot slot and capturing its four taps;
+3. accept with the shared speculative Op under each row's sampling parameters;
+4. append draft K/V for the licensed columns and keep the last licensed column's feature.
+
+The executor then commits a prefix of the licensed tokens. The Program advances the execution
+frontier by that count, trims the lane's KV pages to it, and selects the conv slot of the last
+committed column. The rings need no commit.
+
+## 18. Program qualification
+
+The Program is checked against the independent FP32 oracle (`tools/reference/inkling2_mini`) on
+teacher-forced continuation positions rather than prompt positions. Under A4, FP32 chunking moves
+BF16 roundings, router choices and NVFP4 scales enough that prompt-position comparisons measure
+chunking, not the Program (section 10). Per-visit relative errors localize a regression but do not
+define correctness.
+
+**Short fixture.** `ninfer_inkling2_mini_program_parity_test` runs the oracle's fixture as 12-token
+prefill chunks followed by teacher-forced decode steps, as the oracle ran it, and reads 5
+positions. Profile `a4`: top-1 5/5 for both codecs. KL mean / max is 6.1e-5 / 2.7e-4 for BF16 KV
+and 7.8e-4 / 3.8e-3 for `rk4v4`.
+
+**Corpus.** `tools/parity/inkling2_mini/corpus.py` builds five prompts of 233 tokens each: prose,
+Python, a mathematical specification, JSON and a Jinja template. Each contributes its final prompt
+token plus 8 forced steps, 45 readouts in all. KL is in nats against the one-call A4 oracle, with
+`rk4v4` KV:
+
+| Comparison | Top-1 | Mean KL | Max KL |
+|---|---|---:|---:|
+| Program | 43/45 | 0.01313 | 0.13847 |
+| Oracle A16 | 45/45 | 0.00936 | 0.13295 |
+| Oracle A4, split 116 + 117 | 41/45 | 0.01324 | 0.16894 |
+
+The criterion is that the Program against one-call A4 is no worse than the oracle's own chunking
+variation in top-1 and in mean and max KL. The Program meets it. At both Program disagreements, the
+split-prefill oracle chose the same runner-up, including one with a 51-point margin. Per-visit
+relative L2 grows from about 0.03 at visit 0 to about 0.2 at the late visits. It first exceeds
+both controls, marginally, at visit 2: 0.0448 against 0.0445 for A16.
+
+**Determinism and drafting.** A cold prefill is byte-identical across processes in all logits and
+all 48 visit outputs. Greedy output is token-identical with and without DSpark, including with
+Vision.
+
+**Vision.** `tools/parity/inkling2_mini/vision.py` compares graph-replayed embeddings with the FP32
+oracle. Relative L2 is 2.17% at 640x480 and 2.50% at 1280x960, inside the BF16 envelope: the
+oracle's own BF16-against-FP32 difference is 2.21% and 2.47%.
+
+**Tasks.** Greedy, `rk4v4`: GSM8K, first 50 test problems with medium reasoning, 48/50. Needle
+retrieval at 10%, 50% and 90% depth in 32k and 128k contexts, 6/6.
+
+## 19. Implementation map
 
 | Concern | Source |
 |---|---|
@@ -738,6 +934,16 @@ Sliding KV is at most `40 x 1023 x 4` KiB, about 160 MiB.
 | codec tests | `tests/targets/inkling2_mini/test_quant.py` |
 | DSpark drafter oracle and its fixture (taps, anchor, 7 draft logits) | `tools/reference/inkling2_mini/dspark.py` |
 | Program DSpark round against that fixture; verify-span call invariance | `tests/targets/inkling2_mini/test_dspark.cpp` |
+| Vision tower oracle | `tools/reference/inkling2_mini/vision.py` |
+| visit schedule, lane-state geometry | `src/targets/inkling2/export/ninfer/targets/inkling2/schedule.h`, `lane_state.h` |
+| persistent and span layouts | `src/targets/inkling2/impl/runtime/layout.h` |
+| Program: spans, graphs, prefetch, reuse, Vision | `src/targets/inkling2/impl/runtime/program.h` |
+| DSpark schedule | `src/targets/inkling2/impl/runtime/dspark.h` |
+| continuation image codec | `src/targets/inkling2/impl/runtime/continuation_image.h` |
+| dimensions and leaf families | `src/targets/inkling2_mini/impl/config.h`, `variant.h`, `leaves.cpp` |
+| L2 prefetch hint | `src/core/l2_prefetch.h` |
+| Program parity on the oracle fixture | `tests/targets/inkling2_mini/test_program_parity.cpp` |
+| corpus and Vision comparisons | `tools/parity/inkling2_mini/corpus.py`, `vision.py` |
 
 The oracle keeps packed experts resident on the GPU and decodes only selected experts at the
 point of use. The whole checkpoint occupies 17.6 GiB, and no FP32 copy of the expert tables

@@ -17,11 +17,12 @@ Tested Git revisions:
   `0795169393cab0f2c16246d4bac20dee735dc2a4`.
 
 The serving measurements characterize the two measured model IDs independently on one
-NVIDIA GeForce RTX 5090. A separate RTX 4090 (`sm_89`) long-context prefill section appears at the
-end of this file and is not comparable to the RTX 5090 tables. They cover long-context prefill and baseline decode with speculative
+NVIDIA GeForce RTX 5090. They cover long-context prefill and baseline decode with speculative
 decoding disabled, plus long-reasoning and cross-scenario decode with MTP and DFlash. The 27B
 results report its `groupwise-int` and `nvfp4` weight profiles separately. The concurrent
-decode-saturation campaign measures the same three artifact profiles at C=1, 2, 4, and 8.
+decode-saturation campaign measures the same three artifact profiles at C=1, 2, 4, and 8. The
+[`inkling2_mini`](#inkling2_mini) section and the `sm_89` long-context prefill section at the end
+of this file were measured on an RTX 4090 and are not comparable to the RTX 5090 tables.
 
 The single-request corpus requests were submitted serially to a persistent `ninfer-serve` process
 over the loopback OpenAI-compatible HTTP endpoint. Each reported corpus fixture used five fixed
@@ -512,6 +513,82 @@ The baseline and speculative-decode suites intentionally measure different suppo
 No per-scenario baseline/speculative speedup is reported.
 
 ## `inkling2_mini`
+
+Unless a section says otherwise, the Inkling 2 Mini results were measured on 2026-11-21 on one
+RTX 4090 (24 GB, `sm_89`, 480 W power limit, driver 615.71.09, CUDA 13.4.92, Release) with the
+`inkling2_mini.ninfer` artifact, CUDA Graphs on, 2,048-token prefill chunks and no drafter. Each
+point is one run.
+
+### Decode throughput
+
+Greedy decode of 256 tokens after a code prompt, in tok/s. Batched cells are aggregate /
+per-request and cover only the window in which every request was decoding.
+
+```bash
+build/bench/ninfer_inkling2_decode_bench --weights inkling2_mini.ninfer \
+  -b B -p CONTEXT -n 256 --prompt code --greedy [--kv-dtype bf16]
+```
+
+| Context | KV | B=1 | B=2 | B=3 |
+|---|---|---:|---:|---:|
+| 4,096 | `rk4v4` | 130.70 | 204.62 / 102.31 | 257.22 / 85.74 |
+| 32,768 | `rk4v4` | 124.92 | 190.39 / 95.20 | 238.67 / 79.56 |
+| 131,072 | `rk4v4` | 108.15 | 155.87 / 77.94 | 184.43 / 61.48 |
+| 4,096 | BF16 | 129.13 | | |
+
+Only the 8 global visits read the full context; the 40 sliding visits read at most 1,024 keys. At
+B=1, going from 4k to 128k costs 17% of the decode rate.
+
+### Cold prefill
+
+B=1, `rk4v4`, one fresh server per prompt length N. Every request log showed a full reset and
+computed prefill tokens equal to the prompt length. `prefill_tok_s` comes from the structured
+request log, as in the [RTX 4090 prefill section](#rtx-4090-sm_89-long-context-prefill). The
+prompts are random dictionary words with seed 0: 2,565, 20,723 and 82,966 words (W below).
+
+```bash
+build/apps/ninfer-serve inkling2_mini.ninfer --kv-dtype rk4v4 --max-concurrency 1 \
+  --max-context $((N + 512)) --prefill-chunk 2048 \
+  --continuation-cache off --no-prefix-reuse --request-log-jsonl FILE
+python3 scripts/prefill_probe.py --model inkling-2-mini --url URL --log FILE --max-tokens 1 \
+  --targets N --words-per-token "$(python3 -c "print((W + 0.1) / N)")"
+```
+
+| Tokens | Prefill (s) | tok/s | Median SM MHz | Median board W |
+|---:|---:|---:|---:|---:|
+| 4,096 | 0.911 | 4,495.8 | 2,678 | 96 (2 samples) |
+| 32,768 | 9.024 | 3,631.0 | 2,730 | 400 |
+| 131,072 | 62.195 | 2,107.4 | 2,730 | 360 |
+
+The 4,096-token prefill ends within one second, so the power sampler caught only two samples and
+its board power does not represent the run. The SM clock held at 2,730 MHz on the longer runs, so
+the lower rate at length is not throttling.
+
+### Context capacity
+
+The largest `--max-context`, in tokens, for which `--kv-capacity auto` sizes the shared KV pool
+(64-token pages, default 1 GiB headroom) to hold that context for each of B lanes at once. These
+are planner results after loading the weights, not served requests. "All" is Text, Vision and
+DSpark K=7 together.
+
+| Features | BF16, B=1 | BF16, B=3 | `rk4v4`, B=1 | `rk4v4`, B=3 |
+|---|---:|---:|---:|---:|
+| Text | 124,800 | 37,376 | 262,144 | 140,736 |
+| Text + Vision | 97,088 | 27,392 | 262,144 | 103,168 |
+| Text + DSpark K=7 | 89,024 | 25,728 | 256,384 | 74,176 |
+| All | 66,048 | 17,408 | 190,208 | 50,176 |
+
+At `rk4v4` and B=1, Text and Text + Vision stop at 262,144 tokens, the relative-attention Op's
+visible-key limit, before device memory runs out.
+
+### Decode time budget
+
+An `nsys` profile of B=1 decode at a 4k context, taken after optimization, attributes about 5.4 GB
+of DRAM traffic to each token: 2.59 GB of dense weights, 0.93 GB of unembedding and 1.84 GB of
+experts. At the card's bandwidth that puts the floor near 6 ms per token, against 7.66 ms
+measured. Prefetching the next attention projection's weights into L2 during the
+latency-bound kernels before it took decode from 8.18 to 7.66 ms per token. The prefetch design is
+in [the model reference](maintainer/inkling-2-mini-model.md#174-l2-weight-prefetch).
 
 ### DSpark decode
 
