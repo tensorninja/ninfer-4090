@@ -12,11 +12,12 @@ docs (`concurrent-inference-architecture.md`, `paged-kv-cache.md`, `inkling-2-mi
 | Ops | `src/ops` | every kernel; the family calls the Op contracts through the package leaves |
 | Executor | `src/runtime/engine` | unchanged scheduling; family types come from `Package` aliases, and Qwen-only paths are compiled only for packages that declare them |
 
-The Qwen3.8 family shares no type or state with Inkling2. Code both families need moves to
-`src/core` or `src/runtime`. Two moves are needed: `RetainedSessionSnapshot` moves to the runtime
-contract (done in this round), and the codec-aware multi-layer `qwen3_8::PagedKVCache` and its
-view move to `src/core` when the Inkling2 Program is built. It is a physical KV container, which
-AGENTS.md assigns to core.
+The Qwen3.8 family shares no type or state with Inkling2. Code both families need lives in
+`src/core` or `src/runtime`. `RetainedSessionSnapshot` moved to the runtime contract in this round.
+`src/core` already owns the physical containers the Program composes directly: `PagedKVPool` and
+`PagedKVAllocation` (codec pages, logical export and import) for the 8 global visits, and
+`CyclicKVCache` (lane export and import) for the 40 sliding rings. Qwen's multi-layer
+`PagedKVCache` wrapper stays Qwen's.
 
 ## Visit schedule as data
 
@@ -146,25 +147,43 @@ Program-vs-oracle criteria are therefore distributional and measured on teacher-
 continuation positions, not prompt positions. Per-Op checks stay against the independent oracle
 at real shapes.
 
-## Op interfaces the runtime needs (status against the current headers)
+## Op interfaces the runtime needs (against the merged headers, 525eae7c)
 
-- **Mixer, short_conv**: static `weight` is documented as tap-major `[C,4]` (`j*C+c`), but the
-  artifact keeps the checkpoint layout `[C,1,4]` (`c*4+k`, oldest tap first, `k=3` is the current
-  input). The converter does not transpose, so the Op must read `c*4+k`. The global `static_w
-  [4,1024]` is newest tap first (row 0 multiplies the current input), per the model reference.
-- **Mixer, loop_message_blend**: `down`, `gain` and `forget` are documented as stacked
-  `[.., S]` tensors. The artifact stores one tensor per stream (`controllers/{attn,k,v,mlp}/*`),
-  so the Op needs per-stream tensors.
-- **Mixer, block_attention_residual**: `norm_weight [D,Q]` is stacked, but the global layers'
-  q, k and v input norms are three separate tensors. The Op needs per-query norm tensors. The
-  `[3,2304]` rows are q, k, v. It also needs an unnormed FP32-mix output (controller
-  destinations and the prelude mix), the two-source message read with four queries, and an FP32
-  `P + attn_out` source without rounding at non-boundary MLP reads.
-- **Attention**: the sliding and paged forms match the plan. The family still needs a canonical
-  ring row export and import, which is core work, not an Op.
-- **MoE**: `ExpertBank` and its views match the artifact planes. The workspace query covers
-  sizing.
-- **Dense**: `attn_input_proj` (with taps) and `linear_fp32` match. o_proj `[2304,3072]` is
-  registered.
-- **Unassigned**: the DSpark drafter (RoPE attention with context K/V, the dense MLP 9216 and the
-  Markov head) and the Vision tower Ops.
+Bound views already match these Ops: `short_conv` `weight` ne `[4,C]` (`c*4+j`, oldest tap
+first), `dynamic_short_conv` `static_taps` ne `[C,4]` (`l*C+c`, lag 0 current),
+`relative_attention` scales ne `[128,24]`/`[16,24]` and `proj` ne `[1024,16]`,
+`sigmoid_top8_router` BF16 `[128,2304]` plus FP32 bias, `ExpertBank` NVFP4 and MXFP8 planes,
+`attn_input_proj` (with taps), `linear` o_proj `[2304,3072]`, `linear_fp32` unembed,
+`embedding_rmsnorm`, `tanh_softcap` and the FP32-logit sampler.
+
+Mismatches with the artifact, which keeps one tensor per checkpoint name (AGENTS.md forbids
+runtime weight repacking, so either the Op or the converter must change):
+
+- **`loop_message_blend`** wants `down [2D,R,S]`, `gain`/`forget [R,D,S]` and
+  `norm_weight [D,S]` stacked over streams. The artifact stores `controllers/{attn,k,v,mlp}/*`
+  separately, and a global layer's q/k/v norms are three separate tensors. The attention
+  streams (S=3) and the mlp stream (S=1) are separate calls in any case, because the MLP input
+  exists only after attention. Options: per-stream tensor arrays in the Op, or the converter
+  stacks `{k,v,attn}` per core layer. S=1 calls work today at three times the launches.
+- **`block_attention_residual`** wants `norm_weight [D,Q]` stacked. The global attention-input
+  read (Q=3, outside loop passes) has three separate `q/k/v_input_norm` tensors.
+- **Message queries**: a visit's four queries are rows `cross_pass[2j], kv[2j], kv[2j+1],
+  cross_pass[2j+1]` of two tensors, so no single `[D,4]` view exists. Two Q=2 reads (the `kv` row
+  pair, then the `cross_pass` pair) into adjacent slabs of one `[D,T,4]` message buffer give
+  stream order `(k, v, q, mlp)`. The attention blend then consumes slabs 0–2 and the mlp blend
+  slab 3. That needs no Op change, but it fixes the controller stream order to `(k, v, attn)`.
+- **eps**: the `block_attention_residual` header says the message and prelude-destination
+  reads use `eps = 0`. vLLM passes `0.0` there as `norm_eps`, which is unread because those reads
+  have no norm weight, and keeps the source `eps = 1e-6` (`nvidia/loop.py:228-236,362-370`,
+  `ops/attn_res.py:244-253`). The Program passes `eps = 1e-6` for every read, and the header's
+  domain note should be corrected.
+
+Missing:
+
+- DSpark drafter Ops: RoPE attention over block plus context K/V, sliding context for drafter
+  layers 0 and 2, the 9216 SiLU MLP, the Markov head GRU and folded bias, and the `fuse_weight`
+  softmax tap mix.
+- Vision tower Ops: interleaved 2D-RoPE bidirectional attention, `ln_pre`/LayerNorm with bias,
+  exact GELU MLP, bilinear position-embedding resize, 2×2 merge and projector.
+- A frontier-trimmed ring export. Core `export_cyclic_kv_lane` exports the whole padded lane
+  (180 MiB), which is canonical only because the ring capacity is part of the compatibility key.
