@@ -269,11 +269,11 @@ Metrics compare(const Capture& capture, const SafeTensors& fixture,
 // Runs the fixture's chunked prefill and teacher-forced decode through one Program lane.
 Capture run(const RuntimeModelView& model, ninfer::DeviceContext& device,
             ninfer::KvCacheStorage codec, const std::vector<ninfer::TokenId>& prompt_ids,
-            const std::vector<ninfer::TokenId>& all_ids) {
+            const std::vector<ninfer::TokenId>& all_ids, unsigned chunk = kChunk) {
     ninfer::EngineOptions options;
-    options.max_context        = 64;
+    options.max_context        = std::max(64U, static_cast<unsigned>(all_ids.size()) + 16U);
     options.max_concurrency    = 1;
-    options.prefill_chunk      = kChunk;
+    options.prefill_chunk      = chunk;
     options.kv_cache           = codec;
     options.use_cuda_graph     = false;
     auto planner               = family::make_sequence_planner<Variant>(device, options);
@@ -326,7 +326,8 @@ int main() {
         const std::filesystem::path directory(fixtures);
         std::ifstream manifest_file(directory / "manifest.json");
         const auto manifest = nlohmann::json::parse(manifest_file);
-        if (manifest.at("chunk").get<int>() != kChunk) {
+        const char* capture_path = std::getenv("NINFER_INKLING2_MINI_CAPTURE");
+        if (!capture_path && manifest.at("chunk").get<int>() != kChunk) {
             throw std::runtime_error("fixtures were not written with 12-token chunks");
         }
         const auto prompt_ids = manifest.at("prompt_ids").get<std::vector<ninfer::TokenId>>();
@@ -342,6 +343,41 @@ int main() {
             Package::construct_loaded_model(std::move(load_plan), std::move(materialized));
         device.synchronize();
         const RuntimeModelView& view = model->impl().data.runtime;
+
+        if (capture_path) {
+            const auto forced = manifest.at("continuation_ids").get<std::vector<ninfer::TokenId>>();
+            if (forced.empty()) { throw std::runtime_error("expected teacher-forced tokens"); }
+            auto ids = prompt_ids;
+            ids.insert(ids.end(), forced.begin(), forced.end());
+            const auto capture =
+                run(view, device, ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64,
+                    prompt_ids, ids, manifest.at("chunk").get<unsigned>());
+            if (capture.readouts.size() != forced.size() + 1) {
+                throw std::runtime_error("missing continuation readouts");
+            }
+            const std::filesystem::path dir(capture_path);
+            std::filesystem::create_directories(dir);
+            std::ofstream visits(dir / "visits.bin", std::ios::binary);
+            std::ofstream logits(dir / "logits.bin", std::ios::binary);
+            for (int v = 0; v < kVisits; ++v) {
+                for (const auto& row : capture.readouts) {
+                    visits.write(
+                        reinterpret_cast<const char*>(capture.visits.data() +
+                                                      (v * ids.size() + row.position) * kHidden),
+                        kHidden * sizeof(std::uint16_t));
+                }
+            }
+            for (const auto& row : capture.readouts) {
+                logits.write(reinterpret_cast<const char*>(row.logits.data()),
+                             kDomain * sizeof(float));
+            }
+            visits.close();
+            logits.close();
+            if (!visits || !logits) {
+                throw std::runtime_error("cannot write qualification capture");
+            }
+            return 0;
+        }
 
         const SafeTensors a4(directory / "a4.safetensors");
         const SafeTensors a16(directory / "a16.safetensors");
