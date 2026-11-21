@@ -1,5 +1,7 @@
 #include "block_scaled_oracle.h"
+#include "core/device.h"
 #include "ninfer/ops/block_scaled_experts.h"
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -16,7 +18,7 @@ std::vector<T> read(const DeviceBuffer& d) {
     return v;
 }
 
-void codec(int k, bool nv) {
+void codec(int k, bool nv, size_t offset = 0) {
     constexpr int t = 103;
     std::mt19937 gen(41);
     std::uniform_real_distribution<float> random(-4, 4);
@@ -34,10 +36,10 @@ void codec(int k, bool nv) {
             if (r == 7) c = bf(j % 16 == 15 ? 6.f : (j % 15) * .25f);
             h[r * k + j] = c;
         }
-    DeviceBuffer x(h.size() * 2), q(nv ? h.size() / 2 : h.size()), s(h.size() / (nv ? 16 : 32)),
-        a(4 * t);
-    x.copy_from_host(h.data(), x.bytes);
-    Tensor xt(x.p, DType::BF16, {k, t}),
+    DeviceBuffer x(offset + h.size() * 2), q(nv ? h.size() / 2 : h.size()),
+        s(h.size() / (nv ? 16 : 32)), a(4 * t);
+    x.copy_from_host(h.data(), h.size() * 2, offset);
+    Tensor xt(static_cast<std::byte*>(x.p) + offset, DType::BF16, {k, t}),
         qt(q.p, nv ? DType::U8 : DType::FP8_E4M3FN, {nv ? k / 2 : k, t}),
         st(s.p, nv ? DType::FP8_E4M3FN : DType::U8, {nv ? k / 16 : k / 32, t}),
         at(a.p, DType::FP32, {t});
@@ -59,7 +61,7 @@ void codec(int k, bool nv) {
     }
 }
 
-void router() {
+void router(bool nv) {
     int k = 2304, t = 17;
     std::mt19937 gen(651);
     std::uniform_real_distribution<float> random(-1, 1);
@@ -75,11 +77,30 @@ void router() {
     db.copy_from_host(b.data(), db.bytes);
     Tensor xt(dx.p, DType::BF16, {k, t}), wt(dw.p, DType::BF16, {k, 128}),
         bt(db.p, DType::FP32, {128}), it(di.p, DType::I32, {8, t}), pt(dp.p, DType::FP32, {8, t});
-    ops::sigmoid_top8_router(xt, wt, bt, it, pt, nullptr);
+    auto format = nv ? ops::ExpertBlockFormat::Nvfp4 : ops::ExpertBlockFormat::Mxfp8;
+    WorkspaceArena planes(t * 2400 + 3 * 256),
+        scratch(ops::sigmoid_top8_quant_workspace_capacity_bytes(t, t));
+    auto act = ops::alloc_expert_activation(planes, format, t);
+    ops::sigmoid_top8_quant(xt, wt, bt, it, pt, format, act, scratch, nullptr);
     auto ids     = read<int>(di);
     auto weights = read<float>(dp);
+    std::vector<uint8_t> codes(act.codes.bytes()), scales(act.scales.bytes());
+    std::vector<float> amax(t);
+    CUDA_CHECK(cudaMemcpy(codes.data(), act.codes.data, codes.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(scales.data(), act.scales.data, scales.size(), cudaMemcpyDeviceToHost));
+    if (nv)
+        CUDA_CHECK(
+            cudaMemcpy(amax.data(), act.amax.data, act.amax.bytes(), cudaMemcpyDeviceToHost));
     double worst = 0;
     for (int r = 0; r < t; r++) {
+        std::vector<float> v(k);
+        std::transform(x.begin() + r * k, x.begin() + (r + 1) * k, v.begin(), from_bf);
+        auto ref = quant(v, nv);
+        if (!std::equal(ref.codes.begin(), ref.codes.end(), codes.begin() + r * ref.codes.size()) ||
+            !std::equal(ref.scales.begin(), ref.scales.end(),
+                        scales.begin() + r * ref.scales.size()) ||
+            (nv && std::bit_cast<uint32_t>(ref.amax) != std::bit_cast<uint32_t>(amax[r])))
+            throw std::runtime_error("router activation codec mismatch");
         std::array<double, 128> s;
         std::array<int, 128> perm;
         std::iota(perm.begin(), perm.end(), 0);
@@ -102,6 +123,16 @@ void router() {
             worst = std::max(worst, err);
         }
     }
+    // Reindex a non-tie token from the middle of the batch to column zero.
+    int row = 11;
+    planes.reset();
+    auto one = ops::alloc_expert_activation(planes, format, 1);
+    Tensor x1(static_cast<uint16_t*>(dx.p) + row * k, DType::BF16, {k, 1}),
+        i1(di.p, DType::I32, {8, 1}), p1(dp.p, DType::FP32, {8, 1});
+    ops::sigmoid_top8_quant(x1, wt, bt, i1, p1, format, one, scratch, nullptr);
+    if (!std::equal(ids.begin() + 8 * row, ids.begin() + 8 * (row + 1), read<int>(di).begin()) ||
+        std::memcmp(weights.data() + row * 8, read<float>(dp).data(), 8 * sizeof(float)))
+        throw std::runtime_error("router call invariance");
     std::cout << "router max absolute gamma error " << worst << '\n';
 }
 } // namespace
@@ -110,6 +141,8 @@ int main() {
     for (int k : {32, 1152, 2304})
         for (bool nv : {false, true}) codec(k, nv);
     codec(16, true);
-    router();
+    codec(2320, true, 2); // Naturally aligned BF16 subview and a partial final tile.
+    router(true);
+    router(false);
     std::cout << "exact codecs passed\n";
 }

@@ -22,7 +22,7 @@ struct Grouping {
 };
 
 struct ExpertScratch {
-    Codes x, y;
+    Codes y;
     Grouping group;
     __nv_bfloat16* activated;
     __nv_bfloat16* projected;
@@ -36,7 +36,7 @@ __host__ __device__ inline constexpr int tile_capacity(int t) {
     return t + 112;
 } // ceil(p/8) slack <=128*7/8
 
-void launch_block_experts(bool nv, const __nv_bfloat16* x, const int* ids, const float* gammas,
-                          Matrix up, Matrix down, void* dst, bool fp32, ExpertScratch scratch,
-                          int t, cudaStream_t stream);
+void launch_block_experts(bool nv, Codes x, const int* ids, const float* gammas, Matrix up,
+                          Matrix down, void* dst, bool fp32, ExpertScratch scratch, int t,
+                          cudaStream_t stream);
 } // namespace ninfer::ops::detail

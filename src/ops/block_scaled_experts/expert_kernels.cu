@@ -215,27 +215,24 @@ __global__ void project_single(Codes a, Matrix w, const int* ids, const float* g
 template <class D>
 __global__ void combine(const __nv_bfloat16* rows, D* dst) {
     int t = blockIdx.x;
-    for (int n = threadIdx.x; n < 2304; n += blockDim.x) {
-        float v = 0;
-        for (int j = 0; j < 8; j++) v += float(rows[(t * 8 + j) * 2304 + n]);
-        dst[t * 2304 + n] = D(v);
-    }
+    int n   = blockIdx.y * blockDim.x + threadIdx.x;
+    float v = 0;
+    for (int j = 0; j < 8; j++) v += float(rows[(t * 8 + j) * 2304 + n]);
+    dst[t * 2304 + n] = D(v);
 }
 
 template <bool Nv, bool Grouped, bool Large = false>
-void execute(const __nv_bfloat16* x, const int* ids, const float* gammas, Matrix up, Matrix down,
-             ExpertScratch p, int t, cudaStream_t stream) {
+void execute(Codes x, const int* ids, const float* gammas, Matrix up, Matrix down, ExpertScratch p,
+             int t, cudaStream_t stream) {
     int tiles = Grouped ? tile_capacity(t) : 8 * t;
-    launch_block_quant(x, p.x.q, p.x.s, p.x.a, t, 2304, stream);
     if constexpr (Large)
         grouped_project<Nv, true>
-            <<<dim3(36, t / 4 + 128), 256, 0, stream>>>(p.x, up, gammas, p.group, t, p.activated);
+            <<<dim3(36, t / 4 + 128), 256, 0, stream>>>(x, up, gammas, p.group, t, p.activated);
     else if constexpr (Nv && !Grouped)
-        project_single<true>
-            <<<dim3(288, tiles), 128, 0, stream>>>(p.x, up, ids, gammas, p.activated);
+        project_single<true><<<dim3(288, tiles), 128, 0, stream>>>(x, up, ids, gammas, p.activated);
     else
         project<Nv, true, Grouped>
-            <<<dim3(144, tiles), 128, 0, stream>>>(p.x, up, ids, gammas, p.group, t, p.activated);
+            <<<dim3(144, tiles), 128, 0, stream>>>(x, up, ids, gammas, p.group, t, p.activated);
     CUDA_CHECK(cudaGetLastError());
     launch_block_quant(p.activated, p.y.q, p.y.s, p.y.a, t * 8, 1152, stream);
     if constexpr (Large)
@@ -251,14 +248,15 @@ void execute(const __nv_bfloat16* x, const int* ids, const float* gammas, Matrix
 }
 } // namespace
 
-void launch_block_experts(bool nv, const __nv_bfloat16* x, const int* ids, const float* gamma,
-                          Matrix up, Matrix down, void* dst, bool fp32, ExpertScratch p, int t,
+void launch_block_experts(bool nv, Codes x, const int* ids, const float* gamma, Matrix up,
+                          Matrix down, void* dst, bool fp32, ExpertScratch p, int t,
                           cudaStream_t stream) {
     if (group_experts(t)) {
         group_slots<<<128, 32, 0, stream>>>(p.group, ids, t);
         CUDA_CHECK(cudaGetLastError());
-        bool large = t >= 128 && ((uintptr_t(up.q) | uintptr_t(down.q)) % 16 == 0) &&
-                     ((uintptr_t(up.s) | uintptr_t(down.s)) % 4 == 0);
+        bool large = t >= 128 &&
+                     ((uintptr_t(up.q) | uintptr_t(down.q) | uintptr_t(x.q)) % 16 == 0) &&
+                     ((uintptr_t(up.s) | uintptr_t(down.s) | uintptr_t(x.s)) % 4 == 0);
         group_tiles<<<1, 128, 0, stream>>>(p.group, t, large ? 32 : 8);
         CUDA_CHECK(cudaGetLastError());
         if (large && nv)
@@ -274,9 +272,10 @@ void launch_block_experts(bool nv, const __nv_bfloat16* x, const int* ids, const
     else
         execute<false, false>(x, ids, gamma, up, down, p, t, stream);
     if (fp32)
-        combine<<<t, 256, 0, stream>>>(p.projected, static_cast<float*>(dst));
+        combine<<<dim3(t, 2304 / 64), 64, 0, stream>>>(p.projected, static_cast<float*>(dst));
     else
-        combine<<<t, 256, 0, stream>>>(p.projected, static_cast<__nv_bfloat16*>(dst));
+        combine<<<dim3(t, 2304 / 64), 64, 0, stream>>>(p.projected,
+                                                       static_cast<__nv_bfloat16*>(dst));
     CUDA_CHECK(cudaGetLastError());
 }
 } // namespace ninfer::ops::detail

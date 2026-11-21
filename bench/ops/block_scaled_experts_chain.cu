@@ -127,6 +127,7 @@ int main() {
     Tensor gt(dg.p, DType::FP32, {8, 1});
     WorkspaceArena arena(
         ops::block_scaled_experts_workspace_capacity_bytes(ops::ExpertBlockFormat::Mxfp8, 1, 1));
+    WorkspaceArena planes(4096);
     ctx.synchronize();
     for (int mode : {0, 1, 2}) {
         cudaGraph_t graph;
@@ -142,9 +143,14 @@ int main() {
             auto* x = static_cast<uint16_t*>(states.p) + 2304 * n;
             Tensor xt(x, DType::BF16, {2304, 1}), ot(x + 2304, DType::BF16, {2304, 1}),
                 it(static_cast<int*>(di.p) + 8 * i, DType::I32, {8, 1});
-            ops::block_scaled_experts(
-                xt, it, gt, nv ? ops::ExpertBlockFormat::Nvfp4 : ops::ExpertBlockFormat::Mxfp8,
-                b[0], b[1], ot, arena, ctx.stream);
+            auto f     = nv ? ops::ExpertBlockFormat::Nvfp4 : ops::ExpertBlockFormat::Mxfp8;
+            auto scope = planes.scope();
+            auto a     = ops::alloc_expert_activation(planes, f, 1);
+            if (nv)
+                ops::nvfp4_activation_quant(xt, a.codes, a.scales, a.amax, ctx.stream);
+            else
+                ops::mxfp8_activation_quant(xt, a.codes, a.scales, ctx.stream);
+            ops::block_scaled_experts(a, it, gt, f, b[0], b[1], ot, arena, ctx.stream);
             traffic += 8. * 2304 * (2304 + 1152) * (nv ? .5625 : 1.03125);
             n++;
         }
