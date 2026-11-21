@@ -14,6 +14,7 @@ The initial storage registry contains exactly these identities:
 | `contiguous-le-v1` | tensor layout | `BF16`, `FP32`, `I32` | rank `0..16` | 256 bytes |
 | `row-split-k128-v1` | tensor layout | `Q4G64_F16S`, `Q5G64_F16S`, `Q6G64_F16S`, `W8G32_F16S` | rank 2 `[N,K]` | 256 bytes |
 | `blockscale-k16-m128x4-v1` | tensor layout | `NVFP4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
+| `expert-plane-row-major-v1` | tensor layout | `E2M1`, `E4M3FN`, `UE8M0` | rank 3 `[E,N,W]`; even `W` for `E2M1` | 256 bytes |
 | `raw-bytes-v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These are closed identities, not templates. A format/layout combination not present in the table is
@@ -295,7 +296,16 @@ The scale word's byte offset within the scale plane is:
 Layout decoding must recover the original packed E2M1 words, natural `[N,K/16]` E4M3FN scale-word
 matrix, and exact divisor word. It never decodes and re-encodes either floating-point format.
 
-## 5. `raw-bytes-v1`
+## 5. `expert-plane-row-major-v1`
+
+An object stores one tightly packed plane for all experts. The last axis varies fastest. For
+logical coordinate `[e,n,w]`, let `i = (e*N+n)*W+w`. `E4M3FN` and `UE8M0` store the word at byte
+`i`; `bytes = E*N*W`. For `E2M1`, `W` must be even: byte `i//2` holds the even word in bits 0–3
+and the odd word in bits 4–7. Its length is `E*N*(W/2)`. Dimensions are positive. There is no
+internal padding or swizzle. The checkpoint contract identifies the code/scale companions and
+maps each scale word to weight coordinates.
+
+## 6. `raw-bytes-v1`
 
 `raw-bytes-v1` is a required-resource encoding, not a tensor layout. Its enclosing object payload is
 the resource byte string itself:
@@ -310,7 +320,7 @@ trailing padding. The resource object's JSON `bytes` is its exact nonzero length
 returns the complete span unchanged. A model contract assigns a resource name and interprets those
 bytes; the common encoding does not infer that meaning from the name.
 
-## 6. Decode boundary
+## 7. Decode boundary
 
 Layout decoding yields only persistent logical words:
 
@@ -319,6 +329,7 @@ Layout decoding yields only persistent logical words:
   `0..K-1`, discarding physical columns `K..K_pad-1`;
 - `blockscale-k16-m128x4-v1` yields the packed E2M1 words, natural E4M3FN group-scale words, and
   matrix-level FP32 weight divisor;
+- `expert-plane-row-major-v1` yields one natural-order expert code or scale plane;
 - `raw-bytes-v1` yields the enclosing resource bytes.
 
 Dequantized values follow the reconstruction rule in `tensor-formats.md`. This document does

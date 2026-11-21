@@ -1,13 +1,13 @@
 # NInfer Persistent Tensor Numeric Formats
 
-This reference defines the eight persistent numeric tensor formats accepted by current `.ninfer`
+This reference defines the persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
 applicable, and conformance boundaries. Container framing, physical byte layouts, checkpoint
 assignment, kernels, and runtime-state codecs are defined separately.
 
 ## 1. Registered formats
 
-NInfer has exactly eight persistent numeric tensor formats in three categories.
+NInfer has eleven persistent numeric tensor formats in four categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -31,6 +31,18 @@ The block-scaled floating-point weight format is:
 | Canonical name | Code | K group | Block scale | Global field |
 |---|---|---:|---|---|
 | `NVFP4` | E2M1, 4 bits/weight | 16 | one E4M3FN word/group | one positive FP32 weight divisor |
+
+Three expert-plane formats store individual components of an already quantized bank:
+
+| Canonical name | Logical word | Value |
+|---|---:|---|
+| `E2M1` | 4 bits | Signed code, magnitude indexed by bits 0–2: `0, .5, 1, 1.5, 2, 3, 4, 6`; bit 3 is the sign. |
+| `E4M3FN` | 8 bits | E4M3 finite encoding, including signed zero and the two NaN words (Section 3.3). |
+| `UE8M0` | 8 bits | Unsigned biased exponent: `2^(word-127)` for `0..254`; `255` denotes NaN. |
+
+The converter preserves every word. These three formats describe a single code or scale plane,
+not a reconstructed weight. The [Inkling contract](inkling-2-mini-artifact.md) binds the planes
+and FP32 outer scales. It does not reinterpret the single-divisor `NVFP4` format.
 
 This is a closed registry, not a template from which arbitrary scalar types, bit widths, and group
 sizes may be constructed. In particular, `FP16`, `I64`, `Q4G32_F16S`, `Q6G128_F16S`, and
@@ -70,7 +82,7 @@ The registry keeps the following concerns separate.
 
 A **persistent numeric format** defines the logical words needed to recover a numeric tensor from
 an artifact. The closed registry contains direct scalar formats, grouped signed-integer formats,
-and the block-scaled `NVFP4` format. It does not identify a tensor's model role, physical byte
+the block-scaled `NVFP4` format and expert-plane formats. It does not identify a tensor's model role, physical byte
 layout, or supported consumer.
 
 ### 2.2 Direct scalar format
@@ -145,9 +157,10 @@ among other things:
 
 One format may have more than one deliberately supported layout, but every layout must decode to
 exactly the same direct words or logical codes and scales. The currently registered layouts are
-`contiguous-le-v1` for direct words, `row-split-k128-v1` for grouped signed-integer formats, and
-`blockscale-k16-m128x4-v1` for `NVFP4`. Their byte order, plane packing, padding, swizzle, divisor
-placement, and alignment rules belong to the layout registry, not to these eight numeric formats.
+`contiguous-le-v1` for direct words, `row-split-k128-v1` for grouped signed-integer formats,
+`blockscale-k16-m128x4-v1` for `NVFP4`, and `expert-plane-row-major-v1` for expert planes.
+Their byte order, plane packing, padding, swizzle, divisor
+placement, and alignment rules belong to the layout registry, not to the numeric formats.
 
 ### 2.7 Compute profile and kernel support
 
@@ -684,7 +697,7 @@ meanings defined here.
 
 ## 9. Checkpoint and model boundary
 
-This registry does not say where any of the eight formats are used. A checkpoint numeric-format
+This registry does not assign formats to checkpoints. A checkpoint numeric-format
 document must separately define, for every persisted source tensor or derived tensor:
 
 - its source checkpoint identity and source tensor or derivation;
@@ -817,8 +830,8 @@ This decision leaves directory, metadata encoding, integrity, sharding, and phys
 to the container and layout contracts. This numeric-format decision does not leave the following
 questions open:
 
-- persistent low-bit weights use the four grouped signed-integer identities or the exact `NVFP4`
-  identity; no spelling constructs another scheme;
+- persistent low-bit weights use the four grouped signed-integer identities, the exact `NVFP4`
+  identity, or named expert planes bound by the Inkling contract; no spelling constructs another scheme;
 - direct persistent tensors use only `BF16`, `FP32`, and `I32`, with the exact logical words in
   Section 3.1;
 - quantization groups run along the final logical dimension and never cross a leading coordinate;

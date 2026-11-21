@@ -23,6 +23,10 @@ StorageLayout storage_layout_for(NumericFormat format) {
         return StorageLayout::RowSplitK128V1;
     case NumericFormat::NVFP4:
         return StorageLayout::BlockScaleK16M128x4V1;
+    case NumericFormat::E2M1:
+    case NumericFormat::E4M3FN:
+    case NumericFormat::UE8M0:
+        return StorageLayout::ExpertPlaneRowMajorV1;
     }
     throw std::logic_error("unhandled numeric format");
 }
@@ -45,6 +49,10 @@ QType qtype_for(NumericFormat format) {
         return QType::W8G32_F16S;
     case NumericFormat::NVFP4:
         return QType::NVFP4;
+    case NumericFormat::E2M1:
+    case NumericFormat::E4M3FN:
+    case NumericFormat::UE8M0:
+        throw std::invalid_argument("a single expert plane is not a scaled weight");
     }
     throw std::logic_error("unhandled numeric format");
 }

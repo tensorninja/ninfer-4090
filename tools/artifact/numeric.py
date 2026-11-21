@@ -36,7 +36,15 @@ class Nvfp4Format:
     group_size: int
 
 
-NumericFormat: TypeAlias = DirectFormat | QuantFormat | Nvfp4Format
+@dataclass(frozen=True, slots=True)
+class ExpertPlaneFormat:
+    """Individual code or scale words, not a complete scaled weight."""
+
+    name: str
+    bits: int
+
+
+NumericFormat: TypeAlias = DirectFormat | QuantFormat | Nvfp4Format | ExpertPlaneFormat
 
 
 BF16 = DirectFormat("BF16", 2)
@@ -60,8 +68,14 @@ QUANT_FORMATS = MappingProxyType(
     }
 )
 NVFP4_FORMATS = MappingProxyType({NVFP4.name: NVFP4})
+EXPERT_PLANE_FORMATS = MappingProxyType({
+    item.name: item for item in (
+        ExpertPlaneFormat("E2M1", 4), ExpertPlaneFormat("E4M3FN", 8),
+        ExpertPlaneFormat("UE8M0", 8),
+    )
+})
 NUMERIC_FORMATS = MappingProxyType(
-    {**DIRECT_FORMATS, **QUANT_FORMATS, **NVFP4_FORMATS}
+    {**DIRECT_FORMATS, **QUANT_FORMATS, **NVFP4_FORMATS, **EXPERT_PLANE_FORMATS}
 )
 
 

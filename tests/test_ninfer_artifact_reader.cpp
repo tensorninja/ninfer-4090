@@ -113,6 +113,8 @@ void test_registered_sizes() {
     const std::array<std::uint64_t, 2> q5_shape  = {2, 130};
     const std::array<std::uint64_t, 2> q6_shape  = {1, 64};
     const std::array<std::uint64_t, 2> w8_shape  = {1, 33};
+    constexpr auto plane                         = StorageLayout::ExpertPlaneRowMajorV1;
+    const std::array<std::uint64_t, 3> bank      = {2, 3, 32};
 
     if (tensor_encoded_size(direct, NumericFormat::BF16, shape_2x3) != 12 ||
         tensor_encoded_size(direct, NumericFormat::FP32, {}) != 4 ||
@@ -120,9 +122,19 @@ void test_registered_sizes() {
         tensor_encoded_size(rows, NumericFormat::Q4G64_F16S, q4_shape) != 260 ||
         tensor_encoded_size(rows, NumericFormat::Q5G64_F16S, q5_shape) != 528 ||
         tensor_encoded_size(rows, NumericFormat::Q6G64_F16S, q6_shape) != 516 ||
-        tensor_encoded_size(rows, NumericFormat::W8G32_F16S, w8_shape) != 264) {
+        tensor_encoded_size(rows, NumericFormat::W8G32_F16S, w8_shape) != 264 ||
+        tensor_encoded_size(plane, NumericFormat::E2M1, bank) != 96 ||
+        tensor_encoded_size(plane, NumericFormat::E4M3FN, bank) != 192 ||
+        tensor_encoded_size(plane, NumericFormat::UE8M0, bank) != 192) {
         throw std::runtime_error("registered encoded-size calculation is wrong");
     }
+    expect_artifact_error([&] { tensor_encoded_size(plane, NumericFormat::NVFP4, bank); },
+                          "matrix-divisor format in a component plane");
+    expect_artifact_error([&] { tensor_encoded_size(plane, NumericFormat::UE8M0, shape_2x3); },
+                          "rank-two expert plane");
+    const std::array<std::uint64_t, 3> odd = {2, 2, 3};
+    expect_artifact_error([&] { tensor_encoded_size(plane, NumericFormat::E2M1, odd); },
+                          "odd nibble row");
 }
 
 void test_normative_fixture() {
