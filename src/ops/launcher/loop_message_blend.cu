@@ -1,9 +1,9 @@
 // Implements: include/ninfer/ops/loop_message_blend.h
 // Launch policy: T*S > 512 is the fused grid (ceil(T/8), S) of 256-thread CTAs with
 // loop_blend_smem_bytes(D) dynamic shared memory (opted in once per process); T*S <= 512 is the
-// split route (down, gate, norm), faster up to that row count on RTX 4090 at D=2304. Both
-// evaluate the kernel header's canonical arithmetic. Streams reach the kernels as per-stream
-// base pointers in the argument block.
+// one-launch split route (down CTAs, then gate CTAs that also normalize), faster up to that row
+// count on RTX 4090 at D=2304. Both evaluate the kernel header's canonical arithmetic. Streams
+// reach the kernels as per-stream base pointers in the argument block.
 #include "ops/launcher/loop_message_blend.h"
 
 #include "ops/common/math.h"
@@ -13,7 +13,7 @@
 namespace ninfer::ops::detail {
 
 void loop_message_blend_launch(std::span<const LoopMessageBlendStream> streams, float pair_eps,
-                               float norm_eps, cudaStream_t stream) {
+                               float norm_eps, Tensor& sync, cudaStream_t stream) {
     const int D                = streams[0].message.ne[0];
     const int T                = streams[0].message.ne[1];
     const int S                = static_cast<int>(streams.size());
@@ -49,13 +49,12 @@ void loop_message_blend_launch(std::span<const LoopMessageBlendStream> streams, 
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    loop_message_blend_down_kernel<<<dim3(tiles, S, 2 * D / kLoopBlendKSlice),
-                                     kLoopBlendDownThreads, 0, stream>>>(args);
-    CUDA_CHECK(cudaGetLastError());
-    loop_message_blend_gate_kernel<<<dim3(D / kLoopBlendSliceRows, S, tiles), kLoopBlendThreads, 0,
-                                     stream>>>(args);
-    CUDA_CHECK(cudaGetLastError());
-    loop_message_blend_norm_kernel<<<dim3(T, S), kLoopBlendThreads, 0, stream>>>(args);
+    args.S     = S;
+    args.tiles = static_cast<std::int32_t>(tiles);
+    args.sync  = static_cast<int*>(sync.data);
+    const unsigned ctas =
+        tiles * static_cast<unsigned>(S * (4 * 2 * D / kLoopBlendKSlice + D / kLoopBlendGateRows));
+    loop_message_blend_split_kernel<<<ctas, kLoopBlendSplitThreads, 0, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
 }
 

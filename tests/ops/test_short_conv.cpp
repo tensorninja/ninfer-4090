@@ -1,9 +1,11 @@
 #include "ninfer/ops/short_conv.h"
 #include "ops/op_tester.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -318,14 +320,22 @@ int run_call_invariance(bool dynamic, std::int32_t C, bool epilogue, std::uint32
         if (dynamic) {
             Tensor taps = view.slice(0, C, 4 * H);
             taps.ne[1] = pl.W; taps.ne[2] = pl.B; taps.nb[2] = taps.nb[1] * pl.W;
-            ops::dynamic_short_conv_snapshot(x, taps, weight, states_t, none, initial_t, base_t, out, nullptr);
+            const ops::ShortConvSnapshotStream one{
+                .x = x, .weight = weight, .taps = taps, .states = states_t, .out = out};
+            ops::dynamic_short_conv_snapshot({&one, 1}, none, initial_t, base_t, nullptr);
         } else {
             Tensor res = none, add = none;
             if (epilogue) {
                 res = Tensor(static_cast<std::uint16_t*>(d_res.p) + static_cast<std::size_t>(pl.start) * C, DType::BF16, {C, pl.W, pl.B});
                 add = Tensor(static_cast<std::uint16_t*>(d_add.p) + static_cast<std::size_t>(pl.start) * C, DType::BF16, {C, pl.W, pl.B});
             }
-            ops::short_conv_snapshot(x, weight, states_t, none, initial_t, base_t, res, add, out, nullptr);
+            const ops::ShortConvSnapshotStream one{.x        = x,
+                                                   .weight   = weight,
+                                                   .states   = states_t,
+                                                   .residual = res,
+                                                   .addend   = add,
+                                                   .out      = out};
+            ops::short_conv_snapshot({&one, 1}, none, initial_t, base_t, nullptr);
         }
         cuda_synchronize();
         const std::string what = label + " snapshot W=" + std::to_string(pl.W) + " B=" +
@@ -348,6 +358,7 @@ struct SnapshotCase {
     std::int32_t B;
     bool masked;
     bool epilogue;
+    bool paired = false; // a second stream with its own weights, states and out in the same call
 };
 
 int run_snapshot(const SnapshotCase& sc, std::uint32_t seed) {
@@ -431,22 +442,40 @@ int run_snapshot(const SnapshotCase& sc, std::uint32_t seed) {
     Tensor initial_t(d_initial.p, DType::I32, {sc.B});
     Tensor base_t(d_base.p, DType::I32, {sc.B});
     Tensor out(d_out.data(), DType::BF16, {sc.C, sc.W, sc.B});
-    if (sc.dynamic) {
-        Tensor taps = full.slice(0, sc.C, 4 * H);
-        ops::dynamic_short_conv_snapshot(x, taps, weight, states_t, valid_t, initial_t, base_t, out,
-                                         nullptr);
-    } else {
-        Tensor res, add;
-        if (sc.epilogue) {
-            res = Tensor(d_residual.p, DType::BF16, {sc.C, sc.W, sc.B});
-            add = Tensor(d_addend.p, DType::BF16, {sc.C, sc.W, sc.B});
-        } else {
-            res.data = nullptr;
-            add.data = nullptr;
-        }
-        ops::short_conv_snapshot(x, weight, states_t, valid_t, initial_t, base_t, res, add, out,
-                                 nullptr);
+    const Tensor taps = sc.dynamic ? full.slice(0, sc.C, 4 * H) : Tensor();
+    Tensor res, add;
+    if (sc.epilogue) {
+        res = Tensor(d_residual.p, DType::BF16, {sc.C, sc.W, sc.B});
+        add = Tensor(d_addend.p, DType::BF16, {sc.C, sc.W, sc.B});
     }
+    const auto snapshot = [&](std::span<const ops::ShortConvSnapshotStream> streams) {
+        if (sc.dynamic) {
+            ops::dynamic_short_conv_snapshot(streams, valid_t, initial_t, base_t, nullptr);
+        } else {
+            ops::short_conv_snapshot(streams, valid_t, initial_t, base_t, nullptr);
+        }
+    };
+    // The paired stream: its own weights, states and out over the same x, taps and epilogue.
+    const std::vector<float> weight2 =
+        random_bf16(static_cast<std::size_t>(4) * sc.C, seed + 11, -1.0F, 1.0F);
+    DeviceBuffer d_weight2 = to_device_bf16(weight2);
+    DeviceBuffer d_states2 = to_device_bf16(states);
+    DeviceBuffer d_out2(plane * 2);
+    Tensor weight2_t = weight;
+    weight2_t.data   = d_weight2.p;
+    const ops::ShortConvSnapshotStream first{.x        = x,
+                                             .weight   = weight,
+                                             .taps     = taps,
+                                             .states   = states_t,
+                                             .residual = res,
+                                             .addend   = add,
+                                             .out      = out};
+    ops::ShortConvSnapshotStream second = first;
+    second.weight                       = weight2_t;
+    second.states                       = Tensor(d_states2.p, DType::BF16, {sc.C, 3, slots});
+    second.out                          = Tensor(d_out2.p, DType::BF16, {sc.C, sc.W, sc.B});
+    const std::array<ops::ShortConvSnapshotStream, 2> pair{first, second};
+    snapshot(std::span<const ops::ShortConvSnapshotStream>(pair.data(), sc.paired ? 2 : 1));
     cuda_synchronize();
 
     int failures                  = 0;
@@ -476,6 +505,22 @@ int run_snapshot(const SnapshotCase& sc, std::uint32_t seed) {
     failures += verify_exact((label + " states").c_str(),
                              from_device<std::uint16_t>(d_states, expected_states.size()),
                              to_bits(expected_states));
+    if (sc.paired) {
+        // The paired stream reproduces its own single-stream call bit for bit.
+        DeviceBuffer d_states3 = to_device_bf16(states);
+        DeviceBuffer d_out3(plane * 2);
+        ops::ShortConvSnapshotStream alone = second;
+        alone.states                       = Tensor(d_states3.p, DType::BF16, {sc.C, 3, slots});
+        alone.out                          = Tensor(d_out3.p, DType::BF16, {sc.C, sc.W, sc.B});
+        snapshot({&alone, 1});
+        cuda_synchronize();
+        failures +=
+            verify_exact((label + " paired out").c_str(), from_device<std::uint16_t>(d_out2, plane),
+                         from_device<std::uint16_t>(d_out3, plane));
+        failures += verify_exact((label + " paired states").c_str(),
+                                 from_device<std::uint16_t>(d_states2, states.size()),
+                                 from_device<std::uint16_t>(d_states3, states.size()));
+    }
     return failures;
 }
 
@@ -512,6 +557,12 @@ int main() {
         failures += run_snapshot({dynamic, C, 16, 2, false, false}, seed++);
     }
     failures += run_snapshot({false, 1024, 4, 5, true, false}, seed++);
+    // Paired key/value streams of one visit: local (static) and global (dynamic) layers.
+    for (const std::int32_t B : {1, 3}) {
+        failures += run_snapshot({false, 1024, 1, B, false, false, true}, seed++);
+        failures += run_snapshot({true, 1024, 1, B, false, false, true}, seed++);
+    }
+    failures += run_snapshot({false, 2304, 8, 3, true, true, true}, seed++);
     std::cout << (failures ? "FAIL" : "OK") << " short_conv\n";
     return failures ? 1 : 0;
 }

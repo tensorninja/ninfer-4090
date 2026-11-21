@@ -9,6 +9,9 @@
 namespace ninfer::ops {
 
 inline constexpr int kLoopMessageBlendMaxStreams = 4;
+// I32 elements of the synchronization workspace: two counters for each of the at most 68
+// (8-token tile, stream) pairs of a call with T*S <= 512.
+inline constexpr int kLoopMessageBlendSyncInts = 136;
 
 // One stream of a loop_message_blend call. Every member is a separate tensor; the weights are the
 // checkpoint's per-controller tensors as stored (no stacking over streams).
@@ -63,12 +66,14 @@ struct LoopMessageBlendStream {
  *   message or out overlaps no other tensor of the call; dests, weights and norm weights may be
  *   shared between streams.
  *
- * Workspace: none (the split route keeps its partial sums in out before the final write).
- * Execution: one launch sequence for all streams on `stream`; capturable. T*S > 512 is one fused
- *   launch (CTA = one stream x 8 tokens); T*S <= 512 is three weight-parallel launches (down
- *   K-slices, gate row slices, norm).
+ * Workspace: `sync`, I32 [kLoopMessageBlendSyncInts], 4-byte aligned, all zero on entry and on
+ *   return; the caller zeroes it once and dedicates it to one stream. The split route keeps its
+ *   partial sums in out before the final write.
+ * Execution: one launch for all streams on `stream`; capturable. T*S > 512 is the fused route
+ *   (CTA = one stream x 8 tokens); T*S <= 512 is the weight-parallel route, whose gate CTAs wait
+ *   on counters in `sync` for the down CTAs of the same launch.
  */
 void loop_message_blend(std::span<const LoopMessageBlendStream> streams, float pair_eps,
-                        float norm_eps, cudaStream_t stream);
+                        float norm_eps, Tensor& sync, cudaStream_t stream);
 
 } // namespace ninfer::ops

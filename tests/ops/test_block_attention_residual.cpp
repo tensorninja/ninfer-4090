@@ -1,11 +1,13 @@
 #include "ninfer/ops/block_attention_residual.h"
 #include "ops/op_tester.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <iostream>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -115,8 +117,21 @@ struct Run {
     int failures = 0;
 };
 
-Run run_device(const Case& c, const std::vector<float>& src, const std::vector<float>& queries,
-               const std::vector<float>& weight, const std::string& label) {
+// Device inputs and the guarded out of one read; the out slabs have the same token capacity as
+// the block stack and the gaps must stay untouched.
+struct Prepared {
+    DeviceBuffer d_stack, d_last, d_add, d_q;
+    std::vector<DeviceBuffer> d_w;
+    std::vector<Tensor> t_w;
+    std::unique_ptr<GuardedDeviceBuffer> d_out;
+    std::size_t out_bytes = 0;
+    ops::BlockAttentionResidualRead read;
+};
+
+std::unique_ptr<Prepared> prepare(const Case& c, const std::vector<float>& src,
+                                  const std::vector<float>& queries,
+                                  const std::vector<float>& weight) {
+    auto p                     = std::make_unique<Prepared>();
     const std::size_t plane    = static_cast<std::size_t>(c.D) * c.T;
     const std::size_t cap_slab = static_cast<std::size_t>(c.D) * c.capacity;
     // Block stack of capacity `capacity` tokens per slab; slabs beyond T stay poisoned.
@@ -126,43 +141,43 @@ Run run_device(const Case& c, const std::vector<float>& src, const std::vector<f
     }
     std::vector<float> last(src.begin() + c.N * plane, src.begin() + (c.N + 1) * plane);
     std::vector<float> add(src.begin() + (c.N + 1) * plane, src.begin() + (c.N + 2) * plane);
-    DeviceBuffer d_stack = to_device(stack);
-    DeviceBuffer d_last  = to_device_bf16(last);
-    DeviceBuffer d_add   = to_device_bf16(add);
-    DeviceBuffer d_q     = to_device_f32(queries);
+    p->d_stack = to_device(stack);
+    p->d_last  = to_device_bf16(last);
+    p->d_add   = to_device_bf16(add);
+    p->d_q     = to_device_f32(queries);
     // One separate norm-weight tensor per query, as the checkpoint stores them.
-    std::vector<DeviceBuffer> d_w;
-    std::vector<Tensor> t_w;
     if (c.normed) {
         for (std::int32_t q = 0; q < c.Q; ++q) {
-            d_w.push_back(to_device_bf16(
+            p->d_w.push_back(to_device_bf16(
                 std::vector<float>(weight.begin() + q * c.D, weight.begin() + (q + 1) * c.D)));
-            t_w.emplace_back(d_w.back().p, DType::BF16, std::initializer_list<std::int32_t>{c.D});
+            p->t_w.emplace_back(p->d_w.back().p, DType::BF16,
+                                std::initializer_list<std::int32_t>{c.D});
         }
     }
-    // out slabs at the same token capacity as the block stack; the gaps must stay untouched.
-    const std::size_t elt       = c.normed ? 2 : 4;
-    const std::size_t out_bytes = cap_slab * c.Q * elt;
-    GuardedDeviceBuffer d_out(out_bytes);
-    d_out.fill(0xff);
+    const std::size_t elt = c.normed ? 2 : 4;
+    p->out_bytes          = cap_slab * c.Q * elt;
+    p->d_out              = std::make_unique<GuardedDeviceBuffer>(p->out_bytes);
+    p->d_out->fill(0xff);
 
-    Tensor blocks;
+    ops::BlockAttentionResidualRead& r = p->read;
     if (c.N > 0) {
-        blocks       = Tensor(d_stack.p, DType::BF16, {c.D, c.capacity, c.N});
-        blocks       = blocks.slice(1, 0, c.T);
+        r.blocks = Tensor(p->d_stack.p, DType::BF16, {c.D, c.capacity, c.N}).slice(1, 0, c.T);
     }
-    Tensor t_last(d_last.p, DType::BF16, {c.D, c.T});
-    Tensor t_add = c.addend ? Tensor(d_add.p, DType::BF16, {c.D, c.T}) : Tensor();
-    Tensor t_q(d_q.p, DType::FP32, {c.D, c.Q});
-    if (!c.addend) { t_add.data = nullptr; }
-    Tensor t_out =
-        Tensor(d_out.data(), c.normed ? DType::BF16 : DType::FP32, {c.D, c.capacity, c.Q})
-            .slice(1, 0, c.T);
-    ops::block_attention_residual(blocks, t_last, t_add, t_q, t_w, kEps, kNormEps, t_out, nullptr);
-    cuda_synchronize();
+    r.last         = Tensor(p->d_last.p, DType::BF16, {c.D, c.T});
+    r.addend       = c.addend ? Tensor(p->d_add.p, DType::BF16, {c.D, c.T}) : Tensor();
+    r.queries      = Tensor(p->d_q.p, DType::FP32, {c.D, c.Q});
+    r.norm_weights = p->t_w;
+    r.out = Tensor(p->d_out->data(), c.normed ? DType::BF16 : DType::FP32, {c.D, c.capacity, c.Q})
+                .slice(1, 0, c.T);
+    return p;
+}
 
+Run collect(const Case& c, Prepared& p, const std::string& label) {
+    const std::size_t plane    = static_cast<std::size_t>(c.D) * c.T;
+    const std::size_t cap_slab = static_cast<std::size_t>(c.D) * c.capacity;
+    const std::size_t elt      = c.normed ? 2 : 4;
     Run run;
-    const std::vector<std::uint8_t> raw = from_device<std::uint8_t>(d_out.data(), out_bytes);
+    const std::vector<std::uint8_t> raw = from_device<std::uint8_t>(p.d_out->data(), p.out_bytes);
     for (std::int32_t q = 0; q < c.Q; ++q) {
         const std::uint8_t* slab = raw.data() + q * cap_slab * elt;
         for (std::size_t i = 0; i < plane; ++i) {
@@ -185,8 +200,17 @@ Run run_device(const Case& c, const std::vector<float>& src, const std::vector<f
             }
         }
     }
-    run.failures += d_out.verify_guards(label + " out");
+    run.failures += p.d_out->verify_guards(label + " out");
     return run;
+}
+
+Run run_device(const Case& c, const std::vector<float>& src, const std::vector<float>& queries,
+               const std::vector<float>& weight, const std::string& label) {
+    const std::unique_ptr<Prepared> p = prepare(c, src, queries, weight);
+    ops::block_attention_residual(p->read.blocks, p->read.last, p->read.addend, p->read.queries,
+                                  p->read.norm_weights, kEps, kNormEps, p->read.out, nullptr);
+    cuda_synchronize();
+    return collect(c, *p, label);
 }
 
 int run_case(const Case& c, std::uint32_t seed) {
@@ -260,6 +284,51 @@ int run_call_invariance(const Case& base, std::uint32_t seed) {
     return failures;
 }
 
+// A grouped call reproduces every read's single-call bits, whatever the other reads are: the
+// controlled-visit group of the decode loop (the attention read and the two message reads over
+// the bank), with a normed read mixed in.
+int run_grouped(std::int32_t T, std::uint32_t seed) {
+    const std::string label = "attn_res grouped T=" + std::to_string(T);
+    const std::array<Case, 3> cases{Case{2304, T, 3, 3, false, false, T + 2},
+                                    Case{2304, T, 1, 2, false, false, T},
+                                    Case{2304, T, 1, 2, false, true, T + 1}};
+    std::array<std::unique_ptr<Prepared>, 3> prepared;
+    std::array<Run, 3> single;
+    std::array<ops::BlockAttentionResidualRead, 3> reads;
+    int failures = 0;
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const Case& c                = cases[i];
+        const std::vector<float> src = make_sources(c, seed + static_cast<std::uint32_t>(i));
+        std::vector<float> queries(static_cast<std::size_t>(c.D) * c.Q);
+        std::vector<float> weight(static_cast<std::size_t>(c.D) * c.Q);
+        fill_uniform(queries, seed + 101U + static_cast<std::uint32_t>(i), -2.0F, 2.0F);
+        fill_uniform(weight, seed + 111U + static_cast<std::uint32_t>(i), 0.25F, 1.75F);
+        round_to_bf16(weight);
+        single[i] = run_device(c, src, queries, weight, label + " single");
+        failures += single[i].failures;
+        prepared[i] = prepare(c, src, queries, weight);
+        reads[i]    = prepared[i]->read;
+    }
+    for (std::size_t count = 1; count <= reads.size(); ++count) {
+        for (std::size_t i = 0; i < count; ++i) { prepared[i]->d_out->fill(0xff); }
+        ops::block_attention_residual(
+            std::span<const ops::BlockAttentionResidualRead>(reads.data(), count), kEps, kNormEps,
+            nullptr);
+        cuda_synchronize();
+        for (std::size_t i = 0; i < count; ++i) {
+            const Run got = collect(cases[i], *prepared[i], label);
+            failures += got.failures;
+            if (got.bits != single[i].bits) {
+                std::cerr << label << ": read " << i << " of " << count
+                          << " differs from its single call\n";
+                ++failures;
+            }
+        }
+    }
+    if (failures == 0) { std::cout << "    " << label << ": every read matches its single call\n"; }
+    return failures;
+}
+
 int run_rejects() {
     DeviceBuffer buf(1 << 20);
     auto* base = static_cast<unsigned char*>(buf.p);
@@ -280,6 +349,20 @@ int run_rejects() {
     const Tensor three[3] = {w, w, w};
     expect_reject(two, 1e-6F, "two norm weights for three queries");
     expect_reject(three, 0.0F, "eps = 0");
+
+    // Two reads of one group writing the same out.
+    const ops::BlockAttentionResidualRead read{.blocks       = Tensor(),
+                                               .last         = last,
+                                               .addend       = Tensor(),
+                                               .queries      = queries,
+                                               .norm_weights = std::span<const Tensor>(three),
+                                               .out          = out};
+    const std::array<ops::BlockAttentionResidualRead, 2> twice{read, read};
+    try {
+        ops::block_attention_residual(twice, 1e-6F, 1e-6F, nullptr);
+        std::cerr << "block_attention_residual: overlapping outs were accepted\n";
+        ++failures;
+    } catch (const std::invalid_argument&) {}
     return failures;
 }
 
@@ -309,6 +392,7 @@ int main() {
     failures += run_call_invariance({2304, 0, 4, 1, true, true, 0}, seed++);
     failures += run_call_invariance({2304, 0, 2, 3, false, true, 0}, seed++);
     failures += run_call_invariance({2304, 0, 1, 4, false, false, 0}, seed++);
+    for (const std::int32_t T : {1, 3, 64}) { failures += run_grouped(T, seed++); }
     failures += run_rejects();
     std::cout << (failures ? "FAIL" : "OK") << " block_attention_residual\n";
     return failures ? 1 : 0;

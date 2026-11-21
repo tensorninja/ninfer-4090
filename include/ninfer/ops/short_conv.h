@@ -4,6 +4,8 @@
 
 #include <cuda_runtime.h>
 
+#include <span>
+
 namespace ninfer::ops {
 
 /**
@@ -46,6 +48,10 @@ namespace ninfer::ops {
  *   The caller reserves [base,base+W) for every row; reservations are disjoint and no row writes
  *   another row's initial slot (a row's own initial slot may lie in its reservation).
  *   1 <= B <= 8 and 1 <= W <= 16.
+ *   A snapshot call convolves 1 to kShortConvSnapshotMaxStreams streams in one launch (the key and
+ *   value convolutions of a visit). Each stream has its own x, weights, taps, states, epilogue and
+ *   out; all share C, W, B and the slot metadata, are all static or all dynamic, and either all
+ *   or none have an addend. Every stream writes exactly the bits of its own single-stream call.
  *
  * Supported domain:
  *   All tensors BF16 except the I32 slot metadata. x and taps may be column views of a wider
@@ -63,6 +69,8 @@ namespace ninfer::ops {
  * Effects:
  *   Writes all of out and the documented state slots. Inputs are read-only; out does not overlap
  *   an input or a state; the state storage does not overlap x, taps, weights, metadata or out.
+ *   Across the streams of a snapshot call, an out or a state storage overlaps no tensor of
+ *   another stream.
  *
  * Workspace: none.
  * Execution: on `stream`; capturable.
@@ -70,19 +78,30 @@ namespace ninfer::ops {
 void short_conv(const Tensor& x, const Tensor& weight, const Tensor& state_in, Tensor& state_out,
                 const Tensor& residual, const Tensor& addend, Tensor& out, cudaStream_t stream);
 
-void short_conv_snapshot(const Tensor& x, const Tensor& weight, Tensor& states,
+inline constexpr int kShortConvSnapshotMaxStreams = 2;
+
+// One stream of a snapshot call. Static: `weight` is the [4,C] taps and `taps` is empty. Dynamic:
+// `weight` is static_taps [C,4], `taps` is [4H,W,B], and residual and addend are empty.
+struct ShortConvSnapshotStream {
+    Tensor x;
+    Tensor weight;
+    Tensor taps;
+    Tensor states;
+    Tensor residual;
+    Tensor addend;
+    Tensor out;
+};
+
+void short_conv_snapshot(std::span<const ShortConvSnapshotStream> streams,
                          const Tensor& valid_columns, const Tensor& initial_state_slots,
-                         const Tensor& snapshot_base_slots, const Tensor& residual,
-                         const Tensor& addend, Tensor& out, cudaStream_t stream);
+                         const Tensor& snapshot_base_slots, cudaStream_t stream);
 
 void dynamic_short_conv(const Tensor& x, const Tensor& taps, const Tensor& static_taps,
                         const Tensor& state_in, Tensor& state_out, Tensor& out,
                         cudaStream_t stream);
 
-void dynamic_short_conv_snapshot(const Tensor& x, const Tensor& taps, const Tensor& static_taps,
-                                 Tensor& states, const Tensor& valid_columns,
-                                 const Tensor& initial_state_slots,
-                                 const Tensor& snapshot_base_slots, Tensor& out,
-                                 cudaStream_t stream);
+void dynamic_short_conv_snapshot(std::span<const ShortConvSnapshotStream> streams,
+                                 const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                 const Tensor& snapshot_base_slots, cudaStream_t stream);
 
 } // namespace ninfer::ops

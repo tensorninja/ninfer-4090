@@ -57,7 +57,8 @@ void Variant::project_output(const GlobalProjectionPayload& weights, const Tenso
 }
 
 void Variant::blend(const LoopControllerPayload& weights,
-                    std::span<const inkling2::ControllerStreamCall> streams, cudaStream_t stream) {
+                    std::span<const inkling2::ControllerStreamCall> streams, Tensor& sync,
+                    cudaStream_t stream) {
     if (streams.empty() || streams.size() > ops::kLoopMessageBlendMaxStreams) {
         throw std::invalid_argument("loop controller call has an invalid stream count");
     }
@@ -76,7 +77,7 @@ void Variant::blend(const LoopControllerPayload& weights,
     }
     ops::loop_message_blend(
         std::span<const ops::LoopMessageBlendStream>(calls.data(), streams.size()), kEps, kEps,
-        stream);
+        sync, stream);
 }
 
 std::size_t Variant::post_mixer_workspace_bytes(int max_tokens) {

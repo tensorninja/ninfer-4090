@@ -106,6 +106,72 @@ void require_snapshot(const Tensor& x, const Tensor& states, const Tensor& valid
     require_dense(out, DType::BF16, C, W, B, "out");
 }
 
+// Whether the byte ranges spanned by two strided tensors intersect.
+bool overlap(const Tensor& a, const Tensor& b) {
+    if (a.data == nullptr || b.data == nullptr) { return false; }
+    const auto extent = [](const Tensor& t) {
+        std::int64_t span = static_cast<std::int64_t>(dtype_size(t.dtype));
+        for (int i = 0; i < 4; ++i) { span += static_cast<std::int64_t>(t.ne[i] - 1) * t.nb[i]; }
+        return span;
+    };
+    const auto a0 = reinterpret_cast<std::intptr_t>(a.data);
+    const auto b0 = reinterpret_cast<std::intptr_t>(b.data);
+    return a0 < b0 + extent(b) && b0 < a0 + extent(a);
+}
+
+// Validates the streams of a snapshot call and returns the dynamic head size (0 when static).
+std::int32_t require_snapshot_streams(std::span<const ShortConvSnapshotStream> streams,
+                                      const Tensor& valid_columns,
+                                      const Tensor& initial_state_slots,
+                                      const Tensor& snapshot_base_slots, bool dynamic) {
+    if (streams.empty() ||
+        streams.size() > static_cast<std::size_t>(kShortConvSnapshotMaxStreams)) {
+        fail("a snapshot call holds 1 to " + std::to_string(kShortConvSnapshotMaxStreams) +
+             " streams");
+    }
+    const Tensor& x0    = streams[0].x;
+    std::int32_t head   = 0;
+    const bool epilogue = streams[0].addend.data != nullptr;
+    for (const ShortConvSnapshotStream& s : streams) {
+        if (s.x.ne[0] != x0.ne[0] || s.x.ne[1] != x0.ne[1] || s.x.ne[2] != x0.ne[2]) {
+            fail("the streams of a snapshot call must share C, W and B");
+        }
+        require_snapshot(s.x, s.states, valid_columns, initial_state_slots, snapshot_base_slots,
+                         s.out);
+        if (dynamic) {
+            if (s.residual.data != nullptr || s.addend.data != nullptr) {
+                fail("the dynamic convolution has no residual epilogue");
+            }
+            const std::int32_t h = require_dynamic(s.x, s.taps, s.weight, s.x.ne[1], s.x.ne[2]);
+            if (head != 0 && h != head) { fail("the streams must share the head size"); }
+            head = h;
+        } else {
+            if (s.taps.data != nullptr) { fail("the static convolution takes no taps"); }
+            require_static_weight(s.weight, s.x.ne[0]);
+            require_epilogue(s.residual, s.addend, s.x.ne[0], s.x.ne[1], s.x.ne[2]);
+            if ((s.addend.data != nullptr) != epilogue) {
+                fail("either every stream or none has an addend");
+            }
+        }
+    }
+    // Written tensors of one stream overlap nothing of another stream.
+    for (std::size_t i = 0; i < streams.size(); ++i) {
+        for (std::size_t j = 0; j < streams.size(); ++j) {
+            if (i == j) { continue; }
+            const ShortConvSnapshotStream& o = streams[j];
+            for (const Tensor* written : {&streams[i].out, &streams[i].states}) {
+                for (const Tensor* other :
+                     {&o.x, &o.weight, &o.taps, &o.states, &o.residual, &o.addend, &o.out}) {
+                    if (overlap(*written, *other)) {
+                        fail("an out or states of one stream overlaps another stream");
+                    }
+                }
+            }
+        }
+    }
+    return head;
+}
+
 } // namespace
 
 void short_conv(const Tensor& x, const Tensor& weight, const Tensor& state_in, Tensor& state_out,
@@ -113,25 +179,26 @@ void short_conv(const Tensor& x, const Tensor& weight, const Tensor& state_in, T
     require_sequence(x, state_in, state_out, out);
     require_static_weight(weight, x.ne[0]);
     require_epilogue(residual, addend, x.ne[0], x.ne[1], 1);
-    const detail::ShortConvLaunch launch{&x,         &weight,   nullptr, 0,       &residual,
-                                         &addend,    &out,      x.ne[1], 1,       &state_in,
-                                         &state_out, nullptr,   nullptr, nullptr, nullptr};
+    const Tensor none;
+    const detail::ShortConvLaunch launch{.x         = &x,
+                                         .weight    = &weight,
+                                         .taps      = &none,
+                                         .head_dim  = 0,
+                                         .residual  = &residual,
+                                         .addend    = &addend,
+                                         .out       = &out,
+                                         .state_in  = &state_in,
+                                         .state_out = &state_out};
     detail::short_conv_sequence_launch(launch, false, stream);
 }
 
-void short_conv_snapshot(const Tensor& x, const Tensor& weight, Tensor& states,
+void short_conv_snapshot(std::span<const ShortConvSnapshotStream> streams,
                          const Tensor& valid_columns, const Tensor& initial_state_slots,
-                         const Tensor& snapshot_base_slots, const Tensor& residual,
-                         const Tensor& addend, Tensor& out, cudaStream_t stream) {
-    require_snapshot(x, states, valid_columns, initial_state_slots, snapshot_base_slots, out);
-    require_static_weight(weight, x.ne[0]);
-    require_epilogue(residual, addend, x.ne[0], x.ne[1], x.ne[2]);
-    const detail::ShortConvLaunch launch{&x,       &weight,         nullptr,
-                                         0,        &residual,       &addend,
-                                         &out,     x.ne[1],         x.ne[2],
-                                         nullptr,  nullptr,         &states,
-                                         &valid_columns, &initial_state_slots, &snapshot_base_slots};
-    detail::short_conv_snapshot_launch(launch, false, stream);
+                         const Tensor& snapshot_base_slots, cudaStream_t stream) {
+    require_snapshot_streams(streams, valid_columns, initial_state_slots, snapshot_base_slots,
+                             false);
+    detail::short_conv_snapshot_launch(streams, 0, valid_columns, initial_state_slots,
+                                       snapshot_base_slots, false, stream);
 }
 
 void dynamic_short_conv(const Tensor& x, const Tensor& taps, const Tensor& static_taps,
@@ -139,25 +206,26 @@ void dynamic_short_conv(const Tensor& x, const Tensor& taps, const Tensor& stati
                         cudaStream_t stream) {
     require_sequence(x, state_in, state_out, out);
     const std::int32_t head_dim = require_dynamic(x, taps, static_taps, x.ne[1], 1);
-    const detail::ShortConvLaunch launch{&x,      &static_taps, &taps,   head_dim, nullptr,
-                                         nullptr, &out,         x.ne[1], 1,        &state_in,
-                                         &state_out, nullptr,   nullptr, nullptr,  nullptr};
+    const Tensor none;
+    const detail::ShortConvLaunch launch{.x         = &x,
+                                         .weight    = &static_taps,
+                                         .taps      = &taps,
+                                         .head_dim  = head_dim,
+                                         .residual  = &none,
+                                         .addend    = &none,
+                                         .out       = &out,
+                                         .state_in  = &state_in,
+                                         .state_out = &state_out};
     detail::short_conv_sequence_launch(launch, true, stream);
 }
 
-void dynamic_short_conv_snapshot(const Tensor& x, const Tensor& taps, const Tensor& static_taps,
-                                 Tensor& states, const Tensor& valid_columns,
-                                 const Tensor& initial_state_slots,
-                                 const Tensor& snapshot_base_slots, Tensor& out,
-                                 cudaStream_t stream) {
-    require_snapshot(x, states, valid_columns, initial_state_slots, snapshot_base_slots, out);
-    const std::int32_t head_dim = require_dynamic(x, taps, static_taps, x.ne[1], x.ne[2]);
-    const detail::ShortConvLaunch launch{&x,       &static_taps,    &taps,
-                                         head_dim, nullptr,         nullptr,
-                                         &out,     x.ne[1],         x.ne[2],
-                                         nullptr,  nullptr,         &states,
-                                         &valid_columns, &initial_state_slots, &snapshot_base_slots};
-    detail::short_conv_snapshot_launch(launch, true, stream);
+void dynamic_short_conv_snapshot(std::span<const ShortConvSnapshotStream> streams,
+                                 const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                 const Tensor& snapshot_base_slots, cudaStream_t stream) {
+    const std::int32_t head_dim = require_snapshot_streams(
+        streams, valid_columns, initial_state_slots, snapshot_base_slots, true);
+    detail::short_conv_snapshot_launch(streams, head_dim, valid_columns, initial_state_slots,
+                                       snapshot_base_slots, true, stream);
 }
 
 } // namespace ninfer::ops

@@ -30,7 +30,8 @@ struct Variant : LeafTypes {
                                Tensor& out, cudaStream_t stream);
 
     static void blend(const LoopControllerPayload& weights,
-                      std::span<const inkling2::ControllerStreamCall> streams, cudaStream_t stream);
+                      std::span<const inkling2::ControllerStreamCall> streams, Tensor& sync,
+                      cudaStream_t stream);
 
     // Router plus block-scaled experts: BF16 [hidden,T] to BF16 [hidden,T].
     [[nodiscard]] static std::size_t post_mixer_workspace_bytes(int max_tokens);
