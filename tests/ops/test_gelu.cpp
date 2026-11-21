@@ -90,6 +90,7 @@ int main() {
     int failures = 0;
     failures += run_case("gelu tanh [4304,64]", ops::GeluMode::Tanh, 4304, 64, 401u);
     failures += run_case("gelu exact [4608,16]", ops::GeluMode::Exact, 4608, 16, 501u);
+    failures += run_case("gelu exact [4096,769]", ops::GeluMode::Exact, 4096, 769, 908u);
     failures += run_edge_case(ops::GeluMode::Tanh, "gelu tanh edge values");
     failures += run_edge_case(ops::GeluMode::Exact, "gelu exact edge values");
     std::cout << (failures ? "FAIL" : "OK") << " gelu\n";

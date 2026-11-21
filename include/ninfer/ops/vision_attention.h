@@ -21,15 +21,15 @@ namespace ninfer::ops {
  * Packed, non-causal multi-head attention. For each segment [begin,end), head h, and
  * t in that segment:
  *
- *   score[j]    = dot(q[:,h,t], k[:,h,j]) / sqrt(72), begin <= j < end
+ *   score[j]    = dot(q[:,h,t], k[:,h,j]) / sqrt(D), begin <= j < end
  *   ideal[:,h,t] = sum_j softmax(score)[j] * v[:,h,j].
  *
- * q/k/v are BF16 [72,16,P] with contiguous feature and head dimensions; token strides may be
- * padded. out is contiguous BF16 [72,16,P]. cu_seqlens is contiguous I32 [S+1], begins at 0,
- * ends at P, and is strictly increasing. The oracle evaluates `ideal` naively in FP64 from the
- * represented inputs. The BF16 out is promoted and compared directly with that result; output
- * storage rounding belongs to the Op's numerical criterion, not the oracle. Inputs and output are
- * mutually non-overlapping.
+ * q/k/v are BF16 [D,16,P] with D in {64,72} and contiguous feature and head dimensions; token
+ * strides may be padded. out is contiguous BF16 [D,16,P]. cu_seqlens is contiguous I32 [S+1],
+ * begins at 0, ends at P, and is strictly increasing. The oracle evaluates `ideal` naively in FP64
+ * from the represented inputs. The BF16 out is promoted and compared directly with that result;
+ * output storage rounding belongs to the Op's numerical criterion, not the oracle. Inputs and
+ * output are mutually non-overlapping.
  *
  * The Op allocates required opaque tile descriptors from `workspace` for the duration of the call;
  * no capacity is consumed for a single segment. There is no persistent state side effect.

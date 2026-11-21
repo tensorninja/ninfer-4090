@@ -13,16 +13,16 @@ std::int64_t stride_elements(const Tensor& tensor, int dim) {
     return tensor.nb[dim] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
 }
 
-template <int Br, int Bc>
-void launch_flash(const Tensor& q, const Tensor& k, const Tensor& v,
-                  const VisionAttentionTile* tiles, std::int32_t uniform_segment_length,
-                  std::int32_t query_tiles, Tensor& out, cudaStream_t stream) {
+template <int Br, int Bc, int D>
+void launch_dim(const Tensor& q, const Tensor& k, const Tensor& v, const VisionAttentionTile* tiles,
+                std::int32_t uniform_segment_length, std::int32_t query_tiles, Tensor& out,
+                cudaStream_t stream) {
     constexpr int kThreads = Br * 2;
-    constexpr int kSmemBytes =
-        (Br + 2 * Bc) * kVisionAttentionPaddedD * static_cast<int>(sizeof(__nv_bfloat16));
+    constexpr int kSmemBytes = (Br + 2 * Bc) * (D == 64 ? 64 : kVisionAttentionPaddedD) *
+                               static_cast<int>(sizeof(__nv_bfloat16));
     const dim3 grid(static_cast<unsigned>(query_tiles),
                     static_cast<unsigned>(kVisionAttentionHeads), 1u);
-    vision_attention_flash_kernel<Br, Bc><<<grid, kThreads, kSmemBytes, stream>>>(
+    vision_attention_flash_kernel<Br, Bc, D><<<grid, kThreads, kSmemBytes, stream>>>(
         static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
         static_cast<const __nv_bfloat16*>(v.data), tiles, q.ne[2], uniform_segment_length,
         static_cast<__nv_bfloat16*>(out.data), stride_elements(q, 0), stride_elements(q, 1),
@@ -31,6 +31,15 @@ void launch_flash(const Tensor& q, const Tensor& k, const Tensor& v,
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <int Br, int Bc>
+void launch_flash(const Tensor& q, const Tensor& k, const Tensor& v,
+                  const VisionAttentionTile* tiles, int length, int count, Tensor& out,
+                  cudaStream_t stream) {
+    if (q.ne[0] == 64)
+        launch_dim<Br, Bc, 64>(q, k, v, tiles, length, count, out, stream);
+    else
+        launch_dim<Br, Bc, 72>(q, k, v, tiles, length, count, out, stream);
+}
 } // namespace
 
 void vision_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v,

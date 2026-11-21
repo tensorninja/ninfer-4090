@@ -10,6 +10,7 @@ struct Bf16ProjectionJob {
     const void* w;
     void* out;
     int rows;
+    const void* bias = nullptr;
 };
 
 struct Bf16ProjectionGroup {
