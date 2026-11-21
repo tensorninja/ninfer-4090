@@ -155,6 +155,12 @@ enum class PendingKind : std::uint8_t {
     Ordinary,
 };
 
+// The decode schedule's weight prefetches, one side stream each.
+enum class PrefetchKind : std::uint8_t {
+    AttentionInput,
+    AttentionOutput,
+};
+
 // The lane state at the end of the lane's latest prompt, held in the lane's pinned host buffer
 // (the rings cannot rewind past `verify_columns` positions and decode rewrites the conv state in
 // place). The global KV below it stays in the lane's pages. A capture is two ordered copies on the
@@ -201,6 +207,16 @@ struct LaneState {
 class CudaStream {
 public:
     CudaStream() { CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking)); }
+
+    // A stream at the device's highest scheduling priority.
+    struct Urgent {};
+
+    explicit CudaStream(Urgent) {
+        int least    = 0;
+        int greatest = 0;
+        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        CUDA_CHECK(cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, greatest));
+    }
 
     ~CudaStream() {
         (void)cudaStreamSynchronize(stream_);
@@ -1044,6 +1060,11 @@ public:
     CudaStream export_stream;
     CudaEvent checkpoint_fork;
     std::array<LaneEvents, kMaximumConcurrency> events;
+    // The decode schedule's weight prefetches (`prefetch`).
+    std::array<CudaStream, 2> prefetch_streams{CudaStream(CudaStream::Urgent{}),
+                                               CudaStream(CudaStream::Urgent{})};
+    CudaEvent prefetch_fork;
+    CudaEvent prefetch_join;
 
 private:
     static void require_lane_index(std::uint32_t lane, std::uint32_t lanes_count) {
@@ -1719,6 +1740,7 @@ private:
         if (stack.blocks != 4 || stack.partial != 4) {
             throw std::logic_error("coda ended with an unexpected stack");
         }
+        join_prefetches(span);
         // Final read over [E, b0, c^2, P^2, d] for the readout columns only.
         const Tensor blocks = slabs(b, 0, stack.blocks).slice(1, span.readout_first, span.readout);
         const Tensor last   = slab(b, stack.partial).slice(1, span.readout_first, span.readout);
@@ -1736,6 +1758,32 @@ private:
         if (observer != nullptr) { observer->readout(b.hidden, b.logits); }
         ops::sample(b.logits, b.sampled, Text::token_domain, span.sampling, span.logical_positions,
                     span.purpose, workspace, stream);
+    }
+
+    // Decode overlaps each attention projection's weight transfer with the latency-bound kernels
+    // before it: the input projection's with the visit's residual reads and blends, the output
+    // projection's with the convs and attention. A prefetch forks from the visit's stream at the
+    // start of that window. The side streams join back once per span, so a projection never waits
+    // for its prefetch. Each kind has its own side stream at the highest priority. If both kinds
+    // shared one stream, or ran at default priority, a prefetch could start late, and the
+    // following ones would queue behind it. They then ran during the wrong visit, and decode got
+    // up to 0.8 ms per token slower than with no prefetch at all. As built, prefetch saves about
+    // 0.5 ms. Prefill spans are compute-bound and skip prefetch.
+    template <class Issue>
+    void prefetch(const SpanControl& span, PrefetchKind kind, Issue&& issue) {
+        if (span.sequence) { return; }
+        const cudaStream_t side = prefetch_streams[static_cast<std::size_t>(kind)].get();
+        CUDA_CHECK(cudaEventRecord(prefetch_fork.get(), device.stream));
+        CUDA_CHECK(cudaStreamWaitEvent(side, prefetch_fork.get()));
+        issue(side);
+    }
+
+    void join_prefetches(const SpanControl& span) {
+        if (span.sequence) { return; }
+        for (const CudaStream& side : prefetch_streams) {
+            CUDA_CHECK(cudaEventRecord(prefetch_join.get(), side.get()));
+            CUDA_CHECK(cudaStreamWaitEvent(device.stream, prefetch_join.get()));
+        }
     }
 
     // One conv stream of one visit, in the span's form.
@@ -1871,6 +1919,8 @@ private:
         const auto input     = [&](std::int32_t q) { return b.inputs.slice(2, q, 1); };
         const Tensor partial = slab(b, stack.partial);
         const Tensor blocks  = slabs(b, 0, stack.blocks);
+        prefetch(span, PrefetchKind::AttentionInput,
+                 [&](cudaStream_t side) { Variant::prefetch_attention_input(w.projection, side); });
 
         // Attention inputs.
         if (layer == 0) {
@@ -1939,6 +1989,9 @@ private:
                                          .key_taps   = b.key_taps,
                                          .value_taps = b.value_taps};
         Variant::project_attention(w.projection, xq, xk, xv, projections, stream);
+        prefetch(span, PrefetchKind::AttentionOutput, [&](cudaStream_t side) {
+            Variant::prefetch_attention_output(w.projection, side);
+        });
         if constexpr (kGlobal) {
             conv_key_value<true>(span, index, w.key_conv_static_taps, w.value_conv_static_taps, b);
         } else {
