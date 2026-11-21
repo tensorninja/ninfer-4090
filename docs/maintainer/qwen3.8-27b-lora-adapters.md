@@ -32,7 +32,7 @@ In scope:
 Out of scope: adapter training, target profiles, corpora, training reports, adapters for
 `qwen3.6-35b-a3b`, adapter merging into base weights, rescanning the directory after startup, and
 target-module sets outside the registered contract. Training is owned by the separate
-`llm-datasets` repository. The pool is enumerated once at load; adding a file later requires a
+the training pipeline. The pool is enumerated once at load; adding a file later requires a
 restart.
 
 Pending migration: the adapter inventory belongs in `qwen3.8-27b-artifact.md`, the Op contract in
@@ -71,7 +71,7 @@ changes how the set is named, not what may enter it.
 ## 2. PEFT handoff findings
 
 Adapter training, the Qwen3.8-27B target profile and the pinned training environment are maintained
-in `llm-datasets/docs/targets/qwen3_8_27b.md`. NInfer's conversion and runtime paths consume the
+in the training pipeline's documentation. NInfer's conversion and runtime paths consume the
 resulting standard PEFT adapter directory without importing or invoking that training stack.
 
 ### 2.1 HF module names and their NInfer destinations
@@ -118,7 +118,7 @@ kernel families times four codecs. That is a separate project.
 The vocabulary endpoints are a different case: `lm_head` is a policy exclusion rather than a
 structural one, and `embed_tokens` needs a new Op rather than a modified epilogue. Training-side
 module roles and experimental modules are owned by the `qwen3_8_27b` target profile in the separate
-`llm-datasets` repository; `convert_lora.py` remains authoritative at the handoff and rejects every
+the training pipeline; `convert_lora.py` remains authoritative at the handoff and rejects every
 unsupported module by name.
 
 **Registered v1 target-module set:**
@@ -179,11 +179,11 @@ path should not be economized on in three quarters of the layers - not because a
 demonstrated. Do not cite these runs as evidence that a 7-site adapter is better; cite them as the
 reason not to expect a large difference at `r=16` on a short schedule.
 
-The register arm reused the `caveman_pirate` corpus and scorer from the separate `llm-datasets`
-repository as a convenient paired probe. It is **not** the persona measurement: it omits the two
+The register arm reused the `caveman_pirate` corpus and scorer from the separate
+training pipeline as a convenient paired probe. It is **not** the persona measurement: it omits the two
 baselines, the per-stratum headline, the competence and JSON gates, and the strength sweep, and it
 runs at a rank and schedule that experiment specifies against. Its authority is
-`llm-datasets/docs/persona-adapter.md`; nothing here should be read as a result for it.
+the training pipeline's documentation; nothing here should be read as a result for it.
 
 ### 3.3 REVISIT: decision adapters use only these six modules
 
@@ -202,7 +202,7 @@ before blaming the site set.
 
 **Evidence, 2026-09-29.** `decision-1` was trained at rank 16 on the six modules plus the
 head, for one epoch on the decision-v7 train split, with `T = 1.414`. It was served from the
-groupwise-int artifact with BF16 KV on an RTX 4090, and `llmdata.probes.systemone` scored the
+groupwise-int artifact with BF16 KV on an RTX 4090, and the training pipeline's System One probe scored the
 clean knowable questions. The locked test partition was scored once, on the final build:
 
 | | Questions | Accuracy | Brier | NLL | ECE |
@@ -233,8 +233,8 @@ better-known 0.896 / 0.160 figures are the out-of-domain transfer-v4 locked test
 up; LoRA inside `gdn_input_proj` and its conv snapshot/record forms; larger slabs in every slot
 (gate/up alone is about 92 MB per slot at rank 16 and 369 MB at rank 64, GDN inputs about 33 MB per
 slot at rank 16); slower LoRA prefill/decode for chat adapters too; and updates to the converter and
-binder site tables and to the `llm-datasets` target profile. The same note lives in
-`llm-datasets/docs/targets/qwen3_8_27b.md`.
+binder site tables and to the training pipeline's target profile. The same note lives in
+the training pipeline's documentation.
 
 ## 4. Adapter artifact contract
 
@@ -508,8 +508,8 @@ on `EngineOptions`, or the features computed before load would not match the fea
 | `impl/runtime/text_context_impl.h:811`, `:850`, `:955`, `:964` | insert `Variant::lora_*` calls guarded by `features.lora()` |
 | `impl/runtime/layouts_impl.h` `attention_stage`/`gdn_stage`/`post_mixer_stage` | `+ scratch(layout, ...)` for the LoRA groups. The layout is frozen before any adapter artifact is read, so it is sized for `StartupFeatures::lora_sizing_rank`, which is `kMaximumLoraRank` whenever adapters are registered. The bank's executed rank lives on the model view. The difference is well under a MiB of transient scratch. The bank itself is not a `PersistentLayout` region: it is its own `DeviceArena` owned by `LoadedModelData`, committed before KV capacity is resolved so the authoritative resolver already excludes it |
 | `impl/runtime/workspace_recipe.h` | `+ lora_intermediate<Config>(alloc, rank, site_count, T)`, mirrored into `layouts_impl.h` `attention_stage` / `gdn_stage` / `post_mixer_stage` (`:258-308`) so `WorkspaceLayoutBuilder` sizes it |
-| `impl/runtime/program_impl.h:2640-2667` | fill `ordinary_host_ingress->adapters[row]` beside `lanes[row]`, translating the lane's pool index through `lora_slot()`; the same translation at the MTP and DFlash ingress and at `PrefillContext::adapter` |
-| `impl/runtime/program_impl.h` residency policy | `lora_slot`, `lora_slot_pinned`, `ensure_adapter_resident`, `adapter_scope`, and the slot table (§6.8) |
+| `impl/runtime/program_impl.h:2640-2667` | fill `ordinary_host_ingress->adapters[row]` beside `lanes[row]`, translating the lane's pool index through `SlotResidency::slot_of`; the same translation at the MTP and DFlash ingress and at `PrefillContext::adapter` |
+| `impl/runtime/program_impl.h` residency policy | `ensure_adapter_resident` and `adapter_scope` over the shared `runtime::lora::SlotResidency` slot table (§6.8) |
 
 No new graph profiles. `ordinary_graph_profiles` (`variant.cpp:108-146`) and `topology_class` are
 untouched.
@@ -542,15 +542,18 @@ runtime branch. Because `Variant` is a concrete typedef inside each instantiatio
 template parameter, the family routes the call through a `post_mixer_with_lora<V>` helper so the
 discarded branch is genuinely dependent and never name-looked-up.
 
-Adapter binding, pool discovery and slot residency live in `impl/load/lora_bindings.{h,cpp}`.
-`discover_lora_pool` enumerates the directory, opens each artifact once, validates its identity and
+Pool discovery, the bank and slot residency are target-independent and live in `src/runtime/lora`
+(`bank.{h,cpp}`, `slot_residency.{h,cpp}`, `bank_view.h`). The package's `impl/load/lora_bindings.{h,cpp}`
+contributes only data and binding: `lora_pool_spec()` describes the registered site table and decision
+head geometry as a `runtime::lora::PoolSpec`, and `bind_lora_view` maps the bank's sites onto the
+per-layer model view. `runtime::lora::discover_pool` enumerates the directory, opens each artifact once, validates its identity and
 records its inventory, rank, and SHA-256 content fingerprint. Discovery also rejects every object
 outside the registered site table rather than accepting a partially understood adapter.
 
-`LoraBank` then derives one **union profile** over the pool — the union of every adapter's sites at
+`runtime::lora::Bank` then derives one **union profile** over the pool — the union of every adapter's sites at
 the maximum of every adapter's rank — and allocates `slots` identical slabs of it in a single
 `DeviceArena`. Every site's slot stride is the same constant, and every plane address is
-deterministic and fixed for the process. `LoraBank::stage(slot, index)` assembles one slab in pinned
+deterministic and fixed for the process. `Bank::stage(slot, index)` assembles one slab in pinned
 host memory and uploads it in one contiguous transfer. It reopens the artifact and verifies its
 fingerprint before every stage: a long-lived read-only mmap is not an immutable snapshot because a
 same-inode write can change the pages underneath it. The reader uses the configured fingerprint
@@ -623,7 +626,7 @@ correctness requirement, not an optimization. Three mechanisms enforce it:
   and slot index are distinct and must not be confused: the pool index is the adapter's semantic
   identity and is what appears in sequence state, snapshots and cache keys, while the slot index is
   pure device residency and appears only in the three `adapters[row]` ingress writes and
-  `PrefillContext::adapter`. `lora_slot()` is the only translation between them.
+  `PrefillContext::adapter`. `SlotResidency::slot_of` is the only translation between them.
   `plan_request_for_lane` refuses resident-prefix reuse unless it matches the request, so a lane
   holding another adapter's state simply reports zero reusable tokens and is treated as a full
   reset. `find_admission_lane` needs no adapter-specific rule because it already ranks lanes by
@@ -688,7 +691,8 @@ serving.
 ### 6.8 Slot residency
 
 The pool lives on disk and in host mappings; the bank holds `slots` device slabs. The policy that
-connects them is in `ProgramImplCore` and is deliberately small.
+connects them is `runtime::lora::SlotResidency` (`src/runtime/lora/slot_residency.h`), driven by
+`ProgramImplCore`, which supplies the lane facts through two callbacks, and is deliberately small.
 
 `ensure_adapter_resident(adapter, release_retained)` returns true if the adapter is already in a
 slot, refreshing its use clock. Otherwise it takes an empty slot, or failing that the least recently
@@ -1022,10 +1026,10 @@ The reference-binding defect that once blocked layer 3 is fixed:
 NInfer contains no adapter-training driver, dataset mixer, reward probe, or corpus, and its
 conversion/runtime paths have no training dependency. The optional parity evaluator can load an
 external producer's NF4 model to compare behavior, but does not train it. The separate
-`llm-datasets` repository owns `llmdata.train_lora`, `llmdata.train_grpo`, `llmdata.data_mix`, the
+the training pipeline owns the training code, the
 Qwen3.8-27B target profile, dataset provenance, and `training_report.json`. Its training contract is
-`llm-datasets/docs/targets/qwen3_8_27b.md`; its persona experiment is maintained at
-`llm-datasets/docs/persona-adapter.md`.
+the training pipeline's documentation; its persona experiment is maintained at
+the training pipeline's documentation.
 
 The handoff consumed here is a standard PEFT adapter directory containing `adapter_config.json` and
 `adapter_model.safetensors`. `tools/convert/qwen3_8_27b/convert_lora.py` owns compatibility

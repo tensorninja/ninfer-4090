@@ -156,7 +156,7 @@ prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt
 // One System One branch pass over the resident prefix [0, state.text_kv_base); see
 // TextContext::decision_pass. `state` carries no MTP or DFlash backend.
 void decision_pass(PrefillContext& state, std::span<const TokenId> ids,
-                   std::span<const DecisionSegment> segments);
+                   std::span<const runtime::decision::Segment> segments);
 
 struct MtpBridgeInput {
     const Tensor* previous_hidden = nullptr;

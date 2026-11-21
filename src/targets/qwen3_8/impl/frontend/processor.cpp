@@ -1,7 +1,7 @@
 #include "targets/qwen3_8/impl/frontend/processor.h"
 
 #include "media/decode/decode.h"
-#include "targets/qwen3_8/impl/frontend/decision_template.h"
+#include "runtime/decision/decision.h"
 #include "targets/qwen3_8/impl/frontend/digest.h"
 
 #include <algorithm>
@@ -774,7 +774,8 @@ ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer, TokenI
     output.input_ids.push_back(state_token);
     output.vision_items.reserve(stats.media_items);
     const auto flush_text = [&](std::string& text) {
-        const std::vector<int> ids = tokenizer.encode(escape_decision_text(text));
+        const std::vector<int> ids =
+            tokenizer.encode(runtime::decision::escape_decision_text(text));
         output.input_ids.insert(output.input_ids.end(), ids.begin(), ids.end());
         text.clear();
     };
@@ -839,13 +840,13 @@ ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer, TokenI
         append_media(output, std::move(media), part.image.bytes);
     }
     flush_text(text);
-    if (output.input_ids.size() > kDecisionMaxStateTokens) {
+    if (output.input_ids.size() > runtime::decision::kMaxStateTokens) {
         if (stats.media_items != 0 || input.overflow == DecisionStateOverflow::Reject) {
             throw DecisionInputError("state too long: " + std::to_string(output.input_ids.size()) +
                                      " tokens (state limit " +
-                                     std::to_string(kDecisionMaxStateTokens) + ")");
+                                     std::to_string(runtime::decision::kMaxStateTokens) + ")");
         }
-        output.input_ids.resize(kDecisionMaxStateTokens);
+        output.input_ids.resize(runtime::decision::kMaxStateTokens);
         result.truncated = true;
     }
     finish_processed(output, stats, options);

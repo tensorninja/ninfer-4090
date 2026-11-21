@@ -26,9 +26,6 @@ inline constexpr std::size_t kTextLayers          = 64;
 inline constexpr std::size_t kFullAttentionLayers = 16;
 inline constexpr std::size_t kGdnLayers           = 48;
 
-// Defined in lora_bindings.h, which needs this header's dimensions and model view.
-class LoraBank;
-
 struct WeightPlan {
     artifact::ObjectHandle object;
     artifact::NumericFormat format          = artifact::NumericFormat::BF16;
@@ -175,7 +172,7 @@ struct MtpAttentionPayload {
 using RuntimeModelView =
     qwen3_8::ModelView<FullAttentionProjectionPayload, GdnProjectionPayload, DensePostMixerPayload,
                        MtpAttentionPayload, DensePostMixerPayload, qwen3_8::DFlashWeights<6>,
-                       LoraBank, kFullAttentionLayers, kGdnLayers>;
+                       kFullAttentionLayers, kGdnLayers>;
 using FullAttentionWeights = RuntimeModelView::FullLayer;
 using GdnWeights           = RuntimeModelView::GdnLayer;
 using MtpWeights           = RuntimeModelView::MtpLayer;
@@ -183,7 +180,7 @@ using MtpWeights           = RuntimeModelView::MtpLayer;
 class LoadedModelData {
 public:
     LoadedModelData(BindingPlan plan, artifact::MaterializedArtifact materialized);
-    // Out of line because `LoraBank` is incomplete here.
+    // Out of line because `runtime::lora::Bank` is incomplete here.
     ~LoadedModelData();
 
     LoadedModelData(const LoadedModelData&)            = delete;
@@ -198,7 +195,7 @@ public:
     // staging the family's residency policy asks for. Null unless a pool was discovered. Held by
     // pointer so a `const LoadedModelData&` still reaches a mutable bank: residency changes while
     // the model itself does not.
-    std::unique_ptr<LoraBank> lora_bank;
+    std::unique_ptr<runtime::lora::Bank> lora_bank;
 };
 
 class LoadedModel::Impl {

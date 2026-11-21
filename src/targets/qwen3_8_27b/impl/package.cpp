@@ -104,26 +104,27 @@ LoraAttachment Package::attach_lora(LoadedModel& model, const EngineOptions& opt
 
     // Adapter fingerprints share the base artifact's fingerprint cache, so the pool's SHA-256
     // identities are computed once per file rather than once per process.
-    detail::LoraDiscovery discovery = detail::discover_lora_pool(
-        options.lora, artifact::FingerprintCacheOptions{
-                          .directory       = options.continuation_cache.directory,
-                          .cache_namespace = options.continuation_cache.cache_namespace});
+    runtime::lora::Discovery discovery = runtime::lora::discover_pool(
+        options.lora, detail::lora_pool_spec(),
+        artifact::FingerprintCacheOptions{.directory = options.continuation_cache.directory,
+                                          .cache_namespace =
+                                              options.continuation_cache.cache_namespace});
 
     detail::LoadedModelData& data = model.impl_->data;
     data.lora_bank =
-        std::make_unique<detail::LoraBank>(std::move(discovery), options.lora.slots, device);
-    const detail::LoraBank& bank = *data.lora_bank;
+        std::make_unique<runtime::lora::Bank>(std::move(discovery), options.lora.slots, device);
+    runtime::lora::Bank& bank = *data.lora_bank;
 
     // `StartupFeatures` froze the workspace layout and the schedule before the pool was scanned
     // and must not be rewritten here: the plan the Program is constructed against carries the
     // requested slot count, and rewriting it would fail the frozen-features check. A pool smaller
     // than the request commits fewer slabs, and the bank's executed slot count and rank live on
     // the model view, which is what bounds every selection.
-    data.runtime.lora = bank.view();
+    data.runtime.lora = detail::bind_lora_view(bank);
 
     LoraAttachment attachment;
     attachment.adapters.reserve(bank.pool().size());
-    for (const detail::LoraPoolEntry& entry : bank.pool()) {
+    for (const runtime::lora::PoolEntry& entry : bank.pool()) {
         LoraAdapterInfo info{.name = entry.name, .kind = entry.kind, .rank = entry.rank};
         if (entry.kind == LoraAdapterKind::Decision) {
             info.temperature  = entry.decision.temperature;

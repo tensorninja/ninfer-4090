@@ -4,6 +4,7 @@
 #include "runtime/contract/transient_region.h"
 #include "runtime/contract/types.h"
 #include "runtime/cache/continuation_cache.h"
+#include "runtime/lora/slot_residency.h"
 #include <ninfer/targets/qwen3_8/decision.h>
 #include <ninfer/targets/qwen3_8/prepared_prompt.h>
 
@@ -59,13 +60,6 @@ struct PromptBoundaryAlias {
 struct CapturedContinuation {
     std::uint32_t depth = 0;
     cache::ContinuationImage image;
-};
-
-// One device slot of the LoRA bank: the pool index staged into it (-1 when never staged), and
-// whether a lane executing against it pins it against a swap.
-struct LoraSlotState {
-    std::int32_t adapter = -1;
-    bool pinned          = false;
 };
 
 namespace detail {
@@ -218,7 +212,7 @@ public:
     // slot's occupant in bank order. The slot list is empty for a Program without a LoRA bank.
     [[nodiscard]] std::uint64_t lora_stage_count() const noexcept;
     [[nodiscard]] double lora_stage_seconds() const noexcept;
-    [[nodiscard]] std::vector<LoraSlotState> lora_slot_states() const;
+    [[nodiscard]] std::vector<runtime::lora::SlotState> lora_slot_states() const;
     // Pool index of the adapter whose state a retained lane holds; -1 for the base weights and
     // for a lane that retains nothing.
     [[nodiscard]] std::int32_t retained_lane_adapter(std::uint32_t lane) const noexcept;

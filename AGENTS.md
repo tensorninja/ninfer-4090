@@ -294,7 +294,7 @@ them, but must update the corresponding active authorities and affected implemen
 - `src/targets/qwen3_8` owns only the Qwen3.8-family invariants shared by the 27B and 35B-A3B
   targets: tokenizer/template and output semantics, media preprocessing and MRoPE prompt
   construction, owning prepared-prompt/output-session types, semantic weight-view schemas, passive
-  Vision definitions, Qwen decision delimiters and state, and the fixed
+  Vision definitions, Qwen decision delimiter names and state, and the fixed
   planning/Program/Text/Vision/speculative/decision/state/workspace/CUDA-Graph algorithms. It has
   no target identity, registry entry, artifact binder, target leaf implementation, or storage for a
   live Program instance.
@@ -314,19 +314,18 @@ them, but must update the corresponding active authorities and affected implemen
   implemented under `src/ops`.
 - `src/runtime` owns common contracts, generated-token transaction/publication policy, and the
   public Engine PIMPL. It does not own model mathematics or target state.
-- `src/runtime/lora` owns pool discovery and naming, identity and rank checks, fingerprints,
-  slab layout and staging, decision head metadata, and LRU residency with lane pinning.
-  The package owns the site table and persistent bank. The family Program supplies lane state;
-  the executor decides when to ask for residency.
-- `src/runtime/decision` owns the common prompt and outcome, kev limits and escaping, branch
-  layout, pass packing and readout indices. Delimiters, state prefill and continuation keys
-  belong to the model family.
 - `src/runtime/cache` owns the target-independent continuation tiers: L2 host images, session and
   stable-prefix aliases, bounded session history, L3 content-addressed persistence, and lazy
   descriptor resolution. Candidate selection, retained-lane (L1) policy, publication workers, and
   rollback handling belong to `src/runtime/engine`. The serialization, compatibility, preflight,
   and import/export of actual continuation state belong to the family (`src/targets/qwen3_8` or
   `src/targets/inkling2`); the cache moves opaque images and never interprets model state.
+- `src/runtime/lora` owns the target-independent adapter machinery: pool discovery against a
+  package-supplied `PoolSpec` (site table, including per-expert sites, and optional pointer-head
+  geometry), the union-profile `Bank` with its staging, the `BankView` a model view binds, and the
+  LRU `SlotResidency`. `src/runtime/decision` owns the decision prompt layout, delimiter resolution
+  from package-supplied names, pass planning, readout geometry and probability storage. Packages
+  supply data and bindings; neither directory holds model mathematics.
 - `src/media/decode` consumes already-owned bytes. URL/path/data acquisition belongs to
   `src/product/media_acquire`, CLI, or serving and is not linked into a target.
 - `src/product/prompt_input` owns the shared product-side JSON/message-to-owning-input adapter.
@@ -338,9 +337,11 @@ them, but must update the corresponding active authorities and affected implemen
   owns protocol-specific admission and errors; both decision surfaces use the same public Engine
   route, adapter pool, bounded FIFO, slots and continuation cache.
 - `tools/convert/qwen3_8_27b` and `tools/convert/inkling2_mini` each own their package's LoRA
-  conversion, including the decision head. `src/ops/lora` owns the linear and routed expert
-  low-rank corrections; `src/ops/pointer_head` owns the decision readout. Serving owns the
-  model-name route table.
+  conversion, including the decision head. `src/ops/lora` owns the linear low-rank correction,
+  `block_scaled_experts` the routed per-expert correction, and `src/ops/pointer_head` the decision
+  readout. The adapter pool and its device slots are package-owned persistent state, and serving
+  owns the model-name route table. The family Program drives `runtime::lora::SlotResidency` with
+  its lane facts; the executor decides only when to ask for it.
 - `src/serve` owns protocol translation and transport. CLI, server, and benchmark call only the
   public Engine for inference.
 - `tools/convert/<target>`, `tools/reference/<target>`, and `tools/parity/<target>` remain

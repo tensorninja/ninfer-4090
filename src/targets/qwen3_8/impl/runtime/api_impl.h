@@ -176,7 +176,7 @@ double Program<Variant>::lora_stage_seconds() const noexcept {
 }
 
 template <>
-std::vector<LoraSlotState> Program<Variant>::lora_slot_states() const {
+std::vector<runtime::lora::SlotState> Program<Variant>::lora_slot_states() const {
     return impl_->lora_slot_states();
 }
 

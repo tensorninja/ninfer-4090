@@ -89,8 +89,7 @@ struct Package {
     // package's `DecisionConfig::supported`, which the family schedule reads.
     static constexpr bool supports_decisions = true;
     static constexpr bool supports_lora      = true;
-    static constexpr DecisionLimits decision_limits{qwen3_8::kDecisionMaxStateTokens,
-                                                    qwen3_8::kDecisionMaxRowTokens};
+    static constexpr DecisionLimits decision_limits = runtime::decision::kLimits;
 
     using FamilyTypes     = qwen3_8::FamilyTypes;
     using WeightsProfile  = detail::WeightsProfile;
