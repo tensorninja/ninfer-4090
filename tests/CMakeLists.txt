@@ -272,6 +272,8 @@ endif()
 
 # Shared Op numerical tests. Target-composed schedule tests are registered separately below.
 set(ninfer_op_tests
+  block_scaled_quant_router
+  block_scaled_experts
   add_bias
   gelu
   silu_mul
@@ -296,12 +298,22 @@ set(ninfer_op_tests
   cast
   scatter
   pointer_head
-  position)
+  relative_attention
+  position
+  block_attention_residual
+  short_conv
+  embedding_rmsnorm
+  softcap
+  loop_message_blend)
 foreach(op IN LISTS ninfer_op_tests)
   ninfer_add_op_test(ninfer_${op}_test
     SOURCES ops/test_${op}.cpp
     LIBRARIES ninfer_ops)
 endforeach()
+
+add_test(NAME ninfer_block_scaled_checkpoint_test COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/ops/block_scaled_checkpoint.py $<TARGET_FILE:ninfer_block_scaled_experts_test>)
+set_tests_properties(ninfer_block_scaled_checkpoint_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # Stateful, fused, and exact-shape Ops remain central even when the current implementation domain
 # is one checkpoint/device.

@@ -52,7 +52,7 @@ Runtime and Op references:
   authority for PEFT-to-`.ninfer` conversion, adapter artifacts, runtime banking and slot residency,
   state isolation, and model-name routing. It does not own training.
 - Adapter training, target profiles, corpora and training reports are maintained in the separate
-  `llm-datasets` repository. Its Qwen3.8-27B contract is `docs/targets/qwen3_8_27b.md`, and its
+  the training pipeline. Its Qwen3.8-27B contract is `docs/targets/qwen3_8_27b.md`, and its
   unconditional-persona experiment is `docs/persona-adapter.md`.
 
 Artifact and model references:
@@ -64,6 +64,7 @@ Artifact and model references:
 - [Qwen3.8-27B artifact contracts, including NVFP4](maintainer/qwen3.8-27b-artifact.md)
 - [Qwen3.6-35B-A3B model semantics](maintainer/qwen3.6-35b-a3b-model.md)
 - [Qwen3.6-35B-A3B artifact contracts](maintainer/qwen3.6-35b-a3b-artifact.md)
+- [Inkling 2 Mini model semantics](maintainer/inkling-2-mini-model.md)
 
 Work record:
 

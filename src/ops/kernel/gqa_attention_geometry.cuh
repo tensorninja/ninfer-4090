@@ -12,6 +12,7 @@ struct GqaGeometry {
     static_assert(QHeadsValue % KVHeadsValue == 0);
     static_assert(DecodeSplitScaleValue > 0);
 
+    static constexpr int HeadDim          = 256;
     static constexpr int QHeads           = QHeadsValue;
     static constexpr int KVHeads          = KVHeadsValue;
     static constexpr int GroupSize        = QHeads / KVHeads;

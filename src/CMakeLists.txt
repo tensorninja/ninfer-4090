@@ -90,10 +90,13 @@ add_library(ninfer_ops STATIC
   ops/launcher/cast.cu
   ops/launcher/causal_conv1d.cu
   ops/launcher/embed_gather.cu
+  ops/launcher/embedding_rmsnorm.cu
   ops/launcher/gdn_gating.cu
   ops/launcher/gelu.cu
   ops/launcher/bidirectional_gqa_attention.cu
+  ops/launcher/block_attention_residual.cu
   ops/launcher/swa.cu
+  ops/launcher/relative_attention.cu
   ops/launcher/gqa_attention_decode.cu
   ops/launcher/gqa_attention_prefill.cu
   ops/launcher/gqa_attention_segmented.cu
@@ -101,6 +104,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/l2norm.cu
   ops/launcher/layer_norm.cu
   ops/launcher/lora_delta.cu
+  ops/launcher/loop_message_blend.cu
   ops/launcher/mtp_pack.cu
   ops/launcher/mtp_round.cu
   ops/launcher/speculative_round.cu
@@ -114,6 +118,8 @@ add_library(ninfer_ops STATIC
   ops/launcher/sampling.cu
   ops/launcher/scalar.cu
   ops/launcher/scatter.cu
+  ops/launcher/short_conv.cu
+  ops/launcher/softcap.cu
   ops/launcher/sigmoid_gate_mul.cu
   ops/launcher/silu_and_mul.cu
   ops/launcher/vision_attention.cu
@@ -226,6 +232,9 @@ add_library(ninfer_ops STATIC
   ops/linear_pair/w8/w8_pair_gemm_mma.cu
   ops/linear_pair/w8/w8_pair_gemm_splitk.cu
   ops/linear_pair/w8/w8_pair_plan.cpp
+  ops/block_scaled_experts/quant_router.cu
+  ops/block_scaled_experts/expert_kernels.cu
+  ops/block_scaled_experts/wrapper.cpp
   ops/sparse_moe/decode/sparse_moe_decode_kernels.cu
   ops/sparse_moe/decode/sparse_moe_decode_plan.cpp
   ops/sparse_moe/prefill/sparse_moe_prefill_kernels.cu
@@ -238,13 +247,16 @@ add_library(ninfer_ops STATIC
   ops/wrapper/cast.cpp
   ops/wrapper/causal_conv1d_silu.cpp
   ops/wrapper/embedding.cpp
+  ops/wrapper/embedding_rmsnorm.cpp
   ops/wrapper/gdn_gating.cpp
   ops/wrapper/gdn_gating_proj.cpp
   ops/wrapper/gdn_input_proj.cpp
   ops/wrapper/gelu.cpp
   ops/wrapper/bidirectional_gqa_attention.cpp
+  ops/wrapper/block_attention_residual.cpp
   ops/wrapper/swa.cpp
   ops/wrapper/gqa_attention.cpp
+  ops/wrapper/relative_attention.cpp
   ops/wrapper/kv_cache_append_prefix.cpp
   ops/wrapper/attn_input_proj.cpp
   ops/wrapper/l2norm.cpp
@@ -253,6 +265,7 @@ add_library(ninfer_ops STATIC
   ops/wrapper/linear_pair.cpp
   ops/wrapper/linear_swiglu.cpp
   ops/wrapper/lora.cpp
+  ops/wrapper/loop_message_blend.cpp
   ops/wrapper/mtp_pack.cpp
   ops/wrapper/mtp_round.cpp
   ops/wrapper/speculative_round.cpp
@@ -266,6 +279,8 @@ add_library(ninfer_ops STATIC
   ops/wrapper/sampling.cpp
   ops/wrapper/scalar.cpp
   ops/wrapper/scatter.cpp
+  ops/wrapper/short_conv.cpp
+  ops/wrapper/softcap.cpp
   ops/wrapper/sigmoid_mul.cpp
   ops/wrapper/silu_mul.cpp
   ops/wrapper/sparse_moe.cpp
