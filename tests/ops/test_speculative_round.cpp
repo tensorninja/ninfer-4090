@@ -2,10 +2,12 @@
 #include "ops/op_tester.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -342,6 +344,310 @@ int batched_sampling_workspace_stride_case() {
     return failures;
 }
 
+// speculative_accept_block_drafts: drafts [B,K] and draft logits [rows,B,K] are step-major,
+// target logits [rows,K+1,B] and licensed tokens [K+1,B] are row-major.
+struct BlockAcceptRun {
+    std::vector<std::int32_t> licensed;
+    std::vector<std::int32_t> counts;
+    std::vector<std::int32_t> accepted;
+};
+
+// Launches `trials` independent rounds that share logits and configs and differ in drafts and
+// lengths, then checks the output invariants every round must satisfy.
+BlockAcceptRun run_block_accept(const std::string& label, int& failures, int physical_rows,
+                                int token_domain, int k, int batch, int trials,
+                                const std::vector<float>& target,
+                                const std::vector<std::uint16_t>& draft_bits,
+                                const std::vector<std::int32_t>& drafts,
+                                const std::vector<std::int32_t>& lengths,
+                                const std::vector<ops::SamplingConfig>& configs,
+                                const std::vector<ops::SamplingConfig>& draft_configs) {
+    const auto rounds       = static_cast<std::size_t>(trials);
+    const auto columns      = static_cast<std::size_t>(k + 1) * batch;
+    DeviceBuffer d_target   = to_device(target);
+    DeviceBuffer d_draft    = to_device(draft_bits);
+    DeviceBuffer d_drafts   = to_device(drafts);
+    DeviceBuffer d_lengths  = to_device(lengths);
+    DeviceBuffer d_configs  = to_device(configs);
+    DeviceBuffer d_dconfigs = to_device(draft_configs);
+    GuardedDeviceBuffer d_licensed(rounds * columns * sizeof(std::int32_t));
+    GuardedDeviceBuffer d_counts(rounds * batch * sizeof(std::int32_t));
+    GuardedDeviceBuffer d_accepted(rounds * batch * sizeof(std::int32_t));
+    d_licensed.fill(0x9d);
+    d_counts.fill(0x9d);
+    d_accepted.fill(0x9d);
+
+    const std::size_t bytes =
+        ops::speculative_accept_block_drafts_workspace_capacity_bytes(token_domain, k, batch);
+    WorkspaceArena workspace(bytes);
+    Tensor target_tensor(d_target.p, DType::FP32, {physical_rows, k + 1, batch});
+    Tensor draft_tensor(d_draft.p, DType::BF16, {physical_rows, batch, k});
+    for (int t = 0; t < trials; ++t) {
+        const auto offset = static_cast<std::size_t>(t);
+        Tensor ids(static_cast<std::int32_t*>(d_drafts.p) + offset * k * batch, DType::I32,
+                   {batch, k});
+        Tensor length(static_cast<std::int32_t*>(d_lengths.p) + offset * batch, DType::I32,
+                      {batch});
+        Tensor licensed(static_cast<std::int32_t*>(d_licensed.data()) + offset * columns,
+                        DType::I32, {k + 1, batch});
+        Tensor counts(static_cast<std::int32_t*>(d_counts.data()) + offset * batch, DType::I32,
+                      {batch});
+        Tensor accepted(static_cast<std::int32_t*>(d_accepted.data()) + offset * batch, DType::I32,
+                        {batch});
+        ops::speculative_accept_block_drafts(
+            target_tensor, draft_tensor, ids, length, licensed, counts, accepted, token_domain,
+            static_cast<const ops::SamplingConfig*>(d_configs.p),
+            static_cast<const ops::SamplingConfig*>(d_dconfigs.p), workspace, nullptr);
+    }
+    cuda_synchronize();
+
+    BlockAcceptRun run{
+        .licensed = read<std::int32_t>(d_licensed, rounds * columns),
+        .counts   = read<std::int32_t>(d_counts, rounds * batch),
+        .accepted = read<std::int32_t>(d_accepted, rounds * batch),
+    };
+    failures += d_licensed.verify_guards((label + " licensed guards").c_str());
+    failures += d_counts.verify_guards((label + " counts guards").c_str());
+    failures += d_accepted.verify_guards((label + " accepted guards").c_str());
+    failures += verify_exact((label + " drafts unchanged").c_str(),
+                             from_device<std::int32_t>(d_drafts, drafts.size()), drafts);
+    failures += verify_exact((label + " lengths unchanged").c_str(),
+                             from_device<std::int32_t>(d_lengths, lengths.size()), lengths);
+    if (workspace.used() != 0 || workspace.peak_used() != bytes) {
+        std::cerr << label << ": workspace query/execution high-water mismatch\n";
+        ++failures;
+    }
+    int malformed = 0;
+    for (std::size_t r = 0; r < rounds * batch; ++r) {
+        const int a          = run.accepted[r];
+        const std::size_t t  = r / batch;
+        const std::size_t b  = r % batch;
+        const auto* tokens   = run.licensed.data() + r * (k + 1);
+        const auto* proposal = drafts.data() + t * k * batch;
+        bool ok              = a >= 0 && a <= k && run.counts[r] == a + 1 && tokens[a] >= 0 &&
+                  tokens[a] < token_domain;
+        for (int i = 0; ok && i < a; ++i) {
+            ok = tokens[i] == proposal[static_cast<std::size_t>(i) * batch + b];
+        }
+        for (int i = a + 1; ok && i <= k; ++i) { ok = tokens[i] == 0; }
+        if (!ok) { ++malformed; }
+    }
+    if (malformed != 0) {
+        std::cerr << label << ": " << malformed << " malformed licensed rows\n";
+        ++failures;
+    }
+    return run;
+}
+
+// The truncated distribution sample() builds at temperature `temperature` with no penalties,
+// top-p or min-p: softmax over the best kSamplerCandidateCap (20) logits, ties to lower ids.
+std::vector<double> truncated_distribution(const float* logits, int token_domain,
+                                           float temperature) {
+    std::vector<int> order(static_cast<std::size_t>(token_domain));
+    for (int v = 0; v < token_domain; ++v) order[static_cast<std::size_t>(v)] = v;
+    std::partial_sort(order.begin(), order.begin() + 20, order.end(), [&](int a, int b) {
+        return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
+    });
+    std::vector<double> p(static_cast<std::size_t>(token_domain), 0.0);
+    const double m = logits[order[0]] / temperature;
+    double sum     = 0.0;
+    for (int j = 0; j < 20; ++j) {
+        const double e = std::exp(logits[order[static_cast<std::size_t>(j)]] / temperature - m);
+        p[static_cast<std::size_t>(order[static_cast<std::size_t>(j)])] = e;
+        sum += e;
+    }
+    for (double& x : p) x /= sum;
+    return p;
+}
+
+int draw(const std::vector<double>& p, std::mt19937_64& rng) {
+    std::discrete_distribution<int> dist(p.begin(), p.end());
+    return dist(rng);
+}
+
+// Empirical frequencies of `tokens` against `p`: every bin within five binomial standard errors.
+int check_distribution(const std::string& label, const std::vector<int>& tokens,
+                       const std::vector<double>& p) {
+    std::vector<double> freq(p.size(), 0.0);
+    for (const int t : tokens) freq[static_cast<std::size_t>(t)] += 1.0;
+    const double n = static_cast<double>(tokens.size());
+    int failures   = 0;
+    for (std::size_t v = 0; v < p.size(); ++v) {
+        const double sigma = std::sqrt(std::max(p[v] * (1.0 - p[v]), 1e-4) / n);
+        if (std::abs(freq[v] / n - p[v]) > 5.0 * sigma + 1e-3) {
+            std::cerr << label << ": token " << v << " frequency " << freq[v] / n << " expected "
+                      << p[v] << " (n=" << n << ")\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+// Rejection sampling must emit, at every position reached, exactly the target distribution, and
+// accept proposal i with probability sum_v min(p_i(v), q_i(v)).
+int block_accept_statistics_case(bool point_mass) {
+    constexpr int physical_rows = 1040;
+    constexpr int token_domain  = 1024;
+    constexpr int k             = 3;
+    constexpr int batch         = 8;
+    constexpr int trials        = 3000;
+    const std::string label =
+        std::string("speculative block accept statistics ") + (point_mass ? "point" : "sampled");
+
+    std::vector<float> target(static_cast<std::size_t>(physical_rows) * (k + 1) * batch, -40.0f);
+    std::vector<float> draft(static_cast<std::size_t>(physical_rows) * batch * k, -40.0f);
+    for (int b = 0; b < batch; ++b) {
+        for (int j = 0; j <= k; ++j) {
+            float* column =
+                target.data() + (static_cast<std::size_t>(b) * (k + 1) + j) * physical_rows;
+            for (int s = 0; s < 6; ++s) column[100 + 3 * j + s] = 2.0f - 0.5f * s;
+            column[token_domain] = 50.0f; // outside the domain: never a candidate
+        }
+        for (int i = 0; i < k; ++i) {
+            float* column =
+                draft.data() + (static_cast<std::size_t>(i) * batch + b) * physical_rows;
+            for (int s = 0; s < 6; ++s) column[101 + 3 * i + s] = 1.0f + 0.25f * ((s * 5) % 6);
+        }
+    }
+    std::vector<std::uint16_t> draft_bits(draft.size());
+    for (std::size_t i = 0; i < draft.size(); ++i) {
+        draft_bits[i] = f32_to_bf16(draft[i]);
+        draft[i]      = bf16_to_f32(draft_bits[i]);
+    }
+
+    constexpr float draft_temperature = 0.7f;
+    std::vector<std::vector<double>> p(k + 1);
+    std::vector<std::vector<double>> q(k);
+    std::vector<double> accept_rate(k, 0.0);
+    for (int j = 0; j <= k; ++j) {
+        p[static_cast<std::size_t>(j)] = truncated_distribution(
+            target.data() + static_cast<std::size_t>(j) * physical_rows, token_domain, 1.0f);
+    }
+    for (int i = 0; i < k; ++i) {
+        const float* column = draft.data() + static_cast<std::size_t>(i) * batch * physical_rows;
+        auto& qi            = q[static_cast<std::size_t>(i)];
+        if (point_mass) {
+            qi.assign(token_domain, 0.0);
+            qi[static_cast<std::size_t>(std::max_element(column, column + token_domain) - column)] =
+                1.0;
+        } else {
+            qi = truncated_distribution(column, token_domain, draft_temperature);
+        }
+        for (int v = 0; v < token_domain; ++v) {
+            accept_rate[static_cast<std::size_t>(i)] +=
+                std::min(p[static_cast<std::size_t>(i)][v], qi[static_cast<std::size_t>(v)]);
+        }
+    }
+
+    std::mt19937_64 rng(0x5eedu + (point_mass ? 1u : 0u));
+    std::vector<std::int32_t> drafts(static_cast<std::size_t>(trials) * k * batch);
+    std::vector<std::int32_t> lengths(static_cast<std::size_t>(trials) * batch);
+    for (int t = 0; t < trials; ++t) {
+        for (int b = 0; b < batch; ++b) {
+            lengths[static_cast<std::size_t>(t) * batch + b] = 37 + 11 * t + b;
+            for (int i = 0; i < k; ++i) {
+                drafts[(static_cast<std::size_t>(t) * k + i) * batch + b] =
+                    draw(q[static_cast<std::size_t>(i)], rng);
+            }
+        }
+    }
+    std::vector<ops::SamplingConfig> configs(batch);
+    std::vector<ops::SamplingConfig> draft_configs(batch);
+    for (int b = 0; b < batch; ++b) {
+        configs[static_cast<std::size_t>(b)].temperature = 1.0f;
+        configs[static_cast<std::size_t>(b)].seed        = 0x9e3779b97f4a7c15ull * (b + 1);
+        draft_configs[static_cast<std::size_t>(b)].temperature =
+            point_mass ? 0.0f : draft_temperature;
+    }
+
+    int failures = 0;
+    const auto run =
+        run_block_accept(label, failures, physical_rows, token_domain, k, batch, trials, target,
+                         draft_bits, drafts, lengths, configs, draft_configs);
+
+    // Position j is reached when proposals 0..j-1 were accepted; it then holds proposal j when
+    // accepted and otherwise the correction (or the bonus at j=K). Either way it follows p_j.
+    for (int j = 0; j <= k; ++j) {
+        std::vector<int> emitted;
+        int reached = 0;
+        int taken   = 0;
+        for (std::size_t r = 0; r < run.accepted.size(); ++r) {
+            if (run.accepted[r] < j) { continue; }
+            ++reached;
+            emitted.push_back(run.licensed[r * (k + 1) + j]);
+            if (run.accepted[r] > j) { ++taken; }
+        }
+        failures += check_distribution(label + " position " + std::to_string(j), emitted,
+                                       p[static_cast<std::size_t>(j)]);
+        if (j < k) {
+            const double rate  = accept_rate[static_cast<std::size_t>(j)];
+            const double sigma = std::sqrt(rate * (1.0 - rate) / reached);
+            if (std::abs(static_cast<double>(taken) / reached - rate) > 5.0 * sigma + 1e-3) {
+                std::cerr << label << ": acceptance " << j << " = "
+                          << static_cast<double>(taken) / reached << " expected " << rate << '\n';
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
+// Greedy rows license the longest matching prefix plus the target argmax. A top_k=1 stochastic row
+// has a point-mass p, so it accepts exactly the matching prefix and corrects to the argmax too.
+int block_accept_greedy_case() {
+    constexpr int physical_rows = 600;
+    constexpr int token_domain  = 520;
+    constexpr int k             = 7;
+    constexpr int batch         = 4;
+    const std::vector<int> match{0, 3, 7, 5};
+    std::vector<float> target(static_cast<std::size_t>(physical_rows) * (k + 1) * batch);
+    std::vector<std::uint16_t> draft_bits(static_cast<std::size_t>(physical_rows) * batch * k);
+    for (std::size_t i = 0; i < target.size(); ++i) target[i] = static_cast<float>(i % 97) * 0.01f;
+    for (std::size_t i = 0; i < draft_bits.size(); ++i) {
+        draft_bits[i] = f32_to_bf16(static_cast<float>(i % 89) * 0.01f);
+    }
+    std::vector<std::int32_t> argmax(static_cast<std::size_t>(k + 1) * batch);
+    std::vector<std::int32_t> drafts(static_cast<std::size_t>(k) * batch);
+    std::vector<std::int32_t> expected(static_cast<std::size_t>(k + 1) * batch, 0);
+    for (int b = 0; b < batch; ++b) {
+        for (int j = 0; j <= k; ++j) {
+            const int winner                                  = 7 + 61 * j + b;
+            argmax[static_cast<std::size_t>(b) * (k + 1) + j] = winner;
+            target[(static_cast<std::size_t>(b) * (k + 1) + j) * physical_rows + winner] = 9.0f;
+            target[(static_cast<std::size_t>(b) * (k + 1) + j) * physical_rows + token_domain] =
+                90.0f;
+        }
+        for (int i = 0; i < k; ++i) {
+            const int winner = argmax[static_cast<std::size_t>(b) * (k + 1) + i];
+            drafts[static_cast<std::size_t>(i) * batch + b] =
+                i < match[static_cast<std::size_t>(b)] ? winner : winner + 1;
+        }
+        const int a = match[static_cast<std::size_t>(b)];
+        for (int i = 0; i < a; ++i) {
+            expected[static_cast<std::size_t>(b) * (k + 1) + i] =
+                drafts[static_cast<std::size_t>(i) * batch + b];
+        }
+        expected[static_cast<std::size_t>(b) * (k + 1) + a] =
+            argmax[static_cast<std::size_t>(b) * (k + 1) + a];
+    }
+    std::vector<ops::SamplingConfig> configs(batch);
+    std::vector<ops::SamplingConfig> draft_configs(batch);
+    configs[3].temperature       = 1.0f;
+    configs[3].top_k             = 1;
+    configs[3].seed              = 99;
+    draft_configs[3].temperature = 0.5f;
+    const std::vector<std::int32_t> lengths{10, 20, 30, 40};
+
+    int failures = 0;
+    const auto run =
+        run_block_accept("speculative block accept greedy", failures, physical_rows, token_domain,
+                         k, batch, 1, target, draft_bits, drafts, lengths, configs, draft_configs);
+    failures += verify_exact("speculative block accept greedy licensed", run.licensed, expected);
+    failures += verify_exact("speculative block accept greedy accepted", run.accepted,
+                             {match[0], match[1], match[2], match[3]});
+    return failures;
+}
+
 int select_hidden_case(int rows, int columns, int accepted_value) {
     std::vector<std::uint16_t> hidden(static_cast<std::size_t>(rows) * columns);
     for (int col = 0; col < columns; ++col) {
@@ -441,6 +747,9 @@ int main() {
     failures += greedy_accept_case(15, 7, 257);
     failures += deterministic_sampling_case();
     failures += batched_sampling_workspace_stride_case();
+    failures += block_accept_greedy_case();
+    failures += block_accept_statistics_case(false);
+    failures += block_accept_statistics_case(true);
     failures += select_hidden_case(5120, 6, 0);
     failures += select_hidden_case(5120, 6, 5);
     failures += select_hidden_case(2048, 16, 7);

@@ -1,4 +1,5 @@
 #include "ninfer/ops/speculative_round.h"
+#include "ops/common/sampling_workspace.h"
 #include "ops/launcher/speculative_round.h"
 
 #include <algorithm>
@@ -146,6 +147,80 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
     detail::speculative_accept_greedy_drafts_launch(
         target_tokens, logits, drafts, current_extents, lengths, anchors, licensed_tokens,
         licensed_counts, accepted, token_domain, configs, scratch, stream);
+}
+
+std::size_t speculative_accept_block_drafts_workspace_capacity_bytes(std::int32_t token_domain,
+                                                                     std::int32_t max_drafts,
+                                                                     std::int32_t max_batch) {
+    constexpr std::int32_t kMaximumDrafts = 7;
+    constexpr std::int32_t kMaximumBatch  = 8;
+    if (token_domain <= 0 || max_drafts < 1 || max_drafts > kMaximumDrafts || max_batch < 1 ||
+        max_batch > kMaximumBatch) {
+        throw std::invalid_argument("speculative block accept workspace: invalid domain");
+    }
+    std::size_t row = 0;
+    for (std::int32_t k = 1; k <= max_drafts; ++k) {
+        const SamplingWorkspaceLayout layout =
+            make_sampling_workspace_layout(token_domain, 2 * k + 1);
+        if (!layout.multiblock) {
+            throw std::invalid_argument(
+                "speculative block accept workspace: token domain outside the multi-block route");
+        }
+        row = std::max(row, layout.bytes);
+    }
+    return row * static_cast<std::size_t>(max_batch);
+}
+
+void speculative_accept_block_drafts(const Tensor& target_logits, const Tensor& draft_logits,
+                                     const Tensor& drafts, const Tensor& lengths,
+                                     Tensor& licensed_tokens, Tensor& licensed_counts,
+                                     Tensor& accepted, std::int32_t token_domain,
+                                     const SamplingConfig* configs,
+                                     const SamplingConfig* draft_configs, WorkspaceArena& workspace,
+                                     cudaStream_t stream) {
+    constexpr const char* op = "speculative_accept_block_drafts";
+    const std::int32_t batch = drafts.ne[0];
+    const std::int32_t k     = drafts.ne[1];
+    if (k < 1 || k > 7 || batch < 1 || batch > 8) {
+        throw std::invalid_argument(
+            "speculative_accept_block_drafts: K must be in [1,7] and B in [1,8]");
+    }
+    require_matrix(drafts, DType::I32, batch, k, op, "drafts");
+    require_dtype(target_logits, DType::FP32, op, "target_logits");
+    const std::int32_t rows = target_logits.ne[0];
+    if (rows <= 0 || target_logits.ne[1] != k + 1 || target_logits.ne[2] != batch ||
+        target_logits.ne[3] != 1) {
+        throw std::invalid_argument(
+            "speculative_accept_block_drafts: target_logits must be [physical_rows,K+1,B]");
+    }
+    require_dtype(draft_logits, DType::BF16, op, "draft_logits");
+    if (draft_logits.ne[0] != rows || draft_logits.ne[1] != batch || draft_logits.ne[2] != k ||
+        draft_logits.ne[3] != 1) {
+        throw std::invalid_argument(
+            "speculative_accept_block_drafts: draft_logits must be [physical_rows,B,K]");
+    }
+    if (token_domain <= 0 || token_domain > rows) {
+        throw std::invalid_argument(
+            "speculative_accept_block_drafts: token_domain must be in [1, physical_rows]");
+    }
+    require_vector(lengths, DType::I32, batch, op, "lengths");
+    require_matrix(licensed_tokens, DType::I32, k + 1, batch, op, "licensed_tokens");
+    require_vector(licensed_counts, DType::I32, batch, op, "licensed_counts");
+    require_vector(accepted, DType::I32, batch, op, "accepted");
+    if (configs == nullptr || draft_configs == nullptr) {
+        throw std::invalid_argument("speculative_accept_block_drafts: configs must be non-null");
+    }
+    auto scratch_scope      = workspace.scope();
+    const std::size_t bytes = make_sampling_workspace_layout(token_domain, 2 * k + 1).bytes *
+                              static_cast<std::size_t>(batch);
+    if (bytes == 0) {
+        throw std::invalid_argument(
+            "speculative_accept_block_drafts: token domain outside the multi-block route");
+    }
+    const DeviceSpan scratch = workspace.alloc_bytes(bytes);
+    detail::speculative_accept_block_drafts_launch(
+        target_logits, draft_logits, drafts, lengths, licensed_tokens, licensed_counts, accepted,
+        token_domain, configs, draft_configs, scratch, stream);
 }
 
 void speculative_select_accepted_hidden(const Tensor& hidden, const Tensor& selectors, Tensor& out,

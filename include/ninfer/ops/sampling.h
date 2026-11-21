@@ -17,6 +17,8 @@ enum SamplePurpose : std::int32_t {
     kSamplePurposeSpeculativeAccept     = 2,
     kSamplePurposeSpeculativeCorrection = 3,
     kSamplePurposeSpeculativeBonus      = 4,
+    // A drafter's own proposal draw (DSpark), at the proposed token's logical position.
+    kSamplePurposeSpeculativeDraft = 5,
 };
 
 // Device-resident sampling parameters. token_counts is an optional device I32
