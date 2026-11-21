@@ -3,6 +3,7 @@
 add_library(ninfer_inkling2_frontend STATIC
   impl/media/image.cpp
   impl/frontend/chat_template.cpp
+  impl/frontend/frontend.cpp
   impl/frontend/output_session.cpp
   impl/frontend/python_json.cpp
   impl/frontend/tokenizer.cpp

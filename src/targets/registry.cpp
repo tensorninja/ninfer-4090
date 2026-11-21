@@ -92,35 +92,6 @@ void validate_lora_support(const EngineOptions& options) {
     }
 }
 
-// A registered package whose family runtime has no Program yet. Its artifact is resolved, bound,
-// preflighted against free device memory, materialized and validated exactly as an executable
-// target's, and the load then stops at the Program boundary instead of serving.
-template <class Target>
-[[noreturn]] void load_without_program(const EngineOptions& options, DeviceContext& device,
-                                       artifact::Reader& reader) {
-    const auto& identity       = reader.identity();
-    const auto weights_profile = Target::resolve_weights(identity);
-    (void)Target::sampling_defaults(identity.model_id);
-    validate_lora_support<Target>(options);
-
-    artifact::Binder binder(reader);
-    auto load_plan = Target::plan_load(binder, options, weights_profile);
-    (void)runtime_bytes_after_planned_weights(load_plan.materialization().device_capacity_bytes);
-    auto progress     = artifact_progress(options.load_progress);
-    auto materialized = artifact::materialize(reader, load_plan.materialization(), device,
-                                              progress.callback ? &progress : nullptr);
-    const artifact::MaterializationStats stats = materialized.stats();
-    auto model = Target::construct_loaded_model(std::move(load_plan), std::move(materialized));
-    device.synchronize();
-    model.reset();
-    throw std::runtime_error("target '" + std::string(Target::target_key) + "' validated '" +
-                             identity.model_id + "/" + identity.weights_id + "' (" +
-                             std::to_string(stats.tensor_count) + " tensors, " +
-                             std::to_string(stats.h2d_bytes) +
-                             " device bytes), but its family runtime has no Program yet, so "
-                             "this build cannot run inference on it");
-}
-
 template <class Target, class Loaded, class Instance>
 ConstructedTarget construct_registered(const EngineOptions& options, DeviceContext& device,
                                        artifact::Reader& reader, Clock::time_point load_start,
@@ -241,6 +212,29 @@ Qwen3_6_35BA3BInstance::Qwen3_6_35BA3BInstance(std::unique_ptr<LoadedQwen3_6_35B
 Qwen3_6_35BA3BInstance::~Qwen3_6_35BA3BInstance() = default;
 #endif
 
+#if NINFER_BUILD_INKLING2_MINI
+LoadedInkling2Mini::LoadedInkling2Mini(std::unique_ptr<Inkling2Mini::LoadedModel> stable_model,
+                                       PrefixCheckpointPolicy prefix_checkpoint_policy)
+    : model(std::move(stable_model)),
+      frontend(Inkling2Mini::make_frontend(*model, prefix_checkpoint_policy)) {}
+
+LoadedInkling2Mini::~LoadedInkling2Mini() = default;
+
+Inkling2MiniInstance::Inkling2MiniInstance(std::unique_ptr<LoadedInkling2Mini> stable_loaded,
+                                           runtime::KvCapacityResolution resolution,
+                                           Inkling2Mini::SequencePlan sequence_plan,
+                                           DeviceContext& device, std::string_view model_id,
+                                           std::string_view weights_id,
+                                           std::span<const std::uint8_t> artifact_fingerprint)
+    : loaded(std::move(stable_loaded)), kv_capacity_resolution(resolution),
+      request_memory(device, sequence_plan.request_transient_capacity_bytes()),
+      capacity(sequence_plan.capacity()),
+      program(Inkling2Mini::create_program(*loaded->model, std::move(sequence_plan), device,
+                                           model_id, weights_id, artifact_fingerprint)) {}
+
+Inkling2MiniInstance::~Inkling2MiniInstance() = default;
+#endif
+
 ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& device) {
     validate_options(options);
     const auto load_start = Clock::now();
@@ -273,7 +267,8 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
 #endif
 #if NINFER_BUILD_INKLING2_MINI
     if (identity.model_id == Inkling2Mini::model_id) {
-        load_without_program<Inkling2Mini>(options, device, reader);
+        return construct_registered<Inkling2Mini, LoadedInkling2Mini, Inkling2MiniInstance>(
+            options, device, reader, load_start, Inkling2Mini::target_key);
     }
 #endif
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +

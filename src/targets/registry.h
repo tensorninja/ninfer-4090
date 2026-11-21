@@ -100,13 +100,36 @@ struct Qwen3_6_35BA3BInstance {
 #if NINFER_BUILD_INKLING2_MINI
 using Inkling2Mini = inkling2_mini::Package;
 
-// Registered for loading and validation only: its family runtime has no Program yet, so
-// construct_target binds, materializes and validates the artifact and then refuses at the Program
-// boundary. No executor is ever instantiated for it.
+struct LoadedInkling2Mini {
+    std::unique_ptr<Inkling2Mini::LoadedModel> model;
+    Inkling2Mini::Frontend frontend;
+
+    LoadedInkling2Mini(std::unique_ptr<Inkling2Mini::LoadedModel> stable_model,
+                       PrefixCheckpointPolicy prefix_checkpoint_policy);
+    ~LoadedInkling2Mini();
+
+    LoadedInkling2Mini(const LoadedInkling2Mini&)            = delete;
+    LoadedInkling2Mini& operator=(const LoadedInkling2Mini&) = delete;
+};
+
 struct Inkling2MiniInstance {
     using Package = Inkling2Mini;
 
-    std::unique_ptr<Inkling2Mini::LoadedModel> model;
+    std::unique_ptr<LoadedInkling2Mini> loaded;
+    runtime::KvCapacityResolution kv_capacity_resolution;
+    runtime::RequestMemory request_memory;
+    const std::uint32_t capacity;
+    std::unique_ptr<Inkling2Mini::Program> program;
+
+    Inkling2MiniInstance(std::unique_ptr<LoadedInkling2Mini> stable_loaded,
+                         runtime::KvCapacityResolution resolution,
+                         Inkling2Mini::SequencePlan sequence_plan, DeviceContext& device,
+                         std::string_view model_id, std::string_view weights_id,
+                         std::span<const std::uint8_t> artifact_fingerprint);
+    ~Inkling2MiniInstance();
+
+    Inkling2MiniInstance(const Inkling2MiniInstance&)            = delete;
+    Inkling2MiniInstance& operator=(const Inkling2MiniInstance&) = delete;
 };
 #endif
 
@@ -132,18 +155,6 @@ struct Concat<InstanceList<A...>> {
 template <class... A, class... B, class... Rest>
 struct Concat<InstanceList<A...>, InstanceList<B...>, Rest...> {
     using type = typename Concat<InstanceList<A..., B...>, Rest...>::type;
-};
-
-template <class Instance>
-using Executable =
-    std::conditional_t<runtime::ExecutableTarget<Instance>, InstanceList<Instance>, InstanceList<>>;
-
-template <class List>
-struct FilterExecutable;
-
-template <class... Instances>
-struct FilterExecutable<InstanceList<Instances...>> {
-    using type = typename Concat<Executable<Instances>...>::type;
 };
 
 template <class List>
@@ -216,15 +227,13 @@ using RegisteredInstances = typename registry_detail::Concat<
 #endif
     InstanceList<>>::type;
 
-using ExecutableInstances = typename registry_detail::FilterExecutable<RegisteredInstances>::type;
-
 using ActiveTarget = typename registry_detail::ActiveVariant<RegisteredInstances>::type;
 
-// The family prompt values an executable target prepares, with std::monostate standing for none.
+// The family prompt values a registered target prepares, with std::monostate standing for none.
 using PreparedPromptValue =
-    typename registry_detail::PreparedPromptVariant<ExecutableInstances>::type;
+    typename registry_detail::PreparedPromptVariant<RegisteredInstances>::type;
 using DecisionPromptValue = typename registry_detail::DecisionPromptVariant<
-    typename registry_detail::DecisionInstances<ExecutableInstances>::type>::type;
+    typename registry_detail::DecisionInstances<RegisteredInstances>::type>::type;
 
 struct ConstructedTarget {
     ActiveTarget active;

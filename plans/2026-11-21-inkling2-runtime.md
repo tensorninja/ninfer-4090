@@ -112,11 +112,9 @@ slot.
   `DecodedContinuation`, `CapturedContinuation` and `PromptBoundaryAlias` from `Package`, plus
   `DecisionPrompt` and `DecisionOutcome` when decisions are supported. Engine keeps one
   `std::variant` over the compiled families' prepared prompts (a family tag, not a target tag).
-- **Program boundary (temporary)**: `ActiveTarget` holds `Inkling2MiniInstance`. The concept
-  `runtime::ExecutableTarget<Instance>` (the package has a `Program`) decides whether
-  `ConcurrentExecutor<Instance>` is instantiated. Until the Inkling2 Program and frontend land,
-  the registry binds, materializes and validates the artifact, then refuses at the Program
-  boundary with a clear error. Remove the concept when the Program exists.
+- **Registry**: `Inkling2MiniInstance` holds `LoadedInkling2Mini` (loaded model and frontend), the
+  KV capacity resolution, request memory, capacity and the Program, like the Qwen instances, and
+  `construct_registered` builds it. Every registered instance is executable.
 - **Build**: `NINFER_BUILD_INKLING2_MINI` defaults to OFF. Any non-empty package subset is valid.
   The Qwen3.8 family sources compile only when a Qwen package is on, and the Inkling2 family only
   with Inkling.

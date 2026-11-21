@@ -2,6 +2,7 @@
 
 #include "artifact/reader.h"
 #include "targets/inkling2_mini/impl/load/bindings.h"
+#include "targets/inkling2_mini/impl/variant.h"
 
 #include <stdexcept>
 #include <string>
@@ -90,6 +91,26 @@ detail::LoadInventory Package::inventory(const LoadedModel& model) {
         .features            = data.runtime.features,
         .vocabulary          = data.tokenizer->vocab_size(),
     };
+}
+
+Package::Frontend Package::make_frontend(const LoadedModel& model, PrefixCheckpointPolicy) {
+    const detail::LoadedModelData& data = model.impl().data;
+    return inkling2::make_frontend(data.frontend, data.tokenizer);
+}
+
+Package::SequencePlanner Package::make_sequence_planner(DeviceContext& device,
+                                                        const EngineOptions& options,
+                                                        WeightsProfile) {
+    return inkling2::make_sequence_planner<detail::Variant>(device, options);
+}
+
+std::unique_ptr<Package::Program>
+Package::create_program(const LoadedModel& model, SequencePlan&& plan, DeviceContext& device,
+                        std::string_view model_id, std::string_view weights_id,
+                        std::span<const std::uint8_t> artifact_fingerprint) {
+    return inkling2::create_program<detail::Variant>(model.impl().data.runtime, std::move(plan),
+                                                     device, model_id, weights_id,
+                                                     artifact_fingerprint);
 }
 
 } // namespace ninfer::targets::inkling2_mini

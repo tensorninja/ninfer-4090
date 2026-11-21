@@ -79,20 +79,13 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     return resolved;
 }
 
-// Runs `f` on the active target's instance. A target registered without a Program never becomes
-// active (construct_target stops at its Program boundary), so every visited instance is
-// executable.
+// Runs `f` on the active target's instance.
 template <class R, class Active, class F>
-R visit_executable(Active& active, F&& f) {
+R visit_target(Active& active, F&& f) {
     return std::visit(
         [&](auto& target_ptr) -> R {
-            using Instance = typename std::remove_cvref_t<decltype(target_ptr)>::element_type;
             if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            if constexpr (runtime::ExecutableTarget<Instance>) {
-                return f(*target_ptr);
-            } else {
-                throw std::logic_error("Engine target has no Program");
-            }
+            return f(*target_ptr);
         },
         active);
 }
@@ -329,7 +322,7 @@ struct ExecutorVariant<targets::InstanceList<Instances...>> {
 
 class Engine::Impl {
 public:
-    using Executor = typename ExecutorVariant<targets::ExecutableInstances>::type;
+    using Executor = typename ExecutorVariant<targets::RegisteredInstances>::type;
 
     explicit Impl(EngineOptions engine_options)
         : options(std::move(engine_options)), device(options.device) {
@@ -337,7 +330,7 @@ public:
         active            = std::move(constructed.active);
         load              = std::move(constructed.load);
         sampling_defaults = constructed.sampling_defaults;
-        executor          = visit_executable<Executor>(active, [&](auto& instance) -> Executor {
+        executor          = visit_target<Executor>(active, [&](auto& instance) -> Executor {
             using Instance       = std::remove_cvref_t<decltype(instance)>;
             using TargetExecutor = runtime::ConcurrentExecutor<Instance>;
             return std::make_unique<TargetExecutor>(instance, options, load.lora_adapters);
@@ -468,7 +461,7 @@ PreparedPrompt Engine::prepare(PromptInput input) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     const SamplingMode sampling_mode =
         input.options.enable_thinking ? SamplingMode::Thinking : SamplingMode::NonThinking;
-    return visit_executable<PreparedPrompt>(
+    return visit_target<PreparedPrompt>(
         impl_->active, [&](auto& target) -> PreparedPrompt {
             auto prepared      = target.loaded->frontend.prepare(std::move(input));
             PromptSummary info = prepared.summary();
@@ -485,7 +478,7 @@ PreparedPrompt Engine::prepare(PromptInput input) const {
 PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
                                       bool allow_prefix_identity) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return visit_executable<PreparedPrompt>(
+    return visit_target<PreparedPrompt>(
         impl_->active, [&](auto& target) -> PreparedPrompt {
             auto prepared =
                 target.loaded->frontend.prepare_tokens(std::move(token_ids), allow_prefix_identity);
@@ -502,7 +495,7 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
 
 std::uint32_t Engine::count_tokens(PromptInput input) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return visit_executable<std::uint32_t>(impl_->active, [&](auto& target) {
+    return visit_target<std::uint32_t>(impl_->active, [&](auto& target) {
         return target.loaded->frontend.count_tokens(std::move(input));
     });
 }
@@ -520,7 +513,7 @@ PreparedDecision Engine::prepare_decision(DecisionInput input) const {
         throw RequestError(RequestErrorKind::Unavailable,
                            "image decisions are unavailable for this Engine");
     }
-    return visit_executable<PreparedDecision>(impl_->active, [&](auto& target) -> PreparedDecision {
+    return visit_target<PreparedDecision>(impl_->active, [&](auto& target) -> PreparedDecision {
         using Package = typename std::remove_cvref_t<decltype(target)>::Package;
         if constexpr (!Package::supports_decisions) {
             throw std::logic_error("decision target does not declare decisions");
@@ -542,14 +535,14 @@ PreparedDecision Engine::prepare_decision(DecisionInput input) const {
 
 std::uint32_t Engine::count_text_tokens(std::string_view text) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return visit_executable<std::uint32_t>(impl_->active, [&](auto& target) {
+    return visit_target<std::uint32_t>(impl_->active, [&](auto& target) {
         return target.loaded->frontend.count_text_tokens(text);
     });
 }
 
 PromptCapabilities Engine::prompt_capabilities() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return visit_executable<PromptCapabilities>(
+    return visit_target<PromptCapabilities>(
         impl_->active, [](auto& target) { return target.loaded->frontend.prompt_capabilities(); });
 }
 

@@ -1,0 +1,74 @@
+#pragma once
+
+#include "ninfer/types.h"
+#include "targets/inkling2/impl/frontend/output_session.h"
+#include <ninfer/targets/inkling2/frontend_resources.h>
+
+#include <cstdint>
+#include <memory>
+#include <string_view>
+#include <vector>
+
+namespace ninfer::targets::inkling2 {
+
+namespace frontend_internal {
+class Tokenizer;
+class ChatTemplate;
+} // namespace frontend_internal
+
+using OutputSession   = frontend_internal::OutputSession;
+using PublishedOutput = frontend_internal::PublishedOutput;
+
+// One content-addressed prompt boundary: the rendered prefix [0, depth) ends after a complete
+// template block, so a later prompt that renders the same prefix may continue its state.
+struct PromptBoundary {
+    std::uint32_t depth = 0;
+};
+
+// An owning prepared prompt. The token row is the complete model input: the chat rendering, or the
+// caller's raw ids. `boundaries` ascend strictly inside the prompt; `reusable` is false when the
+// caller withheld prefix identity, in which case nothing is published or reused.
+struct PreparedPrompt {
+    std::vector<TokenId> token_ids;
+    std::vector<PromptBoundary> boundaries;
+    bool reusable           = true;
+    double prepare_seconds_ = 0.0;
+
+    [[nodiscard]] PromptSummary summary() const noexcept {
+        return PromptSummary{.prompt_tokens = static_cast<std::uint32_t>(token_ids.size()),
+                             .has_media     = false};
+    }
+
+    [[nodiscard]] double prepare_seconds() const noexcept { return prepare_seconds_; }
+};
+
+// The Inkling2 frontend: chat rendering, tokenization and output semantics. Copies share one
+// immutable implementation.
+class Frontend {
+public:
+    [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
+    [[nodiscard]] std::uint32_t count_tokens(PromptInput input) const;
+    [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
+                                                bool allow_prefix_identity = true) const;
+    [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
+    [[nodiscard]] std::uint32_t count_text_tokens(std::string_view text) const;
+    [[nodiscard]] OutputSession make_output_session(const PreparedPrompt& prompt,
+                                                    const StopPolicy& caller_stop,
+                                                    const OutputOptions& output = {}) const;
+
+    class Impl;
+
+private:
+    explicit Frontend(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
+
+    std::shared_ptr<const Impl> impl_;
+
+    friend Frontend make_frontend(const FrontendResources& resources,
+                                  std::shared_ptr<const frontend_internal::Tokenizer> tokenizer);
+};
+
+// `tokenizer` is the load-time tokenizer built from the same resources.
+[[nodiscard]] Frontend make_frontend(const FrontendResources& resources,
+                                     std::shared_ptr<const frontend_internal::Tokenizer> tokenizer);
+
+} // namespace ninfer::targets::inkling2
