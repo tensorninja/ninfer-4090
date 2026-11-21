@@ -2,6 +2,7 @@
 
 #include "product/media_acquire/acquire.h"
 #include "serve/console_log.h"
+#include "serve/inkling_tool_call_parser.h"
 #include "serve/tool_call_parser.h"
 #include "serve/translate.h"
 
@@ -225,14 +226,30 @@ void check_preparation_control(Clock::time_point deadline,
     }
 }
 
+using ToolParser = std::variant<QwenToolCallStream, InklingToolCallStream>;
+
+ToolParser make_tool_parser(ToolCallFormat format, const PreparedRequest& prepared,
+                            ToolCallEvents* events = nullptr) {
+    switch (format) {
+    case ToolCallFormat::Qwen:
+        return ToolParser(std::in_place_type<QwenToolCallStream>, prepared.tool_parameters,
+                          prepared.tool_name_max_length, events);
+    case ToolCallFormat::Inkling:
+        return ToolParser(std::in_place_type<InklingToolCallStream>, prepared.tool_name_max_length,
+                          events);
+    }
+    throw std::logic_error("unknown tool call format");
+}
+
 // Forwards engine output to a StreamSink. A tool-capable request's content runs through the
 // incremental tool-call parser, so calls reach the client while the model is still writing them.
 class ServiceOutputSink final : public ninfer::OutputSink, private ToolCallEvents {
 public:
-    ServiceOutputSink(const StreamSink& sink, const PreparedRequest& prepared) : sink_(&sink) {
+    ServiceOutputSink(const StreamSink& sink, const PreparedRequest& prepared,
+                      ToolCallFormat format)
+        : sink_(&sink) {
         if (prepared.tool_capable) {
-            tool_stream_.emplace(prepared.tool_parameters, prepared.tool_name_max_length,
-                                 static_cast<ToolCallEvents*>(this));
+            tool_stream_.emplace(make_tool_parser(format, prepared, this));
         }
     }
 
@@ -241,7 +258,7 @@ public:
         if (delta.channel == ninfer::OutputChannel::Reasoning) {
             if (sink_->on_reasoning) { sink_->on_reasoning(delta.text); }
         } else if (tool_stream_) {
-            tool_stream_->feed(delta.text);
+            std::visit([&](auto& parser) { parser.feed(delta.text); }, *tool_stream_);
         } else if (sink_->on_content) {
             sink_->on_content(delta.text);
         }
@@ -252,7 +269,9 @@ public:
     }
 
     // Ends the parse of a tool-capable request, publishing whatever the end of output decides.
-    ToolCallStreamResult finish_tool_calls() { return tool_stream_->finish(); }
+    ToolCallStreamResult finish_tool_calls() {
+        return std::visit([](auto& parser) { return parser.finish(); }, *tool_stream_);
+    }
 
 private:
     void content(std::string_view text) override {
@@ -274,7 +293,7 @@ private:
     }
 
     const StreamSink* sink_ = nullptr;
-    std::optional<QwenToolCallStream> tool_stream_;
+    std::optional<ToolParser> tool_stream_;
 };
 
 } // namespace
@@ -391,7 +410,7 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
     prepared.include_usage                 = request.include_usage;
     prepared.tool_capable                  = request.uses_tools() || request.has_tool_history();
     prepared.tool_name_max_length          = request.tool_name_max_length;
-    if (prepared.tool_capable) {
+    if (prepared.tool_capable && prompt_capabilities_.tool_call_format == ToolCallFormat::Qwen) {
         prepared.tool_parameters = ToolParameterKinds::from_tools(request.tools);
     }
     prepared.enable_thinking                   = semantics.enable_thinking;
@@ -400,7 +419,7 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
     prepared.prompt_cache_routing_hint         = request.prompt_cache_routing_hint;
     const std::size_t media_items              = media_item_count(request);
     const bool request_has_media               = media_items != 0;
-    if (request_has_media && !options_.enable_vision) {
+    if (request_has_media && !media_enabled()) {
         const std::invalid_argument error("Vision is disabled for this server");
         throw_invalid_input(error, "vision_disabled");
     }
@@ -439,7 +458,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
                                            std::function<bool()> is_cancelled) const {
     const std::size_t media_items = media_item_count(request);
     const bool request_has_media  = media_items != 0;
-    if (request_has_media && !options_.enable_vision) {
+    if (request_has_media && !media_enabled()) {
         const std::invalid_argument error("Vision is disabled for this server");
         throw_invalid_input(error, "vision_disabled");
     }
@@ -471,7 +490,10 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
 GenerationOutcome GenerationService::run(PreparedRequest& prepared, const StreamSink* sink,
                                          std::function<bool()> is_cancelled) {
     std::unique_ptr<ServiceOutputSink> output_sink;
-    if (sink != nullptr) { output_sink = std::make_unique<ServiceOutputSink>(*sink, prepared); }
+    if (sink != nullptr) {
+        output_sink = std::make_unique<ServiceOutputSink>(*sink, prepared,
+                                                          prompt_capabilities_.tool_call_format);
+    }
     ninfer::OutputSink* public_sink = output_sink.get();
     ninfer::CancellationView cancellation;
     if (is_cancelled || (sink != nullptr && sink->is_cancelled)) {
@@ -527,10 +549,13 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         if (output_sink) {
             parsed = output_sink->finish_tool_calls();
         } else {
-            QwenToolCallStream parser(std::move(prepared.tool_parameters),
-                                      prepared.tool_name_max_length);
-            parser.feed(outcome.text);
-            parsed = parser.finish();
+            ToolParser parser = make_tool_parser(prompt_capabilities_.tool_call_format, prepared);
+            parsed            = std::visit(
+                [&](auto& stream) {
+                    stream.feed(outcome.text);
+                    return stream.finish();
+                },
+                parser);
         }
         outcome.text                      = std::move(parsed.content);
         outcome.tool_calls                = std::move(parsed.tool_calls);

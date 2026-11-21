@@ -123,15 +123,16 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
     };
     if (!request.reasoning_effort) { return result; }
 
-    const RequestedReasoningEffort requested = *request.reasoning_effort;
-    const bool enables_thinking              = requested != RequestedReasoningEffort::None;
+    const ReasoningEffort requested = *request.reasoning_effort;
+    const bool enables_thinking =
+        requested != ReasoningEffort::None && requested != ReasoningEffort(0.0);
     if (request.enable_thinking && *request.enable_thinking != enables_thinking) {
         invalid_prompt_option("reasoning effort conflicts with enable_thinking",
                               request.reasoning_effort_param, "conflicting_template_option");
     }
     result.enable_thinking = enables_thinking;
 
-    if (requested == RequestedReasoningEffort::None) {
+    if (!enables_thinking) {
         if (!capabilities.enable_thinking) {
             invalid_prompt_option("the loaded chat template cannot disable thinking",
                                   request.reasoning_effort_param, "reasoning_effort_not_supported");
@@ -139,33 +140,15 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         return result;
     }
 
-    switch (requested) {
-    case RequestedReasoningEffort::Low:
-        result.reasoning_effort = ninfer::ReasoningEffort::Low;
-        break;
-    case RequestedReasoningEffort::Medium:
-        result.reasoning_effort = ninfer::ReasoningEffort::Medium;
-        break;
-    case RequestedReasoningEffort::XHigh:
-        result.reasoning_effort = ninfer::ReasoningEffort::XHigh;
-        break;
-    case RequestedReasoningEffort::Minimal:
-    case RequestedReasoningEffort::High:
-    case RequestedReasoningEffort::Max:
-        invalid_prompt_option("reasoning effort '" +
-                                  std::string(requested_reasoning_effort_name(requested)) +
-                                  "' is not supported by the loaded chat template",
-                              request.reasoning_effort_param, "reasoning_effort_not_supported");
-    case RequestedReasoningEffort::None:
-        break;
-    }
-
-    if (!capabilities.reasoning_effort.supports(*result.reasoning_effort)) {
-        invalid_prompt_option("reasoning effort '" +
-                                  std::string(requested_reasoning_effort_name(requested)) +
+    if (!capabilities.reasoning_effort.supports(requested)) {
+        const auto* level = std::get_if<ReasoningEffort::Level>(&requested.value);
+        const auto name   = level ? std::string(requested_reasoning_effort_name(*level))
+                                  : std::to_string(std::get<double>(requested.value));
+        invalid_prompt_option("reasoning effort '" + name +
                                   "' is not supported by the loaded chat template",
                               request.reasoning_effort_param, "reasoning_effort_not_supported");
     }
+    result.reasoning_effort = requested;
     return result;
 }
 

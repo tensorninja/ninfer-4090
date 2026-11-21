@@ -117,6 +117,15 @@ public:
 
     [[nodiscard]] const ServeOptions& options() const noexcept { return options_; }
 
+    [[nodiscard]] RequestLimits request_limits() const noexcept {
+        return {.default_max_tokens       = options_.default_max_tokens,
+                .numeric_reasoning_effort = prompt_capabilities_.reasoning_effort.numeric};
+    }
+
+    [[nodiscard]] bool media_enabled() const noexcept {
+        return options_.enable_vision && prompt_capabilities_.media_input;
+    }
+
     [[nodiscard]] ninfer::LoadSummary load_summary() const { return engine_->load_summary(); }
 
     [[nodiscard]] ninfer::MemorySummary memory_summary() const { return engine_->memory_summary(); }

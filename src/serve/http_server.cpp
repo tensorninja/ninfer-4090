@@ -1342,8 +1342,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     GenerationRequest request;
     PreparedRequest prepared;
     try {
-        RequestLimits limits;
-        limits.default_max_tokens = options_.default_max_tokens;
+        const RequestLimits limits = service_->request_limits();
         request                   = parse_chat_completion_request(body, limits);
         request.adapter           = require_model(request.model);
         prepared                  = service_->prepare(
@@ -1484,8 +1483,7 @@ void HttpServer::handle_count_tokens(const httplib::Request& req, httplib::Respo
         return;
     }
     try {
-        RequestLimits limits;
-        limits.default_max_tokens       = options_.default_max_tokens;
+        const RequestLimits limits      = service_->request_limits();
         GenerationRequest request       = parse_messages_request(body, limits);
         request.adapter                 = resolve_messages_model(request.model);
         const int input_tokens          = service_->count_prompt_tokens(
@@ -1515,8 +1513,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
     GenerationRequest request;
     PreparedRequest prepared;
     try {
-        RequestLimits limits;
-        limits.default_max_tokens = options_.default_max_tokens;
+        const RequestLimits limits = service_->request_limits();
         request         = parse_messages_request(body, limits);
         request.adapter           = resolve_messages_model(request.model);
         prepared        = service_->prepare(
@@ -1644,13 +1641,13 @@ void HttpServer::attach(GenerationService& service) {
     public_model_id_               = resolve_public_model_id(options_, load.model_id);
     adapter_names_.clear();
     adapter_model_ids_.clear();
-    openai_models_ = {{public_model_id_, options_.max_context, options_.enable_vision}};
+    openai_models_ = {{public_model_id_, options_.max_context, service.media_enabled()}};
     for (const ninfer::LoraAdapterInfo& adapter : load.lora_adapters) {
         if (adapter.kind != ninfer::LoraAdapterKind::Generative) { continue; }
         adapter_names_.push_back(adapter.name);
         adapter_model_ids_.push_back(public_model_id_ + "-" + adapter.name);
         openai_models_.push_back(
-            {adapter_model_ids_.back(), options_.max_context, options_.enable_vision});
+            {adapter_model_ids_.back(), options_.max_context, service.media_enabled()});
     }
     decision_models_.emplace(load.lora_adapters);
     for (const auto& adapter : decision_models_->adapters()) {

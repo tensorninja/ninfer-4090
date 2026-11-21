@@ -207,7 +207,7 @@ int test_reasoning_effort() {
     Json low                            = base;
     low["reasoning_effort"]             = "low";
     const GenerationRequest low_request = parse_chat_completion_request(low, default_limits());
-    failures += check(low_request.reasoning_effort == RequestedReasoningEffort::Low,
+    failures += check(low_request.reasoning_effort == ninfer::ReasoningEffort::Low,
                       "Chat Completions reasoning_effort was not parsed");
     const ninfer::PromptInput low_prompt = translate(low_request);
     failures += check(low_prompt.options.enable_thinking &&
@@ -222,13 +222,13 @@ int test_reasoning_effort() {
                       "Chat Completions none effort did not disable thinking");
 
     for (const auto& [wire, expected] :
-         std::array<std::pair<const char*, RequestedReasoningEffort>, 6>{
-             {{"minimal", RequestedReasoningEffort::Minimal},
-              {"medium", RequestedReasoningEffort::Medium},
-              {"high", RequestedReasoningEffort::High},
-              {"xhigh", RequestedReasoningEffort::XHigh},
-              {"max", RequestedReasoningEffort::Max},
-              {"none", RequestedReasoningEffort::None}}}) {
+         std::array<std::pair<const char*, ninfer::ReasoningEffort>, 6>{
+             {{"minimal", ninfer::ReasoningEffort::Minimal},
+              {"medium", ninfer::ReasoningEffort::Medium},
+              {"high", ninfer::ReasoningEffort::High},
+              {"xhigh", ninfer::ReasoningEffort::XHigh},
+              {"max", ninfer::ReasoningEffort::Max},
+              {"none", ninfer::ReasoningEffort::None}}}) {
         Json body                = base;
         body["reasoning_effort"] = wire;
         failures += check(parse_chat_completion_request(body, default_limits()).reasoning_effort ==
@@ -272,6 +272,27 @@ int test_reasoning_effort() {
     failures +=
         check(throws_api([&] { (void)parse_chat_completion_request(invalid, default_limits()); }),
               "non-string Chat Completions reasoning effort was accepted");
+    auto ink_limits                     = default_limits();
+    ink_limits.numeric_reasoning_effort = true;
+    auto ink                            = effort_capabilities();
+    ink.reasoning_effort.numeric        = true;
+    ink.reasoning_effort.high           = true;
+    failures +=
+        check(resolve_prompt_semantics(high_request, default_server(), ink).reasoning_effort ==
+                  ninfer::ReasoningEffort::High,
+              "Inkling high effort was rejected");
+    for (const double level : {0.0, 0.37, 0.99}) {
+        Json body                = base;
+        body["reasoning_effort"] = level;
+        const auto req           = parse_chat_completion_request(body, ink_limits);
+        const auto resolved      = resolve_prompt_semantics(req, default_server(), ink);
+        failures +=
+            check(resolved.enable_thinking == (level != 0) &&
+                      (level == 0 || resolved.reasoning_effort == ninfer::ReasoningEffort(level)),
+                  "numeric effort did not reach the template");
+    }
+    failures += check(throws_api([&] { (void)parse_chat_completion_request(invalid, ink_limits); }),
+                      "Inkling accepted effort above 0.99");
     return failures;
 }
 

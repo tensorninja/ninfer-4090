@@ -518,12 +518,12 @@ int test_reasoning_effort() {
     int failures = 0;
 
     for (const auto& [wire, expected] :
-         std::array<std::pair<const char*, RequestedReasoningEffort>, 5>{
-             {{"low", RequestedReasoningEffort::Low},
-              {"medium", RequestedReasoningEffort::Medium},
-              {"high", RequestedReasoningEffort::High},
-              {"xhigh", RequestedReasoningEffort::XHigh},
-              {"max", RequestedReasoningEffort::Max}}}) {
+         std::array<std::pair<const char*, ninfer::ReasoningEffort>, 5>{
+             {{"low", ninfer::ReasoningEffort::Low},
+              {"medium", ninfer::ReasoningEffort::Medium},
+              {"high", ninfer::ReasoningEffort::High},
+              {"xhigh", ninfer::ReasoningEffort::XHigh},
+              {"max", ninfer::ReasoningEffort::Max}}}) {
         Json body                       = base;
         body["output_config"]           = Json{{"effort", wire}};
         const GenerationRequest request = parse_messages_request(body, default_limits());
@@ -549,6 +549,14 @@ int test_reasoning_effort() {
                       "Anthropic high effort bypassed template capability validation");
 
     Json conflict        = low;
+    auto ink                  = effort_capabilities();
+    ink.reasoning_effort.high = true;
+    high["thinking"]          = {{"type", "enabled"}, {"budget_tokens", 1024}};
+    const auto ink_semantics  = resolve_prompt_semantics(
+        parse_messages_request(high, default_limits()), default_server(), ink);
+    failures += check(ink_semantics.enable_thinking &&
+                          ink_semantics.reasoning_effort == ninfer::ReasoningEffort::High,
+                      "thinking budget overrode Inkling's explicit output_config.effort");
     conflict["thinking"] = Json{{"type", "disabled"}};
     const GenerationRequest conflicting_request =
         parse_messages_request(conflict, default_limits());

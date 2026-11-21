@@ -3,6 +3,7 @@
 #include "targets/inkling2/impl/frontend/chat_template.h"
 #include "targets/inkling2/impl/frontend/tokenizer.h"
 
+#include <algorithm>
 #include <chrono>
 #include <limits>
 #include <stdexcept>
@@ -32,7 +33,18 @@ using Clock = std::chrono::steady_clock;
 std::optional<double> reasoning_effort(const PromptOptions& options) {
     if (!options.enable_thinking) { return frontend_internal::named_reasoning_effort("none"); }
     if (!options.reasoning_effort) { return std::nullopt; }
-    switch (*options.reasoning_effort) {
+    if (const auto* number = std::get_if<double>(&options.reasoning_effort->value)) {
+        return *number;
+    }
+    switch (std::get<ReasoningEffort::Level>(options.reasoning_effort->value)) {
+    case ReasoningEffort::None:
+        return frontend_internal::named_reasoning_effort("none");
+    case ReasoningEffort::Minimal:
+        return frontend_internal::named_reasoning_effort("minimal");
+    case ReasoningEffort::High:
+        return frontend_internal::named_reasoning_effort("high");
+    case ReasoningEffort::Max:
+        return frontend_internal::named_reasoning_effort("max");
     case ReasoningEffort::Low:
         return frontend_internal::named_reasoning_effort("low");
     case ReasoningEffort::Medium:
@@ -43,13 +55,21 @@ std::optional<double> reasoning_effort(const PromptOptions& options) {
     return std::nullopt;
 }
 
-std::vector<frontend_internal::ChatMessage> chat_messages(const std::vector<ChatMessage>& input) {
+std::vector<frontend_internal::ChatMessage> chat_messages(const std::vector<ChatMessage>& input,
+                                                          bool preserve_thinking) {
     std::vector<frontend_internal::ChatMessage> out;
     out.reserve(input.size());
+    const auto open_turn =
+        std::find_if(input.rbegin(), input.rend(), [](const ChatMessage& message) {
+            return message.role == "user";
+        }).base();
     for (const ChatMessage& message : input) {
         frontend_internal::ChatMessage converted;
         converted.role              = message.role;
-        converted.reasoning_content = message.reasoning_content;
+        if (preserve_thinking ||
+            out.size() >= static_cast<std::size_t>(open_turn - input.begin())) {
+            converted.reasoning_content = message.reasoning_content;
+        }
         converted.tool_call_id      = message.tool_call_id;
         for (const ToolCall& call : message.tool_calls) {
             converted.tool_calls.push_back(frontend_internal::ChatToolCall{
@@ -83,7 +103,8 @@ frontend_internal::RenderedChat render(const Frontend::Impl& impl, const PromptI
     frontend_internal::ChatRenderOptions options;
     options.tool_jsons       = input.options.tool_jsons;
     options.reasoning_effort = reasoning_effort(input.options);
-    return impl.chat.render(chat_messages(input.messages), options);
+    return impl.chat.render(chat_messages(input.messages, input.options.preserve_thinking),
+                            options);
 }
 
 } // namespace
@@ -132,7 +153,14 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
 PromptCapabilities Frontend::prompt_capabilities() const noexcept {
     return PromptCapabilities{
         .enable_thinking  = true,
-        .reasoning_effort = ReasoningEffortCapabilities{.low = true, .medium = true, .xhigh = true},
+        .reasoning_effort = {.low     = true,
+                             .medium  = true,
+                             .xhigh   = true,
+                             .minimal = true,
+                             .high    = true,
+                             .max     = true,
+                             .numeric = true},
+        .tool_call_format = ToolCallFormat::Inkling,
     };
 }
 

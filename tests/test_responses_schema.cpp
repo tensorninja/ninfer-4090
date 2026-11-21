@@ -105,7 +105,7 @@ int test_basic_request() {
               "previous response id parsed");
     failures += check(request.generation.max_tokens == 64 && request.generation.max_tokens_set,
                       "max_output_tokens reaches generation request");
-    failures += check(request.generation.reasoning_effort == RequestedReasoningEffort::Medium,
+    failures += check(request.generation.reasoning_effort == ninfer::ReasoningEffort::Medium,
                       "medium reasoning effort was not parsed");
     failures +=
         check(request.reasoning_summary == "detailed" && request.prompt_cache_key == "session_123",
@@ -137,14 +137,14 @@ int test_reasoning_effort() {
     int failures    = 0;
 
     for (const auto& [wire, expected] :
-         std::array<std::pair<const char*, RequestedReasoningEffort>, 7>{
-             {{"none", RequestedReasoningEffort::None},
-              {"minimal", RequestedReasoningEffort::Minimal},
-              {"low", RequestedReasoningEffort::Low},
-              {"medium", RequestedReasoningEffort::Medium},
-              {"high", RequestedReasoningEffort::High},
-              {"xhigh", RequestedReasoningEffort::XHigh},
-              {"max", RequestedReasoningEffort::Max}}}) {
+         std::array<std::pair<const char*, ninfer::ReasoningEffort>, 7>{
+             {{"none", ninfer::ReasoningEffort::None},
+              {"minimal", ninfer::ReasoningEffort::Minimal},
+              {"low", ninfer::ReasoningEffort::Low},
+              {"medium", ninfer::ReasoningEffort::Medium},
+              {"high", ninfer::ReasoningEffort::High},
+              {"xhigh", ninfer::ReasoningEffort::XHigh},
+              {"max", ninfer::ReasoningEffort::Max}}}) {
         Json body         = base;
         body["reasoning"] = Json{{"effort", wire}};
         failures +=
@@ -184,6 +184,14 @@ int test_reasoning_effort() {
     invalid["reasoning"] = Json{{"effort", 1}};
     failures += check(throws_api([&] { (void)parse_responses_request(invalid, limits()); }),
                       "non-string Responses reasoning effort was accepted");
+    auto ink_limits                     = limits();
+    ink_limits.numeric_reasoning_effort = true;
+    Json numeric                        = base;
+    numeric["reasoning"]                = {{"effort", 0.47}};
+    const auto request                  = parse_responses_request(numeric, ink_limits);
+    const auto response                 = make_response_object("resp_numeric", 0, request, {}, {});
+    failures += check(response.body.at("reasoning").at("effort") == 0.47,
+                      "numeric Responses effort must round-trip as a JSON number");
     return failures;
 }
 
@@ -866,6 +874,30 @@ int test_cancelled_sse_terminal() {
     return failures;
 }
 
+int test_text_after_tool() {
+    ResponsesEventStream stream("resp_after_tool", 123, {}, {});
+    (void)stream.start();
+    (void)stream.content_delta("before");
+    const ToolCall call{"call_lookup", "lookup", "{}"};
+    (void)stream.tool_call_begin(0, call);
+    (void)stream.tool_call_arguments(0, "{}");
+    (void)stream.tool_call_end(0, call);
+    (void)stream.reasoning_delta("thought");
+    (void)stream.content_delta("after");
+    GenerationOutcome outcome;
+    outcome.text          = "beforeafter";
+    outcome.reasoning     = "thought";
+    outcome.tool_calls    = {call};
+    outcome.finish_reason = ninfer::FinishReason::StopToken;
+    const auto output     = stream.finish(outcome).response.body.at("output");
+    return check(output.size() == 4 && output[0].at("content")[0].at("text") == "before" &&
+                     output[1].at("type") == "function_call" &&
+                     output[2].at("summary")[0].at("text") == "thought" &&
+                     output[3].at("content")[0].at("text") == "after" &&
+                     output[0].at("id") != output[3].at("id"),
+                 "text after an Inkling call must open a new Item at its streamed index");
+}
+
 int test_input_tokens_schema() {
     const ResponsesRequest request = parse_response_input_tokens_request(
         Json{{"model", "qwen3.8-27b"}, {"input", "hello"}}, limits());
@@ -899,6 +931,7 @@ int main() {
     failures += test_default_reasoning_stream();
     failures += test_sse_sequence();
     failures += test_sse_function_call();
+    failures += test_text_after_tool();
     failures += test_cancelled_sse_terminal();
     failures += test_input_tokens_schema();
     if (failures == 0) { std::cout << "ok\n"; }
