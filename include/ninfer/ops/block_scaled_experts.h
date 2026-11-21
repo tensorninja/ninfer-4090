@@ -20,7 +20,8 @@ void nvfp4_activation_quant(const Tensor& x, Tensor& codes, Tensor& scales, Tens
 // Round clamp(x/2^(e-127),-448,448) to E4M3 RN-even, preserving signed zero;
 // NaN lanes encode canonical 0x7f. Outputs E4M3[T,K], U8[T,K/32]. No scratch.
 void mxfp8_activation_quant(const Tensor& x, Tensor& codes, Tensor& scales, cudaStream_t stream);
-// Finite BF16 x[T,2304], BF16 w[128,2304], FP32 bias[128]. s=sigmoid(x @ w.T).
+// Finite BF16 x[T,2304], BF16 w[128,2304] (both 16-byte aligned), FP32 bias[128].
+// s=sigmoid(x @ w.T).
 // Sort by descending s+bias, ties by ascending expert id. Return first 8 ids (I32[T,8])
 // and FP32[T,8] weights 8*s_i/(sum(selected s)+1e-20). No scratch. Against FP64
 // logits, selection can differ in near ties: for bounded logit dot products a

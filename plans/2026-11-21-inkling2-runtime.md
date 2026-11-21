@@ -112,11 +112,9 @@ slot.
   `DecodedContinuation`, `CapturedContinuation` and `PromptBoundaryAlias` from `Package`, plus
   `DecisionPrompt` and `DecisionOutcome` when decisions are supported. Engine keeps one
   `std::variant` over the compiled families' prepared prompts (a family tag, not a target tag).
-- **Program boundary (temporary)**: `ActiveTarget` holds `Inkling2MiniInstance`. The concept
-  `runtime::ExecutableTarget<Instance>` (the package has a `Program`) decides whether
-  `ConcurrentExecutor<Instance>` is instantiated. Until the Inkling2 Program and frontend land,
-  the registry binds, materializes and validates the artifact, then refuses at the Program
-  boundary with a clear error. Remove the concept when the Program exists.
+- **Registry**: `Inkling2MiniInstance` holds `LoadedInkling2Mini` (loaded model and frontend), the
+  KV capacity resolution, request memory, capacity and the Program, like the Qwen instances, and
+  `construct_registered` builds it. Every registered instance is executable.
 - **Build**: `NINFER_BUILD_INKLING2_MINI` defaults to OFF. Any non-empty package subset is valid.
   The Qwen3.8 family sources compile only when a Qwen package is on, and the Inkling2 family only
   with Inkling.
@@ -156,27 +154,22 @@ first), `dynamic_short_conv` `static_taps` ne `[C,4]` (`l*C+c`, lag 0 current),
 `attn_input_proj` (with taps), `linear` o_proj `[2304,3072]`, `linear_fp32` unembed,
 `embedding_rmsnorm`, `tanh_softcap` and the FP32-logit sampler.
 
-Mismatches with the artifact, which keeps one tensor per checkpoint name (AGENTS.md forbids
-runtime weight repacking, so either the Op or the converter must change):
+The artifact keeps one tensor per checkpoint name, and the mixer Ops take them as stored
+(3d667678):
 
-- **`loop_message_blend`** wants `down [2D,R,S]`, `gain`/`forget [R,D,S]` and
-  `norm_weight [D,S]` stacked over streams. The artifact stores `controllers/{attn,k,v,mlp}/*`
-  separately, and a global layer's q/k/v norms are three separate tensors. The attention
-  streams (S=3) and the mlp stream (S=1) are separate calls in any case, because the MLP input
-  exists only after attention. Options: per-stream tensor arrays in the Op, or the converter
-  stacks `{k,v,attn}` per core layer. S=1 calls work today at three times the launches.
-- **`block_attention_residual`** wants `norm_weight [D,Q]` stacked. The global attention-input
-  read (Q=3, outside loop passes) has three separate `q/k/v_input_norm` tensors.
+- **`loop_message_blend`** takes a span of up to four `LoopMessageBlendStream`s, each with its
+  own `down`, `gain`, `forget` and `norm_weight`; `dest` and `norm_weight` may be shared. The
+  attention streams (S=3) and the mlp stream (S=1) remain separate calls, because the MLP input
+  exists only after attention.
+- **`block_attention_residual`** takes `norm_weights` as Q separate tensors (empty for an FP32
+  output), so the global attention-input read passes `q/k/v_input_norm` directly.
 - **Message queries**: a visit's four queries are rows `cross_pass[2j], kv[2j], kv[2j+1],
   cross_pass[2j+1]` of two tensors, so no single `[D,4]` view exists. Two Q=2 reads (the `kv` row
-  pair, then the `cross_pass` pair) into adjacent slabs of one `[D,T,4]` message buffer give
-  stream order `(k, v, q, mlp)`. The attention blend then consumes slabs 0–2 and the mlp blend
-  slab 3. That needs no Op change, but it fixes the controller stream order to `(k, v, attn)`.
-- **eps**: the `block_attention_residual` header says the message and prelude-destination
-  reads use `eps = 0`. vLLM passes `0.0` there as `norm_eps`, which is unread because those reads
-  have no norm weight, and keeps the source `eps = 1e-6` (`nvidia/loop.py:228-236,362-370`,
-  `ops/attn_res.py:244-253`). The Program passes `eps = 1e-6` for every read, and the header's
-  domain note should be corrected.
+  pair, then the `cross_pass` pair) write adjacent slabs of one `[D,T,4]` message buffer (out slabs
+  may be spaced wider than T), giving stream order `(k, v, q, mlp)`. The attention blend consumes
+  slabs 0–2 and the mlp blend slab 3.
+- **eps**: every read passes source `eps = 1e-6`, including the message and prelude-destination
+  reads, as vLLM does (`nvidia/loop.py:228-236,362-370`, `ops/attn_res.py:244-253`).
 
 Missing:
 

@@ -1,6 +1,5 @@
 // Real-artifact load of the Inkling 2 Mini package: every feature subset binds and accounts for
-// the whole artifact, a full load places each view slot on the object it names, and the Engine
-// refuses at the Program boundary after validating the load.
+// the whole artifact, and a full load places each view slot on the object it names.
 //
 // Needs NINFER_INKLING2_MINI_WEIGHTS and about 20 GB of free device memory; skips otherwise.
 
@@ -8,7 +7,6 @@
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
 #include "core/device.h"
-#include "ninfer/engine.h"
 #include "targets/inkling2_mini/impl/load/bindings.h"
 
 #include <ninfer/targets/inkling2_mini/package.h>
@@ -164,18 +162,6 @@ int main() {
             expect_tensor(reader, view.dspark->hidden_out_bias,
                           "dspark/markov_head/hidden_out/bias");
             expect_weight(reader, view.vision->projection_out, "vision/proj_out/weight");
-        }
-
-        ninfer::EngineOptions options;
-        options.artifact_path = path;
-        try {
-            ninfer::Engine engine(options);
-            expect(false, "Engine served a target without a Program");
-        } catch (const std::runtime_error& error) {
-            const std::string message = error.what();
-            expect(message.find("no Program") != std::string::npos,
-                   "Engine refused for another reason: " + message);
-            std::cout << "engine: " << message << '\n';
         }
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

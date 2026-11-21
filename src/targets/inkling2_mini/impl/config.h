@@ -40,6 +40,7 @@ struct TextConfig {
     static constexpr int vocab_rows   = 201024;
     static constexpr int token_domain = 200058;
     static constexpr int eos_token    = 200006;
+    static constexpr int max_positions = 1048576; // max_position_embeddings
 
     static constexpr float rms_epsilon       = 1.0e-6F;
     static constexpr float logit_softcap     = 30.0F;

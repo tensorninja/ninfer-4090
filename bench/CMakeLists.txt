@@ -110,3 +110,11 @@ target_link_libraries(ninfer_qwen3_6_35b_a3b_dflash_round_bench PRIVATE
 endif()
 
 ninfer_add_op_bench(ninfer_q4_linear_swiglu_variants_bench SOURCES ops/q4_linear_swiglu_variants_bench.cu)
+
+if(NINFER_BUILD_INKLING2_MINI)
+  add_executable(ninfer_inkling2_decode_bench targets/inkling2_mini/decode_bench.cpp)
+  target_include_directories(ninfer_inkling2_decode_bench PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  target_compile_definitions(ninfer_inkling2_decode_bench PRIVATE
+    NINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+  target_link_libraries(ninfer_inkling2_decode_bench PRIVATE ninfer_engine)
+endif()

@@ -94,34 +94,88 @@ __global__ void quant(const __nv_bfloat16* x, uint8_t* q, uint8_t* sc, float* am
     }
 }
 
-__global__ void router(const __nv_bfloat16* x, const __nv_bfloat16* w, const float* bias, int* ids,
-                       float* weights) {
-    size_t t = blockIdx.x;
-    int lane = threadIdx.x % 32;
+// One block of 16 warps per token. Warp w owns experts w+16c (c<8) and runs their eight dot
+// products as independent chains over 16-byte loads: lane l accumulates, in ascending order, the
+// 72 products k = 8(l+32i)+j (i<9, j<8), then the shuffle-down tree adds the 32 partials. Warp 0
+// selects the top 8 with ties to the lower expert id.
+constexpr int kRouterThreads = 512;
+constexpr int kRouterWarps   = kRouterThreads / 32;
+constexpr int kRouterChains  = 128 / kRouterWarps;
+constexpr int kRouterSteps   = 2304 / (8 * 32);
+
+__device__ __forceinline__ void bf16x8(const uint4& raw, float (&out)[8]) {
+    const auto* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 f = __bfloat1622float2(h[j]);
+        out[2 * j]     = f.x;
+        out[2 * j + 1] = f.y;
+    }
+}
+
+__global__ void __launch_bounds__(kRouterThreads)
+    router(const __nv_bfloat16* x, const __nv_bfloat16* w, const float* bias, int* ids,
+           float* weights) {
+    const size_t t = blockIdx.x;
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
     __shared__ float score[128], rank[128];
-    for (int e = threadIdx.x / 32; e < 128; e += 8) {
-        float v = 0;
-        for (int k = lane; k < 2304; k += 32)
-            v = fmaf(float(x[t * 2304 + k]), float(w[e * 2304 + k]), v);
-        for (int d = 16; d; d /= 2) v += __shfl_down_sync(~0u, v, d);
+    const auto* xv         = reinterpret_cast<const uint4*>(x + t * 2304);
+    const auto* wv         = reinterpret_cast<const uint4*>(w);
+    float v[kRouterChains] = {};
+#pragma unroll
+    for (int i = 0; i < kRouterSteps; ++i) {
+        float xs[8];
+        bf16x8(xv[lane + 32 * i], xs);
+#pragma unroll
+        for (int c = 0; c < kRouterChains; ++c) {
+            float ws[8];
+            bf16x8(wv[(warp + kRouterWarps * c) * (2304 / 8) + lane + 32 * i], ws);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) v[c] = fmaf(xs[j], ws[j], v[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < kRouterChains; ++c) {
+        for (int d = 16; d; d /= 2) v[c] += __shfl_down_sync(~0u, v[c], d);
         if (!lane) {
-            score[e] = 1.f / (1.f + expf(-v));
-            rank[e]  = score[e] + bias[e];
+            const int e = warp + kRouterWarps * c;
+            score[e]    = 1.f / (1.f + expf(-v[c]));
+            rank[e]     = score[e] + bias[e];
         }
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float sum = 0;
-        for (int r = 0; r < 8; r++) {
-            int best = 0;
-            for (int j = 1; j < 128; j++)
-                if (rank[j] > rank[best]) best = j;
-            ids[t * 8 + r] = best;
-            sum += score[best];
-            rank[best] = -CUDART_INF_F;
+    if (warp != 0) { return; }
+    float r[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) r[j] = rank[lane + 32 * j];
+    float sum = 0;
+    int mine  = 0;
+    for (int round = 0; round < 8; ++round) {
+        float best = r[0];
+        int id     = lane;
+#pragma unroll
+        for (int j = 1; j < 4; ++j) {
+            if (r[j] > best) {
+                best = r[j];
+                id   = lane + 32 * j;
+            }
         }
-        for (int r = 0; r < 8; r++)
-            weights[t * 8 + r] = score[ids[t * 8 + r]] / (sum + 1e-20f) * 8.f;
+        for (int d = 16; d; d /= 2) {
+            const float other  = __shfl_xor_sync(~0u, best, d);
+            const int other_id = __shfl_xor_sync(~0u, id, d);
+            if (other > best || (other == best && other_id < id)) {
+                best = other;
+                id   = other_id;
+            }
+        }
+        sum += score[id];
+        if (lane == round) { mine = id; }
+        if (id % 32 == lane) { r[id / 32] = -CUDART_INF_F; }
+    }
+    if (lane < 8) {
+        ids[t * 8 + lane]     = mine;
+        weights[t * 8 + lane] = score[mine] / (sum + 1e-20f) * 8.f;
     }
 }
 } // namespace
@@ -137,7 +191,7 @@ void launch_block_quant(const __nv_bfloat16* x, uint8_t* q, uint8_t* s, float* a
 
 void launch_sigmoid_router(const __nv_bfloat16* x, const __nv_bfloat16* w, const float* b, int* ids,
                            float* weights, int t, cudaStream_t stream) {
-    router<<<t, 256, 0, stream>>>(x, w, b, ids, weights);
+    router<<<t, kRouterThreads, 0, stream>>>(x, w, b, ids, weights);
     CUDA_CHECK(cudaGetLastError());
 }
 } // namespace ninfer::ops::detail
