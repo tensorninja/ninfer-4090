@@ -115,10 +115,13 @@ void chain(int context, int b, bool rk) {
     const int n          = context / 64;
     const size_t rings   = size_t(40) * b * 1152 * 4096,
                  globals = size_t(8) * b * context * (rk ? 1088 : 4096);
-    if (rings + globals + (128ull << 20) > (2ull << 30)) {
+    const bool global_only = rings + globals + (128ull << 20) > (2ull << 30);
+    if (global_only) {
         printf("chain %s ctx=%d B=%d skip: caches %.1f MiB exceed process budget with overhead\n",
                rk ? "rk4v4" : "BF16", context, b, (rings + globals) / 1048576.);
-        return;
+        // Measure an actual global visit (not a substitute for the skipped chain).
+        // In these cases one global cache alone exceeds the GPU's L2 capacity.
+        if (globals / 8 + (128ull << 20) > (2ull << 30)) return;
     }
     std::vector<DeviceBuffer> buffers;
     auto tensor = [&](DType type, std::initializer_list<int> dims, int seed) {
@@ -144,8 +147,9 @@ void chain(int context, int b, bool rk) {
     table.copy_from_host(iota.data(), table.bytes);
     RelativeAttentionBatch batch{
         Tensor(pos.p, DType::I32, {1, b}), Tensor(sel.p, DType::I32, {b}), {}};
-    for (int i = 0; i < 48; ++i) {
-        if (i % 6 != 5)
+    const int visits = global_only ? 1 : 48;
+    for (int i = 0; i < visits; ++i) {
+        if (!global_only && i % 6 != 5)
             caches.emplace_back(RelativeSlidingCache{
                 {tensor(DType::BF16, {128, 1152, 8, b}, 99 + i),
                  tensor(DType::BF16, {128, 1152, 8, b}, 241 + i), 1032, 1152, 8, 128, b},
@@ -178,8 +182,8 @@ void chain(int context, int b, bool rk) {
     auto time = [&](int which) {
         DecodeGraphDefinition def;
         def.capture(stream, [&] {
-            for (int i = 0; i < 48; ++i) {
-                bool global = i % 6 == 5;
+            for (int i = 0; i < visits; ++i) {
+                bool global = global_only || i % 6 == 5;
                 if ((which == 1 && global) || (which == 2 && !global)) continue;
                 auto slice = [&](Input& a, int d, int w, int lanes) {
                     return Tensor(static_cast<uint16_t*>(a.t.data) + size_t(i) * d * w * lanes,
@@ -215,9 +219,17 @@ void chain(int context, int b, bool rk) {
         std::sort(times.begin(), times.end());
         return times[times.size() / 2];
     };
-    float us = time(0), s = time(1) / 40, g = time(2) / 8;
-    printf("chain %s ctx=%d B=%d us/round=%.1f us/token=%.1f ring_us=%.2f global_us=%.2f\n",
-           rk ? "rk4v4" : "BF16", context, b, us, us / b, s, g);
+    double g;
+    if (global_only) {
+        g = time(2);
+        printf("global-only %s ctx=%d B=%d global_us=%.2f", rk ? "rk4v4" : "BF16", context, b, g);
+    } else {
+        float us = time(0), s = time(1) / 40;
+        g = time(2) / 8;
+        printf("chain %s ctx=%d B=%d us/round=%.1f us/token=%.1f ring_us=%.2f global_us=%.2f",
+               rk ? "rk4v4" : "BF16", context, b, us, us / b, s, g);
+    }
+    printf(" global_KV_GB/s=%.1f\n", (globals / 8) / (1000. * g));
     fflush(stdout);
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(end));
