@@ -5,6 +5,7 @@
 // One full warp encodes one (token, KV head, 64-dimension group) unit; lane l holds dimensions
 // group * 64 + l and group * 64 + l + 32 of the unrotated K and V values.
 
+#include "ops/common/warp.cuh"
 #include "ops/kernel/e8_root_codec.cuh"
 #include "ops/kernel/gqa_attention_kv_quant.cuh"
 
@@ -52,8 +53,8 @@ __device__ __forceinline__ void gqa_kv_encode_group(float k0, float k1, float v0
         e8_encode_cylinder_8d_warp(k1, ks, root1, radius1, lane);
         if ((lane & 7) == 0) {
             std::uint8_t* row = reinterpret_cast<std::uint8_t*>(cache_k) +
-                                paged_kv_page_head_offset<64, Geometry::KVHeads>(page, kv_head) +
-                                static_cast<std::int64_t>(page_offset) * 64 + group * 16;
+                                paged_kv_element_offset<Geometry::HeadDim / 4, Geometry::KVHeads>(
+                                    page, kv_head, page_offset, group * 16);
             const int block0    = lane / 8;
             const int block1    = 4 + lane / 8;
             row[2 * block0]     = root0;

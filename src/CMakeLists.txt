@@ -94,6 +94,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/gelu.cu
   ops/launcher/bidirectional_gqa_attention.cu
   ops/launcher/swa.cu
+  ops/launcher/relative_attention.cu
   ops/launcher/gqa_attention_decode.cu
   ops/launcher/gqa_attention_prefill.cu
   ops/launcher/gqa_attention_segmented.cu
@@ -243,6 +244,7 @@ add_library(ninfer_ops STATIC
   ops/wrapper/bidirectional_gqa_attention.cpp
   ops/wrapper/swa.cpp
   ops/wrapper/gqa_attention.cpp
+  ops/wrapper/relative_attention.cpp
   ops/wrapper/kv_cache_append_prefix.cpp
   ops/wrapper/attn_input_proj.cpp
   ops/wrapper/l2norm.cpp
