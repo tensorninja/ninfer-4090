@@ -68,12 +68,53 @@ __device__ uint32_t widen_pair(const uint8_t* p) {
     return v;
 }
 
+// A and the packed base projection read independent representations of the same row.
+// Their CTAs share one launch; the epilogue first needs both results.
+template <bool Up>
+__device__ void shrink(Adapter a, const __nv_bfloat16* x, const int* ids, float* low, int task) {
+    constexpr int K = Up ? 2304 : 1152;
+    int row = task / a.rank, r = task % a.rank, slot = a.slots[row / 8];
+    if (slot < 0) return;
+    auto site = Up ? a.up : a.down;
+    auto w    = site.a + slot * site.a_stride + (ids[row] * a.rank + r) * K;
+    x += (Up ? row / 8 : row) * K;
+    int lane = threadIdx.x % 32;
+    float v  = 0;
+    for (int i = lane; i < K / 8; i += 32) {
+        uint4 wi = reinterpret_cast<const uint4*>(w)[i], xi = reinterpret_cast<const uint4*>(x)[i];
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            v = fmaf(float(reinterpret_cast<__nv_bfloat16*>(&wi)[j]),
+                     float(reinterpret_cast<__nv_bfloat16*>(&xi)[j]), v);
+    }
+    for (int d = 16; d; d /= 2) v += __shfl_down_sync(~0u, v, d);
+    if (!lane) low[task] = v;
+}
+
+struct Correction {
+    Adapter adapter;
+    const __nv_bfloat16* input;
+    float *acc, *low;
+    int columns, rows;
+};
+
+template <bool Up>
+__device__ bool shrink_tile(const Correction& c, const int* ids) {
+    int extra = int(blockIdx.x) - c.columns;
+    if (extra < 0) return false;
+    int task = (blockIdx.y * (gridDim.x - c.columns) + extra) * 4 + threadIdx.x / 32;
+    if (task < c.rows * c.adapter.rank) shrink<Up>(c.adapter, c.input, ids, c.low, task);
+    return true;
+}
+
 // One CTA computes 16 output channels for <=8 routed rows. A is the weight
 // tile, B the gathered activation tile. Four warps own fixed K residues across
 // all T, then reduce their four partials in a fixed order. No cross-CTA split K.
-template <bool Nv, bool Up, bool Grouped>
+template <bool Nv, bool Up, bool Grouped, bool Adapt>
 __global__ void project(Codes a, Matrix w, const int* ids, const float* gamma, Grouping group,
-                        int t, __nv_bfloat16* dst) {
+                        int t, __nv_bfloat16* dst, Correction c) {
+    if constexpr (Adapt)
+        if (shrink_tile<Up>(c, ids)) return;
     constexpr int K = Up ? 2304 : 1152, N = 2304, G = Nv ? 16 : 32, Pack = Nv ? 2 : 1;
     int tile = blockIdx.y, e = Grouped ? group.tiles[tile].x : ids[tile];
     if (e < 0) return;
@@ -142,8 +183,12 @@ __global__ void project(Codes a, Matrix w, const int* ids, const float* gamma, G
     for (int i = 0; i < 4; i++) {
         float z = partial[0][l][i] + partial[1][l][i] + partial[2][l][i] + partial[3][l][i];
         int j   = i % 2;
-        float v = float(__float2bfloat16_rn(z * outer[j]));
         int out = n + m + (i / 2) * 8;
+        if constexpr (Adapt) {
+            if (slots[j] >= 0) c.acc[slots[j] * N + out] = z * outer[j];
+            continue;
+        }
+        float v = float(__float2bfloat16_rn(z * outer[j]));
         if constexpr (Up) {
             float u = __shfl_xor_sync(~0u, v, 4);
             if (slots[j] >= 0 && !(m % 2))
@@ -165,9 +210,11 @@ __device__ uint32_t streaming_operand(const uint8_t* p) {
 // are the corresponding eight activation blocks. Only the MMA diagonal is
 // needed. Fold its high four contributions into the low four in exactly the
 // same K order as the grouped kernel; neither route materializes split-K.
-template <bool Up>
+template <bool Up, bool Adapt>
 __global__ void project_single(Codes a, Matrix w, const int* ids, const float* gamma,
-                               __nv_bfloat16* dst) {
+                               __nv_bfloat16* dst, Correction c) {
+    if constexpr (Adapt)
+        if (shrink_tile<Up>(c, ids)) return;
     constexpr int K = Up ? 2304 : 1152;
     int l = threadIdx.x % 32, m = l / 4, quad = l % 4, slot = blockIdx.y, e = ids[slot],
         n = 2 * (blockIdx.x * 4 + threadIdx.x / 32), row = e * 2304 + n, ar = Up ? slot / 8 : slot;
@@ -198,10 +245,16 @@ __global__ void project_single(Codes a, Matrix w, const int* ids, const float* g
         float v = sum[j];
         v       = __shfl_sync(~0u, v, 0) + __shfl_sync(~0u, v, 4) + __shfl_sync(~0u, v, 9) +
             __shfl_sync(~0u, v, 13);
-        y[j] = float(__float2bfloat16_rn(v * outer));
+        if constexpr (Adapt)
+            y[j] = v * outer;
+        else
+            y[j] = float(__float2bfloat16_rn(v * outer));
     }
     if (l == 0) {
-        if constexpr (Up)
+        if constexpr (Adapt) {
+            c.acc[slot * 2304 + n]     = y[0];
+            c.acc[slot * 2304 + n + 1] = y[1];
+        } else if constexpr (Up)
             dst[slot * 1152 + n / 2] = weighted_swiglu(y[0], y[1], gamma[slot]);
         else {
             dst[slot * 2304 + n]     = __float2bfloat16_rn(y[0]);
@@ -209,6 +262,10 @@ __global__ void project_single(Codes a, Matrix w, const int* ids, const float* g
         }
     }
 }
+
+template <int Rank>
+__device__ float corrected(float base, Factors site, int slot, int expert, int out,
+                           const float* low, int runtime_rank = Rank);
 
 #include "grouped.cuh"
 
@@ -221,57 +278,144 @@ __global__ void combine(const __nv_bfloat16* rows, D* dst) {
     dst[t * 2304 + n] = D(v);
 }
 
+template <bool Nv, bool Grouped, bool Large, bool Up, bool Adapt>
+void projection(Codes x, const int* ids, const float* gammas, Matrix w, ExpertScratch p, Adapter a,
+                int t, cudaStream_t stream) {
+    constexpr int cols = Large ? 36 : Nv && !Grouped ? 288 : 144;
+    int tiles          = Large ? t / 4 + 128 : Grouped ? tile_capacity(t) : 8 * t;
+    int extra          = Adapt && !Large ? (2 * t * a.rank + tiles - 1) / tiles : 0;
+    dim3 grid(cols + extra, tiles);
+    Correction c{a, Up ? a.input : p.activated, p.acc, p.low, cols, 8 * t};
+    auto dst = Up ? p.activated : p.projected;
+    if constexpr (Large)
+        grouped_project<Nv, Up, Adapt>
+            <<<grid, 256, 0, stream>>>(x, w, ids, gammas, p.group, t, dst, c);
+    else if constexpr (Nv && !Grouped)
+        project_single<Up, Adapt><<<grid, 128, 0, stream>>>(x, w, ids, gammas, dst, c);
+    else
+        project<Nv, Up, Grouped, Adapt>
+            <<<grid, 128, 0, stream>>>(x, w, ids, gammas, p.group, t, dst, c);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int Rank>
+__device__ float corrected(float base, Factors site, int slot, int expert, int out,
+                           const float* low, int runtime_rank) {
+    if (slot < 0) return base;
+    int rank = Rank ? Rank : runtime_rank;
+    auto b   = site.b + slot * site.b_stride + (expert * 2304 + out) * rank;
+    float d  = 0;
+#pragma unroll
+    for (int r = 0; r < rank; r += 8) {
+        uint4 w = *reinterpret_cast<const uint4*>(b + r);
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            d = fmaf(float(reinterpret_cast<__nv_bfloat16*>(&w)[j]), low[r + j], d);
+    }
+    return __fadd_rn(base, d);
+}
+
+template <bool Up>
+__global__ void shrink_rows(Adapter a, const __nv_bfloat16* x, const int* ids, float* low) {
+    int row = blockIdx.x;
+    if (a.slots[row / 8] < 0) return;
+    for (int r = threadIdx.x / 32; r < a.rank; r += blockDim.x / 32)
+        shrink<Up>(a, x, ids, low, row * a.rank + r);
+}
+
+template <int Rank>
+__global__ void activate_lora(Adapter a, ExpertScratch p, const int* ids, const float* gammas) {
+    int row = blockIdx.y, n = blockIdx.x * blockDim.x + threadIdx.x;
+    float v = corrected<Rank>(p.acc[row * 2304 + n], a.up, a.slots[row / 8], ids[row], n,
+                              p.low + row * Rank);
+    v       = float(__float2bfloat16_rn(v));
+    float u = __shfl_xor_sync(~0u, v, 1);
+    if (!(n % 2)) p.activated[row * 1152 + n / 2] = weighted_swiglu(v, u, gammas[row]);
+}
+
+template <int Rank, class D>
+__global__ void combine_lora(Adapter a, ExpertScratch p, const int* ids, D* dst) {
+    int t = blockIdx.y, j = threadIdx.y, row = t * 8 + j, l = threadIdx.x, n = blockIdx.x * 16 + l;
+    float v =
+        corrected<Rank>(p.acc[row * 2304 + n], a.down, a.slots[t], ids[row], n, p.low + row * Rank);
+    __shared__ float rows[8][16];
+    rows[j][l] = float(__float2bfloat16_rn(v));
+    __syncthreads();
+    if (!j) {
+        float sum = 0;
+        for (int i = 0; i < 8; i++) sum += rows[i][l];
+        dst[t * 2304 + n] = D(sum);
+    }
+}
+
+template <class F>
+void by_rank(int rank, F f) {
+    if (rank == 8)
+        f.template operator()<8>();
+    else if (rank == 16)
+        f.template operator()<16>();
+    else if (rank == 32)
+        f.template operator()<32>();
+    else
+        f.template operator()<64>();
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <bool Nv, bool Grouped, bool Large = false>
 void execute(Codes x, const int* ids, const float* gammas, Matrix up, Matrix down, ExpertScratch p,
-             int t, cudaStream_t stream) {
-    int tiles = Grouped ? tile_capacity(t) : 8 * t;
-    if constexpr (Large)
-        grouped_project<Nv, true>
-            <<<dim3(36, t / 4 + 128), 256, 0, stream>>>(x, up, gammas, p.group, t, p.activated);
-    else if constexpr (Nv && !Grouped)
-        project_single<true><<<dim3(288, tiles), 128, 0, stream>>>(x, up, ids, gammas, p.activated);
-    else
-        project<Nv, true, Grouped>
-            <<<dim3(144, tiles), 128, 0, stream>>>(x, up, ids, gammas, p.group, t, p.activated);
-    CUDA_CHECK(cudaGetLastError());
+             Adapter a, int t, cudaStream_t stream) {
+    if (a.up.a) {
+        if constexpr (Large) shrink_rows<true><<<8 * t, 256, 0, stream>>>(a, a.input, ids, p.low);
+        projection<Nv, Grouped, Large, true, true>(x, ids, gammas, up, p, a, t, stream);
+        if constexpr (!Large)
+            by_rank(a.rank, [&]<int R> {
+                activate_lora<R><<<dim3(2304 / 64, 8 * t), 64, 0, stream>>>(a, p, ids, gammas);
+            });
+    } else
+        projection<Nv, Grouped, Large, true, false>(x, ids, gammas, up, p, a, t, stream);
     launch_block_quant(p.activated, p.y.q, p.y.s, p.y.a, t * 8, 1152, stream);
-    if constexpr (Large)
-        grouped_project<Nv, false>
-            <<<dim3(36, t / 4 + 128), 256, 0, stream>>>(p.y, down, gammas, p.group, t, p.projected);
-    else if constexpr (Nv && !Grouped)
-        project_single<false>
-            <<<dim3(288, tiles), 128, 0, stream>>>(p.y, down, ids, gammas, p.projected);
-    else
-        project<Nv, false, Grouped>
-            <<<dim3(144, tiles), 128, 0, stream>>>(p.y, down, ids, gammas, p.group, t, p.projected);
-    CUDA_CHECK(cudaGetLastError());
+    if (a.down.a) {
+        if constexpr (Large)
+            shrink_rows<false><<<8 * t, 256, 0, stream>>>(a, p.activated, ids, p.low);
+        projection<Nv, Grouped, Large, false, true>(p.y, ids, gammas, down, p, a, t, stream);
+    } else
+        projection<Nv, Grouped, Large, false, false>(p.y, ids, gammas, down, p, a, t, stream);
 }
 } // namespace
 
 void launch_block_experts(bool nv, Codes x, const int* ids, const float* gamma, Matrix up,
-                          Matrix down, void* dst, bool fp32, ExpertScratch p, int t,
+                          Matrix down, void* dst, bool fp32, ExpertScratch p, Adapter a, int t,
                           cudaStream_t stream) {
+    bool large = false;
     if (group_experts(t)) {
         group_slots<<<128, 32, 0, stream>>>(p.group, ids, t);
         CUDA_CHECK(cudaGetLastError());
-        bool large = t >= 128 &&
-                     ((uintptr_t(up.q) | uintptr_t(down.q) | uintptr_t(x.q)) % 16 == 0) &&
-                     ((uintptr_t(up.s) | uintptr_t(down.s) | uintptr_t(x.s)) % 4 == 0);
+        large = t >= 128 && ((uintptr_t(up.q) | uintptr_t(down.q) | uintptr_t(x.q)) % 16 == 0) &&
+                ((uintptr_t(up.s) | uintptr_t(down.s) | uintptr_t(x.s)) % 4 == 0);
         group_tiles<<<1, 128, 0, stream>>>(p.group, t, large ? 32 : 8);
         CUDA_CHECK(cudaGetLastError());
         if (large && nv)
-            execute<true, true, true>(x, ids, gamma, up, down, p, t, stream);
+            execute<true, true, true>(x, ids, gamma, up, down, p, a, t, stream);
         else if (large)
-            execute<false, true, true>(x, ids, gamma, up, down, p, t, stream);
+            execute<false, true, true>(x, ids, gamma, up, down, p, a, t, stream);
         else if (nv)
-            execute<true, true>(x, ids, gamma, up, down, p, t, stream);
+            execute<true, true>(x, ids, gamma, up, down, p, a, t, stream);
         else
-            execute<false, true>(x, ids, gamma, up, down, p, t, stream);
+            execute<false, true>(x, ids, gamma, up, down, p, a, t, stream);
     } else if (nv)
-        execute<true, false>(x, ids, gamma, up, down, p, t, stream);
+        execute<true, false>(x, ids, gamma, up, down, p, a, t, stream);
     else
-        execute<false, false>(x, ids, gamma, up, down, p, t, stream);
-    if (fp32)
+        execute<false, false>(x, ids, gamma, up, down, p, a, t, stream);
+    if (a.down.a && !large)
+        by_rank(a.rank, [&]<int R> {
+            if (fp32)
+                combine_lora<R>
+                    <<<dim3(144, t), dim3(16, 8), 0, stream>>>(a, p, ids, static_cast<float*>(dst));
+            else
+                combine_lora<R><<<dim3(144, t), dim3(16, 8), 0, stream>>>(
+                    a, p, ids, static_cast<__nv_bfloat16*>(dst));
+        });
+    else if (fp32)
         combine<<<dim3(t, 2304 / 64), 64, 0, stream>>>(p.projected, static_cast<float*>(dst));
     else
         combine<<<dim3(t, 2304 / 64), 64, 0, stream>>>(p.projected,

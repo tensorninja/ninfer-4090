@@ -351,6 +351,14 @@ moe  = bf16(sum_e y_e)                        # FP32 sum
 `T:760-771`). `Q` is NVFP4 in layers 0-19 and MXFP8 in layers 20-23 under the quantized (A4/A8)
 profile. Under the A16 profile it is the identity on BF16.
 
+For a routed expert adapter, the expert Op adds `B13_e (A13_e x)` to `W13_e x~`
+and `B2_e (A2_e a)` to `W2_e Q(a)`, each before the projection's BF16 rounding.
+Neither adapter reads quantized activations. The factors are BF16 with `alpha/r`
+folded into B; the Op accumulates both adapter products in FP32. The device slot
+is selected per token, not per expert group. Slot -1 uses the base formula.
+This is NInfer’s definition for block-scaled experts; vLLM defines expert LoRA
+only for BF16 experts.
+
 **gamma placement.** vLLM multiplies `gamma` inside the SiTU before the BF16 rounding and before
 the down-projection input is quantized. That is the case on both Blackwell and Hopper routes
 (`V:nvidia/ops/activation.py:62-78,209-223`, `V:nvidia/ops/moe_sm90.py:121-128`). transformers

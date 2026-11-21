@@ -123,7 +123,7 @@ detail::Matrix matrix(const ExpertBank& bank, int k, bool nv) {
 
 // Identical allocation recipe for query and execution. Maximum depends only on
 // the largest internal chunk, not on the number of chunks submitted.
-size_t layout(int t, bool nv, std::byte* base, detail::ExpertScratch& p) {
+size_t layout(int t, bool nv, int rank, std::byte* base, detail::ExpertScratch& p) {
     size_t bytes = 0;
     auto take    = [&](size_t n) {
         bytes      = (bytes + 255) & ~size_t(255);
@@ -143,20 +143,30 @@ size_t layout(int t, bool nv, std::byte* base, detail::ExpertScratch& p) {
         p.group.tiles  = reinterpret_cast<int2*>(take(detail::tile_capacity(t) * sizeof(int2)));
     }
     p.activated = reinterpret_cast<__nv_bfloat16*>(take(t * 8 * 1152 * 2));
-    p.projected = reinterpret_cast<__nv_bfloat16*>(take(t * 8 * 2304 * 2));
+    // A site without a down adapter uses the same slab for its BF16 expert rows.
+    auto projected = take(t * 8 * 2304 * (rank ? sizeof(float) : sizeof(__nv_bfloat16)));
+    p.projected    = reinterpret_cast<__nv_bfloat16*>(projected);
+    if (rank) {
+        p.acc = reinterpret_cast<float*>(projected);
+        p.low = reinterpret_cast<float*>(take(t * 8 * rank * sizeof(float)));
+    }
     return bytes;
 }
 } // namespace
 
-size_t block_scaled_experts_workspace_capacity_bytes(ExpertBlockFormat f, int lo, int hi) {
+size_t block_scaled_experts_workspace_capacity_bytes(ExpertBlockFormat f, int lo, int hi,
+                                                     int rank) {
     if (lo < 1 || hi < lo) throw std::invalid_argument("Invalid expert token interval");
+    if (rank && rank != 8 && rank != 16 && rank != 32 && rank != 64)
+        throw std::invalid_argument("Invalid expert LoRA rank");
     detail::ExpertScratch p{};
-    return layout(std::min(hi, detail::kExpertChunk), format_nv(f), nullptr, p);
+    return layout(std::min(hi, detail::kExpertChunk), format_nv(f), rank, nullptr, p);
 }
 
 void block_scaled_experts(const BlockScaledActivation& x, const Tensor& ids, const Tensor& gammas,
                           ExpertBlockFormat f, const ExpertBank& up, const ExpertBank& down,
-                          Tensor& dst, WorkspaceArena& workspace, cudaStream_t stream) {
+                          Tensor& dst, WorkspaceArena& workspace, cudaStream_t stream,
+                          const ExpertLora* lora) {
     int t   = ids.ne[1];
     bool nv = format_nv(f);
     auto a  = activation(x, t, nv);
@@ -166,21 +176,46 @@ void block_scaled_experts(const BlockScaledActivation& x, const Tensor& ids, con
     view(dst, fp ? DType::FP32 : DType::BF16, 2304, t);
     auto u = matrix(up, 2304, nv), d = matrix(down, 1152, nv);
     auto scope   = workspace.scope();
-    auto bytes   = block_scaled_experts_workspace_capacity_bytes(f, t, t);
+    int rank     = lora ? lora->rank : 0;
+    auto bytes   = block_scaled_experts_workspace_capacity_bytes(f, t, t, rank);
     auto scratch = workspace.alloc_bytes(bytes);
     Tensor arena(scratch.data, DType::U8, {int(bytes)});
     disjoint({&x.codes, &x.scales, &x.amax, &ids, &gammas, &dst, &up.codes, &up.scales, &down.codes,
               &down.scales, &up.amax, &up.denominator, &down.amax, &down.denominator, &arena});
+    detail::Adapter adapter{};
+    if (lora) {
+        view(lora->input, DType::BF16, 2304, t);
+        view(lora->slots, DType::I32, t, 1);
+        if (!rank || reinterpret_cast<uintptr_t>(lora->input.data) % 16)
+            throw std::invalid_argument("Invalid expert LoRA input or rank");
+        disjoint({&lora->input, &lora->slots, &dst, &arena});
+        auto factors = [rank](const ExpertLoraSite& s, int k) -> detail::Factors {
+            if (bool(s.a) != bool(s.b) ||
+                (s.a && (((uintptr_t(s.a) | uintptr_t(s.b) | s.a_stride | s.b_stride) % 16) ||
+                         s.a_stride < size_t(128 * k * rank * 2) ||
+                         s.b_stride < size_t(128 * 2304 * rank * 2))))
+                throw std::invalid_argument("Invalid expert LoRA factor planes");
+            return {static_cast<const __nv_bfloat16*>(s.a), static_cast<const __nv_bfloat16*>(s.b),
+                    s.a_stride / 2, s.b_stride / 2};
+        };
+        adapter = {static_cast<const int*>(lora->slots.data),
+                   static_cast<const __nv_bfloat16*>(lora->input.data),
+                   factors(lora->gate_up, 2304), factors(lora->down, 1152), rank};
+    }
     for (int64_t i = 0; i < t; i += detail::kExpertChunk) {
         int n = std::min<int64_t>(detail::kExpertChunk, t - i);
         detail::ExpertScratch p{};
-        layout(n, nv, static_cast<std::byte*>(scratch.data), p);
+        layout(n, nv, rank, static_cast<std::byte*>(scratch.data), p);
         detail::Codes chunk{a.q + i * x.codes.ne[0], a.s + i * x.scales.ne[0],
                             nv ? a.a + i : nullptr};
         detail::launch_block_experts(nv, chunk, static_cast<const int*>(ids.data) + i * 8,
                                      static_cast<const float*>(gammas.data) + i * 8, u, d,
                                      static_cast<std::byte*>(dst.data) + i * 2304 * (fp ? 4 : 2),
-                                     fp, p, n, stream);
+                                     fp, p, adapter, n, stream);
+        if (lora) {
+            adapter.slots += n;
+            adapter.input += size_t(n) * 2304;
+        }
     }
 }
 } // namespace ninfer::ops
