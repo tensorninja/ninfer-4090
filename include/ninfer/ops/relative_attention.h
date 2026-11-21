@@ -8,6 +8,9 @@
 
 namespace ninfer::ops {
 
+// Largest visible-key envelope (absolute positions) either route admits.
+inline constexpr int kRelativeAttentionMaxContext = 262144;
+
 // Sliding history: absolute p lives at p % 1032, never p % padded_capacity. For W>8 the
 // caller also supplies two transient BF16 [1024,W,B] tensors. For each valid column c that
 // evicts a row needed by this call, displaced_{k,v}[:,c,b] receives that row (at p-1032).
@@ -23,7 +26,7 @@ using RelativeAttentionCache = std::variant<RelativeSlidingCache, PagedKVBatchLa
 // Device I32 positions [W,B] and lane/table selectors [B]. Optional I32 valid [B] gives the
 // live prefix per row. Positions are sequential, nonnegative, with populated history. Selectors
 // are distinct; addressed pages must be mapped and writable rows must not alias. B=1 admits
-// W up to the context limit (262144); B=2..8 admits W=1..8. All views contiguous, dim 0 fast.
+// W up to kRelativeAttentionMaxContext; B=2..8 admits W=1..8. All views contiguous, dim 0 fast.
 struct RelativeAttentionBatch {
     Tensor positions, selectors, valid;
 };
