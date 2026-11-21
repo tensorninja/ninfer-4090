@@ -60,6 +60,7 @@ enum class SpeculativeBackend : std::uint8_t {
     None,
     Mtp,
     DFlash,
+    DSpark,
 };
 
 struct SpeculativeOptions {

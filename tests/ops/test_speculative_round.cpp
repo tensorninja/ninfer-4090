@@ -344,6 +344,36 @@ int batched_sampling_workspace_stride_case() {
     return failures;
 }
 
+int prepare_block_verify_case(int k, int batch) {
+    std::vector<std::int32_t> anchors(static_cast<std::size_t>(batch));
+    std::vector<std::int32_t> drafts(static_cast<std::size_t>(k) * batch);
+    std::vector<std::int32_t> expected(static_cast<std::size_t>(k + 1) * batch);
+    for (int b = 0; b < batch; ++b) {
+        anchors[static_cast<std::size_t>(b)]            = 90000 + b;
+        expected[static_cast<std::size_t>(b) * (k + 1)] = 90000 + b;
+        for (int i = 0; i < k; ++i) {
+            const std::int32_t id                                   = 1000 * i + 17 * b;
+            drafts[static_cast<std::size_t>(i) * batch + b]         = id;
+            expected[static_cast<std::size_t>(b) * (k + 1) + 1 + i] = id;
+        }
+    }
+    DeviceBuffer d_anchors = to_device(anchors);
+    DeviceBuffer d_drafts  = to_device(drafts);
+    GuardedDeviceBuffer d_ids(expected.size() * sizeof(std::int32_t));
+    d_ids.fill(0xcd);
+    Tensor anchor_tensor(d_anchors.p, DType::I32, {batch});
+    Tensor draft_tensor(d_drafts.p, DType::I32, {batch, k});
+    Tensor ids(d_ids.data(), DType::I32, {k + 1, batch});
+    ops::speculative_prepare_block_verify_ids(anchor_tensor, draft_tensor, ids, nullptr);
+    cuda_synchronize();
+    const std::string label =
+        "speculative block verify ids K=" + std::to_string(k) + " B=" + std::to_string(batch);
+    int failures =
+        verify_exact(label.c_str(), read<std::int32_t>(d_ids, expected.size()), expected);
+    failures += d_ids.verify_guards((label + " guards").c_str());
+    return failures;
+}
+
 // speculative_accept_block_drafts: drafts [B,K] and draft logits [rows,B,K] are step-major,
 // target logits [rows,K+1,B] and licensed tokens [K+1,B] are row-major.
 struct BlockAcceptRun {
@@ -747,6 +777,9 @@ int main() {
     failures += greedy_accept_case(15, 7, 257);
     failures += deterministic_sampling_case();
     failures += batched_sampling_workspace_stride_case();
+    failures += prepare_block_verify_case(7, 1);
+    failures += prepare_block_verify_case(7, 8);
+    failures += prepare_block_verify_case(3, 5);
     failures += block_accept_greedy_case();
     failures += block_accept_statistics_case(false);
     failures += block_accept_statistics_case(true);

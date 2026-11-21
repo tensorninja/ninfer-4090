@@ -99,6 +99,17 @@ void speculative_accept_greedy_drafts_launch(const Tensor& target_tokens, const 
     CUDA_CHECK(cudaGetLastError());
 }
 
+void speculative_prepare_block_verify_ids_launch(const Tensor& anchors, const Tensor& drafts,
+                                                 Tensor& verify_ids, cudaStream_t stream) {
+    const int batch = drafts.ne[0];
+    const int k     = drafts.ne[1];
+    block_verify_ids_kernel<<<1, 128, 0, stream>>>(static_cast<const std::int32_t*>(anchors.data),
+                                                   static_cast<const std::int32_t*>(drafts.data),
+                                                   static_cast<std::int32_t*>(verify_ids.data), k,
+                                                   batch);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void speculative_accept_block_drafts_launch(const Tensor& target_logits, const Tensor& draft_logits,
                                             const Tensor& drafts, const Tensor& lengths,
                                             Tensor& licensed_tokens, Tensor& licensed_counts,

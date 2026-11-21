@@ -149,6 +149,21 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
         licensed_counts, accepted, token_domain, configs, scratch, stream);
 }
 
+void speculative_prepare_block_verify_ids(const Tensor& anchors, const Tensor& drafts,
+                                          Tensor& verify_ids, cudaStream_t stream) {
+    constexpr const char* op = "speculative_prepare_block_verify_ids";
+    const std::int32_t batch = drafts.ne[0];
+    const std::int32_t k     = drafts.ne[1];
+    if (k < 1 || k > 15 || batch < 1 || batch > 8) {
+        throw std::invalid_argument(
+            "speculative_prepare_block_verify_ids: K must be in [1,15] and B in [1,8]");
+    }
+    require_vector(anchors, DType::I32, batch, op, "anchors");
+    require_matrix(drafts, DType::I32, batch, k, op, "drafts");
+    require_matrix(verify_ids, DType::I32, k + 1, batch, op, "verify_ids");
+    detail::speculative_prepare_block_verify_ids_launch(anchors, drafts, verify_ids, stream);
+}
+
 std::size_t speculative_accept_block_drafts_workspace_capacity_bytes(std::int32_t token_domain,
                                                                      std::int32_t max_drafts,
                                                                      std::int32_t max_batch) {

@@ -19,6 +19,16 @@ namespace ninfer::ops {
 
 inline constexpr int kBlockAcceptMaxDrafts = 7;
 
+// One thread per verify id: column j of row b is the anchor (j=0) or step-major proposal j-1.
+__global__ void block_verify_ids_kernel(const std::int32_t* anchors, const std::int32_t* drafts,
+                                        std::int32_t* verify_ids, int k, int batch) {
+    const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index >= (k + 1) * batch) { return; }
+    const int row     = index / (k + 1);
+    const int col     = index - row * (k + 1);
+    verify_ids[index] = col == 0 ? anchors[row] : drafts[(col - 1) * batch + row];
+}
+
 struct BlockAcceptColumns {
     const float* target                 = nullptr; // [rows, K+1, B]
     const __nv_bfloat16* drafts         = nullptr; // [rows, B, K]

@@ -93,6 +93,17 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
                                       std::int32_t token_domain, const SamplingConfig* configs,
                                       WorkspaceArena& workspace, cudaStream_t stream);
 
+/**
+ * Op: speculative_prepare_block_verify_ids
+ *
+ * The step-major peer of speculative_prepare_verify_ids for a full block of K proposals:
+ *   verify_ids[0,b] = anchors[b], verify_ids[1+i,b] = drafts[b,i] = drafts.data[b+B*i].
+ * anchors is I32 [B], drafts I32 [B,K] (step-major) and verify_ids I32 [K+1,B], all contiguous and
+ * disjoint, 1<=K<=15, 1<=B<=8. Writes all of verify_ids; no workspace or other state.
+ */
+void speculative_prepare_block_verify_ids(const Tensor& anchors, const Tensor& drafts,
+                                          Tensor& verify_ids, cudaStream_t stream);
+
 // Caller-owned transient capacity of speculative_accept_block_drafts for K in [1,K_max] and B in
 // [1,B_max] over the fixed token_domain profile; invalid domains throw.
 [[nodiscard]] std::size_t speculative_accept_block_drafts_workspace_capacity_bytes(
@@ -110,8 +121,8 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
  *   step-major, proposal i of row b at column b+B*i. lengths is I32 [B], the position L of each
  *   row's anchor. licensed_tokens is I32 [K+1,B]; licensed_counts and accepted are I32 [B]. configs
  *   and draft_configs are device SamplingConfig[B]: the target's request parameters and the ones
- * the proposals were drawn with. 1<=K<=7, 1<=B<=8, token_domain in (256,physical_rows] within the
- *   sampler's multi-block envelope.
+ *   the proposals were drawn with. 1<=K<=7, 1<=B<=8, token_domain in (256,physical_rows] within
+ *   the sampler's multi-block envelope.
  *
  * Distributions:
  *   p_j is the truncated distribution sample() builds from target column j under configs[b], with
