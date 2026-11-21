@@ -36,9 +36,9 @@ template's default. An artifact whose template does not expose effort rejects th
 
 GPU residency is frozen when the Engine starts:
 
-- no `--spec` omits MTP/DFlash weights and state and the optimized proposal head;
+- no `--spec` omits every drafter's weights and state and the optimized proposal head;
 - `--spec mtp` loads only MTP, while `--spec dflash` loads only the 35B-A3B text-only DFlash
-  backend;
+  backend, and `--spec dspark` loads only the Inkling 2 Mini DSpark drafter;
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - Vision is disabled by default, omitting its weights, Vision scratch phase, and frozen
   request-transient allocation;
@@ -156,6 +156,21 @@ use MTP with three draft tokens and DFlash with seven draft tokens (block length
 the optimized proposal head. DFlash accepts up to fifteen draft tokens; seven is the current
 measured recommendation rather than a semantic limit.
 
+Inkling 2 Mini drafts with DSpark, a three-layer block drafter that reads the target's hidden
+states. It accepts one to seven draft tokens and has no optimized proposal head:
+
+```bash
+./build/apps/ninfer models/inkling2_mini.ninfer \
+  --prompt "Write a short explanation of speculative decoding." \
+  --max-context 16384 --max-new 512 \
+  --spec dspark --draft-tokens 3
+```
+
+Each round verifies the draft tokens plus one. On this mixture-of-experts model, a wider verify
+reads more experts, so three draft tokens is the measured recommendation for both one and three
+concurrent requests ([results](performance.md#inkling2_mini)). Greedy output is the same with or
+without DSpark.
+
 ## Common options
 
 | Option | Meaning | Default |
@@ -166,8 +181,8 @@ measured recommendation rather than a semantic limit.
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | CUDA device index | `0` |
 | `--kv-dtype bf16\|int8\|rk8v4\|rk4v4\|rk2v4-e8` | KV-cache storage; the Hadamard-rotated modes trade key/value precision for capacity | `bf16` |
-| `--spec mtp\|dflash` | speculative backend | off |
-| `--draft-tokens N` | MTP `1..5`; DFlash `1..15` | unset |
+| `--spec mtp\|dflash\|dspark` | speculative backend | off |
+| `--draft-tokens N` | MTP `1..5`; DFlash `1..15`; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--vision` | enable image/video input and load Vision GPU allocations | off |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |

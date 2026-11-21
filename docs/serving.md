@@ -35,15 +35,17 @@ select or alter the artifact.
 Build with `-DNINFER_BUILD_INKLING2_MINI=ON` to serve `inkling-2-mini`. It supports text
 generation on Chat Completions, Responses, and Messages. It has no LoRA or decision adapters.
 With `--vision` it also accepts still images, including in token-count requests. Without the
-flag, image requests return HTTP 400 `vision_disabled`. Inkling does not accept video.
+flag, image requests return HTTP 400 `vision_disabled`. Inkling does not accept video. Its
+speculative backend is DSpark (`--spec dspark --draft-tokens K`).
 
 Vision is disabled by default: its weights, Vision scratch phase, and frozen request-transient
 buffer are not allocated, and media
 requests and token-count requests fail with HTTP 400 `vision_disabled`. Add `--vision` when the
 server must accept image or video input. Speculative residency is likewise frozen by
-`--spec mtp|dflash` and `--draft-tokens`; omitting `--spec` loads neither backend.
+`--spec mtp|dflash|dspark` and `--draft-tokens`; omitting `--spec` loads no drafter.
 `--lm-head-draft` additionally loads the optimized proposal head. DFlash is 35B-A3B text-only and
-cannot be combined with `--vision`. A later request cannot enable a capability omitted at startup.
+cannot be combined with `--vision`. DSpark is Inkling 2 Mini's only drafter and has no optimized
+proposal head. A later request cannot enable a capability omitted at startup.
 
 ## Endpoints
 
@@ -1164,8 +1166,8 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
 | `--kv-dtype bf16\|int8\|rk8v4\|rk4v4\|rk2v4-e8` | KV-cache storage; the Hadamard-rotated modes trade key/value precision for capacity | `bf16` |
-| `--spec mtp\|dflash` | speculative backend | off |
-| `--draft-tokens N` | MTP `1..5`; DFlash `1..15` | unset |
+| `--spec mtp\|dflash\|dspark` | speculative backend | off |
+| `--draft-tokens N` | MTP `1..5`; DFlash `1..15`; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--default-max-tokens N` | output limit when omitted by a request | `8192` |
 | `--lora-dir DIR` | discover the adapter pool: each `NAME.lora.ninfer` is chat model `<model id>-NAME`, or decision model `NAME` on OpenAI Decisions and TypeSafe | unset |
