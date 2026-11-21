@@ -10,7 +10,8 @@
 namespace ninfer::ops::detail {
 
 Bf16Launch select_bf16_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
-    if (t > 0 && ((n == 2304 && k == 3072) || (n == 32 && k == 2304))) {
+    if (t > 0 && ((n == 2304 && (k == 3072 || k == 9216)) ||
+                  (k == 2304 && (n == 32 || n == 1024 || n == 3072 || n == 9216 || n == 201024)))) {
         return bf16_direct_linear;
     }
     const bool supported_problem = (n == 14336 && k == 5120) || (n == 5120 && k == 6144);

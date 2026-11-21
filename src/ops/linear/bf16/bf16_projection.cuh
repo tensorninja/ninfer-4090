@@ -14,7 +14,9 @@ using Bf = __nv_bfloat16;
 constexpr int BK = 128;
 
 template <int K>
-constexpr int kPanelsPerWarp = K == 3072 ? 6 : 3;
+constexpr int kPanelsPerWarp = K == 9216   ? 12
+                               : K == 3072 ? 6
+                                           : 3;
 
 __device__ __forceinline__ int offset(int r, int k) { return r * BK + (k ^ ((r & 7) << 3)); }
 

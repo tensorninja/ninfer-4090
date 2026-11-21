@@ -362,6 +362,7 @@ ninfer_add_op_test(ninfer_attn_input_proj_test
 ninfer_add_op_test(ninfer_direct_projection_test
   SOURCES ops/linear/test_direct_projection.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_block_draft_test SOURCES ops/test_block_draft.cpp LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_gdn_input_proj_test
   SOURCES ops/test_gdn_input_proj.cpp
   LIBRARIES ninfer_ops)
