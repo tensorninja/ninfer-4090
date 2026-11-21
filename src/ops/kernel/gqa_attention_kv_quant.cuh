@@ -25,15 +25,15 @@ inline constexpr int kGqaKvQuantGroups  = kGqaKvQuantHeadDim / kGqaKvQuantGroup;
 template <typename Geometry>
 __device__ __forceinline__ std::int64_t gqa_kv_quant_code_index(int physical_page, int kv_head,
                                                                 int d, int page_offset) {
-    return paged_kv_element_offset<kGqaKvQuantHeadDim, Geometry::KVHeads>(physical_page, kv_head,
-                                                                          page_offset, d);
+    return paged_kv_element_offset<Geometry::HeadDim, Geometry::KVHeads>(physical_page, kv_head,
+                                                                         page_offset, d);
 }
 
 template <typename Geometry>
 __device__ __forceinline__ std::int64_t gqa_kv_quant_scale_index(int physical_page, int kv_head,
                                                                  int group, int page_offset) {
-    return paged_kv_element_offset<kGqaKvQuantGroups, Geometry::KVHeads>(physical_page, kv_head,
-                                                                         page_offset, group);
+    return paged_kv_element_offset<Geometry::HeadDim / 64, Geometry::KVHeads>(
+        physical_page, kv_head, page_offset, group);
 }
 
 template <typename Geometry>
@@ -57,8 +57,8 @@ __device__ __forceinline__ std::int8_t gqa_kv_quant_code(float x, float inv_scal
 template <typename Geometry>
 __device__ __forceinline__ std::int64_t gqa_kv_i4_code_index(int physical_page, int kv_head,
                                                              int packed_d, int page_offset) {
-    return paged_kv_element_offset<kGqaKvQuantHeadDim / 2, Geometry::KVHeads>(
-        physical_page, kv_head, page_offset, packed_d);
+    return paged_kv_element_offset<Geometry::HeadDim / 2, Geometry::KVHeads>(physical_page, kv_head,
+                                                                             page_offset, packed_d);
 }
 
 // Every packed 4-bit plane (rk8v4 and rk4v4 values, rk4v4 keys, rk2v4-e8 values) holds the
