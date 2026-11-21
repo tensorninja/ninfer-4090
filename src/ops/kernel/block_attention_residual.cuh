@@ -23,8 +23,9 @@ struct AttnResArgs {
     const __nv_bfloat16* last;
     const __nv_bfloat16* addend; // nullable
     const float* queries;        // [D,Q]
-    const __nv_bfloat16* norm_weight; // [D,Q], nullable
+    const __nv_bfloat16* norm_weight[kAttnResMaxQueries]; // [D] per query; null without norm
     void* out;                        // [D,T,Q] BF16 (norm) or FP32
+    std::int64_t out_stride;          // elements between query slabs of out
     std::int32_t D;
     std::int32_t T;
     std::int32_t Q;
@@ -168,7 +169,7 @@ __global__ void block_attention_residual_kernel(AttnResArgs args) {
             if (j >= args.Q) { continue; }
             const float r = rsqrtf(mix_ss[j] / static_cast<float>(D) + args.norm_eps);
             float w[8];
-            attn_res_load8(args.norm_weight + j * D + d0, w);
+            attn_res_load8(args.norm_weight[j] + d0, w);
             uint4 packed;
             auto* p = reinterpret_cast<__nv_bfloat162*>(&packed);
 #pragma unroll
@@ -176,14 +177,14 @@ __global__ void block_attention_residual_kernel(AttnResArgs args) {
                 p[i] = __floats2bfloat162_rn(w[2 * i] * (mix[j][2 * i] * r),
                                              w[2 * i + 1] * (mix[j][2 * i + 1] * r));
             }
-            store_vec(out + (static_cast<std::int64_t>(j) * args.T + t) * D + d0, packed);
+            store_vec(out + j * args.out_stride + static_cast<std::int64_t>(t) * D + d0, packed);
         }
     } else {
         auto* out = static_cast<float*>(args.out);
 #pragma unroll
         for (int j = 0; j < kAttnResMaxQueries; ++j) {
             if (j >= args.Q) { continue; }
-            float* dst = out + (static_cast<std::int64_t>(j) * args.T + t) * D + d0;
+            float* dst = out + j * args.out_stride + static_cast<std::int64_t>(t) * D + d0;
             store_vec(dst, make_float4(mix[j][0], mix[j][1], mix[j][2], mix[j][3]));
             store_vec(dst + 4, make_float4(mix[j][4], mix[j][5], mix[j][6], mix[j][7]));
         }

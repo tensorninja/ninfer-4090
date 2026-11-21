@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -654,13 +655,11 @@ int fp32_distribution_contract() {
 }
 
 // A row's token does not depend on the batch width (and so on the single-block or multi-block
-// route) or on the column it occupies: one FP32 call over 4700 Inkling-geometry rows against
-// calls over every window of the listed widths. Rows mix greedy and filtered stochastic configs
-// whose top candidates differ by less than one BF16 step.
-int fp32_call_invariance_contract() {
-    constexpr int physical_rows = 201024;
-    constexpr int token_domain  = 200058;
-    constexpr int total         = 4700;
+// route) or on the column it occupies: one FP32 call over `total` rows against calls over windows
+// of the listed widths. Rows mix greedy and filtered stochastic configs whose top candidates
+// differ by less than one BF16 step.
+int fp32_call_invariance_contract(int physical_rows, int token_domain, int total,
+                                  std::initializer_list<int> widths) {
     std::vector<float> base(physical_rows);
     fill_uniform(base, 4242U, -30.0f, 0.0f);
     std::vector<float> logits(static_cast<std::size_t>(physical_rows) * total);
@@ -706,8 +705,9 @@ int fp32_call_invariance_contract() {
     };
     const std::vector<int> full = call(0, total);
     int failures                = 0;
-    for (const int width : {1, 2, 8, 16, 17, 63, 64, 65, 513, 4096}) {
+    for (const int width : widths) {
         for (const int offset : {0, 5, 601}) {
+            if (offset + width > total) { continue; }
             const std::vector<int> part = call(offset, width);
             for (int i = 0; i < width; ++i) {
                 if (part[static_cast<std::size_t>(i)] != full[static_cast<std::size_t>(offset + i)]) {
@@ -722,8 +722,8 @@ int fp32_call_invariance_contract() {
         }
     }
     if (failures == 0) {
-        std::cout << "    sample FP32 call invariance: identical tokens across widths "
-                     "{1,2,8,16,17,63,64,65,513,4096} and offsets\n";
+        std::cout << "    sample FP32 call invariance rows=" << token_domain << "/" << physical_rows
+                  << " B=" << total << ": identical tokens across widths and offsets\n";
     }
     return failures;
 }
@@ -759,7 +759,10 @@ int main() {
     failures += workspace_route_boundary_contract();
     failures += fp32_greedy_contract();
     failures += fp32_distribution_contract();
-    failures += fp32_call_invariance_contract();
+    // Inkling geometry up to 513 columns, and every width on fewer rows (each < 1 GiB).
+    failures +=
+        fp32_call_invariance_contract(201024, 200058, 1200, {1, 2, 8, 16, 17, 63, 64, 65, 513});
+    failures += fp32_call_invariance_contract(32768, 32000, 4700, {1, 2, 16, 17, 65, 513, 4096});
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " sample public contract\n";
     return failures == 0 ? 0 : 1;

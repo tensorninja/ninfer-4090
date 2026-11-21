@@ -33,8 +33,8 @@ void launch_sources(int sources, const AttnResArgs& args, cudaStream_t stream) {
 } // namespace
 
 void block_attention_residual_launch(const Tensor& blocks, const Tensor& last, const Tensor& addend,
-                                     const Tensor& queries, const Tensor& norm_weight, float eps,
-                                     float norm_eps, Tensor& out, cudaStream_t stream) {
+                                     const Tensor& queries, std::span<const Tensor> norm_weights,
+                                     float eps, float norm_eps, Tensor& out, cudaStream_t stream) {
     AttnResArgs args{};
     const int n          = blocks.data == nullptr ? 0 : blocks.ne[2];
     args.blocks          = static_cast<const __nv_bfloat16*>(blocks.data);
@@ -42,15 +42,18 @@ void block_attention_residual_launch(const Tensor& blocks, const Tensor& last, c
     args.last            = static_cast<const __nv_bfloat16*>(last.data);
     args.addend          = static_cast<const __nv_bfloat16*>(addend.data);
     args.queries         = static_cast<const float*>(queries.data);
-    args.norm_weight     = static_cast<const __nv_bfloat16*>(norm_weight.data);
+    for (std::size_t j = 0; j < norm_weights.size(); ++j) {
+        args.norm_weight[j] = static_cast<const __nv_bfloat16*>(norm_weights[j].data);
+    }
     args.out             = out.data;
+    args.out_stride      = out.nb[2] / static_cast<std::int64_t>(dtype_size(out.dtype));
     args.D               = last.ne[0];
     args.T               = last.ne[1];
     args.Q               = queries.ne[1];
     args.eps             = eps;
     args.norm_eps        = norm_eps;
     args.inv_sqrt_d      = static_cast<float>(1.0 / std::sqrt(static_cast<double>(args.D)));
-    if (norm_weight.data != nullptr) {
+    if (!norm_weights.empty()) {
         launch_sources<true>(n + 1, args, stream);
     } else {
         launch_sources<false>(n + 1, args, stream);

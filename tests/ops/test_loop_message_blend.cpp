@@ -1,6 +1,7 @@
 #include "ninfer/ops/loop_message_blend.h"
 #include "ops/op_tester.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -33,6 +34,108 @@ struct Case {
     std::uint32_t seed;
 };
 
+// Host values stacked over streams ([D,T,Sd] dest, [D,T,S] message, stream-major weights) and
+// one separate device tensor per stream for every weight, as the artifact stores them.
+struct Fixture {
+    Case c;
+    std::int32_t Sd = 0;
+    std::int32_t Sw = 0;
+    std::vector<float> dest, message, down, gain, forget, norm;
+    std::vector<DeviceBuffer> d_down, d_gain, d_forget, d_norm;
+
+    explicit Fixture(const Case& cs) : c(cs) {
+        const std::int32_t D  = c.D;
+        Sd                    = c.shared_dest ? 1 : c.S;
+        Sw                    = c.shared_norm ? 1 : c.S;
+        const std::size_t row = static_cast<std::size_t>(D) * c.T;
+        dest.resize(row * Sd);
+        message.resize(row * c.S);
+        fill_uniform(dest, c.seed, -1.7F, 1.7F);
+        fill_uniform(message, c.seed + 1, -1.7F, 1.7F);
+        // Non-uniform token scales exercise the per-token normalizations.
+        for (std::size_t i = 0; i < dest.size(); ++i)
+            dest[i] *= 0.25F + 0.5F * static_cast<float>((i / D) % 7);
+        for (std::size_t i = 0; i < message.size(); ++i)
+            message[i] *= 0.5F + 0.3F * static_cast<float>((i / D) % 5);
+        down.resize(static_cast<std::size_t>(2) * D * kRank * c.S);
+        gain.resize(static_cast<std::size_t>(D) * kRank * c.S);
+        forget.resize(gain.size());
+        norm.resize(static_cast<std::size_t>(D) * Sw);
+        const float down_a = std::sqrt(3.0F / (2.0F * static_cast<float>(D)));
+        const float gate_a = std::sqrt(3.0F / static_cast<float>(kRank)); // gate logits ~ N(0,1)
+        fill_uniform(down, c.seed + 2, -down_a, down_a);
+        fill_uniform(gain, c.seed + 3, -gate_a, gate_a);
+        fill_uniform(forget, c.seed + 4, -gate_a, gate_a);
+        fill_uniform(norm, c.seed + 5, 0.5F, 1.5F);
+        round_to_bf16(down);
+        round_to_bf16(gain);
+        round_to_bf16(forget);
+        round_to_bf16(norm);
+        const auto slab = [](const std::vector<float>& v, std::size_t n, std::int32_t i) {
+            return to_device_bf16(
+                std::vector<float>(v.begin() + static_cast<std::ptrdiff_t>(n * i),
+                                   v.begin() + static_cast<std::ptrdiff_t>(n * (i + 1))));
+        };
+        for (std::int32_t s = 0; s < c.S; ++s) {
+            d_down.push_back(slab(down, static_cast<std::size_t>(2) * D * kRank, s));
+            d_gain.push_back(slab(gain, static_cast<std::size_t>(D) * kRank, s));
+            d_forget.push_back(slab(forget, static_cast<std::size_t>(D) * kRank, s));
+        }
+        for (std::int32_t s = 0; s < Sw; ++s) d_norm.push_back(slab(norm, D, s));
+    }
+
+    // Columns [offset, offset+width) of host stream `s` of a stacked [D,T,.] tensor.
+    std::vector<float> columns(const std::vector<float>& v, std::int32_t s, std::int32_t offset,
+                               std::int32_t width) const {
+        const float* src = v.data() + (static_cast<std::size_t>(s) * c.T + offset) * c.D;
+        return {src, src + static_cast<std::size_t>(c.D) * width};
+    }
+
+    // One call over columns [offset, offset+width) of the streams `order` (in that order);
+    // returns the BF16 output bits per entry of `order`.
+    std::vector<std::vector<std::uint16_t>> run(std::int32_t offset, std::int32_t width,
+                                                const std::vector<std::int32_t>& order) const {
+        const std::int32_t D = c.D;
+        const std::size_t n  = static_cast<std::size_t>(D) * width;
+        std::vector<DeviceBuffer> d_dest, d_message;
+        std::vector<GuardedDeviceBuffer> d_out;
+        d_out.reserve(order.size());
+        for (std::int32_t s = 0; s < Sd; ++s)
+            d_dest.push_back(to_device_f32(columns(dest, s, offset, width)));
+        std::vector<ops::LoopMessageBlendStream> streams;
+        for (const std::int32_t s : order) {
+            d_message.push_back(to_device_f32(columns(message, s, offset, width)));
+            d_out.emplace_back(n * 2);
+            d_out.back().fill(0xff);
+            ops::LoopMessageBlendStream st;
+            st.dest        = Tensor(d_dest[c.shared_dest ? 0 : s].p, DType::FP32, {D, width});
+            st.message     = Tensor(d_message.back().p, DType::FP32, {D, width});
+            st.down        = Tensor(d_down[s].p, DType::BF16, {2 * D, kRank});
+            st.gain        = Tensor(d_gain[s].p, DType::BF16, {kRank, D});
+            st.forget      = Tensor(d_forget[s].p, DType::BF16, {kRank, D});
+            st.norm_weight = Tensor(d_norm[c.shared_norm ? 0 : s].p, DType::BF16, {D});
+            st.out         = Tensor(d_out.back().data(), DType::BF16, {D, width});
+            streams.push_back(st);
+        }
+        ops::loop_message_blend(streams, 1.0e-6F, 1.0e-6F, nullptr);
+        cuda_synchronize();
+        std::vector<std::vector<std::uint16_t>> bits;
+        for (auto& out : d_out) {
+            if (out.verify_guards("loop_message_blend out") != 0) {
+                throw std::runtime_error("loop_message_blend wrote outside out");
+            }
+            bits.push_back(from_device<std::uint16_t>(out.data(), n));
+        }
+        return bits;
+    }
+
+    std::vector<std::int32_t> all_streams() const {
+        std::vector<std::int32_t> order(c.S);
+        for (std::int32_t s = 0; s < c.S; ++s) order[s] = s;
+        return order;
+    }
+};
+
 std::vector<std::int32_t> checked_tokens(std::int32_t T) {
     std::vector<std::int32_t> tokens;
     if (T <= 64) {
@@ -50,69 +153,25 @@ int run_case(const Case& c) {
                               " T=" + std::to_string(c.T) + " S=" + std::to_string(c.S) +
                               (c.shared_dest ? " shared-dest" : "") +
                               (c.shared_norm ? " shared-norm" : "");
+    const Fixture fx(c);
     const std::int32_t D  = c.D;
     const std::int32_t T  = c.T;
-    const std::int32_t S  = c.S;
-    const std::int32_t Sd = c.shared_dest ? 1 : S;
-    const std::int32_t Sw = c.shared_norm ? 1 : S;
     const std::size_t row = static_cast<std::size_t>(D) * T;
-
-    std::vector<float> dest(row * Sd);
-    std::vector<float> message(row * S);
-    fill_uniform(dest, c.seed, -1.7F, 1.7F);
-    fill_uniform(message, c.seed + 1, -1.7F, 1.7F);
-    // Non-uniform token scales exercise the per-token normalizations.
-    for (std::size_t i = 0; i < dest.size(); ++i) dest[i] *= 0.25F + 0.5F * static_cast<float>((i / D) % 7);
-    for (std::size_t i = 0; i < message.size(); ++i) message[i] *= 0.5F + 0.3F * static_cast<float>((i / D) % 5);
-    std::vector<float> down(static_cast<std::size_t>(2) * D * kRank * S);
-    std::vector<float> gain(static_cast<std::size_t>(D) * kRank * S);
-    std::vector<float> forget(gain.size());
-    std::vector<float> norm(static_cast<std::size_t>(D) * Sw);
-    const float down_a = std::sqrt(3.0F / (2.0F * static_cast<float>(D)));
-    const float gate_a = std::sqrt(3.0F / static_cast<float>(kRank)); // gate logits ~ N(0,1)
-    fill_uniform(down, c.seed + 2, -down_a, down_a);
-    fill_uniform(gain, c.seed + 3, -gate_a, gate_a);
-    fill_uniform(forget, c.seed + 4, -gate_a, gate_a);
-    fill_uniform(norm, c.seed + 5, 0.5F, 1.5F);
-    round_to_bf16(down);
-    round_to_bf16(gain);
-    round_to_bf16(forget);
-    round_to_bf16(norm);
-
-    DeviceBuffer d_dest    = to_device_f32(dest);
-    DeviceBuffer d_message = to_device_f32(message);
-    DeviceBuffer d_down    = to_device_bf16(down);
-    DeviceBuffer d_gain    = to_device_bf16(gain);
-    DeviceBuffer d_forget  = to_device_bf16(forget);
-    DeviceBuffer d_norm    = to_device_bf16(norm);
-    GuardedDeviceBuffer d_out(row * S * 2);
-    d_out.fill(0xff);
-
-    Tensor t_dest(d_dest.p, DType::FP32, {D, T, Sd});
-    Tensor t_message(d_message.p, DType::FP32, {D, T, S});
-    Tensor t_down(d_down.p, DType::BF16, {2 * D, kRank, S});
-    Tensor t_gain(d_gain.p, DType::BF16, {kRank, D, S});
-    Tensor t_forget(d_forget.p, DType::BF16, {kRank, D, S});
-    Tensor t_norm(d_norm.p, DType::BF16, {D, Sw});
-    Tensor t_out(d_out.data(), DType::BF16, {D, T, S});
-    const float eps = 1.0e-6F;
-    ops::loop_message_blend(t_dest, t_message, t_down, t_gain, t_forget, t_norm, eps, eps, t_out,
-                            nullptr);
-    cuda_synchronize();
-    const std::vector<double> result = from_device_bf16(d_out.data(), row * S);
+    const auto result     = fx.run(0, T, fx.all_streams());
+    const float eps       = 1.0e-6F;
 
     std::vector<double> got;
     std::vector<double> ref;
     std::vector<double> pair(static_cast<std::size_t>(2) * D);
     std::vector<double> h(kRank);
     std::vector<double> x(D);
-    for (std::int32_t s = 0; s < S; ++s) {
-        const float* ds = dest.data() + (c.shared_dest ? 0 : row * s);
-        const float* ms = message.data() + row * s;
-        const float* dn = down.data() + static_cast<std::size_t>(s) * 2 * D * kRank;
-        const float* gs = gain.data() + static_cast<std::size_t>(s) * D * kRank;
-        const float* fs = forget.data() + static_cast<std::size_t>(s) * D * kRank;
-        const float* ws = norm.data() + (c.shared_norm ? 0 : static_cast<std::size_t>(D) * s);
+    for (std::int32_t s = 0; s < c.S; ++s) {
+        const float* ds = fx.dest.data() + (c.shared_dest ? 0 : row * s);
+        const float* ms = fx.message.data() + row * s;
+        const float* dn = fx.down.data() + static_cast<std::size_t>(s) * 2 * D * kRank;
+        const float* gs = fx.gain.data() + static_cast<std::size_t>(s) * D * kRank;
+        const float* fs = fx.forget.data() + static_cast<std::size_t>(s) * D * kRank;
+        const float* ws = fx.norm.data() + (c.shared_norm ? 0 : static_cast<std::size_t>(D) * s);
         for (const std::int32_t t : checked_tokens(T)) {
             const float* dt = ds + static_cast<std::size_t>(t) * D;
             const float* mt = ms + static_cast<std::size_t>(t) * D;
@@ -149,115 +208,85 @@ int run_case(const Case& c) {
             const double xr = 1.0 / std::sqrt(xx / D + eps);
             for (std::int32_t d = 0; d < D; ++d) {
                 ref.push_back(static_cast<double>(ws[d]) * x[d] * xr);
-                got.push_back(result[row * s + static_cast<std::size_t>(t) * D + d]);
+                got.push_back(bf16_to_f32(result[s][static_cast<std::size_t>(t) * D + d]));
             }
         }
     }
-    int failures = verify_reduction(label, got, ref, blend_bf16_criterion());
-    failures += d_out.verify_guards(label);
-    return failures;
+    return verify_reduction(label, got, ref, blend_bf16_criterion());
 }
 
-// Columns [offset, offset+width) of every stream of a host [D,T,streams] FP32 tensor.
-std::vector<float> columns(const std::vector<float>& full, std::int32_t D, std::int32_t T,
-                           std::int32_t streams, std::int32_t offset, std::int32_t width) {
-    std::vector<float> sub(static_cast<std::size_t>(D) * width * streams);
-    for (std::int32_t s = 0; s < streams; ++s) {
-        const float* src = full.data() + (static_cast<std::size_t>(s) * T + offset) * D;
-        std::copy(src, src + static_cast<std::size_t>(D) * width,
-                  sub.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(s) * width * D));
-    }
-    return sub;
-}
-
-// A token's output bits do not depend on the call width (and so on the route) or on its column.
+// A token's output bits do not depend on the call width (and so on the route), on its column,
+// on the stream count or on its stream's position in the call.
 int run_call_invariance(std::int32_t D, std::int32_t S, bool shared_dest, bool shared_norm,
                         std::uint32_t seed) {
     const std::string label = "loop_message_blend invariance D=" + std::to_string(D) +
                               " S=" + std::to_string(S);
     constexpr std::int32_t T = 4700;
-    const std::int32_t Sd = shared_dest ? 1 : S;
-    const std::int32_t Sw = shared_norm ? 1 : S;
-    std::vector<float> dest(static_cast<std::size_t>(D) * T * Sd);
-    std::vector<float> message(static_cast<std::size_t>(D) * T * S);
-    fill_uniform(dest, seed, -1.7F, 1.7F);
-    fill_uniform(message, seed + 1, -1.7F, 1.7F);
-    for (std::size_t i = 0; i < dest.size(); ++i) dest[i] *= 0.25F + 0.5F * static_cast<float>((i / D) % 7);
-    for (std::size_t i = 0; i < message.size(); ++i) message[i] *= 0.5F + 0.3F * static_cast<float>((i / D) % 5);
-    std::vector<float> down(static_cast<std::size_t>(2) * D * kRank * S);
-    std::vector<float> gain(static_cast<std::size_t>(D) * kRank * S);
-    std::vector<float> forget(gain.size());
-    std::vector<float> norm(static_cast<std::size_t>(D) * Sw);
-    const float down_a = std::sqrt(3.0F / (2.0F * static_cast<float>(D)));
-    const float gate_a = std::sqrt(3.0F / static_cast<float>(kRank));
-    fill_uniform(down, seed + 2, -down_a, down_a);
-    fill_uniform(gain, seed + 3, -gate_a, gate_a);
-    fill_uniform(forget, seed + 4, -gate_a, gate_a);
-    fill_uniform(norm, seed + 5, 0.5F, 1.5F);
-    DeviceBuffer d_down   = to_device_bf16(down);
-    DeviceBuffer d_gain   = to_device_bf16(gain);
-    DeviceBuffer d_forget = to_device_bf16(forget);
-    DeviceBuffer d_norm   = to_device_bf16(norm);
-    Tensor t_down(d_down.p, DType::BF16, {2 * D, kRank, S});
-    Tensor t_gain(d_gain.p, DType::BF16, {kRank, D, S});
-    Tensor t_forget(d_forget.p, DType::BF16, {kRank, D, S});
-    Tensor t_norm(d_norm.p, DType::BF16, {D, Sw});
-
-    // BF16 bits of columns [offset, offset+width) computed by one call of that width.
-    const auto call = [&](std::int32_t offset, std::int32_t width) {
-        DeviceBuffer d_dest    = to_device_f32(columns(dest, D, T, Sd, offset, width));
-        DeviceBuffer d_message = to_device_f32(columns(message, D, T, S, offset, width));
-        DeviceBuffer d_out(static_cast<std::size_t>(D) * width * S * 2);
-        Tensor t_dest(d_dest.p, DType::FP32, {D, width, Sd});
-        Tensor t_message(d_message.p, DType::FP32, {D, width, S});
-        Tensor t_out(d_out.p, DType::BF16, {D, width, S});
-        ops::loop_message_blend(t_dest, t_message, t_down, t_gain, t_forget, t_norm, 1.0e-6F,
-                                1.0e-6F, t_out, nullptr);
-        cuda_synchronize();
-        return from_device<std::uint16_t>(d_out.p, static_cast<std::size_t>(D) * width * S);
-    };
-    const std::vector<std::uint16_t> full = call(0, T);
-    int failures = 0;
-    for (const std::int32_t width : {1, 2, 63, 64, 65, 513, 4096}) {
-        for (const std::int32_t offset : {0, 5, 601}) {
-            const std::vector<std::uint16_t> part = call(offset, width);
-            for (std::int32_t s = 0; s < S && failures == 0; ++s) {
-                for (std::size_t i = 0; i < static_cast<std::size_t>(D) * width; ++i) {
-                    const std::uint16_t want =
-                        full[(static_cast<std::size_t>(s) * T + offset) * D + i];
-                    const std::uint16_t have = part[static_cast<std::size_t>(s) * width * D + i];
-                    if (want != have) {
-                        std::cerr << label << ": width " << width << " offset " << offset
-                                  << " stream " << s << " element " << i << " bits " << have
-                                  << " != full-call bits " << want << '\n';
-                        ++failures;
-                        break;
-                    }
+    const Fixture fx({D, T, S, shared_dest, shared_norm, seed});
+    const auto full                    = fx.run(0, T, fx.all_streams());
+    std::vector<std::int32_t> reversed = fx.all_streams();
+    std::reverse(reversed.begin(), reversed.end());
+    const auto compare = [&](const std::vector<std::vector<std::uint16_t>>& part,
+                             const std::vector<std::int32_t>& order, std::int32_t offset,
+                             std::int32_t width, const char* what) {
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            const std::uint16_t* want =
+                full[order[i]].data() + static_cast<std::size_t>(offset) * D;
+            for (std::size_t e = 0; e < part[i].size(); ++e) {
+                if (part[i][e] != want[e]) {
+                    std::cerr << label << ": " << what << " width " << width << " offset " << offset
+                              << " stream " << order[i] << " element " << e << " bits "
+                              << part[i][e] << " != full-call bits " << want[e] << '\n';
+                    return 1;
                 }
             }
         }
+        return 0;
+    };
+    int failures = 0;
+    for (const std::int32_t width : {1, 2, 63, 64, 65, 513, 4096}) {
+        for (const std::int32_t offset : {0, 5, 601}) {
+            failures += compare(fx.run(offset, width, fx.all_streams()), fx.all_streams(), offset,
+                                width, "window");
+        }
+        failures += compare(fx.run(5, width, reversed), reversed, 5, width, "reversed streams");
+        failures += compare(fx.run(5, width, {S - 1}), {S - 1}, 5, width, "single stream");
+        if (failures != 0) break;
     }
     if (failures == 0) {
         std::cout << "    " << label
-                  << ": bit-identical across widths {1,2,63,64,65,513,4096} and offsets\n";
+                  << ": bit-identical across widths {1,2,63,64,65,513,4096}, offsets, stream "
+                     "order and stream count\n";
     }
     return failures;
 }
 
 int run_rejects() {
-    DeviceBuffer buf(64 * 1024);
-    Tensor f32(buf.p, DType::FP32, {2304, 1, 1});
-    Tensor bad_down(buf.p, DType::BF16, {4608, 32, 1});
-    Tensor gate(buf.p, DType::BF16, {64, 2304, 1});
-    Tensor norm(buf.p, DType::BF16, {2304, 1});
-    Tensor out(buf.p, DType::BF16, {2304, 1, 1});
-    try {
-        ops::loop_message_blend(f32, f32, bad_down, gate, gate, norm, 1e-6F, 1e-6F, out, nullptr);
-    } catch (const std::invalid_argument&) {
-        return 0;
-    }
-    std::cerr << "loop_message_blend: rank 32 down was accepted\n";
-    return 1;
+    DeviceBuffer buf(1 << 20);
+    auto* base = static_cast<unsigned char*>(buf.p);
+    ops::LoopMessageBlendStream st;
+    st.dest                  = Tensor(base, DType::FP32, {2304, 1});
+    st.message               = Tensor(base + 16384, DType::FP32, {2304, 1});
+    st.down                  = Tensor(base + 32768, DType::BF16, {4608, 32}); // rank 32
+    st.gain                  = Tensor(base + 655360, DType::BF16, {64, 2304});
+    st.forget                = st.gain;
+    st.norm_weight           = Tensor(base + 950272, DType::BF16, {2304});
+    st.out                   = Tensor(base + 1000000, DType::BF16, {2304, 1});
+    int failures             = 0;
+    const auto expect_reject = [&](const std::vector<ops::LoopMessageBlendStream>& streams,
+                                   const char* what) {
+        try {
+            ops::loop_message_blend(streams, 1e-6F, 1e-6F, nullptr);
+        } catch (const std::invalid_argument&) { return; }
+        std::cerr << "loop_message_blend: " << what << " was accepted\n";
+        ++failures;
+    };
+    expect_reject({st}, "rank 32 down");
+    st.down                          = Tensor(base + 32768, DType::BF16, {4608, 64});
+    ops::LoopMessageBlendStream twin = st;
+    expect_reject({st, twin}, "two streams writing one message");
+    expect_reject({st, st, st, st, st}, "five streams");
+    return failures;
 }
 
 } // namespace

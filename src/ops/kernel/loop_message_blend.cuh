@@ -40,16 +40,17 @@ inline constexpr int kLoopBlendXPad           = 4; // fp32 elements; row stride 
 inline constexpr int kLoopBlendHStride        = kLoopBlendRank + 8;
 inline constexpr int kLoopBlendMaxSlices      = 2304 / kLoopBlendSliceRows;
 
+inline constexpr int kLoopBlendMaxStreams = 4;
+
+// Per-stream base pointers, indexed by the stream coordinate of the grid.
 struct LoopBlendArgs {
-    const float* dest;
-    std::int64_t dest_stream_stride; // elements; 0 broadcasts
-    float* message;
-    const __nv_bfloat16* down;
-    const __nv_bfloat16* gain;
-    const __nv_bfloat16* forget;
-    const __nv_bfloat16* norm_weight;
-    std::int64_t norm_stream_stride; // elements; 0 broadcasts
-    __nv_bfloat16* out;
+    const float* dest[kLoopBlendMaxStreams];         // [D,T]
+    float* message[kLoopBlendMaxStreams];            // [D,T]
+    const __nv_bfloat16* down[kLoopBlendMaxStreams]; // [2D,R]: row r at r*2D
+    const __nv_bfloat16* gain[kLoopBlendMaxStreams]; // [R,D]: row d at d*R
+    const __nv_bfloat16* forget[kLoopBlendMaxStreams];
+    const __nv_bfloat16* norm_weight[kLoopBlendMaxStreams]; // [D]
+    __nv_bfloat16* out[kLoopBlendMaxStreams];               // [D,T]
     std::int32_t D;
     std::int32_t T;
     float pair_eps;
@@ -136,9 +137,9 @@ __device__ __forceinline__ void loop_blend_mtile(const LoopBlendArgs& a, int s, 
     const int group = lane >> 2;
     const int quad  = lane & 3;
     const int d     = d0 + group;
-    const std::int64_t row = (static_cast<std::int64_t>(s) * a.D + d) * kLoopBlendRank;
-    const __nv_bfloat16* ga = a.gain + row;
-    const __nv_bfloat16* fa = a.forget + row;
+    const std::int64_t row  = static_cast<std::int64_t>(d) * kLoopBlendRank;
+    const __nv_bfloat16* ga = a.gain[s] + row;
+    const __nv_bfloat16* fa = a.forget[s] + row;
     float g[4] = {0.0F, 0.0F, 0.0F, 0.0F};
     float f[4] = {0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
@@ -216,10 +217,10 @@ __global__ void __launch_bounds__(kLoopBlendThreads)
     const int t0     = blockIdx.x * kLoopBlendTokens;
     const int tokens = min(kLoopBlendTokens, args.T - t0);
 
-    const std::int64_t plane = static_cast<std::int64_t>(args.T) * D;
-    const float* dest    = args.dest + s * args.dest_stream_stride + static_cast<std::int64_t>(t0) * D;
-    const float* message = args.message + s * plane + static_cast<std::int64_t>(t0) * D;
-    __nv_bfloat16* out   = args.out + s * plane + static_cast<std::int64_t>(t0) * D;
+    const std::int64_t base = static_cast<std::int64_t>(t0) * D;
+    const float* dest       = args.dest[s] + base;
+    const float* message    = args.message[s] + base;
+    __nv_bfloat16* out      = args.out[s] + base;
 
     // Pair rows: warp n normalizes token n's dest and message.
     {
@@ -256,8 +257,7 @@ __global__ void __launch_bounds__(kLoopBlendThreads)
         const int slices           = 2 * D / kLoopBlendKSlice;
         for (int i = 0; i < slices; i += 2) {
             const int k0 = (i + parity) * kLoopBlendKSlice;
-            const __nv_bfloat16* a_lo =
-                args.down + (static_cast<std::int64_t>(s) * kLoopBlendRank + r) * 2 * D + k0;
+            const __nv_bfloat16* a_lo = args.down[s] + static_cast<std::int64_t>(r) * 2 * D + k0;
             float c[4];
             loop_blend_down_chain(a_lo, a_lo + static_cast<std::int64_t>(8) * 2 * D,
                                   [&](int k, unsigned& b0, unsigned& b1) {
@@ -325,7 +325,7 @@ __global__ void __launch_bounds__(kLoopBlendThreads)
     }
     __syncthreads();
 
-    const __nv_bfloat16* norm_w = args.norm_weight + s * args.norm_stream_stride;
+    const __nv_bfloat16* norm_w = args.norm_weight[s];
     for (int n = 0; n < tokens; ++n) {
         const float r = rstd[n];
         for (int d = threadIdx.x * 2; d < D; d += 2 * kLoopBlendThreads) {
@@ -338,9 +338,9 @@ __global__ void __launch_bounds__(kLoopBlendThreads)
 
 // ---- split route -----------------------------------------------------------------------------
 
-__device__ __forceinline__ float* loop_blend_scratch(__nv_bfloat16* out, int D, int T, int s,
-                                                     int t) {
-    return reinterpret_cast<float*>(out) + (static_cast<std::int64_t>(s) * T + t) * (D / 2);
+// Token t's FP32 scratch row inside its BF16 output row of stream s.
+__device__ __forceinline__ float* loop_blend_scratch(const LoopBlendArgs& a, int s, int t) {
+    return reinterpret_cast<float*>(a.out[s]) + static_cast<std::int64_t>(t) * (a.D / 2);
 }
 
 inline constexpr int kLoopBlendDownThreads = 128; // one warp per m-tile
@@ -360,9 +360,7 @@ __global__ void __launch_bounds__(kLoopBlendDownThreads)
     const int tokens = min(kLoopBlendTokens, args.T - t0);
     const int k0     = ks * kLoopBlendKSlice;
     const bool msg   = k0 >= D;
-    const float* src = (msg ? args.message + static_cast<std::int64_t>(s) * args.T * D
-                            : args.dest + s * args.dest_stream_stride) +
-                       static_cast<std::int64_t>(t0) * D;
+    const float* src = (msg ? args.message[s] : args.dest[s]) + static_cast<std::int64_t>(t0) * D;
 
     for (int n = warp; n < tokens; n += kLoopBlendDownThreads / 32) {
         const float r = loop_blend_row_rstd(src + static_cast<std::int64_t>(n) * D, D,
@@ -376,8 +374,7 @@ __global__ void __launch_bounds__(kLoopBlendDownThreads)
     const float scale         = valid ? rstd[group] : 0.0F;
     const float* b_row        = src + static_cast<std::int64_t>(valid ? group : 0) * D +
                          (msg ? k0 - D : k0);
-    const __nv_bfloat16* a_lo =
-        args.down + (static_cast<std::int64_t>(s) * kLoopBlendRank + r) * 2 * D + k0;
+    const __nv_bfloat16* a_lo = args.down[s] + static_cast<std::int64_t>(r) * 2 * D + k0;
     float c[4];
     loop_blend_down_chain(a_lo, a_lo + static_cast<std::int64_t>(8) * 2 * D,
                           [&](int k, unsigned& b0, unsigned& b1) {
@@ -394,8 +391,7 @@ __global__ void __launch_bounds__(kLoopBlendDownThreads)
     for (int e = 0; e < 4; ++e) {
         const int n = quad * 2 + (e & 1);
         if (n < tokens) {
-            loop_blend_scratch(args.out, D, args.T, s, t0 + n)[ks * kLoopBlendRank + r + (e >> 1) * 8] =
-                c[e];
+            loop_blend_scratch(args, s, t0 + n)[ks * kLoopBlendRank + r + (e >> 1) * 8] = c[e];
         }
     }
 }
@@ -420,7 +416,7 @@ __global__ void __launch_bounds__(kLoopBlendThreads)
         const int r = e / kLoopBlendTokens;
         float h     = 0.0F;
         if (n < tokens) {
-            const float* scratch = loop_blend_scratch(args.out, D, args.T, s, t0 + n);
+            const float* scratch = loop_blend_scratch(args, s, t0 + n);
             for (int ks = 0; ks < 2 * D / kLoopBlendKSlice; ++ks) {
                 h = __fadd_rn(h, scratch[ks * kLoopBlendRank + r]);
             }
@@ -433,8 +429,8 @@ __global__ void __launch_bounds__(kLoopBlendThreads)
     loop_blend_load_h(h_tile, bh);
     const int d0 = ds * kLoopBlendSliceRows + 16 * warp;
     const std::int64_t base = static_cast<std::int64_t>(t0) * D;
-    const float* dest       = args.dest + s * args.dest_stream_stride + base;
-    float* message          = args.message + static_cast<std::int64_t>(s) * args.T * D + base;
+    const float* dest       = args.dest[s] + base;
+    float* message          = args.message[s] + base;
     float x[4];
     loop_blend_mtile(args, s, d0, bh, dest, message, tokens, x);
 #pragma unroll
@@ -454,7 +450,7 @@ __global__ void __launch_bounds__(kLoopBlendThreads)
         float slice = 0.0F;
 #pragma unroll
         for (int w = 0; w < kLoopBlendThreads / 32; ++w) { slice = __fadd_rn(slice, sq[w][threadIdx.x]); }
-        loop_blend_scratch(args.out, D, args.T, s, t0 + threadIdx.x)[D / 3 + ds] = slice;
+        loop_blend_scratch(args, s, t0 + threadIdx.x)[D / 3 + ds] = slice;
     }
 }
 
@@ -466,17 +462,17 @@ __global__ void __launch_bounds__(kLoopBlendThreads)
     const int t = blockIdx.x;
     const int s = blockIdx.y;
     if (threadIdx.x == 0) {
-        const float* scratch = loop_blend_scratch(args.out, D, args.T, s, t) + D / 3;
+        const float* scratch = loop_blend_scratch(args, s, t) + D / 3;
         float total          = 0.0F;
         for (int ds = 0; ds < D / kLoopBlendSliceRows; ++ds) { total = __fadd_rn(total, scratch[ds]); }
         rstd = rsqrtf(__fadd_rn(__fdiv_rn(total, static_cast<float>(D)), args.norm_eps));
     }
     __syncthreads();
     const float r = rstd;
-    const std::int64_t row = (static_cast<std::int64_t>(s) * args.T + t) * D;
-    const float* x         = args.message + row;
-    __nv_bfloat16* out     = args.out + row;
-    const __nv_bfloat16* norm_w = args.norm_weight + s * args.norm_stream_stride;
+    const std::int64_t row      = static_cast<std::int64_t>(t) * D;
+    const float* x              = args.message[s] + row;
+    __nv_bfloat16* out          = args.out[s] + row;
+    const __nv_bfloat16* norm_w = args.norm_weight[s];
     for (int d = threadIdx.x * 2; d < D; d += 2 * kLoopBlendThreads) {
         const float2 w  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(norm_w + d));
         const float2 xv = *reinterpret_cast<const float2*>(x + d);
