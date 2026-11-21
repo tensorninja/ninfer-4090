@@ -153,6 +153,14 @@ __global__ void project(Codes a, Matrix w, const int* ids, const float* gamma, G
     }
 }
 
+// The warp streams 64 bytes from each immutable weight row per iteration;
+// request the adjacent sector for the following iteration as well.
+__device__ uint32_t streaming_operand(const uint8_t* p) {
+    uint16_t bits;
+    asm("ld.global.nc.L2::128B.u16 %0,[%1];" : "=h"(bits) : "l"(p));
+    return unpack4(bits);
+}
+
 // A warp reads eight adjacent K16 blocks from two output rows. B columns
 // are the corresponding eight activation blocks. Only the MMA diagonal is
 // needed. Fold its high four contributions into the low four in exactly the
@@ -166,11 +174,11 @@ __global__ void project_single(Codes a, Matrix w, const int* ids, const float* g
     const uint8_t* weight = w.q + size_t(row) * K / 2;
     const uint8_t* act    = a.q + ar * K / 2;
     float sum[2]          = {};
-#pragma unroll 3
+#pragma unroll 9
     for (int base = 0; base < K / 16; base += 8) {
         int g = base + m, k = 16 * g + 4 * quad;
-        unsigned a0 = operand<true>(weight, k), a1 = operand<true>(weight + K / 2, k),
-                 b = operand<true>(act, k);
+        unsigned a0 = streaming_operand(weight + k / 2),
+                 a1 = streaming_operand(weight + K / 2 + k / 2), b = operand<true>(act, k);
         int d[4];
         asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{0,0,0,0};"
             : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
