@@ -4,11 +4,30 @@
 #include <math_constants.h>
 
 namespace ninfer::ops::detail {
-// RK4 scores stay in the stored orthonormal basis. The query is rotated once per
-// query tile, not the keys and values once per key. Retain its BF16 residual so
-// this remains an A16 attention route; odd midrise codes are exact MMA operands.
-__device__ inline void rotate_queries(const BF* q, BF* high, BF* low, int rows, int base,
-                                      int head) {
+// Prologue normalization bounds Q/K/V before storage. In the rotated RK4 basis,
+// packed half2 dequantization can feed FP16 MMA directly, with FP32 accumulation.
+// Other codecs retain BF16 staging. Prompt and decode use the same operand types.
+template <Codec C>
+using Stage = std::conditional_t<C == Codec::R4, __half, BF>;
+
+template <Codec C>
+__device__ inline unsigned probability_pair(float x, float y) {
+    if constexpr (C == Codec::R4) {
+        auto v = __floats2half2_rn(x, y);
+        return *reinterpret_cast<const unsigned*>(&v);
+    } else
+        return pack_bf16x2(x, y);
+}
+
+template <Codec C, typename... Operands>
+__device__ inline void relative_mma(float& x, float& y, float& z, float& w, Operands... operands) {
+    if constexpr (C == Codec::R4)
+        mma_f16(x, y, z, w, operands...);
+    else
+        mma_bf16(x, y, z, w, operands...);
+}
+
+__device__ inline void rotate_queries(const BF* q, __half* dst, int rows, int base, int head) {
     int l = threadIdx.x % 32;
     for (int row = threadIdx.x / 32; row < rows; row += 4) {
         const BF* src = q + ((base + row / 3) * 24 + 3 * head + row % 3) * 128;
@@ -17,59 +36,23 @@ __device__ inline void rotate_queries(const BF* q, BF* high, BF* low, int rows, 
             float x = src[g * 64 + l], y = src[g * 64 + l + 32];
             gqa_kv_hadamard64(x, y);
             int d = row * 128 + g * 64 + l;
-            BF a = __float2bfloat16(x), b = __float2bfloat16(y);
-            high[d]      = a;
-            high[d + 32] = b;
-            low[d]       = __float2bfloat16(x - float(a));
-            low[d + 32]  = __float2bfloat16(y - float(b));
+            dst[d]      = __float2half_rn(x);
+            dst[d + 32] = __float2half_rn(y);
         }
     }
 }
 
-__device__ inline void stage_r4(RelativeParams p, int lane, int head, int j, int hi, int d, BF* k,
-                                BF* v, float* ks) {
-    uint2 ck{}, cv{};
-    float kscale = 0, vscale = 0;
-    if (j < hi) {
-        auto row = page_row(p, lane, head, j);
-        ck       = gqa_kv_unpack_mr4x8(static_cast<const unsigned*>(p.k)[16 * row + d / 8]);
-        cv       = gqa_kv_unpack_mr4x8(static_cast<const unsigned*>(p.v)[16 * row + d / 8]);
-        kscale   = static_cast<const __half*>(p.ks)[2 * row + d / 64];
-        vscale   = static_cast<const __half*>(p.vs)[2 * row + d / 64];
+__device__ inline void stage_r4(RelativeParams p, long long row, bool live, int d, __half* k,
+                                __half* v) {
+    int4 keys{}, vals{};
+    if (live) {
+        keys = gqa_kv_dequant_mr4x8_f16(static_cast<const unsigned*>(p.k)[16 * row + d / 8],
+                                        static_cast<const __half*>(p.ks)[2 * row + d / 64]);
+        vals = gqa_kv_dequant_mr4x8_f16(static_cast<const unsigned*>(p.v)[16 * row + d / 8],
+                                        static_cast<const __half*>(p.vs)[2 * row + d / 64]);
     }
-    if (d % 64 == 0) ks[d / 64] = kscale;
-    uint4 keys, vals;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        auto* kc                              = reinterpret_cast<int8_t*>(&ck) + 2 * i;
-        auto* vc                              = reinterpret_cast<int8_t*>(&cv) + 2 * i;
-        reinterpret_cast<unsigned*>(&keys)[i] = pack_bf16x2(kc[0], kc[1]);
-        reinterpret_cast<unsigned*>(&vals)[i] = pack_bf16x2(vc[0] * vscale, vc[1] * vscale);
-    }
-    *reinterpret_cast<uint4*>(k + d) = keys;
-    *reinterpret_cast<uint4*>(v + d) = vals;
-}
-
-// Eight keys x a 64-dimension block. The FP16 scale varies by key, so apply
-// it only after contracting the complete group. Shared between narrow/prompt.
-__device__ inline void r4_scores(float sc[4], const unsigned qa[8][4], const unsigned qlo[8][4],
-                                 BF (*k)[136], const float (*ks)[2], int lane) {
-    int g = lane / 4, s = lane % 4;
-#pragma unroll
-    for (int group = 0; group < 2; ++group) {
-        float hi[4] = {}, lo[4] = {};
-#pragma unroll
-        for (int tile = group * 4; tile < group * 4 + 4; ++tile) {
-            int d       = 16 * tile + 2 * s;
-            unsigned b0 = load_vec<unsigned>(k[g] + d), b1 = load_vec<unsigned>(k[g] + d + 8);
-            mma_bf16(hi[0], hi[1], hi[2], hi[3], qa[tile][0], qa[tile][1], qa[tile][2], qa[tile][3],
-                     b0, b1);
-            mma_bf16(lo[0], lo[1], lo[2], lo[3], qlo[tile][0], qlo[tile][1], qlo[tile][2],
-                     qlo[tile][3], b0, b1);
-        }
-#pragma unroll
-        for (int i = 0; i < 4; ++i) sc[i] = fmaf(hi[i] + lo[i], ks[2 * s + i % 2][group], sc[i]);
-    }
+    store_vec(k + d, keys);
+    store_vec(v + d, vals);
 }
 
 // Decode one pair of 32-wide halves in the represented basis. For rotated rows we invert
@@ -115,20 +98,22 @@ __device__ inline float* partial_ptr(float* scratch, RelativePlan plan, int b, i
     return scratch + (((b * plan.columns + col) * 24 + head) * plan.splits + split) * 130;
 }
 
-__device__ inline unsigned pair(const BF* p) { return *reinterpret_cast<const unsigned*>(p); }
+template <class T>
+__device__ inline unsigned pair(const T* p) {
+    return *reinterpret_cast<const unsigned*>(p);
+}
 
 // Four warps share a 16-key K/V tile. Each warp packs five query columns times three GQA
 // heads into the M axis. This very same MMA arithmetic also handles a single live query.
 template <Codec C>
 __global__ void relative_partial_kernel(const BF* q, const BF* r, const BF* proj, RelativeParams p,
                                         RelativePlan plan, int begin, int count, float* scratch) {
-    __shared__ BF sk[16][136], sv[16][136];
+    __shared__ __align__(16) Stage<C> sk[16][136], sv[16][136];
     // QK is sensitive to rounding a decoded K a second time, particularly for rotated
     // INT8 keys. Keep the residual of the MMA staging cast for quantized key planes.
     constexpr bool compensated = C != Codec::Bf16 && C != Codec::Ring && C != Codec::R4;
     __shared__ BF kr[compensated ? 16 : 1][136];
-    __shared__ BF rotated[C == Codec::R4 ? 60 : 1][128], residual[C == Codec::R4 ? 60 : 1][128];
-    __shared__ float scales[16][2];
+    __shared__ __half rotated[C == Codec::R4 ? 60 : 1][128];
     int warp = threadIdx.x / 32, l = threadIdx.x % 32, gr = l / 4, sub = l % 4;
     int split = blockIdx.x, kv = blockIdx.y % 8, b = blockIdx.y / 8, blockcol = 20 * blockIdx.z,
         start      = begin + blockcol;
@@ -140,11 +125,9 @@ __global__ void relative_partial_kernel(const BF* q, const BF* r, const BF* proj
     const int hi     = min(min(base + begin + count, base + live), base + start + 20);
     int cols[2], heads[2], pos[2];
     unsigned qa[8][4];
-    unsigned qlo[8][4];
     if constexpr (C == Codec::R4) {
-        rotate_queries(q, rotated[0], residual[0],
-                       3 * max(0, min(20, min(begin + count, live) - start)), b * p.width + start,
-                       kv);
+        rotate_queries(q, rotated[0], 3 * max(0, min(20, min(begin + count, live) - start)),
+                       b * p.width + start, kv);
         __syncthreads();
     }
     float rel[2][16];
@@ -164,8 +147,6 @@ __global__ void relative_partial_kernel(const BF* q, const BF* r, const BF* proj
                 int ix = warp * 15 + m, d = 16 * j + 2 * sub;
                 qa[j][i]      = valid ? pair(rotated[ix] + d) : 0;
                 qa[j][2 + i]  = valid ? pair(rotated[ix] + d + 8) : 0;
-                qlo[j][i]     = valid ? pair(residual[ix] + d) : 0;
-                qlo[j][2 + i] = valid ? pair(residual[ix] + d + 8) : 0;
             }
         }
 #pragma unroll
@@ -206,7 +187,8 @@ __global__ void relative_partial_kernel(const BF* q, const BF* r, const BF* proj
         } else if constexpr (C == Codec::R4) {
             for (int u = threadIdx.x; u < 256; u += 128) {
                 int n = u / 16;
-                stage_r4(p, lane, kv, tile + n, hi, 8 * (u % 16), sk[n], sv[n], scales[n]);
+                stage_r4(p, page_row(p, lane, kv, tile) + n, tile + n < hi, 8 * (u % 16), sk[n],
+                         sv[n]);
             }
         } else
             for (int unit = warp; unit < 32; unit += 4) {
@@ -227,14 +209,12 @@ __global__ void relative_partial_kernel(const BF* q, const BF* r, const BF* proj
         unsigned weights[4];
 #pragma unroll
         for (int n = 0; n < 2; ++n) {
-            if constexpr (C == Codec::R4)
-                r4_scores(sc[n], qa, qlo, sk + 8 * n, scales + 8 * n, l);
-            else {
+            {
 #pragma unroll
                 for (int k = 0; k < 8; ++k)
-                    mma_bf16(sc[n][0], sc[n][1], sc[n][2], sc[n][3], qa[k][0], qa[k][1], qa[k][2],
-                             qa[k][3], pair(sk[8 * n + gr] + 16 * k + 2 * sub),
-                             pair(sk[8 * n + gr] + 16 * k + 8 + 2 * sub));
+                    relative_mma<C>(sc[n][0], sc[n][1], sc[n][2], sc[n][3], qa[k][0], qa[k][1],
+                                    qa[k][2], qa[k][3], pair(sk[8 * n + gr] + 16 * k + 2 * sub),
+                                    pair(sk[8 * n + gr] + 16 * k + 8 + 2 * sub));
                 if constexpr (compensated) {
                     float corr[4] = {};
 #pragma unroll
@@ -277,7 +257,7 @@ __global__ void relative_partial_kernel(const BF* q, const BF* r, const BF* proj
             for (int n = 0; n < 2; ++n) {
                 float v0 = sc[n][2 * i] == -CUDART_INF_F ? 0 : expf(sc[n][2 * i] - ma);
                 float v1 = sc[n][2 * i + 1] == -CUDART_INF_F ? 0 : expf(sc[n][2 * i + 1] - ma);
-                weights[2 * n + i] = pack_bf16x2(v0, v1);
+                weights[2 * n + i] = probability_pair<C>(v0, v1);
                 den += v0 + v1;
             }
             den += __shfl_xor_sync(0xffffffff, den, 1);
@@ -291,11 +271,10 @@ __global__ void relative_partial_kernel(const BF* q, const BF* r, const BF* proj
         }
 #pragma unroll
         for (int n = 0; n < 16; ++n) {
-            int d       = 8 * n + gr;
-            unsigned v0 = pack_bf16x2(sv[2 * sub][d], sv[2 * sub + 1][d]);
-            unsigned v1 = pack_bf16x2(sv[8 + 2 * sub][d], sv[9 + 2 * sub][d]);
-            mma_bf16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], weights[0], weights[1], weights[2],
-                     weights[3], v0, v1);
+            unsigned v0, v1;
+            ldmatrix_x2_t(v0, v1, smem_addr(&sv[l % 16][8 * n]));
+            relative_mma<C>(acc[n][0], acc[n][1], acc[n][2], acc[n][3], weights[0], weights[1],
+                            weights[2], weights[3], v0, v1);
         }
         __syncthreads();
     }
