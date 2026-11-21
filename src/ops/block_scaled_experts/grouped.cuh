@@ -44,9 +44,9 @@ __device__ void fetch_stage(ExpertStage<Nv>& s, Codes a, Matrix w, int row, cons
     asm volatile("cp.async.commit_group;");
 }
 
-template <bool Nv, bool Up>
-__global__ void grouped_project(Codes a, Matrix w, const float* gamma, Grouping group, int t,
-                                __nv_bfloat16* dst) {
+template <bool Nv, bool Up, bool Adapt>
+__global__ void grouped_project(Codes a, Matrix w, const int* ids, const float* gamma,
+                                Grouping group, int t, __nv_bfloat16* dst, Correction c) {
     constexpr int K = Up ? 2304 : 1152, G = Nv ? 16 : 32;
     int2 tile = group.tiles[blockIdx.y];
     if (tile.x < 0) return;
@@ -107,15 +107,22 @@ __global__ void grouped_project(Codes a, Matrix w, const float* gamma, Grouping 
         }
         __syncthreads();
     }
+#pragma unroll
     for (int b = 0; b < 2; b++)
+#pragma unroll
         for (int i = 0; i < 4; i++) {
             int slot = slots[16 * (warp / 4) + 8 * b + 2 * q + i % 2];
             if (slot < 0) continue;
             float v = acc[0][b][i] + acc[1][b][i] + acc[2][b][i] + acc[3][b][i];
             if constexpr (Nv)
                 v *= a.a[Up ? slot / 8 : slot] * w.a[tile.x] / (1536.f * w.denominator[0]);
-            v     = float(__float2bfloat16_rn(v));
             int n = blockIdx.x * 64 + m + (i / 2) * 8;
+            if constexpr (Adapt) {
+                int r = c.adapter.rank;
+                v = corrected<0>(v, Up ? c.adapter.up : c.adapter.down, c.adapter.slots[slot / 8],
+                                 tile.x, n, c.low + slot * r, r);
+            }
+            v = float(__float2bfloat16_rn(v));
             if constexpr (Up) {
                 unsigned mask = __activemask();
                 float u       = __shfl_xor_sync(mask, v, 4);
