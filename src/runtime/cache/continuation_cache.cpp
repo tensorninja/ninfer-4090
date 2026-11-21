@@ -139,7 +139,7 @@ void emit_serialized(const ContinuationImage& image, Sink&& sink) {
 
 class Reader {
 public:
-    explicit Reader(const Bytes& bytes) : bytes_(bytes) {}
+    explicit Reader(std::span<const std::uint8_t> bytes) : bytes_(bytes) {}
 
     std::uint8_t byte() {
         need(1);
@@ -190,7 +190,7 @@ private:
         if (n > bytes_.size() - at_) throw std::runtime_error("truncated data");
     }
 
-    const Bytes& bytes_;
+    std::span<const std::uint8_t> bytes_;
     std::size_t at_ = 0;
 };
 
@@ -241,7 +241,7 @@ ContentId hash_serialized(const ContinuationImage& image) {
     return {std::move(hex)};
 }
 
-ContinuationImage deserialize(const Bytes& bytes) {
+ContinuationImage deserialize(std::span<const std::uint8_t> bytes) {
     Reader r(bytes);
     r.magic(kImageMagic);
     ContinuationImage image;
@@ -634,6 +634,12 @@ bool ContentId::valid() const {
 
 ContentId content_id(const ContinuationImage& image) {
     return hash_serialized(image);
+}
+
+Bytes encode_continuation_image(const ContinuationImage& image) { return serialize(image); }
+
+ContinuationImage decode_continuation_image(std::span<const std::uint8_t> bytes) {
+    return deserialize(bytes);
 }
 
 std::size_t continuation_image_bytes(const ContinuationImage& image) {

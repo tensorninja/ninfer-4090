@@ -1,6 +1,9 @@
 // Inkling 2 Mini through the public Engine on the real artifact: a chat request thinks, answers
-// and stops on the model's stop token; and a row's greedy tokens do not depend on whether it
-// decodes alone or in a batch (call invariance across the per-batch CUDA Graphs).
+// and stops on the model's stop token; a row's greedy tokens do not depend on whether it decodes
+// alone or in a batch (call invariance across the per-batch CUDA Graphs); and a continuation
+// survives every state transaction exactly: a retained lane continues at its frontier or rewinds
+// to its turn checkpoint, and a slot snapshot or an L2 image of that lane restores the very same
+// state, so the next turn's greedy tokens are identical.
 //
 // Needs NINFER_INKLING2_MINI_WEIGHTS and about 20 GB of free device memory; skips otherwise.
 
@@ -29,11 +32,11 @@ void expect(bool condition, const std::string& message) {
     }
 }
 
-ninfer::RequestOptions greedy(std::uint32_t outputs, bool model_stops) {
+ninfer::RequestOptions greedy(std::uint32_t outputs, bool model_stops, bool reuse = false) {
     ninfer::RequestOptions options;
     options.execution.requested_output_tokens = outputs;
     options.execution.sampling.temperature    = 0.0F;
-    options.execution.allow_prefix_reuse      = false;
+    options.execution.allow_prefix_reuse      = reuse;
     options.stop.include_model_defaults       = model_stops;
     return options;
 }
@@ -83,6 +86,120 @@ void batch_invariant(ninfer::Engine& engine) {
     }
 }
 
+ninfer::ChatMessage text_message(std::string role, std::string text, std::string reasoning = {}) {
+    ninfer::ChatMessage message;
+    message.role              = std::move(role);
+    message.reasoning_content = std::move(reasoning);
+    message.parts.push_back(ninfer::MessagePart{.text = std::move(text)});
+    return message;
+}
+
+ninfer::PromptInput conversation(std::vector<ninfer::ChatMessage> messages) {
+    ninfer::PromptInput input;
+    input.messages = std::move(messages);
+    return input;
+}
+
+void expect_same_turn(const ninfer::GenerationResult& restored,
+                      const ninfer::GenerationResult& resident, const std::string& label) {
+    expect(restored.prefix_reuse_path == resident.prefix_reuse_path &&
+               restored.reused_prompt_tokens == resident.reused_prompt_tokens,
+           label + " continued from a different depth");
+    expect(restored.generated_token_ids == resident.generated_token_ids,
+           label + " generated different tokens than the resident lane");
+}
+
+void erase_all(ninfer::Engine& engine, std::uint32_t lanes) {
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) { (void)engine.erase_slot(lane); }
+}
+
+// Raw tokens: the next prompt repeats the whole ledger, so the lane appends at its frontier.
+void append_at_frontier(ninfer::Engine& engine, const std::filesystem::path& scratch) {
+    constexpr std::uint32_t kOutputs = 16;
+    const ninfer::GenerationResult first =
+        engine.generate(engine.prepare_tokens(kPrompt, true), greedy(kOutputs, false, true));
+    expect(first.generated_token_ids.size() == kOutputs && first.slot >= 0,
+           "append: first turn did not retain its lane");
+    const auto lane     = static_cast<std::uint32_t>(first.slot);
+    const auto snapshot = (scratch / "append.slot").string();
+    const auto saved    = engine.save_slot(lane, snapshot);
+    const auto frontier = static_cast<std::uint32_t>(kPrompt.size() + kOutputs - 1);
+    expect(saved.tokens == frontier + 1, "append: snapshot depth is not the ledger");
+
+    std::vector<ninfer::TokenId> next = kPrompt;
+    next.insert(next.end(), first.generated_token_ids.begin(), first.generated_token_ids.end());
+    next.insert(next.end(), kPrompt.begin() + 10, kPrompt.end());
+    const ninfer::GenerationResult resident =
+        engine.generate(engine.prepare_tokens(next, true), greedy(kOutputs, false, true));
+    std::cout << "append: reused " << resident.reused_prompt_tokens << " of "
+              << resident.prompt.prompt_tokens << '\n';
+    expect(resident.prefix_reuse_path == ninfer::PrefixReusePath::AppendAtFrontier &&
+               resident.reused_prompt_tokens == frontier,
+           "append: the retained lane was not continued at its frontier");
+
+    (void)engine.restore_slot(lane, snapshot);
+    const ninfer::GenerationResult restored =
+        engine.generate(engine.prepare_tokens(next, true), greedy(kOutputs, false, true));
+    expect_same_turn(restored, resident, "append: slot restore");
+    erase_all(engine, 2);
+}
+
+// Chat: echoing the turn continues the lane; dropping its reasoning re-renders the turn, so the
+// lane rewinds to its checkpoint at the first prompt's end. Both survive a slot snapshot, and the
+// checkpoint image published with the first turn restores the rewind from L2.
+void turn_checkpoint(ninfer::Engine& engine, const std::filesystem::path& scratch) {
+    const std::string question           = "What is the capital of France?";
+    const ninfer::GenerationResult first = engine.generate(
+        engine.prepare(conversation({text_message("user", question)})), greedy(512, true, true));
+    expect(first.finish_reason == ninfer::FinishReason::StopToken && first.slot >= 0,
+           "chat: first turn did not finish and retain its lane");
+    const auto lane     = static_cast<std::uint32_t>(first.slot);
+    const auto snapshot = (scratch / "chat.slot").string();
+    (void)engine.save_slot(lane, snapshot);
+    const std::uint32_t prompt_end = first.prompt.prompt_tokens;
+
+    const auto turn = [&](bool echo_reasoning) {
+        return conversation({text_message("user", question),
+                             text_message("assistant", first.content,
+                                          echo_reasoning ? first.reasoning : std::string()),
+                             text_message("user", "And of Germany? Answer in one word.")});
+    };
+    const ninfer::GenerationResult echoed =
+        engine.generate(engine.prepare(turn(true)), greedy(512, true, true));
+    std::cout << "chat echo: path " << static_cast<int>(echoed.prefix_reuse_path) << ", reused "
+              << echoed.reused_prompt_tokens << " of " << echoed.prompt.prompt_tokens
+              << ", content '" << echoed.content << "'\n";
+    expect(echoed.prefix_reuse_path != ninfer::PrefixReusePath::FullReset &&
+               echoed.reused_prompt_tokens >= prompt_end,
+           "chat echo: the retained lane was not continued");
+    expect(echoed.content.find("Berlin") != std::string::npos, "chat echo did not answer Berlin");
+    (void)engine.restore_slot(lane, snapshot);
+    expect_same_turn(engine.generate(engine.prepare(turn(true)), greedy(512, true, true)), echoed,
+                     "chat echo: slot restore");
+
+    (void)engine.restore_slot(lane, snapshot);
+    const ninfer::GenerationResult rewound =
+        engine.generate(engine.prepare(turn(false)), greedy(512, true, true));
+    std::cout << "chat rewind: path " << static_cast<int>(rewound.prefix_reuse_path) << ", reused "
+              << rewound.reused_prompt_tokens << ", content '" << rewound.content << "'\n";
+    expect(rewound.prefix_reuse_path == ninfer::PrefixReusePath::RestoreTurnCheckpoint &&
+               rewound.reused_prompt_tokens == prompt_end,
+           "chat rewind: the lane did not rewind to its turn checkpoint");
+    expect(rewound.content.find("Berlin") != std::string::npos,
+           "chat rewind did not answer Berlin");
+    (void)engine.restore_slot(lane, snapshot);
+    expect_same_turn(engine.generate(engine.prepare(turn(false)), greedy(512, true, true)), rewound,
+                     "chat rewind: slot restore");
+
+    erase_all(engine, 2);
+    const ninfer::GenerationResult cached =
+        engine.generate(engine.prepare(turn(false)), greedy(512, true, true));
+    expect(cached.continuation.source == ninfer::ContinuationSource::L2,
+           "chat rewind: the published checkpoint image was not restored from L2");
+    expect_same_turn(cached, rewound, "chat rewind: L2 restore");
+    erase_all(engine, 2);
+}
+
 } // namespace
 
 int main() {
@@ -99,13 +216,20 @@ int main() {
         options.max_concurrency          = 2;
         options.prefill_chunk            = 1024;
         options.kv_cache                 = ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
-        options.continuation_cache.tiers = ninfer::ContinuationCacheTiers::Off;
-        options.use_cuda_graph           = true;
+        options.continuation_cache.tiers = ninfer::ContinuationCacheTiers::L1L2;
+        options.continuation_cache.l2_capacity_mib = 2048;
+        options.use_cuda_graph                     = true;
         ninfer::Engine engine(options);
         expect(engine.load_summary().target == "inkling2_mini", "wrong target");
 
         chat_answers_and_stops(engine);
         batch_invariant(engine);
+        const std::filesystem::path scratch =
+            std::filesystem::temp_directory_path() / "ninfer_inkling2_engine_real";
+        std::filesystem::create_directories(scratch);
+        append_at_frontier(engine, scratch);
+        turn_checkpoint(engine, scratch);
+        std::filesystem::remove_all(scratch);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

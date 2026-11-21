@@ -33,6 +33,7 @@ struct Options {
     ninfer::KvCacheStorage kv = ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
     bool graph                = true;
     bool greedy               = false;
+    bool prefix_reuse         = false;
 };
 
 ninfer::KvCacheStorage parse_kv(const std::string& name) {
@@ -68,12 +69,14 @@ Options parse(int argc, char** argv) {
             options.graph = false;
         } else if (arg == "--greedy") {
             options.greedy = true;
+        } else if (arg == "--prefix-reuse") {
+            options.prefix_reuse = true;
         } else {
             throw std::invalid_argument(
                 "usage: " + std::string(argv[0]) +
                 " --weights <inkling2_mini.ninfer> [-b B] [-p prompt_tokens] [-n gen_tokens]"
                 " [--prefill-chunk N] [--kv-dtype bf16|int8|rk8v4|rk4v4|rk2v4-e8]"
-                " [--no-cuda-graph] [--greedy]");
+                " [--no-cuda-graph] [--greedy] [--prefix-reuse]");
         }
     }
     if (options.weights.empty() || options.batch == 0 || options.gen < 2) {
@@ -159,7 +162,9 @@ int main(int argc, char** argv) {
         engine_options.kv_cache                 = options.kv;
         engine_options.use_cuda_graph           = options.graph;
         engine_options.repetition_guard.enabled = false;
-        engine_options.continuation_cache.tiers = ninfer::ContinuationCacheTiers::Off;
+        engine_options.continuation_cache.tiers = options.prefix_reuse
+                                                      ? ninfer::ContinuationCacheTiers::L1
+                                                      : ninfer::ContinuationCacheTiers::Off;
         engine_options.max_pending_requests     = std::max(16U, options.batch);
         ninfer::Engine engine(engine_options);
 
@@ -173,7 +178,7 @@ int main(int argc, char** argv) {
             prompt_tokens.push_back(prompt.summary().prompt_tokens);
             ninfer::RequestOptions request;
             request.execution.requested_output_tokens = options.gen;
-            request.execution.allow_prefix_reuse      = false;
+            request.execution.allow_prefix_reuse      = options.prefix_reuse;
             request.stop.include_model_defaults       = false;
             if (options.greedy) { request.execution.sampling.temperature = 0.0F; }
             handles.push_back(engine.submit(std::move(prompt), std::move(request),
@@ -209,8 +214,8 @@ int main(int argc, char** argv) {
         for (std::size_t row = 0; row < prompt_tokens.size(); ++row) {
             std::printf("%s%u", row == 0 ? "" : ",", prompt_tokens[row]);
         }
-        std::printf(" gen=%u graph=%d greedy=%d\n", options.gen, options.graph ? 1 : 0,
-                    options.greedy ? 1 : 0);
+        std::printf(" gen=%u graph=%d greedy=%d prefix_reuse=%d\n", options.gen,
+                    options.graph ? 1 : 0, options.greedy ? 1 : 0, options.prefix_reuse ? 1 : 0);
         std::printf("steady window %.3f s, %zu tokens: aggregate %.2f tok/s, per request %.2f "
                     "tok/s (%.3f ms/round)\n",
                     window, tokens, tokens / window, tokens / window / options.batch,

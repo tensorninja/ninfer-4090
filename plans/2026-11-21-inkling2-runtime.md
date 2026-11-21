@@ -85,22 +85,42 @@ lane state: each core pass reads the previous pass's blocks of the same token.
 
 ## Prefix checkpoints and continuation images
 
-An image at frontier `F` holds:
+Implemented in `impl/runtime/continuation_image.h` (codec, format version 1) and the retention
+section of `impl/runtime/program.h`. An image at frontier `F` holds three segments:
 
-- the global-KV pages `[0,F)` for 8 visits, in logical page order with zeroed tails;
-- each ring's rows for positions `[max(0,F-1024),F)`, in absolute-position order, independent of
-  the physical slot;
-- the committed conv state of each of the 48 visits × 4 streams;
-- a DSpark segment when the drafter is enabled.
+- `main.lane`: per sliding visit, the K then V BF16 rows of absolute positions `[F-n,F)` with
+  `n = min(F, sliding_window)`, independent of the physical ring slot; then the committed conv
+  slot of each visit's 4 streams (`lane_state_bytes(F)`);
+- `main.global_kv.kv` (descriptor) and one `main.global_kv.pNNN` segment per PageMajor plane, so
+  content-addressed chunking shares the page prefix across images;
+- an optional `checkpoint.lane`. A DSpark segment arrives with the drafter.
 
-The compatibility key is the family tag, the identity, the artifact fingerprint, the KV codec,
-the ring capacity and the DSpark flag. The rings are not rewindable past 8 tokens, so a boundary
-or turn checkpoint copies ring and conv state (162 MiB logical) to pinned host staging
-asynchronously at the boundary chunk's end. The KV pages below the frontier stay resident in the
-lane. This is Qwen's `HostTurnCheckpoint` with ring images in place of GDN state. There is no
-per-lane device checkpoint slot: 180 MiB per lane would cost about 20k tokens of rk4v4 KV per
-lane. A restore imports the pages and ring rows and installs the conv states into the committed
-slot.
+The compatibility key is the model and weights identity, the artifact fingerprint, the KV codec,
+page tokens, the sliding window, ring rows, sliding/global visit counts, KV heads, head dim, conv
+bytes, the token domain and the DSpark flag.
+
+The rings cannot rewind, so a resident lane has exactly two reusable depths. `AppendAtFrontier`
+applies when the prompt continues the ledger at `execution_frontier`. `RestoreTurnCheckpoint`
+applies at the turn checkpoint. Anything else is a `FullReset`. The turn checkpoint is taken at
+the prompt end of a reusable request: the last prefill chunk ends with an asynchronous copy of the
+lane state on `checkpoint_stream` into a per-lane pinned buffer, conv slots first, then the ring
+rows. Decode waits on the conv event before its first step, and on the ring event only once
+`execution_frontier >= checkpoint.frontier + (ring_rows - sliding_window)`, the first step that
+overwrites a checkpointed ring row. The KV pages below the frontier stay resident. This is Qwen's
+`HostTurnCheckpoint` with ring images in place of GDN state. There is no per-lane device
+checkpoint slot: 180 MiB per lane would cost about 20k tokens of rk4v4 KV per lane. A restore
+trims the pages to the checkpoint, copies the ring rows and conv slots back, and installs the conv
+state into the committed slot. On the decode bench (RTX 4090, rk4v4, 4k prompt, 256 tokens) the
+checkpoint costs nothing measurable: B=1 8.63 ms/token without and 8.60 with prefix reuse, B=3
+12.28 and 12.29 ms/round.
+
+Boundary aliases are `@stable/inkling2/v1/<sha256>` over the compatibility key and the prompt
+prefix. The publish boundary is the end of the reasoning-effort block (`PromptBoundary::publish`),
+the prompt end publishes and rewrites the frontier, and the last 8 message boundaries are
+lookup-only. Prefill chunks end at capture frontiers, where `build_image` exports a prefix-only
+image. A finished reusable request leaves its lane retained, pages trimmed to
+`execution_frontier`; the ledger also holds the sampled but unexecuted last token. A slot snapshot
+is the `ninfer/inkling2/session-snapshot` header, the binding and the encoded continuation image.
 
 ## Executor, registry and build composition
 
