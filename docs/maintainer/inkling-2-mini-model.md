@@ -448,6 +448,46 @@ The embedding is `x0 = bf16(rms(embed.weight[id]) * embed_norm.weight)`
 (`V:nvidia/model.py:262-264,303-304`, `T:1240-1246`). Vision embeddings replace the
 placeholder rows after this norm and are not normalized again (`V:nvidia/model.py:723-735`).
 
+### 9.1 LoRA and decision readout
+
+For a targeted site `s`, write `Δ_s(v) = B_s @ (A_s @ v)` with `α/r` already in `B_s`.
+An absent site contributes zero. Factors belong to a stored layer, so core layers 6 through 17
+use the same factors on each of their three visits. In section 5, add the following deltas to
+the input projection outputs before short convolution, clipping or cache writes:
+
+```text
+(q, r, gate, sink) += (Δ_wq_du(xq), Δ_wr_du(xq), Δ_gate_attn(xq), Δ_attn_sink_proj(xq))
+k_lin += Δ_wk_dv(xk)
+v_lin += Δ_wv_dv(xv)
+```
+
+For `wo_ud`, add `Δ_wo_ud(bf16(out))` to the output projection before `static_conv_attn`.
+For each selected expert `e`, index both factors by `e` and use section 8.2 with these updates:
+
+```text
+gu  = bf16((W13_e @ Q(x)) + Δ_w13,e(x))     # FP32 sum, even rows gate, odd rows up
+a   = bf16(SiTU(gu[0::2], gu[1::2]) * gamma)
+y_e = bf16((W2_e @ Q(a)) + Δ_w2,e(a))       # FP32 sum before expert reduction
+```
+
+`SiTU(g,u) = softcap_4(g) * sigmoid(g) * softcap_25(u)`. Only the base products read
+quantized activations. Both deltas read the BF16 rows before quantization.
+
+A decision prefills the state once. For a state of `F` tokens, branch token `j` has position
+`F+j` starting at `j=0`; it sees the state and its own causal prefix, never another question.
+The head reads section 9's BF16 `hidden` at `decide` and each `option_close`, before unembedding:
+
+```text
+q   = Wq @ hidden[decide] + bq                # Wq, Wk: [256,2304]
+k_i = Wk @ hidden[option_close_i] + bk
+z_i = dot(k_i, q) / (sqrt(256) * T)          # calibrated temperature T
+p_i = softmax(z)[i]                           # options of this question only
+```
+
+Decisions use native A4/A8 expert activations, with no A16 path, unembed, sampling or DSpark.
+The [adapter contract](inkling-2-mini-lora-adapters.md) specifies the files, token layout and
+decision qualification criterion.
+
 ## 10. Prefill and decode
 
 Prefill and decode run the same visit loop over a span of `T` new tokens. Position `pos` is the
@@ -605,7 +645,7 @@ realizes these rules with no recomputation after a rejection:
   that position. Expert projection uses the per-slot route through 24 tokens per call and the
   grouped route above that. Both routes accumulate in the same order.
 
-DSpark is an Engine-level mode. Every request speculates with the startup `K`, at every batch
+DSpark is an Engine-level mode. Every generation request speculates with the startup `K`, at every batch
 size.
 
 ## 13. Vision

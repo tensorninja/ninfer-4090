@@ -125,19 +125,24 @@ numerics on `sm_89` INT8 and FP16 tensor-core MMA: W4A4 NVFP4 experts in layers 
 MXFP8 experts in layers 20-23, with the A4 activation recipe pinned to vLLM PR 69028 at
 `fc144315`. Its global-visit KV is qualified and measured with BF16 and `rk4v4`. Its context limit
 is 262,144 positions, set by the relative-attention Op's visible-key envelope, although the
-checkpoint advertises 1,048,576. LoRA adapters, decisions, MTP, and DFlash are outside its product.
+checkpoint advertises 1,048,576. Inkling LoRA uses the pinned vLLM attention sites `wq_du`, `wr_du`,
+`gate_attn`, `attn_sink_proj`, `wk_dv`, `wv_dv` and `wo_ud`, plus routed per-expert `w13` and `w2`.
+On NVFP4 and MXFP8 experts, `w13` reads the BF16 input before quantization and adds its delta to
+FP32 gate/up before softcapped SwiGLU. `w2` reads BF16 SiTU·γ before re-quantization and adds its
+delta to the FP32 down output.
+`inkling-2-mini-decision-1` is the Inkling decision adapter. MTP and DFlash remain out of scope for Inkling.
 
-The 27B target additionally serves externally trained LoRA adapters, discovered at startup from a
-`--lora-dir` directory and selected per request by name. The pool is unbounded and costs no device
-memory; a startup-fixed `--lora-slots` device slabs are resident and are LRU-swapped at admission.
-Adapters are normalized to the union of the pool's sites at its highest rank. Adapter training,
+Inkling 2 Mini and Qwen3.8-27B discover externally trained LoRA adapters at startup in `--lora-dir`.
+Requests select an adapter by name. The pool is unbounded and costs no device memory of its own.
+`--lora-slots` fixes the number of device slabs. Each covers the union of the pool's sites at its
+highest rank; admission swaps the least recently used unpinned occupant when needed. Adapter training,
 target profiles, corpora and training reports belong to the separate training pipeline.
 Merging into base weights, rescanning the directory after startup, and adapters for
 `qwen3.6-35b-a3b` are outside the current product.
 
-The 27B target also answers decisions through OpenAI's `POST /v1/decisions` wire
-contract and TypeSafe's System One API with kev's semantics. OpenAI accepts ordered text and inline
-image inputs when Vision is enabled at startup; TypeSafe retains its text-rendered state contract.
+Both targets answer decisions through OpenAI's `POST /v1/decisions` and TypeSafe's System One API
+with kev's semantics. OpenAI accepts text and, with Vision enabled at startup, inline images in
+input order. TypeSafe retains its text-rendered state contract.
 A decision adapter is a LoRA adapter
 plus a pointer head (converted with `--decision-head`); it lives in the same pool and slots as
 generative adapters and is selected per request by its actual pool name on both surfaces, in the
@@ -146,15 +151,17 @@ OpenAI model discovery advertises decision-only endpoints and startup-resolved i
 still rejects decision adapters. `jev-latest` is a TypeSafe-only alias, and there is no
 `gpt-6-luna` alias. OpenAI compatibility does not promise Luna outputs, image preprocessing,
 confidence calibration, or refusal policy: there is no trained refusal detector or fabricated refusal.
-Image detail uses explicit Qwen profiles: low-area resize, native high/auto resize, and original
+Inkling accepts and ignores `detail`: images keep their native resolution with padding to multiples
+of 40 pixels. Qwen uses explicit detail profiles: low-area resize, native high/auto resize, and original
 pixels with trailing replicated-edge padding. Capacity limits reject rather than silently downgrade
 an image. Image execution support does not qualify a text-trained adapter's image-task accuracy.
 OpenAI rejects state truncation and reports prefill-only usage; TypeSafe retains its existing
 truncation, rounding, usage and errors. `docs/serving.md` owns the exact wire contracts.
 A decision is a prefill-only request (the state, then one branch per question, each continuing the
 state alone) whose readouts feed the pointer head; it never samples, decodes or drafts. Vision is
-computed only for uncached state images, not once per question. Text decisions
-are qualified to kev's per-question serving tolerance on BF16 KV; the other codecs serve them with
+computed only for uncached state images, not once per question. Inkling decision qualification
+compares native A4/A8 probabilities against the Inkling FP32 reference on BF16 and `rk4v4` KV.
+Qwen text decisions are qualified to kev's per-question serving tolerance on BF16 KV; other codecs serve them with
 the measured deviation `docs/serving.md` publishes, and nothing enforces a codec. Decision
 training, its corpus and the engine-agnostic System One probe belong to the training pipeline; kev's
 `/permute` and `/separate` endpoints and decisions on `qwen3.6-35b-a3b` are outside the product.
@@ -186,10 +193,10 @@ prepared prompt carries no exact-target tag.
 
 The Inkling 2 Mini package is the one compile-time Variant of the identity-free Inkling2 family
 runtime, split the same way: the family owns the frontend, media preprocessing, the 48-visit
-schedule, `SequencePlan`/`RequestPlan`/`Program<Variant>`, the Text, Vision and DSpark schedules,
+schedule, `SequencePlan`/`RequestPlan`/`Program<Variant>`, the Text, Vision, DSpark and decision schedules,
 lane state transactions, the continuation image, workspace composition, and CUDA Graph
 capture/replay; the package owns its identity, binder, dimensions, model view, and three leaf
-families. The two families share no type or mutable state; code both need lives in `src/core` or
+families. Neither family depends on the other's types or mutable state; code both need lives in `src/core` or
 `src/runtime`. The executor reads family types from each Package's aliases and compiles its
 decision and LoRA paths only for packages that declare `supports_decisions` or `supports_lora`.
 
@@ -242,8 +249,10 @@ routing map, not a mandatory reading list:
   binding;
 - `docs/maintainer/inkling-2-mini-model.md`: Inkling 2 Mini mathematics, dimensions, state,
   DSpark and Vision semantics, the family runtime's realization, and Program qualification;
-- `tools/reference/inkling2_mini`: the independent FP32 Inkling numerics oracle, including its
-  DSpark and Vision modules;
+- `docs/maintainer/inkling-2-mini-lora-adapters.md`: Inkling adapter format and sites, decision
+  layout and qualification, and the training hand-off;
+- `tools/reference/inkling2_mini`: the independent FP32 Inkling numerics oracle for Text, DSpark,
+  Vision and decisions;
 - `docs/maintainer/op-development.md`: Op admission, contracts, implementation ownership,
   qualification, and performance evidence rules;
 - `docs/maintainer/linear-benchmark.md` and `replayssm-gdn.md`: registered linear suites, the
@@ -278,20 +287,22 @@ them, but must update the corresponding active authorities and affected implemen
 - `src/ops` owns every semantically closed Op implementation, including fused, fixed-shape, and
   device-specialized paths. Op ownership follows the mathematical or state-transition contract,
   not its first model caller or demonstrated cross-target reuse. The Inkling Ops (relative
-  attention, short convolutions, block attention residuals, loop message blend, block-scaled
-  experts with their activation codecs, embedding RMSNorm, softcap, the DSpark tap mix and
-  Markov-head readout, and the Vision spatial-grid Ops) live there like every other Op.
+  attention and short convolutions including their segmented forms, block attention residuals,
+  loop message blend, block-scaled experts with their activation codecs, embedding RMSNorm,
+  softcap, the DSpark tap mix and Markov-head readout, and the Vision spatial-grid Ops) live there
+  like every other Op.
 - `src/targets/qwen3_8` owns only the Qwen3.8-family invariants shared by the 27B and 35B-A3B
   targets: tokenizer/template and output semantics, media preprocessing and MRoPE prompt
   construction, owning prepared-prompt/output-session types, semantic weight-view schemas, passive
-  Vision definitions, the System One decision layout, and the fixed
+  Vision definitions, Qwen decision delimiters and state, and the fixed
   planning/Program/Text/Vision/speculative/decision/state/workspace/CUDA-Graph algorithms. It has
   no target identity, registry entry, artifact binder, target leaf implementation, or storage for a
   live Program instance.
 - `src/targets/inkling2` owns the identity-free Inkling2 family: tokenizer, template and output
-  semantics; image preprocessing and placeholder expansion; the 48-visit schedule; the runtime
-  Program with its Text, Vision and DSpark schedules, lane state, workspace and CUDA Graphs; and
-  the continuation image codec. Like `qwen3_8`, it has no identity, binder, or leaf implementation.
+  semantics; image preprocessing and placeholder expansion; Inkling decision delimiters; the
+  48-visit schedule; the Program with its Text, Vision, DSpark and decision schedules, lane state,
+  workspace and CUDA Graphs; and the continuation image codec. Like `qwen3_8`, it has no identity,
+  binder, or leaf implementation.
 - `src/targets/<package>` owns its registered checkpoint identities, storage profiles, binder,
   `LoadedModel`, configuration, populated family model-view values and private leaf payloads,
   diagnostics, graph frontier values, and exactly three execution-leaf families. The Qwen packages'
@@ -303,6 +314,13 @@ them, but must update the corresponding active authorities and affected implemen
   implemented under `src/ops`.
 - `src/runtime` owns common contracts, generated-token transaction/publication policy, and the
   public Engine PIMPL. It does not own model mathematics or target state.
+- `src/runtime/lora` owns pool discovery and naming, identity and rank checks, fingerprints,
+  slab layout and staging, decision head metadata, and LRU residency with lane pinning.
+  The package owns the site table and persistent bank. The family Program supplies lane state;
+  the executor decides when to ask for residency.
+- `src/runtime/decision` owns the common prompt and outcome, kev limits and escaping, branch
+  layout, pass packing and readout indices. Delimiters, state prefill and continuation keys
+  belong to the model family.
 - `src/runtime/cache` owns the target-independent continuation tiers: L2 host images, session and
   stable-prefix aliases, bounded session history, L3 content-addressed persistence, and lazy
   descriptor resolution. Candidate selection, retained-lane (L1) policy, publication workers, and
@@ -319,11 +337,10 @@ them, but must update the corresponding active authorities and affected implemen
   answers and usage; `src/product/decision` owns the shared probability calculations. Serving
   owns protocol-specific admission and errors; both decision surfaces use the same public Engine
   route, adapter pool, bounded FIFO, slots and continuation cache.
-- `tools/convert/qwen3_8_27b` owns LoRA adapter conversion, including a decision adapter's pointer
-  head; `src/ops/lora` owns the low-rank correction Op and `src/ops/pointer_head` the decision
-  readout Op; the adapter pool and its device slots are package-owned persistent state, and serving
-  owns the model-name route table. Slot residency policy belongs to the family Program; the
-  executor decides only when to ask for it.
+- `tools/convert/qwen3_8_27b` and `tools/convert/inkling2_mini` each own their package's LoRA
+  conversion, including the decision head. `src/ops/lora` owns the linear and routed expert
+  low-rank corrections; `src/ops/pointer_head` owns the decision readout. Serving owns the
+  model-name route table.
 - `src/serve` owns protocol translation and transport. CLI, server, and benchmark call only the
   public Engine for inference.
 - `tools/convert/<target>`, `tools/reference/<target>`, and `tools/parity/<target>` remain
@@ -377,15 +394,15 @@ boundary, not a free implementation choice. Group-64 symmetric INT8 activation q
 reachable only through `LinearPolicy::AllowA8` and is checked against the same independent oracle
 as its A16 peer under its own A8 criterion, never a widened A16 one; `A16Only` catalogs stay
 bit-identical. Two invariants constrain any such profile. It must be admitted from an explicit
-phase — the current A8 catalogs are admitted from `TextPhase::Prefill` only, so committed decode
+phase — the Qwen A8 catalogs are admitted from `TextPhase::Prefill` only, so committed decode
 and speculative-verify numerics are unchanged and CUDA Graph capture is unaffected. And it must be
 registered as one route over the whole token domain, so a token's output never depends on the
 width of the call or the column it occupied; that call invariance is what lets prefix reuse and
 continuation restore replay a cached prefix, and a token-count threshold that broke it would not be
-admissible even if it were faster. Every unit of a System One decision, state chunk and branch pass
-alike, runs in `TextPhase::Decision`, which admits no A8 route: decision probabilities are held to
+admissible even if it were faster. Every Qwen decision state chunk and branch pass runs in
+`TextPhase::Decision`, which admits only A16: decision probabilities are held to
 kev's serving tolerance against the BF16 evaluation path, and group-64 activation quantization
-alone exceeds it.
+alone exceeds it. Inkling keeps native A4/A8 experts for state and branches; it has no A16 expert path.
 
 Prefix reuse and continuation restore reproduce the input semantics of full prefill, not its
 arithmetic. They decompose a prompt into different prefill calls, so Qwen's FP32 GDN recurrence
