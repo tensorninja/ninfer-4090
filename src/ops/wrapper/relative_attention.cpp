@@ -24,18 +24,11 @@ void domain(int w, int b) {
           "unsupported width or batch size");
 }
 
-RelativeParams params(const RelativeAttentionBatch& batch, const RelativeAttentionCache& cache) {
-    const int w = batch.positions.ne[0], b = batch.positions.ne[1];
-    domain(w, b);
-    shape(batch.positions, DType::I32, w, b);
-    shape(batch.selectors, DType::I32, b);
-    if (batch.valid.data) shape(batch.valid, DType::I32, b);
+// Storage of `b` lanes of `cache` for a call of width `w`.
+RelativeParams cache_params(const RelativeAttentionCache& cache, int w, int b) {
     RelativeParams p{};
-    p.pos    = static_cast<const int*>(batch.positions.data);
-    p.select = static_cast<const int*>(batch.selectors.data);
-    p.valid  = static_cast<const int*>(batch.valid.data);
-    p.width  = w;
-    p.batch  = b;
+    p.width = w;
+    p.batch = b;
     if (auto* s = std::get_if<RelativeSlidingCache>(&cache)) {
         auto& c = s->ring;
         check(c.capacity == 1032 && c.padded_capacity >= 1032 && c.padded_capacity <= INT32_MAX &&
@@ -88,6 +81,19 @@ RelativeParams params(const RelativeAttentionBatch& batch, const RelativeAttenti
                   : c.packed_v ? RelativeCodec::R8
                                : RelativeCodec::I8;
     }
+    return p;
+}
+
+RelativeParams params(const RelativeAttentionBatch& batch, const RelativeAttentionCache& cache) {
+    const int w = batch.positions.ne[0], b = batch.positions.ne[1];
+    domain(w, b);
+    shape(batch.positions, DType::I32, w, b);
+    shape(batch.selectors, DType::I32, b);
+    if (batch.valid.data) shape(batch.valid, DType::I32, b);
+    RelativeParams p = cache_params(cache, w, b);
+    p.pos            = static_cast<const int*>(batch.positions.data);
+    p.select         = static_cast<const int*>(batch.selectors.data);
+    p.valid          = static_cast<const int*>(batch.valid.data);
     return p;
 }
 
@@ -144,5 +150,120 @@ void relative_attention(const Tensor& q, const Tensor& r, const Tensor& proj, co
             .alloc_bytes(relative_attention_workspace_bytes(sliding, visible, p.width, p.batch))
             .data);
     detail::relative_attention_launch(q, r, proj, sinks, gate, p, a, scratch, out, stream);
+}
+
+namespace {
+// Partials per row: a ring window spans at most 33 splits plus the frontier cut; a global row at
+// most every element up to its position.
+int segmented_slots(bool sliding, int frontier, int columns) {
+    return sliding ? 34 : detail::relative_split(frontier + columns - 1, false) + 2;
+}
+
+size_t segmented_column_bytes(int slots) { return size_t(24) * 130 * sizeof(float) * slots; }
+
+// Columns per launch: whole 20-column groups within 64 MiB of partials, at least one group.
+int segmented_chunk(int slots) {
+    return std::max(20, int((size_t(64) << 20) / (segmented_column_bytes(slots) * 20)) * 20);
+}
+
+detail::RelativeSegmentedParams segmented_params(const RelativeSegmentedPass& pass,
+                                                 const RelativeSegmentedState& state,
+                                                 const RelativeSegmentedKV& own, int n) {
+    const int s = pass.segments.ne[1];
+    check(n >= 1 && s >= 1 && s <= n, "invalid pass width or segment count");
+    shape(pass.segments, DType::I32, 2, s);
+    shape(pass.selector, DType::I32, 1);
+    check(pass.frontier >= 1 && int64_t(pass.frontier) + n <= kRelativeAttentionMaxContext,
+          "invalid frontier");
+    const int pages = (n + 63) / 64;
+    RelativeAttentionCache cache;
+    if (auto* ring = std::get_if<CyclicKVCacheLayerView>(&state))
+        cache = RelativeSlidingCache{*ring, Tensor(), Tensor()};
+    else
+        cache = std::get<PagedKVBatchLayerView>(state);
+    detail::RelativeSegmentedParams p{};
+    p.state         = cache_params(cache, 1, 1);
+    p.state.select  = static_cast<const int*>(pass.selector.data);
+    p.own           = p.state;
+    p.own.k         = own.k.data;
+    p.own.v         = own.v.data;
+    p.own.ks        = own.k_scale.data;
+    p.own.vs        = own.v_scale.data;
+    const bool ring = p.state.codec == RelativeCodec::Ring;
+    if (ring) {
+        shape(own.k, DType::BF16, 1024, n);
+        shape(own.v, DType::BF16, 1024, n);
+        check(!own.k_scale.data && !own.v_scale.data, "unexpected scale plane");
+    } else {
+        auto& c = std::get<PagedKVBatchLayerView>(state);
+        check(pass.frontier <= int64_t(p.state.stride) * 64, "frontier exceeds page capacity");
+        shape(own.k, c.k_pages.dtype, c.k_pages.ne[0], 64, 8, pages);
+        shape(own.v, c.v_pages.dtype, c.v_pages.ne[0], 64, 8, pages);
+        if (c.dtype != DType::BF16) {
+            shape(own.k_scale, DType::FP16, 2, 64, 8, pages);
+            shape(own.v_scale, DType::FP16, 2, 64, 8, pages);
+        } else
+            check(!own.k_scale.data && !own.v_scale.data, "unexpected scale plane");
+    }
+    p.segments = static_cast<const int*>(pass.segments.data);
+    p.count    = s;
+    p.frontier = pass.frontier;
+    p.columns  = n;
+    p.cut      = detail::relative_split_start(detail::relative_split(pass.frontier, ring), ring) !=
+            pass.frontier;
+    p.slots = segmented_slots(ring, pass.frontier, n);
+    return p;
+}
+} // namespace
+
+void relative_attention_segmented_prologue(Tensor& q, const Tensor& k, const Tensor& v, Tensor& r,
+                                           const Tensor& qs, const Tensor& rs,
+                                           const RelativeSegmentedPass& pass,
+                                           const RelativeSegmentedState& state,
+                                           const RelativeSegmentedKV& own, cudaStream_t stream) {
+    const int n = q.ne[1];
+    auto p      = segmented_params(pass, state, own, n);
+    shape(q, DType::BF16, 3072, n);
+    shape(k, DType::BF16, 1024, n);
+    shape(v, DType::BF16, 1024, n);
+    shape(r, DType::BF16, 384, n);
+    for (auto* s : {&qs, &rs})
+        check(s->dtype == DType::BF16 || s->dtype == DType::FP32, "invalid clip scale dtype");
+    shape(qs, qs.dtype, 128, 24);
+    shape(rs, rs.dtype, 16, 24);
+    detail::relative_segmented_prologue_launch(q, k, v, r, qs, rs, p, stream);
+}
+
+std::size_t relative_attention_segmented_workspace_bytes(bool sliding, int max_frontier,
+                                                         int max_columns) {
+    check(max_columns >= 1 && max_frontier >= 1 &&
+              int64_t(max_frontier) + max_columns <= kRelativeAttentionMaxContext,
+          "invalid segmented envelope");
+    // A smaller frontier may launch more columns per chunk, but never more than one group or
+    // 64 MiB of partials beyond what max_columns columns at the largest frontier need.
+    const size_t column =
+        segmented_column_bytes(segmented_slots(sliding, max_frontier, max_columns));
+    return std::min(column * max_columns, std::max(column * 20, size_t(64) << 20));
+}
+
+void relative_attention_segmented(const Tensor& q, const Tensor& r, const Tensor& proj,
+                                  const Tensor& sinks, const Tensor& gate,
+                                  const RelativeSegmentedPass& pass,
+                                  const RelativeSegmentedState& state,
+                                  const RelativeSegmentedKV& own, WorkspaceArena& workspace,
+                                  Tensor& out, cudaStream_t stream) {
+    const int n = q.ne[1];
+    auto p      = segmented_params(pass, state, own, n);
+    shape(q, DType::BF16, 3072, n);
+    shape(gate, DType::BF16, 3072, n);
+    shape(out, DType::BF16, 3072, n);
+    shape(r, DType::BF16, 384, n);
+    shape(proj, DType::BF16, 1024, 16);
+    shape(sinks, DType::BF16, 24, n);
+    auto scope      = workspace.scope();
+    const int chunk = std::min(n, segmented_chunk(p.slots));
+    auto* scratch =
+        static_cast<float*>(workspace.alloc_bytes(segmented_column_bytes(p.slots) * chunk).data);
+    detail::relative_segmented_launch(q, r, proj, sinks, gate, p, chunk, scratch, out, stream);
 }
 } // namespace ninfer::ops

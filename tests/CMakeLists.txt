@@ -337,6 +337,7 @@ set(ninfer_op_tests
   scatter
   pointer_head
   relative_attention
+  relative_attention_segmented
   position
   block_attention_residual
   short_conv

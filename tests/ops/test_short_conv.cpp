@@ -524,6 +524,134 @@ int run_snapshot(const SnapshotCase& sc, std::uint32_t seed) {
     return failures;
 }
 
+// Segmented forms: every segment from the same read-only window, checked against the oracle per
+// segment and bit-for-bit against the sequence form over each segment alone; the window is
+// unchanged.
+int run_segmented(bool dynamic, std::int32_t C, std::int32_t x_rows, bool epilogue,
+                  const std::vector<std::int32_t>& lengths, std::int32_t streams,
+                  std::uint32_t seed) {
+    std::int32_t N = 0;
+    std::vector<std::int32_t> table;
+    for (const std::int32_t len : lengths) {
+        table.push_back(N);
+        table.push_back(len);
+        N += len;
+    }
+    const std::string label =
+        std::string(dynamic ? "dynamic" : "static") + " segmented C=" + std::to_string(C) +
+        " S=" + std::to_string(lengths.size()) + " N=" + std::to_string(N) +
+        " streams=" + std::to_string(streams) + (epilogue ? " residual+addend" : "");
+    const std::size_t plane = static_cast<std::size_t>(C) * N;
+    const std::int32_t S    = static_cast<std::int32_t>(lengths.size());
+    DeviceBuffer d_table    = to_device_i32(table);
+    const Tensor segments(d_table.p, DType::I32, {2, S});
+
+    struct Stream {
+        Problem p;
+        std::vector<float> matrix, state, residual, addend;
+        DeviceBuffer d_matrix, d_weight, d_state, d_residual, d_addend;
+        GuardedDeviceBuffer d_out;
+
+        Stream(std::size_t out_bytes) : d_out(out_bytes) {}
+    };
+
+    std::vector<Stream> all;
+    all.reserve(streams);
+    std::vector<ops::ShortConvSnapshotStream> calls;
+    for (std::int32_t i = 0; i < streams; ++i) {
+        Stream& s   = all.emplace_back(plane * 2);
+        s.p.dynamic = dynamic;
+        s.p.C       = C;
+        s.p.H       = dynamic ? 8 : 0;
+        s.p.weight  = random_bf16(static_cast<std::size_t>(4) * C, seed + 10 * i, -1.0F, 1.0F);
+        s.matrix =
+            random_bf16(static_cast<std::size_t>(x_rows) * N, seed + 10 * i + 1, -4.0F, 4.0F);
+        if (dynamic)
+            for (std::int32_t t = 0; t < N; ++t)
+                for (int k = 0; k < 4 * s.p.H; ++k) {
+                    float& v = s.matrix[static_cast<std::size_t>(t) * x_rows + C + k];
+                    v        = bf16_to_f32(f32_to_bf16(v * 0.125F));
+                }
+        s.state      = random_bf16(static_cast<std::size_t>(3) * C, seed + 10 * i + 2, -4.0F, 4.0F);
+        s.residual   = random_bf16(plane, seed + 10 * i + 3, -8.0F, 8.0F);
+        s.addend     = random_bf16(plane, seed + 10 * i + 4, -8.0F, 8.0F);
+        s.d_matrix   = to_device_bf16(s.matrix);
+        s.d_weight   = to_device_bf16(s.p.weight);
+        s.d_state    = to_device_bf16(s.state);
+        s.d_residual = to_device_bf16(s.residual);
+        s.d_addend   = to_device_bf16(s.addend);
+        s.d_out.fill(0xff);
+        const Tensor full(s.d_matrix.p, DType::BF16, {x_rows, N});
+        calls.push_back(ops::ShortConvSnapshotStream{
+            .x        = full.slice(0, 0, C),
+            .weight   = dynamic ? Tensor(s.d_weight.p, DType::BF16, {C, 4})
+                                : Tensor(s.d_weight.p, DType::BF16, {4, C}),
+            .taps     = dynamic ? full.slice(0, C, 4 * s.p.H) : Tensor(),
+            .states   = Tensor(s.d_state.p, DType::BF16, {C, 3}),
+            .residual = epilogue ? Tensor(s.d_residual.p, DType::BF16, {C, N}) : Tensor(),
+            .addend   = epilogue ? Tensor(s.d_addend.p, DType::BF16, {C, N}) : Tensor(),
+            .out      = Tensor(s.d_out.data(), DType::BF16, {C, N})});
+    }
+    if (dynamic) {
+        ops::dynamic_short_conv_segmented(calls, segments, nullptr);
+    } else {
+        ops::short_conv_segmented(calls, segments, nullptr);
+    }
+    cuda_synchronize();
+
+    int failures = 0;
+    for (std::int32_t i = 0; i < streams; ++i) {
+        Stream& s              = all[i];
+        const std::string name = label + " stream " + std::to_string(i);
+        const std::vector<std::uint16_t> got_bits =
+            from_device<std::uint16_t>(s.d_out.data(), plane);
+        std::vector<double> got(plane), ref(plane);
+        for (std::size_t j = 0; j < plane; ++j) got[j] = bf16_to_f32(got_bits[j]);
+        DeviceBuffer d_alone(plane * 2), d_scratch(static_cast<std::size_t>(3) * C * 2);
+        for (std::int32_t g = 0, c0 = 0; g < S; c0 += lengths[g++]) {
+            std::vector<float> state = s.state;
+            const auto x_at          = [&](std::int32_t t, std::int32_t c) {
+                return static_cast<double>(s.matrix[static_cast<std::size_t>(c0 + t) * x_rows + c]);
+            };
+            const auto tap_at = [&](std::int32_t t, std::int32_t k) {
+                return static_cast<double>(
+                    s.matrix[static_cast<std::size_t>(c0 + t) * x_rows + C + k]);
+            };
+            const std::vector<double> y = oracle(s.p, lengths[g], x_at, tap_at, state);
+            for (std::size_t j = 0; j < y.size(); ++j) {
+                const std::size_t at = static_cast<std::size_t>(c0) * C + j;
+                ref[at] =
+                    epilogue ? static_cast<double>(s.residual[at]) + s.addend[at] + bf16_round(y[j])
+                             : y[j];
+            }
+            const auto cols = [&](const Tensor& t) { return t.slice(1, c0, lengths[g]); };
+            Tensor out(static_cast<std::uint16_t*>(d_alone.p) + static_cast<std::size_t>(c0) * C,
+                       DType::BF16, {C, lengths[g]});
+            Tensor scratch(d_scratch.p, DType::BF16, {C, 3});
+            const ops::ShortConvSnapshotStream& call = calls[i];
+            if (dynamic) {
+                ops::dynamic_short_conv(cols(call.x), cols(call.taps), call.weight, call.states,
+                                        scratch, out, nullptr);
+            } else {
+                const Tensor res = epilogue ? cols(call.residual) : Tensor();
+                const Tensor add = epilogue ? cols(call.addend) : Tensor();
+                ops::short_conv(cols(call.x), call.weight, call.states, scratch, res, add, out,
+                                nullptr);
+            }
+        }
+        cuda_synchronize();
+        failures += epilogue ? verify_reduction(name, got, ref, conv_residual_criterion())
+                             : verify_pointwise(name, got, ref, conv_bf16_criterion());
+        failures += verify_exact((name + " vs alone").c_str(), got_bits,
+                                 from_device<std::uint16_t>(d_alone, plane));
+        failures +=
+            verify_exact((name + " window").c_str(),
+                         from_device<std::uint16_t>(s.d_state, s.state.size()), to_bits(s.state));
+        failures += s.d_out.verify_guards(name + " out");
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -563,6 +691,19 @@ int main() {
         failures += run_snapshot({true, 1024, 1, B, false, false, true}, seed++);
     }
     failures += run_snapshot({false, 2304, 8, 3, true, true, true}, seed++);
+    // Segmented decision passes: attention/MoE output convs (C=2304, MoE with the residual
+    // epilogue) and paired key/value streams of local (static) and global (dynamic) visits, with
+    // single-column segments, segments shorter than the window and segments spanning runs.
+    const std::vector<std::int32_t> mixed = {12, 25, 8,  31, 19, 22, 40, 5,
+                                             17, 28, 14, 33, 9,  1,  2,  3};
+    const std::vector<std::int32_t> longs = {1, 700, 2, 1300, 45};
+    for (const auto* lengths : {&mixed, &longs}) {
+        failures += run_segmented(false, 2304, 2304, false, *lengths, 1, seed++);
+        failures += run_segmented(false, 2304, 2304, true, *lengths, 1, seed++);
+        failures += run_segmented(false, 1024, 1024 + 6168, false, *lengths, 2, seed++);
+        failures += run_segmented(true, 1024, 1024 + 32, false, *lengths, 2, seed++);
+    }
+    failures += run_segmented(true, 1024, 1024 + 32, false, {1}, 1, seed++);
     std::cout << (failures ? "FAIL" : "OK") << " short_conv\n";
     return failures ? 1 : 0;
 }
