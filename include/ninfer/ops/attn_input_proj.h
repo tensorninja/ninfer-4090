@@ -10,6 +10,28 @@
 
 namespace ninfer::ops {
 
+struct AttnProjection {
+    const Weight& weight;
+    Tensor& out;
+};
+
+/** Direct contiguous BF16_CTRL projections, with no concatenation or padding. For each
+ * positive T, q/r/gate/sink = W * qx, k = Wk * kx, v = Wv * vx. The three contiguous
+ * BF16 [2304,T] inputs may coincide. Each result is independently contiguous BF16 [N,T],
+ * N = 3072/1024/1024/384/3072/24 in argument order. Each weight is row-major [N,2304].
+ * Outputs must not overlap one another or an input/weight. All pointers are 16-byte aligned.
+ * No workspace, state, norm, gate activation or convolution. Linear A16 numerical criterion.
+ */
+void attn_input_proj(const Tensor& qx, const Tensor& kx, const Tensor& vx, AttnProjection q,
+                     AttnProjection k, AttnProjection v, AttnProjection r, AttnProjection gate,
+                     AttnProjection sink, cudaStream_t stream);
+
+/** As above, also produces contiguous BF16 [32,T] ktaps = Wkt * kx and vtaps = Wvt * vx. */
+void attn_input_proj(const Tensor& qx, const Tensor& kx, const Tensor& vx, AttnProjection q,
+                     AttnProjection k, AttnProjection v, AttnProjection r, AttnProjection gate,
+                     AttnProjection sink, AttnProjection ktaps, AttnProjection vtaps,
+                     cudaStream_t stream);
+
 /**
  * Computes four independent linear projections for each token:
  *
