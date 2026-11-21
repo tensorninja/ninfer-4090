@@ -11,7 +11,9 @@ Use checkpoint module names under `model.llm.layers.N`, as in vLLM PR 69028 at `
 `vllm/models/inkling2/nvidia/lora.py`. For example, the query factors target
 `model.llm.layers.0.attn.wq_du`, not vLLM's packed module `qkvr`.
 `tools/convert/inkling2_mini/convert_lora.py` checks each pair of `lora_A` and `lora_B`
-against the site table, folds `lora_alpha / r` into B and writes the factors in BF16.
+against the site table, folds `lora_alpha / r` (or `lora_alpha / sqrt(r)` for rsLoRA)
+into B in FP32 and writes the factors in BF16. Supported ranks are 8, 16, 32 and 64;
+one adapter uses one rank. The optional PEFT key prefix is `base_model.model.`.
 Serving reads only the resulting `.lora.ninfer` file. Its header identity is:
 
 ```json
@@ -26,23 +28,38 @@ escape rule, temperature and release information. These head tensors and metadat
 identify a decision adapter; a partial head is invalid. Generation rejects decision adapters;
 decisions reject the base model and generative adapters.
 
+```bash
+python -m tools.convert.inkling2_mini.convert_lora --adapter "$peft" --out decision.lora.ninfer \
+    --decision-head "$peft/decision_head.safetensors"
+```
+
+Omit `--decision-head` for generation. For decisions, `--temperature`, `--description` and
+`--release-date` override the trainer's metadata. The four head objects are
+`decision/head/{query,key}/{weight,bias}`. `decision/metadata` is a `raw-bytes-v1` UTF-8 JSON
+object with exactly these fields: `format` (`ninfer-decision-head`), `format_version` (1),
+`pointer_dim` (256), `hidden_size` (2304), `logit_scale` (0.0625), `temperature` (positive FP32),
+`readout` (`final_norm`), `escape` (`kev-v1`), `delimiters` (the five strings below), `description`,
+`release_date` (`YYYY-MM-DD`) and `base_model`.
+
 ## Sites and application order
 
 `N` indexes the 24 stored layers. Each targeted module has its own factors, even when several
 projections read the same input. Core layers 6 through 17 apply their factors on all three visits.
-The suffixes below follow `model.llm.layers.N.`; shapes are logical, before slot padding.
+The checkpoint suffixes below follow `model.llm.layers.N.`. Each artifact pair is named
+`text/layers/N/<object path>/lora_a` and `text/layers/N/<object path>/lora_b`.
+All factors and head tensors use `BF16` / `contiguous-le-v1`; shapes are logical, before slot padding.
 
-| Checkpoint module | Input | A | B |
-|---|---|---|---|
-| `attn.wq_du` | query input | `[r,2304]` | `[3072,r]` |
-| `attn.wr_du` | query input | `[r,2304]` | `[384,r]` |
-| `attn.gate_attn` | query input | `[r,2304]` | `[3072,r]` |
-| `attn.attn_sink_proj` | query input | `[r,2304]` | `[24,r]` |
-| `attn.wk_dv` | key input | `[r,2304]` | `[1024,r]` |
-| `attn.wv_dv` | value input | `[r,2304]` | `[1024,r]` |
-| `attn.wo_ud` | gated attention output | `[r,3072]` | `[2304,r]` |
-| `mlp.experts.w13_weight` | expert input | `[128,r,2304]` | `[128,2304,r]` |
-| `mlp.experts.w2_weight` | weighted SiTU | `[128,r,1152]` | `[128,2304,r]` |
+| Checkpoint module | Object path | Input | A | B |
+|---|---|---|---|---|
+| `attn.wq_du` | `attn/wq_du` | query input | `[r,2304]` | `[3072,r]` |
+| `attn.wr_du` | `attn/wr_du` | query input | `[r,2304]` | `[384,r]` |
+| `attn.gate_attn` | `attn/gate_attn` | query input | `[r,2304]` | `[3072,r]` |
+| `attn.attn_sink_proj` | `attn/attn_sink_proj` | query input | `[r,2304]` | `[24,r]` |
+| `attn.wk_dv` | `attn/wk_dv` | key input | `[r,2304]` | `[1024,r]` |
+| `attn.wv_dv` | `attn/wv_dv` | value input | `[r,2304]` | `[1024,r]` |
+| `attn.wo_ud` | `attn/wo_ud` | gated attention output | `[r,3072]` | `[2304,r]` |
+| `mlp.experts.w13_weight` | `mlp/experts/w13_weight` | expert input | `[128,r,2304]` | `[128,2304,r]` |
+| `mlp.experts.w2_weight` | `mlp/experts/w2_weight` | weighted SiTU | `[128,r,1152]` | `[128,2304,r]` |
 
 The first six attention sites add `B @ (A @ input)` immediately after the input projection,
 before short convolution, clipping or cache writes. `wo_ud` adds its delta after the output
