@@ -1,6 +1,7 @@
 # The identity-free Inkling 2 family frontend: tokenizer, chat template and output semantics.
 # Host-only, so its tests run without a GPU.
 add_library(ninfer_inkling2_frontend STATIC
+  impl/frontend/chat_template.cpp
   impl/frontend/python_json.cpp
   impl/frontend/tokenizer.cpp
   impl/frontend/utf8.cpp)

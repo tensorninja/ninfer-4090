@@ -3,6 +3,7 @@
 // semantics against vLLM's Inkling parser behaviour. The golden fixtures come from
 // tools/parity/inkling2_mini/frontend_fixtures.py. The checkpoint's tokenizer resources are
 // read from NINFER_INKLING2_CHECKPOINT; without it the test skips.
+#include "targets/inkling2/impl/frontend/chat_template.h"
 #include "targets/inkling2/impl/frontend/python_json.h"
 #include "targets/inkling2/impl/frontend/tokenizer.h"
 
@@ -167,13 +168,162 @@ void test_tokenizer(const fi::Tokenizer& tokenizer) {
               << seconds * 1e3 << " ms\n";
 }
 
+// json.dumps(json.loads(input), ensure_ascii=False), recorded from CPython.
+void test_python_json() {
+    const std::pair<std::string_view, std::string_view> cases[] = {
+        {R"({"a":1,"b":2,"a":3})", R"({"a": 3, "b": 2})"},
+        {"NaN", "NaN"},
+        {"-Infinity", "-Infinity"},
+        {"-0", "0"},
+        {R"("\ud83d\ude00")", "\"\xF0\x9F\x98\x80\""},
+        {"1E400", "Infinity"},
+        {"1e-400", "0.0"},
+        {"-1e-400", "-0.0"},
+        {"123456789012345678901234567890", "123456789012345678901234567890"},
+        {"1.0", "1.0"},
+        {"1e22", "1e+22"},
+        {"123456789.123456789", "123456789.12345679"},
+        {"5e-324", "5e-324"},
+        {"0.0001", "0.0001"},
+        {"0.00001", "1e-05"},
+        {"1e16", "1e+16"},
+        {"999999999999999.9", "999999999999999.9"},
+        {R"([1,{"z":[],"a":{}}])", R"([1, {"z": [], "a": {}}])"},
+        {R"("\u00e9\/\t\u001f\u007f")", "\"\xC3\xA9/\\t\\u001f\x7F\""},
+    };
+    for (const auto& [input, expected] : cases) {
+        if (fi::pyjson::dumps(fi::pyjson::parse(input)) != expected) {
+            std::cerr << "python json mismatch for " << input << '\n';
+            ++g_failures;
+        }
+    }
+    for (const std::string_view invalid :
+         {"", "01", "1.", "[1,]", "{\"a\" 1}", "\"\x01\"", "\"\\ud800\"", "[1] x", "tru"}) {
+        bool threw = false;
+        try {
+            (void)fi::pyjson::parse(invalid);
+        } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw);
+    }
+}
+
+fi::ChatMessage chat_message(const Json& item) {
+    fi::ChatMessage message;
+    message.role = item.at("role").get<std::string>();
+    if (item.contains("name")) { message.name = item.at("name").get<std::string>(); }
+    if (item.contains("reasoning_content")) {
+        message.reasoning_content = item.at("reasoning_content").get<std::string>();
+    }
+    if (item.contains("tool_call_id")) {
+        message.tool_call_id = item.at("tool_call_id").get<std::string>();
+    }
+    const Json content = item.value("content", Json());
+    if (content.is_string()) {
+        message.form    = fi::ContentForm::String;
+        message.content = content.get<std::string>();
+    } else if (content.is_array()) {
+        message.form = fi::ContentForm::Parts;
+        for (const Json& part : content) {
+            if (part.is_string()) {
+                message.parts.push_back({.kind = fi::ChatPartKind::Text, .text = part});
+                continue;
+            }
+            const std::string type = part.value("type", std::string("text"));
+            if (type == "text" || type == "input_text") {
+                const Json text = part.value("text", Json());
+                message.parts.push_back({.kind = fi::ChatPartKind::Text,
+                                         .text = text.is_string() ? text.get<std::string>() : ""});
+            } else {
+                message.parts.push_back({.kind = fi::ChatPartKind::Image, .text = {}});
+            }
+        }
+    }
+    for (const Json& call : item.value("tool_calls", Json::array())) {
+        message.tool_calls.push_back(
+            {.id             = call.value("id", std::string()),
+             .name           = call.at("function").at("name").get<std::string>(),
+             .arguments_json = call.at("function").at("arguments_json").get<std::string>()});
+    }
+    return message;
+}
+
+fi::RenderedChat render_case(const fi::ChatTemplate& chat_template, const Json& item) {
+    std::vector<fi::ChatMessage> messages;
+    for (const Json& message : item.at("messages")) { messages.push_back(chat_message(message)); }
+    fi::ChatRenderOptions options;
+    options.tool_jsons = item.at("tools").get<std::vector<std::string>>();
+    if (item.contains("reasoning_effort")) {
+        const Json& effort       = item.at("reasoning_effort");
+        options.reasoning_effort = effort.is_string()
+                                       ? fi::named_reasoning_effort(effort.get<std::string>())
+                                       : effort.get<double>();
+    }
+    const auto counts = item.at("image_token_counts").get<std::vector<std::uint32_t>>();
+    return chat_template.render(messages, options, counts);
+}
+
+void test_chat_template(const fi::ChatTemplate& chat_template) {
+    const Json fixture = read_fixture("chat_template_cases.json");
+    for (const Json& item : fixture.at("cases")) {
+        const std::string name = item.at("name").get<std::string>();
+        fi::RenderedChat rendered;
+        try {
+            rendered = render_case(chat_template, item);
+        } catch (const std::exception& error) {
+            std::cerr << "chat case " << name << " threw: " << error.what() << '\n';
+            ++g_failures;
+            continue;
+        }
+        if (rendered.text != item.at("text").get<std::string>()) {
+            std::cerr << "chat case " << name << " text differs:\n  got  "
+                      << Json(rendered.text).dump() << "\n  want " << item.at("text").dump()
+                      << '\n';
+            ++g_failures;
+        }
+        if (rendered.token_ids != ids_of(item.at("ids"))) {
+            std::cerr << "chat case " << name << " token ids differ\n";
+            ++g_failures;
+        }
+        // Boundaries are increasing, and each one cuts the text and the tokens consistently.
+        std::size_t last_byte = 0;
+        for (const fi::ChatBoundary& boundary : rendered.boundaries) {
+            CHECK(boundary.byte_offset >= last_byte);
+            last_byte = boundary.byte_offset;
+        }
+        CHECK(!rendered.boundaries.empty() &&
+              rendered.boundaries.back().byte_offset == rendered.text.size() &&
+              rendered.boundaries.back().token_offset == rendered.token_ids.size());
+        const auto counts = item.at("image_token_counts").get<std::vector<std::uint32_t>>();
+        CHECK(rendered.images.size() == counts.size());
+        for (std::size_t index = 0; index < rendered.images.size(); ++index) {
+            const fi::RenderedImage& image = rendered.images[index];
+            CHECK(rendered.token_ids[image.marker] == 200005);
+            CHECK(image.first_pad == image.marker + 1 && image.pad_tokens == counts[index]);
+        }
+    }
+    for (const Json& item : fixture.at("errors")) {
+        const std::string name = item.at("name").get<std::string>();
+        std::string message;
+        try {
+            (void)render_case(chat_template, item);
+        } catch (const std::invalid_argument& error) { message = error.what(); }
+        if (message != item.at("error").get<std::string>()) {
+            std::cerr << "chat error case " << name << ": got '" << message << "'\n";
+            ++g_failures;
+        }
+    }
+    std::cout << "chat template: " << fixture.at("cases").size() << " cases, "
+              << fixture.at("errors").size() << " error cases\n";
+}
+
 } // namespace
 
 int main() {
+    test_python_json();
     const char* dir = std::getenv("NINFER_INKLING2_CHECKPOINT");
     if (dir == nullptr) {
         std::cout << "skip: NINFER_INKLING2_CHECKPOINT is not set\n";
-        return 77;
+        return g_failures == 0 ? 77 : 1;
     }
     const std::filesystem::path root(dir);
     const std::string tokenizer_json  = read_file(root / "tokenizer.json");
@@ -187,6 +337,9 @@ int main() {
               << " s\n";
 
     test_tokenizer(*tokenizer);
+    const fi::ChatTemplate chat_template =
+        fi::ChatTemplate::resolve(read_file(root / "chat_template.jinja"), tokenizer);
+    test_chat_template(chat_template);
 
     if (g_failures != 0) {
         std::cerr << g_failures << " check(s) failed\n";
