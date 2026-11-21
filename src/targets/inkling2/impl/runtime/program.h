@@ -183,6 +183,17 @@ struct SpanControl {
     std::int32_t purpose                = ops::kSamplePurposeDecode;
 };
 
+// Qualification hook (tests and parity tools): receives every visit's output partial (BF16
+// [hidden, W*B]) and each readout's final hidden (BF16 [hidden, R]) and softcapped logits (FP32
+// [vocab_rows, R]) as stream-ordered device views, during eager spans only. Serving leaves it
+// unset.
+class SpanObserver {
+public:
+    virtual ~SpanObserver()                                          = default;
+    virtual void visit_output(int visit, const Tensor& partial)      = 0;
+    virtual void readout(const Tensor& hidden, const Tensor& logits) = 0;
+};
+
 template <class Variant>
 class ProgramImpl {
 public:
@@ -721,6 +732,8 @@ public:
     std::array<DecodeGraphFamily, kMaximumConcurrency> decode_graphs{};
     std::size_t graph_observed_bytes = 0;
 
+    SpanObserver* observer = nullptr;
+
 private:
     static void require_lane_index(std::uint32_t lane, std::uint32_t lanes_count) {
         if (lane >= lanes_count) { throw std::out_of_range("request lane is out of range"); }
@@ -1021,7 +1034,9 @@ private:
 
     // DSpark seam: the drafter's target features are the outputs of visits 4, 22 and 40 and the
     // final normed hidden of every committed position. Nothing consumes them without a drafter.
-    void capture_visit_output(const SpanControl&, int, const Tensor&) {}
+    void capture_visit_output(const SpanControl&, int visit, const Tensor& partial) {
+        if (observer != nullptr) { observer->visit_output(visit, partial); }
+    }
 
     void run_visits(const SpanControl& span, SpanBuffers& b) {
         cudaStream_t stream = device.stream;
@@ -1071,6 +1086,7 @@ private:
         ops::linear_fp32(b.hidden, model.unembed, b.logits, stream);
         Tensor real = b.logits.slice(0, 0, Text::token_domain);
         ops::tanh_softcap(real, Text::logit_softcap, real, stream);
+        if (observer != nullptr) { observer->readout(b.hidden, b.logits); }
         ops::sample(b.logits, b.sampled, Text::token_domain, span.sampling, span.logical_positions,
                     span.purpose, workspace, stream);
     }
