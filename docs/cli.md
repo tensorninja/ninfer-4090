@@ -42,7 +42,7 @@ GPU residency is frozen when the Engine starts:
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - Vision is disabled by default, omitting its weights, Vision scratch phase, and frozen
   request-transient allocation;
-- `--vision` loads those allocations and enables image/video input.
+- `--vision` loads those allocations and enables image input, and video on Qwen.
 
 The complete `.ninfer` inventory is still validated. These choices are not lazy loading: a
 text-only Engine rejects media and cannot enable Vision later. DFlash and Vision are mutually
@@ -184,7 +184,7 @@ without DSpark.
 | `--spec mtp\|dflash\|dspark` | speculative backend | off |
 | `--draft-tokens N` | MTP `1..5`; DFlash `1..15`; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
-| `--vision` | enable image/video input and load Vision GPU allocations | off |
+| `--vision` | enable image input (and video on Qwen) and load Vision GPU allocations | off |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-repetition-guard` | let a generation that has locked into a repeating cycle run to its output limit | guard on |
 | `--repetition-guard-window N` | how far back a repeat may reach, which also bounds the detectable period | `512` |

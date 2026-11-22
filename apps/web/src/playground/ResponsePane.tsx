@@ -374,7 +374,9 @@ export function ResponsePane({
   }
 
   const tabs = useRef<Array<HTMLButtonElement | null>>([])
-  const engineView = facts ? <EngineFacts facts={facts} onGoLive={onGoLive} /> : null
+  const engineView = facts ? (
+    <EngineFacts facts={facts} target={engine.target} onGoLive={onGoLive} />
+  ) : null
 
   let answers
   if (!run) {

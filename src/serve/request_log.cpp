@@ -87,10 +87,15 @@ nlohmann::json adapter_inventory_json(const ninfer::LoadSummary& load,
             {"file_bytes", load.lora_file_bytes}, {"pool", std::move(pool)}};
 }
 
-nlohmann::json systemone_json(const ninfer::LoadSummary& load, const std::string& binding) {
+nlohmann::json systemone_json(const ninfer::LoadSummary& load, const std::string& binding,
+                              ninfer::KvCacheStorage kv_cache) {
     return {{"supported", load.decisions_supported},
             {"alias", std::string(product::systemone::kDefaultModel)},
-            {"binding", binding}};
+            {"binding", binding},
+            {"target", load.target},
+            {"kv_cache", kv_cache_name(kv_cache)},
+            {"max_state_tokens", load.decision_limits.max_state_tokens},
+            {"max_row_tokens", load.decision_limits.max_row_tokens}};
 }
 
 namespace {
@@ -730,7 +735,7 @@ std::string format_server_start_json(
     // The discovered adapter pool, so a replayed log can name and classify every selectable
     // adapter even when no request used one, and the System One surface it serves.
     record["adapters"]  = adapter_inventory_json(load, public_model_id);
-    record["systemone"] = systemone_json(load, systemone_binding);
+    record["systemone"] = systemone_json(load, systemone_binding, options.kv_cache);
     record["engine"]   = Json{
           {"device", options.device},
           {"max_context", options.max_context},

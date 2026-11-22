@@ -97,6 +97,10 @@ a subset of state time, not another charge to add to execution. Exact-state reus
 Vision time even when the prepared input contains images. The input counts describe the request,
 not a count of images newly encoded. Neither the log nor the event stream contains image payloads.
 
+Schema 26 adds the loaded target, its KV codec and its declared decision limits to the System One
+surface. The playground's codec caution and state truncation note read them, so they follow the
+loaded model. A log without them gets the generic caution and an unnamed limit.
+
 ## Adapter bank
 
 Chat adapters and decision adapters are discovered from the same `--lora-dir` and staged through

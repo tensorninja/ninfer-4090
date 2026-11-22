@@ -287,6 +287,24 @@ endif()
 ninfer_add_test(ninfer_openai_schema_test
   SOURCES test_openai_schema.cpp
   LIBRARIES ninfer_serve)
+# Model discovery is checked against each registered package's declared identity and limits.
+if(NINFER_BUILD_QWEN3_8_FAMILY)
+  target_include_directories(ninfer_openai_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export)
+endif()
+if(NINFER_BUILD_QWEN3_8_27B)
+  target_include_directories(ninfer_openai_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export)
+endif()
+if(NINFER_BUILD_QWEN3_6_35B_A3B)
+  target_include_directories(ninfer_openai_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6_35b_a3b/export)
+endif()
+if(NINFER_BUILD_INKLING2_MINI)
+  target_include_directories(ninfer_openai_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+endif()
 ninfer_add_test(ninfer_responses_schema_test
   SOURCES test_responses_schema.cpp
   LIBRARIES ninfer_serve)

@@ -19,7 +19,7 @@
 
 namespace ninfer::serve {
 
-inline constexpr int kRequestLogSchemaVersion        = 25;
+inline constexpr int kRequestLogSchemaVersion        = 26;
 inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log";
 
 // The --kv-dtype spelling of a KV storage.
@@ -36,10 +36,13 @@ inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log
 // /typesafe and /v1/decisions and carries its calibration and model-card fields.
 [[nodiscard]] nlohmann::json adapter_inventory_json(const ninfer::LoadSummary& load,
                                                     const std::string& public_model_id);
-// The System One surface: whether the target serves decisions, and the decision adapter the
-// SDK-default model name answers with (empty when that name is unbound).
+// The System One surface: whether the target serves decisions, the decision adapter the
+// SDK-default model name answers with (empty when that name is unbound), and the facts a decision
+// client reads per target: the registered target, its declared state and state-plus-branch token
+// limits, and the KV codec its states are stored in.
 [[nodiscard]] nlohmann::json systemone_json(const ninfer::LoadSummary& load,
-                                            const std::string& binding);
+                                            const std::string& binding,
+                                            ninfer::KvCacheStorage kv_cache);
 
 struct RequestLogContext {
     std::uint64_t id = 0;

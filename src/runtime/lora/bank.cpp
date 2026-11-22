@@ -554,6 +554,12 @@ Discovery discover_pool(const LoraOptions& options, PoolSpec spec,
             if (name.empty()) { throw artifact::ArtifactError("empty adapter name"); }
             artifact::Reader reader(path, fingerprint_cache, artifact::FingerprintProgress{});
             const artifact::ArtifactIdentity& identity = reader.identity();
+            if (identity.weights_id == std::string(kWeightsId) &&
+                identity.model_id != pool_spec.model_id) {
+                throw artifact::ArtifactError("is an adapter for '" + identity.model_id +
+                                              "', but the loaded model is '" + pool_spec.model_id +
+                                              "'");
+            }
             if (identity.model_id != pool_spec.model_id ||
                 identity.weights_id != std::string(kWeightsId)) {
                 throw artifact::ArtifactError(

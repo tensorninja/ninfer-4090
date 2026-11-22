@@ -22,6 +22,8 @@ for the selected tool.
 | Run benchmark matrices | [`bench/`](bench/README.md) |
 | Exercise a resident HTTP server | [`smoke/serve_contract.py`](smoke/serve_contract.py) |
 | Exercise thinking preservation through a managed server | [`smoke/serve_thinking_preservation.py`](smoke/serve_thinking_preservation.py) |
+| Exercise decisions and the SDKs through a managed server | [`smoke/serve_systemone_sdk.py`](smoke/serve_systemone_sdk.py) |
+| Exercise an Inkling 2 Mini adapter pool through a managed server | [`smoke/serve_inkling.py`](smoke/serve_inkling.py) |
 
 ## Artifact workflow
 

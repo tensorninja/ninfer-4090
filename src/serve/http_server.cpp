@@ -1067,7 +1067,7 @@ void HttpServer::handle_telemetry(const httplib::Request&, httplib::Response& re
         {"cache", std::move(cache)},
         {"slots", std::move(slots)},
         {"adapters", std::move(adapters)},
-        {"systemone", systemone_json(load, systemone_alias_binding())},
+        {"systemone", systemone_json(load, systemone_alias_binding(), options_.kv_cache)},
         {"memory",
          {{"device", memory.device},
           {"max_context", memory.max_context},
@@ -1655,10 +1655,9 @@ void HttpServer::attach(GenerationService& service) {
             throw std::invalid_argument("decision model '" + adapter.name +
                                         "' conflicts with a generative model id");
         }
-        openai_models_.push_back(
-            {adapter.name, std::min(options_.max_context, load.decision_limits.max_row_tokens),
-             load.decision_images_supported, true,
-             std::min(options_.max_context, load.decision_limits.max_state_tokens)});
+        openai_models_.push_back(decision_model(adapter.name, load.decision_limits,
+                                                options_.max_context,
+                                                load.decision_images_supported));
     }
     systemone_.emplace(service, options_, public_model_id_, *decision_models_);
     decisions_.emplace(service, *decision_models_);
