@@ -54,9 +54,13 @@ Runtime and Op references:
 - [Runtime LoRA adapters (Qwen3.8-27B)](maintainer/qwen3.8-27b-lora-adapters.md) is the current
   authority for PEFT-to-`.ninfer` conversion, adapter artifacts, runtime banking and slot residency,
   state isolation, and model-name routing. It does not own training.
+- [Inkling 2 Mini LoRA adapters and decisions](maintainer/inkling-2-mini-lora-adapters.md) is the
+  matching authority for Inkling: adapter format, sites on the native experts, pool and slot
+  costs, the decision row and readout, decision qualification, and `inkling-2-mini-decision-1`.
 - Adapter training, target profiles, corpora and training reports are maintained in the separate
-  the training pipeline. Its Qwen3.8-27B contract is `docs/targets/qwen3_8_27b.md`, and its
-  unconditional-persona experiment is `docs/persona-adapter.md`.
+  the training pipeline. Its Qwen3.8-27B contract is `docs/targets/qwen3_8_27b.md`, its
+  Inkling 2 Mini contract is `docs/targets/inkling2_mini.md`, and its unconditional-persona
+  experiment is `docs/persona-adapter.md`.
 
 Artifact and model references:
 

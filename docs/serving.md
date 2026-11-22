@@ -2,7 +2,7 @@
 
 `build/apps/ninfer-serve` loads one registered artifact and exposes OpenAI- and
 Anthropic-compatible HTTP endpoints, including OpenAI Decisions and TypeSafe System One for
-Qwen3.8-27B decision adapters, over one resident NInfer Engine.
+Qwen3.8-27B and Inkling 2 Mini decision adapters, over one resident NInfer Engine.
 
 ## Start the server
 
@@ -33,10 +33,13 @@ When `--model-id` is omitted, the server advertises and accepts the loaded conta
 select or alter the artifact.
 
 Build with `-DNINFER_BUILD_INKLING2_MINI=ON` to serve `inkling-2-mini`. It supports text
-generation on Chat Completions, Responses, and Messages. It has no LoRA or decision adapters.
-With `--vision` it also accepts still images, including in token-count requests. Without the
-flag, image requests return HTTP 400 `vision_disabled`. Inkling does not accept video. Its
-speculative backend is DSpark (`--spec dspark --draft-tokens K`).
+generation on Chat Completions, Responses, and Messages. With `--lora-dir` it also serves
+generative adapters and decision adapters such as `inkling-2-mini-decision-1`
+([adapter authority](maintainer/inkling-2-mini-lora-adapters.md)). With `--vision` it also
+accepts still images, including in token-count requests. Without the flag, image requests
+return HTTP 400 `vision_disabled`. Inkling does not accept video. Its speculative backend is
+DSpark (`--spec dspark --draft-tokens K`). With an adapter, the drafter proposes from the base
+weights and the target verifies with the adapter.
 
 Vision is disabled by default: its weights, Vision scratch phase, and frozen request-transient
 buffer are not allocated, and media
@@ -818,6 +821,12 @@ can therefore fail even after native resizing. The server never silently lowers 
 an oversized `original` image at a reduced resolution. The existing generation preprocessing and
 generation endpoints' accepted `detail` values are unchanged.
 
+Inkling 2 Mini accepts and ignores `detail`, as in its [chat requests](#multimodal-request): each
+image keeps its decoded resolution, padded right and bottom to multiples of 40 pixels, and
+contributes one marker plus `ceil(H/40) × ceil(W/40)` image tokens. The raw-patch and
+attention-pair figures that follow are Qwen's. Inkling's images are bounded by the request
+byte limits, `--vision-max-tokens`, and the state and row token limits.
+
 For an aligned still image, raw patches are `P = (H/16) * (W/16)`, merged image tokens are
 `V = P/4 = H*W/1024`, and the attention-work charge is **`P*P`**, not `V*V`. Request-wide charges
 sum each image's contribution. The limits are:
@@ -845,8 +854,9 @@ effective preprocessing: resizing and edge-padding the same image to the same gr
 
 **Image execution support is not image-task qualification.** The existing decision adapters were
 trained on text. Their image-task accuracy and confidence calibration need separate evaluation;
-the text-only fidelity and mixed-load measurements do not establish either. The same pointer head
-and six LoRA modules are used, and no image-trained adapter or refusal detector is fabricated.
+the text-only fidelity and mixed-load measurements do not establish either. Image decisions use
+the same pointer head and LoRA factors as text decisions, and no image-trained adapter or refusal
+detector is fabricated.
 
 Numerical integration checked on 2026-10-07 with RTX 4090 (`sm_89`, CUDA 13.2), the groupwise-int
 27B artifact, `decision-1` and BF16 KV: 10 cold synthetic image requests / 30 questions
@@ -859,7 +869,8 @@ resources, evaluates Vision and the shared state, restores that state for each b
 the BF16 pointer-head parameters in FP64. This checks implementation fidelity, not image-task
 accuracy. To compare another native requests JSONL, use `image-capture` and then `image-gates` in
 [`tools/parity/qwen3_8_27b/decision.py`](../tools/parity/qwen3_8_27b/decision.py); capture from a cold
-BF16 server and stop it before running the reference on the same GPU.
+BF16 server and stop it before running the reference on the same GPU. Inkling 2 Mini's image
+results are in [Inkling 2 Mini fidelity](#inkling-2-mini-fidelity).
 
 ### Decisions answers, usage and errors
 
@@ -899,14 +910,15 @@ surfaces, and both use the same retained-state and continuation-cache reuse rule
 
 ## System One decisions
 
-Qwen3.8-27B also serves TypeSafe's System One protocol: one state and a set of typed questions
-(`noul`, `choice`, `score`) in, calibrated option probabilities out. A System One model is a
-*decision adapter* in the `--lora-dir` pool: a LoRA adapter plus a pointer head, converted with
-`convert_lora.py --decision-head` (see the
-[adapter authority](maintainer/qwen3.8-27b-lora-adapters.md)). Decisions run in the same process as
-chat and OpenAI Decisions and share their weights, KV pool, lanes, and `--lora-slots` residency;
-they are prefill-only and never sample, decode, or draft. Qwen3.6-35B-A3B has no adapter pool and
-serves no System One model.
+Qwen3.8-27B and Inkling 2 Mini also serve TypeSafe's System One protocol: one state and a set of
+typed questions (`noul`, `choice`, `score`) in, calibrated option probabilities out. A System One
+model is a *decision adapter* in the `--lora-dir` pool: a LoRA adapter plus a pointer head,
+converted with the target's `convert_lora.py --decision-head` (see the
+[Qwen](maintainer/qwen3.8-27b-lora-adapters.md) and
+[Inkling](maintainer/inkling-2-mini-lora-adapters.md) adapter authorities). Decisions run in the
+same process as chat and OpenAI Decisions and share their weights, KV pool, lanes, and
+`--lora-slots` residency; they are prefill-only and never sample, decode, or draft.
+Qwen3.6-35B-A3B has no adapter pool and serves no System One model.
 
 ```bash
 ./build/apps/ninfer-serve models/qwen3_8_27b.ninfer \
@@ -970,9 +982,11 @@ its first decision published to the L2/L3 continuation tiers
 ([decision states](continuation-cache.md#system-one-decision-states)); `--no-prefix-reuse` disables
 both. A decision that reuses its exact state, retained or restored, reads the bytes the cold
 decision computed and repeats its probabilities exactly. One that continues a shorter retained state
-reproduces the input semantics of a cold decision, not its arithmetic, so its probabilities agree
-within kev's 0.03 tolerance rather than bit for bit. kev's demo routes (`/permute`, `/separate`) are
-not served, and only `jev-latest` is an alias, exclusively under `/typesafe`.
+reproduces the input semantics of a cold decision, not its arithmetic. On Qwen its probabilities
+agree within kev's 0.03 tolerance rather than bit for bit. On Inkling 2 Mini the native A4 route
+moves them further ([Inkling 2 Mini fidelity](#inkling-2-mini-fidelity)). kev's demo routes
+(`/permute`, `/separate`) are not served, and only `jev-latest` is an alias, exclusively under
+`/typesafe`.
 
 The request log records each submitted decision as `decision_start` and `decision_done` or
 `decision_error` (see [Structured request log](#structured-request-log)). `/metrics` counts answered
@@ -1066,6 +1080,62 @@ many tokens per GiB as `bf16`) knowing that decisions served beside chat on it k
 quality but are not qualified to kev's bar. A trainer on another quantization of the
 base, such as the NF4 QLoRA base the training pipeline trains on, differs from any served codec by more than
 the codec does ([adapter authority](maintainer/qwen3.8-27b-lora-adapters.md#33-revisit-decision-adapters-use-only-these-six-modules)).
+
+### Inkling 2 Mini fidelity
+
+Inkling 2 Mini has no A16 expert path. Every decision unit runs the checkpoint's native A4/A8
+experts, so there is no BF16-activation evaluation path to hold it to. Across 48 visits the A4
+route is chaotic. A moved BF16 rounding, router choice or NVFP4 scale shifts the probabilities
+more than it would on Qwen. NInfer therefore measures fidelity against the independent reference
+[`tools/reference/inkling2_mini/decision.py`](../tools/reference/inkling2_mini/decision.py),
+evaluated in FP64 with one isolated state-plus-branch row per question. The bar is the
+reference's own variation, taken per column as the worst of its FP32 isolated, continuation,
+chunked and unbatched evaluations against FP64. A codec meets the bar when its mean and max |Δp|
+and its changed answers are each no larger.
+[`tools/parity/inkling2_mini/decision.py`](../tools/parity/inkling2_mini/decision.py) compares
+captured probabilities with the reference, given as `REFERENCE ENGINE --bar BAR` JSONL files.
+
+Measured on an RTX 4090 (CUDA 13.4) on 2026-11-22 with `inkling-2-mini-decision-1` and cold
+states, through `ninfer --systemone` for text and the server for images. The text set is 28
+TypeSafe requests with 55 questions. The image set is 10 OpenAI requests with 26 questions over
+20 to 329 state tokens, and every token count matches the reference.
+
+| Set | Evaluation | Mean \|Δp\| | p95 \|Δp\| | Max \|Δp\| | Changed answers |
+|---|---|---:|---:|---:|---:|
+| text | FP32 reference, isolated | 0.0302 | 0.0761 | 0.113 | 8 |
+| text | FP32 reference, worst mode (bar) | 0.0302 | 0.0803 | 0.137 | 10 |
+| text | engine, `bf16` | 0.0250 | 0.0698 | 0.0974 | 6 |
+| text | engine, `rk4v4` | 0.0289 | 0.0701 | 0.1114 | 9 |
+| image | FP32 reference, isolated | 0.0155 | 0.0469 | 0.122 | 1 |
+| image | FP32 reference, worst mode (bar) | 0.0253 | 0.1537 | 0.3355 | 3 |
+| image | engine, `bf16` | 0.0226 | 0.0964 | 0.151 | 3 |
+| image | engine, `rk4v4` | 0.0263 | 0.0757 | 0.366 | 2 |
+
+`bf16` meets the bar on both sets. `rk4v4` meets it on text and misses it on images in mean
+(0.0263 against 0.0253) and max (0.366 against 0.3355). That max comes from one question whose
+four options nearly tie. Reordering a request's questions and repeating a cold decision both give
+bit-identical probabilities. Asking a question alone instead of packed with others changes its
+probabilities by up to about 0.05.
+
+Task quality, through the training pipeline's System One probe with four lanes of 8,192 tokens, on
+decision-v7's clean knowable questions. The trainer's row is its own evaluation of the same
+weights:
+
+| Evaluation | Split | Questions | Accuracy | Brier | NLL | ECE |
+|---|---|---:|---:|---:|---:|---:|
+| trainer | development | 1,264 | 0.8576 | 0.2047 | 0.3971 | 0.0321 |
+| served, `bf16` | development | 1,264 | 0.8513 | 0.2047 | 0.3903 | 0.0218 |
+| served, `rk4v4` | development | 1,264 | 0.8544 | 0.2003 | 0.3829 | 0.0170 |
+| served, `bf16` | locked test | 1,200 | 0.8367 | 0.2156 | 0.3867 | 0.0133 |
+| served, `rk4v4` | locked test | 1,200 | 0.8358 | 0.2155 | 0.3889 | 0.0129 |
+
+The locked test ran once per codec, under a procedure declared before the run. The codec makes no
+measurable difference to task quality. Question by question, though, served probabilities do not
+meet kev's bar against the trainer's rows. With `bf16` the median |Δp| is 0.0064, the p95 0.097
+and the max 0.52, with 43 changed answers in 1,468 questions, where kev allows about 5. `rk4v4`
+gives 0.0068, 0.101, 0.40 and 44. The trainer shows the same A4 route noise against itself. Its
+check of packed against alone on the same weights reaches a max of 0.53, with 1 changed answer
+in 8 questions. Choose `bf16` for the closer image fidelity and `rk4v4` for context capacity.
 
 ## Tool calls
 
