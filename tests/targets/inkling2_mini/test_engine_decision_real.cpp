@@ -1,0 +1,528 @@
+// System One decisions on the real Inkling 2 Mini artifact through the public Engine.
+//
+// The pass width is 512 tokens, so every state spans several chunks and wraps the 1,024-row
+// sliding rings, and a question of 48 options takes the long-branch path. The gates:
+//   - a repeated cold decision is bit-identical, its probabilities are distributions, and its
+//     work is counted as decision prefill;
+//   - questions are independent: the questions asked in reverse order reproduce the packed request
+//     bit for bit, and each question asked alone agrees with it within a behavioural bar (a
+//     narrower pass takes other width-dependent routes), at a 1,300- and a 4,300-token state;
+//   - a retained state answers again from L1 bit-identically (the long branch restored the rings
+//     and conv slot it overwrote), and once evicted from L1 restores from L2 bit-identically;
+//   - a longer state continues a retained shorter one;
+//   - image states compute Vision once and restore from L2 exactly;
+//   - chat greedy output on lanes that held decisions, and beside running decisions, equals the
+//     same chat on a fresh Engine;
+//   - adapter kinds do not cross, and an over-long state is truncated (TypeSafe) or rejected
+//     (OpenAI) by prepare_decision.
+//
+// Needs NINFER_INKLING2_MINI_WEIGHTS and NINFER_INKLING2_MINI_LORA_DECISION (a decision
+// .lora.ninfer) and about 23 GB of free device memory; skips otherwise.
+#include "ninfer/engine.h"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <optional>
+#include <set>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr int kSkip = 77;
+
+constexpr const char* kDeciderName    = "decider";
+constexpr std::uint32_t kPrefillChunk = 512;
+constexpr std::uint32_t kMaxContext   = 8192;
+constexpr std::uint32_t kConcurrency  = 2;
+constexpr std::uint32_t kChatTokens   = 16;
+// A question asked alone runs in a narrower pass whose GEMM and expert routes differ, and 48
+// visits amplify that rounding (0.046 max |dp| measured with the synthetic all-sites adapter), so
+// it is held to a behavioural bar rather than kev's 0.03.
+constexpr float kPackingBar = 0.1F;
+
+int failures = 0;
+
+void expect(bool condition, const std::string& message) {
+    if (!condition) {
+        std::cerr << "FAIL: " << message << '\n';
+        ++failures;
+    }
+}
+
+class PoolDirectory {
+public:
+    explicit PoolDirectory(const char* label) {
+        root_ =
+            std::filesystem::temp_directory_path() /
+            ("ninfer_inkling_decision_" + std::string(label) + "_" + std::to_string(::getpid()));
+        std::error_code error;
+        std::filesystem::remove_all(root_, error);
+        std::filesystem::create_directories(root_);
+    }
+
+    ~PoolDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(root_, error);
+    }
+
+    PoolDirectory(const PoolDirectory&)            = delete;
+    PoolDirectory& operator=(const PoolDirectory&) = delete;
+
+    PoolDirectory& add(const char* name, const char* path) {
+        std::filesystem::create_symlink(std::filesystem::absolute(path),
+                                        root_ / (std::string(name) + ".lora.ninfer"));
+        return *this;
+    }
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return root_; }
+
+private:
+    std::filesystem::path root_;
+};
+
+// Distinct sentences joined by single spaces with no trailing space, so a longer text built from
+// the same seed extends the token sequence of a shorter one.
+std::string ticket_text(std::uint32_t sentences, std::uint32_t seed) {
+    static constexpr const char* kSubjects[] = {"The customer", "Our courier", "The warehouse",
+                                                "Support", "The card issuer"};
+    static constexpr const char* kVerbs[]    = {"reported", "confirmed", "disputed", "escalated",
+                                                "closed"};
+    static constexpr const char* kObjects[]  = {"a late delivery", "two charges on one card",
+                                                "a crushed box", "the wrong shoe size",
+                                                "a missing invoice"};
+    std::string text;
+    for (std::uint32_t index = 0; index < sentences; ++index) {
+        const std::uint32_t key = index * 7U + seed * 13U;
+        if (index != 0) { text += ' '; }
+        text += std::string(kSubjects[key % 5U]) + ' ' + kVerbs[(key / 5U) % 5U] + ' ' +
+                kObjects[(key / 25U) % 5U] + " on day " + std::to_string(index + 1U) + '.';
+    }
+    return text;
+}
+
+std::vector<ninfer::DecisionQuestion> triage_questions() {
+    return {
+        {.instructions = "Which team should handle this?",
+         .options      = {"returns: Exchanges, refunds, wrong or damaged items",
+                          "shipping: Delivery status, delays, lost packages",
+                          "billing: Charges, invoices, payment problems"}},
+        {.instructions = "Does this message require urgent human attention?",
+         .options      = {"false", "true"}},
+        {.instructions = "How frustrated is the customer?",
+         .options      = {"Calm", "Frustrated", "Very angry"}},
+    };
+}
+
+// A question whose branch is longer than a pass.
+ninfer::DecisionQuestion catalogue_question() {
+    ninfer::DecisionQuestion question{.instructions = "Which catalogue entry matches the ticket?",
+                                      .options      = {}};
+    for (int entry = 0; entry < 48; ++entry) {
+        question.options.push_back("entry_" + std::to_string(entry) +
+                                   ": Issue concerning catalogue entry number " +
+                                   std::to_string(entry) + " and its follow-up");
+    }
+    return question;
+}
+
+ninfer::DecisionInput mixed_decision(std::uint32_t sentences, std::uint32_t seed) {
+    ninfer::DecisionInput input{.state     = {{.text = ticket_text(sentences, seed)}},
+                                .questions = triage_questions()};
+    input.questions.push_back(catalogue_question());
+    return input;
+}
+
+ninfer::OwnedMedia picture(std::uint8_t color, int width, int height) {
+    ninfer::OwnedMedia media;
+    const std::string header =
+        "P6\n" + std::to_string(width) + ' ' + std::to_string(height) + "\n255\n";
+    media.bytes.assign(header.begin(), header.end());
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            media.bytes.push_back(color);
+            media.bytes.push_back(((x / 21 + y / 21) % 2) != 0 ? 230 : 20);
+            media.bytes.push_back(static_cast<std::uint8_t>(255 - color));
+        }
+    }
+    return media;
+}
+
+ninfer::DecisionInput with_images(ninfer::DecisionInput input, std::uint8_t color = 45) {
+    input.state.insert(
+        input.state.begin(),
+        {{.kind = ninfer::DecisionPartKind::Image, .image = picture(color, 320, 240)},
+         {.kind  = ninfer::DecisionPartKind::Image,
+          .image = picture(static_cast<std::uint8_t>(255 - color), 240, 320)}});
+    return input;
+}
+
+ninfer::DecisionOptions decider(bool reuse) {
+    return {.adapter = kDeciderName, .allow_prefix_reuse = reuse};
+}
+
+ninfer::DecisionResult decide(ninfer::Engine& engine, const ninfer::DecisionInput& input,
+                              bool reuse) {
+    return engine.decide(engine.prepare_decision(input), decider(reuse));
+}
+
+bool well_formed(const ninfer::DecisionResult& result, const ninfer::DecisionInput& input) {
+    if (result.probabilities.size() != input.questions.size()) { return false; }
+    for (std::size_t question = 0; question < input.questions.size(); ++question) {
+        const std::vector<float>& row = result.probabilities[question];
+        if (row.size() != input.questions[question].options.size()) { return false; }
+        double sum = 0.0;
+        for (const float probability : row) {
+            if (!std::isfinite(probability) || probability < 0.0F || probability > 1.0F) {
+                return false;
+            }
+            sum += probability;
+        }
+        if (std::fabs(sum - 1.0) > 1e-4) { return false; }
+    }
+    return true;
+}
+
+float max_difference(const ninfer::DecisionResult& left, const ninfer::DecisionResult& right) {
+    float worst = 0.0F;
+    for (std::size_t question = 0; question < left.probabilities.size(); ++question) {
+        for (std::size_t option = 0; option < left.probabilities[question].size(); ++option) {
+            worst = std::max(worst, std::fabs(left.probabilities[question][option] -
+                                              right.probabilities[question][option]));
+        }
+    }
+    return worst;
+}
+
+ninfer::PromptInput chat_prompt() {
+    ninfer::ChatMessage message;
+    message.role = "user";
+    message.parts.push_back(ninfer::MessagePart{
+        .kind  = ninfer::MessagePartKind::Text,
+        .text  = ticket_text(60, 5) + "\n\nIn one sentence, what went wrong for the customer?",
+        .media = {}});
+    ninfer::PromptInput input;
+    input.messages.push_back(std::move(message));
+    input.options.enable_thinking = false;
+    return input;
+}
+
+ninfer::RequestOptions greedy(std::optional<std::string> adapter = std::nullopt) {
+    ninfer::RequestOptions options;
+    options.execution.requested_output_tokens = kChatTokens;
+    options.execution.sampling.temperature    = 0.0F;
+    options.execution.adapter                 = std::move(adapter);
+    options.execution.allow_prefix_reuse      = false;
+    options.stop.include_model_defaults       = false;
+    return options;
+}
+
+void verify_registration(const ninfer::Engine& engine) {
+    const ninfer::LoadSummary load = engine.load_summary();
+    expect(load.decisions_supported, "Inkling 2 Mini does not report decisions");
+    expect(load.decision_images_supported, "Vision-enabled Inkling 2 Mini does not report images");
+    bool found = false;
+    for (const ninfer::LoraAdapterInfo& adapter : load.lora_adapters) {
+        if (adapter.name != kDeciderName) { continue; }
+        found = true;
+        expect(adapter.kind == ninfer::LoraAdapterKind::Decision && adapter.pointer_dim == 256 &&
+                   std::isfinite(adapter.temperature) && adapter.temperature > 0.0F,
+               "the decision adapter is not registered as one");
+    }
+    expect(found, "the decision adapter was not discovered");
+}
+
+void verify_cold_repeat(ninfer::Engine& engine, const ninfer::DecisionInput& input,
+                        const std::string& label) {
+    const auto before                   = engine.runtime_stats().decision_prefill_tokens;
+    const ninfer::DecisionResult first  = decide(engine, input, false);
+    const ninfer::DecisionResult second = decide(engine, input, false);
+    expect(well_formed(first, input) && well_formed(second, input),
+           label + ": malformed probabilities");
+    expect(first.summary.state_tokens > kPrefillChunk && first.long_branch_chunks >= 2 &&
+               first.branch_passes >= 1,
+           label + ": no multi-chunk state, short-branch pass and long branch");
+    expect(first.reused_state_tokens == 0 && second.reused_state_tokens == 0 &&
+               first.state_source == ninfer::ContinuationSource::None,
+           label + ": a cold decision reused a state");
+    expect(first.probabilities == second.probabilities,
+           label + ": a repeated cold decision is not bit-identical");
+    expect(engine.runtime_stats().decision_prefill_tokens - before ==
+               2ULL * first.summary.input_tokens(),
+           label + ": decision prefill accounting");
+    if (first.summary.images != 0) {
+        expect(first.summary.vision_tokens != 0 && first.timings.vision_seconds > 0 &&
+                   first.timings.vision_seconds <= first.timings.state_seconds,
+               label + ": image telemetry omitted Vision or counted it outside state time");
+    }
+    std::cout << label << ": state " << first.summary.state_tokens << " branches "
+              << first.summary.branch_tokens << " passes " << first.branch_passes << " long chunks "
+              << first.long_branch_chunks << " state " << first.timings.state_seconds * 1e3
+              << " ms branches " << first.timings.branch_seconds * 1e3 << " ms\n";
+}
+
+// Every question reads the state alone, so asking it alone or in another order is the same
+// arithmetic on the same columns of its own segment.
+void verify_questions_are_independent(ninfer::Engine& engine, const ninfer::DecisionInput& input,
+                                      const std::string& label) {
+    const ninfer::DecisionResult packed = decide(engine, input, false);
+    for (std::size_t question = 0; question < input.questions.size(); ++question) {
+        ninfer::DecisionInput alone         = input;
+        alone.questions                     = {input.questions[question]};
+        const ninfer::DecisionResult single = decide(engine, alone, false);
+        float worst                         = 0.0F;
+        for (std::size_t option = 0; option < single.probabilities.at(0).size(); ++option) {
+            worst = std::max(worst, std::fabs(single.probabilities[0][option] -
+                                              packed.probabilities[question][option]));
+        }
+        std::cout << label << ": question " << question << " alone max |dp| " << worst
+                  << (single.probabilities[0] == packed.probabilities[question] ? " (bitwise)" : "")
+                  << '\n';
+        expect(well_formed(single, alone) && worst <= kPackingBar,
+               label + ": question " + std::to_string(question) +
+                   " alone moved beyond the bar from the packed request");
+    }
+    ninfer::DecisionInput reversed = input;
+    std::ranges::reverse(reversed.questions);
+    const ninfer::DecisionResult backwards = decide(engine, reversed, false);
+    for (std::size_t question = 0; question < input.questions.size(); ++question) {
+        expect(backwards.probabilities[input.questions.size() - 1 - question] ==
+                   packed.probabilities[question],
+               label + ": question " + std::to_string(question) + " moved when reordered");
+    }
+}
+
+void await_publication(ninfer::Engine& engine, std::uint64_t published, const std::string& label) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (engine.runtime_stats().continuation_publication_successes == published) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            expect(false, label + ": the decision state was not published to L2");
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+// A cold decision retains its state; the same decision answers again from L1 and, once L1 lost
+// it, from L2, each over the bytes the cold run's branches read.
+void verify_retained_state(ninfer::Engine& engine, const ninfer::DecisionInput& input,
+                           const std::string& label) {
+    const std::uint64_t published     = engine.runtime_stats().continuation_publication_successes;
+    const ninfer::DecisionResult cold = decide(engine, input, true);
+    expect(well_formed(cold, input) && cold.state_source == ninfer::ContinuationSource::None &&
+               cold.slot >= 0,
+           label + ": the first decision did not compute its state cold");
+    const ninfer::DecisionResult again = decide(engine, input, true);
+    expect(again.state_source == ninfer::ContinuationSource::L1 &&
+               again.reused_state_tokens == again.summary.state_tokens &&
+               again.timings.state_seconds == 0,
+           label + ": a repeated decision did not continue its retained state");
+    expect(again.probabilities == cold.probabilities,
+           label + ": a decision on its retained state is not bit-identical");
+    await_publication(engine, published, label);
+    expect(engine.erase_slot(static_cast<std::uint32_t>(again.slot)) == cold.summary.state_tokens,
+           label + ": the retained decision state was not evicted from L1");
+    const std::uint64_t restores = engine.runtime_stats().continuation_l2_restore_successes;
+    const ninfer::DecisionResult restored = decide(engine, input, true);
+    expect(restored.state_source == ninfer::ContinuationSource::L2 &&
+               restored.reused_state_tokens == restored.summary.state_tokens &&
+               restored.reused_state_tokens > 0 && restored.timings.restore_seconds > 0 &&
+               restored.timings.state_seconds == 0 && restored.timings.vision_seconds == 0,
+           label + ": a decision whose state left L1 did not restore it from L2");
+    expect(engine.runtime_stats().continuation_l2_restore_successes == restores + 1,
+           label + ": the L2 decision restore was not counted");
+    expect(restored.probabilities == cold.probabilities,
+           label + ": a decision on a state restored from L2 is not bit-identical");
+}
+
+// Restore reproduces the input semantics of the longer state, not its chunking, so the result is
+// held to the observable contract and its distance from the cold run is only reported.
+void verify_prefix_continuation(ninfer::Engine& engine) {
+    const ninfer::DecisionInput shorter = mixed_decision(100, 31);
+    ninfer::DecisionInput longer        = shorter;
+    longer.state.back().text += ' ' + ticket_text(40, 32);
+    const ninfer::DecisionResult retained = decide(engine, shorter, true);
+    const ninfer::DecisionResult cold     = decide(engine, longer, false);
+    const ninfer::DecisionResult prefix   = decide(engine, longer, true);
+    expect(prefix.state_source == ninfer::ContinuationSource::L1 &&
+               prefix.reused_state_tokens == retained.summary.state_tokens &&
+               prefix.reused_state_tokens < prefix.summary.state_tokens &&
+               prefix.timings.state_seconds > 0,
+           "a longer state did not continue the retained shorter one");
+    expect(well_formed(prefix, longer), "a decision continuing a retained prefix is malformed");
+    std::cout << "prefix continuation: reused " << prefix.reused_state_tokens << " of "
+              << prefix.summary.state_tokens << ", max |dp| vs cold "
+              << max_difference(prefix, cold) << '\n';
+}
+
+// Chat on lanes that held decision states, and chat beside running decisions, is the chat a
+// fresh Engine produces.
+void verify_chat_is_unaffected(ninfer::Engine& engine,
+                               const std::vector<ninfer::TokenId>& reference) {
+    std::vector<ninfer::DecisionHandle> held;
+    held.push_back(
+        engine.submit_decision(engine.prepare_decision(mixed_decision(90, 41)), decider(true)));
+    held.push_back(
+        engine.submit_decision(engine.prepare_decision(mixed_decision(90, 42)), decider(true)));
+    std::set<std::int32_t> decision_lanes;
+    for (ninfer::DecisionHandle& handle : held) { decision_lanes.insert(handle.wait().slot); }
+    expect(decision_lanes.size() == kConcurrency, "the two decisions did not retain two lanes");
+    for (const ninfer::SlotState& lane : engine.slot_states()) {
+        expect(lane.retained && lane.work == ninfer::SlotWork::Decision &&
+                   lane.adapter == kDeciderName,
+               "a lane that ran a decision does not report its decision state");
+    }
+    const ninfer::GenerationResult after = engine.generate(engine.prepare(chat_prompt()), greedy());
+    expect(decision_lanes.contains(after.slot), "chat did not run on a lane that held a decision");
+    expect(after.reused_prompt_tokens == 0, "chat reused a decision state");
+    expect(after.generated_token_ids == reference, "chat after decisions differs");
+
+    const ninfer::DecisionInput beside       = with_images(mixed_decision(90, 43), 190);
+    const ninfer::DecisionResult beside_cold = decide(engine, beside, false);
+    ninfer::DecisionHandle decision =
+        engine.submit_decision(engine.prepare_decision(beside), decider(false));
+    ninfer::GenerationHandle chat = engine.submit(engine.prepare(chat_prompt()), greedy());
+    expect(chat.wait().generated_token_ids == reference, "chat beside a decision differs");
+    expect(decision.wait().probabilities == beside_cold.probabilities,
+           "a decision beside chat differs from the same decision alone");
+}
+
+void verify_adapter_kinds_do_not_cross(ninfer::Engine& engine) {
+    try {
+        static_cast<void>(engine.submit(engine.prepare(chat_prompt()), greedy(kDeciderName)));
+        expect(false, "chat accepted a decision adapter");
+    } catch (const ninfer::RequestError& error) {
+        expect(error.kind() == ninfer::RequestErrorKind::UnknownAdapter,
+               std::string("chat rejected a decision adapter with: ") + error.what());
+    }
+    try {
+        static_cast<void>(
+            engine.submit_decision(engine.prepare_decision(mixed_decision(20, 1)),
+                                   {.adapter = "missing", .allow_prefix_reuse = true}));
+        expect(false, "a decision accepted an adapter outside the pool");
+    } catch (const ninfer::RequestError& error) {
+        expect(error.kind() == ninfer::RequestErrorKind::UnknownAdapter,
+               std::string("an unknown decision adapter failed with: ") + error.what());
+    }
+}
+
+// TypeSafe cuts an over-long state text to the state limit, which the 8,192-token lanes then
+// reject for context; OpenAI rejects the state itself.
+void verify_overflow(const ninfer::Engine& engine) {
+    ninfer::DecisionInput input{.state     = {{.text = ticket_text(6000, 8)}},
+                                .questions = triage_questions()};
+    for (const ninfer::DecisionStateOverflow overflow :
+         {ninfer::DecisionStateOverflow::TruncateText, ninfer::DecisionStateOverflow::Reject}) {
+        input.overflow = overflow;
+        try {
+            static_cast<void>(engine.prepare_decision(input));
+            expect(false, "an over-long state was prepared");
+        } catch (const ninfer::DecisionInputError& error) {
+            const std::string what = error.what();
+            const bool truncated   = what.find("a 65536-token state") != std::string::npos;
+            const bool rejected    = what.starts_with("state too long");
+            expect(overflow == ninfer::DecisionStateOverflow::TruncateText ? truncated : rejected,
+                   "an over-long state failed with: " + what);
+        }
+    }
+    ninfer::DecisionInput fits{.state     = {{.text = ticket_text(100, 2)}},
+                               .questions = triage_questions()};
+    fits.overflow = ninfer::DecisionStateOverflow::Reject;
+    expect(!engine.prepare_decision(fits).summary().state_truncated,
+           "a state within the limit was truncated");
+}
+
+ninfer::EngineOptions engine_options(const char* weights, const PoolDirectory* pool) {
+    ninfer::EngineOptions options;
+    options.artifact_path            = weights;
+    options.max_context              = kMaxContext;
+    options.kv_capacity              = ninfer::KvCapacityPolicy::explicit_capacity(2 * kMaxContext);
+    options.kv_cache                 = ninfer::KvCacheStorage::BFloat16;
+    options.prefill_chunk            = kPrefillChunk;
+    options.max_concurrency          = kConcurrency;
+    options.enable_vision            = true;
+    options.vision_max_tokens        = 512;
+    options.use_cuda_graph           = true;
+    options.continuation_cache.tiers = ninfer::ContinuationCacheTiers::L1L2;
+    options.continuation_cache.l2_capacity_mib = 2048;
+    if (pool != nullptr) {
+        options.lora.directory = pool->path();
+        options.lora.slots     = 1;
+    }
+    return options;
+}
+
+int run(const char* weights, const char* decision) {
+    std::vector<ninfer::TokenId> reference;
+    {
+        ninfer::Engine engine(engine_options(weights, nullptr));
+        expect(!engine.load_summary().decisions_supported ||
+                   engine.load_summary().lora_adapters.empty(),
+               "a pool-free Engine lists adapters");
+        try {
+            static_cast<void>(
+                engine.decide(engine.prepare_decision(mixed_decision(20, 1)), decider(false)));
+            expect(false, "a decision ran without an adapter pool");
+        } catch (const ninfer::RequestError& error) {
+            expect(error.kind() == ninfer::RequestErrorKind::UnknownAdapter,
+                   std::string("a pool-free decision failed with: ") + error.what());
+        }
+        reference = engine.generate(engine.prepare(chat_prompt()), greedy()).generated_token_ids;
+        expect(reference.size() == kChatTokens, "the chat reference stopped early");
+    }
+
+    PoolDirectory pool("exercise");
+    pool.add(kDeciderName, decision);
+    ninfer::Engine engine(engine_options(weights, &pool));
+    verify_registration(engine);
+    const ninfer::DecisionInput ringed = mixed_decision(100, 1);
+    const ninfer::DecisionInput deep   = mixed_decision(330, 2);
+    verify_cold_repeat(engine, ringed, "1k state");
+    verify_cold_repeat(engine, deep, "4k state");
+    verify_cold_repeat(engine, with_images(mixed_decision(60, 3)), "image state");
+    verify_questions_are_independent(engine, ringed, "1k state");
+    verify_questions_are_independent(engine, deep, "4k state");
+    verify_retained_state(engine, deep, "4k state");
+    verify_retained_state(engine, with_images(mixed_decision(60, 9)), "image state");
+    verify_prefix_continuation(engine);
+    verify_chat_is_unaffected(engine, reference);
+    verify_adapter_kinds_do_not_cross(engine);
+    verify_overflow(engine);
+    return failures == 0 ? 0 : 1;
+}
+
+const char* env_or_null(const char* name) {
+    const char* value = std::getenv(name);
+    return (value != nullptr && *value != '\0') ? value : nullptr;
+}
+
+} // namespace
+
+int main() {
+    const char* weights  = env_or_null("NINFER_INKLING2_MINI_WEIGHTS");
+    const char* decision = env_or_null("NINFER_INKLING2_MINI_LORA_DECISION");
+    if (weights == nullptr || decision == nullptr) {
+        std::cout << "skip: NINFER_INKLING2_MINI_WEIGHTS and NINFER_INKLING2_MINI_LORA_DECISION "
+                     "are required\n";
+        return kSkip;
+    }
+    try {
+        if (run(weights, decision) != 0) { return 1; }
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+    std::cout << "ok\n";
+    return 0;
+}

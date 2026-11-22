@@ -93,9 +93,10 @@ private:
 struct Package {
     static constexpr std::string_view model_id   = "inkling-2-mini";
     static constexpr std::string_view target_key = "inkling2_mini";
-    static constexpr bool supports_decisions     = false;
-    static constexpr bool supports_lora          = true;
-    static constexpr DecisionLimits decision_limits{};
+    // Mirrors the Variant's `supports_decisions`, which the family runtime reads.
+    static constexpr bool supports_decisions        = true;
+    static constexpr bool supports_lora             = true;
+    static constexpr DecisionLimits decision_limits = runtime::decision::kLimits;
 
     using WeightsProfile = detail::WeightsProfile;
     using LoadPlan       = detail::LoadPlan;

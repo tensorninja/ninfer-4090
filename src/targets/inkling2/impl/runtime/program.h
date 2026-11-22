@@ -14,11 +14,13 @@
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
 #include "core/pinned_transfer.h"
+#include "runtime/decision/plan.h"
 #include "runtime/generation/row_commit.h"
 #include "ninfer/ops/block_attention_residual.h"
 #include "ninfer/ops/embedding_rmsnorm.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/lora.h"
+#include "ninfer/ops/pointer_head.h"
 #include "ninfer/ops/relative_attention.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/sampling.h"
@@ -89,6 +91,8 @@ struct RequestBasePlanImpl {
     std::int32_t adapter = -1;
     // Depths of the prompt's publish boundaries strictly inside the prompt.
     std::vector<std::uint32_t> publish_depths;
+    // A System One decision's unit sequence; empty for a generation request.
+    std::shared_ptr<const runtime::decision::DecisionPlan> decision;
 };
 
 template <class Variant>
@@ -104,6 +108,7 @@ struct RequestPlanImpl {
     std::int32_t adapter     = -1;
     // Publish boundaries this lane prefills through, each exported as a prefix image.
     std::vector<std::uint32_t> capture_frontiers;
+    std::shared_ptr<const runtime::decision::DecisionPlan> decision;
 };
 
 template <class Variant>
@@ -186,6 +191,21 @@ struct TurnCheckpoint {
     bool ring_pending = false;
 };
 
+// A System One decision in flight on a lane: its prompt, its unit sequence and the cursor through
+// it (state chunks, then branch passes, then long-branch chunks).
+struct DecisionRun {
+    DecisionPrompt prompt;
+    std::shared_ptr<const runtime::decision::DecisionPlan> plan;
+    DecisionOutcome outcome;
+    std::uint32_t state_cursor = 0;
+    std::size_t next_pass      = 0;
+    std::size_t next_long      = 0;
+    // The long branch in flight: its next column and the option keys it has projected.
+    std::uint32_t long_cursor = 0;
+    std::uint32_t long_keys   = 0;
+    bool complete             = false;
+};
+
 // One lane: its model continuation (KV pages, frontiers, ledger, turn checkpoint) and the request
 // it serves. The lane's fixed state (rings and conv slots) lives in the Program's persistent
 // region at the lane index.
@@ -223,6 +243,13 @@ struct LaneState {
     bool reusable = false;
     std::vector<std::uint32_t> capture_frontiers;
     std::vector<CapturedContinuation> captured;
+
+    std::optional<DecisionRun> decision;
+    // The retained state is a decision state: the global KV and the sliding-visit rings and conv
+    // slot at the frontier of the state row `ledger`, with no sampled token, turn checkpoint or
+    // draft context. `decision_digest` is the state's preprocessing digest.
+    bool decision_state = false;
+    artifact::Sha256Digest decision_digest{};
 };
 
 // Owning CUDA stream and event handles.
@@ -307,6 +334,11 @@ struct SpanControl {
     // I32 [T]: each column's adapter slot (-1: base). Absent when no column uses an adapter, and
     // the span then emits no LoRA launch.
     Tensor adapters;
+    // A decision branch pass (B = 1): I32 [2,S] segments of the packed branches, each continuing
+    // the lane's committed state at `segment_frontier` without writing it (the segmented forms of
+    // the attention and conv Ops). Empty for every other span.
+    Tensor segments;
+    std::int32_t segment_frontier = 0;
 };
 
 // Qualification hook (tests and parity tools): receives every visit's output partial (BF16
@@ -359,7 +391,9 @@ public:
           graph_allowance_bytes(plan.graph_allowance_bytes),
           draft_tokens(plan.inputs.features.dspark_draft_tokens),
           ingress_host(sizeof(DecodeIngress)), prefill_host(layout.prefill_io.region.bytes),
-          egress_host(sizeof(std::int32_t) * (kEgressCounts + kMaximumConcurrency)) {
+          egress_host(sizeof(std::int32_t) * (kEgressCounts + kMaximumConcurrency)),
+          decision_host(sizeof(float) *
+                        std::max<std::size_t>(plan.inputs.prefill_chunk, kMaximumDecisionOptions)) {
         const DeviceSpan backing = persistent.alloc_bytes(layout.bytes, 256);
         rings.emplace(backing, layout.rings);
         pool.emplace(backing, layout.pool);
@@ -370,6 +404,10 @@ public:
         blend_sync     = layout.blend_sync.bind(backing);
         prefill_io     = layout.prefill_io.bind(backing);
         if (inputs.features.vision) { image_rows = layout.image_rows.bind(backing); }
+        if (inputs.lora_enabled()) {
+            decision_keys  = layout.decision_keys.bind(backing);
+            decision_saved = layout.decision_saved.bind(backing);
+        }
         ingress_device = layout.decode_ingress.bind(backing);
         CUDA_CHECK(cudaMemsetAsync(backing.data, 0, backing.bytes, device.stream));
         if (inputs.features.dspark) { bind_dspark(backing); }
@@ -392,6 +430,7 @@ public:
                              .conv_bytes   = Geometry::conv_slot_bytes,
                              .token_domain = static_cast<std::uint32_t>(Text::token_domain),
                              .dspark       = inputs.features.dspark});
+        decision_key = image::decision_state_compatibility_key(continuation_key);
         checkpoint_host.reserve(max_concurrency);
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
             checkpoint_host.emplace_back(lane_state_bytes(Text::sliding_window));
@@ -492,8 +531,10 @@ public:
         plan->adapter                            = base.adapter;
         const LaneState& state                   = lanes[lane];
         const std::span<const TokenId> tokens(prompt.token_ids);
-        // A state produced under another adapter encodes other weights and continues nothing.
-        if (base.reusable && state.retained && state.kv && state.adapter == base.adapter) {
+        // A state produced under another adapter encodes other weights and continues nothing; a
+        // decision state lacks the sampled token and the draft context a turn continues.
+        if (base.reusable && state.retained && state.kv && !state.decision_state &&
+            state.adapter == base.adapter) {
             if (image::continues(tokens, state.ledger, state.execution_frontier, prompt.media,
                                  state.media)) {
                 plan->reuse      = PrefixReusePath::AppendAtFrontier;
@@ -599,16 +640,17 @@ public:
                 }
                 order_after_checkpoint(lane);
                 if (!append) {
-                    pinned_to_lane(lane, plan.reuse_base, checkpoint_host[lane].data(),
-                                   device.stream);
+                    buffer_to_lane(lane, plan.reuse_base, chat_ring_layers(),
+                                   checkpoint_host[lane].data(), device.stream);
                 }
                 state.kv->trim_tokens(plan.reuse_base);
                 state.kv->set_page_entitlement(
                     std::max(state.kv->mapped_page_count(), plan.kv_page_entitlement));
                 state.checkpoint = {};
             }
-            state.retained = false;
-            state.adapter  = plan.adapter;
+            state.retained       = false;
+            state.decision_state = false;
+            state.adapter        = plan.adapter;
             state.kv->materialize_tokens(prompt_tokens, device.stream);
             install_sampling(lane, plan.sampling);
             state.ledger.assign(prompt.token_ids.begin(), prompt.token_ids.end());
@@ -647,6 +689,9 @@ public:
             throw std::logic_error("advance_prefill_lane requires a prefilling lane");
         }
         try {
+            if constexpr (Variant::supports_decisions) {
+                if (lanes[lane].decision) { return advance_decision(lane); }
+            }
             return advance_prefill(lane);
         } catch (...) {
             try {
@@ -884,6 +929,39 @@ public:
         return false;
     }
 
+    // --------------------------------------------------- System One decisions (decision_impl.h)
+
+    [[nodiscard]] BasePlan plan_decision_base(const DecisionPrompt& prompt,
+                                              const runtime::ResolvedDecisionOptions& options);
+    [[nodiscard]] Plan plan_decision_for_lane(std::uint32_t lane, const DecisionPrompt& prompt,
+                                              const BasePlan& base_plan);
+    [[nodiscard]] runtime::PrefillStepResult start_decision_lane(std::uint32_t lane,
+                                                                 DecisionPrompt&& prompt,
+                                                                 Plan&& plan_in,
+                                                                 runtime::TransientRegion);
+    [[nodiscard]] DecisionOutcome take_decision_lane(std::uint32_t lane);
+    [[nodiscard]] std::optional<std::string>
+    decision_state_alias(const DecisionPrompt& prompt) const;
+    [[nodiscard]] cache::ContinuationImage
+    export_decision_state_background(std::uint32_t lane) const;
+    [[nodiscard]] std::uint32_t
+    preflight_decision_state_metadata(const cache::SessionCandidateDescriptor& candidate,
+                                      const DecisionPrompt& prompt) const;
+    [[nodiscard]] std::uint32_t preflight_decision_state(const cache::ContinuationImage& candidate,
+                                                         const DecisionPrompt& prompt,
+                                                         std::int32_t adapter,
+                                                         std::uint32_t* divergence) const;
+    [[nodiscard]] std::shared_ptr<DecodedContinuation>
+    decode_decision_state(const cache::ContinuationImage& candidate) const;
+    [[nodiscard]] ContinuationRestoreFailure
+    import_decision_state_lane(std::uint32_t lane, const cache::ContinuationImage& candidate,
+                               const DecodedContinuation& decoded, const DecisionPrompt& prompt,
+                               std::int32_t adapter, runtime::KvPageFootprint entitlement);
+
+    [[nodiscard]] bool retained_lane_holds_decision(std::uint32_t lane) const noexcept {
+        return has_retained_lane(lane) && lanes[lane].decision_state;
+    }
+
     // ----------------------------------------------------------------- retention and images
 
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept {
@@ -895,7 +973,7 @@ public:
         const LaneState& state = lanes[lane];
         return static_cast<std::size_t>(state.kv->mapped_page_count()) *
                    pool->page_payload_bytes() +
-               lane_state_bytes(state.execution_frontier);
+               retained_state_bytes(state, state.execution_frontier);
     }
 
     [[nodiscard]] std::size_t retained_lane_reused_bytes(std::uint32_t lane,
@@ -906,7 +984,7 @@ public:
         }
         const std::uint32_t depth = plan.impl_->reuse_base;
         return static_cast<std::size_t>(pages_for_tokens(depth)) * pool->page_payload_bytes() +
-               lane_state_bytes(depth);
+               retained_state_bytes(lanes[lane], depth);
     }
 
     void evict_retained_lane(std::uint32_t lane) noexcept {
@@ -1137,6 +1215,10 @@ public:
         if (!lanes[lane].retained || !lanes[lane].kv) {
             throw std::invalid_argument("lane holds no retained session");
         }
+        if (lanes[lane].decision_state) {
+            throw std::invalid_argument(
+                "lane holds a System One decision state, not a chat session");
+        }
         if (binding.size() > image::kMaximumBinding) {
             throw std::invalid_argument("session snapshot model binding is too long");
         }
@@ -1260,11 +1342,16 @@ public:
     Tensor blend_sync; // zeroed with the persistent region; every blend leaves it zero
     Tensor prefill_io;
     Tensor image_rows;
+    Tensor decision_keys;
+    // Per lane, the sliding rings and conv slot a long decision branch overwrites.
+    DeviceSpan decision_saved;
     DeviceSpan ingress_device;
 
     PinnedHostBuffer ingress_host;
     PinnedHostBuffer prefill_host;
     PinnedHostBuffer egress_host;
+    // A decision unit's option probabilities (at most one per span column or per option).
+    PinnedHostBuffer decision_host;
     DecodeIngress* ingress = nullptr;
     std::int32_t* egress   = nullptr;
 
@@ -1289,6 +1376,8 @@ public:
 
     // Continuation identity and transfers.
     cache::Bytes continuation_key;
+    // The decision-state image kind's key (continuation_image.h).
+    cache::Bytes decision_key;
     // Turn-checkpoint lane states, one pinned buffer per lane, declared before the streams that
     // write them so the streams drain first on destruction.
     std::vector<PinnedHostBuffer> checkpoint_host;
@@ -1402,8 +1491,10 @@ private:
         state.adapter            = -1;
         state.capture_frontiers.clear();
         state.captured.clear();
-        state.pending   = PendingKind::None;
-        state.lifecycle = Lifecycle::Empty;
+        state.decision.reset();
+        state.decision_state = false;
+        state.pending        = PendingKind::None;
+        state.lifecycle      = Lifecycle::Empty;
     }
 
     // A finished request. A reusable one leaves the lane retained: its pages through the
@@ -1447,16 +1538,34 @@ private:
         return std::min(frontier, static_cast<std::uint32_t>(Text::sliding_window));
     }
 
-    // The ring rows of every ring layer (sliding visits, then the sliding draft layers) and the
-    // committed conv slot.
-    [[nodiscard]] std::size_t lane_state_bytes(std::uint32_t frontier) const noexcept {
-        return static_cast<std::size_t>(ring_layers<Text>(inputs.features)) * 2U *
-                   lane_rows(frontier) * Geometry::kv_row_bytes +
+    // A chat lane state carries every ring layer (the sliding visits, then the sliding draft
+    // layers); a decision state only the sliding visits', since a decision never drafts.
+    static constexpr auto kDecisionRingLayers = static_cast<std::uint32_t>(kSlidingVisits<Text>);
+
+    [[nodiscard]] std::uint32_t chat_ring_layers() const noexcept {
+        return ring_layers<Text>(inputs.features);
+    }
+
+    // The ring rows of the first `layers` ring layers and the committed conv slot.
+    [[nodiscard]] static std::size_t lane_state_bytes(std::uint32_t frontier,
+                                                      std::uint32_t layers) noexcept {
+        return static_cast<std::size_t>(layers) * 2U * lane_rows(frontier) *
+                   Geometry::kv_row_bytes +
                Geometry::conv_slot_bytes;
     }
 
-    [[nodiscard]] std::vector<LanePiece> lane_pieces(std::uint32_t lane,
-                                                     std::uint32_t frontier) const {
+    [[nodiscard]] std::size_t lane_state_bytes(std::uint32_t frontier) const noexcept {
+        return lane_state_bytes(frontier, chat_ring_layers());
+    }
+
+    [[nodiscard]] std::size_t retained_state_bytes(const LaneState& state,
+                                                   std::uint32_t frontier) const noexcept {
+        return lane_state_bytes(frontier,
+                                state.decision_state ? kDecisionRingLayers : chat_ring_layers());
+    }
+
+    [[nodiscard]] std::vector<LanePiece> lane_pieces(std::uint32_t lane, std::uint32_t frontier,
+                                                     std::uint32_t layers) const {
         constexpr std::size_t row   = static_cast<std::size_t>(Text::head_dim) * 2U;
         constexpr auto heads        = static_cast<std::size_t>(Text::kv_heads);
         const std::uint32_t ring    = rings->capacity();
@@ -1466,7 +1575,7 @@ private:
         const std::uint32_t leading = std::min(rows, ring - first);
         std::vector<LanePiece> out;
         std::size_t offset = 0;
-        for (std::uint32_t layer = 0; layer < rings->layer_count(); ++layer) {
+        for (std::uint32_t layer = 0; layer < layers; ++layer) {
             const CyclicKVCacheLayerView view = rings->layer_view(layer);
             for (const Tensor& plane : {view.k, view.v}) {
                 auto* base = static_cast<std::uint8_t*>(plane.data) + lane * heads * pitch;
@@ -1485,17 +1594,18 @@ private:
                            slot.bytes(), slot.bytes(), 1, true});
             offset += slot.bytes();
         }
-        if (offset != lane_state_bytes(frontier)) {
+        if (offset != lane_state_bytes(frontier, layers)) {
             throw std::logic_error("lane state layout does not match its byte count");
         }
         return out;
     }
 
-    void lane_to_bytes(std::uint32_t lane, std::uint32_t frontier, cache::Bytes& out,
-                       PinnedTransferBuffer& transfer, cudaStream_t stream) const {
-        out.resize(lane_state_bytes(frontier));
+    void lane_to_bytes(std::uint32_t lane, std::uint32_t frontier, std::uint32_t layers,
+                       cache::Bytes& out, PinnedTransferBuffer& transfer,
+                       cudaStream_t stream) const {
+        out.resize(lane_state_bytes(frontier, layers));
         std::vector<DeviceToHostTransfer> copies;
-        for (const LanePiece& piece : lane_pieces(lane, frontier)) {
+        for (const LanePiece& piece : lane_pieces(lane, frontier, layers)) {
             for (std::size_t row = 0; row < piece.height; ++row) {
                 copies.push_back({&out, piece.offset + row * piece.host_pitch,
                                   piece.device + row * piece.device_pitch, piece.width});
@@ -1504,13 +1614,14 @@ private:
         transfer.copy_device_to_host(copies, stream);
     }
 
-    void bytes_to_lane(std::uint32_t lane, std::uint32_t frontier, const cache::Bytes& in,
-                       PinnedTransferBuffer& transfer, cudaStream_t stream) {
-        if (in.size() != lane_state_bytes(frontier)) {
+    void bytes_to_lane(std::uint32_t lane, std::uint32_t frontier, std::uint32_t layers,
+                       const cache::Bytes& in, PinnedTransferBuffer& transfer,
+                       cudaStream_t stream) {
+        if (in.size() != lane_state_bytes(frontier, layers)) {
             throw std::invalid_argument("continuation lane state has an incompatible extent");
         }
         std::vector<HostToDeviceTransfer> copies;
-        for (const LanePiece& piece : lane_pieces(lane, frontier)) {
+        for (const LanePiece& piece : lane_pieces(lane, frontier, layers)) {
             for (std::size_t row = 0; row < piece.height; ++row) {
                 copies.push_back({piece.device + row * piece.device_pitch, &in,
                                   piece.offset + row * piece.host_pitch, piece.width});
@@ -1519,26 +1630,26 @@ private:
         transfer.copy_host_to_device(copies, stream);
     }
 
-    // Asynchronous copies between the lane and a pinned lane-state buffer; `conv` selects the
-    // conv or the ring pieces.
-    void lane_to_pinned(std::uint32_t lane, std::uint32_t frontier, void* host, bool conv,
-                        cudaStream_t stream) const {
-        auto* base = static_cast<std::uint8_t*>(host);
-        for (const LanePiece& piece : lane_pieces(lane, frontier)) {
+    // Asynchronous copies between the lane and a lane-state buffer in pinned host or device
+    // memory; `conv` selects the conv or the ring pieces.
+    void lane_to_buffer(std::uint32_t lane, std::uint32_t frontier, std::uint32_t layers,
+                        void* buffer, bool conv, cudaStream_t stream) const {
+        auto* base = static_cast<std::uint8_t*>(buffer);
+        for (const LanePiece& piece : lane_pieces(lane, frontier, layers)) {
             if (piece.conv != conv) { continue; }
             CUDA_CHECK(cudaMemcpy2DAsync(base + piece.offset, piece.host_pitch, piece.device,
                                          piece.device_pitch, piece.width, piece.height,
-                                         cudaMemcpyDeviceToHost, stream));
+                                         cudaMemcpyDefault, stream));
         }
     }
 
-    void pinned_to_lane(std::uint32_t lane, std::uint32_t frontier, const void* host,
-                        cudaStream_t stream) {
-        const auto* base = static_cast<const std::uint8_t*>(host);
-        for (const LanePiece& piece : lane_pieces(lane, frontier)) {
+    void buffer_to_lane(std::uint32_t lane, std::uint32_t frontier, std::uint32_t layers,
+                        const void* buffer, cudaStream_t stream) {
+        const auto* base = static_cast<const std::uint8_t*>(buffer);
+        for (const LanePiece& piece : lane_pieces(lane, frontier, layers)) {
             CUDA_CHECK(cudaMemcpy2DAsync(piece.device, piece.device_pitch, base + piece.offset,
                                          piece.host_pitch, piece.width, piece.height,
-                                         cudaMemcpyHostToDevice, stream));
+                                         cudaMemcpyDefault, stream));
         }
     }
 
@@ -1551,9 +1662,9 @@ private:
         void* host          = checkpoint_host[lane].data();
         CUDA_CHECK(cudaEventRecord(checkpoint_fork.get(), device.stream));
         CUDA_CHECK(cudaStreamWaitEvent(stream, checkpoint_fork.get(), 0));
-        lane_to_pinned(lane, frontier, host, true, stream);
+        lane_to_buffer(lane, frontier, chat_ring_layers(), host, true, stream);
         CUDA_CHECK(cudaEventRecord(events[lane].checkpoint_conv.get(), stream));
-        lane_to_pinned(lane, frontier, host, false, stream);
+        lane_to_buffer(lane, frontier, chat_ring_layers(), host, false, stream);
         CUDA_CHECK(cudaEventRecord(events[lane].checkpoint_ring.get(), stream));
         lanes[lane].checkpoint = TurnCheckpoint{
             .valid = true, .frontier = frontier, .conv_pending = true, .ring_pending = true};
@@ -1623,7 +1734,7 @@ private:
         image::emit_paged(out.segments,
                           export_paged_kv_logical(*state.kv, frontier, transfer, stream));
         cache::Bytes current;
-        lane_to_bytes(lane, frontier, current, transfer, stream);
+        lane_to_bytes(lane, frontier, chat_ring_layers(), current, transfer, stream);
         out.segments.emplace(image::kLaneSegment, std::move(current));
         if (boundary) {
             const std::uint8_t* host = settled_checkpoint_host(lane);
@@ -1639,7 +1750,7 @@ private:
         require_lane(lane);
         const LaneState& state       = lanes[lane];
         const std::uint32_t frontier = state.execution_frontier;
-        if (!state.retained || !state.kv || frontier == 0 ||
+        if (!state.retained || !state.kv || state.decision_state || frontier == 0 ||
             (state.ledger.size() != frontier && state.ledger.size() != frontier + 1U) ||
             (state.checkpoint.valid && state.checkpoint.frontier > frontier)) {
             throw std::logic_error("lane is not a complete exportable continuation");
@@ -1753,7 +1864,8 @@ private:
         import_paged_kv_logical(*state.kv, decoded.global_kv, continuation_transfer, device.stream);
         state.kv->bind_row(static_cast<std::int32_t>(lane), device.stream);
         state.conv_slot = 0;
-        bytes_to_lane(lane, facts.frontier, decoded.lane, continuation_transfer, device.stream);
+        bytes_to_lane(lane, facts.frontier, chat_ring_layers(), decoded.lane, continuation_transfer,
+                      device.stream);
         device.synchronize();
         if (facts.boundary) {
             std::memcpy(checkpoint, decoded.checkpoint->data(), decoded.checkpoint->size());
@@ -1766,10 +1878,11 @@ private:
         state.prompt.reset();
         state.adapter   = adapter;
         state.pending   = PendingKind::None;
-        state.timings   = {};
-        state.reusable  = false;
-        state.retained  = true;
-        state.lifecycle = Lifecycle::Complete;
+        state.timings        = {};
+        state.reusable       = false;
+        state.decision_state = false;
+        state.retained       = true;
+        state.lifecycle      = Lifecycle::Complete;
     }
 
     void resolve_pending(std::uint32_t lane, bool terminal) {
@@ -1919,6 +2032,25 @@ private:
         result.round    = runtime::GeneratedRound{.tokens = std::span<const TokenId>(egress, 1)};
         return result;
     }
+
+    // Decision units (decision_impl.h).
+    [[nodiscard]] runtime::PrefillStepResult advance_decision(std::uint32_t lane);
+    [[nodiscard]] std::uint32_t decision_state_unit(std::uint32_t lane, DecisionRun& run);
+    void decision_pass_unit(std::uint32_t lane, DecisionRun& run,
+                            const runtime::decision::DecisionPlan::Pass& pass);
+    [[nodiscard]] std::uint32_t decision_long_unit(std::uint32_t lane, DecisionRun& run);
+    [[nodiscard]] SpanControl
+    stage_decision_span(std::uint32_t lane, std::span<const TokenId> ids, std::uint32_t position,
+                        std::span<const runtime::decision::Segment> segments);
+    template <class Readout>
+    void run_decision_span(const SpanControl& span, Readout&& readout);
+    void project_readouts(const Tensor& hidden, std::span<const std::int32_t> columns,
+                          const Tensor& index_storage, const Tensor& gathered_storage,
+                          const Tensor& weight, const Tensor& bias, Tensor& out);
+    void score_options(const Tensor& queries, const Tensor& keys,
+                       std::span<const std::int32_t> questions, const Tensor& table_storage,
+                       const Tensor& probabilities_storage, float scale);
+    [[nodiscard]] runtime::lora::DecisionHeadPlanes decision_head(std::int32_t adapter) const;
 
     [[nodiscard]] Tensor logical_positions_tensor(std::int32_t rows) const {
         auto* base = static_cast<std::uint8_t*>(ingress_device.data) +
@@ -2073,7 +2205,7 @@ private:
     void run_span_and_sample(const SpanControl& span) {
         auto scope          = workspace.scope();
         SpanBuffers buffers = allocate_span<Variant>(workspace, span.width, span.batch,
-                                                     span.readout, dspark.has_value());
+                                                     span.readout, dspark.has_value(), true);
         run_visits(span, buffers);
         compute_logits(buffers);
         ops::sample(buffers.logits, buffers.sampled, Text::token_domain, span.sampling,
@@ -2087,7 +2219,7 @@ private:
     void run_span(const SpanControl& span, SpanBuffers*) {
         auto scope          = workspace.scope();
         SpanBuffers buffers = allocate_span<Variant>(workspace, span.width, span.batch,
-                                                     span.readout, dspark.has_value());
+                                                     span.readout, dspark.has_value(), true);
         run_visits(span, buffers);
         if (dspark) { commit_draft(span, buffers); }
     }
@@ -2123,7 +2255,7 @@ private:
         {
             auto inner = workspace.scope();
             SpanBuffers buffers =
-                allocate_span<Variant>(workspace, width, rows, width * rows, true);
+                allocate_span<Variant>(workspace, width, rows, width * rows, true, true);
             run_visits(span, buffers);
             compute_logits(buffers);
             ops::speculative_accept_block_drafts(
@@ -2427,6 +2559,11 @@ private:
             workspace, device.stream);
     }
 
+    // The committed BF16 [C,3] window of one conv stream, the read-only state of a segmented span.
+    [[nodiscard]] static Tensor committed_window(const Tensor& states, const SpanControl& span) {
+        return states.slice(2, span.conv_slot, 1).view({states.ne[0], states.ne[1]});
+    }
+
     // One conv stream of one visit, in the span's form.
     void conv_static(const SpanControl& span, int visit, std::size_t stream_index, const Tensor& x,
                      const Tensor& weight, const Tensor& residual, const Tensor& addend,
@@ -2434,6 +2571,16 @@ private:
         Tensor& states              = conv[static_cast<std::size_t>(visit) * 4 + stream_index];
         const std::int32_t channels = x.ne[0];
         const Tensor taps           = weight.view({Text::conv_kernel, channels});
+        if (span.segments.data != nullptr) {
+            const ops::ShortConvSnapshotStream one{.x        = x,
+                                                   .weight   = taps,
+                                                   .states   = committed_window(states, span),
+                                                   .residual = residual,
+                                                   .addend   = addend,
+                                                   .out      = out};
+            ops::short_conv_segmented({&one, 1}, span.segments, device.stream);
+            return;
+        }
         if (span.sequence) {
             Tensor state = states.slice(2, span.conv_slot, 1);
             ops::short_conv(x, taps, state, state, residual, addend, out, device.stream);
@@ -2465,6 +2612,26 @@ private:
         const auto weight = [&](const Tensor& w) {
             return Dynamic ? w : w.view({Text::conv_kernel, channels});
         };
+        if (span.segments.data != nullptr) {
+            const auto segmented = [&](std::size_t stream_index, const Tensor& x, const Tensor& w,
+                                       const Tensor& taps, const Tensor& out) {
+                return ops::ShortConvSnapshotStream{
+                    .x      = x,
+                    .weight = weight(w),
+                    .taps   = Dynamic ? taps : Tensor(),
+                    .states = committed_window(states(stream_index), span),
+                    .out    = out};
+            };
+            const std::array<ops::ShortConvSnapshotStream, 2> streams{
+                segmented(kConvKey, b.k_lin, key_weight, b.key_taps, b.k_conv),
+                segmented(kConvValue, b.v_lin, value_weight, b.value_taps, b.v_conv)};
+            if constexpr (Dynamic) {
+                ops::dynamic_short_conv_segmented(streams, span.segments, device.stream);
+            } else {
+                ops::short_conv_segmented(streams, span.segments, device.stream);
+            }
+            return;
+        }
         if (span.sequence) {
             const auto one = [&](std::size_t stream_index, const Tensor& x, const Tensor& w,
                                  const Tensor& taps, Tensor& out) {
@@ -2650,30 +2817,11 @@ private:
         } else {
             conv_key_value<false>(span, index, w.key_conv, w.value_conv, b);
         }
-        const std::int32_t width = span.width;
-        const std::int32_t rows  = span.batch;
-        Tensor q3                = b.q.view({Text::query_size, width, rows});
-        Tensor r3                = b.r.view({Text::relative_size, width, rows});
-        const Tensor k3          = b.k_conv.view({Text::kv_size, width, rows});
-        const Tensor v3          = b.v_conv.view({Text::kv_size, width, rows});
-        const Tensor sink3       = b.sink.view({Text::query_heads, width, rows});
-        const Tensor gate3       = b.gate.view({Text::query_size, width, rows});
-        Tensor attention3        = b.attention.view({Text::query_size, width, rows});
-        const ops::RelativeAttentionBatch batch{
-            .positions = span.positions, .selectors = span.selectors, .valid = Tensor()};
-        const ops::RelativeAttentionCache cache = [&]() -> ops::RelativeAttentionCache {
-            if constexpr (kGlobal) {
-                return global_view(visit.global_slot);
-            } else {
-                return ops::RelativeSlidingCache{.ring = rings->layer_view(visit.sliding_slot),
-                                                 .displaced_k = b.displaced_k,
-                                                 .displaced_v = b.displaced_v};
-            }
-        }();
-        ops::relative_attention_prologue(q3, k3, v3, r3, w.geometry.query_clip_scale,
-                                         w.geometry.relative_clip_scale, batch, cache, stream);
-        ops::relative_attention(q3, r3, w.geometry.relative_profile, sink3, gate3, batch, cache,
-                                span.max_visible, workspace, attention3, stream);
+        if (span.segments.data != nullptr) {
+            segmented_attention<kGlobal>(w, visit, span, b);
+        } else {
+            lane_attention<kGlobal>(w, visit, span, b);
+        }
         Variant::project_output(w.projection, b.attention, b.projected, stream);
         if (lora != nullptr) {
             lora_apply({{&lora->output, &b.projected, b.attention}}, span.adapters);
@@ -2730,6 +2878,62 @@ private:
                         out);
             stack.partial = target;
         }
+    }
+
+    // A visit's attention over the lane caches: writes the span's K/V into its ring or pages.
+    template <bool kGlobal, class Layer>
+    void lane_attention(const Layer& w, const Visit& visit, const SpanControl& span,
+                        SpanBuffers& b) {
+        cudaStream_t stream      = device.stream;
+        const std::int32_t width = span.width;
+        const std::int32_t rows  = span.batch;
+        Tensor q3                = b.q.view({Text::query_size, width, rows});
+        Tensor r3                = b.r.view({Text::relative_size, width, rows});
+        const Tensor k3          = b.k_conv.view({Text::kv_size, width, rows});
+        const Tensor v3          = b.v_conv.view({Text::kv_size, width, rows});
+        const Tensor sink3       = b.sink.view({Text::query_heads, width, rows});
+        const Tensor gate3       = b.gate.view({Text::query_size, width, rows});
+        Tensor attention3        = b.attention.view({Text::query_size, width, rows});
+        const ops::RelativeAttentionBatch batch{
+            .positions = span.positions, .selectors = span.selectors, .valid = Tensor()};
+        const ops::RelativeAttentionCache cache = [&]() -> ops::RelativeAttentionCache {
+            if constexpr (kGlobal) {
+                return global_view(visit.global_slot);
+            } else {
+                return ops::RelativeSlidingCache{.ring = rings->layer_view(visit.sliding_slot),
+                                                 .displaced_k = b.displaced_k,
+                                                 .displaced_v = b.displaced_v};
+            }
+        }();
+        ops::relative_attention_prologue(q3, k3, v3, r3, w.geometry.query_clip_scale,
+                                         w.geometry.relative_clip_scale, batch, cache, stream);
+        ops::relative_attention(q3, r3, w.geometry.relative_profile, sink3, gate3, batch, cache,
+                                span.max_visible, workspace, attention3, stream);
+    }
+
+    // A branch pass's attention: the packed branches read the lane's ring or pages below the
+    // committed frontier and their own private K/V; the lane state is never written.
+    template <bool kGlobal, class Layer>
+    void segmented_attention(const Layer& w, const Visit& visit, const SpanControl& span,
+                             SpanBuffers& b) {
+        auto scope                              = workspace.scope();
+        const ops::RelativeSegmentedState state = [&]() -> ops::RelativeSegmentedState {
+            if constexpr (kGlobal) {
+                return global_view(visit.global_slot);
+            } else {
+                return rings->layer_view(visit.sliding_slot);
+            }
+        }();
+        const ops::RelativeSegmentedPass pass{.segments = span.segments,
+                                              .selector = span.selectors,
+                                              .frontier = span.segment_frontier};
+        const ops::RelativeSegmentedKV own =
+            ops::allocate_relative_segmented_kv(workspace, state, span.width);
+        ops::relative_attention_segmented_prologue(
+            b.q, b.k_conv, b.v_conv, b.r, w.geometry.query_clip_scale,
+            w.geometry.relative_clip_scale, pass, state, own, device.stream);
+        ops::relative_attention_segmented(b.q, b.r, w.geometry.relative_profile, b.sink, b.gate,
+                                          pass, state, own, workspace, b.attention, device.stream);
     }
 };
 

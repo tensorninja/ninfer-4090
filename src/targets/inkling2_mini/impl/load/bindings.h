@@ -79,6 +79,7 @@ struct LeafTypes {
     using TextConfig                        = detail::TextConfig;
     using DSparkConfig                      = detail::DSparkConfig;
     using VisionConfig                      = detail::VisionConfig;
+    using DecisionConfig                    = detail::DecisionConfig;
     using SlidingAttentionProjectionWeights = SlidingProjectionPayload;
     using GlobalAttentionProjectionWeights  = GlobalProjectionPayload;
     using LoopControllerWeights             = LoopControllerPayload;

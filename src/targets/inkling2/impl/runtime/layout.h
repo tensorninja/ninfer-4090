@@ -16,6 +16,7 @@
 #include "ninfer/types.h"
 #include "runtime/lora/slot_residency.h"
 #include "targets/inkling2/impl/runtime/dspark.h"
+#include <ninfer/targets/inkling2/decision.h>
 #include <ninfer/targets/inkling2/lane_state.h>
 #include <ninfer/targets/inkling2/schedule.h>
 #include <ninfer/targets/inkling2/startup_features.h>
@@ -139,6 +140,12 @@ struct PersistentLayout {
     TensorRegion image_rows;     // projected BF16 rows, kept across interleaved prefill chunks
     LayoutRegion decode_ingress; // DecodeIngress
     TensorRegion blend_sync;     // I32 [kLoopMessageBlendSyncInts]: loop_message_blend counters
+    // With a LoRA bank, FP32 [pointer_dim, kMaximumDecisionOptions, lanes]: the option keys of each
+    // lane's long decision branch in flight, which outlive the chunk that projected them.
+    TensorRegion decision_keys;
+    // With a LoRA bank, kDecisionSavedBytes per lane: the sliding rings and committed conv slot a
+    // long decision branch overwrites, restored when the branch ends.
+    LayoutRegion decision_saved;
     // DSpark (see DSparkState); empty without the drafter.
     TensorRegion dspark_features;
     TensorRegion dspark_folded_weight;
@@ -181,6 +188,14 @@ template <class Text>
     return spec;
 }
 
+// A lane's sliding-visit rings at a full window and its committed conv slot, the lane state of a
+// decision (which never drafts).
+template <class Text>
+inline constexpr std::size_t kDecisionSavedBytes =
+    static_cast<std::size_t>(kSlidingVisits<Text>) * 2U * Text::sliding_window *
+        LaneStateGeometry<Text>::kv_row_bytes +
+    LaneStateGeometry<Text>::conv_slot_bytes;
+
 template <class Text>
 [[nodiscard]] PersistentLayout<Text> plan_persistent(const PlanInputs& inputs,
                                                      std::uint32_t page_groups) {
@@ -215,6 +230,15 @@ template <class Text>
     layout.decode_ingress = builder.add(sizeof(DecodeIngress), 256, "inkling2 decode ingress");
     layout.blend_sync     = builder.add_tensor(DType::I32, {ops::kLoopMessageBlendSyncInts}, 256,
                                                "inkling2 loop blend sync");
+    if (inputs.lora_enabled()) {
+        layout.decision_keys = builder.add_tensor(
+            DType::FP32,
+            {kDecisionPointerDim, static_cast<std::int32_t>(kMaximumDecisionOptions), lanes}, 256,
+            "inkling2 decision long-branch keys");
+        layout.decision_saved =
+            builder.add(static_cast<std::size_t>(lanes) * kDecisionSavedBytes<Text>, 256,
+                        "inkling2 decision long-branch lane state");
+    }
     if (inputs.features.dspark) {
         constexpr auto block = static_cast<std::int32_t>(kDSparkBlock);
         layout.dspark_features =
@@ -269,9 +293,11 @@ struct SpanBuffers {
     DSparkContextBuffers context;
 };
 
+// A `sampled` span also allocates the readout's logits and sampled tokens; a decision span reads
+// only its final hidden.
 template <class Variant, class Arena>
 [[nodiscard]] SpanBuffers allocate_span(Arena& arena, std::int32_t width, std::int32_t batch,
-                                        std::int32_t readout, bool dspark) {
+                                        std::int32_t readout, bool dspark, bool sampled) {
     using Text           = typename Variant::TextConfig;
     const std::int32_t t = width * batch;
     const std::int32_t d = Text::hidden;
@@ -301,9 +327,11 @@ template <class Variant, class Arena>
         out.displaced_k = arena.alloc(DType::BF16, {Text::kv_size, width, batch});
         out.displaced_v = arena.alloc(DType::BF16, {Text::kv_size, width, batch});
     }
-    out.hidden  = arena.alloc(DType::BF16, {d, readout});
-    out.logits  = arena.alloc(DType::FP32, {Text::vocab_rows, readout});
-    out.sampled = arena.alloc(DType::I32, {readout});
+    out.hidden = arena.alloc(DType::BF16, {d, readout});
+    if (sampled) {
+        out.logits  = arena.alloc(DType::FP32, {Text::vocab_rows, readout});
+        out.sampled = arena.alloc(DType::I32, {readout});
+    }
     if (dspark) {
         out.taps    = arena.alloc(DType::BF16, {d, t, 4});
         out.context = DSpark<Variant>::allocate_context(arena, width, batch);
@@ -360,7 +388,7 @@ template <class Variant>
 [[nodiscard]] std::size_t span_workspace_bytes(const PlanInputs& inputs, std::int32_t width,
                                                std::int32_t batch, std::int32_t readout) {
     WorkspaceLayoutBuilder builder;
-    (void)allocate_span<Variant>(builder, width, batch, readout, inputs.features.dspark);
+    (void)allocate_span<Variant>(builder, width, batch, readout, inputs.features.dspark, true);
     return builder.peak_bytes(256) + span_op_bytes<Variant>(inputs, width, batch, readout) + 4096U;
 }
 
@@ -383,12 +411,84 @@ template <class Variant>
     }
     {
         auto scope = builder.scope();
-        (void)allocate_span<Variant>(builder, width, batch, width * batch, true);
+        (void)allocate_span<Variant>(builder, width, batch, width * batch, true, true);
         (void)builder.alloc_bytes(
             std::max<std::size_t>({1, span_op_bytes<Variant>(inputs, width, batch, width * batch),
                                    ops::speculative_accept_block_drafts_workspace_capacity_bytes(
                                        Text::token_domain, drafts, batch)}));
     }
+    return builder.peak_bytes(256) + 4096U;
+}
+
+// One decision unit's pointer-head scratch, allocated after its span's buffers: the readout column
+// tables, the gathered BF16 readouts, their FP32 projections and the option probabilities.
+struct DecisionHeadScratch {
+    Tensor query_columns; // I32 [chunk]
+    Tensor key_columns;   // I32 [keys]
+    Tensor questions;     // I32 [3, chunk]: decide column, first key, key count
+    Tensor query_hidden;  // BF16 [D, chunk]
+    Tensor key_hidden;    // BF16 [D, keys]
+    Tensor queries;       // FP32 [P, chunk]
+    Tensor keys;          // FP32 [P, keys]
+    Tensor probabilities; // FP32 [keys]
+};
+
+template <class Variant, class Arena>
+[[nodiscard]] DecisionHeadScratch allocate_decision_head(Arena& arena, std::int32_t chunk) {
+    using Text                     = typename Variant::TextConfig;
+    constexpr std::int32_t pointer = Variant::DecisionConfig::pointer_dim;
+    const std::int32_t keys = std::max(chunk, static_cast<std::int32_t>(kMaximumDecisionOptions));
+    DecisionHeadScratch out;
+    out.query_columns = arena.alloc(DType::I32, {chunk});
+    out.key_columns   = arena.alloc(DType::I32, {keys});
+    out.questions     = arena.alloc(DType::I32, {3, chunk});
+    out.query_hidden  = arena.alloc(DType::BF16, {Text::hidden, chunk});
+    out.key_hidden    = arena.alloc(DType::BF16, {Text::hidden, keys});
+    out.queries       = arena.alloc(DType::FP32, {pointer, chunk});
+    out.keys          = arena.alloc(DType::FP32, {pointer, keys});
+    out.probabilities = arena.alloc(DType::FP32, {keys});
+    return out;
+}
+
+// Workspace of one decision unit of at most `prefill_chunk` columns: a state chunk or long-branch
+// chunk (the ordinary prefill visits) or a branch pass (the segmented attention over private
+// branch K/V), then the pointer head over the span's final hidden.
+template <class Variant>
+[[nodiscard]] std::size_t decision_workspace_bytes(const PlanInputs& inputs) {
+    using Text           = typename Variant::TextConfig;
+    const auto chunk     = static_cast<std::int32_t>(inputs.prefill_chunk);
+    const auto visible   = static_cast<int>(inputs.capacity);
+    const auto rank      = static_cast<std::int32_t>(inputs.lora.sizing_rank);
+    const int frontier   = std::min(visible, ops::kRelativeAttentionMaxContext - chunk);
+    const KvCodec& codec = inputs.codec;
+    const PagedKVBatchLayerView paged{.head_dim     = Text::head_dim,
+                                      .num_kv_heads = Text::kv_heads,
+                                      .dtype        = codec.dtype,
+                                      .quant_group  = codec.quant_group,
+                                      .packed_v     = codec.packed_v,
+                                      .rotate_k     = codec.rotate_k,
+                                      .rotate_v     = codec.rotate_v,
+                                      .packed_k     = codec.packed_k,
+                                      .e8_root      = codec.e8_root};
+    const auto segmented = [&](const ops::RelativeSegmentedState& state, bool sliding) {
+        WorkspaceLayoutBuilder own;
+        (void)ops::allocate_relative_segmented_kv(own, state, chunk);
+        return own.peak_bytes(256) +
+               ops::relative_attention_segmented_workspace_bytes(sliding, frontier, chunk);
+    };
+    WorkspaceLayoutBuilder builder;
+    (void)allocate_span<Variant>(builder, chunk, 1, chunk, false, false);
+    {
+        auto scope = builder.scope();
+        (void)builder.alloc_bytes(
+            std::max({ops::relative_attention_workspace_bytes(true, visible, chunk, 1),
+                      ops::relative_attention_workspace_bytes(false, visible, chunk, 1),
+                      segmented(CyclicKVCacheLayerView{}, true), segmented(paged, false),
+                      Variant::post_mixer_workspace_bytes(chunk, rank),
+                      ops::lora_delta_add_workspace_capacity_bytes(rank, ops::kMaximumLoraSites,
+                                                                   chunk, chunk)}));
+    }
+    (void)allocate_decision_head<Variant>(builder, chunk);
     return builder.peak_bytes(256) + 4096U;
 }
 
@@ -411,9 +511,12 @@ template <class Variant>
                 std::max(speculative, speculative_workspace_bytes<Variant>(inputs, batch));
         }
     }
+    // Decisions run only with a LoRA bank, whose slots carry the pointer heads.
+    const std::size_t decision =
+        inputs.lora_enabled() ? decision_workspace_bytes<Variant>(inputs) : 0;
     return std::max({span_workspace_bytes<Variant>(inputs, chunk, 1, 1),
                      span_workspace_bytes<Variant>(inputs, 1, lanes, lanes), vision_bytes,
-                     speculative});
+                     speculative, decision});
 }
 
 } // namespace ninfer::targets::inkling2::detail

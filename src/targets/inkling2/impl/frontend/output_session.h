@@ -79,6 +79,8 @@ private:
 // within one channel's published text; a channel switch ends a pending partial match.
 class OutputSession {
 public:
+    // An empty session, held by a request that publishes no output (a System One decision).
+    OutputSession() = default;
     OutputSession(std::shared_ptr<const Tokenizer> tokenizer, StopPolicy policy,
                   OutputOptions output);
 
