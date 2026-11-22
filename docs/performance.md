@@ -435,14 +435,14 @@ Served behavior, v1 and v2 on the same build:
 | MTP3 acceptance, 30 requests | 56.2% | 57.6% |
 | MTP3 tokens per round | 2.68 | 2.73 |
 | Decode tok/s per request at concurrency 3 | 96.5 | 99.5 |
-| `decision-1` development accuracy, 1,264 questions | 87.10% | 87.18% |
-| `decision-1` development Brier score | 0.1841 | 0.1825 |
+| `qwen3.8-27b-decision-1` development accuracy, 1,264 questions | 87.10% | 87.18% |
+| `qwen3.8-27b-decision-1` development Brier score | 0.1841 | 0.1825 |
 
 The MTP workload is the three `long_decode_aime26` fixtures and the twelve cross-scenario fixtures,
 seeds 42 and 43, `rk4v4` KV, thinking replies capped at 16,384 tokens and other replies at 4,096.
-The decision check serves `decision-1` with BF16 KV. Its v1 accuracy matches the development row
+The decision check serves `qwen3.8-27b-decision-1` with BF16 KV. Its v1 accuracy matches the development row
 in [`qwen3.8-27b-lora-adapters.md`](maintainer/qwen3.8-27b-lora-adapters.md). The
-`decision-1` and `caveman-1` adapters predate v2 and were not retrained for it. `caveman-1` passes
+`qwen3.8-27b-decision-1` and `caveman-1` adapters predate v2 and were not retrained for it. `caveman-1` passes
 the real-artifact LoRA test on v2.
 
 ### `groupwise-int`
@@ -959,7 +959,7 @@ projections for that token. See the [grouped Op contract](../include/ninfer/ops/
 ### System One decision latency
 
 Decisions were measured on the same card and toolchain with the decision adapter
-`decision-1` (rank 16 on the six registered modules, plus its pointer head). The KV
+`qwen3.8-27b-decision-1` (rank 16 on the six registered modules, plus its pointer head). The KV
 cache was BF16, the configuration decisions are qualified on
 ([System One fidelity](serving.md#system-one-fidelity)), with one lane and a 73,728-token context.
 `scripts/decision_probe.py` drives `/typesafe/v1/systemone` and reads every decision's
@@ -1024,7 +1024,7 @@ stay within kev's per-question tolerance.
 One `ninfer-serve` process served chat and decisions at once on the same card and toolchain,
 2026-09-30: BF16 KV, MTP with three draft tokens, four lanes, a 32,768-token context, prefix reuse
 and the continuation cache at their defaults, and a two-slot adapter bank. The pool held
-`decision-1` and one generative adapter, a rank-16 style adapter on the same seven sites,
+`qwen3.8-27b-decision-1` and one generative adapter, a rank-16 style adapter on the same seven sites,
 so both stayed resident and no measured phase swapped. `scripts/dual_load_probe.py` ran three 90 s
 phases. Decisions alone is a closed loop: each decision is submitted as soon as the previous one
 returns, with six questions over one 8,162-token state that stays retained. Chat alone is two greedy

@@ -185,17 +185,36 @@ std::string python_json_dumps(const nlohmann::ordered_json& value, const DumpSty
 }
 
 std::string response_body(std::string_view model, const nlohmann::ordered_json& answers,
-                          std::uint32_t input_tokens, std::uint32_t output_tokens,
-                          double latency_ms) {
+                          const DecisionSummary& summary, std::uint32_t output_tokens,
+                          double latency_ms, bool truncate_states) {
     Json usage             = Json::object();
-    usage["input_tokens"]  = input_tokens;
+    usage["input_tokens"]  = summary.input_tokens();
     usage["output_tokens"] = output_tokens;
     Json body              = Json::object();
     body["model"]          = std::string(model);
     body["answers"]        = answers;
     body["usage"]          = std::move(usage);
     body["latency_ms"]     = python_round(latency_ms, 1);
+    if (truncate_states) {
+        body["usage"]["state_tokens"]      = summary.state_tokens + summary.discarded_state_tokens;
+        body["usage"]["state_tokens_used"] = summary.state_tokens;
+        body["truncated"]                  = summary.state_truncated();
+    }
     return python_json_dumps(body, kFastApi);
+}
+
+std::string state_overflow_detail(const DecisionStateTooLong& error) {
+    const auto grouped = [](std::size_t n) {
+        auto s = std::to_string(n);
+        for (auto i = s.size(); i > 3; i -= 3) { s.insert(i - 3, 1, ','); }
+        return s;
+    };
+    const auto limit = grouped(error.max_state_tokens);
+    return "state is " + grouped(error.state_tokens) + " tokens, over the " + limit +
+           "-token limit (the <state> token included): shorten the document or split it across "
+           "requests; "
+           "or start the server with KEV_TRUNCATE_STATES=1 to read only its first " +
+           limit + " tokens (responses then say truncated: true)";
 }
 
 std::string error_body(const nlohmann::ordered_json& detail) {

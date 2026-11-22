@@ -345,7 +345,7 @@ export interface DecisionSummary {
   stateTokensPerSecond: number | null
   /** Branch tokens over summed branch seconds; null when no branch ran measurably. */
   branchTokensPerSecond: number | null
-  /** States cut to the target's state limit, as kev cuts them. */
+  /** States the server truncated. */
   truncatedStates: number
 }
 

@@ -110,7 +110,7 @@ under a procedure declared before the run.
 
 On the test split with BF16 KV, `score` questions are the weakest type at 0.550 accuracy, against
 0.904 for `choice` and 0.913 for `noul`. The trainer's own development scoring of the same weights
-gave 0.858 accuracy and ECE 0.032. For comparison, `decision-1` on Qwen3.8-27B reaches 0.856 test
+gave 0.858 accuracy and ECE 0.032. For comparison, `qwen3.8-27b-decision-1` on Qwen3.8-27B reaches 0.856 test
 accuracy with ECE 0.020.
 
 ## Training

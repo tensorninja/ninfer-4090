@@ -57,6 +57,8 @@ std::string new_typesafe_request_id() {
 SystemOneService::SystemOneService(GenerationService& generation, const ServeOptions& options,
                                    std::string public_model_id, const DecisionModels& models)
     : generation_(generation), models_(models), public_model_id_(std::move(public_model_id)) {
+    truncate_states_  = options.systemone_truncate_states;
+    max_state_tokens_ = generation.load_summary().decision_limits.max_state_tokens;
     binding_ = so::alias_binding(models_.adapters(), options.systemone_default);
     const ninfer::MemorySummary memory = generation.memory_summary();
     kv_cache_                          = memory.kv_cache;
@@ -85,6 +87,8 @@ nlohmann::ordered_json SystemOneService::card(std::string_view name,
     card["kv_cache"]     = kv_cache_name(kv_cache_);
     card["max_context"]  = max_context_;
     card["prefix_reuse"] = prefix_reuse_;
+    card["max_state_tokens"] = max_state_tokens_;
+    card["truncate_states"]  = truncate_states_;
     return card;
 }
 
@@ -124,7 +128,10 @@ PreparedSystemOne SystemOneService::prepare(std::string_view body) const {
     prepared.questions = std::move(request.questions);
     const double parse_seconds = std::chrono::duration<double>(Clock::now() - received).count();
     try {
+        if (truncate_states_) { request.input.overflow = DecisionStateOverflow::TruncateText; }
         prepared.decision = generation_.prepare_decision(std::move(request.input), adapter->name);
+    } catch (const DecisionStateTooLong& error) {
+        throw SystemOneError(422, so::state_overflow_detail(error));
     } catch (const ninfer::DecisionInputError& error) {
         throw SystemOneError(422, error.what());
     } catch (const ninfer::RequestError& error) { throw_engine_error(error); }
@@ -142,10 +149,9 @@ SystemOneOutcome SystemOneService::run(PreparedSystemOne& prepared,
     } catch (const ninfer::RequestError& error) { throw_engine_error(error); }
     const Json answers    = so::to_answers(outcome.result.probabilities, prepared.questions);
     outcome.output_tokens = generation_.count_text_tokens(so::python_json_dumps(answers));
-    outcome.body          = so::response_body(prepared.adapter, answers,
-                                              outcome.result.summary.input_tokens(),
-                                              outcome.output_tokens,
-                                              outcome.result.timings.engine_seconds() * 1000.0);
+    outcome.body =
+        so::response_body(prepared.adapter, answers, outcome.result.summary, outcome.output_tokens,
+                          outcome.result.timings.engine_seconds() * 1000.0, truncate_states_);
     return outcome;
 }
 

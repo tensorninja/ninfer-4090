@@ -127,6 +127,10 @@ every state from zero without restoring or retaining one. For parity tooling,
 probabilities and the engine's accounting, and `--systemone-dump-prepared FILE` writes each
 decision's token layout.
 
+The CLI rejects a rendered state over 65,536 tokens, including its delimiter. To serve TypeSafe
+requests that may truncate, start `ninfer-serve` with `--systemone-truncate-states`. See
+[System One decisions](serving.md#system-one-decisions) for the response fields.
+
 Inkling 2 Mini answers the same bodies with its own decision adapter:
 
 ```bash

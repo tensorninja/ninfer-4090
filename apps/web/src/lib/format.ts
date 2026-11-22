@@ -107,8 +107,7 @@ export function energyPerMillionTokens(joulesPerTok: number | null): string {
 }
 
 /**
- * The note after a truncated state's token count. TypeSafe cuts a state to the loaded target's
- * declared limit, which the System One surface reports; a log without it gets the limit unnamed.
+ * Shown only when the server opted into truncation and actually cut this state.
  */
 export const stateCutNote = (limit: number | undefined) =>
   limit ? ` (cut to ${limit.toLocaleString('en-US')})` : ' (cut to the state limit)'

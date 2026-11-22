@@ -157,7 +157,7 @@ export interface SystemOneSurface {
   target?: string
   /** Schema 26: the KV codec decision states are stored in. */
   kv_cache?: string
-  /** Schema 26: the target's state limit, the length TypeSafe cuts a longer state to. */
+  /** Schema 26: the target's state limit, including the delimiter. */
   max_state_tokens?: number
   /** Schema 26: the target's limit on a state plus one question branch. */
   max_row_tokens?: number

@@ -319,7 +319,7 @@ Json decision_request_json(const DecisionLogContext& context) {
                 {"images", summary.images},
                 {"vision_tokens", summary.vision_tokens},
                 {"state_tokens", summary.state_tokens},
-                {"state_truncated", summary.state_truncated},
+                {"state_truncated", summary.state_truncated()},
                 {"branch_tokens", summary.branch_tokens},
                 {"longest_branch", summary.longest_branch},
                 {"input_tokens", summary.input_tokens()}};
@@ -576,7 +576,7 @@ std::string format_decision_start(const DecisionLogContext& context) {
         << context.protocol << " model=" << context.model << " adapter=" << context.adapter
         << " questions=" << summary.questions << " options=" << summary.options
         << " images=" << summary.images << " vision_tokens=" << summary.vision_tokens
-        << " state=" << summary.state_tokens << (summary.state_truncated ? " (truncated)" : "")
+        << " state=" << summary.state_tokens << (summary.state_truncated() ? " (truncated)" : "")
         << " branches=" << summary.branch_tokens << " longest_branch=" << summary.longest_branch
         << " reuse=" << (context.allow_prefix_reuse ? "on" : "off") << " \xE2\x86\x92 submitted";
     return out.str();

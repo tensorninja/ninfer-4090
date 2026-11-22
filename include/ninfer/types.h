@@ -749,7 +749,7 @@ struct DecisionQuestion {
 
 enum class ImageDetail : std::uint8_t { Auto, Low, High, Original };
 enum class DecisionPartKind : std::uint8_t { Text, Image };
-enum class DecisionStateOverflow : std::uint8_t { TruncateText, Reject };
+enum class DecisionStateOverflow : std::uint8_t { Reject, TruncateText };
 
 struct DecisionPart {
     DecisionPartKind kind = DecisionPartKind::Text;
@@ -762,7 +762,7 @@ struct DecisionPart {
 struct DecisionInput {
     std::vector<DecisionPart> state;
     std::vector<DecisionQuestion> questions;
-    DecisionStateOverflow overflow = DecisionStateOverflow::TruncateText;
+    DecisionStateOverflow overflow = DecisionStateOverflow::Reject;
 };
 
 // Token accounting of one prepared decision.
@@ -776,8 +776,9 @@ struct DecisionSummary {
     std::uint32_t options        = 0;
     std::uint32_t images         = 0;
     std::uint32_t vision_tokens  = 0;
-    // The state text encoded to more tokens than a state holds and was cut to its head.
-    bool state_truncated = false;
+    std::size_t discarded_state_tokens = 0;
+
+    [[nodiscard]] bool state_truncated() const noexcept { return discarded_state_tokens != 0; }
 
     [[nodiscard]] std::uint32_t input_tokens() const noexcept {
         return state_tokens + branch_tokens;
@@ -797,9 +798,20 @@ struct DecisionBranch {
 };
 
 // A decision that does not fit its token budgets. `what()` is the client-visible detail.
-class DecisionInputError final : public std::invalid_argument {
+class DecisionInputError : public std::invalid_argument {
 public:
     using std::invalid_argument::invalid_argument;
+};
+
+class DecisionStateTooLong final : public DecisionInputError {
+public:
+    DecisionStateTooLong(std::size_t count, std::uint32_t limit)
+        : DecisionInputError("state too long: " + std::to_string(count) + " tokens (state limit " +
+                             std::to_string(limit) + ")"),
+          state_tokens(count), max_state_tokens(limit) {}
+
+    const std::size_t state_tokens;
+    const std::uint32_t max_state_tokens;
 };
 
 enum class DecisionMediaErrorKind : std::uint8_t { InvalidMedia, BudgetExceeded };

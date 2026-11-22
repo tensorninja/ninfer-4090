@@ -138,8 +138,8 @@ to multiples of 40 pixels. Each image contributes marker `200005` followed by
 All rows, including the marker, count toward the budget. TypeSafe states contain only rendered text.
 
 The state limit is 65,536 tokens including `state_token`. Each state plus one branch must fit
-73,728 tokens and the configured lane context. TypeSafe keeps the first 65,536 state tokens and
-rejects a row that still does not fit. OpenAI rejects overflow without truncating text or images.
+73,728 tokens and the configured lane context. Both APIs reject a longer state by default. Only
+TypeSafe can keep the first 65,536 state tokens when the server enables `--systemone-truncate-states`.
 
 Prefill the state once to frontier `F`, computing Vision once for uncached images. Pack complete
 branches within the pass budget. Token `j` of each branch has absolute position `F+j` starting

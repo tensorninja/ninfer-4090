@@ -66,6 +66,14 @@ function CardTip({ card }: { card: ModelCard }) {
     ['max context', card.max_context ? `${count(card.max_context)} tokens` : ''],
     ['max state', card.max_state_tokens ? `${count(card.max_state_tokens)} tokens` : ''],
     [
+      'overlong states',
+      card.truncate_states === undefined
+        ? ''
+        : card.truncate_states
+          ? 'truncated'
+          : 'rejected (HTTP 422)',
+    ],
+    [
       'vision',
       card.vision === undefined ? '' : card.vision ? 'enabled' : 'disabled (--vision required)',
     ],

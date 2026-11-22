@@ -87,8 +87,7 @@ def served_target(url, api_key):
     """The loaded target, its KV codec and its state cap, from the server's /telemetry.
 
     The cap is the target's declared state limit, or the lane context when that is smaller.
-    TypeSafe truncates a state above the declared limit and a state above the lane context does
-    not fit, so a point above the cap cannot be measured.
+    A point above the cap cannot be measured: the server either rejects it or reads fewer tokens.
     """
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     request = urllib.request.Request(url.rstrip("/") + "/telemetry", headers=headers)

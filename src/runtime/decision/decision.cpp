@@ -28,6 +28,17 @@ std::uint32_t checked_u32(std::size_t value) {
 
 } // namespace
 
+std::size_t admit_state(std::vector<TokenId>& tokens, DecisionStateOverflow overflow,
+                        bool has_images) {
+    if (tokens.size() <= kMaxStateTokens) { return 0; }
+    if (has_images || overflow == DecisionStateOverflow::Reject) {
+        throw DecisionStateTooLong(tokens.size(), kMaxStateTokens);
+    }
+    const auto discarded = tokens.size() - kMaxStateTokens;
+    tokens.resize(kMaxStateTokens);
+    return discarded;
+}
+
 std::uint64_t decision_context_tokens(const DecisionLayout& layout) noexcept {
     std::uint32_t longest = 0;
     for (const DecisionBranch& branch : layout.branches) {

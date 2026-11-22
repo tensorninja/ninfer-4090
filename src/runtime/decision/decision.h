@@ -25,6 +25,10 @@ inline constexpr std::uint32_t kMaxStateTokens = 65536;
 inline constexpr std::uint32_t kMaxRowTokens   = kMaxStateTokens + 8192;
 inline constexpr DecisionLimits kLimits{kMaxStateTokens, kMaxRowTokens};
 
+// Apply the limit to the encoded state, including its delimiter. Return the number discarded.
+[[nodiscard]] std::size_t admit_state(std::vector<TokenId>& tokens, DecisionStateOverflow overflow,
+                                      bool has_images);
+
 // Delimiter token names in kev's order: state, question, option open, option close, decide.
 using DelimiterNames = std::array<std::string_view, 5>;
 
