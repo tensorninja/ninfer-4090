@@ -95,6 +95,7 @@ int main() {
                                                          .description  = "routing decisions",
                                                          .release_date = "2026-09-20"}};
     load.decisions_supported  = true;
+    load.decision_limits      = {.max_state_tokens = 65536, .max_row_tokens = 73728};
     load.lora_rank            = 16;
     load.lora_device_bytes    = 176947200;
     load.lora_file_bytes      = 88473600;
@@ -165,6 +166,11 @@ int main() {
                           server.at("systemone").at("alias") == "jev-latest" &&
                           server.at("systemone").at("binding") == "decider",
                       "System One surface missing from server_start");
+    failures += check(server.at("systemone").at("target") == "qwen3_8_27b" &&
+                          server.at("systemone").at("kv_cache") == "int8-group64" &&
+                          server.at("systemone").at("max_state_tokens") == 65536 &&
+                          server.at("systemone").at("max_row_tokens") == 73728,
+                      "System One surface missing its target, KV codec or decision limits");
     failures += check(server.at("adapters").at("rank") == 16, "adapter rank missing");
     failures += check(server.at("adapters").at("device_bytes") == 176947200,
                       "adapter bank device bytes missing");
@@ -469,9 +475,9 @@ int main() {
         const Json& decision_request = decision_done.at("request");
         failures +=
             check(decision_start.at("event") == "decision_start" &&
-                      decision_start.at("schema_version") == 25 &&
-                      decision_done.at("schema_version") == 25 &&
-                      decision_error.at("schema_version") == 25 &&
+                      decision_start.at("schema_version") == 26 &&
+                      decision_done.at("schema_version") == 26 &&
+                      decision_error.at("schema_version") == 26 &&
                       decision_start.at("request") == decision_request &&
                       decision_error.at("request") == decision_request &&
                       decision_request.at("request_id") == logged.id &&

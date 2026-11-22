@@ -5,9 +5,9 @@ import { DECISION_PHASES, DecisionWaterfall } from '../components/decision'
 import { Info } from '../components/tooltip'
 import { Pill } from '../components/ui'
 import { decisionLatency, decisionPhases, SOURCE_COLOR } from '../lib/derive'
-import { count, rate, seconds } from '../lib/format'
+import { count, rate, seconds, stateCutNote } from '../lib/format'
 import type { DecisionContext } from '../lib/records'
-import type { Facts } from './engine'
+import type { DecisionTarget, Facts } from './engine'
 
 const plural = (n: number, word: string) => `${count(n)} ${word}${n === 1 ? '' : 's'}`
 
@@ -42,7 +42,15 @@ function Phases({ record }: { record: Extract<Facts, { kind: 'done' }>['record']
   )
 }
 
-export function EngineFacts({ facts, onGoLive }: { facts: Facts; onGoLive: () => void }) {
+export function EngineFacts({
+  facts,
+  target,
+  onGoLive,
+}: {
+  facts: Facts
+  target: DecisionTarget
+  onGoLive: () => void
+}) {
   let body: React.ReactNode
   let tone: 'neutral' | 'accent' | 'warning' | 'danger' = 'neutral'
   let badge = ''
@@ -59,7 +67,7 @@ export function EngineFacts({ facts, onGoLive }: { facts: Facts; onGoLive: () =>
           <dt>state</dt>
           <dd>
             {plural(request.state_tokens, 'token')}
-            {request.state_truncated ? ' (cut to 65,536)' : ''}:{' '}
+            {request.state_truncated ? stateCutNote(target.max_state_tokens) : ''}:{' '}
             {reused > 0 ? (
               <>
                 <b style={{ color: SOURCE_COLOR[result.state_source] }}>{count(reused)} reused</b>{' '}
@@ -112,7 +120,7 @@ export function EngineFacts({ facts, onGoLive }: { facts: Facts; onGoLive: () =>
         <dt>state</dt>
         <dd>
           {plural(request.state_tokens, 'token')}
-          {request.state_truncated ? ' (cut to 65,536)' : ''} · longest branch{' '}
+          {request.state_truncated ? stateCutNote(target.max_state_tokens) : ''} · longest branch{' '}
           {count(request.longest_branch)}
         </dd>
         <Layout request={request} />

@@ -105,9 +105,12 @@ int main(int argc, char** argv) {
             }
             if (decision_adapters) {
                 const std::string binding = server.systemone_alias_binding();
-                ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Info,
-                                                 "OpenAI Decisions: POST /v1/decisions (text "
-                                                 "only), model names from /v1/models");
+                ninfer::serve::write_console_log(
+                    ninfer::serve::ConsoleLogLevel::Info,
+                    std::string("OpenAI Decisions: POST /v1/decisions (") +
+                        (load.decision_images_supported ? "text and images"
+                                                        : "text only; images need --vision") +
+                        "), model names from /v1/models");
                 ninfer::serve::write_console_log(
                     ninfer::serve::ConsoleLogLevel::Info,
                     "System One: POST /typesafe/v1/systemone, default model " +

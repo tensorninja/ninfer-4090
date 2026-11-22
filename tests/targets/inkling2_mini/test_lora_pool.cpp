@@ -89,14 +89,23 @@ ninfer::LoraOptions pool_options(const PoolDirectory& pool) {
     return options;
 }
 
-// Discovery against `spec` must refuse an adapter converted for another base model.
-void check_refused(const char* adapter, const PoolSpec& spec, const std::string& what) {
+// Discovery against `spec` must refuse an adapter converted for another base model, naming the
+// adapter's base model and the loaded one.
+void check_refused(const char* adapter, const PoolSpec& spec, const std::string& foreign_model,
+                   const std::string& what) {
     PoolDirectory pool("foreign");
     pool.add("foreign", adapter);
     try {
         (void)discover_pool(pool_options(pool), spec, {});
         check(false, what);
-    } catch (const std::exception& error) { std::cout << "  refused: " << error.what() << '\n'; }
+    } catch (const std::exception& error) {
+        const std::string message = error.what();
+        std::cout << "  refused: " << message << '\n';
+        check(message.find("foreign.lora.ninfer: is an adapter for '" + foreign_model +
+                           "', but the loaded model is '" + spec.model_id + "'") !=
+                  std::string::npos,
+              what + ": the error names both base models");
+    }
 }
 
 std::vector<unsigned char> read_slot(const Bank& bank, std::uint32_t slot) {
@@ -196,10 +205,15 @@ int main() {
     }
 
 #if NINFER_BUILD_QWEN3_8_27B
-    check_refused(attention, ninfer::targets::qwen3_8_27b::detail::lora_pool_spec(),
-                  "a Qwen pool refuses an Inkling adapter");
-    if (const char* qwen = env_or_null("NINFER_QWEN3_8_27B_LORA_ZERO")) {
-        check_refused(qwen, lora_pool_spec(), "an Inkling pool refuses a Qwen adapter");
+    const PoolSpec inkling = lora_pool_spec();
+    const PoolSpec qwen    = ninfer::targets::qwen3_8_27b::detail::lora_pool_spec();
+    check_refused(attention, qwen, inkling.model_id, "a Qwen pool refuses an Inkling adapter");
+    if (const char* qwen_adapter = env_or_null("NINFER_QWEN3_8_27B_LORA_ZERO")) {
+        check_refused(qwen_adapter, inkling, qwen.model_id,
+                      "an Inkling pool refuses a Qwen adapter");
+    } else {
+        std::cout << "  NINFER_QWEN3_8_27B_LORA_ZERO unset: an Inkling pool refusing a Qwen "
+                     "adapter is not checked\n";
     }
 #endif
 

@@ -1,16 +1,29 @@
 // Contract test for the OpenAI serving layer: request parsing (string + parts
 // content, unsupported-feature rejection), response/chunk/models/error
 // serialization shapes, and finish_reason mapping. This is the schema boundary
-// consumed by external OpenAI clients.
+// consumed by external OpenAI clients. Model discovery is checked for every package this build
+// registers, from that package's own model id and declared decision limits.
 
 #include "serve/openai_schema.h"
 #include "serve/request.h"
 #include "serve/translate.h"
 
+#if NINFER_BUILD_QWEN3_8_27B
+#    include <ninfer/targets/qwen3_8_27b/package.h>
+#endif
+#if NINFER_BUILD_QWEN3_6_35B_A3B
+#    include <ninfer/targets/qwen3_6_35b_a3b/package.h>
+#endif
+#if NINFER_BUILD_INKLING2_MINI
+#    include <ninfer/targets/inkling2_mini/package.h>
+#endif
+
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <string>
@@ -887,65 +900,103 @@ int test_tool_chunk_serialization() {
     return failures;
 }
 
-int test_models_and_error() {
-    int failures    = 0;
-    const std::array<OpenAIModel, 1> base{{{"qwen3.8-27b", 65536, true}}};
-    const Json list = Json::parse(make_models_list(base, 1));
-    failures += check(list.at("object") == "list", "models list object");
-    failures += check(list.at("data").size() == 1, "models list holds only the base model");
-    failures += check(list.at("data").at(0).at("id") == "qwen3.8-27b", "models list id");
-    failures += check(list.at("data").at(0).at("object") == "model", "models list entry object");
-    failures += check(list.at("data").at(0).at("owned_by") == "ninfer", "models list owner");
-    failures += check(list.at("data").at(0).at("context_window") == 65536, "models list context");
+// Discovery for one registered package, from its own model id and declared decision limits, at a
+// lane context below the state limit, between the state and row limits, and at the full context.
+template <class Package>
+int test_package_models() {
+    int failures = 0;
+    const std::string base(Package::model_id);
+    const std::string label = base + ": ";
+
+    const std::array<OpenAIModel, 1> alone{{{base, 65536, true}}};
+    const Json list = Json::parse(make_models_list(alone, 1));
+    failures += check(list.at("object") == "list", label + "models list object");
+    failures += check(list.at("data").size() == 1, label + "models list holds only the base model");
+    failures += check(list.at("data").at(0).at("id") == base, label + "models list id");
+    failures +=
+        check(list.at("data").at(0).at("object") == "model", label + "models list entry object");
+    failures +=
+        check(list.at("data").at(0).at("owned_by") == "ninfer", label + "models list owner");
+    failures +=
+        check(list.at("data").at(0).at("context_window") == 65536, label + "models list context");
     failures += check(list.at("data").at(0).at("modalities").at("vision") == true,
-                      "models list vision modality");
+                      label + "models list vision modality");
 
-    // A registered adapter is served as an additional model id beside the base.
-    const std::array<OpenAIModel, 4> models{{
-        {"qwen3.8-27b", 262144, true},
-        {"qwen3.8-27b-qlora-math", 262144, true},
-        {"qwen3.8-27b-qlora-sql", 262144, true},
-        {"decider", 73728, true, true, 65536},
-    }};
-    const Json with_adapters = Json::parse(make_models_list(models, 1));
-    failures += check(with_adapters.at("data").size() == 4, "adapter models list size");
-    failures += check(with_adapters.at("data").at(0).at("id") == "qwen3.8-27b",
-                      "adapter models list keeps the base first");
-    failures += check(with_adapters.at("data").at(1).at("id") == "qwen3.8-27b-qlora-math",
-                      "adapter models list first adapter id");
-    failures += check(with_adapters.at("data").at(2).at("id") == "qwen3.8-27b-qlora-sql",
-                      "adapter models list second adapter id");
-    failures += check(with_adapters.at("data").at(1).at("context_window") == 262144,
-                      "adapter models list context");
-    const Json& decision = with_adapters.at("data").at(3);
-    failures += check(decision.at("id") == "decider" &&
+    const Json one = Json::parse(make_model_object({base, 65536, false}, 1));
+    failures += check(one.at("id") == base && one.at("object") == "model", label + "model object");
+    failures += check(one.at("context_window") == 65536, label + "model object context");
+    failures +=
+        check(one.at("modalities").at("vision") == false, label + "model object vision modality");
+
+    if constexpr (Package::supports_decisions) {
+        // Both families declare kev's limits; docs/serving.md publishes them for every target.
+        const ninfer::DecisionLimits limits = Package::decision_limits;
+        failures +=
+            check(limits.max_state_tokens == 65536 && limits.max_row_tokens == 73728,
+                  label + "decision limits are kev's 65,536-token state and 73,728-token row");
+        for (const std::uint32_t context :
+             {limits.max_state_tokens / 2, (limits.max_state_tokens + limits.max_row_tokens) / 2,
+              262144U}) {
+            const std::string at = label + "context " + std::to_string(context) + ": ";
+            // A generative adapter is served as an additional model id beside the base.
+            const std::array<OpenAIModel, 4> models{{
+                {base, context, true},
+                {base + "-qlora-math", context, true},
+                {base + "-qlora-sql", context, true},
+                decision_model("decider", limits, context, true),
+            }};
+            const Json with_adapters = Json::parse(make_models_list(models, 1));
+            const Json& data         = with_adapters.at("data");
+            failures += check(data.size() == 4 && data.at(0).at("id") == base &&
+                                  data.at(1).at("id") == base + "-qlora-math" &&
+                                  data.at(2).at("id") == base + "-qlora-sql",
+                              at + "the base precedes its generative adapters");
+            failures +=
+                check(data.at(1).at("context_window") == context, at + "adapter models context");
+            const Json& decision = data.at(3);
+            failures +=
+                check(decision.at("id") == "decider" &&
                           decision.at("supported_endpoints") == Json::array({"/v1/decisions"}),
-                      "decision adapters advertise their endpoint and pool name");
-    failures +=
-        check(decision.at("context_window") == 73728 && decision.at("max_state_tokens") == 65536 &&
-                  decision.at("modalities").at("vision") == true,
-              "decision adapters advertise image support and their own context limits");
-    failures += check(Json::parse(make_model_object(models.back(), 1)) == decision,
-                      "decision model detail agrees with discovery");
-    OpenAIModel no_vision_decision = models.back();
-    no_vision_decision.vision      = false;
-    const Json no_vision_card      = Json::parse(make_model_object(no_vision_decision, 1));
-    failures +=
-        check(no_vision_card.at("modalities").at("vision") == false &&
-                  no_vision_card.at("supported_endpoints") == Json::array({"/v1/decisions"}),
-              "vision-disabled decisions retain text-only discovery");
-    failures +=
-        check(!with_adapters.at("data").at(0).contains("max_state_tokens") &&
-                  with_adapters.at("data").at(0).at("supported_endpoints") ==
-                      Json::array({"/v1/chat/completions", "/v1/responses", "/v1/messages"}),
-              "generation models retain their own capabilities");
+                      at + "decision adapters advertise their endpoint and pool name");
+            failures += check(
+                decision.at("context_window") == std::min(context, limits.max_row_tokens) &&
+                    decision.at("max_state_tokens") == std::min(context, limits.max_state_tokens) &&
+                    decision.at("modalities").at("vision") == true,
+                at + "decision cards cap the declared limits by the lane context");
+            failures += check(Json::parse(make_model_object(models.back(), 1)) == decision,
+                              at + "decision model detail agrees with discovery");
+            const Json no_vision = Json::parse(
+                make_model_object(decision_model("decider", limits, context, false), 1));
+            failures +=
+                check(no_vision.at("modalities").at("vision") == false &&
+                          no_vision.at("supported_endpoints") == Json::array({"/v1/decisions"}),
+                      at + "vision-disabled decisions retain text-only discovery");
+            failures += check(
+                !data.at(0).contains("max_state_tokens") &&
+                    data.at(0).at("supported_endpoints") ==
+                        Json::array({"/v1/chat/completions", "/v1/responses", "/v1/messages"}),
+                at + "generation models retain their own capabilities");
+        }
+    }
+    return failures;
+}
 
-    const Json one = Json::parse(make_model_object({"qwen3.8-27b", 65536, false}, 1));
-    failures += check(one.at("id") == "qwen3.8-27b" && one.at("object") == "model", "model object");
-    failures += check(one.at("owned_by") == "ninfer", "model owner");
-    failures += check(one.at("context_window") == 65536, "model object context");
-    failures += check(one.at("modalities").at("vision") == false, "model object vision modality");
+int test_registered_models() {
+    int failures = 0;
+#if NINFER_BUILD_QWEN3_8_27B
+    failures += test_package_models<ninfer::targets::qwen3_8_27b::Package>();
+#endif
+#if NINFER_BUILD_QWEN3_6_35B_A3B
+    failures += test_package_models<ninfer::targets::qwen3_6_35b_a3b::Package>();
+#endif
+#if NINFER_BUILD_INKLING2_MINI
+    failures += test_package_models<ninfer::targets::inkling2_mini::Package>();
+#endif
+    return failures;
+}
 
+int test_error_body() {
+    int failures = 0;
     ApiError error;
     error.status   = 400;
     error.type     = "invalid_request_error";
@@ -992,7 +1043,8 @@ int main() {
     failures += test_tool_response_serialization();
     failures += test_chunk_serialization();
     failures += test_tool_chunk_serialization();
-    failures += test_models_and_error();
+    failures += test_registered_models();
+    failures += test_error_body();
     failures += test_finish_reason_wire();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

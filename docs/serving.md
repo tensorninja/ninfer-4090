@@ -114,8 +114,11 @@ reduced free memory. `adapters` carries:
 A generative adapter's `model_id` is `<model>-<name>` on `/v1`; a decision adapter's is its bare
 name on both `/v1/decisions` and `/typesafe`. The pool comes from the load summary rather than
 from served model ids, so an adapter that has taken no traffic is still reported. `systemone`
-carries `supported` (the target can answer decisions), `alias` (`jev-latest`), and `binding`, the
-decision adapter the alias resolves to, empty when it is unbound.
+carries `supported` (the target can answer decisions), `alias` (`jev-latest`), `binding` (the
+decision adapter the alias resolves to, empty when it is unbound), `target` (the loaded target,
+such as `qwen3_8_27b` or `inkling2_mini`), `kv_cache` (the startup KV codec), and the target's
+declared decision limits `max_state_tokens` and `max_row_tokens`, before the lane context caps
+them. The playground reads its codec caution and truncation note from these fields.
 
 `cache.l2` and `cache.l3` additionally carry `evictions` and `evicted_bytes`, counting only
 entries pushed out because the live working set exceeded that tier's byte budget. A TTL expiry is
@@ -696,7 +699,7 @@ curl http://127.0.0.1:8080/v1/messages/count_tokens \
 **3.26.0 or newer** for `client.decisions.create`; its generated
 [request types](https://github.com/openai/openai-python/blob/main/src/openai/types/decision_create_params.py)
 and [response types](https://github.com/openai/openai-python/blob/main/src/openai/types/decision.py)
-describe the SDK wire shape. NInfer runs the local Qwen3.8-27B decision adapter, not Luna. This
+describe the SDK wire shape. NInfer runs a local decision adapter for the loaded model, not Luna. This
 compatibility does not promise Luna outputs, image preprocessing, confidence calibration or refusal policy.
 There is no trained refusal detector, and NInfer does not fabricate `refusal` answers.
 
@@ -707,8 +710,9 @@ question. Use an actual decision adapter pool name such as `decision-1`; there i
 `/v1/models/{id}` advertise decision adapters as OpenAI model objects with
 `supported_endpoints: ["/v1/decisions"]`, `modalities.vision` reflecting startup Vision capability,
 and `context_window` capped
-by the decision row budget and configured lane context. `max_state_tokens` is the smaller of
-65,536 and the configured lane context. Generative endpoints still reject these
+by the target's decision row budget and configured lane context. `max_state_tokens` is the smaller
+of the target's state limit and the configured lane context. Both registered decision targets
+declare 65,536 state tokens and 73,728 row tokens. Generative endpoints still reject these
 models, and Decisions rejects base and generative models. Anthropic Messages and its token-count
 endpoint retain the ordinary Claude-name fallback but reject registered decision model names.
 
@@ -1000,9 +1004,27 @@ process; raw HTTP checks cover both surfaces regardless. No SDK is installed by 
 
 The smoke checks discovery, errors, ordered typed answers, equivalent text rendering, usage,
 cross-surface probabilities with TypeSafe's four-decimal rounding allowance, and both decision
-surfaces beside greedy chat. By default `--vision-mode both` runs with Vision disabled and enabled;
-image checks cover detail profiles, budgets, accounting, overload-before-decode and queued
-cancellation/recovery. The script disables prefix reuse to compare cold requests.
+surfaces beside greedy chat. It reads the state and row limits that overflow checks use from
+`/telemetry`, so it runs unchanged against any decision target. By default `--vision-mode both`
+runs with Vision disabled and enabled; image checks cover detail profiles, budgets, accounting,
+overload-before-decode and queued cancellation/recovery. The script disables prefix reuse to
+compare cold requests.
+
+`tools/smoke/serve_inkling.py` runs the same checks against Inkling 2 Mini. Give it a decision
+adapter and a generative adapter, and it links both into a temporary pool. It also checks base
+chat tool round trips over the OpenAI and Anthropic SDKs, chat with the generative adapter, and
+System One by pool name, by `jev-latest` and with `model` omitted. It waits at least 120 s for
+startup.
+
+```bash
+/path/to/python3.11 tools/smoke/serve_inkling.py \
+  --server-bin build-sm89/apps/ninfer-serve --artifact "$NINFER_INKLING2_MINI_WEIGHTS" \
+  --decision-adapter lora/inkling-2-mini/inkling-2-mini-decision-1.lora.ninfer \
+  --generative-adapter /path/to/generative.lora.ninfer \
+  --sdk-python /path/to/typesafe-0.6/bin/python \
+  --sdk-python /path/to/typesafe-0.7/bin/python \
+  --openai-sdk-python /path/to/openai/bin/python
+```
 
 ### System One fidelity
 
@@ -1170,7 +1192,7 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--draft-tokens N` | MTP `1..5`; DFlash `1..15`; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--default-max-tokens N` | output limit when omitted by a request | `8192` |
-| `--lora-dir DIR` | discover the adapter pool: each `NAME.lora.ninfer` is chat model `<model id>-NAME`, or decision model `NAME` on OpenAI Decisions and TypeSafe | unset |
+| `--lora-dir DIR` | discover the adapter pool: each `NAME.lora.ninfer` is chat model `<model id>-NAME`, or decision model `NAME` on OpenAI Decisions and TypeSafe. Startup fails on an adapter converted for another model, naming both models | unset |
 | `--lora-slots N` | device-resident adapter slabs; the rest swap in on admission | `2` |
 | `--systemone-default NAME` | decision adapter the System One default model `jev-latest` answers with | the only decision adapter |
 | `--vision` | enable media input and load Vision GPU allocations | off |

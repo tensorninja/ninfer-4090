@@ -8,7 +8,12 @@
 // nothing.
 
 import type { ConnectionState } from '../lib/engine-client'
-import type { DecisionDoneRecord, DecisionErrorRecord, DecisionStartRecord } from '../lib/records'
+import type {
+  DecisionDoneRecord,
+  DecisionErrorRecord,
+  DecisionStartRecord,
+  SystemOneSurface,
+} from '../lib/records'
 
 /** The slices of the engine state a run is joined against. */
 export interface EngineView {
@@ -17,7 +22,12 @@ export interface EngineView {
   decisions: DecisionDoneRecord[]
   activeDecisions: DecisionStartRecord[]
   decisionErrors: DecisionErrorRecord[]
+  /** What the loaded target publishes about its decisions; fields are absent when unknown. */
+  target: DecisionTarget
 }
+
+/** The System One surface fields that qualify a decision: the target, its KV codec and limit. */
+export type DecisionTarget = Pick<SystemOneSurface, 'target' | 'kv_cache' | 'max_state_tokens'>
 
 /**
  * A uuid4 as 32 hex digits, the form the server generates. crypto.randomUUID exists only in secure
