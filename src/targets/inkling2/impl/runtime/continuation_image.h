@@ -15,10 +15,12 @@
 // n = min(F, sliding_window); then every visit's four conv streams (K, V, attention, MoE) as BF16
 // [channels, kernel - 1] of the committed slot. The ring rows are stored by absolute position, so
 // an image restores into any lane. The compatibility key's DSpark flag separates the two layouts.
+// The frontier metadata names the LoRA adapter the state was produced under.
 
 #include "artifact/sha256.h"
 #include "core/paged_kv_cache.h"
 #include "runtime/cache/continuation_cache.h"
+#include "runtime/lora/bank_view.h"
 #include <ninfer/targets/inkling2/frontend.h>
 #include <ninfer/targets/inkling2/runtime.h>
 
@@ -58,7 +60,7 @@ struct DecodedContinuation {
 namespace ninfer::targets::inkling2::detail::image {
 
 // ContinuationImage::format_version of every Inkling2 image.
-inline constexpr std::uint32_t kImageVersion = 3;
+inline constexpr std::uint32_t kImageVersion = 4;
 
 // Message-boundary aliases older than this many are not looked up: each costs a prefix hash and
 // a cache probe, and a conversation's reusable state sits at its recent turns.
@@ -370,16 +372,22 @@ boundary_aliases(std::span<const std::uint8_t> key, const PreparedPrompt& prompt
 
 // -------------------------------------------------------------------------------- metadata
 
+// `adapter` is the content fingerprint of the LoRA adapter the state was produced under, all zero
+// for the base weights: the state encodes those weights, so it continues no other adapter.
 struct FrontierMetadata {
     std::uint32_t execution_frontier = 0;
     std::uint32_t ledger_frontier    = 0;
+    runtime::lora::Fingerprint adapter{};
 };
+
+inline constexpr runtime::lora::Fingerprint kBaseAdapter{};
 
 [[nodiscard]] inline cache::Bytes encode_frontier(const FrontierMetadata& metadata) {
     Writer out;
     write_header(out, "inkling-frontier");
     out.u32(metadata.execution_frontier);
     out.u32(metadata.ledger_frontier);
+    for (const std::uint8_t byte : metadata.adapter) { out.u8(byte); }
     return std::move(out).finish();
 }
 
@@ -387,6 +395,7 @@ struct FrontierMetadata {
     Reader in(bytes);
     read_header(in, "inkling-frontier");
     FrontierMetadata out{.execution_frontier = in.u32(), .ledger_frontier = in.u32()};
+    for (std::uint8_t& byte : out.adapter) { byte = in.u8(); }
     in.finish();
     // A prefix-only image ends at its frontier; a session image also carries the sampled token
     // its next round executes.

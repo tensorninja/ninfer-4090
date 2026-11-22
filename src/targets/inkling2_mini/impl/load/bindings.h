@@ -8,6 +8,7 @@
 #include "artifact/binder.h"
 #include "artifact/materializer.h"
 #include "core/tensor.h"
+#include "runtime/lora/bank.h"
 #include "targets/inkling2/impl/frontend/tokenizer.h"
 #include "targets/inkling2_mini/impl/config.h"
 
@@ -122,6 +123,8 @@ public:
     bool artifact_has_dspark   = false;
     bool artifact_has_vision   = false;
     std::size_t device_objects = 0;
+    // The resident adapter slabs, present when the Engine was started with a LoRA pool.
+    std::unique_ptr<runtime::lora::Bank> lora_bank;
 };
 
 class LoadedModel::Impl {

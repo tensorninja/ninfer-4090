@@ -9,10 +9,12 @@
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
 #include "ninfer/ops/loop_message_blend.h"
+#include "ninfer/ops/lora.h"
 #include "ninfer/ops/relative_attention.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/types.h"
+#include "runtime/lora/slot_residency.h"
 #include "targets/inkling2/impl/runtime/dspark.h"
 #include <ninfer/targets/inkling2/lane_state.h>
 #include <ninfer/targets/inkling2/schedule.h>
@@ -73,7 +75,11 @@ struct PlanInputs {
     std::uint32_t prefill_chunk   = 0;
     KvCodec codec;
     StartupFeatures features;
+    // Zero slots: no adapter bank, and the schedule never emits a LoRA launch.
+    runtime::lora::StartupSlots lora;
     bool use_cuda_graph = true;
+
+    [[nodiscard]] bool lora_enabled() const noexcept { return lora.slots != 0; }
 };
 
 // Decode-round ingress, one pinned host copy and one device mirror at a fixed address (the
@@ -93,6 +99,8 @@ struct DecodeIngress {
     std::array<std::int32_t, kMaximumConcurrency * kDSparkBlock> step_positions{};   // [B,K]: E+1+i
     // The rows' sampling parameters without penalty counts: the proposals' distributions.
     std::array<ops::SamplingConfig, kMaximumConcurrency> draft_sampling{};
+    // Each span column's adapter slot (-1: base) in column order: row b's W columns at b * W.
+    std::array<std::int32_t, kMaximumConcurrency * kDSparkBlock> adapter_slots{};
 };
 
 template <class Text>
@@ -125,7 +133,9 @@ struct PersistentLayout {
     PagedKVPoolLayout pool;
     std::array<TensorRegion, kConvTensors> conv{};
     TensorRegion token_counts;   // I32 [token_domain, lanes]
-    TensorRegion prefill_io;     // I32 [2 * prefill_chunk + 4]: tokens, positions, selector
+    // I32 [2 * prefill_chunk + 4 (+ prefill_chunk)]: tokens, positions, selector and drafter
+    // controls, then with a LoRA bank each column's adapter slot.
+    TensorRegion prefill_io;
     TensorRegion image_rows;     // projected BF16 rows, kept across interleaved prefill chunks
     LayoutRegion decode_ingress; // DecodeIngress
     TensorRegion blend_sync;     // I32 [kLoopMessageBlendSyncInts]: loop_message_blend counters
@@ -198,9 +208,10 @@ template <class Text>
         layout.image_rows = builder.add_tensor(DType::BF16, {Text::hidden, cells, lanes}, 256,
                                                "inkling2 projected image rows");
     }
-    layout.prefill_io =
-        builder.add_tensor(DType::I32, {static_cast<std::int32_t>(2 * inputs.prefill_chunk + 4)},
-                           256, "inkling2 prefill ingress");
+    const std::uint32_t prefill_columns = inputs.lora_enabled() ? 3U : 2U;
+    layout.prefill_io                   = builder.add_tensor(
+        DType::I32, {static_cast<std::int32_t>(prefill_columns * inputs.prefill_chunk + 4)}, 256,
+        "inkling2 prefill ingress");
     layout.decode_ingress = builder.add(sizeof(DecodeIngress), 256, "inkling2 decode ingress");
     layout.blend_sync     = builder.add_tensor(DType::I32, {ops::kLoopMessageBlendSyncInts}, 256,
                                                "inkling2 loop blend sync");
@@ -331,10 +342,17 @@ template <class Variant>
                                         std::int32_t batch, std::int32_t readout) {
     using Text         = typename Variant::TextConfig;
     const auto visible = static_cast<int>(inputs.capacity);
+    const auto rank           = static_cast<std::int32_t>(inputs.lora.sizing_rank);
+    const std::int32_t tokens = width * batch;
+    const std::size_t lora    = inputs.lora_enabled()
+                                    ? ops::lora_delta_add_workspace_capacity_bytes(
+                                       rank, ops::kMaximumLoraSites, tokens, tokens)
+                                    : 0;
     return std::max({ops::relative_attention_workspace_bytes(true, visible, width, batch),
                      ops::relative_attention_workspace_bytes(false, visible, width, batch),
-                     Variant::post_mixer_workspace_bytes(width * batch),
-                     ops::sampling_workspace_capacity_bytes(Text::token_domain, readout, readout)});
+                     Variant::post_mixer_workspace_bytes(tokens, inputs.lora_enabled() ? rank : 0),
+                     ops::sampling_workspace_capacity_bytes(Text::token_domain, readout, readout),
+                     lora});
 }
 
 // Workspace one span shape needs: its buffers plus the largest Op workspace that follows them.

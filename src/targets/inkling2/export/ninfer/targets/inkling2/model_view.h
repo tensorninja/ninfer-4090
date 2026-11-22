@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "runtime/lora/bank_view.h"
 #include <ninfer/targets/inkling2/schedule.h>
 #include <ninfer/targets/inkling2/startup_features.h>
 
@@ -127,6 +128,27 @@ struct VisionWeights {
     Weight projection_out; // [hidden, 4 * width]
 };
 
+// The banked LoRA sites of one stored layer (docs/maintainer/inkling-2-mini-lora-adapters.md). A
+// core layer applies the same sites on each of its three visits. The expert sites are per-expert:
+// `gate_up` reads the BF16 expert input, its rows interleaving gate and up like the base bank, and
+// `down` reads the weighted SiTU row.
+struct LoraLayerWeights {
+    runtime::lora::SiteWeights query;    // wq_du: query input to [query_size]
+    runtime::lora::SiteWeights relative; // wr_du: query input to [relative_size]
+    runtime::lora::SiteWeights gate;     // gate_attn: query input to [query_size]
+    runtime::lora::SiteWeights sink;     // attn_sink_proj: query input to [query_heads]
+    runtime::lora::SiteWeights key;      // wk_dv: key input to [kv_size]
+    runtime::lora::SiteWeights value;    // wv_dv: value input to [kv_size]
+    runtime::lora::SiteWeights output;   // wo_ud: gated attention output to [hidden]
+    runtime::lora::SiteWeights gate_up;  // experts w13: [E] x ([2304] -> [2304])
+    runtime::lora::SiteWeights down;     // experts w2: [E] x ([1152] -> [2304])
+};
+
+template <std::size_t Layers>
+struct LoraWeights : runtime::lora::BankView {
+    std::array<LoraLayerWeights, Layers> layers;
+};
+
 template <class Variant>
 struct ModelView {
     using Text              = typename Variant::TextConfig;
@@ -138,6 +160,7 @@ struct ModelView {
     using GlobalLayer       = GlobalLayerWeights<GlobalProjection, PostMixer>;
     using DSpark            = DSparkWeights<Variant::DSparkConfig::layers>;
     using Vision            = VisionWeights<Variant::VisionConfig::layers>;
+    using Lora              = LoraWeights<Text::layers>;
 
     static constexpr std::size_t global_layers  = Text::global_layers;
     static constexpr std::size_t sliding_layers = Text::layers - Text::global_layers;
@@ -159,6 +182,8 @@ struct ModelView {
 
     std::optional<DSpark> dspark;
     std::optional<Vision> vision;
+    // The resident adapter bank, present when the Engine was started with a LoRA pool.
+    std::optional<Lora> lora;
 };
 
 } // namespace ninfer::targets::inkling2

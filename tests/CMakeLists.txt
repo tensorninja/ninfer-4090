@@ -207,6 +207,23 @@ if(NINFER_BUILD_INKLING2_MINI)
     SOURCES targets/inkling2_mini/test_vision_real.cpp
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_inkling2_mini_vision_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # LoRA through the public Engine, opt-in through NINFER_INKLING2_MINI_WEIGHTS and
+  # NINFER_INKLING2_MINI_LORA_{ZERO,ATTN,MOE,ALL}.
+  ninfer_add_test(ninfer_inkling2_mini_lora_real_test
+    SOURCES targets/inkling2_mini/test_engine_lora_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_inkling2_mini_lora_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Pool identity and slot staging, opt-in through NINFER_INKLING2_MINI_LORA_{ATTN,EXPERTS}.
+  ninfer_add_test(ninfer_inkling2_mini_lora_pool_test
+    SOURCES targets/inkling2_mini/test_lora_pool.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_inkling2_mini_lora_pool_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export)
+  target_link_libraries(ninfer_inkling2_mini_lora_pool_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_inkling2_mini_lora_pool_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 if(NINFER_BUILD_QWEN3_8_27B)
   ninfer_add_test(ninfer_qwen3_8_27b_prefix_real_test

@@ -1,7 +1,9 @@
+#include <ninfer/targets/inkling2/decision.h>
 #include <ninfer/targets/inkling2_mini/package.h>
 
 #include "artifact/reader.h"
 #include "targets/inkling2_mini/impl/load/bindings.h"
+#include "targets/inkling2_mini/impl/load/lora_bindings.h"
 #include "targets/inkling2_mini/impl/variant.h"
 
 #include <stdexcept>
@@ -91,6 +93,45 @@ detail::LoadInventory Package::inventory(const LoadedModel& model) {
         .features            = data.runtime.features,
         .vocabulary          = data.tokenizer->vocab_size(),
     };
+}
+
+LoraAttachment Package::attach_lora(LoadedModel& model, const EngineOptions& options,
+                                    DeviceContext& device) {
+    if (model.impl_ == nullptr) { throw std::invalid_argument("loaded model is empty"); }
+    if (options.lora.directory.empty()) { return {}; }
+    if (options.lora.slots == 0) {
+        throw std::invalid_argument("a LoRA adapter directory needs at least one resident slot");
+    }
+
+    runtime::lora::Discovery discovery = runtime::lora::discover_pool(
+        options.lora, detail::lora_pool_spec(),
+        artifact::FingerprintCacheOptions{.directory = options.continuation_cache.directory,
+                                          .cache_namespace =
+                                              options.continuation_cache.cache_namespace});
+
+    detail::LoadedModelData& data = model.impl_->data;
+    data.lora_bank =
+        std::make_unique<runtime::lora::Bank>(std::move(discovery), options.lora.slots, device);
+    runtime::lora::Bank& bank = *data.lora_bank;
+    data.runtime.lora         = detail::bind_lora_view(bank);
+
+    LoraAttachment attachment;
+    attachment.adapters.reserve(bank.pool().size());
+    for (const runtime::lora::PoolEntry& entry : bank.pool()) {
+        LoraAdapterInfo info{.name = entry.name, .kind = entry.kind, .rank = entry.rank};
+        if (entry.kind == LoraAdapterKind::Decision) {
+            info.temperature  = entry.decision.temperature;
+            info.pointer_dim  = static_cast<std::uint32_t>(inkling2::kDecisionPointerDim);
+            info.description  = entry.decision.description;
+            info.release_date = entry.decision.release_date;
+        }
+        attachment.adapters.push_back(std::move(info));
+    }
+    attachment.rank         = bank.profile().rank;
+    attachment.slots        = bank.slots();
+    attachment.device_bytes = bank.device_bytes();
+    attachment.file_bytes   = bank.pool_file_bytes();
+    return attachment;
 }
 
 Package::Frontend Package::make_frontend(const LoadedModel& model, PrefixCheckpointPolicy) {

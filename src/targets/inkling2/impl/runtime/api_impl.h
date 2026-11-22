@@ -46,6 +46,7 @@ template <class Variant>
         .prefill_chunk   = std::min(options.prefill_chunk, options.max_context),
         .codec           = kv_codec(options.kv_cache),
         .features        = startup_features(options),
+        .lora            = runtime::lora::startup_slots(options.lora),
         .use_cuda_graph  = options.use_cuda_graph,
     };
 }
@@ -220,6 +221,37 @@ bool Program<Variant>::can_admit_lane_after_retained_eviction(
 template <class Variant>
 runtime::AdmissionResources Program<Variant>::admission_capacity() const noexcept {
     return impl_->admission_capacity();
+}
+
+template <class Variant>
+bool Program<Variant>::ensure_adapter_resident(
+    std::int32_t adapter, const std::function<void(std::uint32_t)>& release_retained) {
+    return impl_->ensure_adapter_resident(adapter, release_retained);
+}
+
+template <class Variant>
+std::string Program<Variant>::adapter_scope(std::int32_t adapter) const {
+    return impl_->adapter_scope(adapter);
+}
+
+template <class Variant>
+std::uint64_t Program<Variant>::lora_stage_count() const noexcept {
+    return impl_->lora_residency.stage_count();
+}
+
+template <class Variant>
+double Program<Variant>::lora_stage_seconds() const noexcept {
+    return impl_->lora_residency.stage_seconds();
+}
+
+template <class Variant>
+std::vector<runtime::lora::SlotState> Program<Variant>::lora_slot_states() const {
+    return impl_->lora_slot_states();
+}
+
+template <class Variant>
+std::int32_t Program<Variant>::retained_lane_adapter(std::uint32_t lane) const noexcept {
+    return impl_->retained_lane_adapter(lane);
 }
 
 template <class Variant>
@@ -434,6 +466,11 @@ create_program(const typename Variant::ModelView& model, SequencePlan<Variant>&&
     if (!(plan.impl_->inputs.features == model.features)) {
         throw std::invalid_argument(
             "Inkling2 loaded model features do not match the sequence plan");
+    }
+    if (model.lora &&
+        (plan.impl_->inputs.lora.slots == 0 ||
+         model.lora->rank > static_cast<std::int32_t>(plan.impl_->inputs.lora.sizing_rank))) {
+        throw std::invalid_argument("Inkling2 LoRA bank does not fit the sequence plan");
     }
     auto impl = std::make_unique<detail::ProgramImpl<Variant>>(model, *plan.impl_, device, model_id,
                                                                weights_id, artifact_fingerprint);
