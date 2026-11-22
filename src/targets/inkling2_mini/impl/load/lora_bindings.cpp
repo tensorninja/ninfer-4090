@@ -80,8 +80,8 @@ runtime::lora::PoolSpec lora_pool_spec() {
         .model_id = std::string(Package::model_id),
         .sites    = site_table().table,
         .decision =
-            runtime::lora::DecisionHeadSpec{.hidden      = Text::hidden,
-                                            .pointer_dim = inkling2::kDecisionPointerDim,
+            runtime::lora::DecisionHeadSpec{.hidden      = DecisionConfig::hidden,
+                                            .pointer_dim = DecisionConfig::pointer_dim,
                                             .delimiters  = inkling2::kDecisionDelimiterNames},
     };
 }

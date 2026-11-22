@@ -601,6 +601,12 @@ int main() {
         failures += project_case(odd_head, columns, 0, columns,
                                  1500U + static_cast<std::uint32_t>(columns));
     }
+    // The registered Inkling 2 Mini geometry, D=2304, P=256, across the same route boundaries.
+    const DeviceHead inkling_head(make_head(103U, 2304, kPointer));
+    for (const std::int32_t columns : {1, 17, 33, 97, 257, 417, 1024}) {
+        failures += project_case(inkling_head, columns, 0, columns,
+                                 1700U + static_cast<std::uint32_t>(columns));
+    }
 
     const std::int32_t single[] = {1};
     const std::int32_t widest[] = {255};

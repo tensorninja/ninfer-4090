@@ -17,6 +17,8 @@ namespace ninfer::targets::inkling2_mini::detail {
 struct Variant : LeafTypes {
     using ModelView = RuntimeModelView;
 
+    static constexpr bool supports_decisions = true;
+
     static void project_attention(const SlidingProjectionPayload& weights, const Tensor& q_input,
                                   const Tensor& k_input, const Tensor& v_input,
                                   inkling2::AttentionProjections& out, cudaStream_t stream);

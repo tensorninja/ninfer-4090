@@ -1,0 +1,733 @@
+#pragma once
+
+// System One decisions (runtime/decision) on the Inkling2 family Program. A decision is a
+// prefill-only lane. Its state prefills in ordinary chunks (Vision encodes the uncached images
+// once, as for a prompt); its short branches run as packed passes whose segmented attention and
+// convs read the committed rings, pages and conv windows without writing them; its long branches
+// run chunk by chunk as an ordinary continuation of the state whose sliding rings and conv slot
+// are copied to the lane's device save region first and restored after, with their global KV
+// above the state. The pointer head scores every question from final-norm readouts. A decision
+// never computes logits, samples, drafts or captures a turn checkpoint. Included once from
+// api_impl.h after program.h.
+
+#include "targets/inkling2/impl/runtime/program.h"
+
+#include "ninfer/ops/pointer_head.h"
+#include "ninfer/ops/scatter.h"
+#include "runtime/decision/plan.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ninfer::targets::inkling2::detail {
+
+namespace decision_detail {
+
+// Whether a lane's decision state at `depth` is a prefix of the decision state row `state`. A
+// state may continue at its own end: the branches then run directly over it.
+[[nodiscard]] inline bool continues_state(const LaneState& lane, const PreparedPrompt& state,
+                                          std::uint32_t depth) noexcept {
+    return depth != 0 && depth <= state.token_ids.size() && depth <= lane.ledger.size() &&
+           std::equal(lane.ledger.begin(), lane.ledger.begin() + depth, state.token_ids.begin()) &&
+           std::ranges::equal(image::prefix_media(state.media, depth),
+                              image::prefix_media(lane.media, depth));
+}
+
+[[nodiscard]] inline std::uint64_t state_units(std::uint32_t state, std::uint32_t reuse_base,
+                                               std::uint32_t chunk) noexcept {
+    const std::uint32_t suffix = state - reuse_base;
+    return suffix == 0 ? 0ULL : 1ULL + (static_cast<std::uint64_t>(suffix) - 1ULL) / chunk;
+}
+
+inline void upload_i32(std::span<const std::int32_t> host, const Tensor& device,
+                       cudaStream_t stream) {
+    if (device.dtype != DType::I32 || device.data == nullptr ||
+        device.bytes() != host.size() * sizeof(std::int32_t)) {
+        throw std::logic_error("decision index upload does not match its device view");
+    }
+    CUDA_CHECK(
+        cudaMemcpyAsync(device.data, host.data(), device.bytes(), cudaMemcpyHostToDevice, stream));
+}
+
+} // namespace decision_detail
+
+// ------------------------------------------------------------------------------ planning
+
+template <class Variant>
+auto ProgramImpl<Variant>::plan_decision_base(
+    const DecisionPrompt& prompt, const runtime::ResolvedDecisionOptions& options) -> BasePlan {
+    if (!model.lora || decision_keys.data == nullptr) {
+        throw std::invalid_argument("System One decisions need the LoRA adapter pool");
+    }
+    const auto& lora   = *model.lora;
+    const auto adapter = static_cast<std::size_t>(options.adapter);
+    if (options.adapter < 0 || adapter >= lora.kinds.size() ||
+        lora.kinds[adapter] != LoraAdapterKind::Decision) {
+        throw std::invalid_argument("the selected adapter is not a decision adapter of the pool");
+    }
+    if (!lora.decision_head.present() || lora.decision_temperatures.size() != lora.kinds.size()) {
+        throw std::logic_error("the decision adapter pool carries no pointer head");
+    }
+    const double temperature = lora.decision_temperatures[adapter];
+    if (!std::isfinite(temperature) || temperature <= 0.0) {
+        throw std::logic_error("decision adapter temperature must be positive and finite");
+    }
+    const std::uint32_t state = prompt.state_tokens();
+    if (state == 0 || state != prompt.state.token_ids.size() || prompt.branches.empty()) {
+        throw std::invalid_argument("decision prompt holds no state or no question");
+    }
+    if (prompt.state.media.size() != prompt.state.images.size()) {
+        throw std::invalid_argument("decision state media payload is incomplete");
+    }
+    if (prompt.state.has_media() && (!inputs.features.vision || !model.vision)) {
+        throw std::invalid_argument("Vision is disabled for this Engine");
+    }
+    runtime::decision::validate_layout(prompt);
+    for (const auto* tokens : {&prompt.state.token_ids, &prompt.branch_tokens}) {
+        for (const TokenId id : *tokens) {
+            if (id < 0 || id >= Text::token_domain) {
+                throw std::invalid_argument(
+                    "decision prompt contains a token outside the model vocabulary");
+            }
+        }
+    }
+    if (runtime::decision::decision_context_tokens(prompt) > capacity) {
+        throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                           "decision state and its longest branch exceed Engine context capacity");
+    }
+    auto plan = std::make_shared<runtime::decision::DecisionPlan>(
+        runtime::decision::plan_decision(prompt, prefill_chunk));
+    plan->logit_scale =
+        runtime::decision::pointer_logit_scale(Variant::DecisionConfig::pointer_dim, temperature);
+    plan->retain_state = options.allow_prefix_reuse;
+
+    auto base                            = std::make_unique<RequestBasePlanImpl<Variant>>();
+    base->adapter                        = options.adapter;
+    base->reusable                       = options.allow_prefix_reuse;
+    base->summary.prompt_tokens          = plan->input_tokens;
+    base->summary.effective_limit_reason = FinishReason::None;
+    base->summary.transient_alignment    = 1;
+    base->summary.transient_bytes        = 0;
+    base->kv_page_entitlement            = pages_for_tokens(state + plan->scratch_extent);
+    base->kv_page_ceiling                = base->kv_page_entitlement;
+    base->summary.admission              = runtime::AdmissionResources{
+                     .active_lanes = 1, .main_kv_pages = base->kv_page_entitlement, .backend_kv_pages = 0};
+    base->summary.service_work_quanta =
+        decision_detail::state_units(state, 0, plan->pass_columns) + plan->branch_units;
+    base->decision = std::move(plan);
+    return BasePlan(std::move(base));
+}
+
+// Only a retained decision state of the same adapter continues: its rings and conv slot exist
+// only at its own frontier, so that frontier must be a prefix of this state.
+template <class Variant>
+auto ProgramImpl<Variant>::plan_decision_for_lane(std::uint32_t lane, const DecisionPrompt& prompt,
+                                                  const BasePlan& base_plan) -> Plan {
+    require_lane(lane);
+    if (running(lanes[lane])) {
+        throw std::logic_error("cannot plan a request while the lane is active");
+    }
+    if (base_plan.impl_ == nullptr || !base_plan.impl_->decision) {
+        throw std::logic_error("request base plan is not a decision");
+    }
+    const RequestBasePlanImpl<Variant>& base        = *base_plan.impl_;
+    const runtime::decision::DecisionPlan& decision = *base.decision;
+    if (prompt.state.token_ids.size() + prompt.branch_tokens.size() != decision.input_tokens ||
+        prompt.state_tokens() != decision.state_tokens) {
+        throw std::invalid_argument("decision base plan does not describe the prompt");
+    }
+    auto plan                 = std::make_unique<RequestPlanImpl<Variant>>();
+    plan->summary             = base.summary;
+    plan->kv_page_entitlement = base.kv_page_entitlement;
+    plan->kv_page_ceiling     = base.kv_page_ceiling;
+    plan->reusable            = base.reusable;
+    plan->adapter             = base.adapter;
+    plan->decision            = base.decision;
+    const LaneState& state    = lanes[lane];
+    if (base.reusable && state.retained && state.kv && state.decision_state &&
+        state.adapter == base.adapter &&
+        decision_detail::continues_state(state, prompt.state, state.execution_frontier)) {
+        plan->reuse      = PrefixReusePath::AppendAtFrontier;
+        plan->reuse_base = state.execution_frontier;
+    }
+    plan->summary.reusable_prompt_tokens = plan->reuse_base;
+    plan->summary.service_work_quanta =
+        decision_detail::state_units(decision.state_tokens, plan->reuse_base,
+                                     decision.pass_columns) +
+        decision.branch_units;
+    return Plan(std::move(plan));
+}
+
+// ----------------------------------------------------------------------------- execution
+
+template <class Variant>
+runtime::PrefillStepResult
+ProgramImpl<Variant>::start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt,
+                                          Plan&& plan_in, runtime::TransientRegion) {
+    require_lane(lane);
+    if (plan_in.impl_ == nullptr || !plan_in.impl_->decision) {
+        throw std::invalid_argument("request plan is not a decision");
+    }
+    const RequestPlanImpl<Variant>& plan = *plan_in.impl_;
+    const auto& decision                 = plan.decision;
+    LaneState& state                     = lanes[lane];
+    if (running(state)) { throw std::logic_error("a decision requires a free request lane"); }
+    if (prompt.state.token_ids.size() + prompt.branch_tokens.size() != decision->input_tokens ||
+        prompt.state_tokens() != decision->state_tokens) {
+        throw std::invalid_argument("request plan does not describe the decision");
+    }
+    const std::uint32_t base = plan.reuse_base;
+    if (plan.reuse != PrefixReusePath::FullReset &&
+        (plan.reuse != PrefixReusePath::AppendAtFrontier || !state.retained || !state.kv ||
+         !state.decision_state || state.adapter != plan.adapter ||
+         state.execution_frontier != base ||
+         !decision_detail::continues_state(state, prompt.state, base))) {
+        throw std::logic_error("planned resident decision state is no longer reusable");
+    }
+    try {
+        order_after_checkpoint(lane);
+        if (plan.reuse == PrefixReusePath::FullReset) {
+            state.kv.reset();
+            state.kv.emplace(pool->reserve(plan.kv_page_entitlement));
+            state.kv->bind_row(static_cast<std::int32_t>(lane), device.stream);
+            state.conv_slot = 0;
+            reset_conv(lane);
+        } else {
+            state.kv->trim_tokens(base);
+            state.kv->set_page_entitlement(
+                std::max(state.kv->mapped_page_count(), plan.kv_page_entitlement));
+        }
+        state.checkpoint     = {};
+        state.retained       = false;
+        state.decision_state = false;
+        state.adapter        = plan.adapter;
+        state.kv->materialize_tokens(decision->state_tokens + decision->scratch_extent,
+                                     device.stream);
+        state.ledger             = prompt.state.token_ids;
+        state.media              = prompt.state.media;
+        state.decision_digest    = prompt.state.preprocessing_digest;
+        state.execution_frontier = base;
+        state.ledger_frontier    = base;
+        state.timings            = {};
+        state.speculative        = {};
+        state.kv_page_ceiling    = plan.kv_page_ceiling;
+        state.pending            = PendingKind::None;
+        state.prompt_tokens      = decision->input_tokens;
+        state.reuse_base         = base;
+        state.reuse              = plan.reuse;
+        state.reusable           = false;
+        state.capture_frontiers.clear();
+        state.captured.clear();
+        state.prompt.reset();
+        const std::size_t questions = prompt.branches.size();
+        DecisionRun& run =
+            state.decision.emplace(DecisionRun{.prompt = std::move(prompt), .plan = decision});
+        run.state_cursor = base;
+        run.outcome.probabilities.resize(questions);
+        run.outcome.reused_state_tokens = base;
+        state.lifecycle                 = Lifecycle::Prefilling;
+        encode_uncached_images(lane, run.prompt.state, base);
+        run.outcome.vision_seconds = state.timings.vision_seconds;
+        run.outcome.state_seconds  = run.outcome.vision_seconds;
+        return advance_decision(lane);
+    } catch (...) {
+        try {
+            device.synchronize();
+        } catch (...) {}
+        clear_lane(lane);
+        throw;
+    }
+}
+
+template <class Variant>
+runtime::PrefillStepResult ProgramImpl<Variant>::advance_decision(std::uint32_t lane) {
+    LaneState& state = lanes[lane];
+    if (!state.decision || state.decision->complete) {
+        throw std::logic_error("decision step requires a decision in progress");
+    }
+    DecisionRun& run                            = *state.decision;
+    const runtime::decision::DecisionPlan& plan = *run.plan;
+    const auto started                          = Clock::now();
+    const auto elapsed                          = [&] {
+        return std::chrono::duration<double>(Clock::now() - started).count();
+    };
+    std::uint32_t processed = 0;
+    if (run.state_cursor < plan.state_tokens) {
+        processed = decision_state_unit(lane, run);
+        run.outcome.state_seconds += elapsed();
+    } else if (run.next_pass < plan.passes.size()) {
+        const auto& pass = plan.passes[run.next_pass];
+        decision_pass_unit(lane, run, pass);
+        processed = pass.columns;
+        ++run.next_pass;
+        ++run.outcome.branch_passes;
+        run.outcome.branch_seconds += elapsed();
+    } else if (run.next_long < plan.long_branches.size()) {
+        processed = decision_long_unit(lane, run);
+        ++run.outcome.long_branch_chunks;
+        run.outcome.branch_seconds += elapsed();
+    }
+    run.complete = run.state_cursor == plan.state_tokens && run.next_pass == plan.passes.size() &&
+                   run.next_long == plan.long_branches.size();
+    runtime::PrefillStepResult result;
+    result.summary =
+        runtime::BeginSummary{.prompt_tokens        = plan.input_tokens,
+                              .reused_prompt_tokens = run.outcome.reused_state_tokens,
+                              .prefix_reuse_path    = run.outcome.reused_state_tokens != 0
+                                                          ? PrefixReusePath::AppendAtFrontier
+                                                          : PrefixReusePath::FullReset};
+    result.processed_prompt_tokens = processed;
+    result.complete                = run.complete;
+    result.host_input_consumed     = true;
+    return result;
+}
+
+// Stages one decision span of B = 1 in the prefill I/O region: the tokens, then the positions of
+// an ordinary span from `position` on or the segment table of a branch pass continuing the state
+// at `position`, the lane selector and every column's adapter slot.
+template <class Variant>
+SpanControl
+ProgramImpl<Variant>::stage_decision_span(std::uint32_t lane, std::span<const TokenId> ids,
+                                          std::uint32_t position,
+                                          std::span<const runtime::decision::Segment> segments) {
+    const auto width        = static_cast<std::int32_t>(ids.size());
+    const auto base         = static_cast<std::int32_t>(prefill_chunk);
+    const auto count        = static_cast<std::int32_t>(segments.size());
+    const std::int32_t slot = lora_residency.slot_of(lanes[lane].adapter);
+    if (width == 0 || width > base || 2 * count > base || slot < 0) {
+        throw std::logic_error("decision span does not fit the prefill ingress");
+    }
+    auto* host = static_cast<std::int32_t*>(prefill_host.data());
+    std::copy(ids.begin(), ids.end(), host);
+    if (segments.empty()) {
+        for (std::int32_t column = 0; column < width; ++column) {
+            host[base + column] = static_cast<std::int32_t>(position) + column;
+        }
+    } else {
+        for (std::int32_t s = 0; s < count; ++s) {
+            host[base + 2 * s]     = segments[static_cast<std::size_t>(s)].column;
+            host[base + 2 * s + 1] = segments[static_cast<std::size_t>(s)].length;
+        }
+    }
+    host[2 * base] = static_cast<std::int32_t>(lane);
+    std::fill_n(host + 2 * base + 4, width, slot);
+    CUDA_CHECK(cudaMemcpyAsync(prefill_io.data, host, prefill_io.bytes(), cudaMemcpyHostToDevice,
+                               device.stream));
+
+    auto* io = static_cast<std::int32_t*>(prefill_io.data);
+    SpanControl span;
+    span.width     = width;
+    span.batch     = 1;
+    span.sequence  = true;
+    span.conv_slot = committed_conv_slot(lane);
+    span.tokens    = Tensor(io, DType::I32, {width});
+    span.selectors = Tensor(io + 2 * base, DType::I32, {1});
+    span.adapters  = Tensor(io + 2 * base + 4, DType::I32, {width});
+    if (segments.empty()) {
+        span.positions   = Tensor(io + base, DType::I32, {width, 1});
+        span.max_visible = static_cast<std::int32_t>(position) + width;
+    } else {
+        span.segments         = Tensor(io + base, DType::I32, {2, count});
+        span.segment_frontier = static_cast<std::int32_t>(position);
+        span.max_visible      = static_cast<std::int32_t>(position) + width;
+    }
+    span.readout_first = 0;
+    span.readout       = width;
+    return span;
+}
+
+// Runs one decision span and hands the final normed hidden of its readout columns (BF16 [D,R])
+// to `readout` inside the span's workspace scope.
+template <class Variant>
+template <class Readout>
+void ProgramImpl<Variant>::run_decision_span(const SpanControl& span, Readout&& readout) {
+    auto scope = workspace.scope();
+    SpanBuffers buffers =
+        allocate_span<Variant>(workspace, span.width, 1, span.readout, false, false);
+    run_visits(span, buffers);
+    readout(buffers.hidden);
+}
+
+template <class Variant>
+void ProgramImpl<Variant>::project_readouts(const Tensor& hidden,
+                                            std::span<const std::int32_t> columns,
+                                            const Tensor& index_storage,
+                                            const Tensor& gathered_storage, const Tensor& weight,
+                                            const Tensor& bias, Tensor& out) {
+    const auto count     = static_cast<std::int32_t>(columns.size());
+    const Tensor indices = index_storage.slice(0, 0, count);
+    decision_detail::upload_i32(columns, indices, device.stream);
+    Tensor gathered = gathered_storage.slice(1, 0, count);
+    ops::gather_bf16_columns(hidden, indices, gathered, device.stream);
+    ops::pointer_head_project(gathered, weight, bias, out, device.stream);
+}
+
+// Scores every question of `questions` (decide column, first key, key count) and copies the
+// per-option probabilities, in key order, to `decision_host`.
+template <class Variant>
+void ProgramImpl<Variant>::score_options(const Tensor& queries, const Tensor& keys,
+                                         std::span<const std::int32_t> questions,
+                                         const Tensor& table_storage,
+                                         const Tensor& probabilities_storage, float scale) {
+    const std::int32_t count = keys.ne[1];
+    const Tensor table       = table_storage.slice(1, 0, queries.ne[1]);
+    decision_detail::upload_i32(questions, table, device.stream);
+    Tensor probabilities = probabilities_storage.slice(0, 0, count);
+    ops::pointer_head_score(queries, keys, table, scale, probabilities, device.stream);
+    CUDA_CHECK(cudaMemcpyAsync(decision_host.data(), probabilities.data, probabilities.bytes(),
+                               cudaMemcpyDeviceToHost, device.stream));
+}
+
+template <class Variant>
+runtime::lora::DecisionHeadPlanes ProgramImpl<Variant>::decision_head(std::int32_t adapter) const {
+    return model.lora->decision_head.slot(lora_residency.slot_of(adapter), model.lora->slots);
+}
+
+template <class Variant>
+std::uint32_t ProgramImpl<Variant>::decision_state_unit(std::uint32_t lane, DecisionRun& run) {
+    LaneState& state          = lanes[lane];
+    const std::uint32_t begin = run.state_cursor;
+    const std::uint32_t total = run.plan->state_tokens;
+    const std::uint32_t width = std::min(run.plan->pass_columns, total - begin);
+    const std::span<const TokenId> ids(run.prompt.state.token_ids);
+    SpanControl span = stage_decision_span(lane, ids.subspan(begin, width), begin, {});
+    if (run.prompt.state.has_media()) {
+        span.image_prompt = &run.prompt.state;
+        span.image_rows   = image_rows.slice(2, static_cast<std::int32_t>(lane), 1);
+        span.begin        = begin;
+    }
+    span.readout_first = span.width - 1;
+    span.readout       = 1;
+    run_decision_span(span, [](const Tensor&) {});
+    device.synchronize();
+    run.state_cursor += width;
+    state.execution_frontier = run.state_cursor;
+    state.ledger_frontier    = run.state_cursor;
+    return width;
+}
+
+template <class Variant>
+void ProgramImpl<Variant>::decision_pass_unit(std::uint32_t lane, DecisionRun& run,
+                                              const runtime::decision::DecisionPlan::Pass& pass) {
+    const runtime::decision::PassReadouts readouts =
+        runtime::decision::pass_readouts(run.prompt, pass);
+    const SpanControl span =
+        stage_decision_span(lane, readouts.ids, run.plan->state_tokens, readouts.segments);
+    const runtime::lora::DecisionHeadPlanes head = decision_head(lanes[lane].adapter);
+    const auto query_count = static_cast<std::int32_t>(readouts.query_columns.size());
+    const auto key_count   = static_cast<std::int32_t>(readouts.key_columns.size());
+    run_decision_span(span, [&](const Tensor& hidden) {
+        const DecisionHeadScratch scratch =
+            allocate_decision_head<Variant>(workspace, static_cast<std::int32_t>(prefill_chunk));
+        Tensor queries = scratch.queries.slice(1, 0, query_count);
+        project_readouts(hidden, readouts.query_columns, scratch.query_columns,
+                         scratch.query_hidden, head.query_weight, head.query_bias, queries);
+        Tensor keys = scratch.keys.slice(1, 0, key_count);
+        project_readouts(hidden, readouts.key_columns, scratch.key_columns, scratch.key_hidden,
+                         head.key_weight, head.key_bias, keys);
+        score_options(queries, keys, readouts.questions, scratch.questions, scratch.probabilities,
+                      run.plan->logit_scale);
+    });
+    device.synchronize();
+    runtime::decision::store_pass_probabilities(
+        pass, readouts,
+        std::span<const float>(static_cast<const float*>(decision_host.data()),
+                               static_cast<std::size_t>(key_count)),
+        run.outcome);
+}
+
+template <class Variant>
+std::uint32_t ProgramImpl<Variant>::decision_long_unit(std::uint32_t lane, DecisionRun& run) {
+    const runtime::decision::DecisionPlan& plan = *run.plan;
+    const std::uint32_t index                   = plan.long_branches[run.next_long];
+    const DecisionBranch& branch                = run.prompt.branches[index];
+    const std::uint32_t state                   = plan.state_tokens;
+    void* saved                                 = static_cast<std::uint8_t*>(decision_saved.data) +
+                  static_cast<std::size_t>(lane) * kDecisionSavedBytes<Text>;
+    if (run.long_cursor == 0) {
+        // The lane's sliding rings and conv slot at the state, which the branch overwrites.
+        lane_to_buffer(lane, state, kDecisionRingLayers, saved, true, device.stream);
+        lane_to_buffer(lane, state, kDecisionRingLayers, saved, false, device.stream);
+        run.long_keys = 0;
+    }
+    const std::uint32_t begin = run.long_cursor;
+    const std::uint32_t width = std::min(plan.pass_columns, branch.length - begin);
+    const std::uint32_t end   = begin + width;
+    const bool final          = end == branch.length;
+    const std::span<const TokenId> ids =
+        std::span<const TokenId>(run.prompt.branch_tokens).subspan(branch.begin + begin, width);
+    const SpanControl span = stage_decision_span(lane, ids, state + begin, {});
+    const std::vector<std::int32_t> key_columns =
+        runtime::decision::chunk_option_columns(branch, begin, end);
+    const auto option_count = static_cast<std::int32_t>(branch.option_readouts.size());
+    if (run.long_keys + key_columns.size() > static_cast<std::size_t>(option_count)) {
+        throw std::logic_error("decision long branch projects more keys than it has options");
+    }
+    const runtime::lora::DecisionHeadPlanes head = decision_head(lanes[lane].adapter);
+    const Tensor lane_keys = decision_keys.slice(2, static_cast<std::int32_t>(lane), 1)
+                                 .view({Variant::DecisionConfig::pointer_dim,
+                                        static_cast<std::int32_t>(kMaximumDecisionOptions)});
+    run_decision_span(span, [&](const Tensor& hidden) {
+        if (key_columns.empty() && !final) { return; }
+        const DecisionHeadScratch scratch =
+            allocate_decision_head<Variant>(workspace, static_cast<std::int32_t>(prefill_chunk));
+        if (!key_columns.empty()) {
+            Tensor keys = lane_keys.slice(1, static_cast<std::int32_t>(run.long_keys),
+                                          static_cast<std::int32_t>(key_columns.size()));
+            project_readouts(hidden, key_columns, scratch.key_columns, scratch.key_hidden,
+                             head.key_weight, head.key_bias, keys);
+        }
+        if (final) {
+            if (run.long_keys + key_columns.size() != static_cast<std::size_t>(option_count)) {
+                throw std::logic_error("decision long branch did not project every option key");
+            }
+            Tensor queries = scratch.queries.slice(1, 0, 1);
+            const std::array<std::int32_t, 1> decide{
+                static_cast<std::int32_t>(branch.length - 1U - begin)};
+            project_readouts(hidden, decide, scratch.query_columns, scratch.query_hidden,
+                             head.query_weight, head.query_bias, queries);
+            const std::array<std::int32_t, 3> question{0, 0, option_count};
+            score_options(queries, lane_keys.slice(1, 0, option_count), question, scratch.questions,
+                          scratch.probabilities, plan.logit_scale);
+        }
+    });
+    if (final) { buffer_to_lane(lane, state, kDecisionRingLayers, saved, device.stream); }
+    device.synchronize();
+    run.long_keys += static_cast<std::uint32_t>(key_columns.size());
+    run.long_cursor = end;
+    if (final) {
+        const auto* host = static_cast<const float*>(decision_host.data());
+        run.outcome.probabilities[index].assign(host, host + option_count);
+        run.long_cursor = 0;
+        run.long_keys   = 0;
+        ++run.next_long;
+    }
+    return width;
+}
+
+template <class Variant>
+DecisionOutcome ProgramImpl<Variant>::take_decision_lane(std::uint32_t lane) {
+    require_lane(lane);
+    LaneState& state = lanes[lane];
+    if (state.lifecycle != Lifecycle::Prefilling || !state.decision || !state.decision->complete) {
+        throw std::logic_error("lane holds no completed decision");
+    }
+    const std::uint32_t frontier = state.decision->plan->state_tokens;
+    const bool retain            = state.decision->plan->retain_state;
+    DecisionOutcome outcome      = std::move(state.decision->outcome);
+    if (!retain) {
+        clear_lane(lane);
+        return outcome;
+    }
+    try {
+        // Long-branch KV above the state is never read again.
+        state.kv->trim_tokens(frontier);
+        state.kv->cancel_unmapped_entitlement();
+    } catch (...) {
+        clear_lane(lane);
+        throw;
+    }
+    state.execution_frontier = frontier;
+    state.ledger_frontier    = frontier;
+    state.decision.reset();
+    state.decision_state = true;
+    state.retained       = true;
+    state.lifecycle      = Lifecycle::Complete;
+    return outcome;
+}
+
+// ------------------------------------------------------------------ decision-state images
+
+template <class Variant>
+std::optional<std::string>
+ProgramImpl<Variant>::decision_state_alias(const DecisionPrompt& prompt) const {
+    const std::uint32_t state = prompt.state_tokens();
+    if (state == 0 || state > capacity || state != prompt.state.token_ids.size()) {
+        return std::nullopt;
+    }
+    try {
+        return image::decision_state_alias(decision_key, prompt.state);
+    } catch (...) { return std::nullopt; }
+}
+
+template <class Variant>
+cache::ContinuationImage
+ProgramImpl<Variant>::export_decision_state_background(std::uint32_t lane) const {
+    require_lane(lane);
+    CUDA_CHECK(cudaStreamWaitEvent(export_stream.get(), events[lane].export_fence.get(), 0));
+    const LaneState& state       = lanes[lane];
+    const std::uint32_t frontier = state.execution_frontier;
+    if (!state.retained || !state.decision_state || state.lifecycle != Lifecycle::Complete ||
+        !state.kv || frontier == 0 || frontier > capacity || state.ledger.size() != frontier ||
+        state.adapter < 0) {
+        throw std::logic_error("lane holds no complete exportable decision state");
+    }
+    cache::ContinuationImage out;
+    out.format_version    = image::kImageVersion;
+    out.compatibility_key = decision_key;
+    out.frontier_tokens   = frontier;
+    out.prefix_identity   = image::encode_prefix(state.ledger, state.media);
+    out.frontier_prefix_digest =
+        image::decision_state_digest(out.prefix_identity, state.decision_digest);
+    out.frontier_metadata = image::encode_decision_state(
+        image::DecisionStateMetadata{.state_tokens  = frontier,
+                                     .adapter       = adapter_fingerprint(state.adapter),
+                                     .preprocessing = state.decision_digest});
+    image::emit_paged(out.segments, export_paged_kv_logical(*state.kv, frontier, export_transfer,
+                                                            export_stream.get()));
+    cache::Bytes lane_bytes;
+    lane_to_bytes(lane, frontier, kDecisionRingLayers, lane_bytes, export_transfer,
+                  export_stream.get());
+    out.segments.emplace(image::kLaneSegment, std::move(lane_bytes));
+    return out;
+}
+
+template <class Variant>
+std::uint32_t ProgramImpl<Variant>::preflight_decision_state_metadata(
+    const cache::SessionCandidateDescriptor& candidate, const DecisionPrompt& prompt) const {
+    const std::uint32_t state = prompt.state_tokens();
+    if (candidate.status != cache::CacheLookupStatus::Hit ||
+        candidate.image_format_version != image::kImageVersion ||
+        candidate.compatibility_key != decision_key || state == 0 || state > capacity ||
+        state != prompt.state.token_ids.size() || candidate.frontier_tokens != state ||
+        candidate.boundary_tokens != 0 || !candidate.boundary_prefix_digest.empty()) {
+        return 0;
+    }
+    return image::decision_state_digest(image::decision_state_prefix(prompt.state),
+                                        prompt.state.preprocessing_digest) ==
+                   candidate.frontier_prefix_digest
+               ? state
+               : 0;
+}
+
+template <class Variant>
+std::uint32_t
+ProgramImpl<Variant>::preflight_decision_state(const cache::ContinuationImage& candidate,
+                                               const DecisionPrompt& prompt, std::int32_t adapter,
+                                               std::uint32_t* divergence) const {
+    if (divergence != nullptr) { *divergence = 0; }
+    const std::uint32_t state = prompt.state_tokens();
+    if (candidate.format_version != image::kImageVersion ||
+        candidate.compatibility_key != decision_key || state == 0 || state > capacity ||
+        state != prompt.state.token_ids.size() || candidate.frontier_tokens != state ||
+        candidate.boundary_tokens != 0 || !candidate.boundary_prefix_digest.empty() ||
+        !candidate.boundary_metadata.empty() || !model.lora || adapter < 0 ||
+        static_cast<std::size_t>(adapter) >= model.lora->fingerprints.size()) {
+        return 0;
+    }
+    const cache::Bytes expected = image::decision_state_prefix(prompt.state);
+    const bool exact            = candidate.prefix_identity == expected;
+    if (divergence != nullptr) {
+        if (exact) {
+            *divergence = state;
+        } else {
+            std::vector<ImageIdentity> media;
+            const std::vector<TokenId> ledger = image::decode_prefix(
+                candidate.prefix_identity, static_cast<std::size_t>(capacity), media);
+            *divergence =
+                image::common_prefix(prompt.state.token_ids, ledger, prompt.state.media, media);
+        }
+    }
+    const image::DecisionStateMetadata metadata =
+        image::decode_decision_state(candidate.frontier_metadata);
+    if (!exact || metadata.state_tokens != state ||
+        metadata.adapter != adapter_fingerprint(adapter) ||
+        metadata.preprocessing != prompt.state.preprocessing_digest ||
+        candidate.frontier_prefix_digest !=
+            image::decision_state_digest(expected, metadata.preprocessing) ||
+        !image::has_inventory(candidate, image::segment_inventory(pool->plane_count(), false))) {
+        return 0;
+    }
+    return state;
+}
+
+template <class Variant>
+std::shared_ptr<DecodedContinuation>
+ProgramImpl<Variant>::decode_decision_state(const cache::ContinuationImage& candidate) const {
+    if (candidate.compatibility_key != decision_key) {
+        throw std::invalid_argument("continuation image is not a decision state");
+    }
+    const image::DecisionStateMetadata metadata =
+        image::decode_decision_state(candidate.frontier_metadata);
+    const std::uint32_t state = metadata.state_tokens;
+    if (state > capacity) {
+        throw std::invalid_argument("decision state image exceeds the context");
+    }
+    const auto found = candidate.segments.find(std::string(image::kLaneSegment));
+    if (found == candidate.segments.end() ||
+        found->second.size() != lane_state_bytes(state, kDecisionRingLayers)) {
+        throw std::invalid_argument("decision state lane segment is missing or missized");
+    }
+    auto out       = std::make_shared<DecodedContinuation>();
+    out->global_kv = image::decode_paged(candidate.segments, *pool, state);
+    out->lane      = found->second;
+    return out;
+}
+
+template <class Variant>
+ContinuationRestoreFailure ProgramImpl<Variant>::import_decision_state_lane(
+    std::uint32_t lane, const cache::ContinuationImage& candidate,
+    const DecodedContinuation& decoded, const DecisionPrompt& prompt, std::int32_t adapter,
+    runtime::KvPageFootprint entitlement) {
+    using Failure = ContinuationRestoreFailure;
+    if (lane >= max_concurrency || running(lanes[lane]) || lanes[lane].retained || lanes[lane].kv) {
+        return Failure::LaneUnavailable;
+    }
+    const std::uint32_t state = preflight_decision_state(candidate, prompt, adapter, nullptr);
+    if (state == 0) { return Failure::VerifyDepthMismatch; }
+    if (decoded.global_kv.valid_tokens != state || decoded.checkpoint ||
+        decoded.lane.size() != lane_state_bytes(state, kDecisionRingLayers)) {
+        return Failure::MetadataMismatch;
+    }
+    // The decision's planned entitlement, long-branch scratch included, as a cold admission
+    // reserves.
+    const std::uint32_t pages = std::max(pages_for_tokens(state), entitlement.text_pages);
+    if (!kv_reservation_fits(pages, 0)) { return Failure::KvReservationExhausted; }
+    LaneState& lane_state = lanes[lane];
+    try {
+        CUDA_CHECK(cudaStreamWaitEvent(device.stream, events[lane].checkpoint_ring.get(), 0));
+        lane_state.checkpoint = {};
+        lane_state.kv.emplace(pool->reserve(pages));
+        import_paged_kv_logical(*lane_state.kv, decoded.global_kv, continuation_transfer,
+                                device.stream);
+        lane_state.kv->bind_row(static_cast<std::int32_t>(lane), device.stream);
+        lane_state.conv_slot = 0;
+        bytes_to_lane(lane, state, kDecisionRingLayers, decoded.lane, continuation_transfer,
+                      device.stream);
+        device.synchronize();
+        // Exactly the lane take_decision_lane leaves for this state.
+        lane_state.ledger             = prompt.state.token_ids;
+        lane_state.media              = prompt.state.media;
+        lane_state.decision_digest    = prompt.state.preprocessing_digest;
+        lane_state.execution_frontier = state;
+        lane_state.ledger_frontier    = state;
+        lane_state.prompt.reset();
+        lane_state.adapter        = adapter;
+        lane_state.pending        = PendingKind::None;
+        lane_state.timings        = {};
+        lane_state.reusable       = false;
+        lane_state.decision_state = true;
+        lane_state.retained       = true;
+        lane_state.lifecycle      = Lifecycle::Complete;
+        return Failure::None;
+    } catch (...) {
+        try {
+            device.synchronize();
+        } catch (...) {}
+        clear_lane(lane);
+        return Failure::DecodeFailed;
+    }
+}
+
+} // namespace ninfer::targets::inkling2::detail

@@ -1,4 +1,3 @@
-#include <ninfer/targets/inkling2/decision.h>
 #include <ninfer/targets/inkling2_mini/package.h>
 
 #include "artifact/reader.h"
@@ -11,6 +10,8 @@
 #include <utility>
 
 namespace ninfer::targets::inkling2_mini::detail {
+
+static_assert(Package::supports_decisions == Variant::supports_decisions);
 
 class LoadPlan::Impl {
 public:
@@ -121,7 +122,7 @@ LoraAttachment Package::attach_lora(LoadedModel& model, const EngineOptions& opt
         LoraAdapterInfo info{.name = entry.name, .kind = entry.kind, .rank = entry.rank};
         if (entry.kind == LoraAdapterKind::Decision) {
             info.temperature  = entry.decision.temperature;
-            info.pointer_dim  = static_cast<std::uint32_t>(inkling2::kDecisionPointerDim);
+            info.pointer_dim  = static_cast<std::uint32_t>(detail::DecisionConfig::pointer_dim);
             info.description  = entry.decision.description;
             info.release_date = entry.decision.release_date;
         }

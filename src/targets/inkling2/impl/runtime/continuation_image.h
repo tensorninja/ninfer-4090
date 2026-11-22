@@ -427,6 +427,86 @@ decode_boundary(std::span<const std::uint8_t> bytes) {
     return valid != 0 ? std::optional<std::uint32_t>(frontier) : std::nullopt;
 }
 
+// ------------------------------------------------------------------------- decision states
+
+// Image kind `decision_state`: one retained System One decision state of S tokens, the global KV
+// [0, S) and the lane state at S over the sliding visits only (no draft layers), with no sampled
+// token or turn checkpoint. Its key extends the chat key, so an image of either kind fails the
+// other kind's first identity comparison. The frontier digest and the alias cover the canonical
+// prefix of the state row and the frontend's preprocessing digest; the metadata names the
+// decision adapter whose weights the state encodes.
+[[nodiscard]] inline cache::Bytes
+decision_state_compatibility_key(std::span<const std::uint8_t> continuation_key) {
+    Writer out;
+    write_header(out, "inkling-decision-state-abi");
+    out.blob(continuation_key);
+    return std::move(out).finish();
+}
+
+[[nodiscard]] inline cache::Bytes decision_state_prefix(const PreparedPrompt& state) {
+    return encode_prefix(state.token_ids, state.media);
+}
+
+[[nodiscard]] inline cache::Bytes
+decision_state_digest(std::span<const std::uint8_t> prefix,
+                      const artifact::Sha256Digest& preprocessing) {
+    Writer canonical;
+    canonical.blob(prefix);
+    canonical.blob(preprocessing);
+    return sha256(std::move(canonical).finish());
+}
+
+[[nodiscard]] inline std::string decision_state_alias(std::span<const std::uint8_t> decision_key,
+                                                      const PreparedPrompt& state) {
+    if (state.token_ids.empty() ||
+        state.token_ids.size() > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument("decision state alias needs a state row");
+    }
+    Writer canonical;
+    canonical.string("ninfer/inkling2/decision-state-alias");
+    canonical.u32(kImageVersion);
+    canonical.blob(decision_key);
+    canonical.u32(static_cast<std::uint32_t>(state.token_ids.size()));
+    canonical.blob(decision_state_digest(decision_state_prefix(state), state.preprocessing_digest));
+    const cache::Bytes digest = sha256(std::move(canonical).finish());
+    constexpr char hex[]      = "0123456789abcdef";
+    std::string alias("@decision/inkling2/v1/");
+    for (const std::uint8_t byte : digest) {
+        alias.push_back(hex[byte >> 4]);
+        alias.push_back(hex[byte & 0x0f]);
+    }
+    return alias;
+}
+
+struct DecisionStateMetadata {
+    std::uint32_t state_tokens = 0;
+    runtime::lora::Fingerprint adapter{};
+    artifact::Sha256Digest preprocessing{};
+};
+
+[[nodiscard]] inline cache::Bytes encode_decision_state(const DecisionStateMetadata& metadata) {
+    Writer out;
+    write_header(out, "inkling-decision-state");
+    out.u32(metadata.state_tokens);
+    for (const std::uint8_t byte : metadata.adapter) { out.u8(byte); }
+    for (const std::uint8_t byte : metadata.preprocessing) { out.u8(byte); }
+    return std::move(out).finish();
+}
+
+[[nodiscard]] inline DecisionStateMetadata
+decode_decision_state(std::span<const std::uint8_t> bytes) {
+    Reader in(bytes);
+    read_header(in, "inkling-decision-state");
+    DecisionStateMetadata out{.state_tokens = in.u32()};
+    for (std::uint8_t& byte : out.adapter) { byte = in.u8(); }
+    for (std::uint8_t& byte : out.preprocessing) { byte = in.u8(); }
+    in.finish();
+    if (out.state_tokens == 0) {
+        throw std::invalid_argument("decision state metadata names an empty state");
+    }
+    return out;
+}
+
 // ------------------------------------------------------------------------------- paged KV
 
 // One descriptor segment plus one segment per plane: a PageMajor plane payload is dense in
