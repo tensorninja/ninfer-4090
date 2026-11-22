@@ -243,7 +243,7 @@ int main() {
               << discovery.profile.slab_bytes / (1024 * 1024) << " MiB\n";
 
     ninfer::DeviceContext device(0);
-    Bank bank(std::move(discovery), 1, device);
+    Bank bank(std::move(discovery), device);
     check(bank.device_bytes() == bank.profile().slab_bytes, "one slot costs one slab");
     const std::vector<unsigned char> empty = read_slot(bank, 0);
     check(all_zero(empty.data(), empty.size()), "an unstaged slot is zero");

@@ -100,8 +100,9 @@ Package::Frontend Package::make_frontend(const LoadedModel& model,
 
 Package::SequencePlanner Package::make_sequence_planner(DeviceContext& device,
                                                         const EngineOptions& options,
-                                                        WeightsProfile weights_profile) {
-    return qwen3_8::make_sequence_planner<detail::Variant>(device, options, weights_profile);
+                                                        WeightsProfile weights_profile,
+                                                        runtime::lora::StartupSlots lora) {
+    return qwen3_8::make_sequence_planner<detail::Variant>(device, options, weights_profile, lora);
 }
 
 std::unique_ptr<Package::Program>

@@ -96,23 +96,19 @@ detail::LoadInventory Package::inventory(const LoadedModel& model) {
     };
 }
 
-LoraAttachment Package::attach_lora(LoadedModel& model, const EngineOptions& options,
-                                    DeviceContext& device) {
-    if (model.impl_ == nullptr) { throw std::invalid_argument("loaded model is empty"); }
-    if (options.lora.directory.empty()) { return {}; }
-    if (options.lora.slots == 0) {
-        throw std::invalid_argument("a LoRA adapter directory needs at least one resident slot");
-    }
-
-    runtime::lora::Discovery discovery = runtime::lora::discover_pool(
+runtime::lora::Discovery Package::discover_lora(const EngineOptions& options) {
+    return runtime::lora::discover_pool(
         options.lora, detail::lora_pool_spec(),
         artifact::FingerprintCacheOptions{.directory = options.continuation_cache.directory,
                                           .cache_namespace =
                                               options.continuation_cache.cache_namespace});
+}
 
+LoraAttachment Package::attach_lora(LoadedModel& model, runtime::lora::Discovery discovery,
+                                    DeviceContext& device) {
+    if (discovery.pool.empty()) { return {}; }
     detail::LoadedModelData& data = model.impl_->data;
-    data.lora_bank =
-        std::make_unique<runtime::lora::Bank>(std::move(discovery), options.lora.slots, device);
+    data.lora_bank            = std::make_unique<runtime::lora::Bank>(std::move(discovery), device);
     runtime::lora::Bank& bank = *data.lora_bank;
     data.runtime.lora         = detail::bind_lora_view(bank);
 
@@ -142,8 +138,9 @@ Package::Frontend Package::make_frontend(const LoadedModel& model, PrefixCheckpo
 
 Package::SequencePlanner Package::make_sequence_planner(DeviceContext& device,
                                                         const EngineOptions& options,
-                                                        WeightsProfile) {
-    return inkling2::make_sequence_planner<detail::Variant>(device, options);
+                                                        WeightsProfile,
+                                                        runtime::lora::StartupSlots lora) {
+    return inkling2::make_sequence_planner<detail::Variant>(device, options, lora);
 }
 
 std::unique_ptr<Package::Program>

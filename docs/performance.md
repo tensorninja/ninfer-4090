@@ -877,17 +877,14 @@ every configuration tried, and two-way split-K on the K = 5120 projections was s
 single full wave (39 vs 33 µs at T=2). The remaining growth from T=8 to T=16 is tensor-pipe
 overlap, not bandwidth.
 
-Two related settings were measured on the same protocol and left as they are. MTP K=4 loses to
+On the same protocol, MTP K=4 loses to
 K=3 at every batch (B=1/2/3: 88/130/163 tok/s against 98/151/172): the extra verify position adds
 more to the round (26.5 vs 24.0 ms at B=1) than its acceptance gain returns (2.43 vs 2.36 tokens
-per round). And a rank-16 LoRA adapter over seven sites (`cyberstrike-1.5-6500`) costs 1.8 ms
-per round - 7.5% at B=1, 4% at B=3 - which `nsys` attributes to 144 `lora_down`/`lora_up` pairs
-per forward rather than to bandwidth (the adapter is 84 MB). The down kernel ran on at most 16
-split-K blocks and took 8.5 µs median; raising the split cap to 64 blocks
-(`src/ops/launcher/lora_delta.h`) brings the pair from 15.2 µs to 11.1 µs, about 0.6 ms per
-round. The remaining cost is the two launches' latency chains, which a fused single-plane
-reduction could roughly halve again; that is the next LoRA step if adapter decode matters more
-than the batched-decode route above.
+per round).
+
+The grouped LoRA Op launches one shrink and one expand kernel for up to six sites. The sites
+share adapter selectors but can read different BF16 inputs. A negative selector skips both
+projections for that token. See the [grouped Op contract](../include/ninfer/ops/lora.h).
 
 ### System One decision latency
 

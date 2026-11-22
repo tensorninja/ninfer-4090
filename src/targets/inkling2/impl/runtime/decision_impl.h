@@ -68,7 +68,7 @@ template <class Variant>
 auto ProgramImpl<Variant>::plan_decision_base(
     const DecisionPrompt& prompt, const runtime::ResolvedDecisionOptions& options) -> BasePlan {
     if (!model.lora || decision_keys.data == nullptr) {
-        throw std::invalid_argument("System One decisions need the LoRA adapter pool");
+        throw std::invalid_argument("System One decisions need a pool with a decision adapter");
     }
     const auto& lora   = *model.lora;
     const auto adapter = static_cast<std::size_t>(options.adapter);
@@ -385,7 +385,7 @@ void ProgramImpl<Variant>::score_options(const Tensor& queries, const Tensor& ke
     decision_detail::upload_i32(questions, table, device.stream);
     Tensor probabilities = probabilities_storage.slice(0, 0, count);
     ops::pointer_head_score(queries, keys, table, scale, probabilities, device.stream);
-    CUDA_CHECK(cudaMemcpyAsync(decision_host.data(), probabilities.data, probabilities.bytes(),
+    CUDA_CHECK(cudaMemcpyAsync(decision_host->data(), probabilities.data, probabilities.bytes(),
                                cudaMemcpyDeviceToHost, device.stream));
 }
 
@@ -442,7 +442,7 @@ void ProgramImpl<Variant>::decision_pass_unit(std::uint32_t lane, DecisionRun& r
     device.synchronize();
     runtime::decision::store_pass_probabilities(
         pass, readouts,
-        std::span<const float>(static_cast<const float*>(decision_host.data()),
+        std::span<const float>(static_cast<const float*>(decision_host->data()),
                                static_cast<std::size_t>(key_count)),
         run.outcome);
 }
@@ -455,11 +455,10 @@ std::uint32_t ProgramImpl<Variant>::decision_long_unit(std::uint32_t lane, Decis
     const std::uint32_t state                   = plan.state_tokens;
     void* saved                                 = static_cast<std::uint8_t*>(decision_saved.data) +
                   static_cast<std::size_t>(lane) * kDecisionSavedBytes<Text>;
-    if (run.long_cursor == 0) {
+    if (run.next_long == 0 && run.long_cursor == 0) {
         // The lane's sliding rings and conv slot at the state, which the branch overwrites.
         lane_to_buffer(lane, state, kDecisionRingLayers, saved, true, device.stream);
         lane_to_buffer(lane, state, kDecisionRingLayers, saved, false, device.stream);
-        run.long_keys = 0;
     }
     const std::uint32_t begin = run.long_cursor;
     const std::uint32_t width = std::min(plan.pass_columns, branch.length - begin);
@@ -507,7 +506,7 @@ std::uint32_t ProgramImpl<Variant>::decision_long_unit(std::uint32_t lane, Decis
     run.long_keys += static_cast<std::uint32_t>(key_columns.size());
     run.long_cursor = end;
     if (final) {
-        const auto* host = static_cast<const float*>(decision_host.data());
+        const auto* host = static_cast<const float*>(decision_host->data());
         run.outcome.probabilities[index].assign(host, host + option_count);
         run.long_cursor = 0;
         run.long_keys   = 0;
@@ -584,8 +583,9 @@ ProgramImpl<Variant>::export_decision_state_background(std::uint32_t lane) const
         image::DecisionStateMetadata{.state_tokens  = frontier,
                                      .adapter       = adapter_fingerprint(state.adapter),
                                      .preprocessing = state.decision_digest});
-    image::emit_paged(out.segments, export_paged_kv_logical(*state.kv, frontier, export_transfer,
-                                                            export_stream.get()));
+    image::emit_paged(out.segments,
+                      export_paged_kv_logical(*state.kv, frontier, export_transfer,
+                                              export_stream.get(), target_plane_count()));
     cache::Bytes lane_bytes;
     lane_to_bytes(lane, frontier, kDecisionRingLayers, lane_bytes, export_transfer,
                   export_stream.get());
@@ -646,7 +646,7 @@ ProgramImpl<Variant>::preflight_decision_state(const cache::ContinuationImage& c
         metadata.preprocessing != prompt.state.preprocessing_digest ||
         candidate.frontier_prefix_digest !=
             image::decision_state_digest(expected, metadata.preprocessing) ||
-        !image::has_inventory(candidate, image::segment_inventory(pool->plane_count(), false))) {
+        !image::has_inventory(candidate, image::segment_inventory(target_plane_count(), false))) {
         return 0;
     }
     return state;
@@ -670,7 +670,7 @@ ProgramImpl<Variant>::decode_decision_state(const cache::ContinuationImage& cand
         throw std::invalid_argument("decision state lane segment is missing or missized");
     }
     auto out       = std::make_shared<DecodedContinuation>();
-    out->global_kv = image::decode_paged(candidate.segments, *pool, state);
+    out->global_kv = image::decode_paged(candidate.segments, *pool, state, target_plane_count());
     out->lane      = found->second;
     return out;
 }
@@ -700,7 +700,7 @@ ContinuationRestoreFailure ProgramImpl<Variant>::import_decision_state_lane(
         lane_state.checkpoint = {};
         lane_state.kv.emplace(pool->reserve(pages));
         import_paged_kv_logical(*lane_state.kv, decoded.global_kv, continuation_transfer,
-                                device.stream);
+                                device.stream, target_plane_count());
         lane_state.kv->bind_row(static_cast<std::int32_t>(lane), device.stream);
         lane_state.conv_slot = 0;
         bytes_to_lane(lane, state, kDecisionRingLayers, decoded.lane, continuation_transfer,

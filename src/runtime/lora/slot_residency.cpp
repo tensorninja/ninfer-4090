@@ -1,20 +1,11 @@
 #include "runtime/lora/slot_residency.h"
 
-#include "ninfer/ops/lora.h"
 #include "runtime/lora/bank.h"
 
 #include <chrono>
 #include <stdexcept>
 
 namespace ninfer::runtime::lora {
-
-StartupSlots startup_slots(const LoraOptions& options) noexcept {
-    const bool enabled = !options.directory.empty() && options.slots > 0;
-    return StartupSlots{
-        .slots       = enabled ? options.slots : 0U,
-        .sizing_rank = enabled ? static_cast<std::uint32_t>(ops::kMaximumLoraRank) : 0U,
-    };
-}
 
 SlotResidency::SlotResidency(std::uint32_t slots) : occupants_(slots, -1), used_(slots, 0) {}
 

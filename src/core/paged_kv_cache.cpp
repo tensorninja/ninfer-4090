@@ -62,9 +62,10 @@ std::size_t checked_plane_image_bytes(const Tensor& plane, PagedKVPlaneOrder ord
     return page_bytes * pages;
 }
 
-void validate_image_inventory(const PagedKVPool& pool, const PagedKVLogicalImage& image) {
-    if (image.planes.size() != pool.plane_count() ||
-        image.payloads.size() != pool.plane_count()) {
+void validate_image_inventory(const PagedKVPool& pool, const PagedKVLogicalImage& image,
+                              std::size_t planes) {
+    if (planes > pool.plane_count() || image.planes.size() != planes ||
+        image.payloads.size() != planes) {
         throw std::invalid_argument("Paged KV logical image plane inventory differs from pool");
     }
     for (std::size_t index = 0; index < image.planes.size(); ++index) {
@@ -551,9 +552,9 @@ void PagedKVAllocation::release() noexcept {
 }
 
 PagedKVLogicalImage export_paged_kv_logical(const PagedKVAllocation& allocation,
-                                             std::uint32_t valid_tokens,
-                                             PinnedTransferBuffer& transfer,
-                                             cudaStream_t stream) {
+                                            std::uint32_t valid_tokens,
+                                            PinnedTransferBuffer& transfer, cudaStream_t stream,
+                                            std::optional<std::size_t> leading_planes) {
     if (!allocation.valid() || allocation.pool_ == nullptr) {
         throw std::invalid_argument("Cannot export an empty Paged KV allocation");
     }
@@ -563,14 +564,18 @@ PagedKVLogicalImage export_paged_kv_logical(const PagedKVAllocation& allocation,
     }
 
     const PagedKVPool& pool = *allocation.pool_;
+    const auto planes       = leading_planes.value_or(pool.plane_count());
+    if (planes > pool.plane_count()) {
+        throw std::invalid_argument("Paged KV export exceeds pool plane count");
+    }
     PagedKVLogicalImage image;
     image.valid_tokens = valid_tokens;
     image.plane_order  = pool.spec_.plane_order;
-    image.planes       = pool.spec_.planes;
-    image.payloads.resize(pool.plane_count());
+    image.planes.assign(pool.spec_.planes.begin(), pool.spec_.planes.begin() + planes);
+    image.payloads.resize(planes);
     std::vector<DeviceToHostTransfer> copies;
 
-    for (std::size_t plane_index = 0; plane_index < pool.plane_count(); ++plane_index) {
+    for (std::size_t plane_index = 0; plane_index < planes; ++plane_index) {
         const Tensor& plane = pool.plane(plane_index);
         auto& payload       = image.payloads[plane_index];
         payload.resize(checked_plane_image_bytes(plane, image.plane_order, pages));
@@ -605,7 +610,7 @@ PagedKVLogicalImage export_paged_kv_logical(const PagedKVAllocation& allocation,
     if (pages != 0 && valid_tokens % static_cast<std::uint32_t>(kPagedKVPageSize) != 0) {
         const std::uint32_t valid_tail =
             valid_tokens % static_cast<std::uint32_t>(kPagedKVPageSize);
-        for (std::size_t plane_index = 0; plane_index < pool.plane_count(); ++plane_index) {
+        for (std::size_t plane_index = 0; plane_index < planes; ++plane_index) {
             const Tensor& plane = pool.plane(plane_index);
             auto& payload       = image.payloads[plane_index];
             const std::size_t zero_bytes =
@@ -634,9 +639,9 @@ PagedKVLogicalImage export_paged_kv_logical(const PagedKVAllocation& allocation,
     return export_paged_kv_logical(allocation, valid_tokens, transfer, stream);
 }
 
-void import_paged_kv_logical(PagedKVAllocation& allocation,
-                              const PagedKVLogicalImage& image, PinnedTransferBuffer& transfer,
-                              cudaStream_t stream) {
+void import_paged_kv_logical(PagedKVAllocation& allocation, const PagedKVLogicalImage& image,
+                             PinnedTransferBuffer& transfer, cudaStream_t stream,
+                             std::optional<std::size_t> leading_planes) {
     if (!allocation.valid() || allocation.pool_ == nullptr) {
         throw std::invalid_argument("Cannot import into an empty Paged KV allocation");
     }
@@ -644,12 +649,13 @@ void import_paged_kv_logical(PagedKVAllocation& allocation,
     if (image.plane_order != pool.spec_.plane_order) {
         throw std::invalid_argument("Paged KV logical image plane order differs from pool");
     }
-    validate_image_inventory(pool, image);
+    const auto planes = leading_planes.value_or(pool.plane_count());
+    validate_image_inventory(pool, image, planes);
     const std::uint32_t pages = pages_for_tokens(image.valid_tokens);
     if (pages > allocation.page_entitlement()) {
         throw std::invalid_argument("Paged KV logical image exceeds allocation entitlement");
     }
-    for (std::size_t index = 0; index < pool.plane_count(); ++index) {
+    for (std::size_t index = 0; index < planes; ++index) {
         if (image.payloads[index].size() !=
             checked_plane_image_bytes(pool.plane(index), image.plane_order, pages)) {
             throw std::invalid_argument("Paged KV logical image payload size is invalid");
@@ -658,7 +664,7 @@ void import_paged_kv_logical(PagedKVAllocation& allocation,
 
     allocation.materialize_pages(pages, stream);
     std::vector<HostToDeviceTransfer> copies;
-    for (std::size_t plane_index = 0; plane_index < pool.plane_count(); ++plane_index) {
+    for (std::size_t plane_index = 0; plane_index < planes; ++plane_index) {
         const Tensor& plane = pool.plane(plane_index);
         const auto& payload = image.payloads[plane_index];
         auto* destination   = static_cast<std::uint8_t*>(plane.data);

@@ -14,6 +14,7 @@ struct DeviceContext;
 namespace ninfer::runtime::lora {
 
 class Bank;
+struct Discovery;
 
 // The startup-fixed LoRA facts a family freezes into its workspace layout and schedule.
 struct StartupSlots {
@@ -21,17 +22,10 @@ struct StartupSlots {
     // topologically identical to an engine built without adapter support. The pool an engine can
     // select from is unbounded and does not appear here: it changes which bytes a slot holds,
     // never the schedule.
-    std::uint32_t slots = 0;
-    // Rank the workspace is sized for. The layout is frozen before any adapter artifact is read,
-    // so it is sized for the largest registered rank; the bank's actual rank lives on the model
-    // view and is what the Op executes.
+    std::uint32_t slots       = 0;
     std::uint32_t sizing_rank = 0;
+    bool has_decision_head    = false;
 };
-
-// The layout is frozen before the pool is scanned, so the slot count is the requested one rather
-// than the one the bank settles on after clamping to the pool size. A slot the pool cannot fill
-// costs transient scratch, not device residency.
-[[nodiscard]] StartupSlots startup_slots(const LoraOptions& options) noexcept;
 
 // One device slot of the bank: the pool index staged into it (-1 when never staged), and whether
 // a lane executing against it pins it against a swap.

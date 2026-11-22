@@ -562,8 +562,8 @@ int main() {
         const SiteShape shape{"rank sweep", 512, 1024};
         const std::string label =
             std::string("lora_delta_add rank ") + std::to_string(rank);
-        failures += run_dense_case(label.c_str(), shape, rank, 5, 1,
-                                   std::vector<std::int32_t>{0}, 31 + rank);
+        failures += run_dense_case(label.c_str(), shape, rank, 17, 1, std::vector<std::int32_t>{0},
+                                   31 + rank);
     }
 
     // Canary: orientation, indexing, and isolation.
@@ -585,8 +585,9 @@ int main() {
     failures += run_group_routing_case(16, 5, 2, std::vector<std::int32_t>{1, -1, 0, -1, 1});
     failures += run_base_column_is_untouched_case();
     failures += run_group_routing_case(16, 12, 2, {1, -1, 0}, true);
+    failures += run_group_routing_case(16, 21, 2, {1, -1, 0}, true);
     failures += run_dense_case("Inkling output", {"output", 2304, 3072}, 16, 3, 1, {0}, 303);
-    failures += run_dense_case("BF16-aligned tails", {"tail", 39, 257}, 16, 3, 2, {1, -1, 0}, 305);
+    failures += run_dense_case("BF16-aligned tails", {"tail", 39, 257}, 16, 21, 2, {1, -1, 0}, 305);
 
     // A [width, batch] verify tile routes per sequence: one index entry covers `width` columns.
     // T=12 with 3 entries is width 4; T=12 with 6 entries is width 2.

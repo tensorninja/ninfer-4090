@@ -276,7 +276,7 @@ Capture run(const RuntimeModelView& model, ninfer::DeviceContext& device,
     options.prefill_chunk      = chunk;
     options.kv_cache           = codec;
     options.use_cuda_graph     = false;
-    auto planner               = family::make_sequence_planner<Variant>(device, options);
+    auto planner               = family::make_sequence_planner<Variant>(device, options, {});
     const std::uint32_t groups = planner.capacity_curve().minimum_main_page_groups;
     auto plan                  = std::move(planner).finalize(groups);
     family::detail::ProgramImpl<Variant> program(model, *plan.impl_, device, Package::model_id,

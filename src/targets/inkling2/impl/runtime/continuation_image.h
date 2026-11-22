@@ -436,10 +436,12 @@ decode_boundary(std::span<const std::uint8_t> bytes) {
 // prefix of the state row and the frontend's preprocessing digest; the metadata names the
 // decision adapter whose weights the state encodes.
 [[nodiscard]] inline cache::Bytes
-decision_state_compatibility_key(std::span<const std::uint8_t> continuation_key) {
+decision_state_compatibility_key(std::span<const std::uint8_t> continuation_key,
+                                 std::size_t target_planes) {
     Writer out;
     write_header(out, "inkling-decision-state-abi");
     out.blob(continuation_key);
+    out.u64(target_planes);
     return std::move(out).finish();
 }
 
@@ -541,7 +543,7 @@ inline void emit_paged(std::map<std::string, cache::Bytes>& segments, PagedKVLog
 
 [[nodiscard]] inline PagedKVLogicalImage
 decode_paged(const std::map<std::string, cache::Bytes>& segments, const PagedKVPool& pool,
-             std::uint32_t valid_tokens) {
+             std::uint32_t valid_tokens, std::size_t planes) {
     const auto descriptor = segments.find(paged_descriptor_segment());
     if (descriptor == segments.end()) {
         throw std::invalid_argument("paged KV image is missing its descriptor");
@@ -554,10 +556,10 @@ decode_paged(const std::map<std::string, cache::Bytes>& segments, const PagedKVP
     if (out.valid_tokens != valid_tokens || pool.plane_order() != PagedKVPlaneOrder::PageMajor) {
         throw std::invalid_argument("paged KV image has an incompatible token extent");
     }
-    if (in.u64() != pool.plane_count()) {
+    if (planes > pool.plane_count() || in.u64() != planes) {
         throw std::invalid_argument("paged KV image has an incompatible plane inventory");
     }
-    out.planes.resize(pool.plane_count());
+    out.planes.resize(planes);
     for (std::size_t index = 0; index < out.planes.size(); ++index) {
         PagedKVPlaneSpec& spec           = out.planes[index];
         spec.dtype                       = static_cast<DType>(in.u8());
@@ -572,7 +574,7 @@ decode_paged(const std::map<std::string, cache::Bytes>& segments, const PagedKVP
     }
     in.finish();
     const std::size_t pages = valid_tokens == 0 ? 0U : 1U + (valid_tokens - 1U) / kPagedKVPageSize;
-    out.payloads.resize(pool.plane_count());
+    out.payloads.resize(planes);
     for (std::size_t index = 0; index < out.payloads.size(); ++index) {
         const std::size_t expected = static_cast<std::size_t>(pool.plane(index).nb[3]) * pages;
         const auto payload         = segments.find(paged_plane_segment(index));

@@ -235,7 +235,7 @@ void check_decision_pool(const char* generative, const char* decision) {
               << decider.decision.temperature << '\n';
 
     ninfer::DeviceContext device(0);
-    Bank bank(std::move(discovery), 1, device);
+    Bank bank(std::move(discovery), device);
     const BankView view = bank.view();
     check(view.kinds.size() == 2 && view.kinds[0] == ninfer::LoraAdapterKind::Decision &&
               view.kinds[1] == ninfer::LoraAdapterKind::Generative,
@@ -317,7 +317,7 @@ int main() {
               << " sites is " << union_sites << '\n';
 
     ninfer::DeviceContext device(0);
-    Bank bank(std::move(discovery), 1, device);
+    Bank bank(std::move(discovery), device);
     check(bank.slots() == 1, "the bank committed one slot");
     check(bank.device_bytes() == bank.profile().slab_bytes, "one slot costs one slab");
 

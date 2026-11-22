@@ -394,63 +394,25 @@ and never reuses the previous adapter's cached states.
 
 ## 5. Op contract — `ops::lora_delta_add`
 
-New family `src/ops/lora/`, contract at `include/ninfer/ops/lora.h`.
+The [Op contract](../../include/ninfer/ops/lora.h) defines both overloads. A call updates one
+BF16 destination `[N_s,T]` per site, in place. A group has one to six sites and one bank rank
+(8, 16, 32 or 64). Each site reads either the shared BF16 input or its own `[K_s,T]` input.
+Sites may share an input or an A plane. The Op computes each site's projection separately.
 
-```cpp
-namespace ninfer::ops {
-
-struct LoraSite {                       // one (A,B) pair, banked over adapters
-    const void* a = nullptr;            // BF16 [rank, k], adapter-strided; nullptr => inactive
-    const void* b = nullptr;            // BF16 [n, rank],  adapter-strided
-    std::int32_t n = 0, k = 0;
-    std::size_t a_adapter_stride = 0;   // bytes between consecutive adapters
-    std::size_t b_adapter_stride = 0;
-};
-
-struct LoraGroup {                      // one launch; all sites share the same input x
-    std::int32_t rank = 0;              // padded bank rank, one of {8,16,32,64}
-    std::int32_t adapter_count = 0;
-    std::int32_t site_count = 0;        // 1 or 4
-    std::array<LoraSite, 4> sites{};
-};
-
-[[nodiscard]] std::size_t lora_delta_add_workspace_capacity_bytes(std::int32_t rank,
-                                                                  std::int32_t site_count,
-                                                                  std::int32_t min_tokens,
-                                                                  std::int32_t max_tokens);
-
-void lora_delta_add(const Tensor& x, const LoraGroup& group, const Tensor& adapter_index,
-                    std::span<Tensor* const> destinations,
-                    WorkspaceArena& workspace, cudaStream_t stream);
-
-} // namespace ninfer::ops
-```
-
-Semantics, for every site `s` and every token column `t`:
+For token `t`, the slot is `adapter_index[t / (T / selector_count)]`. The I32 selector count
+must divide `T`. One selector covers a prefill, `T` selectors route individual columns, and
+one selector per sequence covers consecutive columns in a verify tile. A negative selector
+leaves the destination unchanged. For all other selectors the Op computes:
 
 ```
-a = adapter_index[t]
-if a >= 0:  destination_s[:, t] += B_s[a] @ (A_s[a] @ x[:, t])
+destination_s[:, t] += B_s[slot] @ (A_s[slot] @ input_s[:, t])
 ```
 
-- `x` is contiguous BF16 `[K,T]`; every `destination_s` is contiguous BF16 `[N_s,T]` and is updated
-  **in place**. `a < 0` contributes nothing to that column.
-- `adapter_index` is I32 with `ne[0] == T` (per-column, decode/verify) or `ne[0] == 1` (uniform,
-  prefill).
-- Mixed adapter ranks are handled by **zero-padding `B` to the bank rank**; padded `A` rows then
-  contribute exactly nothing. One compile-time bank rank, no per-adapter rank table.
-- **`A16Only`.** BF16 operands, FP32 accumulation, BF16 store. INT8 activation profiles are not
-  admitted: `Verify` is the phase CUDA Graphs capture and it must stay bit-identical to the A16
-  catalog (`src/targets/qwen3_8_27b/impl/variant.cpp:65-80`).
-- Oracle per `op-development.md`: one independent naive FP32 evaluation of
-  `destination_in + B·(A·x)` from the represented BF16 inputs. Accumulator order, staging, and
-  kernel decomposition are private.
-- No persistent state. Workspace is caller-owned, graph-stable transient storage holding the
-  `[rank, T]` intermediate per site.
-
-The `attention/query` and `attention/gate` sites point at the **same** `A` object; the kernel
-computes four independent `A`-projections rather than deduplicating. At `r=16`, `K=5120`, `T=8`
-that redundancy is 655 K MACs — negligible against the `B` work, and it keeps the kernel uniform.
+A and B are row-major BF16 planes with separate byte strides between slots. A missing plane
+makes the site inactive. Lower-rank adapters have zero trailing rows in A and zero trailing
+columns in B. The shrink kernel writes FP32 products to caller-owned workspace. The expand
+kernel adds each correction to its destination and rounds to BF16. The test checks the full
+expression against an independent FP64 oracle on the represented inputs.
 
 ### 5.1 Precedent
 
@@ -474,39 +436,27 @@ Three existing mechanisms carry the whole design:
    bank lives in the persistent arena, which is one `cudaMalloc` with deterministic offsets
    (`src/core/arena.cu:189-214`).
 
-Swapping an adapter into a slot does not disturb any of this, and the reason is worth stating
-precisely. Capture freezes four things: the bank base pointer, the slab stride, the site geometry,
-and the rank — the last because it is a host-side template switch at
-`src/ops/launcher/lora_delta.cu:82-89`. A swap changes none of them; it overwrites the *bytes* at a
-fixed device address between rounds, which a captured graph cannot observe. The one thing that does
-vary per replay, `adapters[B]`, is a device-resident runtime value already re-uploaded every replay
-by mechanism 2 above.
-
-That is also why the pool is unbounded while the slots are not. The frozen quantities all scale with
-the *slot* count; nothing in the captured graph scales with how many adapters exist on disk.
+Capture fixes the bank address, slab stride, site geometry and rank. Staging an adapter between
+rounds changes the weights at that address. Replay reads those weights and the slot selectors
+uploaded for that round. Neither the graph nor the device slabs grow with the pool on disk.
 
 **Maximal batched decode is preserved.** Mixed-adapter batches execute in one round; there is no
 cohorting by adapter, so the §2.1 invariant in `concurrent-inference-architecture.md:60-63` is not
 weakened.
 
-**Zero cost when unused.** With no `--lora-dir`, `StartupFeatures::lora_slots == 0`, the LoRA leaves
-are not emitted, and the captured graph is topologically identical to today. Base-model throughput
-is provably unchanged.
-
-`startup_features()` reads the **requested** slot count, not the count the bank ended up with. A
-pool smaller than `--lora-slots` clamps the allocation, but the frozen feature set must depend only
-on `EngineOptions`, or the features computed before load would not match the features after it.
+Without `--lora-dir`, the graph contains no LoRA kernels. Otherwise, discovery sets the slot
+count to the smaller of `--lora-slots` and the pool size. The sequence planner uses the pool's
+highest rank for scratch and reserves decision keys and workspace only if it found a pointer head.
 
 ### 6.2 Family runtime — `src/targets/qwen3_8/`
 
 | File:line | Change |
 |---|---|
-| `export/ninfer/targets/qwen3_8/startup_features.h:7-26` | `+ std::uint32_t lora_slots = 0;` and `bool lora() const noexcept`; populate in `startup_features(options)` at `:28-35` |
 | `export/ninfer/targets/qwen3_8/round_state.h:31-38` | `+ std::array<std::int32_t, kMaximumConcurrency> adapters{};` in `OrdinaryDecodeIngress`; same in `MtpDecodeIngress` (`:46`) and `DFlashDecodeIngress` (`:72`) |
 | `impl/state/round_state.cpp:81-110` | `+ adapters = ingress_tensor(offsetof(OrdinaryDecodeIngress, adapters), DType::I32);` |
 | `impl/runtime/text_context.h:75-97` | `+ LoraSiteViews` on `FullLayerW`, `GdnLayerW`, `MlpW`; bind at `text_context_impl.h:262-318` |
-| `impl/runtime/text_context_impl.h:811`, `:850`, `:955`, `:964` | insert `Variant::lora_*` calls guarded by `features.lora()` |
-| `impl/runtime/layouts_impl.h` `attention_stage`/`gdn_stage`/`post_mixer_stage` | `+ scratch(layout, ...)` for the LoRA groups. The layout is frozen before any adapter artifact is read, so it is sized for `StartupFeatures::lora_sizing_rank`, which is `kMaximumLoraRank` whenever adapters are registered. The bank's executed rank lives on the model view. The difference is well under a MiB of transient scratch. The bank itself is not a `PersistentLayout` region: it is its own `DeviceArena` owned by `LoadedModelData`, committed before KV capacity is resolved so the authoritative resolver already excludes it |
+| `impl/runtime/text_context_impl.h` | Applies the selected adapter at the group's projection sites. |
+| `impl/runtime/layouts_impl.h` | Sizes scratch for attention, GDN and post-mixer groups. The loaded model owns the bank in a separate device arena. KV capacity uses free memory after bank allocation. |
 | `impl/runtime/workspace_recipe.h` | `+ lora_intermediate<Config>(alloc, rank, site_count, T)`, mirrored into `layouts_impl.h` `attention_stage` / `gdn_stage` / `post_mixer_stage` (`:258-308`) so `WorkspaceLayoutBuilder` sizes it |
 | `impl/runtime/program_impl.h:2640-2667` | fill `ordinary_host_ingress->adapters[row]` beside `lanes[row]`, translating the lane's pool index through `SlotResidency::slot_of`; the same translation at the MTP and DFlash ingress and at `PrefillContext::adapter` |
 | `impl/runtime/program_impl.h` residency policy | `ensure_adapter_resident` and `adapter_scope` over the shared `runtime::lora::SlotResidency` slot table (§6.8) |
@@ -1216,8 +1166,7 @@ behaviour transfers, not that downstream task quality is unaffected by the base 
    with differing site sets and ranks are normalized into the union of the pool's sites at the
    pool's maximum rank, zero-padded, rather than rejected — the rank and every slot stride stay
    kernel constants either way, and rejection would have made a directory of independently trained
-   adapters unusable. The cost is that every adapter pays for the widest one (§8). The workspace is
-   still sized for `kMaximumLoraRank` because the layout is frozen before any adapter is read.
+   adapters unusable. Both the slabs and the workspace use the widest rank in the pool (§8).
    `--lora-rank` caps the ceiling for anyone who would rather reject an outlier than pay for it.
 4. **MTP acceptance-rate degradation (§6.7)** is accepted and documented rather than fixed.
 5. **Anthropic endpoint (§7)** resolves registered adapter names and otherwise falls through to

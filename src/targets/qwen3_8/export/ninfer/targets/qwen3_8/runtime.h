@@ -127,7 +127,8 @@ public:
 
     template <class V>
     friend SequencePlanner<V> make_sequence_planner(DeviceContext&, const EngineOptions&,
-                                                    typename V::WeightsProfile);
+                                                    typename V::WeightsProfile,
+                                                    runtime::lora::StartupSlots);
 };
 
 template <class Variant>
@@ -382,7 +383,8 @@ private:
 template <class Variant>
 [[nodiscard]] SequencePlanner<Variant>
 make_sequence_planner(DeviceContext& device, const EngineOptions& options,
-                      typename Variant::WeightsProfile weights_profile);
+                      typename Variant::WeightsProfile weights_profile,
+                      runtime::lora::StartupSlots lora);
 
 template <class Variant>
 [[nodiscard]] std::unique_ptr<Program<Variant>>

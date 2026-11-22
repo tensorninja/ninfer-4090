@@ -205,12 +205,12 @@ float max_difference(const ninfer::DecisionResult& left, const ninfer::DecisionR
     return worst;
 }
 
-ninfer::PromptInput chat_prompt() {
+ninfer::PromptInput chat_prompt(std::uint32_t seed = 5) {
     ninfer::ChatMessage message;
     message.role = "user";
     message.parts.push_back(ninfer::MessagePart{
         .kind  = ninfer::MessagePartKind::Text,
-        .text  = ticket_text(60, 5) + "\n\nIn one sentence, what went wrong for the customer?",
+        .text  = ticket_text(60, seed) + "\n\nIn one sentence, what went wrong for the customer?",
         .media = {}});
     ninfer::PromptInput input;
     input.messages.push_back(std::move(message));
@@ -463,6 +463,49 @@ ninfer::EngineOptions engine_options(const char* weights, const PoolDirectory* p
     return options;
 }
 
+// A one-lane pool recycles the preceding chat's pages. The L3 manifest name hashes the
+// entire serialized decision image, including every KV payload.
+std::string decision_image_after_chat(const char* weights, const PoolDirectory& pool,
+                                      std::uint32_t chat_seed) {
+    PoolDirectory cache("draft-image");
+    auto options                = engine_options(weights, &pool);
+    options.max_concurrency     = 1;
+    options.max_context         = 1024;
+    options.kv_capacity         = ninfer::KvCapacityPolicy::explicit_capacity(options.max_context);
+    options.enable_vision       = false;
+    options.use_cuda_graph      = false;
+    options.speculative.backend = ninfer::SpeculativeBackend::DSpark;
+    options.speculative.draft_tokens              = 3;
+    options.continuation_cache.tiers              = ninfer::ContinuationCacheTiers::L1L2L3;
+    options.continuation_cache.persist_min_tokens = 1;
+    options.continuation_cache.directory          = cache.path();
+    ninfer::Engine engine(options);
+    const auto chat = engine.generate(engine.prepare(chat_prompt(chat_seed)), greedy());
+    expect(chat.speculative.rounds > 0, "preceding chat never drafted");
+    const ninfer::DecisionInput input{.state     = {{.text = ticket_text(20, 1)}},
+                                      .questions = triage_questions()};
+    const auto cold = decide(engine, input, true);
+    expect(cold.state_source == ninfer::ContinuationSource::None, "decision did not export cold");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (engine.runtime_stats().continuation_persistence_successes == 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw std::runtime_error("decision image did not reach L3");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::vector<std::string> ids;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(cache.path())) {
+        if (entry.path().extension() == ".manifest") { ids.push_back(entry.path().stem()); }
+    }
+    if (ids.size() != 1) { throw std::runtime_error("expected one persisted decision image"); }
+    engine.erase_slot(cold.slot);
+    const auto restored = decide(engine, input, true);
+    expect(restored.state_source == ninfer::ContinuationSource::L2 &&
+               restored.probabilities == cold.probabilities,
+           "DSpark decision restore differs");
+    return ids.front();
+}
+
 int run(const char* weights, const char* decision) {
     std::vector<ninfer::TokenId> reference;
     {
@@ -484,6 +527,9 @@ int run(const char* weights, const char* decision) {
 
     PoolDirectory pool("exercise");
     pool.add(kDeciderName, decision);
+    const auto first_image = decision_image_after_chat(weights, pool, 5);
+    expect(decision_image_after_chat(weights, pool, 11) == first_image,
+           "preceding DSpark chat changed the decision image payload");
     ninfer::Engine engine(engine_options(weights, &pool));
     verify_registration(engine);
     const ninfer::DecisionInput ringed = mixed_decision(100, 1);
@@ -493,7 +539,9 @@ int run(const char* weights, const char* decision) {
     verify_cold_repeat(engine, with_images(mixed_decision(60, 3)), "image state");
     verify_questions_are_independent(engine, ringed, "1k state");
     verify_questions_are_independent(engine, deep, "4k state");
-    verify_retained_state(engine, deep, "4k state");
+    auto two_long = deep;
+    two_long.questions.push_back(catalogue_question());
+    verify_retained_state(engine, two_long, "4k state with two long branches");
     verify_retained_state(engine, with_images(mixed_decision(60, 9)), "image state");
     verify_prefix_continuation(engine);
     verify_chat_is_unaffected(engine, reference);
