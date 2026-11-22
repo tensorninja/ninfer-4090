@@ -1,247 +1,105 @@
 #pragma once
 
-// Implements: include/ninfer/ops/lora.h
-//
-// Two stages over one shared activation. The down stage reduces `A * x` into a
-// rank-sized FP32 partial, split over K for occupancy at small T; the up stage
-// folds those partials in a fixed order and accumulates `B * temp` into each
-// destination.
-//
-// Both stages iterate over the *distinct* adapters present in their token tile
-// rather than over tokens. Two tokens that select the same adapter then share
-// one read of that adapter's factor, and a tile carrying k distinct adapters
-// reads k factors, which is the work the routing actually implies. The scan is
-// a first-occurrence test, so the adapter order, and therefore the reduction
-// order, depends only on the tile contents.
-
+#include "ninfer/ops/lora.h"
+#include "ops/common/bf16_vector.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/common/warp.cuh"
 
-#include <cuda_bf16.h>
-
-#include <cstdint>
-
-namespace ninfer::ops {
-
-inline constexpr int kLoraTileTokens = 8;
-inline constexpr int kLoraDownWarps  = 8;
-inline constexpr int kLoraDownBlock  = kLoraDownWarps * 32;
-inline constexpr int kLoraUpBlock    = 128;
-inline constexpr int kLoraChunk      = 256;
+namespace ninfer::ops::detail {
 
 struct LoraSiteParams {
-    const __nv_bfloat16* a = nullptr;
-    const __nv_bfloat16* b = nullptr;
-    __nv_bfloat16* dest    = nullptr;
-    std::int32_t n         = 0;
-    std::int32_t k         = 0;
-    std::int64_t a_stride  = 0; // elements between adapters
-    std::int64_t b_stride  = 0;
+    const __nv_bfloat16* x;
+    const __nv_bfloat16* a;
+    const __nv_bfloat16* b;
+    __nv_bfloat16* dest;
+    std::int64_t a_stride, b_stride;
+    int n, k;
 };
 
 struct LoraLaunchParams {
-    LoraSiteParams sites[4];
-    const __nv_bfloat16* x       = nullptr;
-    const std::int32_t* adapters = nullptr;
-    float* partials              = nullptr;
-    std::int32_t site_count      = 0;
-    std::int32_t tokens          = 0;
-    std::int32_t k_splits        = 0;
-    // Columns covered by one adapter-index entry. 0 selects one uniform adapter for every token;
-    // 1 routes per column; `width` routes per sequence in a [width, batch] verify tile.
-    std::int32_t adapter_stride  = 0;
+    LoraSiteParams sites[kMaximumLoraSites];
+    const int* adapters;
+    float* temp; // [token, site, rank], complete FP32 A*x
+    int site_count, adapter_stride;
+    bool single_bank;
 };
 
-__device__ __forceinline__ std::int32_t lora_adapter_of(const LoraLaunchParams& params,
-                                                        std::int32_t token) {
-    return params.adapters[params.adapter_stride == 0 ? 0 : token / params.adapter_stride];
+__device__ __forceinline__ int adapter_of(const LoraLaunchParams& p, int token) {
+    return p.adapters[p.adapter_stride == 0 ? 0 : token / p.adapter_stride];
 }
 
-/// True when `token` is the first entry of its tile selecting this adapter.
-__device__ __forceinline__ bool lora_first_of_adapter(const LoraLaunchParams& params,
-                                                      std::int32_t tile_begin, std::int32_t token,
-                                                      std::int32_t adapter) {
-    for (std::int32_t earlier = tile_begin; earlier < token; ++earlier) {
-        if (lora_adapter_of(params, earlier) == adapter) { return false; }
-    }
-    return true;
-}
+inline constexpr int kShrinkThreads = 256;
+inline constexpr int kExpandThreads = 128;
 
-// partials[((split * site_count + site) * RANK + j) * tokens + token]
-__device__ __forceinline__ std::int64_t lora_partial_index(const LoraLaunchParams& params,
-                                                           std::int32_t split, std::int32_t site,
-                                                           std::int32_t rank, std::int32_t j,
-                                                           std::int32_t token) {
-    const std::int64_t plane = static_cast<std::int64_t>(split) * params.site_count + site;
-    return (plane * rank + j) * params.tokens + token;
-}
-
-template <int Rank>
-__launch_bounds__(kLoraDownBlock) __global__ void lora_down_kernel(LoraLaunchParams params) {
-    constexpr int kPerWarp = Rank / kLoraDownWarps > 0 ? Rank / kLoraDownWarps : 1;
-    constexpr int kActiveWarps = Rank < kLoraDownWarps ? Rank : kLoraDownWarps;
-
-    const std::int32_t split = blockIdx.x;
-    const std::int32_t site  = blockIdx.z;
-    const std::int32_t tile  = blockIdx.y * kLoraTileTokens;
-    if (site >= params.site_count || tile >= params.tokens) { return; }
-
-    const LoraSiteParams& sp = params.sites[site];
-    if (sp.a == nullptr) { return; }
-
-    const std::int32_t tile_end = min(tile + kLoraTileTokens, params.tokens);
-    const std::int32_t per_split = (sp.k + params.k_splits - 1) / params.k_splits;
-    const std::int32_t k_begin   = split * per_split;
-    const std::int32_t k_end     = min(k_begin + per_split, sp.k);
-
-    const int warp = threadIdx.x / 32;
-    const int lane = threadIdx.x % 32;
-
-    __shared__ float staged[kLoraChunk][kLoraTileTokens];
-
-    // Zero this split's partials once; every distinct adapter accumulates into them.
-    for (int index = threadIdx.x; index < Rank * kLoraTileTokens; index += kLoraDownBlock) {
-        const std::int32_t j     = index / kLoraTileTokens;
-        const std::int32_t token = tile + index % kLoraTileTokens;
-        if (token < tile_end) {
-            params.partials[lora_partial_index(params, split, site, Rank, j, token)] = 0.0F;
-        }
-    }
-    __syncthreads();
-    if (k_begin >= k_end) { return; }
-
-    for (std::int32_t token = tile; token < tile_end; ++token) {
-        const std::int32_t adapter = lora_adapter_of(params, token);
-        if (adapter < 0) { continue; }
-        if (!lora_first_of_adapter(params, tile, token, adapter)) { continue; }
-
-        const __nv_bfloat16* a_base = sp.a + static_cast<std::int64_t>(adapter) * sp.a_stride;
-        float acc[kPerWarp][kLoraTileTokens];
+// Each CTA owns a full dot product. In particular neither its K partition nor its
+// reduction tree depends on how many other tokens/sites are in the call.
+template <int Rank, bool Packed>
+__global__ void lora_shrink(const __grid_constant__ LoraLaunchParams p, int first) {
+    const int site = blockIdx.z, token = first + blockIdx.y, rank_row = blockIdx.x;
+    const auto& s = p.sites[site];
+    if (!s.a || !s.b) return;
+    const int slot = p.single_bank ? 0 : adapter_of(p, token);
+    if (slot < 0) return;
+    const auto* a = s.a + slot * s.a_stride + static_cast<std::int64_t>(rank_row) * s.k;
+    const auto* x = s.x + static_cast<std::int64_t>(token) * s.k;
+    float sum     = 0.0F;
+    for (std::int64_t col = 8 * threadIdx.x; col < s.k; col += 8 * kShrinkThreads) {
+        if constexpr (Packed) {
+            const auto av = load_vec<Bf16x8Pack>(a + col);
+            const auto xv = load_vec<Bf16x8Pack>(x + col);
 #pragma unroll
-        for (int r = 0; r < kPerWarp; ++r) {
-#pragma unroll
-            for (int t = 0; t < kLoraTileTokens; ++t) { acc[r][t] = 0.0F; }
-        }
-
-        for (std::int32_t base = k_begin; base < k_end; base += kLoraChunk) {
-            const std::int32_t extent = min(kLoraChunk, k_end - base);
-            for (int index = threadIdx.x; index < extent * kLoraTileTokens;
-                 index += kLoraDownBlock) {
-                const int local        = index / kLoraTileTokens;
-                const int slot         = index % kLoraTileTokens;
-                const std::int32_t col = tile + slot;
-                float value            = 0.0F;
-                if (col < tile_end && lora_adapter_of(params, col) == adapter) {
-                    value = __bfloat162float(
-                        params.x[static_cast<std::int64_t>(col) * sp.k + base + local]);
-                }
-                staged[local][slot] = value;
+            for (int j = 0; j < 4; ++j) {
+                const float2 w = __bfloat1622float2(av.pair[j]), v = __bfloat1622float2(xv.pair[j]);
+                sum = fmaf(w.x, v.x, sum);
+                sum = fmaf(w.y, v.y, sum);
             }
-            __syncthreads();
-
-            if (warp < kActiveWarps) {
+        } else {
 #pragma unroll
-                for (int r = 0; r < kPerWarp; ++r) {
-                    const int j = warp + r * kLoraDownWarps;
-                    if (j >= Rank) { break; }
-                    const __nv_bfloat16* row = a_base + static_cast<std::int64_t>(j) * sp.k + base;
-                    for (int local = lane; local < extent; local += 32) {
-                        const float weight = __bfloat162float(row[local]);
-#pragma unroll
-                        for (int t = 0; t < kLoraTileTokens; ++t) {
-                            acc[r][t] = fmaf(weight, staged[local][t], acc[r][t]);
-                        }
-                    }
-                }
-            }
-            __syncthreads();
-        }
-
-        if (warp < kActiveWarps) {
-#pragma unroll
-            for (int r = 0; r < kPerWarp; ++r) {
-                const int j = warp + r * kLoraDownWarps;
-                if (j >= Rank) { break; }
-#pragma unroll
-                for (int t = 0; t < kLoraTileTokens; ++t) {
-                    float value = acc[r][t];
-#pragma unroll
-                    for (int offset = 16; offset > 0; offset >>= 1) {
-                        value += __shfl_down_sync(0xFFFFFFFFU, value, offset);
-                    }
-                    const std::int32_t col = tile + t;
-                    if (lane == 0 && col < tile_end &&
-                        lora_adapter_of(params, col) == adapter) {
-                        params.partials[lora_partial_index(params, split, site, Rank, j, col)] +=
-                            value;
-                    }
-                }
-            }
-        }
-        __syncthreads();
-    }
-}
-
-template <int Rank>
-__launch_bounds__(kLoraUpBlock) __global__ void lora_up_kernel(LoraLaunchParams params) {
-    const std::int32_t site = blockIdx.z;
-    const std::int32_t tile = blockIdx.y * kLoraTileTokens;
-    if (site >= params.site_count || tile >= params.tokens) { return; }
-
-    const LoraSiteParams& sp = params.sites[site];
-    if (sp.b == nullptr) { return; }
-
-    const std::int32_t row_begin = blockIdx.x * kLoraUpBlock;
-    if (row_begin >= sp.n) { return; }
-    const std::int32_t tile_end = min(tile + kLoraTileTokens, params.tokens);
-
-    __shared__ float temp[Rank][kLoraTileTokens];
-    __shared__ __nv_bfloat16 staged_b[kLoraUpBlock * Rank];
-
-    for (int index = threadIdx.x; index < Rank * kLoraTileTokens; index += kLoraUpBlock) {
-        const std::int32_t j     = index / kLoraTileTokens;
-        const std::int32_t slot  = index % kLoraTileTokens;
-        const std::int32_t token = tile + slot;
-        float total              = 0.0F;
-        if (token < tile_end) {
-            for (std::int32_t split = 0; split < params.k_splits; ++split) {
-                total += params.partials[lora_partial_index(params, split, site, Rank, j, token)];
-            }
-        }
-        temp[j][slot] = total;
-    }
-
-    const std::int32_t rows = min(kLoraUpBlock, sp.n - row_begin);
-
-    for (std::int32_t token = tile; token < tile_end; ++token) {
-        const std::int32_t adapter = lora_adapter_of(params, token);
-        if (adapter < 0) { continue; }
-        if (!lora_first_of_adapter(params, tile, token, adapter)) { continue; }
-
-        const __nv_bfloat16* b_base = sp.b + static_cast<std::int64_t>(adapter) * sp.b_stride;
-        __syncthreads();
-        // [rows, Rank] is contiguous in B, so this stage is fully coalesced.
-        for (int index = threadIdx.x; index < rows * Rank; index += kLoraUpBlock) {
-            staged_b[index] = b_base[static_cast<std::int64_t>(row_begin) * Rank + index];
-        }
-        __syncthreads();
-
-        const std::int32_t row = row_begin + static_cast<std::int32_t>(threadIdx.x);
-        if (threadIdx.x < static_cast<unsigned>(rows)) {
-            for (std::int32_t col = token; col < tile_end; ++col) {
-                if (lora_adapter_of(params, col) != adapter) { continue; }
-                const int slot = col - tile;
-                float sum      = 0.0F;
-#pragma unroll
-                for (int j = 0; j < Rank; ++j) {
-                    sum = fmaf(__bfloat162float(staged_b[threadIdx.x * Rank + j]), temp[j][slot],
-                               sum);
-                }
-                const std::int64_t offset = static_cast<std::int64_t>(col) * sp.n + row;
-                sp.dest[offset] =
-                    __float2bfloat16_rn(__bfloat162float(sp.dest[offset]) + sum);
+            for (int j = 0; j < 8; ++j) {
+                if (col + j < s.k) sum = fmaf(float(a[col + j]), float(x[col + j]), sum);
             }
         }
     }
+    __shared__ float warps[kShrinkThreads / 32];
+    sum = block_reduce_sum<kShrinkThreads>(sum, warps);
+    if (threadIdx.x == 0) {
+        p.temp[(static_cast<std::int64_t>(token) * p.site_count + site) * Rank + rank_row] = sum;
+    }
 }
 
-} // namespace ninfer::ops
+// Four adjacent coefficients per lane. A subgroup owns one output, with no
+// shared-memory staging or inter-warp barrier. Rank and T do not affect routing.
+template <int Rank, bool Packed>
+__global__ void lora_expand(const __grid_constant__ LoraLaunchParams p, int first) {
+    constexpr int lanes = Rank / 4;
+    const int site = blockIdx.z, token = first + blockIdx.y;
+    const auto& s = p.sites[site];
+    const int row = blockIdx.x * (kExpandThreads / lanes) + threadIdx.x / lanes;
+    if (!s.a || !s.b || row >= s.n) return;
+    const int slot = adapter_of(p, token);
+    if (slot < 0) return;
+    const int j   = (threadIdx.x % lanes) * 4;
+    const auto* b = s.b + slot * s.b_stride + static_cast<std::int64_t>(row) * Rank + j;
+    const auto t  = load_vec<float4>(
+        p.temp + (static_cast<std::int64_t>(token) * p.site_count + site) * Rank + j);
+    float v[4];
+    if constexpr (Packed) {
+        const auto pack = load_vec<Bf16x4Pack>(b);
+        const auto lo = __bfloat1622float2(pack.pair[0]), hi = __bfloat1622float2(pack.pair[1]);
+        v[0] = lo.x;
+        v[1] = lo.y;
+        v[2] = hi.x;
+        v[3] = hi.y;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = float(b[i]);
+    }
+    float sum = fmaf(v[3], t.w, fmaf(v[2], t.z, fmaf(v[1], t.y, v[0] * t.x)));
+    sum       = warp_reduce_sum<lanes>(sum, __activemask());
+    if (j == 0) {
+        auto& y = s.dest[static_cast<std::int64_t>(token) * s.n + row];
+        y       = __float2bfloat16_rn(float(y) + sum);
+    }
+}
+
+} // namespace ninfer::ops::detail

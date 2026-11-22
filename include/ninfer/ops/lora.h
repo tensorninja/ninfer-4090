@@ -15,8 +15,8 @@ namespace ninfer::ops {
 /// Largest rank a banked adapter may occupy. Shorter adapters zero-pad.
 inline constexpr std::int32_t kMaximumLoraRank = 64;
 
-/// Most sites one call may correct from a single shared input.
-inline constexpr std::int32_t kMaximumLoraSites = 4;
+/// Most simultaneous projections one call may correct.
+inline constexpr std::int32_t kMaximumLoraSites = 6;
 
 /**
  * One banked low-rank factor pair.
@@ -36,7 +36,7 @@ struct LoraSite {
 };
 
 /**
- * A set of sites sharing one input activation, applied by one call.
+ * A set of sites sharing a routing vector, applied by one call.
  *
  * `rank` is the bank rank, uniform across every adapter and site. An adapter
  * trained at a lower rank stores zeros in the trailing rows of `a` and the
@@ -98,5 +98,11 @@ struct LoraGroup {
 void lora_delta_add(const Tensor& x, const LoraGroup& group, const Tensor& adapter_index,
                     std::span<Tensor* const> destinations, WorkspaceArena& workspace,
                     cudaStream_t stream);
+
+/// Grouped form: one shared input or one [K_s,T] input per site in site order.
+/// Input views may coincide. The arithmetic and routing of each site are unchanged.
+void lora_delta_add(std::span<const Tensor> inputs, const LoraGroup& group,
+                    const Tensor& adapter_index, std::span<Tensor* const> destinations,
+                    WorkspaceArena& workspace, cudaStream_t stream);
 
 } // namespace ninfer::ops

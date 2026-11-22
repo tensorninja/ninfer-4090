@@ -2394,16 +2394,17 @@ private:
     struct LoraTarget {
         const runtime::lora::SiteWeights* site;
         Tensor* destination;
+        const Tensor& input;
     };
 
     // Adds each banked site's correction of `input` to its destination, for the columns whose
     // adapter slot is non-negative. A site outside the bank profile is skipped.
-    void lora_apply(std::initializer_list<LoraTarget> targets, const Tensor& input,
-                    const Tensor& adapters) {
+    void lora_apply(std::initializer_list<LoraTarget> targets, const Tensor& adapters) {
         ops::LoraGroup group;
         group.rank          = model.lora->rank;
         group.adapter_count = static_cast<std::int32_t>(model.lora->slots);
         std::array<Tensor*, ops::kMaximumLoraSites> destinations{};
+        std::array<Tensor, ops::kMaximumLoraSites> inputs{};
         std::int32_t count = 0;
         for (const LoraTarget& target : targets) {
             if (!target.site->present()) { continue; }
@@ -2411,15 +2412,17 @@ private:
                 ops::LoraSite{.a                = target.site->a.data,
                               .b                = target.site->b.data,
                               .n                = target.destination->ne[0],
-                              .k                = input.ne[0],
+                              .k                = target.input.ne[0],
                               .a_adapter_stride = target.site->a_adapter_stride,
                               .b_adapter_stride = target.site->b_adapter_stride};
-            destinations[static_cast<std::size_t>(count++)] = target.destination;
+            inputs[count]         = target.input;
+            destinations[count++] = target.destination;
         }
         if (count == 0) { return; }
         group.site_count = count;
         ops::lora_delta_add(
-            input, group, adapters,
+            std::span<const Tensor>(inputs.data(), static_cast<std::size_t>(count)), group,
+            adapters,
             std::span<Tensor* const>(destinations.data(), static_cast<std::size_t>(count)),
             workspace, device.stream);
     }
@@ -2631,18 +2634,13 @@ private:
                                            ? &model.lora->layers[static_cast<std::size_t>(layer)]
                                            : nullptr;
         if (lora != nullptr) {
-            lora_apply({{&lora->query, &projections.q},
-                        {&lora->relative, &projections.r},
-                        {&lora->gate, &projections.gate},
-                        {&lora->sink, &projections.sink}},
-                       xq, span.adapters);
-            if (xk.data == xv.data) {
-                lora_apply({{&lora->key, &projections.k}, {&lora->value, &projections.v}}, xk,
-                           span.adapters);
-            } else {
-                lora_apply({{&lora->key, &projections.k}}, xk, span.adapters);
-                lora_apply({{&lora->value, &projections.v}}, xv, span.adapters);
-            }
+            lora_apply({{&lora->query, &projections.q, xq},
+                        {&lora->relative, &projections.r, xq},
+                        {&lora->gate, &projections.gate, xq},
+                        {&lora->sink, &projections.sink, xq},
+                        {&lora->key, &projections.k, xk},
+                        {&lora->value, &projections.v, xv}},
+                       span.adapters);
         }
         prefetch(span, PrefetchKind::AttentionOutput, [&](cudaStream_t side) {
             Variant::prefetch_attention_output(w.projection, side);
@@ -2678,7 +2676,7 @@ private:
                                 span.max_visible, workspace, attention3, stream);
         Variant::project_output(w.projection, b.attention, b.projected, stream);
         if (lora != nullptr) {
-            lora_apply({{&lora->output, &b.projected}}, b.attention, span.adapters);
+            lora_apply({{&lora->output, &b.projected, b.attention}}, span.adapters);
         }
         conv_static(span, index, kConvAttention, b.projected, w.sublayers.attention_conv, Tensor(),
                     Tensor(), b.attn_out);
