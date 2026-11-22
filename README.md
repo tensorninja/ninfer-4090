@@ -42,7 +42,8 @@ prefill rate that NInfer streams while it reads the prompt.
   adapter) are published on Hugging Face. [Get the adapters](#get-caveman-1-and-decision-1)
 - **Inkling 2 Mini as an optional second model.** A separate build runs Inkling 2 Mini with its
   native 4-bit experts, images, and DSpark drafting, at 131 tok/s decode and 191 tok/s with
-  DSpark. [Inkling 2 Mini](#inkling-2-mini)
+  DSpark. It serves LoRA adapters and both decision APIs too, with its own decision adapter
+  `inkling-2-mini-decision-1`. [Inkling 2 Mini](#inkling-2-mini)
 
 ## Quick start
 
@@ -275,7 +276,8 @@ A rank-16 GRPO adapter that moved held-out puzzle reward from 0.6029 to 0.8624 s
 same path as an SFT adapter. `tools/convert/qwen3_8_27b/convert_lora.py` converts a PEFT directory
 to `.ninfer`, and `--decision-head` adds the pointer head of a decision adapter. Supported modules,
 conversion, and the runtime design are in
-[Qwen3.8-27B LoRA adapters](docs/maintainer/qwen3.8-27b-lora-adapters.md).
+[Qwen3.8-27B LoRA adapters](docs/maintainer/qwen3.8-27b-lora-adapters.md). Inkling 2 Mini has
+its own converter and costs; see [Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions).
 
 ## Get caveman-1 and decision-1
 
@@ -459,7 +461,8 @@ Other limits:
 
 - Image decisions use the text-trained adapter. Image execution works, but no image-task accuracy
   or calibration is established for `decision-1`.
-- Decisions run on Qwen3.8-27B only. The Qwen3.6-35B-A3B target serves no adapters.
+- Decisions run on Qwen3.8-27B and on [Inkling 2 Mini](#inkling-2-mini-adapters-and-decisions).
+  The Qwen3.6-35B-A3B target serves no adapters.
 - Two decisions on the same new state submitted together each compute it. Only a later decision
   reuses it.
 
@@ -684,8 +687,8 @@ make 48 layer visits per token, and every layer routes to 8 of 128 experts. NInf
 checkpoint's own expert formats: 4-bit NVFP4 weights and activations in layers 0 to 19 and 8-bit
 MXFP8 in layers 20 to 23, on the 4090's INT8 and FP16 tensor cores. It supports text, images with
 `--vision` (no video), DSpark speculative decoding, prefix reuse, the tiered continuation cache,
-and OpenAI and Anthropic serving with tool calls and reasoning effort. It has no LoRA adapters,
-decisions, or MTP.
+OpenAI and Anthropic serving with tool calls and reasoning effort, LoRA adapters, and both
+decision APIs. It has no MTP.
 
 Measured on an RTX 4090 at its 480 W limit with `rk4v4` KV and CUDA Graphs on
 ([details](docs/performance.md#inkling2_mini)):
@@ -732,6 +735,47 @@ wider verify reads more experts. Greedy output is the same with and without DSpa
 limit is 262,144 tokens even though the checkpoint advertises 1,048,576, because the attention
 kernel stops there. The [model reference](docs/maintainer/inkling-2-mini-model.md) describes the
 mathematics, the runtime, and how the port was checked against an FP32 reference.
+
+### Inkling 2 Mini adapters and decisions
+
+Inkling 2 Mini serves LoRA adapters and System One decisions the way Qwen3.8-27B does, from its
+own adapter directory. A pool rejects adapters converted for another model, so keep the two apart:
+
+```bash
+python3 -m tools.convert.inkling2_mini.convert_lora --adapter "$peft" \
+  --out lora/inkling-2-mini/my-adapter.lora.ninfer
+./build-inkling/apps/ninfer-serve models/inkling2_mini.ninfer --kv-dtype bf16 \
+  --max-context 32768 --lora-dir lora/inkling-2-mini --lora-slots 2
+```
+
+A generative adapter becomes the chat model `inkling-2-mini-<name>`. A decision adapter keeps its
+bare name on `/v1/decisions` and `/typesafe/v1/systemone`. With DSpark, the drafter proposes from
+the base weights and the target verifies with the adapter.
+
+`inkling-2-mini-decision-1` is the Inkling decision adapter, a rank-16 LoRA on the seven
+attention projections plus a pointer head, 23.8 MB. Its
+[model card](model-cards/inkling-2-mini-decision-1/README.md) is in this repository, and the
+adapter is not yet on Hugging Face. Against `decision-1` on Qwen3.8-27B, both with BF16 KV:
+
+| | `inkling-2-mini-decision-1` | `decision-1` |
+|---|---:|---:|
+| Development accuracy, 1,264 questions | 0.851 | 0.871 |
+| Locked test accuracy, 1,200 questions | 0.837 | 0.856 |
+| Locked test ECE | 0.013 | 0.020 |
+| Six questions on a cached 8K state | 70 ms | 101 ms |
+| Cold 8K state, one question | 2.09 s | 3.78 s |
+
+`score` questions are its weak type, at 0.55 test accuracy. Task quality is the same on BF16 and
+`rk4v4` KV. Per-question probabilities are looser than Qwen's. The experts of 20 layers run 4-bit
+activations, and the error compounds over 48 visits, so one question's probability can move by up
+to 0.5 between two equivalent evaluations, the trainer's own included. BF16 KV stays within the FP32
+reference's own variation on the text and image sets; `rk4v4` misses it slightly on images.
+[Inkling 2 Mini fidelity](docs/serving.md#inkling-2-mini-fidelity)
+
+A rank-16 attention adapter costs 7% of decode and 8% of prefill. Expert sites raise the decode
+cost to 9.5% and make every slot 776 MiB instead of 20 MiB. A pool holding the decision adapter
+lowers automatic KV capacity by 31%, from 420K to 291K tokens with `rk4v4` and four lanes.
+[LoRA cost](docs/performance.md#lora-adapters)
 
 ## Dashboard and playground
 

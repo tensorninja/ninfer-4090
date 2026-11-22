@@ -87,11 +87,21 @@ in every slot. At admission a resident adapter keeps its slot. Otherwise the Eng
 slot or evicts the least recently used unpinned adapter. Live requests pin their adapters; if
 all slots are pinned the request waits. Slot addresses stay fixed when the occupant changes.
 
-For a BF16 factor pair at padded rank `r`, budget `2r × (in + out)` bytes per targeted layer;
-multiply by 128 for an expert pair. At rank 16 across all 24 layers, the two expert sites cost
-about 790 MB per slot and all attention sites about 21 MB per slot. Add the costs for a mixed
-pool. These are factor sizes before alignment or a decision head. More slots leave less memory
-for KV.
+A BF16 factor pair at padded rank `r` takes `2r × (in + out)` bytes per targeted layer, and an
+expert pair takes 128 times that. Measured slot sizes at rank 16 across all 24 layers:
+
+| Pool | Slot size |
+|---|---:|
+| seven attention sites | 20.4 MiB |
+| attention and both expert sites | 776.4 MiB |
+| `inkling-2-mini-decision-1` (attention sites and head) | 22.6 MiB |
+
+The pool sizes every slot for its union, so one expert adapter in the pool makes every slot
+776 MiB. A pool with a decision adapter also reserves a long-branch save region of 161.8 MiB
+per lane for the scratch copies of rings and convolution state, and about 209 MiB more
+workspace. Any pool doubles the CUDA Graph allowance from 192 to 384 MiB, because base and
+adapted rows capture separate graph families. All of this comes out of KV capacity; see
+[the measured loss](../performance.md#lora-adapters).
 
 Retained lanes, prefix aliases, continuation images and session snapshots distinguish the base
 from every adapter by the complete adapter artifact's SHA-256, not its name or slot index.
@@ -171,16 +181,44 @@ packed-versus-isolated and chunking variation on the same set. Exercise reordere
 ring wrap, long-branch chunking and retained or restored state. Identical cold runs must repeat
 bit for bit. This tests execution fidelity; it does not establish image-task accuracy or calibration.
 
-## Training hand-off
+With `inkling-2-mini-decision-1`, BF16 KV meets the criterion on both sets. `rk4v4` meets it on
+text. On images it misses in mean |Δp|, 0.0263 against 0.0253, and in max |Δp|, 0.366 against
+0.3355. The max comes from one question whose four options nearly tie. Branch reordering and
+cold repeats are bitwise; asking a question alone instead of packed changes it by up to about
+0.05. [Inkling 2 Mini fidelity](../serving.md#inkling-2-mini-fidelity) publishes the tables and the
+served task quality.
 
-The `inkling2_mini` target in the training pipeline owns training for `inkling-2-mini-decision-1`.
-Use the checkpoint site names, row layout and readout above. Keep the base experts frozen and
-packed. The forward pass fake-quantizes activations with the serving NVFP4/MXFP8 recipes;
-the backward pass uses straight-through gradients. Apply expert deltas at the same BF16 inputs
-and FP32 outputs as serving.
+## Training
 
-Run two 200-step pilots: rank-16 attention only, and the same attention plus rank-4 to rank-8
-expert factors. Compare dev accuracy and expected calibration error. Keep attention only unless
-the expert sites clearly improve the result. Train the selected sites and pointer head on
-decision-v7, fit the temperature on the calibration split, then evaluate on dev. Hand off the
-PEFT directory and `decision_head.safetensors` with the fitted temperature for conversion.
+The `inkling2_mini` target in the training pipeline (`docs/targets/inkling2_mini.md`) owns training.
+It uses the checkpoint site names, row layout and readout above, and keeps the base experts
+frozen and packed. The forward pass fake-quantizes activations with the serving NVFP4/MXFP8
+recipes, and the backward pass uses straight-through gradients. Expert deltas use the same
+BF16 inputs and FP32 outputs as serving.
+
+Three 200-step pilots chose the sites, scored on the decision-v7 development split:
+
+| Sites | Rank | Accuracy | ECE |
+|---|---:|---:|---:|
+| attention | 16 | 0.6052 | 0.045 |
+| attention | 8 | 0.5530 | 0.047 |
+| attention and experts | 8 | 0.5759 | 0.066 |
+
+Attention only at rank 16 led on both measures, and expert factors would also make every slot
+776 MiB. `inkling-2-mini-decision-1` is therefore LoRA rank 16, alpha 32 on the seven attention
+sites, plus the pointer head. It trained for one epoch on decision-v7 (12,576 records,
+1,572 steps, seed 0) in 1 h 15 min with a 17.17 GiB peak, in the training
+pipeline. The temperature 1.289 minimizes NLL on the calibration split.
+The converted file is `lora/inkling-2-mini/inkling-2-mini-decision-1.lora.ninfer`, 23.8 MB. Its
+[model card](../../model-cards/inkling-2-mini-decision-1/README.md) gives its served quality.
+
+## Cost
+
+Measured on an RTX 4090 at a 4k context with `rk4v4` KV, a rank-16 attention adapter lowers B=1
+decode from 131.0 to 121.6 tok/s (−7.2%), and attention plus experts lowers it to 118.5 tok/s
+(−9.5%). Prefill of 4,096 tokens is 7.9% slower. Rows without an adapter skip the LoRA kernels.
+Kernel time is not most of the cost. The six pre-attention sites share one grouped shrink and
+one expand call, but the adapted decode graph still adds about 240 nodes that run in series,
+and `sm_89` has no programmatic dependent launch to overlap them. The remaining lever is fusing
+the LoRA products into the base projection kernels. [Performance](../performance.md#lora-adapters)
+has the tables.

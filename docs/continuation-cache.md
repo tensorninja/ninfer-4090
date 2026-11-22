@@ -5,9 +5,12 @@ continuation contains more than attention KV: it includes the recurrent Gated De
 continuation hidden state, exact prepared-prefix identity, and the enabled MTP or DFlash state.
 The cache stores model-prefix execution state, not generated results or HTTP response objects.
 
-The implementation supports the Qwen3.8 27B and 35B-A3B runtime targets. Real-model cache parity depends on
-the artifact, target, backend, KV codec, and media profile being qualified; absence of a published
-parity result is not evidence that two configurations can share entries.
+The implementation supports the Qwen3.8 27B and 35B-A3B runtime targets and Inkling 2 Mini, whose
+image format is in its
+[model reference](maintainer/inkling-2-mini-model.md#175-prefix-reuse-and-continuation-images).
+Real-model cache parity depends on the artifact, target, backend, KV codec, and media profile
+being qualified; absence of a published parity result is not evidence that two configurations can
+share entries.
 
 ## Enable the cache
 
@@ -270,6 +273,23 @@ checkpoint, because a decision never samples, decodes, or drafts.
   session. A 65k-token state is 4.1 GiB under BF16 KV, so at the default 768 MiB it leaves L1 as
   soon as its lane goes idle and every repeat pays an L2 restore (about 3 s on an RTX 4090) instead
   of running only its branches ([decision latency](performance.md#system-one-decision-latency)).
+
+### Inkling 2 Mini decision states
+
+Inkling 2 Mini follows the same rules with its own image kind, `decision_state`. Its alias is
+`@decision/inkling2/v1/<sha256>`, over the decision key, the image version, the state length,
+and the digest of the state row with its preprocessing digest. The decision key extends the chat
+continuation key, so a chat image and a decision image reject each other, and the image metadata
+names the adapter's fingerprint. For a state of `S` tokens, the image carries only the target's
+planes, which are the global KV `[0, S)` and the sliding rings and convolution state at `S`. It
+has no DSpark draft layers or planes, sampled token, or turn checkpoint, because a decision never
+drafts or decodes. A retained state may also continue as the prefix of a longer state of the same
+adapter, in L1 only.
+
+Global KV costs 32 KiB per token under BF16 and 8.5 KiB under `rk4v4`, plus about 160 MiB of
+ring rows, so a 62,611-token state is about 2.1 GiB under BF16 KV and 0.7 GiB under `rk4v4`. The
+[latency measurement](performance.md#system-one-decisions) raised `--continuation-cache-l1-mib`
+to 4096 to keep such states in L1.
 
 ## OpenCode examples
 

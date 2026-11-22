@@ -640,6 +640,76 @@ elsewhere. K=7 loses to plain decoding at B=3. The expert route that makes small
 the per-slot projection, which the Op uses through 24 tokens per call. The grouped route,
 previously used above 8 tokens, cost 28.4 ms per B=3, K=2 round against 22.3 ms.
 
+### LoRA adapters
+
+Measured on 2026-11-22 on the same card (driver 615.71.09, CUDA 13.4, SM clock 2,615-2,730 MHz)
+with `rk4v4` KV and greedy decoding after a 4,096-token prompt. Each adapter is rank 16 on all
+24 layers, alone in a one-slot pool. Decode generates 256 tokens. Prefill is a 4,096-token
+prompt in 2,048-token chunks, three runs each, with the decision adapter's trained factors
+converted as a generative adapter.
+
+```bash
+build/bench/ninfer_inkling2_decode_bench --weights inkling2_mini.ninfer --kv-dtype rk4v4 \
+  --greedy -p 4096 -n 256 -b B [--lora-dir DIR --lora-slots 1 --adapter NAME]
+```
+
+| Adapter | B=1 decode | B=3 decode, aggregate | Prefill | Slot |
+|---|---:|---:|---:|---:|
+| none | 131.0 tok/s | 263.3 tok/s | 4,258 tok/s | |
+| attention sites | 121.6 (−7.2%) | 246.5 (−6.4%) | 3,920 (−7.9%) | 20.4 MiB |
+| attention and expert sites | 118.5 (−9.5%) | 244.7 (−7.1%) | | 776.4 MiB |
+
+Decode misses the 5% cost target. Rows without an adapter skip the LoRA kernels. The six
+pre-attention sites share one grouped shrink and expand call, and most of the remaining cost is
+graph serialization, not kernel time. The adapted decode graph adds about 240 nodes that run in
+series, and `sm_89` has no programmatic dependent launch to overlap them.
+
+An adapter pool also costs KV capacity. `--kv-capacity auto` with `rk4v4`, four lanes and
+`--max-context 262144` resolves the shared pool to:
+
+| Pool | KV capacity | Change |
+|---|---:|---:|
+| none | 420,480 tokens | |
+| one attention chat adapter | 390,336 | −30,144 |
+| one attention and expert chat adapter | 299,200 | −121,280 |
+| `inkling-2-mini-decision-1` | 291,136 | −129,344 |
+| `inkling-2-mini-decision-1` and an attention chat adapter, two slots | 288,512 | −131,968 |
+
+Any pool doubles the CUDA Graph allowance from 192 to 384 MiB, because base and adapted rows
+capture separate graph families. A pool with a decision adapter also reserves a 161.8 MiB
+long-branch save region per lane, 0.63 GiB across four lanes, and 209 MiB more workspace. These
+costs, not the 23 MiB slot, account for most of the decision adapter's loss.
+
+### System One decisions
+
+Measured with the same card and toolchain on 2026-11-22. One lane, a 73,728-token context and
+KV capacity, `inkling-2-mini-decision-1`, and the probe of the
+[Qwen decision measurement](#system-one-decision-latency). Its 8,205- and 65,000-token targets
+prepare 8,219 and 62,611 Inkling tokens. Q = 1, 6 and 16 give 2, 18 and 47 options over 17, 124
+and 327 branch tokens, each in one pass. The probe measures points at 301 and 8,219 tokens five
+times, and points at 62,611 tokens three times. The table gives medians in ms, BF16 / `rk4v4`.
+Cached states stay in L1 with `--continuation-cache-l1-mib 4096`. Cold states use
+`--continuation-cache off --no-prefix-reuse`.
+
+```bash
+build/apps/ninfer-serve inkling2_mini.ninfer --lora-dir lora/inkling-2-mini --kv-dtype bf16 \
+  --max-context 73728 --kv-capacity 73728 --max-concurrency 1 \
+  --continuation-cache-l1-mib 4096 --request-log-jsonl decisions.jsonl
+python3 scripts/decision_probe.py --url http://127.0.0.1:8080 --model inkling-2-mini-decision-1 \
+  --log decisions.jsonl --mode cached --states 301,8205 --questions 1,6,16 --repeats 5
+```
+
+| State tokens | Cached, Q = 1 | Q = 6 | Q = 16 | Cold, Q = 1 | Q = 6 | Q = 16 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 301 | 27.1 / 27.1 | 60.1 / 60.1 | 82.1 / 82.4 | 105.3 / 105.3 | 138.7 / 138.6 | 160.7 / 160.7 |
+| 8,219 | 28.5 / 28.6 | 70.0 / 70.3 | 107.6 / 109.0 | 2,086 / 2,090 | 2,128 / 2,132 | 2,166 / 2,173 |
+| 62,611 | 31.3 / 31.1 | 90.8 / 89.0 | 160.5 / 156.5 | 21,926 / 21,179 | 21,986 / 21,252 | 22,061 / 21,311 |
+
+Cold state prefill runs at 3,870 tok/s for 301 tokens, 4,000 / 3,990 for 8,219, and
+2,860 / 2,960 for 62,611. Inkling decisions run the same native A4/A8 expert routes as chat
+prefill, so unlike Qwen's decisions they keep chat's prefill rate. The KV codec moves cached
+latency by at most 3%.
+
 ## RTX 4090 (`sm_89`) long-context prefill
 
 The Qwen sections above characterize one RTX 5090. This section is a separate hardware target: the
