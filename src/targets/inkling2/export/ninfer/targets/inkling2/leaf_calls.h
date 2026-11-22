@@ -1,6 +1,9 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "runtime/lora/bank_view.h"
+
+#include <cstdint>
 
 namespace ninfer::targets::inkling2 {
 
@@ -24,6 +27,16 @@ struct ControllerStreamCall {
     Tensor message;
     Tensor norm_weight;
     Tensor out;
+};
+
+// The routed expert LoRA of one post-mixer call: the layer's banked expert sites (either may be
+// absent from the bank profile, not both), the bank rank and each column's slot, I32 [T] with -1
+// for the base weights.
+struct ExpertLoraCall {
+    const runtime::lora::SiteWeights* gate_up = nullptr;
+    const runtime::lora::SiteWeights* down    = nullptr;
+    Tensor slots;
+    std::int32_t rank = 0;
 };
 
 } // namespace ninfer::targets::inkling2

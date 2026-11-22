@@ -94,7 +94,7 @@ struct Package {
     static constexpr std::string_view model_id   = "inkling-2-mini";
     static constexpr std::string_view target_key = "inkling2_mini";
     static constexpr bool supports_decisions     = false;
-    static constexpr bool supports_lora          = false;
+    static constexpr bool supports_lora          = true;
     static constexpr DecisionLimits decision_limits{};
 
     using WeightsProfile = detail::WeightsProfile;
@@ -120,6 +120,10 @@ struct Package {
     [[nodiscard]] static std::unique_ptr<LoadedModel>
     construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&& materialized);
     [[nodiscard]] static detail::LoadInventory inventory(const LoadedModel& model);
+    // Materializes the startup-registered LoRA adapters into a bank owned by the loaded model
+    // and binds it onto the family view. Without an adapter directory it attaches nothing.
+    [[nodiscard]] static LoraAttachment
+    attach_lora(LoadedModel& model, const EngineOptions& options, DeviceContext& device);
     // Inkling2 has no prefix checkpoint policy: its prompt boundaries are template blocks.
     [[nodiscard]] static Frontend make_frontend(const LoadedModel& model,
                                                 PrefixCheckpointPolicy prefix_checkpoint_policy);

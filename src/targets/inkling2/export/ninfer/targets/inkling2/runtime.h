@@ -4,10 +4,12 @@
 #include "runtime/cache/continuation_cache.h"
 #include "runtime/contract/transient_region.h"
 #include "runtime/contract/types.h"
+#include "runtime/lora/slot_residency.h"
 #include <ninfer/targets/inkling2/frontend.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -118,7 +120,7 @@ public:
 
 // The engine-internal fixed-lane execution surface of the Inkling2 family. The call contract is
 // the Qwen3.8 family Program's (src/targets/qwen3_8/export/ninfer/targets/qwen3_8/runtime.h),
-// without the decision and LoRA calls the package does not declare.
+// including its LoRA residency calls, without the decision calls the package does not declare.
 template <class Variant>
 class Program {
 public:
@@ -143,6 +145,14 @@ public:
     can_admit_lane_after_retained_eviction(std::uint32_t lane,
                                            const RequestPlan<Variant>& plan) const noexcept;
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
+    [[nodiscard]] bool
+    ensure_adapter_resident(std::int32_t adapter,
+                            const std::function<void(std::uint32_t)>& release_retained);
+    [[nodiscard]] std::string adapter_scope(std::int32_t adapter) const;
+    [[nodiscard]] std::uint64_t lora_stage_count() const noexcept;
+    [[nodiscard]] double lora_stage_seconds() const noexcept;
+    [[nodiscard]] std::vector<runtime::lora::SlotState> lora_slot_states() const;
+    [[nodiscard]] std::int32_t retained_lane_adapter(std::uint32_t lane) const noexcept;
     [[nodiscard]] runtime::PrefillStepResult start_prefill_lane(std::uint32_t lane,
                                                                 PreparedPrompt&& prompt,
                                                                 RequestPlan<Variant>&& plan,
