@@ -439,7 +439,7 @@ void verify_overflow(const ninfer::Engine& engine) {
     ninfer::DecisionInput fits{.state     = {{.text = ticket_text(100, 2)}},
                                .questions = triage_questions()};
     fits.overflow = ninfer::DecisionStateOverflow::Reject;
-    expect(!engine.prepare_decision(fits).summary().state_truncated,
+    expect(!engine.prepare_decision(fits).summary().state_truncated(),
            "a state within the limit was truncated");
 }
 

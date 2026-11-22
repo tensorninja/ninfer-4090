@@ -20,6 +20,7 @@ import argparse
 import base64
 import json
 import math
+import os
 import re
 import socket
 import struct
@@ -107,7 +108,8 @@ def wait_for_server(base_url: str, process: subprocess.Popen[str], timeout: floa
     raise SmokeFailure(f"ninfer-serve was not healthy after {timeout:g}s")
 
 
-def check_wire(base_url: str, adapter: str, generative: str | None, model_id: str) -> dict[str, Any]:
+def check_wire(base_url: str, adapter: str, generative: str | None, model_id: str,
+               truncate_states: bool) -> dict[str, Any]:
     """The contract below the SDK: request ids, error shapes, routing and model separation."""
     request = {
         "state": STATE,
@@ -122,12 +124,33 @@ def check_wire(base_url: str, adapter: str, generative: str | None, model_id: st
     require(re.fullmatch(r"[0-9a-f]{32}", headers.get("x-typesafe-request-id", "")) is not None,
             "a generated x-typesafe-request-id is not uuid4 hex")
 
+    status, _, catalog = http(base_url, "GET", "/typesafe/v1/models", headers=authorized())
+    require(status == 200 and catalog["models"] and all(
+        card["max_state_tokens"] == 65536 and card["truncate_states"] is truncate_states
+        for card in catalog["models"]), f"System One model limits: {catalog!r}")
+
     status, headers, body = http(base_url, "POST", "/typesafe/v1/systemone", request,
                                  authorized({"x-typesafe-request-id": "smoke-echo-1"}))
     require(status == 200, f"a decision returned {status}: {body!r}")
     require(headers.get("x-typesafe-request-id") == "smoke-echo-1", "request id was not echoed")
-    require(list(body) == ["model", "answers", "usage", "latency_ms"], f"body keys {list(body)}")
+    keys = ["model", "answers", "usage", "latency_ms"]
+    usage = {"input_tokens", "output_tokens"}
+    if truncate_states:
+        keys.append("truncated")
+        usage.update(("state_tokens", "state_tokens_used"))
+        require(body["truncated"] is False and
+                body["usage"]["state_tokens"] == body["usage"]["state_tokens_used"] > 0,
+                f"untruncated state accounting: {body!r}")
+    require(list(body) == keys and set(body["usage"]) == usage, f"response fields: {body!r}")
     require(body["model"] == adapter, f"response model {body['model']!r} is not {adapter!r}")
+
+    if not truncate_states:
+        status, _, body = http(base_url, "POST", "/typesafe/v1/systemone",
+                               {**request, "state": " x" * 65536}, authorized())
+        detail = ("state is 65,537 tokens, over the 65,536-token limit (the <state> token included): "
+                  "shorten the document or split it across requests; or start the server with "
+                  "KEV_TRUNCATE_STATES=1 to read only its first 65,536 tokens (responses then say truncated: true)")
+        require(status == 422 and body == {"detail": detail}, f"overlong state: {status} {body!r}")
 
     status, headers, body = http(base_url, "POST", "/typesafe/v1/systemone",
                                  {"model": adapter, "questions": request["questions"]}, authorized())
@@ -770,7 +793,8 @@ def run_sdk_clients(base_url: str, adapter: str,
 
 
 def run_decision_suite(base_url: str, adapter: str, generative: str | None, vision: bool,
-                       request_log: Path, interpreters: list[tuple[Path, str, str]]) -> dict[str, Any]:
+                       request_log: Path, interpreters: list[tuple[Path, str, str]], *,
+                       truncate_states: bool = False) -> dict[str, Any]:
     """Every decision check against one running server with prefix reuse off. The decision limits
     come from the target's System One surface, so the suite holds for each registered family."""
     status, _, body = http(base_url, "GET", "/v1/models", headers=authorized())
@@ -778,7 +802,8 @@ def run_decision_suite(base_url: str, adapter: str, generative: str | None, visi
     model_id = body["data"][0]["id"]
     chat_model = f"{model_id}-{generative}" if generative else model_id
     report: dict[str, Any] = {
-        "wire": check_wire(base_url, adapter, generative, model_id),
+        "wire": check_wire(base_url, adapter, generative, model_id,
+                           truncate_states or os.environ.get("KEV_TRUNCATE_STATES") == "1"),
         "openai_wire": check_openai_wire(base_url, adapter, model_id, vision),
         "images": check_images(base_url, adapter, vision, request_log),
         "chat_under_decisions": check_chat_under_decisions(base_url, chat_model, adapter),
@@ -884,7 +909,8 @@ def main() -> None:
         with ManagedServer(server_bin, launch, Path(temporary) / f"server-vision-{vision}.log",
                            args.startup_timeout, args.port) as server:
             return run_decision_suite(server.base_url, args.adapter, args.generative_adapter, vision,
-                                      request_log, interpreters)
+                                      request_log, interpreters,
+                                      truncate_states="--systemone-truncate-states" in args.server_arg)
 
     modes = (False, True) if args.vision_mode == "both" else (args.vision_mode == "on",)
     with tempfile.TemporaryDirectory(prefix="ninfer-systemone-sdk-") as temporary:

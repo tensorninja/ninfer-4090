@@ -17,8 +17,8 @@ Layout (kev, `kev-v1` escape `<|name|>` -> `<¦name¦>` on all caller text): the
 `[STATE, state...]` and per question the branch
 `[QUESTION, instructions..., (OPEN, option..., CLOSE)..., DECIDE]` with the Inkling delimiters
 `<|unused_200011|>` .. `<|unused_200015|>`. TypeSafe text is kev's `render`/`option_text`;
-its state is cut to its head at 65,536 tokens (delimiter included), while OpenAI rejects a
-longer state. Every surface rejects a state plus branch above 73,728 tokens. An image in an
+both APIs reject a state above 65,536 tokens (delimiter included) by default. TypeSafe can
+opt into truncation. Both reject a state plus branch above 73,728 tokens. An image in an
 OpenAI state is `<|content_image|>` (200005) followed by `ceil(H/40) * ceil(W/40)`
 placeholders (200054) whose rows are the FP32 Vision oracle's embeddings (`vision.py`,
 native resolution padded to 40 pixels), rounded to BF16 in place of the token embedding.
@@ -350,9 +350,11 @@ class Encoder:
         return self.tokenizer.encode(escape(text), add_special_tokens=False).ids
 
 
-def prepare_typesafe(value: dict, encode: Encoder) -> Prepared:
+def prepare_typesafe(value: dict, encode: Encoder, *, truncate_states: bool = False) -> Prepared:
     state_value, questions = typesafe_questions(value)
     text = encode(kev_render(state_value))
+    if len(text) + 1 > MAX_STATE and not truncate_states:
+        raise ValueError(f"state is {len(text) + 1:,} tokens, over the {MAX_STATE:,}-token limit")
     state = [STATE, *text[: MAX_STATE - 1]]
     return Prepared(
         "typesafe", state, layout_branches(encode, len(state), questions), questions, len(text) + 1 > MAX_STATE
@@ -570,6 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--decision-head", type=Path, help="default: LORA/decision_head.safetensors")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--typesafe-requests", type=Path, help="System One bodies, .json or .jsonl")
+    parser.add_argument("--systemone-truncate-states", action="store_true", help="truncate overlong TypeSafe states")
     inputs.add_argument("--openai-requests", type=Path, help="/v1/decisions bodies, .json or .jsonl")
     parser.add_argument("--out", type=Path, required=True, help="JSONL, one line per request")
     parser.add_argument("--modes", default="isolated", help=f"comma list of {','.join(MODES)}")
@@ -601,7 +604,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         head = load_head(head_path)
         encode = Encoder(args.checkpoint)
         if args.typesafe_requests:
-            decisions = [prepare_typesafe(v, encode) for v in load_requests(args.typesafe_requests)]
+            decisions = [prepare_typesafe(v, encode, truncate_states=args.systemone_truncate_states)
+                         for v in load_requests(args.typesafe_requests)]
         else:
             decisions = [prepare_openai(v, encode) for v in load_requests(args.openai_requests)]
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:

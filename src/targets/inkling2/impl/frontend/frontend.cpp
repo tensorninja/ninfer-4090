@@ -271,15 +271,8 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
         }
     }
     flush_text();
-    if (state.token_ids.size() > runtime::decision::kMaxStateTokens) {
-        if (images || input.overflow == DecisionStateOverflow::Reject) {
-            throw DecisionInputError("state too long: " + std::to_string(state.token_ids.size()) +
-                                     " tokens (state limit " +
-                                     std::to_string(runtime::decision::kMaxStateTokens) + ")");
-        }
-        state.token_ids.resize(runtime::decision::kMaxStateTokens);
-        prompt.summary.state_truncated = true;
-    }
+    prompt.summary.discarded_state_tokens =
+        runtime::decision::admit_state(state.token_ids, input.overflow, images != 0);
     prompt.summary.images        = static_cast<std::uint32_t>(images);
     prompt.summary.vision_tokens = impl_->features.vision_max_tokens - remaining;
     runtime::decision::layout_decision_branches(

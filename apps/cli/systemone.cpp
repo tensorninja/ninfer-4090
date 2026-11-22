@@ -74,7 +74,7 @@ Json prepared_json(const PreparedDecision& prepared) {
     out["format"]                         = "ninfer-decision-prepared";
     out["format_version"]                 = 1;
     out["state_tokens"]                   = prepared.summary().state_tokens;
-    out["state_truncated"]                = prepared.summary().state_truncated;
+    out["state_truncated"]                = prepared.summary().state_truncated();
     out["tokens"]                         = std::move(tokens);
     out["branches"]                       = std::move(branches);
     return out;
@@ -114,7 +114,7 @@ Json decision_json(const DecisionResult& result) {
     out["slot"]                = result.slot;
     out["state_tokens"]        = result.summary.state_tokens;
     out["branch_tokens"]       = result.summary.branch_tokens;
-    out["state_truncated"]     = result.summary.state_truncated;
+    out["state_truncated"]     = result.summary.state_truncated();
     out["reused_state_tokens"] = result.reused_state_tokens;
     out["state_source"]        = source_name(result.state_source);
     out["branch_passes"]       = result.branch_passes;
@@ -178,12 +178,13 @@ int run_systemone(Engine& engine, const Options& options) {
                 const Json answers = so::to_answers(result->probabilities, request.questions);
                 const std::uint32_t output_tokens =
                     engine.count_text_tokens(so::python_json_dumps(answers));
-                response = so::response_body(*adapter, answers, result->summary.input_tokens(),
-                                             output_tokens,
-                                             result->timings.engine_seconds() * 1000.0);
+                response = so::response_body(*adapter, answers, result->summary, output_tokens,
+                                             result->timings.engine_seconds() * 1000.0, false);
             }
         } catch (const so::RequestValidationError& error) {
             failure = Failure{error.status(), error.detail()};
+        } catch (const DecisionStateTooLong& error) {
+            failure = Failure{422, so::state_overflow_detail(error)};
         } catch (const DecisionInputError& error) {
             failure = Failure{422, error.what()};
         } catch (const RequestError& error) {

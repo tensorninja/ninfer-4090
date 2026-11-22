@@ -170,8 +170,8 @@ void test_requests(const Json& golden) {
             check(request.input.state.size() == 1 &&
                       request.input.state[0].kind == ninfer::DecisionPartKind::Text &&
                       request.input.state[0].text == item["state"].get<std::string>() &&
-                      request.input.overflow == ninfer::DecisionStateOverflow::TruncateText,
-                  label + ": one rendered text part with TypeSafe truncation");
+                      request.input.overflow == ninfer::DecisionStateOverflow::Reject,
+                  label + ": one rendered text part with strict admission");
             const Json& questions = item["questions"];
             const Json& meta      = item["meta"];
             check(request.input.questions.size() == questions.size() &&
@@ -230,12 +230,32 @@ void test_answers(const Json& golden) {
         check(python_json_dumps(answers, kFastApi) == item["answers_fastapi"].get<std::string>(),
               label + ": FastAPI rendering");
         const std::string body = response_body(
-            item["model"].get<std::string>(), answers, item["input_tokens"].get<std::uint32_t>(),
-            item["output_tokens"].get<std::uint32_t>(), number(item["latency_ms"]));
+            item["model"].get<std::string>(), answers,
+            {.state_tokens = item["input_tokens"].get<std::uint32_t>()},
+            item["output_tokens"].get<std::uint32_t>(), number(item["latency_ms"]), false);
         check(body == item["response"].get<std::string>(),
               label + ": response body\n  " + body + "\n  FastAPI " +
                   item["response"].get<std::string>());
     }
+
+    for (const std::size_t discarded : {0U, 19U}) {
+        const ninfer::DecisionSummary summary{
+            .state_tokens = 65536, .branch_tokens = 7, .discarded_state_tokens = discarded};
+        const auto body = Json::parse(response_body("model", Json::object(), summary, 3, 0, true));
+        check(body.at("truncated") == (discarded != 0) &&
+                  body.at("usage") == Json{{"input_tokens", 65543},
+                                           {"output_tokens", 3},
+                                           {"state_tokens", 65536 + discarded},
+                                           {"state_tokens_used", 65536}},
+              "truncating server reports original and used state lengths on every answer");
+    }
+    check(
+        state_overflow_detail(ninfer::DecisionStateTooLong(1234567, 65536)) ==
+            "state is 1,234,567 tokens, over the 65,536-token limit (the <state> token included): "
+            "shorten the document or split it across requests; or start the server with "
+            "KEV_TRUNCATE_STATES=1 "
+            "to read only its first 65,536 tokens (responses then say truncated: true)",
+        "kev overflow detail");
 
     // Starlette renders responses with allow_nan=False: a NaN answer is an error, not a body.
     bool refused = false;

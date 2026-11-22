@@ -76,7 +76,7 @@ never saw:
 
 KLD is the next-token KL divergence from the BF16 model, and top-1 is how often both pick the same
 next token. Served with MTP3, draft acceptance rises from 56.2% to 57.6%.
-[decision-1](https://huggingface.co/tensorninja2/decision-1) development accuracy is 87.18% (87.10%
+[qwen3.8-27b-decision-1](https://huggingface.co/tensorninja2/decision-1) development accuracy is 87.18% (87.10%
 on `v1`). The agentic row has the widest uncertainty, because its held-out text comes from one
 trajectory.
 
@@ -107,8 +107,8 @@ NInfer-4090 serves any agent that speaks OpenAI Chat Completions, OpenAI Respons
 Messages. For the most native experience, use [Caudra](https://caudra.ai), the coding agent from
 the same author. Caudra shows NInfer's live prefill rate while it reads the prompt, marks cache
 breakpoints and session keys that NInfer reuses across turns, and can use
-[decision-1](https://huggingface.co/tensorninja2/decision-1) on the same server as its decision
-engine. The setup is one `providers.toml` entry, described in
+[qwen3.8-27b-decision-1](https://huggingface.co/tensorninja2/decision-1) on the same server as its decision
+engine. The adapter's Hub repository still uses the old name. The setup is one `providers.toml` entry, described in
 [Use it from Caudra](https://github.com/tensorninja/ninfer-4090#use-it-from-caudra).
 
 ## Supported use
@@ -122,7 +122,7 @@ The artifact supports:
   262,144-token context on `rk4v4`;
 - LoRA adapters selected per request, such as
   [caveman-1](https://huggingface.co/tensorninja2/caveman-1), and decision adapters such as
-  [decision-1](https://huggingface.co/tensorninja2/decision-1);
+  [qwen3.8-27b-decision-1](https://huggingface.co/tensorninja2/decision-1);
 - OpenAI- and Anthropic-compatible serving, OpenAI Decisions, and TypeSafe System One.
 
 ## Limits

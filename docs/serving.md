@@ -708,7 +708,7 @@ There is no trained refusal detector, and NInfer does not fabricate `refusal` an
 
 Both decision surfaces use the same Engine, weights, `--lora-slots`, bounded FIFO, KV pool and
 continuation cache as chat. They are prefill-only: one state, then one independent branch per
-question. Use an actual decision adapter pool name such as `decision-1`; there is no
+question. Use an actual decision adapter pool name such as `qwen3.8-27b-decision-1`; there is no
 `gpt-6-luna` alias, and `jev-latest` exists only on TypeSafe. Root `/v1/models` and
 `/v1/models/{id}` advertise decision adapters as OpenAI model objects with
 `supported_endpoints: ["/v1/decisions"]`, `modalities.vision` reflecting startup Vision capability,
@@ -724,7 +724,7 @@ from openai import OpenAI
 
 client = OpenAI(api_key="local", base_url="http://127.0.0.1:8080/v1")
 result = client.decisions.create(
-    model="decision-1",
+    model="qwen3.8-27b-decision-1",
     input="I was charged twice this month. Please refund one charge before Friday.",
     questions=[
         {"type": "predicate", "name": "billing",
@@ -769,8 +769,8 @@ rendering. If any choice is boolean, **every** value renders as a JSON scalar la
 The state budget is **65,536 tokens including its delimiter**; each state-plus-branch row must
 fit **73,728 tokens** and the configured lane's `--max-context`. Expanded visual tokens and image
 delimiters count toward these limits. OpenAI rejects overflow during preparation rather than
-silently truncating; an image span is never clipped. TypeSafe retains its original state truncation
-behavior below.
+silently truncating; an image span is never clipped. Only [System One](#system-one-decisions)
+allows the server to opt into truncation.
 
 ### Decisions image input
 
@@ -794,7 +794,7 @@ from openai import OpenAI
 client = OpenAI(api_key="local", base_url="http://127.0.0.1:8080/v1")
 image = base64.b64encode(Path("product.png").read_bytes()).decode("ascii")
 result = client.decisions.create(
-    model="decision-1",
+    model="qwen3.8-27b-decision-1",
     input=[{"role": "user", "content": [
         {"type": "input_text", "text": "Inspect this product."},
         {"type": "input_image", "image_url": f"data:image/png;base64,{image}",
@@ -859,7 +859,7 @@ the same pointer head and LoRA factors as text decisions, and no image-trained a
 detector is fabricated.
 
 Numerical integration checked on 2026-10-07 with RTX 4090 (`sm_89`, CUDA 13.2), the groupwise-int
-27B artifact, `decision-1` and BF16 KV: 10 cold synthetic image requests / 30 questions
+27B artifact, `qwen3.8-27b-decision-1` and BF16 KV: 10 cold synthetic image requests / 30 questions
 had max |Δp| **0.001869**, mean per-question max |Δp| **0.000397**, **zero changed argmax answers**,
 and exact input-token accounting against the independent PyTorch reference. Cases covered all
 effective detail profiles, same-grid resize versus padding, changed pixels, multiple images and a
@@ -959,10 +959,23 @@ A `noul` answer is `{"type": "noul", "noul": p}` and carries no `confidence`; `c
 `usage.input_tokens` counts the state and every question branch; `usage.output_tokens` is the token
 count of the answers' Python `json.dumps` text. `latency_ms` is the engine's time on the decision,
 to 0.1 ms: the restore of a cached state image, if any, plus execution from admission to result,
-excluding the queue wait. A state is cut to its first 65,536
-tokens, delimiter included. A question whose branch does not fit the 73,728-token row with its
-state, or a decision whose state plus its longest branch exceeds a lane's `--max-context`, is refused
-with 422 and a `detail` string.
+excluding the queue wait.
+
+By default, System One rejects a rendered, encoded state over 65,536 tokens, including the state
+delimiter. For a state one token over the limit, HTTP 422 has this body:
+
+```json
+{"detail":"state is 65,537 tokens, over the 65,536-token limit (the <state> token included): shorten the document or split it across requests; or start the server with KEV_TRUNCATE_STATES=1 to read only its first 65,536 tokens (responses then say truncated: true)"}
+```
+
+Start `ninfer-serve` with `--systemone-truncate-states` or set `KEV_TRUNCATE_STATES=1` to read only
+the first 65,536 tokens. Every successful answer in this mode includes `truncated` (true or false),
+`usage.state_tokens` (the original count) and `usage.state_tokens_used` (the count the model read).
+Both counts include the delimiter. The default mode omits all three fields. Each System One model
+card, including `jev-latest`, reports `max_state_tokens` and `truncate_states`.
+
+In either mode, each question branch plus the state the model reads must fit both the 73,728-token
+row limit and the lane's `--max-context`. A row that exceeds either limit gets HTTP 422.
 
 | Status | When |
 |---|---|
@@ -1010,7 +1023,7 @@ process; raw HTTP checks cover both surfaces regardless. No SDK is installed by 
 ```bash
 /path/to/python3.11 tools/smoke/serve_systemone_sdk.py \
   --server-bin build-sm89/apps/ninfer-serve --artifact models/qwen3_8_27b.ninfer \
-  --lora-dir lora --adapter decision-1 \
+  --lora-dir lora --adapter qwen3.8-27b-decision-1 \
   --sdk-python /path/to/typesafe-0.6/bin/python \
   --sdk-python /path/to/typesafe-0.7/bin/python \
   --openai-sdk-python /path/to/openai/bin/python
@@ -1055,7 +1068,7 @@ Every unit of a decision, state chunks and branch passes alike, runs BF16 activa
 activation routes of chat prefill are never admitted. The KV codec is therefore the one lossy choice
 left to the operator, and it touches only the state: a branch pass attends its own question tokens
 from their BF16 values and writes no KV, so only a branch longer than one pass stores its tokens
-through the codec. Measured on an RTX 4090, 2026-09-30, with `decision-1`:
+through the codec. Measured on an RTX 4090, 2026-09-30, with `qwen3.8-27b-decision-1`:
 
 | `--kv-dtype` | Served vs reference, max \|Δp\| (mean) | Changed answers / 290 | Alone vs full request, max \|Δp\| | kev's bars |
 |---|---:|---:|---:|---|
@@ -1265,6 +1278,7 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--lora-dir DIR` | discover the adapter pool: each `NAME.lora.ninfer` is chat model `<model id>-NAME`, or decision model `NAME` on OpenAI Decisions and TypeSafe. Startup fails on an adapter converted for another model, naming both models | unset |
 | `--lora-slots N` | device-resident adapter slabs; the rest swap in on admission | `2` |
 | `--systemone-default NAME` | decision adapter the System One default model `jev-latest` answers with | the only decision adapter |
+| `--systemone-truncate-states` | read only the first 65,536 state tokens on TypeSafe requests; same as `KEV_TRUNCATE_STATES=1` | reject longer states |
 | `--vision` | enable media input and load Vision GPU allocations | off |
 | `--vision-max-tokens N` | aggregate prepared Vision-token limit and startup Vision capacity; does not change the image profile or attention-pair budget | `8192` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |

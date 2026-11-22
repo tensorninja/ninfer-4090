@@ -20,6 +20,7 @@ export interface ModelCard {
   max_context: number
   prefix_reuse?: boolean
   max_state_tokens?: number
+  truncate_states?: boolean
   vision?: boolean
 }
 
@@ -75,6 +76,9 @@ export function parseCatalog(data: unknown, protocol: Protocol = 'typesafe'): Mo
             kv_cache: typeof m.kv_cache === 'string' ? m.kv_cache : '',
             max_context: typeof m.max_context === 'number' ? m.max_context : 0,
             prefix_reuse: m.prefix_reuse === true,
+            max_state_tokens:
+              typeof m.max_state_tokens === 'number' ? m.max_state_tokens : undefined,
+            truncate_states: typeof m.truncate_states === 'boolean' ? m.truncate_states : undefined,
           },
         ]
       : [],

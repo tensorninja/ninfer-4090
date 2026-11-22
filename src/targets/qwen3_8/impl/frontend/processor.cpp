@@ -840,15 +840,8 @@ ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer, TokenI
         append_media(output, std::move(media), part.image.bytes);
     }
     flush_text(text);
-    if (output.input_ids.size() > runtime::decision::kMaxStateTokens) {
-        if (stats.media_items != 0 || input.overflow == DecisionStateOverflow::Reject) {
-            throw DecisionInputError("state too long: " + std::to_string(output.input_ids.size()) +
-                                     " tokens (state limit " +
-                                     std::to_string(runtime::decision::kMaxStateTokens) + ")");
-        }
-        output.input_ids.resize(runtime::decision::kMaxStateTokens);
-        result.truncated = true;
-    }
+    result.discarded_state_tokens =
+        runtime::decision::admit_state(output.input_ids, input.overflow, stats.media_items != 0);
     finish_processed(output, stats, options);
     return result;
 }

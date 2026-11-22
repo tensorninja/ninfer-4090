@@ -1058,7 +1058,7 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
                                                input, options);
     } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
     DecisionPrompt prompt;
-    prompt.summary.state_truncated = processed.truncated;
+    prompt.summary.discarded_state_tokens = processed.discarded_state_tokens;
     prompt.summary.images          = static_cast<std::uint32_t>(processed.input.stats.media_items);
     prompt.summary.vision_tokens = static_cast<std::uint32_t>(processed.input.stats.vision_tokens);
     prompt.state                 = convert_processed(std::move(processed.input));

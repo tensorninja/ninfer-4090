@@ -192,7 +192,10 @@ test('each status gets its own explanation', () => {
   })
   const questions = parseJson('{"q":{"type":"noul"}}')
   const unknown = describeFailure(
-    run(404, "model 'nope' not found; System One models: decision-1, jev-latest (decision-1)"),
+    run(
+      404,
+      "model 'nope' not found; System One models: qwen3.8-27b-decision-1, jev-latest (qwen3.8-27b-decision-1)",
+    ),
     questions,
     '/x',
   )

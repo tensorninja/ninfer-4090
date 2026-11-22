@@ -79,7 +79,7 @@ void check_limits(const Frontend& frontend) {
                         .questions = {{xs(8188), {""}}},
                         .overflow  = DecisionStateOverflow::Reject};
     const auto exact = frontend.prepare_decision(input);
-    CHECK(exact.state_tokens() == 65536 && !exact.summary.state_truncated);
+    CHECK(exact.state_tokens() == 65536 && !exact.summary.state_truncated());
     CHECK(decision_context_tokens(exact) == 73728);
     input.questions[0].instructions += " x";
     try {
@@ -98,7 +98,8 @@ void check_limits(const Frontend& frontend) {
     }
     input.overflow       = DecisionStateOverflow::TruncateText;
     const auto truncated = frontend.prepare_decision(input);
-    CHECK(truncated.summary.state_truncated && truncated.state.token_ids == exact.state.token_ids);
+    CHECK(truncated.summary.state_truncated() &&
+          truncated.state.token_ids == exact.state.token_ids);
     CHECK(truncated.state.preprocessing_digest == exact.state.preprocessing_digest);
 }
 

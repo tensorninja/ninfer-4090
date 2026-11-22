@@ -60,8 +60,11 @@ def test_typesafe_layout_offsets_and_keys():
     assert p.branches[2].ids[:2] == [d.QUESTION, d.OPTION_OPEN]  # absent instructions render empty
 
 
-def test_typesafe_truncates_the_state_and_every_surface_rejects_a_long_row():
-    p = d.prepare_typesafe({"state": "x" * 70000, "questions": {"q": {"type": "noul"}}}, chars)
+def test_typesafe_state_truncation_is_opt_in_and_every_surface_rejects_a_long_row():
+    request = {"state": "x" * 70000, "questions": {"q": {"type": "noul"}}}
+    with pytest.raises(ValueError, match="70,001 tokens"):
+        d.prepare_typesafe(request, chars)
+    p = d.prepare_typesafe(request, chars, truncate_states=True)
     assert len(p.state) == d.MAX_STATE and p.state_truncated
     with pytest.raises(ValueError):
         d.prepare_typesafe({"state": "s", "questions": {"q": {"type": "noul", "instructions": "y" * 80000}}}, chars)

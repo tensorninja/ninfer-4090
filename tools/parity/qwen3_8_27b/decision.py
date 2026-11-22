@@ -638,10 +638,11 @@ def layout_fixture(kev_dir: Path, tokenizer_dir: Path, tokenizer) -> dict:
                       "questions": [{"instr": expand(q["instructions"]),
                                      "options": [expand(o) for o in q["options"]], "label": 0}
                                     for q in rec["questions"]]}
-        case = {"input": rec}
+        truncate = len(user_tokens(tokenizer, kev_record["state"])) + 1 > SERVE_MAX_STATE
+        case = {"input": rec, "truncate_states": truncate}
         try:
             enc = encode(tokenizer, kev_record, max_state=SERVE_MAX_STATE,
-                         max_branch=SERVE_MAX_BRANCH)
+                         max_branch=SERVE_MAX_BRANCH, strict=not truncate)
         except ValueError as error:
             case["error"] = str(error)
         else:

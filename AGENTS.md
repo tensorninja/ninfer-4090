@@ -130,7 +130,8 @@ checkpoint advertises 1,048,576. Inkling LoRA uses the pinned vLLM attention sit
 On NVFP4 and MXFP8 experts, `w13` reads the BF16 input before quantization and adds its delta to
 FP32 gate/up before softcapped SwiGLU. `w2` reads BF16 SiTU·γ before re-quantization and adds its
 delta to the FP32 down output.
-`inkling-2-mini-decision-1` is the Inkling decision adapter. MTP and DFlash remain out of scope for Inkling.
+The decision adapters are `inkling-2-mini-decision-1` and `qwen3.8-27b-decision-1`.
+MTP and DFlash remain out of scope for Inkling.
 
 Inkling 2 Mini and Qwen3.8-27B discover externally trained LoRA adapters at startup in `--lora-dir`.
 Requests select an adapter by name. The pool is unbounded and costs no device memory of its own.
@@ -155,8 +156,9 @@ Inkling accepts and ignores `detail`: images keep their native resolution with p
 of 40 pixels. Qwen uses explicit detail profiles: low-area resize, native high/auto resize, and original
 pixels with trailing replicated-edge padding. Capacity limits reject rather than silently downgrade
 an image. Image execution support does not qualify a text-trained adapter's image-task accuracy.
-OpenAI rejects state truncation and reports prefill-only usage; TypeSafe retains its existing
-truncation, rounding, usage and errors. `docs/serving.md` owns the exact wire contracts.
+Both APIs reject overlong states by default. Only TypeSafe supports opt-in state truncation,
+with the original and used token counts on every answer in that mode. OpenAI reports prefill-only
+usage. `docs/serving.md` owns the exact wire contracts.
 A decision is a prefill-only request (the state, then one branch per question, each continuing the
 state alone) whose readouts feed the pointer head; it never samples, decodes or drafts. Vision is
 computed only for uncached state images, not once per question. Inkling decision qualification

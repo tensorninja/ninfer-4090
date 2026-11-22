@@ -38,8 +38,8 @@ prefill rate that NInfer streams while it reads the prompt.
   and TypeSafe's System One API (the JEV protocol). A decision adapter returns calibrated
   probabilities by prefill alone, about 100 ms for six questions on a cached state.
   [Decisions](#decisions-openai-and-typesafe-system-one)
-- **Two adapters to start with.** `caveman-1` (a chat style adapter) and `decision-1` (a decision
-  adapter) are published on Hugging Face. [Get the adapters](#get-caveman-1-and-decision-1)
+- **Two adapters to start with.** `caveman-1` (a chat style adapter) and `qwen3.8-27b-decision-1` (a decision
+  adapter) are published on Hugging Face. [Get the adapters](#get-caveman-1-and-qwen38-27b-decision-1)
 - **Inkling 2 Mini as an optional second model.** A separate build runs Inkling 2 Mini with its
   native 4-bit experts, images, and DSpark drafting, at 131 tok/s decode and 191 tok/s with
   DSpark. It serves LoRA adapters and both decision APIs too, with its own decision adapter
@@ -63,7 +63,7 @@ it. You need an RTX 4090, NVIDIA driver 580 or newer, and Docker with the
    On first start the container downloads the 17 GB
    [model](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer) and the
    [`caveman-1`](https://huggingface.co/tensorninja2/caveman-1) and
-   [`decision-1`](https://huggingface.co/tensorninja2/decision-1) adapters into the
+   [`qwen3.8-27b-decision-1`](https://huggingface.co/tensorninja2/decision-1) adapters into the
    `ninfer-assets` volume and checks their SHA-256. Later starts reuse them. The server checks GPU
    memory before it listens on port 8080. `docker logs --follow ninfer` shows the download and
    startup.
@@ -187,7 +187,7 @@ it does with any other provider, and it uses three NInfer features that most cli
   its system prompt with an explicit `prompt_cache_breakpoint`. NInfer routes the session to its
   cached state and publishes the system prompt and tools as a prefix that every new session reuses.
 - **A local decision engine.** Caudra's decision engine sends typed questions to a decisions
-  endpoint. Pointed at NInfer, it runs on `decision-1` in the same process and weights as the chat
+  endpoint. Pointed at NInfer, it runs on `qwen3.8-27b-decision-1` in the same process and weights as the chat
   model. Caudra uses it for permission advice, Auto mode screening, shell effect predictions,
   content screening of tool results, subagent routing, and reranking of memory notes, code context,
   and history matches. Its `decisions.decide()` and `decisions.rerank()` calls work inside `code`
@@ -220,7 +220,7 @@ values = ["none", "low", "medium", "xhigh"]
 [decisions.ninfer]
 protocol = "openai"
 base_url = "http://127.0.0.1:8080/v1"
-model = "decision-1"
+model = "qwen3.8-27b-decision-1"
 ```
 
 Set `NINFER_4090_API_KEY` to any value, or to the key you passed to `--api-key`. Select
@@ -243,13 +243,13 @@ the adapter it wants.
 ninfer-serve models/qwen3_8_27b.ninfer --lora-dir lora --lora-slots 2
 ```
 
-With `caveman-1.lora.ninfer` and `decision-1.lora.ninfer` in `lora/`, `/v1/models` lists:
+With `caveman-1.lora.ninfer` and `qwen3.8-27b-decision-1.lora.ninfer` in `lora/`, `/v1/models` lists:
 
 | Model name | Kind | Served on |
 |---|---|---|
 | `qwen3.8-27b` | base weights | generation APIs |
 | `qwen3.8-27b-caveman-1` | generative adapter, `<model>-<name>` | generation APIs |
-| `decision-1` | decision adapter, bare name | `/v1/decisions` and `/typesafe/v1/systemone` |
+| `qwen3.8-27b-decision-1` | decision adapter, bare name | `/v1/decisions` and `/typesafe/v1/systemone` |
 
 How the pool behaves:
 
@@ -279,20 +279,21 @@ conversion, and the runtime design are in
 [Qwen3.8-27B LoRA adapters](docs/maintainer/qwen3.8-27b-lora-adapters.md). Inkling 2 Mini has
 its own converter and costs; see [Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions).
 
-## Get caveman-1 and decision-1
+## Get caveman-1 and qwen3.8-27b-decision-1
 
 | Adapter | What it does | File |
 |---|---|---|
 | [`caveman-1`](https://huggingface.co/tensorninja2/caveman-1) | Chat style adapter. The model answers in terse caveman speech with a pirate accent. Rank 16 on seven sites. | `caveman-1.lora.ninfer`, 84 MB |
-| [`decision-1`](https://huggingface.co/tensorninja2/decision-1) | Decision adapter for both decision APIs. Rank-16 LoRA on six modules plus a pointer head, temperature 1.414. | `decision-1.lora.ninfer`, 90 MB |
+| [`qwen3.8-27b-decision-1`](https://huggingface.co/tensorninja2/decision-1) | Decision adapter for both decision APIs. Rank-16 LoRA on six modules plus a pointer head, temperature 1.414. | `qwen3.8-27b-decision-1.lora.ninfer`, 90 MB |
 
 Both adapters run on top of the base model, so first follow
-[Download the base model](#download-the-base-model). Then download both adapters into one
-directory:
+[Download the base model](#download-the-base-model). The decision adapter's Hub repository and
+download still use the old name. Rename the local file so NInfer serves it as `qwen3.8-27b-decision-1`:
 
 ```bash
 hf download tensorninja2/caveman-1 caveman-1.lora.ninfer --local-dir lora
 hf download tensorninja2/decision-1 decision-1.lora.ninfer --local-dir lora
+mv lora/decision-1.lora.ninfer lora/qwen3.8-27b-decision-1.lora.ninfer
 ```
 
 Start the server with that directory. This profile uses BF16 KV, the configuration decisions are
@@ -326,14 +327,14 @@ and no stall wait on old one. It clear most false hazards, matey, and let out-of
 ahead of program order.
 ```
 
-Ask `decision-1` a question with the OpenAI Python SDK (version 3.26.0 or newer):
+Ask `qwen3.8-27b-decision-1` a question with the OpenAI Python SDK (version 3.26.0 or newer):
 
 ```python
 from openai import OpenAI
 
 client = OpenAI(api_key="local", base_url="http://127.0.0.1:8080/v1")
 result = client.decisions.create(
-    model="decision-1",
+    model="qwen3.8-27b-decision-1",
     input="I was charged twice this month. Please refund one charge before Friday.",
     questions=[{
         "type": "predicate", "name": "billing",
@@ -343,7 +344,7 @@ result = client.decisions.create(
 print(result.answers[0].probability)  # 0.939
 ```
 
-On the published decision-v7 locked test, 1,200 knowable questions scored once, `decision-1`
+On the published decision-v7 locked test, 1,200 knowable questions scored once, `qwen3.8-27b-decision-1`
 reaches 0.856 accuracy with Brier 0.190 and ECE 0.020. Kev-27B, the reference model trained on a
 superset of that data with every linear layer adapted, publishes 0.870 on the same split. `score`
 questions are the weakest type (0.596 accuracy, against 0.913 for `choice` and 0.929 for `noul`).
@@ -378,9 +379,9 @@ Two wire protocols reach the same decision adapter:
 | Endpoint | `POST /v1/decisions` | `POST /typesafe/v1/systemone` |
 | Client | OpenAI Python SDK 3.26.0 or newer | TypeSafe SDK 0.6 and 0.7, unchanged, with `base_url="http://127.0.0.1:8080/typesafe"` |
 | Question types | `predicate`, `choice`, `score` | `noul`, `choice`, `score` |
-| `model` | the adapter's pool name, such as `decision-1` | the pool name, or `jev-latest`, which resolves to `--systemone-default` or the only decision adapter |
+| `model` | the adapter's pool name, such as `qwen3.8-27b-decision-1` | the pool name, or `jev-latest`, which resolves to `--systemone-default` or the only decision adapter |
 | Images | inline base64 images in the state with `--vision` | text only |
-| State over 65,536 tokens | rejected | truncated, as TypeSafe does |
+| State over 65,536 tokens | rejected | HTTP 422 unless the server enables `--systemone-truncate-states` |
 
 The TypeSafe surface reproduces the request rendering, token layout, and answer arithmetic of kev,
 the System One reference implementation, exactly. TypeSafe SDK code runs against it unchanged.
@@ -402,7 +403,7 @@ curl -s http://127.0.0.1:8080/typesafe/v1/systemone -H 'content-type: applicatio
 ```
 
 ```json
-{"model": "decision-1",
+{"model": "qwen3.8-27b-decision-1",
  "answers": {"billing": {"type": "noul", "noul": 0.9394},
              "tone": {"type": "choice", "choice": "calm", "confidence": 0.4337,
                       "probabilities": {"calm": 0.7169, "angry": 0.2831}},
@@ -460,7 +461,7 @@ choose it per server: BF16 for decision-grade probabilities, `rk4v4` for the ful
 Other limits:
 
 - Image decisions use the text-trained adapter. Image execution works, but no image-task accuracy
-  or calibration is established for `decision-1`.
+  or calibration is established for `qwen3.8-27b-decision-1`.
 - Decisions run on Qwen3.8-27B and on [Inkling 2 Mini](#inkling-2-mini-adapters-and-decisions).
   The Qwen3.6-35B-A3B target serves no adapters.
 - Two decisions on the same new state submitted together each compute it. Only a later decision
@@ -755,9 +756,9 @@ the base weights and the target verifies with the adapter.
 `inkling-2-mini-decision-1` is the Inkling decision adapter, a rank-16 LoRA on the seven
 attention projections plus a pointer head, 23.8 MB. Its
 [model card](model-cards/inkling-2-mini-decision-1/README.md) is in this repository, and the
-adapter is not yet on Hugging Face. Against `decision-1` on Qwen3.8-27B, both with BF16 KV:
+adapter is not yet on Hugging Face. Against `qwen3.8-27b-decision-1` on Qwen3.8-27B, both with BF16 KV:
 
-| | `inkling-2-mini-decision-1` | `decision-1` |
+| | `inkling-2-mini-decision-1` | `qwen3.8-27b-decision-1` |
 |---|---:|---:|
 | Development accuracy, 1,264 questions | 0.851 | 0.871 |
 | Locked test accuracy, 1,200 questions | 0.837 | 0.856 |
