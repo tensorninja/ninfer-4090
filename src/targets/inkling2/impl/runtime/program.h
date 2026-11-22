@@ -391,9 +391,7 @@ public:
           graph_allowance_bytes(plan.graph_allowance_bytes),
           draft_tokens(plan.inputs.features.dspark_draft_tokens),
           ingress_host(sizeof(DecodeIngress)), prefill_host(layout.prefill_io.region.bytes),
-          egress_host(sizeof(std::int32_t) * (kEgressCounts + kMaximumConcurrency)),
-          decision_host(sizeof(float) *
-                        std::max<std::size_t>(plan.inputs.prefill_chunk, kMaximumDecisionOptions)) {
+          egress_host(sizeof(std::int32_t) * (kEgressCounts + kMaximumConcurrency)) {
         const DeviceSpan backing = persistent.alloc_bytes(layout.bytes, 256);
         rings.emplace(backing, layout.rings);
         pool.emplace(backing, layout.pool);
@@ -404,7 +402,9 @@ public:
         blend_sync     = layout.blend_sync.bind(backing);
         prefill_io     = layout.prefill_io.bind(backing);
         if (inputs.features.vision) { image_rows = layout.image_rows.bind(backing); }
-        if (inputs.lora_enabled()) {
+        if (inputs.lora.has_decision_head) {
+            decision_host.emplace(sizeof(float) *
+                                  std::max<std::size_t>(prefill_chunk, kMaximumDecisionOptions));
             decision_keys  = layout.decision_keys.bind(backing);
             decision_saved = layout.decision_saved.bind(backing);
         }
@@ -430,7 +430,8 @@ public:
                              .conv_bytes   = Geometry::conv_slot_bytes,
                              .token_domain = static_cast<std::uint32_t>(Text::token_domain),
                              .dspark       = inputs.features.dspark});
-        decision_key = image::decision_state_compatibility_key(continuation_key);
+        decision_key =
+            image::decision_state_compatibility_key(continuation_key, target_plane_count());
         checkpoint_host.reserve(max_concurrency);
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
             checkpoint_host.emplace_back(lane_state_bytes(Text::sliding_window));
@@ -1160,7 +1161,8 @@ public:
             throw std::invalid_argument("continuation image frontier exceeds the context");
         }
         auto out       = std::make_shared<DecodedContinuation>();
-        out->global_kv = image::decode_paged(candidate.segments, *pool, frontier);
+        out->global_kv =
+            image::decode_paged(candidate.segments, *pool, frontier, pool->plane_count());
         out->lane      = lane_segment(candidate, image::kLaneSegment, frontier);
         if (boundary) {
             out->checkpoint = lane_segment(candidate, image::kCheckpointSegment, *boundary);
@@ -1351,7 +1353,7 @@ public:
     PinnedHostBuffer prefill_host;
     PinnedHostBuffer egress_host;
     // A decision unit's option probabilities (at most one per span column or per option).
-    PinnedHostBuffer decision_host;
+    std::optional<PinnedHostBuffer> decision_host;
     DecodeIngress* ingress = nullptr;
     std::int32_t* egress   = nullptr;
 
@@ -2308,14 +2310,17 @@ private:
         ops::scatter(b.context.rows, span.selectors, features, stream);
     }
 
+    [[nodiscard]] std::size_t target_plane_count() const noexcept {
+        return static_cast<std::size_t>(kGlobalVisits<Text>) * (codec.quantized() ? 4U : 2U);
+    }
+
     // Binds the drafter's state, folds its readout and fills its mask block (construction only).
     void bind_dspark(const DeviceSpan& backing) {
         if (!model.dspark) {
             throw std::invalid_argument("DSpark is enabled but the model view holds no drafter");
         }
         const auto first = static_cast<std::uint32_t>(kSlidingVisits<Text>);
-        const std::size_t plane =
-            static_cast<std::size_t>(kGlobalVisits<Text>) * (codec.quantized() ? 4U : 2U);
+        const std::size_t plane = target_plane_count();
         DSparkState state;
         state.rings          = {rings->layer_view(first), rings->layer_view(first + 1U)};
         state.global         = PagedKVBatchLayerView{.k_pages      = pool->plane(plane),

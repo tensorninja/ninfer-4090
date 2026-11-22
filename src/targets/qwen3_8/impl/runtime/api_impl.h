@@ -477,9 +477,10 @@ void Program<Variant>::reset_memory_peaks() noexcept {
 template <>
 SequencePlanner<Variant> make_sequence_planner<Variant>(DeviceContext& device,
                                                         const EngineOptions& options,
-                                                        Variant::WeightsProfile weights_profile) {
+                                                        Variant::WeightsProfile weights_profile,
+                                                        runtime::lora::StartupSlots lora) {
     return SequencePlanner<Variant>(detail::NINFER_QWEN38_RUNTIME_NS::make_sequence_planner_impl(
-        device, options, weights_profile));
+        device, options, weights_profile, lora));
 }
 
 template <>

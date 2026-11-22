@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -48,6 +49,7 @@ struct Options {
     std::filesystem::path lora_dir;
     std::uint32_t lora_slots = 1;
     std::string adapter;
+    std::optional<std::uint32_t> adapter_rows;
     bool kv_auto = false;
 };
 
@@ -98,6 +100,8 @@ Options parse(int argc, char** argv) {
             options.lora_slots = static_cast<std::uint32_t>(std::stoul(value()));
         } else if (arg == "--adapter") {
             options.adapter = value();
+        } else if (arg == "--adapter-rows") {
+            options.adapter_rows = static_cast<std::uint32_t>(std::stoul(value()));
         } else if (arg == "--kv-auto") {
             options.kv_auto = true;
         } else {
@@ -107,7 +111,7 @@ Options parse(int argc, char** argv) {
                 " [--prefill-chunk N] [--kv-dtype bf16|int8|rk8v4|rk4v4|rk2v4-e8]"
                 " [--no-cuda-graph] [--greedy] [--prefix-reuse] [--dspark K]"
                 " [--prompt docs|code|chat] [--dump token_file] [--lora-dir DIR]"
-                " [--lora-slots N] [--adapter NAME] [--kv-auto]");
+                " [--lora-slots N] [--adapter NAME [--adapter-rows N]] [--kv-auto]");
         }
     }
     if (options.prompt != "docs" && options.prompt != "code" && options.prompt != "chat") {
@@ -116,6 +120,11 @@ Options parse(int argc, char** argv) {
     if (options.weights.empty() || options.batch == 0 || options.gen < 2) {
         throw std::invalid_argument(
             "--weights, a nonzero batch and at least 2 tokens are required");
+    }
+    if (options.adapter_rows &&
+        (options.adapter.empty() || *options.adapter_rows > options.batch)) {
+        throw std::invalid_argument(
+            "--adapter-rows requires --adapter and cannot exceed the batch size");
     }
     return options;
 }
@@ -234,7 +243,9 @@ int main(int argc, char** argv) {
             request.execution.allow_prefix_reuse      = options.prefix_reuse;
             request.stop.include_model_defaults       = false;
             if (options.greedy) { request.execution.sampling.temperature = 0.0F; }
-            if (!options.adapter.empty()) { request.execution.adapter = options.adapter; }
+            if (!options.adapter.empty() && row < options.adapter_rows.value_or(options.batch)) {
+                request.execution.adapter = options.adapter;
+            }
             handles.push_back(engine.submit(std::move(prompt), std::move(request),
                                             Clock::now() + std::chrono::minutes(10), {}));
         }

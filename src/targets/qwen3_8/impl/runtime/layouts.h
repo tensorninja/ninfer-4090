@@ -83,6 +83,7 @@ struct SequencePlanningInputs {
     bool kv_e8_root                        = false;
     ProposalHead proposal_head             = ProposalHead::Full;
     StartupFeatures features;
+    runtime::lora::StartupSlots lora;
     bool use_cuda_graph = true;
     int device          = 0;
 };
@@ -111,6 +112,7 @@ struct SequencePlanImpl<NINFER_QWEN38_VARIANT> {
     bool kv_e8_root                        = false;
     ProposalHead proposal_head             = ProposalHead::Full;
     StartupFeatures features;
+    runtime::lora::StartupSlots lora;
     bool use_cuda_graph = true;
     int device          = 0;
     NINFER_QWEN38_RUNTIME_NS::PersistentLayout persistent;
@@ -135,7 +137,7 @@ using SequencePlanImpl = qwen3_8::detail::SequencePlanImpl<Variant>;
 
 [[nodiscard]] std::unique_ptr<qwen3_8::detail::SequencePlannerImpl<Variant>>
 make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
-                           WeightsProfile weights_profile);
+                           WeightsProfile weights_profile, runtime::lora::StartupSlots lora);
 [[nodiscard]] std::unique_ptr<SequencePlanImpl>
 finalize_sequence_plan_impl(std::unique_ptr<qwen3_8::detail::SequencePlannerImpl<Variant>> planner,
                             std::uint32_t main_page_groups);

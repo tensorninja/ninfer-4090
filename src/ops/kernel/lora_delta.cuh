@@ -21,7 +21,6 @@ struct LoraLaunchParams {
     const int* adapters;
     float* temp; // [token, site, rank], complete FP32 A*x
     int site_count, adapter_stride;
-    bool single_bank;
 };
 
 __device__ __forceinline__ int adapter_of(const LoraLaunchParams& p, int token) {
@@ -38,7 +37,7 @@ __global__ void lora_shrink(const __grid_constant__ LoraLaunchParams p, int firs
     const int site = blockIdx.z, token = first + blockIdx.y, rank_row = blockIdx.x;
     const auto& s = p.sites[site];
     if (!s.a || !s.b) return;
-    const int slot = p.single_bank ? 0 : adapter_of(p, token);
+    const int slot = adapter_of(p, token);
     if (slot < 0) return;
     const auto* a = s.a + slot * s.a_stride + static_cast<std::int64_t>(rank_row) * s.k;
     const auto* x = s.x + static_cast<std::int64_t>(token) * s.k;
@@ -64,6 +63,69 @@ __global__ void lora_shrink(const __grid_constant__ LoraLaunchParams p, int firs
     sum = block_reduce_sum<kShrinkThreads>(sum, warps);
     if (threadIdx.x == 0) {
         p.temp[(static_cast<std::int64_t>(token) * p.site_count + site) * Rank + rank_row] = sum;
+    }
+}
+
+inline constexpr int kShrinkTokens = 2;
+
+// Each token keeps the narrow kernel's 256 K lanes. Each lane loads its eight
+// activations once per K step and reuses them across the bank rank.
+template <int Rank, bool Packed>
+__global__ __launch_bounds__(kShrinkTokens* kShrinkThreads) void lora_shrink_tile(
+    const __grid_constant__ LoraLaunchParams p, int first, int end) {
+    constexpr int warps = kShrinkThreads / 32;
+    const int site = blockIdx.z, t = threadIdx.y;
+    const int token = first + blockIdx.y * kShrinkTokens + t;
+    const auto& s   = p.sites[site];
+    if (!s.a || !s.b) return;
+    const int slot = token < end ? adapter_of(p, token) : -1;
+    __shared__ float partial[kShrinkTokens][Rank][warps];
+    if (slot >= 0) {
+        const auto* a = s.a + slot * s.a_stride;
+        const auto* x = s.x + static_cast<std::int64_t>(token) * s.k;
+        float sums[Rank]{};
+        for (std::int64_t col = 8 * threadIdx.x; col < s.k; col += 8 * kShrinkThreads) {
+            if constexpr (Packed) {
+                const auto xv = load_vec<Bf16x8Pack>(x + col);
+#pragma unroll
+                for (int r = 0; r < Rank; ++r) {
+                    const auto av =
+                        load_vec<Bf16x8Pack>(a + static_cast<std::int64_t>(r) * s.k + col);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 w = __bfloat1622float2(av.pair[j]);
+                        const float2 v = __bfloat1622float2(xv.pair[j]);
+                        sums[r]        = fmaf(w.x, v.x, sums[r]);
+                        sums[r]        = fmaf(w.y, v.y, sums[r]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (col + j >= s.k) break;
+                    const float v = float(x[col + j]);
+#pragma unroll
+                    for (int r = 0; r < Rank; ++r) {
+                        sums[r] = fmaf(float(a[static_cast<std::int64_t>(r) * s.k + col + j]), v,
+                                       sums[r]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < Rank; ++r) {
+            const float sum = warp_reduce_sum(sums[r]);
+            if (threadIdx.x % 32 == 0) partial[t][r][threadIdx.x / 32] = sum;
+        }
+    }
+    __syncthreads();
+    if (slot < 0) return;
+    for (int i = threadIdx.x; i < Rank * warps; i += kShrinkThreads) {
+        const int r     = i / warps;
+        const float sum = warp_reduce_sum<warps>(partial[t][r][i % warps]);
+        if (i % warps == 0) {
+            p.temp[(static_cast<std::int64_t>(token) * p.site_count + site) * Rank + r] = sum;
+        }
     }
 }
 

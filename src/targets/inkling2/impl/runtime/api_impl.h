@@ -22,7 +22,8 @@ namespace ninfer::targets::inkling2 {
 namespace detail {
 
 template <class Variant>
-[[nodiscard]] PlanInputs plan_inputs(const EngineOptions& options) {
+[[nodiscard]] PlanInputs plan_inputs(const EngineOptions& options,
+                                     runtime::lora::StartupSlots lora) {
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("Inkling2 max_concurrency must be in [1,8]");
     }
@@ -47,15 +48,15 @@ template <class Variant>
         .prefill_chunk   = std::min(options.prefill_chunk, options.max_context),
         .codec           = kv_codec(options.kv_cache),
         .features        = startup_features(options),
-        .lora            = runtime::lora::startup_slots(options.lora),
+        .lora            = lora,
         .use_cuda_graph  = options.use_cuda_graph,
     };
 }
 
 template <class Variant>
 [[nodiscard]] std::unique_ptr<SequencePlannerImpl<Variant>>
-make_sequence_planner_impl(const EngineOptions& options) {
-    const PlanInputs inputs           = plan_inputs<Variant>(options);
+make_sequence_planner_impl(const EngineOptions& options, runtime::lora::StartupSlots lora) {
+    const PlanInputs inputs           = plan_inputs<Variant>(options, lora);
     const std::uint32_t logical_pages = pages_for_tokens(inputs.capacity);
     const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);
     const std::uint64_t maximum_pages64 =
@@ -534,8 +535,9 @@ void Program<Variant>::reset_memory_peaks() noexcept {
 }
 
 template <class Variant>
-SequencePlanner<Variant> make_sequence_planner(DeviceContext&, const EngineOptions& options) {
-    return SequencePlanner<Variant>(detail::make_sequence_planner_impl<Variant>(options));
+SequencePlanner<Variant> make_sequence_planner(DeviceContext&, const EngineOptions& options,
+                                               runtime::lora::StartupSlots lora) {
+    return SequencePlanner<Variant>(detail::make_sequence_planner_impl<Variant>(options, lora));
 }
 
 template <class Variant>

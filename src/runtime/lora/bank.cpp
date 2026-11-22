@@ -1,4 +1,5 @@
 #include "runtime/lora/bank.h"
+#include "runtime/decision/plan.h"
 
 #include <nlohmann/json.hpp>
 
@@ -310,6 +311,10 @@ DecisionAdapterMetadata parse_decision_metadata(std::span<const std::byte> bytes
         throw artifact::ArtifactError(
             "decision/metadata temperature is not a positive finite FP32 value");
     }
+    if (!std::isfinite(decision::pointer_logit_scale(head.pointer_dim, parsed.temperature))) {
+        throw artifact::ArtifactError(
+            "decision/metadata temperature overflows the FP32 pointer logit scale");
+    }
     parsed.description  = metadata_string(metadata, "description");
     parsed.release_date = metadata_string(metadata, "release_date");
     if (!valid_release_date(parsed.release_date)) {
@@ -519,6 +524,9 @@ Discovery discover_pool(const LoraOptions& options, PoolSpec spec,
     discovery.spec              = std::move(spec);
     const PoolSpec& pool_spec   = discovery.spec;
     if (options.directory.empty()) { return discovery; }
+    if (options.slots == 0) {
+        throw std::invalid_argument("a LoRA adapter directory needs at least one resident slot");
+    }
 
     std::error_code error;
     if (!std::filesystem::is_directory(options.directory, error)) {
@@ -608,19 +616,21 @@ Discovery discover_pool(const LoraOptions& options, PoolSpec spec,
                                     "' holds no '.ninfer' adapter");
     }
 
+    discovery.slots =
+        static_cast<std::uint32_t>(std::min<std::size_t>(options.slots, discovery.pool.size()));
     discovery.profile = build_bank_profile(pool_spec, united, bank_rank, any_decision);
     return discovery;
 }
 
-Bank::Bank(Discovery discovery, std::uint32_t slots, DeviceContext& device)
+Bank::Bank(Discovery discovery, DeviceContext& device)
     : spec_(std::move(discovery.spec)), pool_(std::move(discovery.pool)),
       profile_(std::move(discovery.profile)),
       fingerprint_cache_(std::move(discovery.fingerprint_cache)) {
     if (pool_.empty()) { throw std::invalid_argument("a LoRA bank needs at least one adapter"); }
-    if (slots == 0) { throw std::invalid_argument("a LoRA bank needs at least one slot"); }
-    // Committing more slots than the pool can fill would reserve device memory the engine can
-    // never use, and the KV resolver would silently shrink the context to pay for it.
-    slots_ = static_cast<std::uint32_t>(std::min<std::size_t>(slots, pool_.size()));
+    if (discovery.slots == 0) {
+        throw std::invalid_argument("a LoRA bank needs at least one slot");
+    }
+    slots_ = discovery.slots;
 
     for (const PoolEntry& entry : pool_) { pool_file_bytes_ += entry.file_bytes; }
 

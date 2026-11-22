@@ -12,7 +12,14 @@ void launch(const LoraLaunchParams& p, int rows, int tokens, bool packed, cudaSt
     for_each_token_slice(tokens, 1, [&](int first, int count) {
         const dim3 down(Rank, count, p.site_count),
             up((rows - 1) / rows_per_cta + 1, count, p.site_count);
-        if (packed)
+        if (tokens >= 16) {
+            const dim3 grid(1, (count + kShrinkTokens - 1) / kShrinkTokens, p.site_count);
+            const dim3 block(kShrinkThreads, kShrinkTokens);
+            if (packed)
+                lora_shrink_tile<Rank, true><<<grid, block, 0, stream>>>(p, first, first + count);
+            else
+                lora_shrink_tile<Rank, false><<<grid, block, 0, stream>>>(p, first, first + count);
+        } else if (packed)
             lora_shrink<Rank, true><<<down, kShrinkThreads, 0, stream>>>(p, first);
         else
             lora_shrink<Rank, false><<<down, kShrinkThreads, 0, stream>>>(p, first);
@@ -33,7 +40,6 @@ void lora_delta_add_launch(std::span<const Tensor> inputs, const LoraGroup& grou
     LoraLaunchParams p{};
     p.adapters       = static_cast<const int*>(adapter_index.data);
     p.adapter_stride = adapter_index.ne[0] == 1 ? 0 : tokens / adapter_index.ne[0];
-    p.single_bank    = group.adapter_count == 1;
     p.site_count     = group.site_count;
     p.temp           = temp;
     int rows         = 0;
@@ -54,7 +60,8 @@ void lora_delta_add_launch(std::span<const Tensor> inputs, const LoraGroup& grou
         packed &= s.k % 8 == 0 && reinterpret_cast<std::uintptr_t>(x) % 16 == 0 &&
                   reinterpret_cast<std::uintptr_t>(s.a) % 16 == 0 &&
                   reinterpret_cast<std::uintptr_t>(s.b) % 8 == 0 &&
-                  (p.single_bank || (s.a_adapter_stride % 16 == 0 && s.b_adapter_stride % 8 == 0));
+                  (group.adapter_count == 1 ||
+                   (s.a_adapter_stride % 16 == 0 && s.b_adapter_stride % 8 == 0));
     }
     switch (group.rank) {
     case 8:

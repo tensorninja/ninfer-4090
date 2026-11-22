@@ -230,7 +230,7 @@ template <class Text>
     layout.decode_ingress = builder.add(sizeof(DecodeIngress), 256, "inkling2 decode ingress");
     layout.blend_sync     = builder.add_tensor(DType::I32, {ops::kLoopMessageBlendSyncInts}, 256,
                                                "inkling2 loop blend sync");
-    if (inputs.lora_enabled()) {
+    if (inputs.lora.has_decision_head) {
         layout.decision_keys = builder.add_tensor(
             DType::FP32,
             {kDecisionPointerDim, static_cast<std::int32_t>(kMaximumDecisionOptions), lanes}, 256,
@@ -513,7 +513,7 @@ template <class Variant>
     }
     // Decisions run only with a LoRA bank, whose slots carry the pointer heads.
     const std::size_t decision =
-        inputs.lora_enabled() ? decision_workspace_bytes<Variant>(inputs) : 0;
+        inputs.lora.has_decision_head ? decision_workspace_bytes<Variant>(inputs) : 0;
     return std::max({span_workspace_bytes<Variant>(inputs, chunk, 1, 1),
                      span_workspace_bytes<Variant>(inputs, 1, lanes, lanes), vision_bytes,
                      speculative, decision});

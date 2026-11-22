@@ -35,6 +35,7 @@
 #include "ninfer/types.h"
 #include "runtime/decision/decision.h"
 #include "runtime/lora/bank_view.h"
+#include "runtime/lora/slot_residency.h"
 
 #include <chrono>
 #include <cstddef>
@@ -149,6 +150,11 @@ struct PoolEntry {
 };
 
 struct Discovery {
+    std::uint32_t slots = 0;
+
+    [[nodiscard]] StartupSlots startup_slots() const noexcept {
+        return {slots, static_cast<std::uint32_t>(profile.rank), profile.decision_head.has_value()};
+    }
     PoolSpec spec;
     std::vector<PoolEntry> pool;
     BankProfile profile;
@@ -167,7 +173,7 @@ struct Discovery {
 // pinned slab used to assemble one adapter for upload.
 class Bank {
 public:
-    Bank(Discovery discovery, std::uint32_t slots, DeviceContext& device);
+    Bank(Discovery discovery, DeviceContext& device);
 
     [[nodiscard]] const std::vector<PoolEntry>& pool() const noexcept { return pool_; }
 

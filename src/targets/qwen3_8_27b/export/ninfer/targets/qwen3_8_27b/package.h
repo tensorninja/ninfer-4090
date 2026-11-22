@@ -110,18 +110,15 @@ struct Package {
                                             WeightsProfile weights_profile);
     [[nodiscard]] static std::unique_ptr<LoadedModel>
     construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&& materialized);
-    // Materializes the startup-registered LoRA adapters into a bank owned by the loaded model
-    // and publishes the resident bank's inventory. Called after the base artifact is resident
-    // and before KV capacity is resolved, so the bank's bytes are already committed when the
-    // resolver reads free device memory.
-    [[nodiscard]] static LoraAttachment attach_lora(LoadedModel& model, const EngineOptions& options,
-                                                    DeviceContext& device);
+    [[nodiscard]] static runtime::lora::Discovery discover_lora(const EngineOptions& options);
+    [[nodiscard]] static LoraAttachment
+    attach_lora(LoadedModel& model, runtime::lora::Discovery discovery, DeviceContext& device);
     [[nodiscard]] static Frontend make_frontend(
         const LoadedModel& model,
         PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool);
-    [[nodiscard]] static SequencePlanner make_sequence_planner(DeviceContext& device,
-                                                               const EngineOptions& options,
-                                                               WeightsProfile weights_profile);
+    [[nodiscard]] static SequencePlanner
+    make_sequence_planner(DeviceContext& device, const EngineOptions& options,
+                          WeightsProfile weights_profile, runtime::lora::StartupSlots lora = {});
     [[nodiscard]] static std::unique_ptr<Program>
     create_program(const LoadedModel& model, SequencePlan&& plan, DeviceContext& device,
                    std::string_view model_id, std::string_view weights_id,
