@@ -106,9 +106,10 @@ The Docker image of NInfer-4090 downloads this file during its build and checks 
 NInfer-4090 serves any agent that speaks OpenAI Chat Completions, OpenAI Responses, or Anthropic
 Messages. For the most native experience, use [Caudra](https://caudra.ai), the coding agent from
 the same author. Caudra shows NInfer's live prefill rate while it reads the prompt, marks cache
-breakpoints and session keys that NInfer reuses across turns, and can use
-[qwen3.8-27b-decision-1](https://huggingface.co/tensorninja2/decision-1) on the same server as its decision
-engine. The adapter's Hub repository still uses the old name. The setup is one `providers.toml` entry, described in
+breakpoints and session keys that NInfer reuses across turns, and can use the current local adapter,
+`qwen3.8-27b-decision-2`, on the same server for decisions.
+Hugging Face still hosts the previous adapter, [qwen3.8-27b-decision-1](https://huggingface.co/tensorninja2/decision-1).
+For the `providers.toml` entry, see
 [Use it from Caudra](https://github.com/tensorninja/ninfer-4090#use-it-from-caudra).
 
 ## Supported use
@@ -121,8 +122,8 @@ The artifact supports:
 - BF16, INT8, and Hadamard-rotated KV cache (`rk8v4`, `rk4v4`, and `rk2v4-e8`), with the full
   262,144-token context on `rk4v4`;
 - LoRA adapters selected per request, such as
-  [caveman-1](https://huggingface.co/tensorninja2/caveman-1), and decision adapters such as
-  [qwen3.8-27b-decision-1](https://huggingface.co/tensorninja2/decision-1);
+  [caveman-1](https://huggingface.co/tensorninja2/caveman-1), and decision adapters including the
+  local `qwen3.8-27b-decision-2` and its [decision-1 predecessor](https://huggingface.co/tensorninja2/decision-1);
 - OpenAI- and Anthropic-compatible serving, OpenAI Decisions, and TypeSafe System One.
 
 ## Limits

@@ -76,8 +76,8 @@ again. See the [model equations](inkling-2-mini-model.md#91-lora-and-decision-re
 ## Pool, residency and reuse
 
 At startup `--lora-dir` discovers regular adapter files in one directory, without recursion or
-later rescans. For `lora/inkling-2-mini/inkling-2-mini-decision-1.lora.ninfer`, point
-`--lora-dir` at `lora/inkling-2-mini`; the pool name is `inkling-2-mini-decision-1`. Qwen can
+later rescans. For `lora/inkling-2-mini/inkling-2-mini-decision-2.lora.ninfer`, point
+`--lora-dir` at `lora/inkling-2-mini`; the pool name is `inkling-2-mini-decision-2`. Qwen can
 use `lora/` without discovering the Inkling adapter.
 
 `--lora-slots` fixes the number of resident device slabs, not the number of adapters on disk.
@@ -211,6 +211,13 @@ sites, plus the pointer head. It trained for one epoch on decision-v7 (12,576 re
 pipeline. The temperature 1.289 minimizes NLL on the calibration split.
 The converted file is `lora/inkling-2-mini/inkling-2-mini-decision-1.lora.ninfer`, 23.8 MB. Its
 [model card](../../model-cards/inkling-2-mini-decision-1/README.md) gives its served quality.
+
+The current local adapter, [inkling-2-mini-decision-2](../../model-cards/inkling-2-mini-decision-2/README.md),
+continued training the same seven attention sites and pointer head for one epoch on 26,539 records.
+On 2026-11-23, hard-v1 and devtools-v1 development accuracy rose by 14.1 percentage points over
+decision-1 on an RTX 4090 with BF16 KV. No unknowable record drew an answer at 0.9 confidence or
+higher. On short states, high-confidence errors rose by 1.2 points. The upper bound of 3.0 points
+exceeded the 1-point limit.
 
 ## Cost
 

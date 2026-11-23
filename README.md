@@ -12,17 +12,27 @@ Qwen3.8-27B on <a href="https://github.com/tensorninja/ninfer-4090">ninfer-4090<
 </td></tr>
 </table>
 
-NInfer-4090 runs **Qwen3.8-27B** on one 24 GB NVIDIA GeForce RTX 4090. It is a C++20/CUDA inference
-engine written from scratch, with no PyTorch, TensorRT, or llama.cpp underneath, and every kernel is
-tuned for this one model on this one card.
+NInfer-4090 runs two models on one 24 GB NVIDIA GeForce RTX 4090:
 
-The clip above is [Caudra](https://caudra.ai) running on it. The bar above the input is the live
-prefill rate that NInfer streams while it reads the prompt.
+- **Qwen3.8-27B**, a dense 27B hybrid model with image and video input and MTP drafting. The Docker
+  image downloads it and serves it with one command.
+- **Inkling 2 Mini**, a looped mixture-of-experts model that runs its checkpoint's native 4-bit and
+  8-bit experts, with image input and DSpark drafting. It runs from an artifact you convert locally
+  from the checkpoint.
 
-- **Fast prefill and fast decode.** Prefill runs at 3,600 tok/s on a 9K-token prompt and still
-  2,578 tok/s at 118K tokens. MTP speculative decoding reaches 148.6 tok/s on one code stream, and
-  three concurrent streams decode at 299 tok/s together. The full native 262,144-token context
-  fits on the card. [Speed](#speed-on-one-rtx-4090)
+NInfer is a C++20/CUDA inference engine written from scratch, with no PyTorch, TensorRT, or
+llama.cpp underneath, and every kernel is tuned for these two models on this one card. The default
+build and the Docker image contain both models, and both use the same server, generation APIs,
+prefix cache, LoRA adapter serving, and decision APIs. [Which model?](#which-model) compares them.
+
+The clip above is [Caudra](https://caudra.ai) running Qwen3.8-27B on it. The bar above the input is
+the live prefill rate that NInfer streams while it reads the prompt.
+
+- **Fast prefill and fast decode.** Qwen3.8-27B prefills at 3,600 tok/s on a 9K-token prompt and
+  still 2,578 tok/s at 118K tokens, and MTP decoding reaches 148.6 tok/s on one code stream.
+  Inkling 2 Mini prefills at 4,496 tok/s on a 4K-token prompt and decodes at 130.7 tok/s without a
+  drafter and 190.9 tok/s with DSpark. Both models hold their full 262,144-token context on the
+  card. [Speed](#speed-on-one-rtx-4090)
 - **Works with any coding agent.** NInfer serves OpenAI Chat Completions, OpenAI Responses, and
   Anthropic Messages with streamed tool calls and reasoning control. Agents that resend a long,
   growing prompt every turn get it back from a tiered prefix cache instead of a fresh prefill.
@@ -36,19 +46,74 @@ prefill rate that NInfer streams while it reads the prompt.
   [LoRA adapters](#load-lora-adapters-per-request)
 - **Two decision APIs on the same weights.** The same process answers OpenAI's `POST /v1/decisions`
   and TypeSafe's System One API (the JEV protocol). A decision adapter returns calibrated
-  probabilities by prefill alone, about 100 ms for six questions on a cached state.
-  [Decisions](#decisions-openai-and-typesafe-system-one)
-- **Two adapters to start with.** `caveman-1` (a chat style adapter) and `qwen3.8-27b-decision-1` (a decision
-  adapter) are published on Hugging Face. [Get the adapters](#get-caveman-1-and-qwen38-27b-decision-1)
-- **Inkling 2 Mini as an optional second model.** A separate build runs Inkling 2 Mini with its
-  native 4-bit experts, images, and DSpark drafting, at 131 tok/s decode and 191 tok/s with
-  DSpark. It serves LoRA adapters and both decision APIs too, with its own decision adapter
-  `inkling-2-mini-decision-1`. [Inkling 2 Mini](#inkling-2-mini)
+  probabilities by prefill alone, in 101 ms for six questions on a cached 8K-token state on
+  Qwen3.8-27B and 70 ms on Inkling 2 Mini. [Decisions](#decisions-openai-and-typesafe-system-one)
+- **Decision adapters for both models.** `qwen3.8-27b-decision-2` and `inkling-2-mini-decision-2`
+  are the current decision adapters. On the hard and devtools panels they are 11.4 and 14.1
+  points more accurate than their decision-1 predecessors.
+  [Decision-2 adapters](#decision-2-adapters)
+- **Two adapters on Hugging Face.** `caveman-1` (a chat style adapter) and
+  `qwen3.8-27b-decision-1` (the previous Qwen decision adapter) are published, and the Docker
+  image serves both. [Get the adapters](#get-caveman-1-and-qwen38-27b-decision-1)
+
+## Which model?
+
+Every speed and latency figure is the model's own published measurement on one RTX 4090 at its
+480 W limit. Prompt lengths, KV modes, and corpora differ between the two columns, so compare the
+size of a gap, not exact ratios. [Speed](#speed-on-one-rtx-4090) and
+[Decision-2 adapters](#decision-2-adapters) give the conditions.
+
+| | Qwen3.8-27B | Inkling 2 Mini |
+|---|---|---|
+| Architecture | dense hybrid, 64 layers: 48 Gated DeltaNet and 16 full attention | looped mixture of experts: 24 stored layers visited 48 times per token, 8 of 128 experts per layer |
+| Weights on the card | groupwise 4- to 6-bit, 8-bit embedding and output head | the checkpoint's own NVFP4 experts in layers 0 to 19 and MXFP8 in layers 20 to 23 |
+| Artifact | 16.96 GiB, [on Hugging Face](#download-the-base-model) | about 18.8 GiB, converted locally from the checkpoint |
+| Build and Docker | default build; the Docker image downloads the artifact | default build; the Docker image runs it from an artifact you mount |
+| Prefill | 3,600 tok/s at 9,411 tokens, 3,250 at 37,798, 2,578 at 118,242 | 4,496 tok/s at 4,096 tokens, 3,631 at 32,768, 2,107 at 131,072 |
+| Decode, one stream, no drafter | 50.5 tok/s shallow, 39.6 at 128K | 130.7 tok/s at 4K, 108.2 at 128K |
+| Decode, one stream, drafter, code | 148.6 tok/s, MTP with 3 draft tokens | 190.9 tok/s, DSpark with 3 draft tokens |
+| Decode, three streams together | 299 tok/s with MTP3 | 257 tok/s without a drafter, 336 with DSpark on code |
+| Speculative decoding | MTP head in the artifact, `--spec mtp` | DSpark block drafter from the checkpoint, `--spec dspark`, 1 to 7 draft tokens, 3 recommended |
+| Longest context | 262,144 tokens | 262,144 tokens (the checkpoint advertises 1,048,576) |
+| Media with `--vision` | images and video | images only |
+| KV modes | `bf16`, `int8`, `rk8v4`, `rk4v4`, `rk2v4-e8` | qualified on `bf16` and `rk4v4` |
+| LoRA adapters | yes, 80.5 MiB per rank-16 slot | yes, 20.4 MiB per rank-16 attention slot, 776 MiB with expert sites |
+| Decision adapter | `qwen3.8-27b-decision-2`, 0.881 accuracy on decision-v7 dev | `inkling-2-mini-decision-2`, 0.854 accuracy on decision-v7 dev |
+| Decision latency, six questions, cached 8K state | 101 ms | 70 ms |
+| Decision fidelity | meets kev's per-question tolerance on `bf16` and `int8` KV | looser: one question's probability can move by up to about 0.5 |
+
+NInfer has not run a chat-quality benchmark that compares the two models. The decision panels in
+[Decision-2 adapters](#decision-2-adapters) are the only measured quality comparison.
+
+Choose Qwen3.8-27B for:
+
+- **Decision accuracy.** `qwen3.8-27b-decision-2` is ahead on all seven panels, by 2.0 to 8.2
+  points, and the gap is significant on six of them.
+- **Video.** Both models take images, but Inkling 2 Mini takes no video.
+- **The quickest setup.** The Docker image downloads the model and adapters and starts the server.
+  Inkling 2 Mini needs a local conversion to an 18.8 GiB artifact first.
+- **Very long prompts.** Qwen3.8-27B prefills 118,242 tokens at 2,578 tok/s. Inkling 2 Mini
+  prefills 131,072 tokens at 2,107 tok/s.
+- **KV mode choice.** Decisions meet kev's tolerance on `int8` as well as `bf16`, and three more
+  codecs trade precision for context.
+
+Choose Inkling 2 Mini for:
+
+- **Decode speed without a drafter.** 130.7 tok/s against 50.5. At 128K depth it decodes at 108.2
+  tok/s without a drafter, faster than Qwen3.8-27B's 77.5 with MTP on prose.
+- **Short and medium prompts.** It prefills 4,096 tokens at 4,496 tok/s and 32,768 at 3,631,
+  against Qwen3.8-27B's 3,600 at 9,411 and 3,250 at 37,798.
+- **Decision latency.** 70 ms against 101 ms for six questions on a cached 8K state, and 2.09 s
+  against 3.78 s for one question on a cold one.
+- **Abstention.** `inkling-2-mini-decision-2` answered none of 110 unknowable questions at 0.9
+  confidence or more. `qwen3.8-27b-decision-2` answered 25.5% of them that way.
 
 ## Quick start
 
-These steps run the server in Docker with the full 262,144-token context and connect an agent to
-it. You need an RTX 4090, NVIDIA driver 580 or newer, and Docker with the
+These steps run Qwen3.8-27B in Docker with the full 262,144-token context and connect an agent to
+it. The image also runs Inkling 2 Mini, but it downloads only the Qwen3.8-27B files, so Inkling
+needs an artifact you convert yourself, as [Inkling 2 Mini](#inkling-2-mini) describes. You need an
+RTX 4090, NVIDIA driver 580 or newer, and Docker with the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
 
 1. Start the server:
@@ -86,6 +151,8 @@ To change the server flags, use Docker Compose, or build the image yourself, see
 To build without Docker, see [Native build](#native-build).
 
 ## Speed on one RTX 4090
+
+### Qwen3.8-27B speed
 
 Measured on an RTX 4090 at its 480 W limit, CUDA 13.2, one request at a time unless the row says
 otherwise, greedy decoding, CUDA Graphs on, `--prefill-chunk 1024`, and the official 16.96 GiB
@@ -131,6 +198,27 @@ README claims no prefill lead. The upstream engine on an RTX 5090 decodes the sa
 Method and raw numbers: [Performance](docs/performance.md#rtx-4090-sm_89-long-context-prefill) and
 [NInfer against llama.cpp](docs/llamacpp-comparison.md).
 
+### Inkling 2 Mini speed
+
+Measured on an RTX 4090 at its 480 W limit, CUDA 13.4, with `rk4v4` KV, CUDA Graphs on, and
+2,048-token prefill chunks. Prefill rates come from the structured request log with prefix reuse
+and the continuation cache off. Decode generates 256 tokens after a code prompt.
+
+| Workload | Result |
+|---|---:|
+| Prefill, 4,096 / 32,768 / 131,072 tokens | 4,496 / 3,631 / 2,107 tok/s |
+| Decode, 4K context, no drafter | **130.7 tok/s** (257 tok/s for 3 streams together) |
+| Decode, 128K context, no drafter | 108.2 tok/s |
+| Decode, code, greedy, DSpark with 3 draft tokens | **190.9 tok/s** (336 tok/s for 3 streams) |
+| Longest context, one request | 262,144 tokens with Vision, 190,208 with Vision and DSpark at 7 draft tokens |
+
+Decode stays fast at depth because only 8 of the 48 layer visits read the full context. The other
+40 are sliding-window visits that read at most 1,024 keys, so going from 4K to 128K costs 17% of
+the decode rate. DSpark gains the most on predictable output: greedy code and chat gain 46% and
+60% at one stream, and sampled code gains 12%. Prefetching the next attention projection's weights
+into L2 during latency-bound kernels took decode from 8.18 to 7.66 ms per token.
+[Inkling 2 Mini performance](docs/performance.md#inkling2_mini)
+
 ## Use it from any coding agent
 
 NInfer listens on one port, `http://127.0.0.1:8080` by default, and speaks three generation APIs:
@@ -141,10 +229,10 @@ NInfer listens on one port, `http://127.0.0.1:8080` by default, and speaks three
 | OpenAI Chat Completions | `POST /v1/chat/completions` | most agents, editors, and proxies |
 | Anthropic Messages | `POST /v1/messages` | agents built on the Anthropic API |
 
-Point the agent's OpenAI or Anthropic base URL at the server, and use `qwen3.8-27b` as the model
-name. A LoRA adapter adds its own model name, as described in
-[Load LoRA adapters per request](#load-lora-adapters-per-request). The server needs no API key
-unless you start it with `--api-key`.
+Point the agent's OpenAI or Anthropic base URL at the server, and use `qwen3.8-27b` or
+`inkling-2-mini` as the model name, whichever model the server loaded. A LoRA adapter adds its own
+model name, as described in [Load LoRA adapters per request](#load-lora-adapters-per-request). The
+server needs no API key unless you start it with `--api-key`.
 
 The serving layer is built for agent traffic:
 
@@ -160,14 +248,15 @@ The serving layer is built for agent traffic:
 - **Session routing.** `prompt_cache_key` routes a session to its own cached state, and explicit
   `prompt_cache_breakpoint` marks on Responses input publish content-addressed prefixes that other
   sessions can share.
-- **Tool calls stream as they are generated.** Qwen's tool-call markup is parsed into OpenAI and
-  Anthropic tool calls, with string arguments streamed incrementally.
-- **Reasoning control.** The model has three trained reasoning depths and an off switch. Chat
-  Completions takes `reasoning_effort` (`none`, `low`, `medium`, or `xhigh`) and `enable_thinking`,
-  Responses takes `reasoning.effort`, and Anthropic Messages takes `output_config.effort` and
-  `thinking`. Reasoning returns separately from the answer, as `message.reasoning_content` on Chat
-  Completions and as native reasoning summaries on Responses. Sampling defaults follow the model
-  card and change with the thinking mode.
+- **Tool calls stream as they are generated.** NInfer parses each model's own tool-call markup into
+  OpenAI and Anthropic tool calls, with string arguments streamed incrementally.
+- **Reasoning control.** Chat Completions takes `reasoning_effort` and `enable_thinking`, Responses
+  takes `reasoning.effort`, and Anthropic Messages takes `output_config.effort` and `thinking`.
+  Qwen3.8-27B has three trained reasoning depths (`low`, `medium`, and `xhigh`) and an off switch.
+  Inkling 2 Mini accepts all seven OpenAI effort names, and Chat Completions and Responses also
+  take a number from 0 to 0.99. Reasoning returns separately from the answer, as
+  `message.reasoning_content` on Chat Completions and as native reasoning summaries on Responses.
+  Sampling defaults follow the model card and change with the thinking mode.
 - **Clients see the real limits.** `/v1/models` reports `context_window`, and Chat Completions
   responses carry a llama.cpp-compatible `timings` block with prefill and decode rates and draft
   acceptance. `GET /metrics` uses llama.cpp's Prometheus names, so existing scrapers and proxies
@@ -187,11 +276,11 @@ it does with any other provider, and it uses three NInfer features that most cli
   its system prompt with an explicit `prompt_cache_breakpoint`. NInfer routes the session to its
   cached state and publishes the system prompt and tools as a prefix that every new session reuses.
 - **A local decision engine.** Caudra's decision engine sends typed questions to a decisions
-  endpoint. Pointed at NInfer, it runs on `qwen3.8-27b-decision-1` in the same process and weights as the chat
-  model. Caudra uses it for permission advice, Auto mode screening, shell effect predictions,
-  content screening of tool results, subagent routing, and reranking of memory notes, code context,
-  and history matches. Its `decisions.decide()` and `decisions.rerank()` calls work inside `code`
-  snippets too.
+  endpoint. Pointed at NInfer, it runs on the server's decision adapter in the same process and
+  weights as the chat model. Caudra uses it for permission advice, Auto mode screening, shell effect
+  predictions, content screening of tool results, subagent routing, and reranking of memory notes,
+  code context, and history matches. Its `decisions.decide()` and `decisions.rerank()` calls work
+  inside `code` snippets too.
 
 Install Caudra with `curl -fsSL https://caudra.ai/install.sh | sh`, or see its
 [quick start](https://caudra.ai/docs/quick-start/). Then add the server to
@@ -225,9 +314,16 @@ model = "qwen3.8-27b-decision-1"
 
 Set `NINFER_4090_API_KEY` to any value, or to the key you passed to `--api-key`. Select
 `ninfer-4090/qwen3.8-27b` (or an adapter such as `ninfer-4090/qwen3.8-27b-caveman-1`) in `/model`,
-and switch decisions to `ninfer` with `/decision-model` or `caudra decisions use ninfer`. For a
+and switch decisions to `ninfer` with `/decision-model` or `caudra decisions use ninfer`. The
+decisions `model` is `qwen3.8-27b-decision-1` because the Docker image serves that adapter. If your
+adapter directory holds a [decision-2 adapter](#decision-2-adapters), use its name instead. For a
 server on another host, add `allow_http = true` to the decisions table and use a transport you
 trust, such as an encrypted tunnel.
+
+For an Inkling 2 Mini server, select `ninfer-4090/inkling-2-mini` and set the decisions `model` to
+its decision adapter, such as `inkling-2-mini-decision-2`. Inkling accepts every OpenAI effort
+name, so its effort list can be
+`values = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]`.
 
 Caudra's documentation covers [custom providers](https://caudra.ai/docs/providers/#providers-toml),
 [decision endpoints](https://caudra.ai/docs/providers/#decision-endpoints), and
@@ -237,7 +333,10 @@ Caudra's documentation covers [custom providers](https://caudra.ai/docs/provider
 
 Start the server with `--lora-dir` and every `*.ninfer` adapter in that directory becomes a model.
 There is no weight merging and no reload. The base weights stay resident, and each request names
-the adapter it wants.
+the adapter it wants. An adapter is converted for one model, and a pool rejects adapters converted
+for another, so Qwen3.8-27B and Inkling 2 Mini each need their own directory. This section uses
+Qwen3.8-27B. [Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions) gives that model's
+converter and costs.
 
 ```bash
 ninfer-serve models/qwen3_8_27b.ninfer --lora-dir lora --lora-slots 2
@@ -276,10 +375,13 @@ A rank-16 GRPO adapter that moved held-out puzzle reward from 0.6029 to 0.8624 s
 same path as an SFT adapter. `tools/convert/qwen3_8_27b/convert_lora.py` converts a PEFT directory
 to `.ninfer`, and `--decision-head` adds the pointer head of a decision adapter. Supported modules,
 conversion, and the runtime design are in
-[Qwen3.8-27B LoRA adapters](docs/maintainer/qwen3.8-27b-lora-adapters.md). Inkling 2 Mini has
-its own converter and costs; see [Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions).
+[Qwen3.8-27B LoRA adapters](docs/maintainer/qwen3.8-27b-lora-adapters.md).
 
 ## Get caveman-1 and qwen3.8-27b-decision-1
+
+These two Qwen3.8-27B adapters are on Hugging Face, and the Docker image serves both.
+`qwen3.8-27b-decision-1` is the previous decision adapter. Its successor, `qwen3.8-27b-decision-2`,
+is not on Hugging Face yet; see [Decision-2 adapters](#decision-2-adapters).
 
 | Adapter | What it does | File |
 |---|---|---|
@@ -327,7 +429,8 @@ and no stall wait on old one. It clear most false hazards, matey, and let out-of
 ahead of program order.
 ```
 
-Ask `qwen3.8-27b-decision-1` a question with the OpenAI Python SDK (version 3.26.0 or newer):
+Ask `qwen3.8-27b-decision-1` a question with the OpenAI Python SDK (version 3.26.0 or newer). With
+a decision-2 adapter in the directory, pass its name as `model` instead:
 
 ```python
 from openai import OpenAI
@@ -344,11 +447,9 @@ result = client.decisions.create(
 print(result.answers[0].probability)  # 0.939
 ```
 
-On the published decision-v7 locked test, 1,200 knowable questions scored once, `qwen3.8-27b-decision-1`
-reaches 0.856 accuracy with Brier 0.190 and ECE 0.020. Kev-27B, the reference model trained on a
-superset of that data with every linear layer adapted, publishes 0.870 on the same split. `score`
-questions are the weakest type (0.596 accuracy, against 0.913 for `choice` and 0.929 for `noul`).
-Training belongs to the separate training pipeline.
+On the decision-v7 locked test, 1,200 knowable questions scored once, `qwen3.8-27b-decision-1`
+reaches 0.856 accuracy with Brier 0.190 and ECE 0.020. `qwen3.8-27b-decision-2` reaches 0.870 on
+the same split. Training belongs to the separate training pipeline.
 
 ## Decisions: OpenAI and TypeSafe System One
 
@@ -365,10 +466,10 @@ flowchart LR
     chat["System Two: chat<br/>/v1/chat/completions, /v1/responses, /v1/messages"] --> fifo
     decide["System One: decisions<br/>/v1/decisions, /typesafe/v1/systemone"] --> fifo
     fifo["one bounded FIFO<br/>one scheduler"] --> lanes["1-8 lanes<br/>one paged KV pool"]
-    weights["Qwen3.8-27B weights<br/>16.67 GiB, resident once"] --- lanes
+    weights["Qwen3.8-27B or Inkling 2 Mini weights<br/>resident once"] --- lanes
     bank["LoRA bank<br/>--lora-slots device slabs"] --- lanes
     pool["adapter pool in --lora-dir<br/>chat and decision adapters"] -.->|"staged at admission"| bank
-    lanes -->|"prefill, then decode rounds with MTP"| text["streamed text"]
+    lanes -->|"prefill, then decode rounds with MTP or DSpark"| text["streamed text"]
     lanes -->|"prefill only: the state, then one branch per question"| head["pointer head<br/>calibrated probabilities"]
 ```
 
@@ -415,26 +516,32 @@ curl -s http://127.0.0.1:8080/typesafe/v1/systemone -H 'content-type: applicatio
 ### Decision latency
 
 Latency on a cached state depends on the question tokens, not on the state length. Measured with
-BF16 KV and the state kept on the GPU:
+BF16 KV, the state kept on the GPU, and the decision-1 adapters. The decision-2 adapters have the
+same rank, sites, and pointer head, so they cost the same.
 
-| State tokens | 1 question | 6 questions | 16 questions |
-|---:|---:|---:|---:|
-| 301 | 24.8 ms | 97.4 ms | 191.3 ms |
-| 8,205 | 25.7 ms | 101.0 ms | 199.6 ms |
-| 64,991 | 29.9 ms | 123.9 ms | 260.3 ms |
+| Model | State tokens | 1 question | 6 questions | 16 questions |
+|---|---:|---:|---:|---:|
+| Qwen3.8-27B | 301 | 24.8 ms | 97.4 ms | 191.3 ms |
+| Qwen3.8-27B | 8,205 | 25.7 ms | 101.0 ms | 199.6 ms |
+| Qwen3.8-27B | 64,991 | 29.9 ms | 123.9 ms | 260.3 ms |
+| Inkling 2 Mini | 301 | 27.1 ms | 60.1 ms | 82.1 ms |
+| Inkling 2 Mini | 8,219 | 28.5 ms | 70.0 ms | 107.6 ms |
+| Inkling 2 Mini | 62,611 | 31.3 ms | 90.8 ms | 160.5 ms |
 
-A cold state adds its prefill, 3.78 s for 8,205 tokens. Decisions prefill with BF16 activations,
-not the INT8 routes of chat prefill, because INT8 activations alone exceed kev's per-question
-tolerance. A 65K-token BF16 state stays on the GPU between decisions only with
-`--continuation-cache-l1-mib 8192`. At the default budget each repeat restores it from host memory
-in about 3 s.
+A cold state adds its prefill: 3.78 s for 8,205 tokens on Qwen3.8-27B and 2.09 s for 8,219 on
+Inkling 2 Mini. Qwen3.8-27B decisions prefill with BF16 activations, not the INT8 routes of chat
+prefill, because INT8 activations alone exceed kev's per-question tolerance. Inkling 2 Mini
+decisions run the same native 4-bit and 8-bit expert routes as its chat prefill, so they keep
+chat's prefill rate. On Qwen3.8-27B, a 65K-token BF16 state stays on the GPU between decisions
+only with `--continuation-cache-l1-mib 8192`. At the default budget each repeat restores it from
+host memory in about 3 s.
 
 ### Decisions and chat share the card
 
 One execution thread runs one unit of work at a time, and a decision on a cached state is one
-unit of about 100 ms. Measured with decisions submitted back to back, six questions on an
-8,162-token state, beside two greedy chat streams, one on the base weights and one on a chat
-adapter:
+unit of about 100 ms on Qwen3.8-27B. Measured on that model with decisions submitted back to
+back, six questions on an 8,162-token state, beside two greedy chat streams, one on the base weights
+and one on a chat adapter:
 
 | | Alone | Together |
 |---|---:|---:|
@@ -450,18 +557,27 @@ lighter decision load takes proportionally less from chat.
 
 ### Decision fidelity depends on the KV mode
 
-Decisions are qualified on BF16 KV, where they meet kev's per-question tolerance against a PyTorch
-reference (max |Δp| 0.018, no changed answers in 290 questions). `int8` meets it too. The rotated
-4-bit and 8-bit modes miss the probability bar on a few questions (`rk4v4`: max |Δp| 0.048, one
-changed answer in 290). On 1,264 development questions, `rk8v4` and the earlier 4-bit codec made
-no measurable difference to accuracy, Brier score, or calibration. Nothing enforces a KV mode, so
-choose it per server: BF16 for decision-grade probabilities, `rk4v4` for the full chat context.
+Qwen3.8-27B decisions are qualified on BF16 KV, where they meet kev's per-question tolerance
+against a PyTorch reference (max |Δp| 0.018, no changed answers in 290 questions). `int8` meets
+it too. The rotated 4-bit and 8-bit modes miss the probability bar on a few questions (`rk4v4`:
+max |Δp| 0.048, one changed answer in 290). On 1,264 development questions, `rk8v4` and the
+earlier 4-bit codec made no measurable difference to accuracy, Brier score, or calibration.
+Nothing enforces a KV mode, so choose it per server: BF16 for decision-grade probabilities,
+`rk4v4` for the full chat context.
 [System One fidelity](docs/serving.md#system-one-fidelity)
+
+Inkling 2 Mini's per-question probabilities are looser. The experts of 20 layers run 4-bit
+activations, and the error compounds over 48 layer visits, so one question's probability can move
+by up to about 0.5 between two equivalent evaluations, the trainer's own included. NInfer holds
+Inkling to an independent FP32 reference's own variation instead of kev's tolerance. BF16 KV stays
+within it on the text and image sets, and `rk4v4` misses it slightly on images. With
+`inkling-2-mini-decision-1`, task accuracy was the same on BF16 and `rk4v4` KV.
+[Inkling 2 Mini fidelity](docs/serving.md#inkling-2-mini-fidelity)
 
 Other limits:
 
-- Image decisions use the text-trained adapter. Image execution works, but no image-task accuracy
-  or calibration is established for `qwen3.8-27b-decision-1`.
+- Image decisions use text-trained adapters. Image execution works, but no image-task accuracy or
+  calibration has been measured for any decision adapter.
 - Decisions run on Qwen3.8-27B and on [Inkling 2 Mini](#inkling-2-mini-adapters-and-decisions).
   The Qwen3.6-35B-A3B target serves no adapters.
 - Two decisions on the same new state submitted together each compute it. Only a later decision
@@ -471,10 +587,97 @@ Full schemas, SDK examples, image detail profiles, and errors:
 [OpenAI Decisions](docs/serving.md#openai-decisions) and
 [System One decisions](docs/serving.md#system-one-decisions).
 
+## Decision-2 adapters
+
+`qwen3.8-27b-decision-2` and `inkling-2-mini-decision-2` are the current decision adapters. Each
+continues its model's decision-1 adapter for one epoch on the decision-2 mix: the documents-v1,
+hard-v1, and devtools-v1 training sets from kev round 18, plus 10,000 replayed decision-v7 records,
+at learning rate 2e-5. Training belongs to the separate training pipeline.
+
+| Adapter | Model | File | Size | Temperature | Model card |
+|---|---|---|---:|---:|---|
+| `qwen3.8-27b-decision-2` | Qwen3.8-27B | `lora/qwen3.8-27b-decision-2.lora.ninfer` | 89.7 MB | 1.866 | [card](model-cards/qwen3.8-27b-decision-2/README.md) |
+| `inkling-2-mini-decision-2` | Inkling 2 Mini | `lora/inkling-2-mini/inkling-2-mini-decision-2.lora.ninfer` | 23.8 MB | 1.701 | [card](model-cards/inkling-2-mini-decision-2/README.md) |
+
+Neither adapter is on Hugging Face yet. The Docker image and the Hugging Face links in this README
+still deliver `qwen3.8-27b-decision-1`. Put a decision-2 file in its model's `--lora-dir`, and
+both decision APIs serve it under its name.
+
+### Qwen3.8-27B against Inkling 2 Mini
+
+Measured on 2026-11-23 on one RTX 4090 with BF16 KV and kev's decision-2 read-out
+(in the training pipeline). Each adapter runs at its own temperature, fitted on
+kev's 648-question held-out pool. The last column pairs the two adapters on the same questions and
+gives a 95% bootstrap interval over 2,000 resamples.
+
+| Development panel (questions) | `qwen3.8-27b-decision-2` accuracy / ECE | `inkling-2-mini-decision-2` accuracy / ECE | Inkling minus Qwen, accuracy [95%] |
+|---|---:|---:|---:|
+| decision-v7 (1,264) | 0.881 / 0.026 | 0.854 / 0.019 | −2.6 points [−4.0, −1.3] |
+| kev panel (3,351) | 0.877 / 0.016 | 0.830 / 0.020 | −4.7 [−5.9, −3.5] |
+| hard-v1 (1,083) | 0.862 / 0.027 | 0.803 / 0.052 | −5.9 [−8.3, −3.7] |
+| devtools-v1 (772) | 0.850 / 0.046 | 0.768 / 0.036 | −8.2 [−11.1, −5.5] |
+| documents-v1 (920) | 0.911 / 0.010 | 0.891 / 0.020 | −2.0 [−3.9, −0.1] |
+| short states, transfer-v4 (576) | 0.885 / 0.031 | 0.865 / 0.029 | −2.1 [−4.0, 0.0] |
+| breadth-v1 (2,475) | 0.820 / 0.019 | 0.779 / 0.019 | −4.2 [−5.5, −2.8] |
+
+On decision-v7, the Brier score is 0.181 for Qwen and 0.208 for Inkling. Kev limits answers to
+unknowable questions at 0.9 confidence or more to 5%. On the 110 unknowable records of
+transfer-v9, `qwen3.8-27b-decision-2` answers 25.5% that confidently, unchanged from
+`qwen3.8-27b-decision-1`, and `inkling-2-mini-decision-2` answers none.
+
+The locked test splits are scored once per released adapter:
+
+| Locked test split (questions) | `qwen3.8-27b-decision-2` accuracy / ECE | `inkling-2-mini-decision-2` accuracy / ECE |
+|---|---:|---:|
+| decision-v7 test (1,200) | 0.870 / 0.030 | 0.843 / 0.021 |
+| breadth-v1 test (2,489) | 0.815 / 0.028 | 0.763 / 0.025 |
+
+Kev-27B, the reference model trained on a superset of the decision-v7 data with every linear layer
+adapted, publishes 0.870 on the same decision-v7 test split. The decision-1 adapters scored 0.856
+(Qwen, ECE 0.020) and 0.837 (Inkling, ECE 0.013) on it.
+
+Which one to use:
+
+- **Use `qwen3.8-27b-decision-2` when accuracy matters.** It is more accurate on every panel. The
+  gap is significant everywhere except short states, where the interval reaches 0. Its
+  probabilities also meet kev's per-question tolerance on BF16 and `int8` KV.
+- **Use `inkling-2-mini-decision-2` when latency or abstention matters.** Six questions on a cached
+  8K-token state take 70 ms against 101 ms, and one question on a cold 8K-token state 2.09 s
+  against 3.78 s. It is better calibrated on decision-v7 and devtools-v1 and gives no unknowable
+  question a confident answer. Its probabilities are looser, as
+  [Decision fidelity](#decision-fidelity-depends-on-the-kv-mode) describes.
+
+### Against decision-1
+
+Each decision-2 adapter against its own decision-1 predecessor, on the development panels, in
+accuracy points. The primary panel combines hard-v1 and devtools-v1. "n.s." marks a difference
+whose 95% interval includes zero.
+
+| Development panel | `qwen3.8-27b-decision-2` | `inkling-2-mini-decision-2` |
+|---|---:|---:|
+| Primary, hard-v1 and devtools-v1 | +11.4 [+9.6, +13.3] | +14.1 [+12.1, +16.3] |
+| hard-v1 | +12.5 | +15.3 |
+| devtools-v1 | +10.0 | +12.4 |
+| documents-v1 | +5.3 | +6.4 |
+| breadth-v1 | +0.9 [0.0, +1.9] (n.s.) | +0.4 (n.s.) |
+| decision-v7 | +0.8 (n.s.) | +0.3 (n.s.) |
+
+`inkling-2-mini-decision-2` also lowers hard-v1 ECE from 0.063 to 0.052. Both adapters ship with
+release-guard misses. On short states, `qwen3.8-27b-decision-2` raises the Brier score by 0.008,
+and the upper bound of its interval, 0.024, exceeds kev's limit of 0.02. It also still answers
+25.5% of unknowable questions at 0.9 confidence or more, as `qwen3.8-27b-decision-1` did, against
+kev's limit of 5%. `inkling-2-mini-decision-2` raises confident errors on short states by 1.2
+points [−0.7, +3.0], against kev's limit of 1 point. On the breadth-v1 test split, scored once
+after selection, `inkling-2-mini-decision-2` fell 1.3 points [−2.5, −0.3] below
+`inkling-2-mini-decision-1`, while `qwen3.8-27b-decision-2` stayed level at +0.4 [−0.6, +1.3].
+The model cards give the full evaluation.
+
 ## Run it
 
 You need an RTX 4090, a recent NVIDIA driver, and Docker with the NVIDIA Container Toolkit for
-the image, or CUDA 12.8 or newer for a native build.
+the image, or CUDA 12.8 or newer for a native build. The image and the native build both contain
+Qwen3.8-27B and Inkling 2 Mini. This section runs Qwen3.8-27B. Inkling 2 Mini has no published
+artifact, and [Inkling 2 Mini](#inkling-2-mini) covers its conversion and how to run it.
 
 ### Download the base model
 
@@ -640,6 +843,11 @@ with `media_budget_exceeded` before it reaches the encoder.
 A native `ninfer-serve` without these flags starts with `bf16` KV, an 8,192-token context, one
 lane, and no speculation. The Docker image sets the profile above.
 
+These profiles are for Qwen3.8-27B. Inkling 2 Mini is qualified on `bf16` and `rk4v4`. With
+`rk4v4` and one lane it fits the full 262,144-token context with Vision, or 190,208 tokens with
+Vision and DSpark at 7 draft tokens. [Context capacity](docs/performance.md#context-capacity)
+lists its other profiles.
+
 ### Native build
 
 The build needs CUDA 12.8 or newer, GCC 13, and CMake 3.28 or newer. On Ubuntu 24.04, install
@@ -675,35 +883,28 @@ same profile as the Docker image:
 `make test` builds and runs the test suite. Override `BUILD_DIR`, `JOBS`, `BUILD_TESTING`,
 `BUILD_BENCHMARKS`, or the target-package switches on the command line or in an untracked
 `Makefile.local`. `CMAKE_CUDA_ARCHITECTURES` must be 89, which the `Makefile` sets. The default
-build registers only Qwen3.8-27B. `BUILD_QWEN3_6_35B_A3B=ON make configure` adds the optional
-Qwen3.6-35B-A3B package.
+build registers Qwen3.8-27B and Inkling 2 Mini. `BUILD_INKLING2_MINI=OFF make configure` (CMake
+`-DNINFER_BUILD_INKLING2_MINI=OFF`) leaves Inkling 2 Mini out, and
+`BUILD_QWEN3_6_35B_A3B=ON make configure` adds the optional Qwen3.6-35B-A3B package.
 
 The dashboard is a separate web build. Run `bun install` and `bun run build` in `apps/web`, then
 add `--web-dir apps/web/dist` to the server command.
 
 ## Inkling 2 Mini
 
-An optional build adds Inkling 2 Mini, a looped mixture-of-experts model. Its 24 stored layers
-make 48 layer visits per token, and every layer routes to 8 of 128 experts. NInfer runs the
-checkpoint's own expert formats: 4-bit NVFP4 weights and activations in layers 0 to 19 and 8-bit
-MXFP8 in layers 20 to 23, on the 4090's INT8 and FP16 tensor cores. It supports text, images with
-`--vision` (no video), DSpark speculative decoding, prefix reuse, the tiered continuation cache,
-OpenAI and Anthropic serving with tool calls and reasoning effort, LoRA adapters, and both
-decision APIs. It has no MTP.
+Inkling 2 Mini is a looped mixture-of-experts model. Its 24 stored layers make 48 layer visits per
+token, and every layer routes to 8 of 128 experts. NInfer runs the checkpoint's own expert
+formats: 4-bit NVFP4 weights and activations in layers 0 to 19 and 8-bit MXFP8 in layers 20 to 23,
+on the 4090's INT8 and FP16 tensor cores. It supports text, images with `--vision` (no video),
+DSpark speculative decoding, prefix reuse, the tiered continuation cache, OpenAI and Anthropic
+serving with its own tool-call and reasoning formats, LoRA adapters, and both decision APIs. It
+has no MTP, and its KV is qualified on `bf16` and `rk4v4`. Its numbers are under
+[Inkling 2 Mini speed](#inkling-2-mini-speed), and [Which model?](#which-model) compares it with
+Qwen3.8-27B.
 
-Measured on an RTX 4090 at its 480 W limit with `rk4v4` KV and CUDA Graphs on
-([details](docs/performance.md#inkling2_mini)):
-
-| Workload | Result |
-|---|---:|
-| Prefill, 4,096 / 32,768 / 131,072 tokens | 4,496 / 3,631 / 2,107 tok/s |
-| Decode, 4K context, no drafter | **130.7 tok/s** (257 tok/s for 3 streams together) |
-| Decode, 128K context, no drafter | 108.2 tok/s |
-| Decode, code, greedy, DSpark with 3 draft tokens | **190.9 tok/s** (336 tok/s for 3 streams) |
-| Longest context, one request | 262,144 tokens with Vision, 190,208 with Vision and DSpark |
-
-Convert the checkpoint once. The converter copies the native weights unchanged and needs Python
-with `torch` and `safetensors`:
+The default build and the Docker image include it, but no artifact is published. Convert the
+checkpoint once. The converter copies the native weights unchanged and needs Python with `torch`
+and `safetensors`:
 
 ```bash
 hf download thinkingmachines/Inkling-2-Mini \
@@ -712,23 +913,30 @@ python3 -m tools.convert.inkling2_mini.convert --model models/Inkling-2-Mini \
   --out models/inkling2_mini.ninfer
 ```
 
-The artifact is about 18.8 GiB. Build into a separate directory with the package switched on:
+The artifact is about 18.8 GiB. With the [native build](#native-build), run the CLI or the
+server. The server advertises the model as `inkling-2-mini`:
 
 ```bash
-make build BUILD_DIR=build-inkling BUILD_TESTING=OFF BUILD_QWEN3_8_27B=OFF \
-  EXTRA_CMAKE_ARGS=-DNINFER_BUILD_INKLING2_MINI=ON
-```
-
-Drop `BUILD_QWEN3_8_27B=OFF` to build both models into one binary. Then run the CLI or the server.
-The server advertises the model as `inkling-2-mini`:
-
-```bash
-./build-inkling/apps/ninfer models/inkling2_mini.ninfer --vision \
+./build-sm89/apps/ninfer models/inkling2_mini.ninfer --vision \
   --messages examples/cli/messages/image_chart.json \
   --max-context 16384 --max-new 512 --spec dspark --draft-tokens 3
 
-./build-inkling/apps/ninfer-serve models/inkling2_mini.ninfer \
+./build-sm89/apps/ninfer-serve models/inkling2_mini.ninfer \
   --max-context 131072 --kv-dtype rk4v4 --vision --spec dspark --draft-tokens 3
+```
+
+The Docker image downloads only the Qwen3.8-27B files. To serve Inkling 2 Mini from it, mount the
+artifact and give `ninfer-serve` as the command, which replaces the Qwen3.8-27B default.
+`NINFER_FETCH=0` skips the Qwen3.8-27B download:
+
+```bash
+docker run --detach --name ninfer-inkling --gpus all --publish 8080:8080 \
+  --env NINFER_FETCH=0 \
+  --volume "$PWD/models/inkling2_mini.ninfer:/models/inkling2_mini.ninfer:ro" \
+  ghcr.io/tensorninja/ninfer-4090:latest \
+  ninfer-serve /models/inkling2_mini.ninfer --host 0.0.0.0 --port 8080 \
+  --max-context 131072 --kv-dtype rk4v4 --vision --spec dspark --draft-tokens 3 \
+  --web-dir /opt/ninfer/web
 ```
 
 `--draft-tokens` takes 1 to 7. Three is fastest at one and three concurrent requests, because a
@@ -745,7 +953,7 @@ own adapter directory. A pool rejects adapters converted for another model, so k
 ```bash
 python3 -m tools.convert.inkling2_mini.convert_lora --adapter "$peft" \
   --out lora/inkling-2-mini/my-adapter.lora.ninfer
-./build-inkling/apps/ninfer-serve models/inkling2_mini.ninfer --kv-dtype bf16 \
+./build-sm89/apps/ninfer-serve models/inkling2_mini.ninfer --kv-dtype bf16 \
   --max-context 32768 --lora-dir lora/inkling-2-mini --lora-slots 2
 ```
 
@@ -753,25 +961,14 @@ A generative adapter becomes the chat model `inkling-2-mini-<name>`. A decision 
 bare name on `/v1/decisions` and `/typesafe/v1/systemone`. With DSpark, the drafter proposes from
 the base weights and the target verifies with the adapter.
 
-`inkling-2-mini-decision-1` is the Inkling decision adapter, a rank-16 LoRA on the seven
-attention projections plus a pointer head, 23.8 MB. Its
-[model card](model-cards/inkling-2-mini-decision-1/README.md) is in this repository, and the
-adapter is not yet on Hugging Face. Against `qwen3.8-27b-decision-1` on Qwen3.8-27B, both with BF16 KV:
-
-| | `inkling-2-mini-decision-1` | `qwen3.8-27b-decision-1` |
-|---|---:|---:|
-| Development accuracy, 1,264 questions | 0.851 | 0.871 |
-| Locked test accuracy, 1,200 questions | 0.837 | 0.856 |
-| Locked test ECE | 0.013 | 0.020 |
-| Six questions on a cached 8K state | 70 ms | 101 ms |
-| Cold 8K state, one question | 2.09 s | 3.78 s |
-
-`score` questions are its weak type, at 0.55 test accuracy. Task quality is the same on BF16 and
-`rk4v4` KV. Per-question probabilities are looser than Qwen's. The experts of 20 layers run 4-bit
-activations, and the error compounds over 48 visits, so one question's probability can move by up
-to 0.5 between two equivalent evaluations, the trainer's own included. BF16 KV stays within the FP32
-reference's own variation on the text and image sets; `rk4v4` misses it slightly on images.
-[Inkling 2 Mini fidelity](docs/serving.md#inkling-2-mini-fidelity)
+`inkling-2-mini-decision-2` is the current Inkling decision adapter, a rank-16 LoRA on the seven
+attention projections plus a pointer head, 23.8 MB, at
+`lora/inkling-2-mini/inkling-2-mini-decision-2.lora.ninfer`. It is not on Hugging Face yet. Its
+accuracy against `qwen3.8-27b-decision-2` is under [Decision-2 adapters](#decision-2-adapters),
+and its looser per-question probabilities under
+[Decision fidelity](#decision-fidelity-depends-on-the-kv-mode). Its predecessor,
+`inkling-2-mini-decision-1`, has a [model card](model-cards/inkling-2-mini-decision-1/README.md)
+in this repository.
 
 A rank-16 attention adapter costs 7% of decode and 8% of prefill. Expert sites raise the decode
 cost to 9.5% and make every slot 776 MiB instead of 20 MiB. A pool holding the decision adapter
@@ -810,9 +1007,13 @@ endpoints behind it.
 This fork is an `sm_89` port of [NInfer-3090](https://github.com/Don-Chad/ninfer-3090), which
 derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the speed work above:
 
-- **Tiered continuation cache.** Complete model state (paged KV, Gated DeltaNet recurrent state,
-  hidden state, turn checkpoints, and MTP state) moves between GPU lanes (L1), host RAM (L2), and a
-  restart-persistent content-addressed disk store (L3). Every restore is checked against the
+- **Inkling 2 Mini.** A second model family runs the checkpoint's native NVFP4 and MXFP8 experts
+  on the 4090's INT8 and FP16 tensor cores, with DSpark drafting, image input, LoRA adapters, and
+  decisions, behind the same Engine and server. [Inkling 2 Mini](#inkling-2-mini)
+- **Tiered continuation cache.** Complete model state moves between GPU lanes (L1), host RAM (L2),
+  and a restart-persistent content-addressed disk store (L3). For Qwen3.8-27B that is paged KV,
+  Gated DeltaNet recurrent state, hidden state, turn checkpoints, and MTP state. For Inkling 2 Mini
+  it includes the sliding-window rings and convolution state. Every restore is checked against the
   artifact's SHA-256, the runtime layout, and the exact token, position, and media identity.
   Exports run off the execution thread. [Tiered continuation cache](docs/continuation-cache.md)
 - **Prefix anchors.** A lane resumes from the deepest of its execution frontier, a rolling
@@ -836,24 +1037,37 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
 
 ## Known limits
 
-- **Prefill quantizes activations.** The INT8 prefill routes are a declared precision boundary, so
-  greedy output can differ from a BF16-prefill build. In screening, 7 of 12 short prompts were
-  byte-identical and the other 5 were paraphrases with no factual or arithmetic error. Long-context
-  retrieval stayed exact. AIME and GPQA were not re-run under this profile.
-- **Short prompts are about 3 to 4% slower** below 250 tokens, about 15 ms at 229 tokens, because the
-  INT8 routes cover every prompt length. That keeps a token's result independent of the call that
-  computed it, which prefix reuse depends on.
-- **A restored prefix is not bit-identical to a cold prefill.** Both compute the same inputs, but the
-  FP32 recurrent state accumulates over different chunk boundaries. A cold prefill is
-  bit-reproducible across runs.
-- **One unit of GPU work at a time.** Prefill chunks of different lanes interleave and decode rounds
-  alternate with prefill, but prefill never runs beside decode. Decisions are prefill units too.
+- **Qwen3.8-27B prefill quantizes activations.** The INT8 prefill routes are a declared precision
+  boundary, so greedy output can differ from a BF16-prefill build. In screening, 7 of 12 short
+  prompts were byte-identical and the other 5 were paraphrases with no factual or arithmetic error.
+  Long-context retrieval stayed exact. AIME and GPQA were not re-run under this profile.
+- **Qwen3.8-27B short prompts are about 3 to 4% slower** below 250 tokens, about 15 ms at 229
+  tokens, because the INT8 routes cover every prompt length. That keeps a token's result
+  independent of the call that computed it, which prefix reuse depends on.
+- **A restored prefix is not bit-identical to a cold prefill.** Both compute the same inputs, but
+  the arithmetic follows different chunk boundaries. On Qwen3.8-27B the FP32 recurrent state
+  accumulates differently. On Inkling 2 Mini the boundaries move BF16 roundings, router choices, and
+  NVFP4 scales, and its 48 layer visits amplify them. A cold prefill is bit-reproducible across
+  runs.
+- **Inkling 2 Mini has no video, no MTP, and no published artifact.** It drafts with DSpark, takes
+  images only, and runs from a locally converted artifact, which the Docker image does not
+  download. Its context stops at 262,144 tokens although the checkpoint advertises 1,048,576.
+- **Inkling 2 Mini decision probabilities are looser.** Its 4-bit expert activations compound over
+  48 layer visits, so one question's probability can move by up to about 0.5 between equivalent
+  evaluations. [Decision fidelity](#decision-fidelity-depends-on-the-kv-mode)
+- **One unit of GPU work at a time.** Prefill chunks of different lanes interleave and decode
+  rounds alternate with prefill, but prefill never runs beside decode. Decisions are prefill units
+  too.
 - **Measured at one to four lanes.** Higher lane counts are untested on the 4090.
-- **Keep `--prefill-chunk` at 2,688 or below.** Larger chunks leave the split-K schedule.
-- **The adapter pool is fixed at startup.** Adding or removing an adapter takes a restart.
-- **One GPU, one model.** No multi-GPU execution and no weight offload. NVFP4 execution needs
-  Blackwell FP4 tensor cores and is unavailable on this card. The Windows path and the
-  Qwen3.6-35B-A3B target come from the 3090 base and are untested on the 4090.
+- **Keep Qwen3.8-27B's `--prefill-chunk` at 2,688 or below.** Larger chunks leave the split-K
+  schedule.
+- **The adapter pool is fixed at startup, and each model needs its own.** Adding or removing an
+  adapter takes a restart, and a pool rejects adapters converted for the other model.
+- **One GPU, one model per server.** A build can contain both models, but a server loads one
+  artifact. There is no multi-GPU execution and no weight offload. The Qwen3.8-27B `nvfp4`
+  artifact needs Blackwell FP4 tensor cores and does not run on this card. Inkling 2 Mini's NVFP4
+  experts run on the INT8 and FP16 tensor cores instead. The Windows path and the Qwen3.6-35B-A3B
+  target come from the 3090 base and are untested on the 4090.
 
 ## Documentation
 
@@ -862,6 +1076,8 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
 - [Tiered continuation cache](docs/continuation-cache.md): tiers, session routing, and persistence.
 - [Performance](docs/performance.md): methods and results.
 - [Dashboard](docs/dashboard.md): panels, telemetry, and the playground.
+- [Inkling 2 Mini model reference](docs/maintainer/inkling-2-mini-model.md): the model's
+  mathematics, the runtime, and how the port was checked against an FP32 reference.
 - [Documentation map](docs/README.md): everything else, including maintainer references.
 
 ## Upstream and credits
