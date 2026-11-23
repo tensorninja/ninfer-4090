@@ -130,7 +130,7 @@ checkpoint advertises 1,048,576. Inkling LoRA uses the pinned vLLM attention sit
 On NVFP4 and MXFP8 experts, `w13` reads the BF16 input before quantization and adds its delta to
 FP32 gate/up before softcapped SwiGLU. `w2` reads BF16 SiTU·γ before re-quantization and adds its
 delta to the FP32 down output.
-The decision adapters are `inkling-2-mini-decision-1` and `qwen3.8-27b-decision-1`.
+The current decision adapters are `inkling-2-mini-decision-2` and `qwen3.8-27b-decision-2`.
 MTP and DFlash remain out of scope for Inkling.
 
 Inkling 2 Mini and Qwen3.8-27B discover externally trained LoRA adapters at startup in `--lora-dir`.
@@ -202,8 +202,8 @@ families. Neither family depends on the other's types or mutable state; code bot
 `src/runtime`. The executor reads family types from each Package's aliases and compiles its
 decision and LoRA paths only for packages that declare `supports_decisions` or `supports_lora`.
 
-The normal build enables Qwen3.8-27B and disables Qwen3.6-35B-A3B and Inkling 2 Mini
-(`NINFER_BUILD_INKLING2_MINI`, default OFF). Explicit CMake package options compose any non-empty
+The normal build enables Qwen3.8-27B and Inkling 2 Mini and disables Qwen3.6-35B-A3B
+(`NINFER_BUILD_QWEN3_6_35B_A3B`, default OFF). Explicit CMake package options compose any non-empty
 subset of the three packages into the closed registry; a build with no package is invalid. A
 family's sources compile only when one of its packages is enabled.
 

@@ -17,6 +17,8 @@ tags:
 
 # inkling-2-mini-decision-1
 
+`inkling-2-mini-decision-2` supersedes this adapter.
+
 `inkling-2-mini-decision-1` is a decision adapter for
 [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): a LoRA adapter plus a
 pointer head. It reads a state and typed questions and returns a probability for every option,
@@ -52,7 +54,7 @@ another model:
 ```bash
 hf download tensorninja2/inkling-2-mini-decision-1 inkling-2-mini-decision-1.lora.ninfer \
   --local-dir lora/inkling-2-mini
-./build-inkling/apps/ninfer-serve models/inkling2_mini.ninfer --kv-dtype bf16 \
+./build/apps/ninfer-serve models/inkling2_mini.ninfer --kv-dtype bf16 \
   --max-context 32768 --lora-dir lora/inkling-2-mini --lora-slots 2
 ```
 

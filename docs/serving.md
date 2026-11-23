@@ -32,9 +32,9 @@ When `--model-id` is omitted, the server advertises and accepts the loaded conta
 `identity.model_id`. An explicit `--model-id` remains a public HTTP alias override and does not
 select or alter the artifact.
 
-Build with `-DNINFER_BUILD_INKLING2_MINI=ON` to serve `inkling-2-mini`. It supports text
+The default build also serves `inkling-2-mini`. It supports text
 generation on Chat Completions, Responses, and Messages. With `--lora-dir` it also serves
-generative adapters and decision adapters such as `inkling-2-mini-decision-1`
+generative adapters and decision adapters such as `inkling-2-mini-decision-2`
 ([adapter authority](maintainer/inkling-2-mini-lora-adapters.md)). With `--vision` it also
 accepts still images, including in token-count requests. Without the flag, image requests
 return HTTP 400 `vision_disabled`. Inkling does not accept video. Its speculative backend is
@@ -708,7 +708,7 @@ There is no trained refusal detector, and NInfer does not fabricate `refusal` an
 
 Both decision surfaces use the same Engine, weights, `--lora-slots`, bounded FIFO, KV pool and
 continuation cache as chat. They are prefill-only: one state, then one independent branch per
-question. Use an actual decision adapter pool name such as `qwen3.8-27b-decision-1`; there is no
+question. Use the decision adapter's pool name, such as `qwen3.8-27b-decision-2`. There is no
 `gpt-6-luna` alias, and `jev-latest` exists only on TypeSafe. Root `/v1/models` and
 `/v1/models/{id}` advertise decision adapters as OpenAI model objects with
 `supported_endpoints: ["/v1/decisions"]`, `modalities.vision` reflecting startup Vision capability,
@@ -724,7 +724,7 @@ from openai import OpenAI
 
 client = OpenAI(api_key="local", base_url="http://127.0.0.1:8080/v1")
 result = client.decisions.create(
-    model="qwen3.8-27b-decision-1",
+    model="qwen3.8-27b-decision-2",
     input="I was charged twice this month. Please refund one charge before Friday.",
     questions=[
         {"type": "predicate", "name": "billing",
@@ -794,7 +794,7 @@ from openai import OpenAI
 client = OpenAI(api_key="local", base_url="http://127.0.0.1:8080/v1")
 image = base64.b64encode(Path("product.png").read_bytes()).decode("ascii")
 result = client.decisions.create(
-    model="qwen3.8-27b-decision-1",
+    model="qwen3.8-27b-decision-2",
     input=[{"role": "user", "content": [
         {"type": "input_text", "text": "Inspect this product."},
         {"type": "input_image", "image_url": f"data:image/png;base64,{image}",
@@ -922,7 +922,7 @@ Qwen3.6-35B-A3B has no adapter pool and serves no System One model.
 
 ```bash
 ./build/apps/ninfer-serve models/qwen3_8_27b.ninfer \
-  --lora-dir lora --systemone-default decider --max-context 16384
+  --lora-dir lora --systemone-default qwen3.8-27b-decision-2 --max-context 16384
 ```
 
 TypeSafe's `GET /v1/models` shares OpenAI's path but not its body, so the System One routes live
@@ -1023,7 +1023,7 @@ process; raw HTTP checks cover both surfaces regardless. No SDK is installed by 
 ```bash
 /path/to/python3.11 tools/smoke/serve_systemone_sdk.py \
   --server-bin build-sm89/apps/ninfer-serve --artifact models/qwen3_8_27b.ninfer \
-  --lora-dir lora --adapter qwen3.8-27b-decision-1 \
+  --lora-dir lora --adapter qwen3.8-27b-decision-2 \
   --sdk-python /path/to/typesafe-0.6/bin/python \
   --sdk-python /path/to/typesafe-0.7/bin/python \
   --openai-sdk-python /path/to/openai/bin/python
@@ -1046,7 +1046,7 @@ startup.
 ```bash
 /path/to/python3.11 tools/smoke/serve_inkling.py \
   --server-bin build-sm89/apps/ninfer-serve --artifact "$NINFER_INKLING2_MINI_WEIGHTS" \
-  --decision-adapter lora/inkling-2-mini/inkling-2-mini-decision-1.lora.ninfer \
+  --decision-adapter lora/inkling-2-mini/inkling-2-mini-decision-2.lora.ninfer \
   --generative-adapter /path/to/generative.lora.ninfer \
   --sdk-python /path/to/typesafe-0.6/bin/python \
   --sdk-python /path/to/typesafe-0.7/bin/python \

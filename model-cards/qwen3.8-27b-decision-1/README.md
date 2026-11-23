@@ -17,6 +17,8 @@ tags:
 
 # qwen3.8-27b-decision-1
 
+`qwen3.8-27b-decision-2` supersedes this adapter.
+
 `qwen3.8-27b-decision-1` is a decision adapter for [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B): a
 LoRA adapter plus a pointer head. It reads a state and typed questions and returns a probability
 for every option, by prefill alone, without generating text. It is packaged as a `.ninfer` adapter

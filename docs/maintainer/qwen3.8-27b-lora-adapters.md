@@ -225,6 +225,13 @@ trainer's NF4 rows by max |Δp| 0.166 (mean 0.020, 5 argmax flips). The served e
 that reference by 0.029 (mean 0.0025, no flips). The KV codec does not move these metrics
 measurably ([serving fidelity](../serving.md#system-one-fidelity)).
 
+The current local adapter, [qwen3.8-27b-decision-2](../../model-cards/qwen3.8-27b-decision-2/README.md),
+continued training the same LoRA sites and pointer head for one epoch on 26,539 records. On
+2026-11-23, hard-v1 and devtools-v1 development accuracy rose by 11.4 percentage points over
+decision-1 on an RTX 4090 with BF16 KV. Decision-v7 locked-test accuracy reached 0.870. The
+short-state Brier increase had an upper bound of 0.024 against a limit of 0.020. Both adapters
+answered 25.5% of unknowable records at 0.9 confidence or higher, above the 5% limit.
+
 **Evidence still to collect.** Optionally, a PyTorch-only control trained with all-linear targets on
 the same data and recipe and evaluated in the trainer. It would isolate the site effect. Kev-27B's
 better-known 0.896 / 0.160 figures are the out-of-domain transfer-v4 locked test, not decision-v7.
