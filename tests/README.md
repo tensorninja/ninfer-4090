@@ -57,9 +57,9 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-This default matrix builds Qwen3.8-27B only. Add `-DNINFER_BUILD_QWEN3_6_35B_A3B=ON` for both
-packages, or also set `-DNINFER_BUILD_QWEN3_8_27B=OFF` for a 35B-only build. Target-specific CTest
-executables exist only when their package is enabled.
+This default matrix builds Qwen3.8-27B and Inkling 2 Mini. Add `-DNINFER_BUILD_QWEN3_6_35B_A3B=ON`
+for the 35B package, and set `-DNINFER_BUILD_QWEN3_8_27B=OFF` or `-DNINFER_BUILD_INKLING2_MINI=OFF`
+to leave a package out. Target-specific CTest executables exist only when their package is enabled.
 
 Run a focused target for a localized change:
 

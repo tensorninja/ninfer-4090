@@ -2,7 +2,7 @@
 
 `build/apps/ninfer` runs one request against one registered `.ninfer` artifact. Build NInfer and
 download an artifact using the [project README](../README.md) before following this guide.
-The default build contains Qwen3.8-27B. Commands using Qwen3.6-35B-A3B require configuring with
+The default build contains Qwen3.8-27B and Inkling 2 Mini. Commands using Qwen3.6-35B-A3B require configuring with
 `-DNINFER_BUILD_QWEN3_6_35B_A3B=ON`.
 
 ## Text input
