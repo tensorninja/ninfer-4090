@@ -29,7 +29,7 @@
   },
   "runtime": {
     "repository": "https://github.com/tensorninja/ninfer-4090",
-    "minimum_revision": "c22d6779b4aea081eb80172ba1c8fb8a8fa856f8",
+    "minimum_revision": "d254f17b7c143918742c9db6a945a3536e86c825",
     "cuda_architecture": "sm_89"
   },
   "inventory": {

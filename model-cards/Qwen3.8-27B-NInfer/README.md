@@ -193,7 +193,7 @@ The artifact supports:
 | Download source | `modelscope.cn/models/Qwen/Qwen3.8-27B` |
 | Conversion recipe | `qwen3_8_27b-v2` |
 | Converter repository | `https://github.com/tensorninja/ninfer-4090` |
-| Converter revision | `ad26a68c`, and `eede486e` for the DFlash 2 file |
+| Converter revision | `ad26a68c`, and `5112a161` for the DFlash 2 file |
 | DFlash 2 drafter | `z-lab/Qwen3.8-27B-DFlash2`, revision `50307d4c4cde6860d4eee73e2547cd786fe8e8a4` |
 | Ranking input SHA-256 | `c692dc76388132c910547589b4fb4a0503fbd6ad50aaac6a509bbcb192a8afa5` |
 | Importance file SHA-256 | `d67fef13aba1879c3acc576bc22c8a2ba39b82cfe419e17550b58f46834b2c3e` |

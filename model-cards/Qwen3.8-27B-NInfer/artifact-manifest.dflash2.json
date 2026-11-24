@@ -25,7 +25,7 @@
   "conversion": {
     "recipe_id": "qwen3_8_27b-v2",
     "converter_repository": "https://github.com/tensorninja/ninfer-4090",
-    "converter_revision": "eede486eab2e70e75a9b0e8fdbe2802731958061",
+    "converter_revision": "5112a161e619c0ebb2a9e534afdc31eea1d1d47c",
     "ranking_input": {
       "path": "tools/freq_corpus/fixtures/ranking/ranking.train.counts.i64",
       "sha256": "c692dc76388132c910547589b4fb4a0503fbd6ad50aaac6a509bbcb192a8afa5"
@@ -49,7 +49,7 @@
   },
   "runtime": {
     "repository": "https://github.com/tensorninja/ninfer-4090",
-    "minimum_revision": "eede486eab2e70e75a9b0e8fdbe2802731958061",
+    "minimum_revision": "5112a161e619c0ebb2a9e534afdc31eea1d1d47c",
     "cuda_architecture": "sm_89"
   },
   "inventory": {
