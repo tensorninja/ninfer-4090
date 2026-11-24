@@ -75,7 +75,7 @@ size of a gap, not exact ratios. [Speed](#speed-on-one-rtx-4090) and
 | Decode, three streams together | 299 tok/s with MTP3 | 257 tok/s without a drafter, 336 with DSpark on code |
 | Speculative decoding | MTP head in the artifact, `--spec mtp` | DSpark block drafter from the checkpoint, `--spec dspark`, 1 to 7 draft tokens, 3 recommended |
 | Longest context | 262,144 tokens | 262,144 tokens (the checkpoint advertises 1,048,576) |
-| Media with `--vision` | images and video | images only |
+| Media with `--vision on` | images and video | images only |
 | KV modes | `bf16`, `int8`, `rk8v4`, `rk4v4`, `rk2v4-e8` | qualified on `bf16` and `rk4v4` |
 | LoRA adapters | yes, 80.5 MiB per rank-16 slot | yes, 20.4 MiB per rank-16 attention slot, 776 MiB with expert sites |
 | Decision adapter | `qwen3.8-27b-decision-2`, 0.881 accuracy on decision-v7 dev | `inkling-2-mini-decision-2`, 0.854 accuracy on decision-v7 dev |
@@ -481,7 +481,7 @@ Two wire protocols reach the same decision adapter:
 | Client | OpenAI Python SDK 3.26.0 or newer | TypeSafe SDK 0.6 and 0.7, unchanged, with `base_url="http://127.0.0.1:8080/typesafe"` |
 | Question types | `predicate`, `choice`, `score` | `noul`, `choice`, `score` |
 | `model` | the adapter's pool name, such as `qwen3.8-27b-decision-1` | the pool name, or `jev-latest`, which resolves to `--systemone-default` or the only decision adapter |
-| Images | inline base64 images in the state with `--vision` | text only |
+| Images | inline base64 images in the state with `--vision on` | text only |
 | State over 65,536 tokens | rejected | HTTP 422 unless the server enables `--systemone-truncate-states` |
 
 The TypeSafe surface reproduces the request rendering, token layout, and answer arithmetic of kev,
@@ -830,12 +830,12 @@ before it listens, so a profile that does not fit fails at startup.
 | Text, MTP3 (Docker default) | `rk4v4` | 262,144 | 5.08 GiB | 1.37 GiB |
 | Text, MTP3 | `rk2v4-e8` | 262,144 | 4.01 GiB | 2.43 GiB |
 | Text, MTP3 | `int8` | 172,032 | 6.31 GiB | 136 MiB |
-| With `--vision`, MTP3 | `rk4v4` | 262,144 | 5.41 GiB | 780 MiB |
+| With `--vision on`, MTP3 | `rk4v4` | 262,144 | 5.41 GiB | 780 MiB |
 
 `rk4v4` stores Hadamard-rotated keys and values in one midrise 4-bit codec. It returns all five
 codes of a 5-needle retrieval probe at 248K tokens. `int8` is the most precise mode that still
 holds a long context, and `bf16` is the qualified mode for decisions at shorter context.
-`--vision` adds image and video input and fits beside the full context on `rk4v4`. Its
+`--vision on` adds image and video input and fits beside the full context on `rk4v4`. Its
 8,192-token scratchpad (`--vision-max-tokens`) bounds the image tokens per request, about seven
 1024x1024 images, and each further 1,024 tokens costs about 62 MiB. A request over the limit fails
 with `media_budget_exceeded` before it reaches the encoder.
@@ -895,7 +895,7 @@ add `--web-dir apps/web/dist` to the server command.
 Inkling 2 Mini is a looped mixture-of-experts model. Its 24 stored layers make 48 layer visits per
 token, and every layer routes to 8 of 128 experts. NInfer runs the checkpoint's own expert
 formats: 4-bit NVFP4 weights and activations in layers 0 to 19 and 8-bit MXFP8 in layers 20 to 23,
-on the 4090's INT8 and FP16 tensor cores. It supports text, images with `--vision` (no video),
+on the 4090's INT8 and FP16 tensor cores. It supports text, images with `--vision on` (no video),
 DSpark speculative decoding, prefix reuse, the tiered continuation cache, OpenAI and Anthropic
 serving with its own tool-call and reasoning formats, LoRA adapters, and both decision APIs. It
 has no MTP, and its KV is qualified on `bf16` and `rk4v4`. Its numbers are under
@@ -917,12 +917,12 @@ The artifact is about 18.8 GiB. With the [native build](#native-build), run the 
 server. The server advertises the model as `inkling-2-mini`:
 
 ```bash
-./build-sm89/apps/ninfer models/inkling2_mini.ninfer --vision \
+./build-sm89/apps/ninfer models/inkling2_mini.ninfer --vision on \
   --messages examples/cli/messages/image_chart.json \
   --max-context 16384 --max-new 512 --spec dspark --draft-tokens 3
 
 ./build-sm89/apps/ninfer-serve models/inkling2_mini.ninfer \
-  --max-context 131072 --kv-dtype rk4v4 --vision --spec dspark --draft-tokens 3
+  --max-context 131072 --kv-dtype rk4v4 --vision on --spec dspark --draft-tokens 3
 ```
 
 The Docker image downloads only the Qwen3.8-27B files. To serve Inkling 2 Mini from it, mount the
@@ -935,7 +935,7 @@ docker run --detach --name ninfer-inkling --gpus all --publish 8080:8080 \
   --volume "$PWD/models/inkling2_mini.ninfer:/models/inkling2_mini.ninfer:ro" \
   ghcr.io/tensorninja/ninfer-4090:latest \
   ninfer-serve /models/inkling2_mini.ninfer --host 0.0.0.0 --port 8080 \
-  --max-context 131072 --kv-dtype rk4v4 --vision --spec dspark --draft-tokens 3 \
+  --max-context 131072 --kv-dtype rk4v4 --vision on --spec dspark --draft-tokens 3 \
   --web-dir /opt/ninfer/web
 ```
 

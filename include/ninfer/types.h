@@ -20,6 +20,8 @@ using TokenId = std::int32_t;
 
 inline constexpr std::uint32_t kMaximumConcurrency = 8;
 
+enum class VisionMode : std::uint8_t { Off, On, Dynamic };
+
 enum class KvCacheStorage : std::uint8_t {
     BFloat16,
     Int8Group64,
@@ -225,7 +227,7 @@ struct EngineOptions {
     PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool;
     ContinuationCacheOptions continuation_cache;
     std::uint32_t vision_max_tokens = 8192;
-    bool enable_vision  = false;
+    VisionMode vision_mode          = VisionMode::Off;
     bool use_cuda_graph = true;
     LoraOptions lora;
     LoadProgress load_progress;

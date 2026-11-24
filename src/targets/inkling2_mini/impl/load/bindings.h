@@ -86,7 +86,11 @@ struct LeafTypes {
     using PostMixerWeights                  = PostMixerPayload;
 };
 
-using RuntimeModelView = inkling2::ModelView<LeafTypes>;
+struct RuntimeModelView : inkling2::ModelView<LeafTypes> {
+    const artifact::MaterializedArtifact* vision_source = nullptr;
+    std::vector<artifact::ObjectHandle> vision_objects;
+    Vision bind_vision(DeviceSpan dst) const;
+};
 
 // Every bound object in binding order. The materialization pass walks the same schema in the same
 // order, so the handles need no per-field plan structure.
@@ -95,6 +99,7 @@ struct BindingPlan {
     inkling2::StartupFeatures features;
     bool artifact_has_dspark = false;
     bool artifact_has_vision = false;
+    std::vector<artifact::ObjectHandle> vision_objects;
     std::vector<artifact::ObjectHandle> device_objects;
 };
 

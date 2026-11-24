@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "runtime/lora/bank_view.h"
@@ -166,6 +168,7 @@ struct ModelView {
     static constexpr std::size_t sliding_layers = Text::layers - Text::global_layers;
     static constexpr std::size_t core_layers    = Text::core_end - Text::core_begin;
 
+    const PinnedHostBuffer* pinned_vision = nullptr;
     DeviceArena* weights_arena = nullptr;
     StartupFeatures features;
 

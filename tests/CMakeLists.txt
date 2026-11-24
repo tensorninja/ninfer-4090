@@ -534,3 +534,25 @@ if(NINFER_BUILD_QWEN3_8_27B)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export)
 endif()
+if(NINFER_BUILD_QWEN3_8_27B OR NINFER_BUILD_INKLING2_MINI)
+  add_executable(ninfer_vision_lease_real test_vision_lease_real.cpp)
+  target_compile_definitions(ninfer_vision_lease_real PRIVATE
+    VISION_TEST_QWEN=$<BOOL:${NINFER_BUILD_QWEN3_8_27B}>
+    VISION_TEST_INKLING=$<BOOL:${NINFER_BUILD_INKLING2_MINI}>)
+  target_include_directories(ninfer_vision_lease_real PRIVATE ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/third_party ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+  target_link_libraries(ninfer_vision_lease_real PRIVATE ninfer_engine ninfer_core)
+  set(vision_families)
+  if(NINFER_BUILD_QWEN3_8_27B)
+    list(APPEND vision_families qwen)
+  endif()
+  if(NINFER_BUILD_INKLING2_MINI)
+    list(APPEND vision_families inkling)
+  endif()
+  foreach(family IN LISTS vision_families)
+    add_test(NAME ninfer_${family}_vision_lease_embeddings COMMAND ninfer_vision_lease_real ${family})
+    set_tests_properties(ninfer_${family}_vision_lease_embeddings PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
+endif()

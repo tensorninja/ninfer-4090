@@ -21,6 +21,7 @@
 #include "targets/qwen3_8/impl/runtime/schedule.h"
 #include "targets/qwen3_8/impl/runtime/text_context.h"
 #include "targets/qwen3_8/impl/runtime/vision_context.h"
+#include "runtime/contract/vision_lease.h"
 #include "targets/qwen3_8/impl/runtime/vision_prefill.h"
 
 #include <cstdint>
@@ -270,6 +271,7 @@ struct SequenceState {
 // Request/round control is not retained with a reusable SequenceState. A later concurrent Engine
 // gives every occupied request slot its own instance of this state.
 struct RequestControl {
+    std::unique_ptr<runtime::VisionLease> vision_lease;
     Lifecycle lifecycle = Lifecycle::Empty;
     PendingCandidate pending;
     ops::SamplingConfig sampling_host;
@@ -406,10 +408,12 @@ public:
         return lane < max_concurrency && sequences[lane].retained ? sequences[lane].adapter : -1;
     }
 
-    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const RequestPlan& plan) const noexcept;
+    bool lease_fits(std::uint32_t lane, const RequestPlan& plan, bool evict) const noexcept;
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const RequestPlan& plan,
+                                      bool include_encoder = true) const noexcept;
     [[nodiscard]] bool
-    can_admit_lane_after_retained_eviction(std::uint32_t lane,
-                                           const RequestPlan& plan) const noexcept;
+    can_admit_lane_after_retained_eviction(std::uint32_t lane, const RequestPlan& plan,
+                                           bool include_encoder = true) const noexcept;
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
     [[nodiscard]] runtime::PrefillStepResult start_prefill_lane(std::uint32_t lane,
                                                                 PreparedPromptData&& prompt,
@@ -515,6 +519,10 @@ public:
     const cache::Bytes continuation_compatibility_key;
     const cache::Bytes decision_state_compatibility_key;
 
+    runtime::VisionLeaseLayout lease_layout;
+    PagedKVTailBacking tail;
+    std::optional<qwen3_8::VisionWeights> leased_weights;
+    std::optional<WorkspaceArena> encoder_work;
     DeviceArena persistent;
     DeviceArena workspace_storage;
     WorkspaceArena work;

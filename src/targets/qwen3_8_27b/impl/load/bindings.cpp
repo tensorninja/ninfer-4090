@@ -78,7 +78,7 @@ WeightPlan bind_nvfp4_weight(artifact::Binder& binder, std::string_view name, st
                                                 static_cast<std::uint64_t>(columns)};
     const artifact::ObjectHandle parent      = binder.require_tensor(
         name, NumericFormat::NVFP4, artifact::StorageLayout::BlockScaleK16M128x4V1, shape);
-    binder.materialize_on_device(parent);
+    binder.materialize_tensor(parent, ninfer::artifact::TensorPlacement::Device);
 
     const artifact::ObjectHandle input_divisor =
         artifact::bind_tensor(binder, input_divisor_name, NumericFormat::FP32, {},
@@ -399,8 +399,9 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
     out.mtp.final_norm = bind_mtp("mtp/final_norm", NumericFormat::BF16, {5120});
 
     const artifact::TensorPlacement vision_placement =
-        features.vision ? artifact::TensorPlacement::Device
-                        : artifact::TensorPlacement::ValidateOnly;
+        features.dynamic_vision ? artifact::TensorPlacement::PinnedHost
+        : features.vision       ? artifact::TensorPlacement::Device
+                                : artifact::TensorPlacement::ValidateOnly;
     out.vision_backbone     = qwen3_8::bind_vision_backbone(binder, vision_placement);
     out.vision_merger_input = qwen3_8::bind_vision_merger_input(binder, vision_placement);
     out.vision_merger_fc2   = artifact::bind_tensor(
@@ -414,6 +415,22 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
 }
 
 LoadedModelData::~LoadedModelData() = default;
+
+static qwen3_8::VisionWeights materialize_vision(const artifact::MaterializedArtifact& views,
+                                                 const VisionBindingPlan& plan) {
+    qwen3_8::VisionWeights vision;
+    vision.common = qwen3_8::materialize_vision_common(
+        views, plan.vision_backbone, plan.vision_merger_input, plan.vision_merger_norm);
+    vision.merger_fc2      = artifact::materialized_weight(views, plan.vision_merger_fc2,
+                                                           NumericFormat::W8G32_F16S, 5120, 4608);
+    vision.merger_fc2_bias = artifact::materialized_tensor(views, plan.vision_merger_fc2_bias,
+                                                           NumericFormat::BF16, {5120});
+    return vision;
+}
+
+qwen3_8::VisionWeights RuntimeModelView::bind_vision(DeviceSpan dst) const {
+    return materialize_vision(vision_source->pinned_views(dst), vision_binding);
+}
 
 LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifact materialized)
     : backing(std::move(materialized)) {
@@ -512,13 +529,13 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
     }
 
     if (plan.features.vision) {
-        auto& vision  = runtime.vision.emplace();
-        vision.common = qwen3_8::materialize_vision_common(
-            backing, plan.vision_backbone, plan.vision_merger_input, plan.vision_merger_norm);
-        vision.merger_fc2      = artifact::materialized_weight(backing, plan.vision_merger_fc2,
-                                                               NumericFormat::W8G32_F16S, 5120, 4608);
-        vision.merger_fc2_bias = artifact::materialized_tensor(backing, plan.vision_merger_fc2_bias,
-                                                               NumericFormat::BF16, {5120});
+        if (plan.features.dynamic_vision) {
+            runtime.pinned_vision  = backing.pinned_tensors();
+            runtime.vision_source  = &backing;
+            runtime.vision_binding = plan;
+        } else {
+            runtime.vision = materialize_vision(backing, plan);
+        }
     }
 }
 

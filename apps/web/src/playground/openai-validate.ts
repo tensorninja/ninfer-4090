@@ -126,7 +126,7 @@ class Validator {
       this.error(
         'input',
         node,
-        'This model has vision disabled; start the server with --vision to use images.',
+        'This model has vision disabled; start the server with --vision on or --vision dynamic to use images.',
       )
   }
 

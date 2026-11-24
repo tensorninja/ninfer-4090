@@ -9,6 +9,7 @@
 #include <ninfer/targets/inkling2/schedule.h>
 
 #include "core/arena.h"
+#include "runtime/contract/vision_lease.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
@@ -126,6 +127,10 @@ build_sequence_plan(const PlanInputs& inputs, std::uint32_t page_groups) {
         inputs.use_cuda_graph ? kGraphAllowanceBytes * (inputs.lora_enabled() ? 2U : 1U) : 0;
     plan->device_reservation_bytes =
         plan->persistent_bytes + plan->workspace_bytes + plan->graph_allowance_bytes;
+    if (inputs.features.dynamic_vision) {
+        plan->device_reservation_bytes += PagedKVTailBacking::padding(
+            plan->persistent_bytes, PagedKVTailBacking::allocation_granularity());
+    }
     return plan;
 }
 
@@ -210,6 +215,7 @@ struct DecisionRun {
 // it serves. The lane's fixed state (rings and conv slots) lives in the Program's persistent
 // region at the lane index.
 struct LaneState {
+    std::unique_ptr<runtime::VisionLease> vision_lease;
     Lifecycle lifecycle = Lifecycle::Empty;
     std::optional<PagedKVAllocation> kv;
     std::uint32_t execution_frontier = 0;
@@ -387,7 +393,12 @@ public:
           capacity(plan.inputs.capacity), kv_capacity(plan.kv_capacity),
           max_concurrency(plan.inputs.max_concurrency), prefill_chunk(plan.inputs.prefill_chunk),
           codec(plan.inputs.codec), layout(plan_persistent<Text>(plan.inputs, plan.page_groups)),
-          persistent(layout.bytes), workspace(plan.workspace_bytes),
+          lease_layout(
+              model.pinned_vision, encoder_workspace(inputs),
+              sizeof(std::uint16_t) * Text::hidden *
+                  static_cast<std::size_t>(std::min(capacity, inputs.features.vision_max_tokens))),
+          tail(layout.bytes, layout.pool, lease_layout.bytes),
+          persistent(tail.persistent_arena(layout.bytes)), workspace(plan.workspace_bytes),
           graph_allowance_bytes(plan.graph_allowance_bytes),
           draft_tokens(plan.inputs.features.dspark_draft_tokens),
           ingress_host(sizeof(DecodeIngress)), prefill_host(layout.prefill_io.region.bytes),
@@ -401,7 +412,17 @@ public:
         token_counts   = layout.token_counts.bind(backing);
         blend_sync     = layout.blend_sync.bind(backing);
         prefill_io     = layout.prefill_io.bind(backing);
-        if (inputs.features.vision) { image_rows = layout.image_rows.bind(backing); }
+        if (model.pinned_vision) {
+            pool->configure_tail(tail.tail_pages());
+            leased_weights = model.bind_vision(lease_layout.weights.bind(tail.alias()));
+            encoder_work.emplace(lease_layout.scratch.bind(tail.alias()));
+            image_rows = Tensor(
+                lease_layout.output.bind(tail.alias()).data, DType::BF16,
+                {Text::hidden,
+                 static_cast<int>(std::min(capacity, inputs.features.vision_max_tokens)), 1});
+        } else if (inputs.features.vision) {
+            image_rows = layout.image_rows.bind(backing);
+        }
         if (inputs.lora.has_decision_head) {
             decision_host.emplace(sizeof(float) *
                                   std::max<std::size_t>(prefill_chunk, kMaximumDecisionOptions));
@@ -459,7 +480,8 @@ public:
         if (size > capacity) {
             throw std::invalid_argument("prompt exceeds configured context capacity");
         }
-        if (!prompt.images.empty() && (!inputs.features.vision || !model.vision)) {
+        if (!prompt.images.empty() &&
+            (!inputs.features.vision || (!model.vision && !leased_weights))) {
             throw std::invalid_argument("Vision is disabled for this Engine");
         }
         for (const TokenId id : prompt.token_ids) {
@@ -503,8 +525,8 @@ public:
         };
         base->kv_page_entitlement = reach(std::min(full_output, kDecodeReservationWindow));
         base->kv_page_ceiling     = reach(full_output);
-        base->summary.admission = runtime::AdmissionResources{
-            .active_lanes = 1, .main_kv_pages = base->kv_page_entitlement, .backend_kv_pages = 0};
+        base->summary.admission   = runtime::AdmissionResources{
+              .active_lanes = 1, .main_kv_pages = base->kv_page_entitlement, .backend_kv_pages = 0};
         base->summary.service_work_quanta =
             service_work(base->summary, 0) + (base->reusable && !prompt.media.empty());
         return BasePlan(std::move(base));
@@ -547,6 +569,10 @@ public:
                 plan->reuse_base = state.checkpoint.frontier;
             }
         }
+        if (state.kv && state.kv->tail_page_count() && media_after(prompt, plan->reuse_base)) {
+            plan->reuse      = PrefixReusePath::FullReset;
+            plan->reuse_base = 0;
+        }
         std::uint32_t previous = 0;
         for (const std::uint32_t depth : capture_depths) {
             if (depth <= previous) {
@@ -561,6 +587,10 @@ public:
             if (depth > plan->reuse_base) { plan->capture_frontiers.push_back(depth); }
         }
         plan->summary.reusable_prompt_tokens = plan->reuse_base;
+        const bool needs_encoder             = media_after(prompt, plan->reuse_base);
+        plan->summary.kv_tail_pages          = needs_encoder ? tail.tail_pages() : 0;
+        plan->summary.admission.main_kv_pages =
+            plan->kv_page_entitlement + plan->summary.kv_tail_pages;
         plan->summary.service_work_quanta    = service_work(plan->summary, plan->reuse_base) +
                                             plan->capture_frontiers.size() +
                                             (base.reusable && !prompt.media.empty() &&
@@ -568,19 +598,41 @@ public:
         return Plan(std::move(plan));
     }
 
-    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const Plan& plan) const noexcept {
+    bool lease_fits(std::uint32_t lane, const Plan& plan, bool evict) const noexcept {
+        const auto& main = *pool;
+        if (!plan.impl_->summary.kv_tail_pages) { return true; }
+        if (main.tail_busy()) { return false; }
+        std::uint32_t credit = 0, tail_credit = 0;
+        for (std::uint32_t n = 0; n < max_concurrency; ++n) {
+            if (!lanes[n].kv || (n != lane && !(evict && lanes[n].retained))) { continue; }
+            const auto& allocation = *lanes[n].kv;
+            credit += allocation.page_entitlement();
+            if (n != lane || plan.impl_->reuse == PrefixReusePath::FullReset) {
+                tail_credit += allocation.tail_page_count();
+            }
+        }
+        return main.mapped_tail_pages() == tail_credit &&
+               plan.impl_->summary.admission.main_kv_pages <=
+                   main.page_group_count() - (main.entitled_pages() - credit);
+    }
+
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const Plan& plan,
+                                      bool include_encoder = true) const noexcept {
         if (lane >= max_concurrency || plan.impl_ == nullptr || running(lanes[lane])) {
             return false;
         }
+        if (include_encoder && !lease_fits(lane, plan, false)) { return false; }
         const std::uint32_t old = lanes[lane].kv ? lanes[lane].kv->page_entitlement() : 0U;
         return pool->can_replace_entitlement(old, plan.impl_->kv_page_entitlement);
     }
 
-    [[nodiscard]] bool can_admit_lane_after_retained_eviction(std::uint32_t lane,
-                                                              const Plan& plan) const noexcept {
+    [[nodiscard]] bool
+    can_admit_lane_after_retained_eviction(std::uint32_t lane, const Plan& plan,
+                                           bool include_encoder = true) const noexcept {
         if (lane >= max_concurrency || plan.impl_ == nullptr || running(lanes[lane])) {
             return false;
         }
+        if (include_encoder && !lease_fits(lane, plan, true)) { return false; }
         std::uint32_t reclaimable = 0;
         for (std::uint32_t other = 0; other < max_concurrency; ++other) {
             if (other != lane && lanes[other].retained && lanes[other].kv) {
@@ -652,6 +704,7 @@ public:
             state.retained       = false;
             state.decision_state = false;
             state.adapter        = plan.adapter;
+            if (plan.summary.kv_tail_pages) { acquire_vision(state); }
             state.kv->materialize_tokens(prompt_tokens, device.stream);
             install_sampling(lane, plan.sampling);
             state.ledger.assign(prompt.token_ids.begin(), prompt.token_ids.end());
@@ -1331,6 +1384,10 @@ public:
     const KvCodec codec;
     const PersistentLayout<Text> layout;
 
+    runtime::VisionLeaseLayout lease_layout;
+    PagedKVTailBacking tail;
+    std::optional<typename Model::Vision> leased_weights;
+    std::optional<WorkspaceArena> encoder_work;
     DeviceArena persistent;
     WorkspaceArena workspace;
     const std::size_t graph_allowance_bytes;
@@ -1482,6 +1539,7 @@ private:
     void clear_lane(std::uint32_t lane) noexcept {
         LaneState& state = lanes[lane];
         state.kv.reset();
+        state.vision_lease.reset();
         state.prompt.reset();
         state.ledger.clear();
         state.media.clear();
@@ -1509,6 +1567,7 @@ private:
             try {
                 state.kv->trim_tokens(state.execution_frontier);
                 state.kv->cancel_unmapped_entitlement();
+                state.vision_lease.reset();
                 state.prompt.reset();
                 state.capture_frontiers.clear();
                 state.pending   = PendingKind::None;
@@ -1877,6 +1936,7 @@ private:
         state.media              = std::move(facts.media);
         state.execution_frontier = facts.frontier;
         state.ledger_frontier    = static_cast<std::uint32_t>(state.ledger.size());
+        state.vision_lease.reset();
         state.prompt.reset();
         state.adapter   = adapter;
         state.pending   = PendingKind::None;
@@ -1976,9 +2036,9 @@ private:
         const auto base = static_cast<std::int32_t>(prefill_chunk);
         auto* io        = static_cast<std::int32_t*>(prefill_io.data);
         SpanControl span;
-        if (!state.media.empty()) {
+        if (!state.media.empty() && (!encoder_work || state.vision_lease)) {
             span.image_prompt = &*state.prompt;
-            span.image_rows   = image_rows.slice(2, lane, 1);
+            span.image_rows   = image_rows.slice(2, encoder_work ? 0 : lane, 1);
             span.begin        = begin;
         }
         span.width             = width;
@@ -2006,6 +2066,7 @@ private:
         }
         device.synchronize();
         state.cursor = end;
+        if (state.vision_lease && !media_after(*state.prompt, end)) { state.vision_lease.reset(); }
         if (capture != state.capture_frontiers.end() && *capture == end) {
             state.captured.push_back(CapturedContinuation{
                 .depth = end,
@@ -2020,6 +2081,7 @@ private:
         result.summary                 = runtime::BeginSummary{.prompt_tokens        = state.prompt_tokens,
                                                                .reused_prompt_tokens = state.reuse_base,
                                                                .prefix_reuse_path    = state.reuse};
+        result.holding_kv_tail         = bool(state.vision_lease);
         result.processed_prompt_tokens = end - begin;
         result.host_input_consumed     = true;
         if (!last) { return result; }
@@ -2027,6 +2089,7 @@ private:
         const TokenId token = egress[0];
         validate_token(token);
         state.ledger.push_back(token);
+        state.vision_lease.reset();
         state.prompt.reset();
         state.pending   = PendingKind::Begin;
         state.lifecycle = Lifecycle::Pending;
@@ -2375,6 +2438,17 @@ private:
 
     // The tower and text use the same scratch at disjoint times. Projected rows live in a
     // per-lane slab until the last prefill chunk, even if other lanes run in between.
+    static bool media_after(const PreparedPrompt& prompt, std::uint32_t cursor) {
+        if (prompt.images.empty()) { return false; }
+        const auto& last = prompt.images.back();
+        return prompt.media.back().first_pad + last.patch_width * last.patch_height / 4 > cursor;
+    }
+
+    void acquire_vision(LaneState& state) {
+        state.vision_lease = std::make_unique<runtime::VisionLease>(
+            *pool, *model.pinned_vision, lease_layout.weights.bind(tail.alias()), device.stream);
+    }
+
     void encode_uncached_images(std::uint32_t lane, PreparedPrompt& prompt, std::uint32_t reused) {
         if (prompt.images.empty()) { return; }
         const auto started = Clock::now();
@@ -2385,13 +2459,15 @@ private:
             const int patches = image.patch_width * image.patch_height;
             const int cells   = patches / 4;
             if (prompt.media[i].first_pad + cells > reused) {
-                auto scope = workspace.scope();
-                auto input = workspace.alloc(DType::BF16, {1200, patches});
+                auto& scratch = encoder_work ? *encoder_work : workspace;
+                auto scope    = scratch.scope();
+                auto input    = scratch.alloc(DType::BF16, {1200, patches});
                 CUDA_CHECK(cudaMemcpyAsync(input.data, image.pixels.data(), input.bytes(),
                                            cudaMemcpyHostToDevice, device.stream));
-                auto output = image_rows.slice(2, lane, 1).slice(1, offset, cells);
-                encode_image(*model.vision, input, image.patch_width, image.patch_height, workspace,
-                             output, device.stream);
+                auto output =
+                    image_rows.slice(2, encoder_work ? 0 : lane, 1).slice(1, offset, cells);
+                encode_image(leased_weights ? *leased_weights : *model.vision, input,
+                             image.patch_width, image.patch_height, scratch, output, device.stream);
                 encoded = true;
             }
             offset += cells;

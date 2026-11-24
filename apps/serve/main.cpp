@@ -108,8 +108,9 @@ int main(int argc, char** argv) {
                 ninfer::serve::write_console_log(
                     ninfer::serve::ConsoleLogLevel::Info,
                     std::string("OpenAI Decisions: POST /v1/decisions (") +
-                        (load.decision_images_supported ? "text and images"
-                                                        : "text only; images need --vision") +
+                        (load.decision_images_supported
+                             ? "text and images"
+                             : "text only; images need --vision on or dynamic") +
                         "), model names from /v1/models");
                 ninfer::serve::write_console_log(
                     ninfer::serve::ConsoleLogLevel::Info,

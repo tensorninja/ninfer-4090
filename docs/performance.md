@@ -587,12 +587,39 @@ DSpark K=7 together.
 | Features | BF16, B=1 | BF16, B=3 | `rk4v4`, B=1 | `rk4v4`, B=3 |
 |---|---:|---:|---:|---:|
 | Text | 124,800 | 37,376 | 262,144 | 140,736 |
-| Text + Vision | 97,088 | 27,392 | 262,144 | 103,168 |
+| Text + resident Vision (`--vision on`) | 97,088 | 27,392 | 262,144 | 103,168 |
 | Text + DSpark K=7 | 89,024 | 25,728 | 256,384 | 74,176 |
 | All | 66,048 | 17,408 | 190,208 | 50,176 |
 
 At `rk4v4` and B=1, Text and Text + Vision stop at 262,144 tokens, the relative-attention Op's
 visible-key limit, before device memory runs out.
+
+With `--vision dynamic`, this is **text capacity**: an image needs room for its prompt and the
+encoder lease together. `ninfer_vision_capacity ARTIFACT off|on|dynamic` measures the maximum
+per-lane context using the production planner after loading the weights. The placement comparison
+below reports **per-lane context / total auto KV tokens** from the same benchmark, rather than
+reusing the earlier Inkling feature measurements above.
+
+| Model and KV configuration | Off | On (resident) | Dynamic |
+|---|---:|---:|---:|
+| Inkling 2 Mini, BF16, B=1 | 130,624 / 130,624 | 97,088 / 97,088 | 130,560 / 130,560 |
+| Inkling 2 Mini, `rk4v4`, B=3 | 148,032 / 444,096 | 103,168 / 309,504 | 147,968 / 443,904 |
+| Qwen3.8-27B, `rk4v4`, B=1 | 262,144 / 262,144 | 262,144 / 262,144 | 262,144 / 262,144 |
+| Qwen3.8-27B, `rk4v4`, B=3 | 106,944 / 320,832 | 94,464 / 283,392 | 106,880 / 320,640 |
+
+Dynamic rounds the persistent allocation to a whole CUDA VMM granule. Here it finished at the
+same per-lane context as off for Qwen B=1 and one 64-token page per lane below off otherwise.
+
+The benchmark's `ttft` mode compares the first image, a repeat with prefix reuse disabled, and a
+repeat immediately after a text prefill that occupied the entire pool.
+
+Dynamic Vision TTFT on one RTX 4090, in milliseconds (one observation per condition, 80×80
+image, BF16 KV, CUDA Graphs, no continuation cache):
+
+| Model | First image after startup | Repeat, weights cached | After full-pool text prefill |
+|---|---:|---:|---:|
+| Qwen3.8-27B | 346 | 131 | 153 |
+| Inkling 2 Mini | 107 | 39 | 87 |
 
 ### Decode time budget
 

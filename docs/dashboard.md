@@ -337,7 +337,7 @@ the shared input, not another question's answer.
 
 The server checks token budgets and rejects overflow rather than truncating input. These are local
 decision adapters, not a promise of Luna predictions, preprocessing, calibration, or refusal policy.
-Image input requires server startup with `--vision`. Image controls insert native base64 data-URL
+Image input requires server startup with `--vision on` or `--vision dynamic`. Image controls insert native base64 data-URL
 parts and select `low`, `high`, `auto` or `original`; the native JSON remains the request authority.
 The [image profiles and resource limits](serving.md#decisions-image-input) are enforced by the
 server. Existing text-trained adapters have not thereby acquired image-task qualification.

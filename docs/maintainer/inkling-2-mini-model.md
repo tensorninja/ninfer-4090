@@ -806,6 +806,7 @@ persistent region at the lane index (`export/.../lane_state.h`, `impl/runtime/la
 | sliding rings | `core` cyclic KV cache, one layer per sliding visit; position `p` at row `p % 1032` (window 1024 plus 8 verify columns), padded to 1152 rows; BF16 K and V, 8 heads x 128 | 188,743,680 (180 MiB) |
 | conv state | per visit, 4 BF16 `[C, 3]` streams (K 1024, V 1024, attention output 2304, MoE output 2304); 9 slots (1 committed + 8 verify snapshots) | 17,252,352 |
 | global KV | shared paged pool, 64-token pages, `PageMajor` planes, 8 global visits, startup codec | 32 KiB/token BF16, 8.5 KiB/token `rk4v4` |
+| Dynamic Vision | weights in pinned host memory; device weights, encoder scratch and one output slab in the KV tail | shared by image prefills, not per lane |
 | DSpark context | draft layers 0 and 2 as two extra ring layers; draft layer 1 as two BF16 planes in the paged pool | 9.0 MiB + 4 KiB/token |
 
 The rings are always BF16; only the global visits use the KV codec. A round writes at most 8
@@ -911,7 +912,7 @@ image identity and normalizes the pixels on the host into BF16 `[1200, patches]`
 before the first prefill chunk, the Program encodes only the images with a cell at or past the
 reuse depth, writing their projected rows into the lane's image-row slab of
 `min(capacity, vision_max_tokens)` cells.
-The tower and the text use the same workspace at different times. Each prefill chunk's embedding
+In resident mode the tower and text use the same workspace at different times. Dynamic mode instead borrows scratch and one image-row slab from free KV pages until the image prefill consumes it. Each prefill chunk's embedding
 step then copies the slab rows over the placeholder columns it covers, after `embedding_rmsnorm`.
 The slab persists across prefill chunks of other lanes, and the host pixels are released once
 encoded.

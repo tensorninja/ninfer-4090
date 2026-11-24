@@ -5,6 +5,7 @@
 #include "targets/qwen3_8/impl/runtime/workspace_recipe.h"
 
 #include "core/device.h"
+#include "core/paged_kv_tail.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
@@ -634,7 +635,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     }
 
     out.capacity = std::max({out.text_prefill, out.ordinary_round, out.mtp_prefill, out.mtp_round,
-                             out.dflash_context, out.dflash_round, out.vision_encode,
+                             out.dflash_context, out.dflash_round,
+                             plan.features.dynamic_vision ? std::size_t{0} : out.vision_encode,
                              out.decision_pass, out.decision_head});
     return out;
 }
@@ -695,7 +697,7 @@ void validate_target_options(DeviceContext& device, const EngineOptions& options
             options.speculative.draft_tokens > kMaximumDFlashDraftTokens) {
             throw std::invalid_argument("DFlash draft window must be in [1,15]");
         }
-        if (options.enable_vision) {
+        if ((options.vision_mode != ninfer::VisionMode::Off)) {
             throw std::invalid_argument("DFlash and Vision cannot be enabled together");
         }
         break;
@@ -741,7 +743,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->kv_e8_root          = inputs.kv_e8_root;
     impl->persistent          = persistent_layout(*impl);
     impl->workspace           = build_workspace_plan(*impl);
-    if (impl->features.vision) {
+    if (impl->features.vision && !impl->features.dynamic_vision) {
         const std::uint32_t frontend_limit =
             impl->features.vision_max_tokens > 0 ? impl->features.vision_max_tokens : 8192;
         const std::uint32_t merged = std::min(impl->capacity, frontend_limit);
@@ -810,6 +812,10 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             checked_add(impl->persistent.bytes, impl->workspace.capacity, "sequence memory plan"),
             impl->request_transient_capacity_bytes, "request transient reservation"),
         impl->graph_allowance_bytes, "sequence graph allowance");
+    if (impl->features.dynamic_vision) {
+        impl->device_reservation_bytes += PagedKVTailBacking::padding(
+            impl->persistent.bytes, PagedKVTailBacking::allocation_granularity());
+    }
     return impl;
 }
 
@@ -868,11 +874,16 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
     };
     if (minimum_pages < maximum_pages) {
         auto adjacent = build_sequence_candidate(inputs, minimum_pages + 1U);
-        if (adjacent->device_reservation_bytes <= planner->minimum->device_reservation_bytes) {
+        if (adjacent->persistent.bytes <= planner->minimum->persistent.bytes) {
             throw std::logic_error("Qwen3.8 sequence layout has a nonpositive KV capacity stride");
         }
         planner->curve.bytes_per_additional_main_page_group =
-            adjacent->device_reservation_bytes - planner->minimum->device_reservation_bytes;
+            adjacent->persistent.bytes - planner->minimum->persistent.bytes;
+    }
+    if (inputs.features.dynamic_vision) {
+        planner->curve.allocation_granularity = PagedKVTailBacking::allocation_granularity();
+        planner->curve.minimum_padding_bytes  = PagedKVTailBacking::padding(
+            planner->minimum->persistent.bytes, planner->curve.allocation_granularity);
     }
     return planner;
 }

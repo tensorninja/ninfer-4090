@@ -126,10 +126,14 @@ struct GdnProjectionPayload {
     Weight query_key_value_z;
 };
 
-using RuntimeModelView =
-    qwen3_8::ModelView<AttentionProjectionPayload, GdnProjectionPayload, SparseMoePayload,
-                       AttentionProjectionPayload, SparseMoePayload,
-                       qwen3_8::DFlashWeights<kDFlashLayers>, kFullAttentionLayers, kGdnLayers>;
+struct RuntimeModelView
+    : qwen3_8::ModelView<AttentionProjectionPayload, GdnProjectionPayload, SparseMoePayload,
+                         AttentionProjectionPayload, SparseMoePayload,
+                         qwen3_8::DFlashWeights<kDFlashLayers>, kFullAttentionLayers, kGdnLayers> {
+    qwen3_8::VisionWeights bind_vision(DeviceSpan) const {
+        throw std::logic_error("35B-A3B does not support dynamic Vision");
+    }
+};
 using FullAttentionWeights = RuntimeModelView::FullLayer;
 using GdnWeights           = RuntimeModelView::GdnLayer;
 using MtpWeights           = RuntimeModelView::MtpLayer;

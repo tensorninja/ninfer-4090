@@ -209,7 +209,7 @@ export const GLOSSARY = {
   // --- System One --------------------------------------------------------------------------
   systemOne: {
     title: 'System One',
-    body: 'Prefill-only decisions, served through OpenAI Decisions at /v1/decisions (text, and images with --vision) and TypeSafe under /typesafe with kev’s semantics. A decision is one state and a set of typed questions: the engine prefills the state once, then one branch per question that sees the state and itself, and a pointer head turns the readouts at each option into calibrated probabilities. It never samples, decodes or drafts, and runs on the same weights, lanes, KV pool and adapter bank as chat.',
+    body: 'Prefill-only decisions, served through OpenAI Decisions at /v1/decisions (text, and images with --vision on) and TypeSafe under /typesafe with kev’s semantics. A decision is one state and a set of typed questions: the engine prefills the state once, then one branch per question that sees the state and itself, and a pointer head turns the readouts at each option into calibrated probabilities. It never samples, decodes or drafts, and runs on the same weights, lanes, KV pool and adapter bank as chat.',
   },
   decisionLatency: {
     title: 'Decision latency',

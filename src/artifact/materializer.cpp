@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -95,6 +96,19 @@ DeviceArena& MaterializedArtifact::device_arena() {
     return *device_arena_;
 }
 
+MaterializedArtifact MaterializedArtifact::pinned_views(DeviceSpan destination) const {
+    if (!pinned_ || destination.bytes < pinned_->size()) {
+        throw ArtifactError("invalid tensor upload destination");
+    }
+    MaterializedArtifact views;
+    views.objects_.resize(objects_.size());
+    for (const auto& p : pinned_objects_) {
+        views.objects_[p.object.index].device =
+            static_cast<std::byte*>(destination.data) + p.offset;
+    }
+    return views;
+}
+
 MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan& plan,
                                  DeviceContext& device, LoadProgress* progress) {
     MaterializedArtifact out;
@@ -108,6 +122,21 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
     out.stats_.tensor_count          = plan.device_objects.size();
     out.stats_.resource_count        = plan.host_objects.size();
 
+    if (plan.pinned_capacity_bytes) {
+        out.pinned_         = std::make_unique<PinnedHostBuffer>(plan.pinned_capacity_bytes);
+        out.pinned_objects_ = plan.pinned_objects;
+        for (const auto& p : plan.pinned_objects) {
+            const auto payload = reader.payload(reader.objects().at(p.object.index));
+            if (payload.data.size() != p.bytes || p.offset > out.pinned_->size() ||
+                p.bytes > out.pinned_->size() - p.offset) {
+                throw ArtifactError("invalid pinned tensor placement");
+            }
+            std::memcpy(static_cast<std::byte*>(out.pinned_->data()) + p.offset,
+                        payload.data.data(), p.bytes);
+            out.stats_.file_bytes += p.bytes;
+        }
+        out.stats_.tensor_count += plan.pinned_objects.size();
+    }
     for (const HostMaterialization& placement : plan.host_objects) {
         auto& resource            = out.objects_.at(placement.object.index).resource;
         const PayloadSpan payload = reader.payload(reader.objects().at(placement.object.index));

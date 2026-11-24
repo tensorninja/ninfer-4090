@@ -282,33 +282,37 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
 } // namespace
 
 ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const SequencePlanImpl& plan,
-                                   DeviceContext& device_in, std::string_view model_id,
-                                   std::string_view weights_id,
-                                   std::span<const std::uint8_t> artifact_fingerprint)
+                                 DeviceContext& device_in, std::string_view model_id,
+                                 std::string_view weights_id,
+                                 std::span<const std::uint8_t> artifact_fingerprint)
     : model(model_in), device(device_in), capacity(plan.capacity), kv_capacity(plan.kv_capacity),
       max_concurrency(plan.max_concurrency), prefill_chunk(plan.prefill_chunk),
       draft_window(plan.draft_window), speculative_backend(plan.speculative_backend),
-      kv_dtype(plan.kv_dtype), kv_quant_group(plan.kv_quant_group),
-      kv_packed_v(plan.kv_packed_v), kv_rotate_k(plan.kv_rotate_k), kv_rotate_v(plan.kv_rotate_v),
-      kv_packed_k(plan.kv_packed_k), kv_e8_root(plan.kv_e8_root),
-      proposal_head(plan.proposal_head),
-      vision_enabled(plan.features.vision),
-      use_cuda_graph(plan.use_cuda_graph), checkpoint_ring_capacity(plan.turn_checkpoint_ring),
+      kv_dtype(plan.kv_dtype), kv_quant_group(plan.kv_quant_group), kv_packed_v(plan.kv_packed_v),
+      kv_rotate_k(plan.kv_rotate_k), kv_rotate_v(plan.kv_rotate_v), kv_packed_k(plan.kv_packed_k),
+      kv_e8_root(plan.kv_e8_root), proposal_head(plan.proposal_head),
+      vision_enabled(plan.features.vision), use_cuda_graph(plan.use_cuda_graph),
+      checkpoint_ring_capacity(plan.turn_checkpoint_ring),
       kv_payload_bytes(plan.persistent.kv_payload_bytes),
       text_kv_bytes(plan.persistent.decoder.text_kv.payload_bytes()),
       mtp_kv_bytes(plan.persistent.decoder.mtp_kv ? plan.persistent.decoder.mtp_kv->payload_bytes()
                                                   : 0),
       gdn_state_bytes(plan.persistent.decoder.linear_attention.payload_bytes()),
       dflash_kv_bytes(plan.persistent.dflash ? plan.persistent.dflash->kv_payload_bytes() : 0),
-      replay_records_bytes(plan.persistent.replay_records
-                               ? plan.persistent.replay_records->payload_bytes()
-                               : 0),
+      replay_records_bytes(
+          plan.persistent.replay_records ? plan.persistent.replay_records->payload_bytes() : 0),
       graph_allowance_bytes(plan.graph_allowance_bytes), workspace_plan(plan.workspace),
       continuation_compatibility_key(
           make_compatibility_key(plan, model_id, weights_id, artifact_fingerprint)),
       decision_state_compatibility_key(
           image::decision_state_compatibility_key(continuation_compatibility_key)),
-      persistent(plan.persistent.bytes), workspace_storage(plan.workspace.capacity),
+      lease_layout(model.pinned_vision, plan.workspace.vision_encode,
+                   schedule::VisionContext::output_transient_bytes(
+                       std::min(plan.capacity, plan.features.vision_max_tokens))),
+      // A small native-profile image and its chat framing can span two 64-token pages.
+      tail(plan.persistent.bytes, plan.persistent.decoder.text_kv.pool, lease_layout.bytes, 2),
+      persistent(tail.persistent_arena(plan.persistent.bytes)),
+      workspace_storage(plan.workspace.capacity),
       work(DeviceSpan{workspace_storage.base(), workspace_storage.capacity()}),
       round_host(sizeof(TokenId)), continuation_transfer(16U * 1024U * 1024U),
       export_transfer(16U * 1024U * 1024U),
@@ -331,7 +335,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
     if (model.features != plan.features || model.mtp.has_value() != plan.features.mtp() ||
         model.dflash.has_value() != plan.features.dflash() ||
         model.optimized_proposal.has_value() != plan.features.optimized_proposal() ||
-        model.vision.has_value() != plan.features.vision) {
+        (model.vision.has_value() || model.pinned_vision != nullptr) != plan.features.vision) {
         throw std::invalid_argument(
             "Qwen3.8 loaded weights do not match the frozen startup features");
     }
@@ -343,6 +347,11 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
     }
     const DeviceSpan backing = persistent.alloc_bytes(plan.persistent.bytes, 256);
     decoder = std::make_unique<qwen3_8::DecoderState>(backing, plan.persistent.decoder);
+    if (model.pinned_vision) {
+        decoder->text_kv.pool().configure_tail(tail.tail_pages());
+        leased_weights = model.bind_vision(lease_layout.weights.bind(tail.alias()));
+        encoder_work.emplace(lease_layout.scratch.bind(tail.alias()));
+    }
     if (plan.persistent.replay_records) {
         replay_records.emplace(backing, *plan.persistent.replay_records);
     }
@@ -520,13 +529,34 @@ std::string ProgramImplCore::adapter_scope(std::int32_t adapter) const {
     return runtime::lora::adapter_scope(model.lora->fingerprints, adapter);
 }
 
-bool ProgramImplCore::can_admit_lane(std::uint32_t lane, const RequestPlan& plan) const noexcept {
+bool ProgramImplCore::lease_fits(std::uint32_t lane, const RequestPlan& plan,
+                                 bool evict) const noexcept {
+    const auto& main = decoder->text_kv.pool();
+    if (!plan.impl_->summary.kv_tail_pages) { return true; }
+    if (main.tail_busy()) { return false; }
+    std::uint32_t credit = 0, tail_credit = 0;
+    for (std::uint32_t n = 0; n < max_concurrency; ++n) {
+        if (!sequences[n].kv || (n != lane && !(evict && sequences[n].retained))) { continue; }
+        const auto& allocation = sequences[n].kv->text;
+        credit += allocation.page_entitlement();
+        if (n != lane || plan.impl_->reuse == ReusePath::FullReset) {
+            tail_credit += allocation.tail_page_count();
+        }
+    }
+    return main.mapped_tail_pages() == tail_credit &&
+           plan.impl_->summary.admission.main_kv_pages <=
+               main.page_group_count() - (main.entitled_pages() - credit);
+}
+
+bool ProgramImplCore::can_admit_lane(std::uint32_t lane, const RequestPlan& plan,
+                                     bool include_encoder) const noexcept {
     if (lane >= max_concurrency || plan.impl_ == nullptr) { return false; }
     const RequestControl& request = requests[lane];
     if (request.lifecycle == Lifecycle::Prefilling || request.lifecycle == Lifecycle::Active ||
         request.lifecycle == Lifecycle::Pending) {
         return false;
     }
+    if (include_encoder && !lease_fits(lane, plan, false)) { return false; }
     const SequenceState& sequence = sequences[lane];
     const auto can_replace        = [](const PagedKVPool& pool, std::uint32_t old_pages,
                                 std::uint32_t new_pages) {
@@ -544,8 +574,9 @@ bool ProgramImplCore::can_admit_lane(std::uint32_t lane, const RequestPlan& plan
     return can_replace(backend->pool(), old_backend, plan.impl_->backend_kv_page_entitlement);
 }
 
-bool ProgramImplCore::can_admit_lane_after_retained_eviction(
-    std::uint32_t lane, const RequestPlan& plan) const noexcept {
+bool ProgramImplCore::can_admit_lane_after_retained_eviction(std::uint32_t lane,
+                                                             const RequestPlan& plan,
+                                                             bool include_encoder) const noexcept {
     if (lane >= max_concurrency || plan.impl_ == nullptr) { return false; }
     const RequestControl& request = requests[lane];
     if (request.lifecycle == Lifecycle::Prefilling || request.lifecycle == Lifecycle::Active ||
@@ -553,6 +584,7 @@ bool ProgramImplCore::can_admit_lane_after_retained_eviction(
         return false;
     }
 
+    if (include_encoder && !lease_fits(lane, plan, true)) { return false; }
     std::uint32_t reclaimable_text    = 0;
     std::uint32_t reclaimable_backend = 0;
     for (std::uint32_t other = 0; other < max_concurrency; ++other) {
@@ -784,6 +816,13 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
                            prompt_tokens + (initial_mtp_extent == 0 ? 0U : initial_mtp_extent - 1U))
             : speculative_backend == SpeculativeBackend::DFlash ? prompt_tokens
                                                                 : 0U;
+        if (request_plan.vision && encoder_work) {
+            request.vision_lease = std::make_unique<runtime::VisionLease>(
+                decoder->text_kv.pool(), *model.pinned_vision,
+                lease_layout.weights.bind(tail.alias()), device.stream);
+            auto out  = lease_layout.output.bind(tail.alias());
+            transient = {static_cast<std::byte*>(out.data), out.bytes, 256};
+        }
         materialize_sequence_kv(sequence, prompt_tokens, backend_materialized);
         install_sampling(sequence, request, request_plan.sampling);
         sequence.rope_delta = prompt.rope_delta;
@@ -839,7 +878,9 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         auto& staged = *request.prefill;
         if (staged.vision_plan) {
             staged.vision = std::make_unique<schedule::VisionPrefillSession>(
-                device, model, work, staged.prompt, *staged.vision_plan, staged.transient);
+                device, leased_weights ? *leased_weights : *model.vision,
+                encoder_work ? *encoder_work : work, staged.prompt, *staged.vision_plan,
+                staged.transient);
         }
         staged.elapsed_seconds = std::chrono::duration<double>(Clock::now() - started).count();
         request.lifecycle      = Lifecycle::Prefilling;
@@ -2016,6 +2057,7 @@ SpeculativeStats ProgramImplCore::speculative_stats_lane(std::uint32_t lane) con
 }
 
 void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& request) noexcept {
+    request.vision_lease.reset();
     request.prefill.reset();
     request.decision.reset();
     sequence.decision_state = false;
@@ -2916,7 +2958,9 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                                                staged.turn_checkpoint_capture_frontier,
                                                staged.user_turn_capture_frontier);
             if (staged.prompt.has_media()) {
-                if (staged.vision) { mark_workspace_usage(workspace_plan.vision_encode); }
+                if (staged.vision && !encoder_work) {
+                    mark_workspace_usage(workspace_plan.vision_encode);
+                }
                 result = schedule::prefill_multimodal_chunk(schedule_state, staged.prompt,
                                                             staged.vision.get(), nominal,
                                                             capture_frontier, final_candidate);
@@ -2933,6 +2977,9 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                 host_input_consumed = true;
             }
             staged.cursor += result.processed_tokens;
+            if (request.vision_lease && staged.cursor >= staged.vision_plan->uses.back().end) {
+                request.vision_lease.reset();
+            }
             sequence.text_kv_valid = staged.cursor;
             if (staged.prepare_mtp) { sequence.mtp_kv_valid = staged.cursor; }
             if (speculative_backend == SpeculativeBackend::DFlash) {
@@ -2971,7 +3018,8 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                 return runtime::PrefillStepResult{.summary = summary,
                                                   .processed_prompt_tokens =
                                                       processed_prompt_tokens,
-                                                  .host_input_consumed = host_input_consumed};
+                                                  .host_input_consumed = host_input_consumed,
+                                                  .holding_kv_tail = bool(request.vision_lease)};
             }
             if (staged.cursor != staged.prompt_tokens) {
                 throw std::logic_error("staged prefill sampled before the prompt frontier");
@@ -3064,6 +3112,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             host_input_consumed = true;
         }
 
+        request.vision_lease.reset();
         request.prefill.reset();
         request.pending   = PendingCandidate{.kind          = PendingKind::Begin,
                                              .base_E        = 0,

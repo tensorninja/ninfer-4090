@@ -1,3 +1,4 @@
+#include "product/vision_options.h"
 #include "options.h"
 #include "product/prefix_checkpoint_options.h"
 #include "product/speculative_options.h"
@@ -120,7 +121,8 @@ std::string usage_text(const char* argv0) {
            "       [--presence-penalty F] [--frequency-penalty F] [--seed N] [--greedy]\n"
            "       [--stop-token-id N]... [--stop <text>]... [--reasoning-stop <text>]...\n"
            "       [--raw-output] [--print-token-ids] [--no-thinking]\n"
-           "       [--reasoning-effort low|medium|xhigh] [--vision] [--vision-max-tokens N]\n"
+           "       [--reasoning-effort low|medium|xhigh] [--vision off|on|dynamic] "
+           "[--vision-max-tokens N]\n"
            "       [--lora-dir DIR] [--lora-slots N] [--lora-rank N] [--adapter NAME]\n"
            "       [--no-cuda-graph] [--prefix-checkpoint-policy stable-turn|rolling-tool]\n"
            "       [--no-repetition-guard] [--repetition-guard-window N]\n"
@@ -145,7 +147,8 @@ std::string usage_text(const char* argv0) {
            "printed on its own stdout line, an error as {\"detail\": ...}.\n"
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
            "media sources may be local paths, HTTP(S) URLs, or base64 data URIs.\n"
-           "--vision enables image input (and video on Qwen) and loads the fixed Vision GPU "
+           "--vision on keeps Vision resident; dynamic borrows KV capacity for media; off omits "
+           "Vision GPU "
            "allocations.\n"
            "--vision-max-tokens sets the Vision scratchpad token capacity (default 8192).\n"
            "--kv-capacity auto leaves " +
@@ -240,10 +243,9 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--reasoning-effort") {
             options.reasoning_effort = parse_reasoning_effort(value(arg));
         } else if (arg == "--vision") {
-            options.enable_vision = true;
+            options.vision_mode = ninfer::product::parse_vision_mode(value(arg));
         } else if (arg == "--vision-max-tokens" || arg == "--vision-limit") {
             options.vision_max_tokens = parse_u32(value(arg), "vision-max-tokens", false);
-            options.enable_vision     = true;
         } else if (arg == "--lora-dir") {
             options.lora.directory = std::filesystem::path(value(arg));
             if (options.lora.directory.empty()) {
@@ -400,8 +402,10 @@ Options parse_options(int argc, char** argv) {
         throw std::invalid_argument("--kv-capacity must be at least --max-context");
     }
     product::validate_speculative_cli_options(options.speculative);
-    if (options.speculative.backend == SpeculativeBackend::DFlash && options.enable_vision) {
-        throw std::invalid_argument("--spec dflash cannot be combined with --vision");
+    if (options.speculative.backend == SpeculativeBackend::DFlash &&
+        (options.vision_mode != ninfer::VisionMode::Off)) {
+        throw std::invalid_argument(
+            "--spec dflash cannot be combined with --vision on or --vision dynamic");
     }
     if (!options.enable_thinking && options.reasoning_effort) {
         throw std::invalid_argument("--reasoning-effort cannot be combined with --no-thinking");

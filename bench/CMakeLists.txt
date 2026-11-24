@@ -120,3 +120,14 @@ if(NINFER_BUILD_INKLING2_MINI)
     NINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
   target_link_libraries(ninfer_inkling2_decode_bench PRIVATE ninfer_engine)
 endif()
+if(NINFER_BUILD_QWEN3_8_27B OR NINFER_BUILD_INKLING2_MINI)
+  add_executable(ninfer_vision_capacity vision_capacity.cpp)
+  target_compile_definitions(ninfer_vision_capacity PRIVATE
+    VISION_TEST_QWEN=$<BOOL:${NINFER_BUILD_QWEN3_8_27B}>
+    VISION_TEST_INKLING=$<BOOL:${NINFER_BUILD_INKLING2_MINI}>)
+  target_include_directories(ninfer_vision_capacity PRIVATE
+    ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+  target_link_libraries(ninfer_vision_capacity PRIVATE ninfer_engine ninfer_core)
+endif()

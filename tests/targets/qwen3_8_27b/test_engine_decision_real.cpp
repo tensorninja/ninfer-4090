@@ -627,15 +627,24 @@ int exercise(const char* artifact, const char* decision_path) {
     options.max_concurrency          = kConcurrency;
     options.lora.directory           = pool.path();
     options.lora.slots               = 1;
-    options.enable_vision            = true;
+    options.vision_mode              = ninfer::VisionMode::On;
     options.vision_max_tokens        = 512;
     options.continuation_cache.tiers = ninfer::ContinuationCacheTiers::L1L2;
 
+    const auto probe = with_images(mixed_decision());
+    ninfer::DecisionResult resident;
     {
         ninfer::Engine engine(options);
         if (const int result = exercise_engine(engine); result != 0) { return result; }
+        resident = decide(engine, probe, false);
     }
-    return verify_state_restores_from_l3(options);
+    if (const int result = verify_state_restores_from_l3(options); result != 0) { return result; }
+    options.vision_mode = ninfer::VisionMode::Dynamic;
+    ninfer::Engine dynamic(options);
+    if (decide(dynamic, probe, false).probabilities != resident.probabilities) {
+        return fail("dynamic Vision changed cold image decision probabilities");
+    }
+    return verify_chat_and_decisions_are_independent(dynamic);
 }
 
 const char* env_or_null(const char* name) {

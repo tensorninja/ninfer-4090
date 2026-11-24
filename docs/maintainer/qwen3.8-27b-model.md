@@ -481,8 +481,9 @@ Let `C=max_concurrency`.
 | ReplaySSM records | 48 layers × `C` rows × `draft_window+1` convolution/key/value/gate columns | Program lifetime when MTP enabled; one pending round |
 | Continuation hidden | current and turn-checkpoint `[5120,C]` BF16 stores | Program lifetime |
 | Text step buffers | token, positions, logits, verify/draft/sampling tensors | Program lifetime |
-| Program scratch | Text/MTP/Vision phase temporaries | one phase in the shared workspace arena |
-| Vision request transient | encoded Vision output `[8192,V]` | active prefix during request begin |
+| Program scratch | Text/MTP phase temporaries; Vision in resident mode only | shared workspace arena |
+| Vision output | BF16 `[5120,V]` | resident-mode transient or dynamic KV lease, through the consuming prefill chunks |
+| Dynamic Vision | pinned encoder weights; weights + tower scratch + output on device | borrowed main KV tail; no additional resident device storage |
 
 KV memory grows with configured context. The fixed GDN state pool depends only on `C` and always has
 the two current/turn-checkpoint planes; it is independent of the speculative window. Enabling MTP

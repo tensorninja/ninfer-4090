@@ -217,7 +217,7 @@ template <class Text>
     }
     layout.token_counts = builder.add_tensor(DType::I32, {Text::token_domain, lanes}, 256,
                                              "inkling2 sampling token counts");
-    if (inputs.features.vision) {
+    if (inputs.features.vision && !inputs.features.dynamic_vision) {
         const int cells =
             static_cast<int>(std::min(inputs.capacity, inputs.features.vision_max_tokens));
         layout.image_rows = builder.add_tensor(DType::BF16, {Text::hidden, cells, lanes}, 256,
@@ -492,18 +492,23 @@ template <class Variant>
     return builder.peak_bytes(256) + 4096U;
 }
 
-template <class Variant>
-[[nodiscard]] std::size_t workspace_bytes(const PlanInputs& inputs) {
-    const auto chunk = static_cast<std::int32_t>(inputs.prefill_chunk);
-    const auto lanes = static_cast<std::int32_t>(inputs.max_concurrency);
-    std::size_t vision_bytes = 0;
+inline std::size_t encoder_workspace(const PlanInputs& inputs) {
+
     if (inputs.features.vision) {
         const int cells =
             static_cast<int>(std::min(inputs.capacity, inputs.features.vision_max_tokens));
         WorkspaceLayoutBuilder upload;
         (void)upload.alloc(DType::BF16, {1200, 4 * cells});
-        vision_bytes = upload.peak_bytes(256) + vision_workspace_bytes(2, 2 * cells);
+        return upload.peak_bytes(256) + vision_workspace_bytes(2, 2 * cells);
     }
+    return 0;
+}
+
+template <class Variant>
+[[nodiscard]] std::size_t workspace_bytes(const PlanInputs& inputs) {
+    const auto chunk        = static_cast<std::int32_t>(inputs.prefill_chunk);
+    const auto lanes        = static_cast<std::int32_t>(inputs.max_concurrency);
+    const auto vision_bytes = inputs.features.dynamic_vision ? 0U : encoder_workspace(inputs);
     std::size_t speculative = 0;
     if (inputs.features.dspark) {
         for (std::int32_t batch = 1; batch <= lanes; ++batch) {

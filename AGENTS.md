@@ -117,7 +117,7 @@ image/video Vision, MTP, prefix reuse, tiered continuation reuse, CLI, OpenAI/An
 and measurement through the same public `.ninfer` Engine route; the 35B-A3B target additionally
 supports text-only DFlash.
 
-The Inkling 2 Mini target runs Text, image Vision behind `--vision` (no video), DSpark speculative
+The Inkling 2 Mini target runs Text, image Vision behind `--vision on` (no video), DSpark speculative
 decoding (`--spec dspark`, `K` in 1..7, 3 recommended), prefix reuse, tiered L1/L2/L3 continuation
 reuse, CLI, OpenAI/Anthropic serving with Inkling's own tool-call and reasoning formats, and
 measurement through the same public Engine route. It executes the checkpoint's native expert
