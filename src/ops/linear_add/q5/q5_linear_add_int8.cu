@@ -9,12 +9,15 @@
 namespace ninfer::ops::detail {
 namespace {
 
-// Measured on RTX 4090 / sm_89 at T = 512..4096 (GEMM only). k = 6144: eight 32 x 64 warp tiles
-// win from T = 1536 up and stay within 2-6% below it. k = 17408: every CTA contracts 272 groups,
-// so wave quantization dominates; 160-row tiles give 5120 / 160 = 32 row tiles, whole waves at two
-// CTAs per SM, and win 18% at T = 1024 while matching the 128-row tile from T = 1536 up.
-using Residual128Cfg = Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 4, 2, 2, 8, 3, 2>;
-using Residual160Cfg = Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 2, 2, 4, 10, 3, 2>;
+// Measured on RTX 4090 / sm_89 at T = 1024 and 2048 (GEMM only). k = 6144: four 128-token x
+// 32-row warp tiles, 8% faster than eight 32 x 64. k = 17408: every CTA contracts 272 groups, so
+// wave quantization dominates; 160-row tiles give 5120 / 160 = 32 row tiles, whole waves at two
+// CTAs per SM, and win at the default 1024-token prefill chunk. The paired scale load keeps its
+// 64 x 80 warp tile out of local memory (+5%).
+using Residual128Cfg =
+    Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 1, 4, 8, 4, 3, 2, Int8ScaleLoad::Single>;
+using Residual160Cfg =
+    Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 2, 2, 4, 10, 3, 2, Int8ScaleLoad::Paired>;
 
 template <class Cfg>
 void launch_residual(const Tensor& x, const Weight& w, Tensor& residual_out,

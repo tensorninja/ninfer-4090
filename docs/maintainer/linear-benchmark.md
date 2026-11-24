@@ -530,48 +530,65 @@ weights are read as stored in `row-split-k128-v1`.
   bit for bit, and `acc = fma(r, xs, acc)` follows unchanged. No `I2FP` remains in the loop.
 - **Activation layout.** `act_quant_g64` writes INT8 codes permuted within each 64-channel group
   and pads K to 128, the weight `K_pad`. Each warp loads its A operand with one `ldmatrix.x4` per
-  k32 step from an XOR-swizzled tile.
+  k32 step from an XOR-swizzled tile. The kernel stages the FP32 group scales permuted per warp, so
+  a lane reads its `2·mmaM` scales as `float4`s.
+- **Quantizer.** Eight lanes own one (token, group), with one 16-byte load and two 4-byte code
+  stores per lane. Consecutive units walk tokens while the BF16 input fits in 48 MiB, which is
+  L2-resident on this card, and walk groups above that, so the input streams in address order. The
+  arithmetic is unchanged: FP32 `m = max|x|`, `scale = m/127`, `inv = 127/m`, RNE, saturate.
 - **Pipeline.** One cp.async stage per quant group, three stages, one barrier per group, and
   `cp_wait<Stages-2>`. FP16 scales and the Q5 high plane are staged per pair of groups. Every
   schedule targets 2 CTAs/SM.
 
-| Users | Schedule `<codec,warpsM,warpsN,mmaM,mmaN,stages,CTAs/SM>` | CTA tile tok×rows | Warps | Regs / stack |
+| Users | Schedule `<codec,warpsM,warpsN,mmaM,mmaN,stages,CTAs/SM,scale load>` | CTA tile tok×rows | Warps | Regs / stack |
 |---|---|---|---:|---|
-| proj Q4, SwiGLU Q4 | `<Q4,2,2,4,8,3,2>` | 128×128 (SwiGLU: 64 gate + 64 up) | 4 | 255 / 8 to 16 B |
-| proj Q5, `linear_add` K=6144 | `<Q5,4,2,2,8,3,2>` | 128×128 | 8 | 128 / 0 |
-| `linear_add` K=17408 | `<Q5,2,2,4,10,3,2>` | 128×160 | 4 | 255 / 64 to 112 B |
+| proj Q4/Q5, SwiGLU Q4, `linear_add` K=6144 | `<Q·,1,4,8,4,3,2,Single>` | 128×128 (SwiGLU: 64 gate + 64 up) | 4 | 255 / 0 |
+| `linear_add` K=17408 | `<Q5,2,2,4,10,3,2,Paired>` | 128×160 | 4 | 255 / 0 (ragged T: 88 B) |
 
-Q5 at `<Q5,2,2,4,8,3,2>` spills enough to lose to the 8-warp tile, which runs 16.7 to 17.4
-non-IMMA instructions per IMMA against 8.3 to 8.9 for the 4-warp Q4 tile. The K=17408 down projection has
-`N=5120`; 160-row tiles give 32 row tiles, so `T=1024` launches exactly 256 CTAs (one full wave at
-2 CTAs/SM on 128 SMs) instead of the 320 CTAs (1.25 waves) of 128-row tiles. That outweighs its
-spill and is about 18% faster at `T=1024`.
+A 128-token × 32-row warp tile feeds each lifted weight register to eight token tiles, which keeps
+the Q5 high-plane lift off the critical path. GEMM-only at `T=1024`, it is 14 to 17% faster than
+eight 32 × 64 warp tiles for Q5 and 3 to 8% faster than four 64 × 64 for Q4. The K=17408 down
+projection has `N=5120`; 160-row tiles give 32 row tiles, so `T=1024` launches exactly 256 CTAs
+(one full wave at 2 CTAs/SM on 128 SMs) instead of the 320 CTAs (1.25 waves) of 128-row tiles. Its
+64 × 80 warp tile fits in registers only with the paired scale load, one 8-byte load of both
+channels' FP16 scale pairs, which adds 5%. The same load spills the 128 × 32 tile, so it is a
+per-schedule choice. At `T=2048` the 128-row tile would be 6% faster for K=17408, but the default
+prefill chunk is 1024 tokens.
 
-Every output is bitwise identical to the previous kernels. An out-of-tree harness compared the old
-and new kernels on the same inputs: proj Q4/Q5 with two jobs, SwiGLU, and residual at K=17408 and
-K=6144, at T = 17, 300, 1024 and 2048. All 45 comparisons were equal. The in-tree A8 conformance
-tests check the same route against the FP64 oracle.
+Ablations of the gdn Q5 kernel at `T=2048` gain 21% without the global-to-shared copies, 2%
+without the code lift and 4% without the rescale `FFMA`s. The cp.async load path is now the
+largest remaining cost. Larger tiles at 1 CTA/SM and a weight-stationary variant were slower.
+
+Every output is bitwise identical to the original kernels. An out-of-tree harness compared them
+with the current kernels and quantizer on the same inputs: proj Q4/Q5 with two jobs, SwiGLU, and
+residual at K=17408 and K=6144, at T = 17, 300, 1024 and 2048. All 44 comparisons were equal. The
+quantizer alone also matched for K = 200, 1000, 1002, 1004, 5120, 6144 and 17408 at T up to 4096,
+which covers both unit orders and the scalar tail path. The in-tree A8 conformance tests check the
+same route against the FP64 oracle.
 
 ### 10.3 Measured per-Op results
 
 Each figure is the whole Op, including `act_quant_g64`. A8 policy, cold cache, 10 warmups and 100
-samples, median. Both kernels were measured in one locked session, with the SM clock at 2730 MHz
-throughout and the board drawing 230 to 250 W.
+samples, median. "Original" is the kernel that still used `I2FP`, and "I2FP-free" is the first
+version of section 10.2 with the previous schedules and quantizer. Those two were measured in one
+locked session at 2730 MHz. "Current" was measured later at 2715 to 2730 MHz, with the board
+drawing about 240 W.
 
-| Op | Shape `[N,K]` | T | Before µs | After µs | Before TFLOP/s | After TFLOP/s | Speedup |
+| Op | Shape `[N,K]` | T | Original µs | I2FP-free µs | Current µs | Current TFLOP/s | vs original |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `linear_swiglu` Q4 | `[34816,5120]` | 1024 | 1537.0 | 899.1 | 237.5 | 406.1 | 1.71× |
-| | | 2048 | 2921.5 | 1766.4 | 249.9 | 413.4 | 1.65× |
-| `attn_input_proj` Q4+Q5 | `[14336,5120]` | 1024 | 694.3 | 489.3 | 216.5 | 307.2 | 1.42× |
-| | | 2048 | 1350.7 | 856.1 | 222.6 | 351.2 | 1.58× |
-| `gdn_input_proj` Q4+Q5 | `[16384,5120]` | 1024 | 777.2 | 522.2 | 221.0 | 329.0 | 1.49× |
-| | | 2048 | 1523.7 | 1004.5 | 225.5 | 342.1 | 1.52× |
-| `linear_add` Q5 | `[5120,17408]` | 1024 | 1039.2 | 602.1 | 175.7 | 303.2 | 1.73× |
-| | | 2048 | 2033.6 | 1175.6 | 179.5 | 310.6 | 1.73× |
-| `linear_add` Q5 | `[5120,6144]` | 1024 | 417.6 | 266.2 | 154.3 | 242.0 | 1.57× |
-| | | 2048 | 810.0 | 436.0 | 159.1 | 295.6 | 1.86× |
+| `linear_swiglu` Q4 | `[34816,5120]` | 1024 | 1537.0 | 899.1 | 849.9 | 429.5 | 1.81× |
+| | | 2048 | 2921.5 | 1766.4 | 1654.8 | 441.2 | 1.77× |
+| `attn_input_proj` Q4+Q5 | `[14336,5120]` | 1024 | 694.3 | 489.3 | 435.2 | 345.4 | 1.60× |
+| | | 2048 | 1350.7 | 856.1 | 767.0 | 392.0 | 1.76× |
+| `gdn_input_proj` Q4+Q5 | `[16384,5120]` | 1024 | 777.2 | 522.2 | 458.8 | 374.4 | 1.69× |
+| | | 2048 | 1523.7 | 1004.5 | 887.8 | 387.0 | 1.72× |
+| `linear_add` Q5 | `[5120,17408]` | 1024 | 1039.2 | 602.1 | 584.7 | 312.2 | 1.78× |
+| | | 2048 | 2033.6 | 1175.6 | 1126.3 | 324.1 | 1.81× |
+| `linear_add` Q5 | `[5120,6144]` | 1024 | 417.6 | 266.2 | 250.9 | 256.8 | 1.66× |
+| | | 2048 | 810.0 | 436.0 | 417.8 | 308.4 | 1.94× |
 
-The best route now reaches 60% of the INT8 instruction peak. With the conversion pipe gone, issue
-slots are the remaining limit. The per-group rescale costs two `FFMA` per accumulator element (four
-per IMMA), and fragment loads and the code lift add to it. The 8-warp Q5 tile, with the fewest
-accumulators per warp, shows the limit most.
+The best route reaches 64% of the INT8 instruction peak. End to end, the current schedules and
+quantizer raised Qwen3.8-27B prefill from 5,552 / 5,457 / 4,453 / 3,875 to
+5,989 / 5,884 / 4,723 / 4,080 tok/s at 4.8k / 19k / 76k / 118k prompt tokens (+5 to 8%). Both runs
+used `rk4v4` KV and 1024-token chunks, with prefix reuse and the continuation cache off, and
+averaged about 2,520 MHz SM under sustained load.

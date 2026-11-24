@@ -9,12 +9,12 @@
 namespace ninfer::ops::detail {
 namespace {
 
-// Measured on RTX 4090 / sm_89 at the attention and GDN job sets, T = 512..4096 (GEMM only). Q4
-// takes four 64 x 64 warp tiles, two CTAs per SM. The Q5 high-plane lift costs about twice the Q4
-// lift per weight register; with 64-token warp tiles that pushes the schedule into spills, so Q5
-// takes eight 32 x 64 warp tiles at 128 registers instead (10-14% faster).
-using Q4Cfg = Int8RowSplitGemmSchedule<Int8GemmCodec::Q4, 2, 2, 4, 8, 3, 2>;
-using Q5Cfg = Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 4, 2, 2, 8, 3, 2>;
+// Measured on RTX 4090 / sm_89 at the attention and GDN job sets, T = 1024 and 2048 (GEMM only).
+// Both codecs take four 128-token x 32-row warp tiles, two CTAs per SM: each lifted weight register
+// feeds eight token tiles, which keeps the Q5 high-plane lift off the critical path (Q5 +14-17%
+// over eight 32 x 64 warp tiles, Q4 +3-4% over four 64 x 64).
+using Q4Cfg = Int8RowSplitGemmSchedule<Int8GemmCodec::Q4, 1, 4, 8, 4, 3, 2, Int8ScaleLoad::Single>;
+using Q5Cfg = Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 1, 4, 8, 4, 3, 2, Int8ScaleLoad::Single>;
 
 // Every job of one codec runs in one grid, so the narrow key/value ranges share waves with the
 // wide ones instead of leaving most of the machine idle in a launch of their own.

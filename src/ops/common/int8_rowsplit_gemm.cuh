@@ -38,7 +38,7 @@
 //                 chunk c ^ ((r >> 1) & 3), so each 8-row ldmatrix phase hits 8 bank groups
 //   W[BN][32]     packed weight codes of the group; the 8-byte loads of a half warp read one
 //                 contiguous 128-byte span
-//   Xs[BM]        FP32 activation group scales
+//   Xs[BM]        FP32 activation group scales, permuted per warp by xs_slot
 // per group pair:
 //   Ws[BN][2]     FP16 weight scales
 //   Wh[BN][16]    Q5 high-plane bytes
@@ -59,6 +59,10 @@ namespace ninfer::ops::detail {
 
 enum class Int8GemmCodec { Q4, Q5 };
 enum class Int8GemmEpilogue { Store, AddResidual, SwiGlu };
+// How a lane reads the FP16 weight scales of its two channels: two 2-byte loads, or one 8-byte load
+// of both channels' group pairs. Bitwise identical; the choice only moves register allocation, and
+// is measured per schedule (the paired load removes the 10-row-tile spill and spills 4-row tiles).
+enum class Int8ScaleLoad { Single, Paired };
 
 struct Int8RowSplitStorage {
     static constexpr int kGroupK             = 64;
@@ -68,7 +72,7 @@ struct Int8RowSplitStorage {
 };
 
 template <Int8GemmCodec Codec_, int WarpsM_, int WarpsN_, int MmaM_, int MmaN_, int Stages_,
-          int MinBlocks_>
+          int MinBlocks_, Int8ScaleLoad ScaleLoad_>
 struct Int8RowSplitGemmSchedule {
     static constexpr Int8GemmCodec kCodec = Codec_;
     static constexpr bool kQ5             = Codec_ == Int8GemmCodec::Q5;
@@ -79,6 +83,7 @@ struct Int8RowSplitGemmSchedule {
     static constexpr int kMmaN      = MmaN_; // 8-row tiles per warp
     static constexpr int kStages    = Stages_;
     static constexpr int kMinBlocks = MinBlocks_;
+    static constexpr bool kPairedScaleLoad = ScaleLoad_ == Int8ScaleLoad::Paired;
 
     static constexpr int kWarps     = kWarpsM * kWarpsN;
     static constexpr int kThreads   = kWarps * 32;
@@ -101,6 +106,15 @@ struct Int8RowSplitGemmSchedule {
     // Undoes the exact 16q (Q4) / 8q (Q5) code lift inside the weight scale.
     static constexpr float kScaleLift = kQ5 ? 0.125f : 0.0625f;
 
+    // Xs slot of CTA token r. Inside a warp's 16 * MT tokens, token mi * 16 + h * 8 + j sits at
+    // j * 2 * MT + 2 * mi + h, so a lane's 2 * MT scales are contiguous and load as float4s.
+    __host__ __device__ static constexpr int xs_slot(int r) {
+        const int span = kMmaM * 16;
+        const int rr   = r % span;
+        return (r - rr) + (rr & 7) * 2 * kMmaM + (rr >> 4) * 2 + ((rr >> 3) & 1);
+    }
+
+    static_assert(kMmaM % 2 == 0, "the activation scales of two token tiles load as one float4");
     static_assert(kMmaN % 2 == 0, "the SwiGLU fold splits a warp's row tiles into gate and up");
     static_assert(kStages >= 3, "the single-barrier pipeline needs at least three stages");
     static_assert(kStageBytes % 16 == 0 && kPairBytes % 16 == 0);
@@ -252,9 +266,9 @@ void int8_rowsplit_gemm_kernel(const __grid_constant__ Int8GemmArgs args) {
             if (BM % NTH == 0 || r < BM) {
                 const float* src = xs + static_cast<std::int64_t>(g) * cols + t0 + r;
                 if (Full || t0 + r < cols) {
-                    cp_async<4>(xsdst + r, src);
+                    cp_async<4>(xsdst + S::xs_slot(r), src);
                 } else {
-                    cp_async_zfill<4>(xsdst + r, xs, 0);
+                    cp_async_zfill<4>(xsdst + S::xs_slot(r), xs, 0);
                 }
             }
         }
@@ -335,8 +349,15 @@ void int8_rowsplit_gemm_kernel(const __grid_constant__ Int8GemmArgs args) {
                     af[mi][h][0], af[mi][h][1], af[mi][h][2], af[mi][h][3],
                     smem_addr(xbase + (mi * 16 + row) * 64 + ((c ^ ((row >> 1) & 3)) * 16)));
             }
-            xr[mi][0] = xsbase[wm * MT * 16 + mi * 16 + gr];
-            xr[mi][1] = xsbase[wm * MT * 16 + mi * 16 + gr + 8];
+        }
+#pragma unroll
+        for (int v = 0; v < MT / 2; ++v) {
+            const float4 q =
+                *reinterpret_cast<const float4*>(xsbase + wm * MT * 16 + gr * 2 * MT + 4 * v);
+            xr[2 * v][0]     = q.x;
+            xr[2 * v][1]     = q.y;
+            xr[2 * v + 1][0] = q.z;
+            xr[2 * v + 1][1] = q.w;
         }
 
 #pragma unroll
@@ -358,11 +379,19 @@ void int8_rowsplit_gemm_kernel(const __grid_constant__ Int8GemmArgs args) {
                 b[3] = q4_lift_odd(w.y);
             }
             // Weight scales of the accumulator's two channels 2gc and 2gc + 1.
-            const std::uint16_t* ws16 = reinterpret_cast<const std::uint16_t*>(pbase);
-            const float w0 =
-                __half2float(__ushort_as_half(ws16[(r8 + 2 * gc) * 2 + parity])) * S::kScaleLift;
-            const float w1 = __half2float(__ushort_as_half(ws16[(r8 + 2 * gc + 1) * 2 + parity])) *
-                             S::kScaleLift;
+            std::uint16_t s0;
+            std::uint16_t s1;
+            if constexpr (S::kPairedScaleLoad) {
+                const uint2 sc = *reinterpret_cast<const uint2*>(pbase + (r8 + 2 * gc) * 4);
+                s0             = static_cast<std::uint16_t>(parity ? sc.x >> 16 : sc.x);
+                s1             = static_cast<std::uint16_t>(parity ? sc.y >> 16 : sc.y);
+            } else {
+                const std::uint16_t* ws16 = reinterpret_cast<const std::uint16_t*>(pbase);
+                s0                        = ws16[(r8 + 2 * gc) * 2 + parity];
+                s1                        = ws16[(r8 + 2 * gc + 1) * 2 + parity];
+            }
+            const float w0  = __half2float(__ushort_as_half(s0)) * S::kScaleLift;
+            const float w1  = __half2float(__ushort_as_half(s1)) * S::kScaleLift;
             const float nb0 = w0 * -kInt8MagicBias;
             const float nb1 = w1 * -kInt8MagicBias;
 

@@ -10,8 +10,10 @@ namespace ninfer::ops::detail {
 namespace {
 
 // A CTA stages 64 gate rows and their 64 up rows, so one contraction yields both projections and
-// the SiLU product pairs them in registers.
-using Int8FoldedCfg = Int8RowSplitGemmSchedule<Int8GemmCodec::Q4, 2, 2, 4, 8, 3, 2>;
+// the SiLU product pairs them in registers. Four 128-token x 32-row warp tiles measured 7% faster
+// than four 64 x 64 on RTX 4090 at T = 1024 and 2048.
+using Int8FoldedCfg =
+    Int8RowSplitGemmSchedule<Int8GemmCodec::Q4, 1, 4, 8, 4, 3, 2, Int8ScaleLoad::Single>;
 
 } // namespace
 
