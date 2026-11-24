@@ -117,6 +117,15 @@ public:
 
     [[nodiscard]] const ServeOptions& options() const noexcept { return options_; }
 
+    [[nodiscard]] RequestLimits request_limits() const noexcept {
+        return {.default_max_tokens       = options_.default_max_tokens,
+                .numeric_reasoning_effort = prompt_capabilities_.reasoning_effort.numeric};
+    }
+
+    [[nodiscard]] bool media_enabled() const noexcept {
+        return (vision_mode_ != ninfer::VisionMode::Off) && prompt_capabilities_.media_input;
+    }
+
     [[nodiscard]] ninfer::LoadSummary load_summary() const { return engine_->load_summary(); }
 
     [[nodiscard]] ninfer::MemorySummary memory_summary() const { return engine_->memory_summary(); }
@@ -191,6 +200,8 @@ private:
     std::unique_ptr<ninfer::Engine> engine_;
     ninfer::PromptCapabilities prompt_capabilities_;
     bool decision_images_supported_ = false;
+    // The Engine's startup-resolved mode; options_.vision_mode may still be Auto.
+    ninfer::VisionMode vision_mode_ = ninfer::VisionMode::Off;
     std::shared_ptr<RequestCapacity> request_capacity_;
     std::shared_ptr<MediaInputCapacity> media_input_capacity_;
 };

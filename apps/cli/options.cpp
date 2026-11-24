@@ -1,3 +1,4 @@
+#include "product/vision_options.h"
 #include "options.h"
 #include "product/prefix_checkpoint_options.h"
 #include "product/speculative_options.h"
@@ -113,14 +114,15 @@ std::string usage_text(const char* argv0) {
            "[--systemone-probabilities] [--systemone-dump-prepared FILE]\n"
            "[--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new N]\n"
            "[--device N]\n"
-           "[--kv-dtype bf16|int8|rk8v4|rk4v4|rk2v4-e8] [--spec mtp|dflash --draft-tokens "
+           "[--kv-dtype bf16|int8|rk8v4|rk4v4|rk2v4-e8] [--spec mtp|dflash|dspark --draft-tokens "
            "N]\n"
            "       [--lm-head-draft]\n"
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
            "       [--presence-penalty F] [--frequency-penalty F] [--seed N] [--greedy]\n"
            "       [--stop-token-id N]... [--stop <text>]... [--reasoning-stop <text>]...\n"
            "       [--raw-output] [--print-token-ids] [--no-thinking]\n"
-           "       [--reasoning-effort low|medium|xhigh] [--vision] [--vision-max-tokens N]\n"
+           "       [--reasoning-effort low|medium|xhigh] [--vision off|on|dynamic] "
+           "[--vision-max-tokens N]\n"
            "       [--lora-dir DIR] [--lora-slots N] [--lora-rank N] [--adapter NAME]\n"
            "       [--no-cuda-graph] [--prefix-checkpoint-policy stable-turn|rolling-tool]\n"
            "       [--no-repetition-guard] [--repetition-guard-window N]\n"
@@ -145,8 +147,13 @@ std::string usage_text(const char* argv0) {
            "printed on its own stdout line, an error as {\"detail\": ...}.\n"
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
            "media sources may be local paths, HTTP(S) URLs, or base64 data URIs.\n"
-           "--vision enables image/video input and loads the fixed Vision GPU allocations.\n"
+           "--vision on keeps Vision resident; dynamic borrows KV capacity for media; off omits "
+           "Vision GPU allocations. Without --vision the Engine selects off with DFlash, on\n"
+           "Qwen3.6-35B-A3B, or for an artifact without Vision weights; otherwise dynamic when\n"
+           "its lease fits the KV pool, else on.\n"
            "--vision-max-tokens sets the Vision scratchpad token capacity (default 8192).\n"
+           "--draft-tokens accepts 1..5 for MTP, 1..7 for DFlash on Qwen3.8-27B, 1..15 for DFlash\n"
+           "on Qwen3.6-35B-A3B, and 1..7 for DSpark.\n"
            "--kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            " MiB of sizing headroom.\n"
@@ -239,10 +246,9 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--reasoning-effort") {
             options.reasoning_effort = parse_reasoning_effort(value(arg));
         } else if (arg == "--vision") {
-            options.enable_vision = true;
+            options.vision_mode = ninfer::product::parse_vision_mode(value(arg));
         } else if (arg == "--vision-max-tokens" || arg == "--vision-limit") {
             options.vision_max_tokens = parse_u32(value(arg), "vision-max-tokens", false);
-            options.enable_vision     = true;
         } else if (arg == "--lora-dir") {
             options.lora.directory = std::filesystem::path(value(arg));
             if (options.lora.directory.empty()) {
@@ -399,8 +405,10 @@ Options parse_options(int argc, char** argv) {
         throw std::invalid_argument("--kv-capacity must be at least --max-context");
     }
     product::validate_speculative_cli_options(options.speculative);
-    if (options.speculative.backend == SpeculativeBackend::DFlash && options.enable_vision) {
-        throw std::invalid_argument("--spec dflash cannot be combined with --vision");
+    if (options.speculative.backend == SpeculativeBackend::DFlash &&
+        (options.vision_mode == VisionMode::On || options.vision_mode == VisionMode::Dynamic)) {
+        throw std::invalid_argument(
+            "--spec dflash cannot be combined with --vision on or --vision dynamic");
     }
     if (!options.enable_thinking && options.reasoning_effort) {
         throw std::invalid_argument("--reasoning-effort cannot be combined with --no-thinking");

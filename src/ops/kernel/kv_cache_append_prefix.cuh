@@ -9,7 +9,6 @@ namespace ninfer::ops {
 
 inline constexpr int kKVCacheAppendPrefixHeadDim = 128;
 inline constexpr int kKVCacheAppendPrefixHeads   = 8;
-inline constexpr int kKVCacheAppendPrefixWindow  = 4096;
 inline constexpr int kKVCacheAppendPrefixPage    = 64;
 
 __device__ __forceinline__ void kv_cache_append_prefix_copy_cyclic_unit(
@@ -51,7 +50,11 @@ __device__ __forceinline__ void kv_cache_append_prefix_copy_paged_unit(
     const std::int64_t dst =
         static_cast<std::int64_t>(d) +
         static_cast<std::int64_t>(kKVCacheAppendPrefixHeadDim) *
-            (page_offset + kKVCacheAppendPrefixPage * (physical_page + physical_pages * kv_head));
+            (page_offset +
+             kKVCacheAppendPrefixPage *
+                 (physical_pages
+                      ? physical_page + static_cast<std::int64_t>(physical_pages) * kv_head
+                      : kv_head + 8LL * physical_page));
 
     const int4 k0                               = *reinterpret_cast<const int4*>(&k[src]);
     const int4 v0                               = *reinterpret_cast<const int4*>(&v[src]);
@@ -68,7 +71,7 @@ __global__ void kv_cache_append_prefix_cyclic_kernel(
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ counts,
     const std::int32_t* __restrict__ lanes, __nv_bfloat16* __restrict__ cache_k,
     __nv_bfloat16* __restrict__ cache_v, int min_count, int max_count, int width,
-    int padded_capacity) {
+    int padded_capacity, int capacity) {
     constexpr int UnitsPerToken  = kKVCacheAppendPrefixHeads * 8;
     constexpr int TokensPerBlock = 256 / UnitsPerToken;
     static_assert(TokensPerBlock * UnitsPerToken == 256);
@@ -93,7 +96,8 @@ __global__ void kv_cache_append_prefix_cyclic_kernel(
     const int token         = static_cast<int>(blockIdx.x) * TokensPerBlock + local_token;
     if (token >= count) return;
     const int position = positions[token];
-    const int slot     = position & (kKVCacheAppendPrefixWindow - 1);
+    const int slot =
+        (capacity & (capacity - 1)) == 0 ? position & (capacity - 1) : position % capacity;
     kv_cache_append_prefix_copy_cyclic_unit(k, v, cache_k, cache_v, token, unit_in_token, slot,
                                             padded_capacity);
 }

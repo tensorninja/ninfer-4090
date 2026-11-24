@@ -20,6 +20,7 @@ import torch
 
 from .numeric import (
     DirectFormat,
+    EXPERT_PLANE_FORMATS,
     Nvfp4Format,
     NumericFormat,
     QuantFormat,
@@ -101,6 +102,8 @@ BLOCKSCALE_K16_M128X4_V1 = Layout(
     frozenset(("NVFP4",)),
 )
 
+EXPERT_PLANE_V1 = Layout("expert-plane-row-major-v1", 256, frozenset(EXPERT_PLANE_FORMATS))
+
 LAYOUTS = MappingProxyType(
     {
         layout.name: layout
@@ -108,6 +111,7 @@ LAYOUTS = MappingProxyType(
             CONTIGUOUS_LE_V1,
             ROW_SPLIT_K128_V1,
             BLOCKSCALE_K16_M128X4_V1,
+            EXPERT_PLANE_V1,
         )
     }
 )
@@ -243,6 +247,11 @@ def encoded_size(
         raise ValueError(
             f"layout {layout_spec.name!r} does not accept format {numeric_spec.name!r}"
         )
+    if layout_spec is EXPERT_PLANE_V1:
+        e, n, k = _shape(shape, rank=3)
+        if numeric_spec.name == "E2M1" and k % 2:
+            raise ValueError("packed E2M1 rows require an even last dimension")
+        return e * n * (k // 2 if numeric_spec.name == "E2M1" else k)
     if layout_spec is CONTIGUOUS_LE_V1:
         if not isinstance(numeric_spec, DirectFormat):
             raise ValueError("contiguous-le-v1 requires a direct format")

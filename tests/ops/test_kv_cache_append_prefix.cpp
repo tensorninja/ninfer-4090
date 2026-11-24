@@ -30,11 +30,11 @@ std::size_t input_index(int d, int head, int token) {
                 static_cast<std::size_t>(kKVHeads) * static_cast<std::size_t>(token));
 }
 
-std::size_t cyclic_cache_index(int d, int head, int slot) {
+std::size_t cyclic_cache_index(int d, int head, int slot, int stride = kWindow) {
     return static_cast<std::size_t>(d) +
            static_cast<std::size_t>(kHeadDim) *
                (static_cast<std::size_t>(slot) +
-                static_cast<std::size_t>(kWindow) * static_cast<std::size_t>(head));
+                static_cast<std::size_t>(stride) * static_cast<std::size_t>(head));
 }
 
 std::size_t paged_cache_index(int d, int head, int position,
@@ -63,15 +63,18 @@ void append_oracle(std::vector<std::uint16_t>& cache_k, std::vector<std::uint16_
                    const std::vector<std::uint16_t>& input_k,
                    const std::vector<std::uint16_t>& input_v,
                    const std::vector<std::int32_t>& positions, int commit_count, bool cyclic,
-                   const std::vector<std::int32_t>& mapping) {
+                   const std::vector<std::int32_t>& mapping, bool draft_geometry = false) {
     for (int token = 0; token < commit_count; ++token) {
         const int position = positions[static_cast<std::size_t>(token)];
-        const int slot     = cyclic ? position % kWindow : 0;
+        const int slot     = cyclic ? position % (draft_geometry ? 1032 : kWindow) : 0;
         for (int head = 0; head < kKVHeads; ++head) {
             for (int d = 0; d < kHeadDim; ++d) {
                 const auto src = input_index(d, head, token);
-                const auto dst = cyclic ? cyclic_cache_index(d, head, slot)
-                                        : paged_cache_index(d, head, position, mapping);
+                const auto dst =
+                    cyclic ? cyclic_cache_index(d, head, slot, draft_geometry ? 1152 : kWindow)
+                    : draft_geometry
+                        ? d + 128 * (position % 64 + 64 * (head + 8 * mapping.at(position / 64)))
+                        : paged_cache_index(d, head, position, mapping);
                 cache_k[dst]   = input_k[src];
                 cache_v[dst]   = input_v[src];
             }
@@ -106,13 +109,15 @@ CyclicKVCacheLayerView cyclic_view(GuardedDeviceBuffer& k, GuardedDeviceBuffer& 
 }
 
 int run_case(int tokens, int commit_count, int first_position, bool cyclic,
-             std::vector<std::int32_t> mapping = {}, int min_count = 0) {
+             std::vector<std::int32_t> mapping = {}, int min_count = 0,
+             bool draft_geometry = false) {
     if (!cyclic && mapping.size() != kLogicalPages) {
         throw std::invalid_argument("paged prefix case requires a complete mapping");
     }
     const std::size_t input_count = static_cast<std::size_t>(kHeadDim) * kKVHeads * tokens;
     const std::size_t cache_count =
-        static_cast<std::size_t>(kHeadDim) * kKVHeads * (cyclic ? kWindow : kPage * kPhysicalPages);
+        static_cast<std::size_t>(kHeadDim) * kKVHeads *
+        (cyclic ? (draft_geometry ? 1152 : kWindow) : kPage * kPhysicalPages);
     const auto host_k = patterned_bits(input_count, 0x10203040u + static_cast<unsigned>(tokens));
     const auto host_v =
         patterned_bits(input_count, 0x50607080u + static_cast<unsigned>(commit_count));
@@ -124,7 +129,8 @@ int run_case(int tokens, int commit_count, int first_position, bool cyclic,
     }
     auto expected_k = initial_k;
     auto expected_v = initial_v;
-    append_oracle(expected_k, expected_v, host_k, host_v, positions, commit_count, cyclic, mapping);
+    append_oracle(expected_k, expected_v, host_k, host_v, positions, commit_count, cyclic, mapping,
+                  draft_geometry);
 
     DeviceBuffer d_k         = to_device(host_k);
     DeviceBuffer d_v         = to_device(host_v);
@@ -147,11 +153,24 @@ int run_case(int tokens, int commit_count, int first_position, bool cyclic,
         .max_count = static_cast<std::uint32_t>(tokens),
     };
     if (cyclic) {
+        auto cache = cyclic_view(cache_k, cache_v);
+        if (draft_geometry) {
+            cache.capacity        = 1032;
+            cache.padded_capacity = 1152;
+            cache.k               = Tensor(cache_k.data(), DType::BF16, {128, 1152, 8});
+            cache.v               = Tensor(cache_v.data(), DType::BF16, {128, 1152, 8});
+        }
         ops::kv_cache_append_prefix(k, v, position_tensor, count_tensor, selector_tensor, envelope,
-                                    cyclic_view(cache_k, cache_v), nullptr);
+                                    cache, nullptr);
     } else {
-        ops::kv_cache_append_prefix(k, v, position_tensor, count_tensor, selector_tensor, envelope,
-                                    paged_view(cache_k, cache_v, d_table), nullptr);
+        auto cache = paged_view(cache_k, cache_v, d_table);
+        if (draft_geometry) {
+            cache.k_pages = cache.k_pages.view({128, 64, 8, kPhysicalPages});
+            cache.v_pages = cache.v_pages.view({128, 64, 8, kPhysicalPages});
+        }
+        ops::kv_cache_append_prefix(
+            k, v, position_tensor, count_tensor, selector_tensor, envelope, cache, nullptr,
+            draft_geometry ? PagedKVPlaneOrder::PageMajor : PagedKVPlaneOrder::HeadMajor);
     }
     cuda_synchronize();
 
@@ -425,6 +444,8 @@ int main() {
 
     int failures = 0;
     failures += run_case(1, 0, 0, false, {0, 1, 2});
+    failures += run_case(8, 5, 2061, true, {}, 0, true);
+    failures += run_case(8, 5, 62, false, {5, 1, 4}, 0, true);
     failures += run_case(1, 1, 63, false, {2, 3, 4});
     failures += run_case(16, 7, 60, false, {5, 1, 4}, 5);
     failures += run_case(16, 16, 120, false, {2, 5, 0});

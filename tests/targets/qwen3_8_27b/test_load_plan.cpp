@@ -178,6 +178,7 @@ int verify_profile_mismatch_rejection() {
     options.kv_capacity    = ninfer::KvCapacityPolicy::explicit_capacity(128);
     options.prefill_chunk  = 128;
     options.use_cuda_graph = false;
+    options.vision_mode    = ninfer::VisionMode::Off;
     auto planner = Package::make_sequence_planner(device, options, WeightsProfile::GroupwiseInt);
     const std::uint32_t pages = planner.capacity_curve().minimum_main_page_groups;
     auto sequence             = std::move(planner).finalize(pages);

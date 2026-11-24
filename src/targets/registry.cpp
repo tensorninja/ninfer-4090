@@ -5,6 +5,8 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "runtime/engine/kv_capacity.h"
+#include "runtime/engine/vision_mode.h"
+#include "runtime/lora/bank.h"
 
 #include <chrono>
 #include <cstdint>
@@ -79,21 +81,65 @@ std::size_t current_free_device_bytes() {
     return free_bytes;
 }
 
+// A package without LoRA refuses an adapter directory before any weights are read.
+template <class Target>
+void validate_lora_support(const EngineOptions& options) {
+    if constexpr (!Target::supports_lora) {
+        if (!options.lora.directory.empty()) {
+            throw std::invalid_argument("target '" + std::string(Target::target_key) +
+                                        "' registers no LoRA site table, so it cannot load "
+                                        "adapters from '" +
+                                        options.lora.directory.string() + "'");
+        }
+    }
+}
+
 template <class Target, class Loaded, class Instance>
-ConstructedTarget construct_registered(const EngineOptions& options, DeviceContext& device,
+ConstructedTarget construct_registered(const EngineOptions& requested, DeviceContext& device,
                                        artifact::Reader& reader, Clock::time_point load_start,
                                        std::string_view target_key) {
     const auto& identity                          = reader.identity();
     const auto weights_profile                    = Target::resolve_weights(identity);
     const ModelSamplingDefaults sampling_defaults = Target::sampling_defaults(identity.model_id);
+    validate_lora_support<Target>(requested);
 
-    artifact::Binder binder(reader);
-    auto load_plan        = Target::plan_load(binder, options, weights_profile);
-    auto sequence_planner = Target::make_sequence_planner(device, options, weights_profile);
+    // Every consumer below, and the Engine through the load summary, sees the resolved mode.
+    EngineOptions options                = requested;
+    runtime::VisionModeResolution vision = runtime::resolve_vision_mode(
+        requested.vision_mode, requested.speculative.backend, Target::supports_dynamic_vision,
+        artifact::Binder(reader).has_object(Target::vision_probe));
+    options.vision_mode = vision.mode;
+
+    const auto plan_weights = [&] {
+        artifact::Binder binder(reader);
+        return Target::plan_load(binder, options, weights_profile);
+    };
+    auto load_plan = plan_weights();
+    runtime::lora::Discovery discovery;
+    if constexpr (Target::supports_lora) { discovery = Target::discover_lora(options); }
+    const auto plan_sequence = [&] {
+        return Target::make_sequence_planner(device, options, weights_profile,
+                                             discovery.startup_slots());
+    };
+    auto sequence_planner = plan_sequence();
+    const auto preflight  = [&] {
+        return runtime::resolve_kv_capacity(
+            options.kv_capacity, sequence_planner.capacity_curve(),
+            runtime_bytes_after_planned_weights(load_plan.materialization().device_capacity_bytes));
+    };
+    const runtime::KvCapacityResolution planned = preflight();
+    // Auto runs dynamic only when the lease and an image prompt fit the planned KV pool;
+    // otherwise the encoder stays resident and the plan is redone for it.
+    if (requested.vision_mode == VisionMode::Auto && vision.mode == VisionMode::Dynamic &&
+        !sequence_planner.dynamic_vision_fits(planned.main_page_groups,
+                                              load_plan.materialization().pinned_capacity_bytes)) {
+        vision              = runtime::kVisionLeaseDoesNotFit;
+        options.vision_mode = vision.mode;
+        load_plan           = plan_weights();
+        sequence_planner    = plan_sequence();
+        (void)preflight();
+    }
     const runtime::SequenceCapacityCurve curve = sequence_planner.capacity_curve();
-    const std::size_t preflight_runtime_bytes =
-        runtime_bytes_after_planned_weights(load_plan.materialization().device_capacity_bytes);
-    (void)runtime::resolve_kv_capacity(options.kv_capacity, curve, preflight_runtime_bytes);
 
     auto progress     = artifact_progress(options.load_progress);
     auto materialized = artifact::materialize(reader, load_plan.materialization(), device,
@@ -104,8 +150,11 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
     device.synchronize();
     // The bank is committed before capacity is resolved, so the authoritative resolution below
     // reads free memory that already excludes it.
-    LoraAttachment lora = Target::attach_lora(*model, options, device);
-    device.synchronize();
+    LoraAttachment lora;
+    if constexpr (Target::supports_lora) {
+        lora = Target::attach_lora(*model, std::move(discovery), device);
+        device.synchronize();
+    }
     runtime::KvCapacityResolution capacity_resolution =
         runtime::resolve_kv_capacity(options.kv_capacity, curve, current_free_device_bytes());
     auto sequence_plan = std::move(sequence_planner).finalize(capacity_resolution.main_page_groups);
@@ -135,7 +184,10 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
     summary.resource_count       = stats.resource_count;
     summary.lora_adapters        = std::move(lora.adapters);
     summary.decisions_supported  = Target::supports_decisions;
-    summary.decision_images_supported = Target::supports_decisions && options.enable_vision;
+    summary.decision_images_supported =
+        Target::supports_decisions && (options.vision_mode != ninfer::VisionMode::Off);
+    summary.vision_mode          = options.vision_mode;
+    summary.vision_mode_reason   = std::string(vision.reason);
     summary.decision_limits      = Target::decision_limits;
     summary.lora_rank            = lora.rank;
     summary.lora_slots           = lora.slots;
@@ -195,6 +247,29 @@ Qwen3_6_35BA3BInstance::Qwen3_6_35BA3BInstance(std::unique_ptr<LoadedQwen3_6_35B
 Qwen3_6_35BA3BInstance::~Qwen3_6_35BA3BInstance() = default;
 #endif
 
+#if NINFER_BUILD_INKLING2_MINI
+LoadedInkling2Mini::LoadedInkling2Mini(std::unique_ptr<Inkling2Mini::LoadedModel> stable_model,
+                                       PrefixCheckpointPolicy prefix_checkpoint_policy)
+    : model(std::move(stable_model)),
+      frontend(Inkling2Mini::make_frontend(*model, prefix_checkpoint_policy)) {}
+
+LoadedInkling2Mini::~LoadedInkling2Mini() = default;
+
+Inkling2MiniInstance::Inkling2MiniInstance(std::unique_ptr<LoadedInkling2Mini> stable_loaded,
+                                           runtime::KvCapacityResolution resolution,
+                                           Inkling2Mini::SequencePlan sequence_plan,
+                                           DeviceContext& device, std::string_view model_id,
+                                           std::string_view weights_id,
+                                           std::span<const std::uint8_t> artifact_fingerprint)
+    : loaded(std::move(stable_loaded)), kv_capacity_resolution(resolution),
+      request_memory(device, sequence_plan.request_transient_capacity_bytes()),
+      capacity(sequence_plan.capacity()),
+      program(Inkling2Mini::create_program(*loaded->model, std::move(sequence_plan), device,
+                                           model_id, weights_id, artifact_fingerprint)) {}
+
+Inkling2MiniInstance::~Inkling2MiniInstance() = default;
+#endif
+
 ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& device) {
     validate_options(options);
     const auto load_start = Clock::now();
@@ -223,6 +298,12 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     if (identity.model_id == Qwen3_6_35BA3B::model_id) {
         return construct_registered<Qwen3_6_35BA3B, LoadedQwen3_6_35BA3B, Qwen3_6_35BA3BInstance>(
             options, device, reader, load_start, Qwen3_6_35BA3B::target_key);
+    }
+#endif
+#if NINFER_BUILD_INKLING2_MINI
+    if (identity.model_id == Inkling2Mini::model_id) {
+        return construct_registered<Inkling2Mini, LoadedInkling2Mini, Inkling2MiniInstance>(
+            options, device, reader, load_start, Inkling2Mini::target_key);
     }
 #endif
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +

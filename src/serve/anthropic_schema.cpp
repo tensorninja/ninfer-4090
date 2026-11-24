@@ -494,9 +494,8 @@ void parse_output_config(const Json& body, GenerationRequest& out) {
         bad_request("output_config.effort must be a string", "output_config.effort");
     }
     const std::string value                              = config.at("effort").get<std::string>();
-    const std::optional<RequestedReasoningEffort> effort = parse_requested_reasoning_effort(value);
-    if (!effort || *effort == RequestedReasoningEffort::None ||
-        *effort == RequestedReasoningEffort::Minimal) {
+    const std::optional<ReasoningEffort> effort          = parse_requested_reasoning_effort(value);
+    if (!effort || *effort == ReasoningEffort::None || *effort == ReasoningEffort::Minimal) {
         bad_request("output_config.effort must be one of low, medium, high, xhigh, or max",
                     "output_config.effort");
     }
@@ -731,8 +730,6 @@ std::vector<std::string> MessagesEventStream::reasoning_delta(const std::string&
 
 std::vector<std::string> MessagesEventStream::content_delta(const std::string& text) {
     require_streaming();
-    // The parser publishes no content after a call, so text never follows a tool_use block.
-    if (calls_begun_ != 0) { throw std::logic_error("invalid content delta event state"); }
     if (text.empty()) { return {}; }
     std::vector<std::string> events;
     open_block(Block::Text, events);
@@ -743,9 +740,7 @@ std::vector<std::string> MessagesEventStream::content_delta(const std::string& t
 std::vector<std::string> MessagesEventStream::tool_call_begin(std::size_t index,
                                                               const ToolCall& call) {
     require_streaming();
-    if (index != calls_begun_ || open_ == Block::ToolUse) {
-        throw std::logic_error("invalid tool_use event state");
-    }
+    if (index != calls_begun_) { throw std::logic_error("invalid tool_use event state"); }
     std::vector<std::string> events;
     stop_open_block(events);
     open_       = Block::ToolUse;

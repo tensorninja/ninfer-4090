@@ -88,7 +88,8 @@ int main() {
         const auto retained_tensor                            = validation_binder.require_tensor(
             "weights/second", ninfer::artifact::NumericFormat::BF16,
             ninfer::artifact::StorageLayout::ContiguousLeV1, retained_shape);
-        validation_binder.materialize_on_device(retained_tensor);
+        validation_binder.materialize_tensor(retained_tensor,
+                                             ninfer::artifact::TensorPlacement::Device);
         const auto validation_plan = validation_binder.finish();
         require(validation_plan.object_count == 3 && validation_plan.host_objects.size() == 1 &&
                     validation_plan.device_objects.size() == 1 &&
@@ -116,7 +117,7 @@ int main() {
         const auto second =
             binder.require_tensor("weights/second", ninfer::artifact::NumericFormat::BF16,
                                   ninfer::artifact::StorageLayout::ContiguousLeV1, second_shape);
-        binder.materialize_on_device(second);
+        binder.materialize_tensor(second, ninfer::artifact::TensorPlacement::Device);
 
         // Bind in the opposite order from the artifact. Device placement order and file read order
         // are intentionally independent, exercising the direct-I/O scatter path.
@@ -124,7 +125,7 @@ int main() {
         const auto tensor =
             binder.require_tensor("weights/test", ninfer::artifact::NumericFormat::BF16,
                                   ninfer::artifact::StorageLayout::ContiguousLeV1, tensor_shape);
-        binder.materialize_on_device(tensor);
+        binder.materialize_tensor(tensor, ninfer::artifact::TensorPlacement::Device);
 
         const ninfer::artifact::MaterializationPlan plan = binder.finish();
         require(plan.object_count == 3 && plan.host_objects.size() == 1 &&

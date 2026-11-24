@@ -237,14 +237,10 @@ std::string_view resolve_reasoning_instructions(ChatTemplateSemantics semantics,
         return {};
     }
 
-    switch (options.reasoning_effort.value_or(ReasoningEffort::XHigh)) {
-    case ReasoningEffort::Low:
-        return kLowReasoningInstructions;
-    case ReasoningEffort::Medium:
-        return {};
-    case ReasoningEffort::XHigh:
-        return kXHighReasoningInstructions;
-    }
+    const ReasoningEffort effort = options.reasoning_effort.value_or(ReasoningEffort::XHigh);
+    if (effort == ReasoningEffort::Low) { return kLowReasoningInstructions; }
+    if (effort == ReasoningEffort::Medium) { return {}; }
+    if (effort == ReasoningEffort::XHigh) { return kXHighReasoningInstructions; }
     throw std::invalid_argument("invalid reasoning effort");
 }
 

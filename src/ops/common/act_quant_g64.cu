@@ -1,7 +1,6 @@
 #include "ops/common/act_quant_g64.h"
 
 #include "ops/common/int8_mma.cuh"
-#include "ops/common/memory.cuh"
 
 #include <cuda_bf16.h>
 
@@ -9,90 +8,107 @@
 
 namespace ninfer::ops::detail {
 
-inline constexpr int kActQuantWarpsPerCta = 8;
-inline constexpr int kActQuantThreads     = kActQuantWarpsPerCta * 32;
+inline constexpr int kActQuantThreads       = 256;
+inline constexpr int kActQuantLanesPerGroup = 8; // eight channels per lane
 
-// One warp owns one (token, 64-channel group). Two channels per lane keeps the
-// BF16 load a full 128-byte warp transaction and the INT8 store a 64-byte one.
+// Eight lanes own one (token, 64-channel group). Lane i of the octet loads channels 8i .. 8i + 7
+// with one 16-byte load; in the lane order of int8_mma.cuh those channels are two 4-byte words of
+// the group: the even channels are word (i & 1) * 8 + (i >> 1) and the odd channels the word four
+// further on.
+//
+// Unit order. While the activation is L2-resident, consecutive octets take consecutive tokens of
+// one group, so a warp stores four adjacent scales at xs[unit]. Once it is not, the strided token
+// rows cost DRAM locality and consecutive octets take consecutive groups of one token, streaming
+// the activation in address order. Both orders compute every (token, group) identically.
+//
+// Measured on RTX 4090 against one warp per unit: 1.4-2.3x at T = 1024..4096 for k = 5120 and 6144
+// and at T = 1024 for k = 17408; the group order matches it at k = 17408, T = 2048 and 4096, where
+// the token order lost 3-11%.
+inline constexpr std::int64_t kActQuantTokenOrderMaxBytes = 48ll << 20;
+
 namespace {
 
+__device__ __forceinline__ std::uint32_t pack_codes(int c0, int c1, int c2, int c3) {
+    return (static_cast<std::uint32_t>(c0) & 0xFFu) |
+           ((static_cast<std::uint32_t>(c1) & 0xFFu) << 8) |
+           ((static_cast<std::uint32_t>(c2) & 0xFFu) << 16) |
+           (static_cast<std::uint32_t>(c3) << 24);
+}
+
+template <bool TokenOrder>
 __global__ __launch_bounds__(kActQuantThreads) void act_quant_g64_kernel(
     const __nv_bfloat16* __restrict__ x, std::int8_t* __restrict__ xq, float* __restrict__ xs,
-    std::int32_t k, std::int32_t cols, std::int32_t padded_k, std::int32_t n_groups) {
-    const int warp_id = (static_cast<int>(blockIdx.x) * kActQuantWarpsPerCta) +
-                        (static_cast<int>(threadIdx.x) >> 5);
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    if (warp_id >= n_groups * cols) { return; }
+    std::int32_t k, std::int32_t cols, std::int32_t padded_k, std::int32_t units) {
+    const int thread =
+        static_cast<int>(blockIdx.x) * kActQuantThreads + static_cast<int>(threadIdx.x);
+    const int part = thread & (kActQuantLanesPerGroup - 1);
+    // Every octet stays converged for the shuffles; a unit past the end only skips its stores.
+    const int unit     = min(thread / kActQuantLanesPerGroup, units - 1);
+    const bool live    = thread / kActQuantLanesPerGroup < units;
+    const int n_groups = padded_k / kInt8ActGroupK;
+    const int major    = TokenOrder ? cols : n_groups;
+    const int outer    = unit / major;
+    const int inner    = unit - outer * major;
+    const int group    = TokenOrder ? outer : inner;
+    const int col      = TokenOrder ? inner : outer;
+    const int k0       = group * kInt8ActGroupK + part * 8;
 
-    const int col   = warp_id / n_groups;
-    const int group = warp_id - col * n_groups;
-    const int k0    = group * kInt8ActGroupK + 2 * lane;
-
-    float v0 = 0.0f;
-    float v1 = 0.0f;
-    if (k0 + 1 < k) {
-        const __nv_bfloat162 pair = *reinterpret_cast<const __nv_bfloat162*>(
-            &x[static_cast<std::int64_t>(col) * k + k0]);
-        v0 = __bfloat162float(pair.x);
-        v1 = __bfloat162float(pair.y);
-    } else if (k0 < k) {
-        v0 = __bfloat162float(x[static_cast<std::int64_t>(col) * k + k0]);
+    float v[8];
+    if ((k & 7) == 0 && k0 + 8 <= k) {
+        const uint4 raw =
+            *reinterpret_cast<const uint4*>(&x[static_cast<std::int64_t>(col) * k + k0]);
+        const std::uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[2 * i]     = __uint_as_float(words[i] << 16);
+            v[2 * i + 1] = __uint_as_float(words[i] & 0xFFFF0000u);
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[i] = k0 + i < k ? __bfloat162float(x[static_cast<std::int64_t>(col) * k + k0 + i])
+                              : 0.0f;
+        }
     }
 
-    float m = fmaxf(fabsf(v0), fabsf(v1));
+    float m = 0.0f;
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) { m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off)); }
+    for (int i = 0; i < 8; ++i) { m = fmaxf(m, fabsf(v[i])); }
+#pragma unroll
+    for (int off = kActQuantLanesPerGroup / 2; off > 0; off >>= 1) {
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    }
 
     const float scale = m > 0.0f ? m / kInt8ActMax : 0.0f;
     const float inv   = m > 0.0f ? kInt8ActMax / m : 0.0f;
 
-    std::int8_t codes[2];
-    codes[0] = static_cast<std::int8_t>(int8_quantize_rn(v0 * inv));
-    codes[1] = static_cast<std::int8_t>(int8_quantize_rn(v1 * inv));
-    *reinterpret_cast<std::uint16_t*>(&xq[static_cast<std::int64_t>(col) * padded_k + k0]) =
-        *reinterpret_cast<const std::uint16_t*>(codes);
+    int c[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { c[i] = int8_quantize_rn(v[i] * inv); }
+    if (!live) { return; }
 
-    if (lane == 0) { xs[static_cast<std::int64_t>(group) * cols + col] = scale; }
-}
-
-// Zero-fill the K padding once per launch. Group scales in the padded region are
-// zero, so padded groups contribute exactly zero to the contraction.
-__global__ __launch_bounds__(256) void act_quant_g64_pad_kernel(std::int8_t* __restrict__ xq,
-                                                                float* __restrict__ xs,
-                                                                std::int32_t k,
-                                                                std::int32_t cols,
-                                                                std::int32_t padded_k,
-                                                                std::int32_t n_groups) {
-    const std::int64_t pad = static_cast<std::int64_t>(padded_k) - k;
-    if (pad <= 0) { return; }
-    const std::int64_t total = pad * cols;
-    for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < total; i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
-        const std::int64_t col = i / pad;
-        const std::int64_t off = i - col * pad;
-        xq[col * padded_k + k + off] = 0;
-    }
-    const int first_pad_group = k / kInt8ActGroupK;
-    for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < static_cast<std::int64_t>(n_groups - first_pad_group) * cols;
-         i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
-        const std::int64_t g = first_pad_group + i / cols;
-        const std::int64_t c = i % cols;
-        if (g * kInt8ActGroupK >= k) { xs[g * cols + c] = 0.0f; }
-    }
+    auto* dst = reinterpret_cast<std::uint32_t*>(xq + static_cast<std::int64_t>(col) * padded_k +
+                                                 group * kInt8ActGroupK);
+    const int word = (part & 1) * 8 + (part >> 1);
+    dst[word]      = pack_codes(c[0], c[2], c[4], c[6]);
+    dst[word + 4]  = pack_codes(c[1], c[3], c[5], c[7]);
+    if (part == 0) { xs[static_cast<std::int64_t>(group) * cols + col] = scale; }
 }
 
 } // namespace
 
 void act_quant_g64_launch(const __nv_bfloat16* x, std::int8_t* xq, float* xs, std::int32_t k,
-                                 std::int32_t cols, std::int32_t padded_k, cudaStream_t stream) {
-    const std::int32_t n_groups = padded_k / kInt8ActGroupK;
-    const int warps             = n_groups * cols;
-    const int blocks            = (warps + kActQuantWarpsPerCta - 1) / kActQuantWarpsPerCta;
-    act_quant_g64_kernel<<<blocks, kActQuantThreads, 0, stream>>>(x, xq, xs, k, cols, padded_k,
-                                                                  n_groups);
-    if (padded_k != k) {
-        act_quant_g64_pad_kernel<<<256, 256, 0, stream>>>(xq, xs, k, cols, padded_k, n_groups);
+                          std::int32_t cols, std::int32_t padded_k, cudaStream_t stream) {
+    const std::int32_t units = padded_k / kInt8ActGroupK * cols;
+    const std::int64_t lanes = static_cast<std::int64_t>(units) * kActQuantLanesPerGroup;
+    const int blocks         = static_cast<int>((lanes + kActQuantThreads - 1) / kActQuantThreads);
+    const std::int64_t bytes = static_cast<std::int64_t>(k) * cols * sizeof(__nv_bfloat16);
+    if (bytes <= kActQuantTokenOrderMaxBytes) {
+        act_quant_g64_kernel<true>
+            <<<blocks, kActQuantThreads, 0, stream>>>(x, xq, xs, k, cols, padded_k, units);
+    } else {
+        act_quant_g64_kernel<false>
+            <<<blocks, kActQuantThreads, 0, stream>>>(x, xq, xs, k, cols, padded_k, units);
     }
 }
 

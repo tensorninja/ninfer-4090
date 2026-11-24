@@ -83,7 +83,7 @@ PayloadSpan Binder::payload(ObjectHandle handle) const {
     return reader_.payload(descriptor(handle));
 }
 
-void Binder::materialize_on_device(ObjectHandle handle) {
+void Binder::materialize_tensor(ObjectHandle handle, TensorPlacement placement) {
     const auto* tensor = std::get_if<TensorDescriptor>(&descriptor(handle));
     if (tensor == nullptr) {
         throw ArtifactError("resource cannot be materialized as a device tensor");
@@ -92,14 +92,21 @@ void Binder::materialize_on_device(ObjectHandle handle) {
         throw ArtifactError("artifact object has more than one materialization placement: " +
                             std::string(tensor->name));
     }
+    if (placement == TensorPlacement::ValidateOnly) {
+        validate_only(handle);
+        return;
+    }
+    auto& capacity = placement == TensorPlacement::Device ? materialization_.device_capacity_bytes
+                                                          : materialization_.pinned_capacity_bytes;
+    auto& objects  = placement == TensorPlacement::Device ? materialization_.device_objects
+                                                          : materialization_.pinned_objects;
     const std::uint64_t alignment = tensor_alignment(tensor->layout);
-    const std::uint64_t offset    = align_up(materialization_.device_capacity_bytes, alignment);
+    const std::uint64_t offset    = align_up(capacity, alignment);
     if (tensor->bytes > std::numeric_limits<std::uint64_t>::max() - offset) {
         throw ArtifactError("materialization plan size overflows u64");
     }
-    materialization_.device_objects.push_back(
-        DeviceMaterialization{handle, offset, tensor->bytes, alignment});
-    materialization_.device_capacity_bytes = offset + tensor->bytes;
+    objects.push_back(DeviceMaterialization{handle, offset, tensor->bytes, alignment});
+    capacity                               = offset + tensor->bytes;
     planned_[handle.index]                 = true;
 }
 

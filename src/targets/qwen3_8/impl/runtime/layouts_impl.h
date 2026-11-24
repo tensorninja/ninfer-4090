@@ -5,6 +5,7 @@
 #include "targets/qwen3_8/impl/runtime/workspace_recipe.h"
 
 #include "core/device.h"
+#include "core/paged_kv_tail.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
@@ -15,6 +16,7 @@
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/gqa_attention.h"
 #include "ninfer/ops/bidirectional_gqa_attention.h"
+#include "ninfer/ops/candidate_path.h"
 #include "ninfer/ops/swa.h"
 
 #include <algorithm>
@@ -185,26 +187,28 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 builder, DFlashConfig::local_layers, DFlashConfig::local_capacity,
                 DFlashConfig::kv_heads, DFlashConfig::head_dim,
                 static_cast<std::int32_t>(plan.max_concurrency));
-            PagedKVPoolSpec full_pool{
-                .page_group_count      = physical_pages,
-                .logical_page_capacity = logical_pages,
-                .table_rows            = static_cast<std::int32_t>(plan.max_concurrency),
-                .plane_order           = PagedKVPlaneOrder::HeadMajor,
-                .planes =
-                    {
-                        {DType::BF16, DFlashConfig::head_dim, DFlashConfig::kv_heads, 256},
-                        {DType::BF16, DFlashConfig::head_dim, DFlashConfig::kv_heads, 256},
-                    },
-            };
-            dflash.full = qwen3_8::PagedKVCacheLayout{
-                .pool        = plan_paged_kv_pool(builder, full_pool),
-                .layers      = 1,
-                .max_context = plan.capacity,
-                .kv_heads    = DFlashConfig::kv_heads,
-                .head_dim    = DFlashConfig::head_dim,
-                .dtype       = DType::BF16,
-                .quant_group = 0,
-            };
+            if constexpr (kDFlashFullContext) {
+                PagedKVPoolSpec full_pool{
+                    .page_group_count      = physical_pages,
+                    .logical_page_capacity = logical_pages,
+                    .table_rows            = static_cast<std::int32_t>(plan.max_concurrency),
+                    .plane_order           = PagedKVPlaneOrder::HeadMajor,
+                    .planes =
+                        {
+                            {DType::BF16, DFlashConfig::head_dim, DFlashConfig::kv_heads, 256},
+                            {DType::BF16, DFlashConfig::head_dim, DFlashConfig::kv_heads, 256},
+                        },
+                };
+                dflash.full = qwen3_8::PagedKVCacheLayout{
+                    .pool        = plan_paged_kv_pool(builder, full_pool),
+                    .layers      = DFlashConfig::full_layers,
+                    .max_context = plan.capacity,
+                    .kv_heads    = DFlashConfig::kv_heads,
+                    .head_dim    = DFlashConfig::head_dim,
+                    .dtype       = DType::BF16,
+                    .quant_group = 0,
+                };
+            }
             dflash.prefill_features = add_tensor(
                 builder, DType::BF16, {DFlashConfig::feature_rows, effective_prefill_chunk},
                 "DFlash prefill target features");
@@ -246,10 +250,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     out.turn_checkpoint_hidden = add_tensor(
         builder, DType::BF16, {TextConfig::hidden, static_cast<std::int32_t>(plan.max_concurrency)},
         "turn checkpoint hidden");
-    // Decisions need a decision adapter, so the LoRA pool is their precondition. Whether the pool
-    // holds one is decided later at discovery; these keys cost 255 KiB per lane either way.
     if constexpr (Variant::supports_decisions) {
-        if (plan.features.lora()) {
+        if (plan.lora.has_decision_head) {
             out.decision_keys = add_tensor(
                 builder, DType::FP32,
                 {Variant::DecisionConfig::pointer_dim,
@@ -287,9 +289,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     // Zero unless a bank is resident, which keeps the workspace identical to a build without
     // adapter support.
     const auto lora_scratch = [&](std::int32_t sites, std::int32_t first, std::int32_t last) {
-        if (!plan.features.lora()) { return std::size_t{0}; }
+        if (plan.lora.slots == 0) { return std::size_t{0}; }
         return ops::lora_delta_add_workspace_capacity_bytes(
-            static_cast<std::int32_t>(plan.features.lora_sizing_rank), sites, first, last);
+            static_cast<std::int32_t>(plan.lora.sizing_rank), sites, first, last);
     };
 
     const auto text_common_root = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens) {
@@ -298,7 +300,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         // order. It is a single int32, but the arena aligns to 256 bytes and the capacity is
         // fitted exactly to this plan, so an unreserved selector shifts every later allocation
         // and overflows the peak stage.
-        if (plan.features.lora()) { (void)layout.alloc(DType::I32, {1}); }
+        if (plan.lora.slots != 0) { (void)layout.alloc(DType::I32, {1}); }
         (void)workspace_recipe::text_prefill_roots<TextConfig>(
             layout, tokens, plan.features.vision ? 3 : 0, plan.features.vision ? tokens : 0);
     };
@@ -354,11 +356,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         auto stage = layout.scope();
         (void)workspace_recipe::post_mixer_hidden<TextConfig>(layout, last);
         if constexpr (Variant::supports_lora) {
-            if (plan.features.lora()) {
+            if (plan.lora.slots != 0) {
                 scratch(layout, post_mixer_lora_workspace<Variant>(
                                     plan.weights_profile, phase,
-                                    static_cast<std::int32_t>(plan.features.lora_sizing_rank),
-                                    first, last));
+                                    static_cast<std::int32_t>(plan.lora.sizing_rank), first, last));
                 return;
             }
         }
@@ -544,31 +545,42 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 {
                     auto attention = layout.scope();
                     (void)workspace_recipe::dflash_attention<DFlashConfig>(layout, tokens);
-                    scratch(layout,
-                            std::max(ops::swa_workspace_capacity_bytes({0, plan.capacity}, width,
-                                                                       width, batch),
+                    std::size_t attention_scratch =
+                        ops::swa_workspace_capacity_bytes({0, plan.capacity}, width, width, batch);
+                    if constexpr (kDFlashFullContext) {
+                        attention_scratch =
+                            std::max(attention_scratch,
                                      ops::bidirectional_gqa_attention_workspace_capacity_bytes(
-                                         {0, plan.capacity}, width, width, batch)));
-                    scratch(layout, ops::linear_add_workspace_capacity_bytes(
-                                        QType::W8G32_F16S, DFlashConfig::hidden,
-                                        DFlashConfig::query_size, tokens, tokens));
+                                         {0, plan.capacity}, width, width, batch));
+                    }
+                    scratch(layout, attention_scratch);
+                    if constexpr (!DFlashConfig::block_convolution) {
+                        scratch(layout, ops::linear_add_workspace_capacity_bytes(
+                                            DFlashConfig::weight_qtype, DFlashConfig::hidden,
+                                            DFlashConfig::query_size, tokens, tokens));
+                    }
                 }
                 {
                     auto mlp = layout.scope();
                     (void)workspace_recipe::dflash_mlp<DFlashConfig>(layout, tokens);
                     scratch(layout, ops::linear_swiglu_workspace_capacity_bytes(
-                                        QType::W8G32_F16S, 2 * DFlashConfig::intermediate,
+                                        DFlashConfig::weight_qtype, 2 * DFlashConfig::intermediate,
                                         DFlashConfig::hidden, tokens, tokens));
-                    scratch(layout, ops::linear_add_workspace_capacity_bytes(
-                                        QType::W8G32_F16S, DFlashConfig::hidden,
-                                        DFlashConfig::intermediate, tokens, tokens));
+                    if constexpr (!DFlashConfig::block_convolution) {
+                        scratch(layout, ops::linear_add_workspace_capacity_bytes(
+                                            DFlashConfig::weight_qtype, DFlashConfig::hidden,
+                                            DFlashConfig::intermediate, tokens, tokens));
+                    }
                 }
-                matrix(layout, DType::BF16, DFlashConfig::hidden, drafts * batch);
-                matrix(layout, DType::BF16, DFlashConfig::hidden, drafts * batch);
-                if (plan.proposal_head == ProposalHead::Optimized) {
-                    matrix(layout, DType::BF16, Variant::draft_head_rows, drafts * batch);
-                } else {
-                    matrix(layout, DType::BF16, TextConfig::output_rows, drafts * batch);
+                const std::int32_t proposals = drafts * batch;
+                (void)workspace_recipe::dflash_readout<DFlashConfig>(
+                    layout, proposals,
+                    plan.proposal_head == ProposalHead::Optimized ? Variant::draft_head_rows
+                                                                  : TextConfig::output_rows);
+                if constexpr (DFlashConfig::candidate_selector) {
+                    scratch(layout, std::max(ops::top_k_logits_workspace_capacity_bytes(proposals),
+                                             ops::candidate_path_select_workspace_capacity_bytes(
+                                                 proposals)));
                 }
                 return finish(layout);
             };
@@ -601,7 +613,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     }
 
     if constexpr (Variant::supports_decisions) {
-        if (plan.features.lora()) {
+        if (plan.lora.has_decision_head) {
             // State chunks and long-branch chunks are Decision-phase prefill chunks. A branch pass
             // holds its segment table after the roots and takes the segmented mixers.
             WorkspaceLayoutBuilder chunked;
@@ -637,7 +649,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     }
 
     out.capacity = std::max({out.text_prefill, out.ordinary_round, out.mtp_prefill, out.mtp_round,
-                             out.dflash_context, out.dflash_round, out.vision_encode,
+                             out.dflash_context, out.dflash_round,
+                             plan.features.dynamic_vision ? std::size_t{0} : out.vision_encode,
                              out.decision_pass, out.decision_head});
     return out;
 }
@@ -696,12 +709,16 @@ void validate_target_options(DeviceContext& device, const EngineOptions& options
         }
         if (options.speculative.draft_tokens == 0 ||
             options.speculative.draft_tokens > kMaximumDFlashDraftTokens) {
-            throw std::invalid_argument("DFlash draft window must be in [1,15]");
+            throw std::invalid_argument("DFlash draft window must be in [1," +
+                                        std::to_string(kMaximumDFlashDraftTokens) +
+                                        "] for this target");
         }
-        if (options.enable_vision) {
+        if ((options.vision_mode != ninfer::VisionMode::Off)) {
             throw std::invalid_argument("DFlash and Vision cannot be enabled together");
         }
         break;
+    case SpeculativeBackend::DSpark:
+        throw std::invalid_argument("DSpark is not supported by the Qwen3.8 family");
     }
     if (device.sm() != 89) {
         throw std::invalid_argument("Qwen3.8 family runtime requires compute capability 8.9");
@@ -730,6 +747,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->speculative_backend = inputs.speculative_backend;
     impl->proposal_head       = inputs.proposal_head;
     impl->features            = inputs.features;
+    impl->lora                = inputs.lora;
     impl->use_cuda_graph      = inputs.use_cuda_graph;
     impl->device              = inputs.device;
     impl->kv_dtype            = inputs.kv_dtype;
@@ -741,7 +759,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->kv_e8_root          = inputs.kv_e8_root;
     impl->persistent          = persistent_layout(*impl);
     impl->workspace           = build_workspace_plan(*impl);
-    if (impl->features.vision) {
+    if (impl->features.vision && !impl->features.dynamic_vision) {
         const std::uint32_t frontend_limit =
             impl->features.vision_max_tokens > 0 ? impl->features.vision_max_tokens : 8192;
         const std::uint32_t merged = std::min(impl->capacity, frontend_limit);
@@ -810,6 +828,10 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             checked_add(impl->persistent.bytes, impl->workspace.capacity, "sequence memory plan"),
             impl->request_transient_capacity_bytes, "request transient reservation"),
         impl->graph_allowance_bytes, "sequence graph allowance");
+    if (impl->features.dynamic_vision) {
+        impl->device_reservation_bytes += PagedKVTailBacking::padding(
+            impl->persistent.bytes, PagedKVTailBacking::allocation_granularity());
+    }
     return impl;
 }
 
@@ -817,20 +839,20 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
 
 std::unique_ptr<qwen3_8::detail::SequencePlannerImpl<Variant>>
 make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
-                           WeightsProfile weights_profile) {
+                           WeightsProfile weights_profile, runtime::lora::StartupSlots lora) {
     validate_target_options(device, options);
 
     SequencePlanningInputs inputs{
-        .weights_profile     = weights_profile,
-        .capacity            = options.max_context,
-        .max_concurrency     = options.max_concurrency,
-        .prefill_chunk       = std::min(options.prefill_chunk, options.max_context),
-        .draft_window        = options.speculative.draft_tokens,
+        .weights_profile      = weights_profile,
+        .capacity             = options.max_context,
+        .max_concurrency      = options.max_concurrency,
+        .prefill_chunk        = std::min(options.prefill_chunk, options.max_context),
+        .draft_window         = options.speculative.draft_tokens,
         .turn_checkpoint_ring = options.turn_checkpoint_ring,
-        .speculative_backend = options.speculative.backend,
+        .speculative_backend  = options.speculative.backend,
         .kv_dtype       = options.kv_cache == KvCacheStorage::BFloat16 ? DType::BF16 : DType::I8,
         .kv_quant_group = options.kv_cache == KvCacheStorage::BFloat16 ? 0 : qwen3_8::kKvQuantGroup,
-        .kv_packed_v = options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
+        .kv_packed_v    = options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
                        options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
                        options.kv_cache == KvCacheStorage::RK2V4E8,
         .kv_rotate_k = options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
@@ -839,10 +861,11 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .kv_rotate_v = options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
                        options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
                        options.kv_cache == KvCacheStorage::RK2V4E8,
-        .kv_packed_k = options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64,
-        .kv_e8_root  = options.kv_cache == KvCacheStorage::RK2V4E8,
+        .kv_packed_k    = options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64,
+        .kv_e8_root     = options.kv_cache == KvCacheStorage::RK2V4E8,
         .proposal_head  = options.speculative.proposal_head,
         .features       = qwen3_8::startup_features(options),
+        .lora           = lora,
         .use_cuda_graph = options.use_cuda_graph,
         .device         = options.device,
     };
@@ -867,11 +890,16 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
     };
     if (minimum_pages < maximum_pages) {
         auto adjacent = build_sequence_candidate(inputs, minimum_pages + 1U);
-        if (adjacent->device_reservation_bytes <= planner->minimum->device_reservation_bytes) {
+        if (adjacent->persistent.bytes <= planner->minimum->persistent.bytes) {
             throw std::logic_error("Qwen3.8 sequence layout has a nonpositive KV capacity stride");
         }
         planner->curve.bytes_per_additional_main_page_group =
-            adjacent->device_reservation_bytes - planner->minimum->device_reservation_bytes;
+            adjacent->persistent.bytes - planner->minimum->persistent.bytes;
+    }
+    if (inputs.features.dynamic_vision) {
+        planner->curve.allocation_granularity = PagedKVTailBacking::allocation_granularity();
+        planner->curve.minimum_padding_bytes  = PagedKVTailBacking::padding(
+            planner->minimum->persistent.bytes, planner->curve.allocation_granularity);
     }
     return planner;
 }
@@ -894,6 +922,22 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen3_8::detail::SequencePlannerImpl
             "Qwen3.8 physical sequence layout is not affine in Main KV page capacity");
     }
     return plan;
+}
+
+runtime::VisionLeaseLayout vision_lease_layout(const SequencePlanImpl& plan,
+                                               std::size_t pinned_vision_bytes) {
+    return runtime::VisionLeaseLayout(pinned_vision_bytes, plan.workspace.vision_encode,
+                                      schedule::VisionContext::output_transient_bytes(std::min(
+                                          plan.capacity, plan.features.vision_max_tokens)));
+}
+
+bool dynamic_vision_fits_impl(const qwen3_8::detail::SequencePlannerImpl<Variant>& planner,
+                              std::uint32_t main_page_groups, std::size_t pinned_vision_bytes) {
+    const std::unique_ptr<SequencePlanImpl> candidate =
+        build_sequence_candidate(planner.inputs, main_page_groups);
+    return PagedKVTailBacking::fits(candidate->persistent.decoder.text_kv.pool,
+                                    vision_lease_layout(*candidate, pinned_vision_bytes).bytes,
+                                    kVisionLeasePromptPages);
 }
 
 } // namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS

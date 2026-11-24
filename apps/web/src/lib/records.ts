@@ -1,4 +1,4 @@
-// Record shapes, as emitted by src/serve/request_log.cpp (schema 24).
+// Record shapes, as emitted by src/serve/request_log.cpp (schema 26).
 //
 // GET /events streams these live and `--request-log-jsonl` appends the identical lines, so one
 // set of types serves both the live dashboard and file replay. Only the fields the dashboard
@@ -153,6 +153,14 @@ export interface SystemOneSurface {
   alias: string
   /** The decision adapter the alias resolves to; empty when none is bound. */
   binding: string
+  /** Schema 26: the registered target, such as `qwen3_8_27b` or `inkling2_mini`. */
+  target?: string
+  /** Schema 26: the KV codec decision states are stored in. */
+  kv_cache?: string
+  /** Schema 26: the target's state limit, including the delimiter. */
+  max_state_tokens?: number
+  /** Schema 26: the target's limit on a state plus one question branch. */
+  max_row_tokens?: number
 }
 
 interface RecordEnvelope {

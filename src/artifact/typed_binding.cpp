@@ -23,6 +23,10 @@ StorageLayout storage_layout_for(NumericFormat format) {
         return StorageLayout::RowSplitK128V1;
     case NumericFormat::NVFP4:
         return StorageLayout::BlockScaleK16M128x4V1;
+    case NumericFormat::E2M1:
+    case NumericFormat::E4M3FN:
+    case NumericFormat::UE8M0:
+        return StorageLayout::ExpertPlaneRowMajorV1;
     }
     throw std::logic_error("unhandled numeric format");
 }
@@ -45,6 +49,10 @@ QType qtype_for(NumericFormat format) {
         return QType::W8G32_F16S;
     case NumericFormat::NVFP4:
         return QType::NVFP4;
+    case NumericFormat::E2M1:
+    case NumericFormat::E4M3FN:
+    case NumericFormat::UE8M0:
+        throw std::invalid_argument("a single expert plane is not a scaled weight");
     }
     throw std::logic_error("unhandled numeric format");
 }
@@ -116,11 +124,7 @@ ObjectHandle bind_tensor(Binder& binder, std::string_view name, NumericFormat fo
     const ObjectHandle handle =
         binder.require_tensor(name, format, storage_layout_for(format),
                               std::span<const std::uint64_t>(shape.begin(), shape.size()));
-    if (placement == TensorPlacement::Device) {
-        binder.materialize_on_device(handle);
-    } else {
-        binder.validate_only(handle);
-    }
+    binder.materialize_tensor(handle, placement);
     return handle;
 }
 

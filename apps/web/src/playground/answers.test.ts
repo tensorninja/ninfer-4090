@@ -3,13 +3,16 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 import { AnswerList, PreviewList } from './AnswerList'
+import { stateCutNote } from '../lib/format'
+import { GLOSSARY } from '../lib/glossary'
 import { answerViews, codeSpans, pct, previewOf } from './answers'
 import { parseJson } from './json'
+import { codecCaution } from './models'
 import { buildBody } from './request'
 import { ResponsePane } from './ResponsePane'
 import { PlaygroundStore } from './store'
 
-// The billing-email example and ninfer-serve's answer to it on 2026-09-30 (decision-1,
+// The billing-email example and ninfer-serve's answer to it on 2026-09-30 (qwen3.8-27b-decision-1,
 // rk4v4 KV). refund_requested gained descriptions here, and its answer is the false-leaning 0.2835
 // the email preset's is_phishing received, so both noul outcomes are covered.
 const SENT = parseJson(`{
@@ -242,9 +245,9 @@ test('OpenAI preview and answer lists show every duplicate and distinguish typed
 test('the prior OpenAI response retains its protocol, token/cache usage and answers after a switch', () => {
   const store = new PlaygroundStore()
   const initial = store.getSnapshot()
-  const body = buildBody(parseJson('"state"'), OPENAI_QUESTIONS, 'decision-1', 'openai')
+  const body = buildBody(parseJson('"state"'), OPENAI_QUESTIONS, 'qwen3.8-27b-decision-1', 'openai')
   const data = {
-    model: 'decision-1',
+    model: 'qwen3.8-27b-decision-1',
     answers: OPENAI_ANSWERS,
     usage: {
       input_tokens: 123,
@@ -279,6 +282,7 @@ test('the prior OpenAI response retains its protocol, token/cache usage and answ
         decisions: [],
         activeDecisions: [],
         decisionErrors: [],
+        target: {},
       },
       onGoLive: () => {},
       onJump: () => {},
@@ -296,4 +300,16 @@ test('the prior OpenAI response retains its protocol, token/cache usage and answ
   expect(html).toContain('x-request-id,')
   expect(html).not.toContain('x-typesafe-request-id')
   expect(html).not.toContain('<dt>latency</dt>')
+})
+
+test('the codec caution and state cut follow the served target', () => {
+  expect(codecCaution('qwen3_8_27b', 'int8-group64')).toBeNull()
+  expect(codecCaution('qwen3_8_27b', 'rk4v4')).toBe(GLOSSARY.kvCodecCautionQwen)
+  expect(codecCaution('inkling2_mini', 'rk4v4')).toBeNull()
+  expect(codecCaution('inkling2_mini', 'bf16')).toBeNull()
+  expect(codecCaution('inkling2_mini', 'int8-group64')).toBe(GLOSSARY.kvCodecCautionInkling)
+  expect(codecCaution(undefined, 'rk4v4')).toBe(GLOSSARY.kvCodecCaution)
+  expect(codecCaution(undefined, 'bf16')).toBeNull()
+  expect(stateCutNote(65536)).toBe(' (cut to 65,536)')
+  expect(stateCutNote(undefined)).toBe(' (cut to the state limit)')
 })

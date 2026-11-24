@@ -123,7 +123,7 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
 
 struct ProcessedDecisionState {
     ProcessedInput input;
-    bool truncated = false;
+    std::size_t discarded_state_tokens = 0;
 };
 
 ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer, TokenId state_token,

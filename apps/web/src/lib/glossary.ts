@@ -209,7 +209,7 @@ export const GLOSSARY = {
   // --- System One --------------------------------------------------------------------------
   systemOne: {
     title: 'System One',
-    body: 'Prefill-only decisions, served through text-only OpenAI Decisions at /v1/decisions and TypeSafe under /typesafe with kev’s semantics. A decision is one state and a set of typed questions: the engine prefills the state once, then one branch per question that sees the state and itself, and a pointer head turns the readouts at each option into calibrated probabilities. It never samples, decodes or drafts, and runs on the same weights, lanes, KV pool and adapter bank as chat.',
+    body: 'Prefill-only decisions, served through OpenAI Decisions at /v1/decisions (text, and images with --vision on) and TypeSafe under /typesafe with kev’s semantics. A decision is one state and a set of typed questions: the engine prefills the state once, then one branch per question that sees the state and itself, and a pointer head turns the readouts at each option into calibrated probabilities. It never samples, decodes or drafts, and runs on the same weights, lanes, KV pool and adapter bank as chat.',
   },
   decisionLatency: {
     title: 'Decision latency',
@@ -252,8 +252,16 @@ export const GLOSSARY = {
     body: 'The headline is the probability of the answer shown: p(true) or p(false) for noul, the chosen option for choice, the most likely level for score. Below 0.60 the answer is flagged uncertain with its runner-up. Choice and score answers also carry kev’s confidence, a spread measure that is 0 at a uniform distribution; noul answers carry none. Probabilities arrive rounded to four decimals.',
   },
   kvCodecCaution: {
+    title: 'KV codec',
+    body: 'This server did not report its target, so the dashboard cannot tell whether decisions are qualified on this KV codec. docs/serving.md, System One fidelity, lists the qualified codecs for each target.',
+  },
+  kvCodecCautionQwen: {
     title: 'Rotated KV codec',
-    body: 'Decisions are qualified to kev’s bar (every probability within 0.03 of the evaluation path) on bf16 KV, which int8 also met. The Hadamard-rotated codecs keep task-level quality but miss that bar on a few questions, by at most 0.018 beyond it. The fidelity table is in docs/serving.md, System One fidelity.',
+    body: 'Qwen3.8-27B decisions meet kev’s bar (every probability within 0.03 of the evaluation path) on bf16 and int8 KV. The Hadamard-rotated codecs keep task-level quality but miss that bar on a few questions, by at most 0.018 beyond it. The fidelity table is in docs/serving.md, System One fidelity.',
+  },
+  kvCodecCautionInkling: {
+    title: 'Unqualified KV codec',
+    body: 'Inkling 2 Mini decisions are qualified on bf16 and rk4v4 KV. Inkling has no BF16-activation expert path, so the bar is its FP32 reference’s own packing and chunking variation, not kev’s 0.03. Decisions on other codecs have no fidelity measurement. See docs/serving.md, System One fidelity.',
   },
   laneWork: {
     title: 'Lane work',

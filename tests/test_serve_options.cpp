@@ -30,11 +30,15 @@ int main() {
     int failures = 0;
 
     const ServeOptions defaults = parse({"ninfer-serve", "model.ninfer"});
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--systemone-truncate-states"})
+                          .systemone_truncate_states,
+                      "System One truncation flag not applied");
     failures += check(defaults.allow_prefix_reuse, "prefix reuse is not enabled by default");
     failures +=
         check(defaults.prefix_checkpoint_policy == ninfer::PrefixCheckpointPolicy::RollingTool,
               "rolling tool checkpoints are not enabled by default");
-    failures += check(!defaults.enable_vision, "Vision is not disabled by default");
+    failures += check(defaults.vision_mode == ninfer::VisionMode::Auto,
+                      "Vision mode is not left to the Engine by default");
     failures += check(defaults.request_log_jsonl.empty(),
                       "request JSONL logging is not disabled by default");
     failures += check(defaults.slot_save_path.empty(),
@@ -138,13 +142,52 @@ int main() {
                       "--draft-tokens did not preserve the DFlash window");
     failures += check(dflash.speculative.proposal_head == ninfer::ProposalHead::Optimized,
                       "--lm-head-draft did not select the optimized proposal head");
+    failures += check(dflash.vision_mode == ninfer::VisionMode::Auto,
+                      "DFlash without --vision did not leave Vision to the Engine");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens",
+                             "7", "--vision", "off"})
+                              .vision_mode == ninfer::VisionMode::Off,
+                      "DFlash with --vision off was not accepted");
+    bool auto_spelling_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--vision", "auto"});
+    } catch (const std::invalid_argument&) { auto_spelling_rejected = true; }
+    failures += check(auto_spelling_rejected, "--vision auto was accepted");
 
+    failures += check(
+        parse({"ninfer-serve", "model.ninfer", "--vision", "dynamic", "--vision-max-tokens", "32"})
+                .vision_mode == ninfer::VisionMode::Dynamic,
+        "Vision budget changed dynamic placement");
     bool dflash_vision_rejected = false;
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens", "15",
-                     "--vision"});
+                     "--vision", "on"});
     } catch (const std::invalid_argument&) { dflash_vision_rejected = true; }
     failures += check(dflash_vision_rejected, "DFlash and Vision were accepted together");
+    bool dflash_dynamic_vision_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens", "7",
+                     "--vision", "dynamic"});
+    } catch (const std::invalid_argument&) { dflash_dynamic_vision_rejected = true; }
+    failures +=
+        check(dflash_dynamic_vision_rejected, "DFlash and dynamic Vision were accepted together");
+
+    const ServeOptions dspark =
+        parse({"ninfer-serve", "model.ninfer", "--spec", "dspark", "--draft-tokens", "7"});
+    failures += check(dspark.speculative.backend == ninfer::SpeculativeBackend::DSpark &&
+                          dspark.speculative.draft_tokens == 7,
+                      "--spec dspark --draft-tokens 7 did not select a 7-token DSpark window");
+    for (const std::vector<std::string>& rejected :
+         {std::vector<std::string>{"--spec", "dspark", "--draft-tokens", "8"},
+          std::vector<std::string>{"--spec", "dspark", "--draft-tokens", "3", "--lm-head-draft"}}) {
+        std::vector<std::string> args{"ninfer-serve", "model.ninfer"};
+        args.insert(args.end(), rejected.begin(), rejected.end());
+        bool thrown = false;
+        try {
+            (void)parse(args);
+        } catch (const std::invalid_argument&) { thrown = true; }
+        failures += check(thrown, "an invalid DSpark option was accepted");
+    }
 
     bool implicit_backend_rejected = false;
     try {
@@ -152,14 +195,30 @@ int main() {
     } catch (const std::invalid_argument&) { implicit_backend_rejected = true; }
     failures += check(implicit_backend_rejected, "--draft-tokens selected a backend implicitly");
 
-    const ServeOptions configured =
-        parse({"ninfer-serve", "model.ninfer", "--no-prefix-reuse", "--vision", "--max-concurrency",
-               "4", "--max-pending-requests", "12", "--pending-timeout-ms", "2500", "--max-context",
-               "4096", "--kv-capacity", "8192", "--log-stats-interval-ms", "0",
-               "--no-preserve-thinking", "--prefix-checkpoint-policy", "stable-turn"});
+    const ServeOptions configured = parse({"ninfer-serve",
+                                           "model.ninfer",
+                                           "--no-prefix-reuse",
+                                           "--vision",
+                                           "on",
+                                           "--max-concurrency",
+                                           "4",
+                                           "--max-pending-requests",
+                                           "12",
+                                           "--pending-timeout-ms",
+                                           "2500",
+                                           "--max-context",
+                                           "4096",
+                                           "--kv-capacity",
+                                           "8192",
+                                           "--log-stats-interval-ms",
+                                           "0",
+                                           "--no-preserve-thinking",
+                                           "--prefix-checkpoint-policy",
+                                           "stable-turn"});
     failures += check(!configured.allow_prefix_reuse,
                       "--no-prefix-reuse did not disable server prefix reuse");
-    failures += check(configured.enable_vision, "--vision did not enable Vision");
+    failures += check(configured.vision_mode == ninfer::VisionMode::On,
+                      "--vision on did not select resident Vision");
     failures += check(!configured.preserve_thinking,
                       "--no-preserve-thinking did not reach serving options");
     failures +=

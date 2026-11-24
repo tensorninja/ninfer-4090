@@ -1,5 +1,6 @@
 #include "product/load_progress/load_progress.h"
 #include "product/systemone/request.h"
+#include "product/vision_options.h"
 #include "serve/console_log.h"
 #include "serve/generation_service.h"
 #include "serve/http_server.h"
@@ -80,12 +81,14 @@ int main(int argc, char** argv) {
         const auto load_start = Clock::now();
         ninfer::serve::GenerationService service(options, load_progress.callback());
         server.attach(service);
+        const ninfer::LoadSummary load = service.load_summary();
         std::ostringstream loaded;
         loaded << "model loaded in "
-               << std::chrono::duration<double>(Clock::now() - load_start).count() << " s";
+               << std::chrono::duration<double>(Clock::now() - load_start).count() << " s, vision "
+               << ninfer::product::vision_mode_name(load.vision_mode) << " ("
+               << load.vision_mode_reason << ')';
         ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Info, loaded.str());
 
-        const ninfer::LoadSummary load = service.load_summary();
         if (!load.lora_adapters.empty()) {
             std::ostringstream adapters;
             adapters << "LoRA pool: " << load.lora_adapters.size() << " adapters, "
@@ -105,9 +108,12 @@ int main(int argc, char** argv) {
             }
             if (decision_adapters) {
                 const std::string binding = server.systemone_alias_binding();
-                ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Info,
-                                                 "OpenAI Decisions: POST /v1/decisions (text "
-                                                 "only), model names from /v1/models");
+                ninfer::serve::write_console_log(
+                    ninfer::serve::ConsoleLogLevel::Info,
+                    std::string("OpenAI Decisions: POST /v1/decisions (") +
+                        (load.decision_images_supported ? "text and images"
+                                                        : "text only; Vision is off") +
+                        "), model names from /v1/models");
                 ninfer::serve::write_console_log(
                     ninfer::serve::ConsoleLogLevel::Info,
                     "System One: POST /typesafe/v1/systemone, default model " +

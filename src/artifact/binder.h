@@ -12,6 +12,7 @@ namespace ninfer::artifact {
 
 enum class TensorPlacement : std::uint8_t {
     Device,
+    PinnedHost,
     ValidateOnly,
 };
 
@@ -33,6 +34,8 @@ struct HostMaterialization {
 struct MaterializationPlan {
     std::size_t object_count            = 0;
     std::uint64_t device_capacity_bytes = 0;
+    std::uint64_t pinned_capacity_bytes = 0;
+    std::vector<DeviceMaterialization> pinned_objects;
     std::vector<DeviceMaterialization> device_objects;
     std::vector<HostMaterialization> host_objects;
 };
@@ -49,7 +52,7 @@ public:
 
     const ObjectDescriptor& descriptor(ObjectHandle handle) const;
     PayloadSpan payload(ObjectHandle handle) const;
-    void materialize_on_device(ObjectHandle handle);
+    void materialize_tensor(ObjectHandle handle, TensorPlacement placement);
     void retain_on_host(ObjectHandle handle);
     void validate_only(ObjectHandle handle);
     MaterializationPlan finish();

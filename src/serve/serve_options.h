@@ -60,7 +60,7 @@ struct ServeOptions {
     PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool;
     ContinuationCacheOptions continuation_cache;
     std::uint32_t vision_max_tokens = 8192;
-    bool enable_vision      = false;
+    VisionMode vision_mode          = VisionMode::Auto;
     bool use_cuda_graph     = true;
     // Startup-discovered LoRA pool and its bounded device residency. Each filename-derived name
     // is served as an additional model id `<public model id>-<name>`.
@@ -69,6 +69,7 @@ struct ServeOptions {
     // Empty binds the pool's only decision adapter, or leaves the alias unbound when there are
     // several.
     std::string systemone_default;
+    bool systemone_truncate_states = false;
     bool allow_prefix_reuse = true;
     bool enable_thinking =
         true; // default thinking mode for the generation prompt (--no-thinking opts out)

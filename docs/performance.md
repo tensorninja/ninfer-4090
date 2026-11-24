@@ -17,11 +17,13 @@ Tested Git revisions:
   `0795169393cab0f2c16246d4bac20dee735dc2a4`.
 
 The serving measurements characterize the two measured model IDs independently on one
-NVIDIA GeForce RTX 5090. A separate RTX 4090 (`sm_89`) long-context prefill section appears at the
-end of this file and is not comparable to the RTX 5090 tables. They cover long-context prefill and baseline decode with speculative
+NVIDIA GeForce RTX 5090. They cover long-context prefill and baseline decode with speculative
 decoding disabled, plus long-reasoning and cross-scenario decode with MTP and DFlash. The 27B
 results report its `groupwise-int` and `nvfp4` weight profiles separately. The concurrent
-decode-saturation campaign measures the same three artifact profiles at C=1, 2, 4, and 8.
+decode-saturation campaign measures the same three artifact profiles at C=1, 2, 4, and 8. The
+[`inkling2_mini`](#inkling2_mini) section, the 27B [DFlash 2 comparison](#dflash-2-vs-mtp3), and
+the `sm_89` long-context prefill section at the end of this file were measured on an RTX 4090 and
+are not comparable to the RTX 5090 tables.
 
 The single-request corpus requests were submitted serially to a persistent `ninfer-serve` process
 over the loopback OpenAI-compatible HTTP endpoint. Each reported corpus fixture used five fixed
@@ -205,7 +207,7 @@ For the 27B NVFP4 accuracy run, start the model service with:
 build/apps/ninfer-serve out/qwen3_8_27b_nvfp4.ninfer \
   --host 127.0.0.1 --port 18080 \
   --max-context 262144 --prefill-chunk 1024 --kv-dtype int8 \
-  --spec mtp --draft-tokens 3 --lm-head-draft
+  --spec mtp --draft-tokens 3 --lm-head-draft --vision off
 ```
 
 Then run the repository's full 27B reasoning suite in a separate shell:
@@ -434,14 +436,14 @@ Served behavior, v1 and v2 on the same build:
 | MTP3 acceptance, 30 requests | 56.2% | 57.6% |
 | MTP3 tokens per round | 2.68 | 2.73 |
 | Decode tok/s per request at concurrency 3 | 96.5 | 99.5 |
-| `decision-1` development accuracy, 1,264 questions | 87.10% | 87.18% |
-| `decision-1` development Brier score | 0.1841 | 0.1825 |
+| `qwen3.8-27b-decision-1` development accuracy, 1,264 questions | 87.10% | 87.18% |
+| `qwen3.8-27b-decision-1` development Brier score | 0.1841 | 0.1825 |
 
 The MTP workload is the three `long_decode_aime26` fixtures and the twelve cross-scenario fixtures,
 seeds 42 and 43, `rk4v4` KV, thinking replies capped at 16,384 tokens and other replies at 4,096.
-The decision check serves `decision-1` with BF16 KV. Its v1 accuracy matches the development row
+The decision check serves `qwen3.8-27b-decision-1` with BF16 KV. Its v1 accuracy matches the development row
 in [`qwen3.8-27b-lora-adapters.md`](maintainer/qwen3.8-27b-lora-adapters.md). The
-`decision-1` and `caveman-1` adapters predate v2 and were not retrained for it. `caveman-1` passes
+`qwen3.8-27b-decision-1` and `caveman-1` adapters predate v2 and were not retrained for it. `caveman-1` passes
 the real-artifact LoRA test on v2.
 
 ### `groupwise-int`
@@ -511,9 +513,300 @@ Each category contains three fixtures and five seeds per fixture, for 15 samples
 The baseline and speculative-decode suites intentionally measure different supported workloads.
 No per-scenario baseline/speculative speedup is reported.
 
+### DFlash 2 vs MTP3
+
+Measured on 2026-11-24 on one RTX 4090 (24 GB, `sm_89`, 480 W power limit, driver 615.71.09,
+CUDA 13.4.92, Release), so these figures are not comparable to the RTX 5090 tables above. The
+artifact is the v2 `groupwise-int` conversion with the DFlash 2 drafter appended
+(`qwen3_8_27b.dflash2.ninfer`); MTP3 ran on the same file. Every run used `ninfer-serve` with
+`rk4v4` KV, `--lm-head-draft`, `--max-context 16384`, prefix reuse and the continuation cache off,
+and stochastic sampling (temperature 0.6, top-p 0.95, top-k 20, presence penalty 1.0).
+
+The workload is the three `long_decode_aime26` fixtures, capped at 8,192 completion tokens, and the
+twelve cross-scenario fixtures at their 4,096-token limit. At B=1 each fixture runs once with the
+first seed. At B=3 a wave submits three requests together. A long wave runs one fixture with three
+seeds, and a scenario wave runs the three fixtures of one category with the first seed. Throughput is total completion
+tokens divided by total wave wall time, so it includes the short prefills. Tokens per round
+counts accepted drafts plus the target token. The clock column is the mean SM clock and board power
+over the run; no run throttled, and the hottest reading was 57 °C.
+
+B=1:
+
+| Mode | All tok/s (tokens/round) | Long | Scenarios | vs MTP3 | Clock |
+|---|---:|---:|---:|---:|---|
+| MTP3 | 114.1 (2.92) | 102.9 | 120.3 | | not logged |
+| DFlash K=5 | 133.6 (3.73) | 125.5 | 138.6 | +17.1% | 2716 MHz, 389 W |
+| DFlash K=7 | 137.2 (4.36) | 123.7 | 145.4 | +20.2% | 2716 MHz, 387 W |
+
+B=3, aggregate over the wave:
+
+| Mode | All tok/s (tokens/round) | Long | Scenarios | vs MTP3 | Clock |
+|---|---:|---:|---:|---:|---|
+| MTP3 | 276.5 (2.92) | 270.6 | 286.3 | | 2715 MHz, 396 W |
+| DFlash K=3 | 262.6 (2.92) | 265.3 | 258.2 | -5.0% | 2715 MHz, 403 W |
+| DFlash K=4 | 282.9 (3.30) | 282.8 | 283.1 | +2.3% | 2715 MHz, 411 W |
+| DFlash K=5 | 246.9 (3.67) | 246.0 | 248.3 | -10.7% | 2716 MHz, 373 W |
+| DFlash K=7 | 251.5 (4.17) | 244.8 | 262.8 | -9.0% | not logged |
+
+With one request, DFlash K=7 decodes about 20% faster than MTP3. It is faster on every fixture
+except the two Chinese stories, where it is 12% and 19% slower. With three requests, the target
+verifies `K+1` positions per request in every round, and longer drafts cost more than they gain.
+Only K=4 matches MTP3. Its +2.3% is within noise, since an earlier MTP3 run of the same workload
+measured 279.9 tok/s, 1.2% above the run in the table. K=4 leads on code, structured output and
+long reasoning, and trails on stories and translation. Each cell is a single run, so
+per-category differences carry sampling noise.
+
+At B=1 with `rk4v4`, both modes fit the native 262,144-token context. DFlash plans 22.46 GiB and
+leaves 960 MiB free after startup, against 1.53 GiB for MTP3. The resident weights are 17.38 GiB
+with the drafter and 16.67 GiB with MTP; the drafter's sliding-window KV adds 80 MiB per request.
+MTP3 stays the recommended mode. DFlash is an opt-in for single-stream decode, with K=7 for one
+request and K=4 for several.
+
+## `inkling2_mini`
+
+Unless a section says otherwise, the Inkling 2 Mini results were measured on 2026-11-21 on one
+RTX 4090 (24 GB, `sm_89`, 480 W power limit, driver 615.71.09, CUDA 13.4.92, Release) with the
+`inkling2_mini.ninfer` artifact, CUDA Graphs on, 2,048-token prefill chunks and no drafter. Each
+point is one run.
+
+### Decode throughput
+
+Greedy decode of 256 tokens after a code prompt, in tok/s. Batched cells are aggregate /
+per-request and cover only the window in which every request was decoding.
+
+```bash
+build/bench/ninfer_inkling2_decode_bench --weights inkling2_mini.ninfer \
+  -b B -p CONTEXT -n 256 --prompt code --greedy [--kv-dtype bf16]
+```
+
+| Context | KV | B=1 | B=2 | B=3 |
+|---|---|---:|---:|---:|
+| 4,096 | `rk4v4` | 130.70 | 204.62 / 102.31 | 257.22 / 85.74 |
+| 32,768 | `rk4v4` | 124.92 | 190.39 / 95.20 | 238.67 / 79.56 |
+| 131,072 | `rk4v4` | 108.15 | 155.87 / 77.94 | 184.43 / 61.48 |
+| 4,096 | BF16 | 129.13 | | |
+
+Only the 8 global visits read the full context; the 40 sliding visits read at most 1,024 keys. At
+B=1, going from 4k to 128k costs 17% of the decode rate.
+
+### Cold prefill
+
+B=1, `rk4v4`, one fresh server per prompt length N. Every request log showed a full reset and
+computed prefill tokens equal to the prompt length. `prefill_tok_s` comes from the structured
+request log, as in the [RTX 4090 prefill section](#rtx-4090-sm_89-long-context-prefill). The
+prompts are random dictionary words with seed 0: 2,565, 20,723 and 82,966 words (W below).
+
+```bash
+build/apps/ninfer-serve inkling2_mini.ninfer --kv-dtype rk4v4 --max-concurrency 1 \
+  --max-context $((N + 512)) --prefill-chunk 2048 \
+  --continuation-cache off --no-prefix-reuse --vision off --request-log-jsonl FILE
+python3 scripts/prefill_probe.py --model inkling-2-mini --url URL --log FILE --max-tokens 1 \
+  --targets N --words-per-token "$(python3 -c "print((W + 0.1) / N)")"
+```
+
+| Tokens | Prefill (s) | tok/s | Median SM MHz | Median board W |
+|---:|---:|---:|---:|---:|
+| 4,096 | 0.911 | 4,495.8 | 2,678 | 96 (2 samples) |
+| 32,768 | 9.024 | 3,631.0 | 2,730 | 400 |
+| 131,072 | 62.195 | 2,107.4 | 2,730 | 360 |
+
+The 4,096-token prefill ends within one second, so the power sampler caught only two samples and
+its board power does not represent the run. The SM clock held at 2,730 MHz on the longer runs, so
+the lower rate at length is not throttling.
+
+With the larger NVFP4 expert tiles and precomputed relative-attention bias, cold prefill improved
+28–31% in a separate before/after run. Both builds served the same three prompts in order on one
+server per build: `--max-context 140000 --kv-capacity 140000`, `rk4v4`, chunk 2048, continuation
+cache off and no prefix reuse. The probe used `--targets 4096,16384,32768` and its default word
+count; the table shows actual computed tokens. Median SM clocks for samples above 200 W were
+2,715 MHz before and 2,730 MHz after (median board power 389 and 410 W).
+
+| Computed prompt tokens | Before (tok/s) | After (tok/s) | Gain |
+|---:|---:|---:|---:|
+| 4,901 | 4,349 | 5,582 | 28.3% |
+| 19,365 | 3,938 | 5,085 | 29.1% |
+| 38,839 | 3,452 | 4,520 | 30.9% |
+
+The same build on the method of the first table (one server, `--max-context 262144 --kv-capacity
+262144`, 2,718 MHz mean SM clock, 399 W, 2026-11-24) prefills 4,096 / 32,768 / 131,072 tokens at
+5,699.3 / 4,630.8 / 2,797.1 tok/s, 27 to 33% above the first table.
+
+### Context capacity
+
+The largest `--max-context`, in tokens, for which `--kv-capacity auto` sizes the shared KV pool
+(64-token pages, default 1 GiB headroom) to hold that context for each of B lanes at once. These
+are planner results after loading the weights, not served requests. "All" is Text, Vision and
+DSpark K=7 together.
+
+| Features | BF16, B=1 | BF16, B=3 | `rk4v4`, B=1 | `rk4v4`, B=3 |
+|---|---:|---:|---:|---:|
+| Text (`--vision off`) | 124,800 | 37,376 | 262,144 | 140,736 |
+| Text + resident Vision (`--vision on`) | 97,088 | 27,392 | 262,144 | 103,168 |
+| Text + DSpark K=7 | 89,024 | 25,728 | 256,384 | 74,176 |
+| All | 66,048 | 17,408 | 190,208 | 50,176 |
+
+At `rk4v4` and B=1, Text and Text + Vision stop at 262,144 tokens, the relative-attention Op's
+visible-key limit, before device memory runs out.
+
+With `--vision dynamic`, this is **text capacity**: an image needs room for its prompt and the
+encoder lease together. `ninfer_vision_capacity ARTIFACT off|on|dynamic` measures the maximum
+per-lane context using the production planner after loading the weights. The placement comparison
+below reports **per-lane context / total auto KV tokens** from the same benchmark, rather than
+reusing the earlier Inkling feature measurements above.
+
+| Model and KV configuration | Off | On (resident) | Dynamic |
+|---|---:|---:|---:|
+| Inkling 2 Mini, BF16, B=1 | 130,624 / 130,624 | 97,088 / 97,088 | 130,560 / 130,560 |
+| Inkling 2 Mini, `rk4v4`, B=3 | 148,032 / 444,096 | 103,168 / 309,504 | 147,968 / 443,904 |
+| Qwen3.8-27B, `rk4v4`, B=1 | 262,144 / 262,144 | 262,144 / 262,144 | 262,144 / 262,144 |
+| Qwen3.8-27B, `rk4v4`, B=3 | 106,944 / 320,832 | 94,464 / 283,392 | 106,880 / 320,640 |
+
+Dynamic rounds the persistent allocation to a whole CUDA VMM granule. Here it finished at the
+same per-lane context as off for Qwen B=1 and one 64-token page per lane below off otherwise.
+
+The benchmark's `ttft` mode compares the first image, a repeat with prefix reuse disabled, and a
+repeat immediately after a text prefill that occupied the entire pool.
+
+Dynamic Vision TTFT on one RTX 4090, in milliseconds (one observation per condition, 80×80
+image, BF16 KV, CUDA Graphs, no continuation cache):
+
+| Model | First image after startup | Repeat, weights cached | After full-pool text prefill |
+|---|---:|---:|---:|
+| Qwen3.8-27B | 346 | 131 | 153 |
+| Inkling 2 Mini | 107 | 39 | 87 |
+
+### Decode time budget
+
+An `nsys` profile of B=1 decode at a 4k context, taken after optimization, attributes about 5.4 GB
+of DRAM traffic to each token: 2.59 GB of dense weights, 0.93 GB of unembedding and 1.84 GB of
+experts. At the card's bandwidth that puts the floor near 6 ms per token, against 7.66 ms
+measured. Prefetching the next attention projection's weights into L2 during the
+latency-bound kernels before it took decode from 8.18 to 7.66 ms per token. The prefetch design is
+in [the model reference](maintainer/inkling-2-mini-model.md#174-l2-weight-prefetch).
+
+### DSpark decode
+
+Measured on one RTX 4090 (`sm_89`, CUDA 13.4) on 2026-11-21. Setup: the Inkling 2 Mini `.ninfer`
+artifact, `rk4v4` KV, CUDA Graphs, the continuation cache off, and 4,096-token prompts. Each
+request generates 256 tokens. One B=3 batch submits three prompts taken from different offsets of
+the same corpus. The prompt kinds are:
+
+- **docs**: the repository's Markdown, asked to continue;
+- **code**: its C++ sources, asked to continue;
+- **chat**: the docs, with a step-by-step reasoning question appended.
+
+```bash
+build/bench/ninfer_inkling2_decode_bench --weights inkling2_mini.ninfer \
+  -b 1 -n 256 --prompt code [--greedy] [--dspark 3]
+```
+
+Decode tok/s, aggregate over the batch. "Sampled" uses the model's default sampling parameters.
+
+| Prompt | Sampling | B=1, no drafter | B=1, K=3 | B=3, no drafter | B=3, K=3 |
+|---|---|---:|---:|---:|---:|
+| docs | greedy | 130.8 | 170.5 (+30%) | 266.2 | 278.3 (+5%) |
+| code | greedy | 130.6 | 190.9 (+46%) | 258.4 | 335.9 (+30%) |
+| chat | greedy | 131.0 | 209.6 (+60%) | 266.3 | 333.8 (+25%) |
+| docs | sampled | 130.7 | 174.4 (+33%) | 264.4 | 318.1 (+20%) |
+| code | sampled | 130.7 | 145.9 (+12%) | 261.1 | 308.8 (+18%) |
+| chat | sampled | 130.8 | 179.5 (+37%) | 265.4 | 294.7 (+11%) |
+
+Without a drafter, a decode round costs 7.66 ms at B=1 and 11.3 ms at B=3. With K=3, a round of
+one draft and one four-position verify costs 14.5 ms at B=1 and 24 to 26 ms at B=3. Each round
+yields 2.1 to 3.1 tokens per request. Each cell is one 256-token generation per request, so the
+sampled cells carry sampling noise. For example, code at B=1 measured 2.13 tokens per round with
+K=3 and 2.54 with K=2. In every greedy cell, the tokens with DSpark were identical to the tokens
+without it.
+
+The verify width sets the cost. A round's verify of `K+1` positions routes each position to its
+own eight experts, so it reads the union of their weights. At B=1, the expert projection of a K=7
+round takes 8.4 ms, against 1.9 ms for one decode token. The draft itself takes about 2.6 ms.
+Draft-length sweep, greedy, on docs unless the row says code:
+
+| B | No drafter | K=1 | K=2 | K=3 | K=4 | K=5 | K=7 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 130.8 | 150.2 | 168.3 | 170.5 | 170.0 | 164.0 | 150.6 |
+| 3 | 266.2 | 280.0 | 288.6 | 278.3 | | | 212.1 |
+| 3, code | 258.4 | | 322.8 | 335.9 | | | |
+
+K=3 is the recommended setting at both batch sizes. K=2 leads by 4% on docs at B=3 and trails
+elsewhere. K=7 loses to plain decoding at B=3. The expert route that makes small verifies cheap is
+the per-slot projection, which the Op uses through 24 tokens per call. The grouped route,
+previously used above 8 tokens, cost 28.4 ms per B=3, K=2 round against 22.3 ms.
+
+### LoRA adapters
+
+Measured on 2026-11-22 on the same card (driver 615.71.09, CUDA 13.4, SM clock 2,615-2,730 MHz)
+with `rk4v4` KV and greedy decoding after a 4,096-token prompt. Each adapter is rank 16 on all
+24 layers, alone in a one-slot pool. Decode generates 256 tokens. Prefill is a 4,096-token
+prompt in 2,048-token chunks, three runs each, with the decision adapter's trained factors
+converted as a generative adapter.
+
+```bash
+build/bench/ninfer_inkling2_decode_bench --weights inkling2_mini.ninfer --kv-dtype rk4v4 \
+  --greedy -p 4096 -n 256 -b B [--lora-dir DIR --lora-slots 1 --adapter NAME]
+```
+
+| Adapter | B=1 decode | B=3 decode, aggregate | Prefill | Slot |
+|---|---:|---:|---:|---:|
+| none | 131.0 tok/s | 263.3 tok/s | 4,258 tok/s | |
+| attention sites | 121.6 (−7.2%) | 246.5 (−6.4%) | 3,920 (−7.9%) | 20.4 MiB |
+| attention and expert sites | 118.5 (−9.5%) | 244.7 (−7.1%) | | 776.4 MiB |
+
+Decode misses the 5% cost target. Rows without an adapter skip the LoRA kernels. The six
+pre-attention sites share one grouped shrink and expand call, and most of the remaining cost is
+graph serialization, not kernel time. The adapted decode graph adds about 240 nodes that run in
+series, and `sm_89` has no programmatic dependent launch to overlap them.
+
+An adapter pool also costs KV capacity. `--kv-capacity auto` with `rk4v4`, four lanes and
+`--max-context 262144` resolves the shared pool to:
+
+| Pool | KV capacity | Change |
+|---|---:|---:|
+| none | 420,480 tokens | |
+| one attention chat adapter | 390,336 | −30,144 |
+| one attention and expert chat adapter | 299,200 | −121,280 |
+| `inkling-2-mini-decision-1` | 291,136 | −129,344 |
+| `inkling-2-mini-decision-1` and an attention chat adapter, two slots | 288,512 | −131,968 |
+
+Any pool doubles the CUDA Graph allowance from 192 to 384 MiB, because base and adapted rows
+capture separate graph families. A pool with a decision adapter also reserves a 161.8 MiB
+long-branch save region per lane, 0.63 GiB across four lanes, and 209 MiB more workspace. These
+costs, not the 23 MiB slot, account for most of the decision adapter's loss.
+
+### System One decisions
+
+Measured with the same card and toolchain on 2026-11-22. One lane, a 73,728-token context and
+KV capacity, `inkling-2-mini-decision-1`, and the probe of the
+[Qwen decision measurement](#system-one-decision-latency). Its 8,205- and 65,000-token targets
+prepare 8,219 and 62,611 Inkling tokens. Q = 1, 6 and 16 give 2, 18 and 47 options over 17, 124
+and 327 branch tokens, each in one pass. The probe measures points at 301 and 8,219 tokens five
+times, and points at 62,611 tokens three times. The table gives medians in ms, BF16 / `rk4v4`.
+Cached states stay in L1 with `--continuation-cache-l1-mib 4096`. Cold states use
+`--continuation-cache off --no-prefix-reuse`.
+
+```bash
+build/apps/ninfer-serve inkling2_mini.ninfer --lora-dir lora/inkling-2-mini --kv-dtype bf16 \
+  --max-context 73728 --kv-capacity 73728 --max-concurrency 1 \
+  --continuation-cache-l1-mib 4096 --vision off --request-log-jsonl decisions.jsonl
+python3 scripts/decision_probe.py --url http://127.0.0.1:8080 --model inkling-2-mini-decision-1 \
+  --log decisions.jsonl --mode cached --states 301,8205 --questions 1,6,16 --repeats 5
+```
+
+| State tokens | Cached, Q = 1 | Q = 6 | Q = 16 | Cold, Q = 1 | Q = 6 | Q = 16 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 301 | 27.1 / 27.1 | 60.1 / 60.1 | 82.1 / 82.4 | 105.3 / 105.3 | 138.7 / 138.6 | 160.7 / 160.7 |
+| 8,219 | 28.5 / 28.6 | 70.0 / 70.3 | 107.6 / 109.0 | 2,086 / 2,090 | 2,128 / 2,132 | 2,166 / 2,173 |
+| 62,611 | 31.3 / 31.1 | 90.8 / 89.0 | 160.5 / 156.5 | 21,926 / 21,179 | 21,986 / 21,252 | 22,061 / 21,311 |
+
+Cold state prefill runs at 3,870 tok/s for 301 tokens, 4,000 / 3,990 for 8,219, and
+2,860 / 2,960 for 62,611. Inkling decisions run the same native A4/A8 expert routes as chat
+prefill, so unlike Qwen's decisions they keep chat's prefill rate. The KV codec moves cached
+latency by at most 3%.
+
 ## RTX 4090 (`sm_89`) long-context prefill
 
-The sections above characterize one RTX 5090. This section is a separate hardware target: the
+The Qwen sections above characterize one RTX 5090. This section is a separate hardware target: the
 `sm_89` build of `qwen3.8-27b/groupwise-int` on one NVIDIA GeForce RTX 4090, and it reports prefill
 throughput only.
 
@@ -528,7 +821,7 @@ throughput only.
 ```bash
 ./build-sm89/apps/ninfer-serve models/qwen3_8_27b.ninfer \
   --max-context 262144 --kv-capacity 262144 --prefill-chunk 1024 \
-  --kv-dtype rk4v4 --continuation-cache off --no-prefix-reuse
+  --kv-dtype rk4v4 --continuation-cache off --no-prefix-reuse --vision off
 ```
 
 Prefill rate is read from the structured request log, as `request_done.result.computed_prefill_tokens`
@@ -562,6 +855,67 @@ The ladder used the E8-lattice `rk4v4-e8` KV mode, which the midrise `rk4v4` cod
 ([docs/cli.md](cli.md)). On the probe's current 118,242-token prompt, measured back to back
 (2,714-2,715 MHz mean SM clock, 461-465 W), the last `rk4v4-e8` build prefills at 2,520.6 tok/s and
 the `rk4v4` build at **2,577.9 tok/s** (+2.3%).
+
+#### Packed `rk4v4` attention
+
+The prompt attention Op's cost grows with cached context while the projections' cost does not, so
+it takes a growing share of long prompts. Its `rk4v4` route used to
+unpack both 4-bit planes into staged INT8 and FP16 tiles in shared memory before the Tensor Cores
+ran. The dedicated kernel `gqa_attention_prefill_mr4.cuh` now copies the packed planes with a
+three-stage `cp.async` pipeline and decodes them in registers: QK runs on
+`mma.m16n8k32.s8.u8` straight from the masked even and odd nibbles, and PV decodes `LDSM.trans`
+words to the FP16 operand. Eight score warps compute block *i* + 1 while eight value warps
+accumulate block *i*, with one CTA barrier per key block. Its output is bitwise identical to the
+staging route's on every tested shape, including both Qwen head geometries, fragmented block
+tables and ragged tiles.
+
+The attention kernel alone, at `W=1024` (24 query heads, `d=256`), 2,730 MHz:
+
+| Cached context | Staging route | Packed kernel | Speedup |
+|---:|---:|---:|---:|
+| 16,384 | 2.55 ms (167 TFLOP/s) | 1.64 ms (260 TFLOP/s) | 1.56× |
+| 65,536 | 9.87 ms (169 TFLOP/s) | 6.16 ms (270 TFLOP/s) | 1.60× |
+| 117,248 | 17.40 ms (170 TFLOP/s) | 11.14 ms (266 TFLOP/s) | 1.56× |
+
+At 65,536, 270 TFLOP/s is 79% of the card's 342.9 TFLOP/s FP16-accumulate HMMA peak, though half
+of those FLOPs run on the 686.1 TFLOP/s IMMA pipe. Removing either phase from the kernel leaves
+about 62% (QK only) or 69% (PV only) of its time, so neither phase dominates. Each is bound by
+instruction issue and latency, not by the Tensor Cores.
+
+End to end, with the server command above and `--targets 16384,65536,102400`:
+
+| Prompt tokens | Staging route | Packed kernel | Change |
+|---:|---:|---:|---:|
+| 18,969 | 3,615.6 tok/s | 3,737.1 tok/s | +3.4% |
+| 75,621 | 2,956.5 tok/s | 3,252.6 tok/s | +10.0% |
+| 118,242 | 2,578.8 tok/s | **2,931.9 tok/s** | +13.7% |
+
+The staging run held a 2,715 MHz mean SM clock at 467 W. The packed run averaged 2,662 MHz at 474 W,
+throttled against the power limit, so its gain is if anything understated.
+
+#### Current prefill
+
+Two GEMM changes and the packed attention kernel, measured in the order they landed with the server
+command above and `--targets 4096,16384,65536,102400` (v2 artifact, 2026-11-24). The GEMM changes
+are described in [linear-benchmark.md section 10](maintainer/linear-benchmark.md); every row is
+bitwise identical to the one before it.
+
+| Build | 4,795 | 18,969 | 75,621 | 118,242 | Mean SM clock, board power |
+|---|---:|---:|---:|---:|---|
+| Previous A8 GEMMs, staging attention | 3,695.8 | 3,631.9 | 2,960.6 | 2,580.3 | 2,716 MHz, 466 W |
+| A8 GEMMs without `I2FP`, 2 CTAs/SM | 5,484.7 | 5,264.2 | 3,975.7 | 3,316.1 | 2,620 MHz, 474 W |
+| Packed `rk4v4` attention | 5,551.8 | 5,456.9 | 4,452.5 | 3,874.9 | 2,522 MHz, 475 W |
+| Retuned GEMM schedules and quantizer | **5,989** | **5,884** | **4,723** | **4,080** | about 2,520 MHz |
+| Cumulative | 1.62× | 1.62× | 1.60× | 1.58× | |
+
+Figures are prefill tok/s. The last three builds ran against the 480 W limit and lost 100 to 200 MHz
+of SM clock, so their gains are if anything understated. In the first row, prefill time is linear in
+prompt length between 4,795 and 18,969 tokens with an intercept within 30 ms of zero, so prefill has
+no fixed per-request cost at these lengths.
+
+This card has no FP4 tensor-core MMA. The `nvfp4` route's 11,191 tok/s on an RTX 5090
+([`nvfp4`](#nvfp4)) is therefore out of reach here, and the remaining GEMM limiter is the cp.async
+global-to-shared load path, not the Tensor Cores.
 
 ### Activation-compute profile
 
@@ -748,22 +1102,19 @@ every configuration tried, and two-way split-K on the K = 5120 projections was s
 single full wave (39 vs 33 µs at T=2). The remaining growth from T=8 to T=16 is tensor-pipe
 overlap, not bandwidth.
 
-Two related settings were measured on the same protocol and left as they are. MTP K=4 loses to
+On the same protocol, MTP K=4 loses to
 K=3 at every batch (B=1/2/3: 88/130/163 tok/s against 98/151/172): the extra verify position adds
 more to the round (26.5 vs 24.0 ms at B=1) than its acceptance gain returns (2.43 vs 2.36 tokens
-per round). And a rank-16 LoRA adapter over seven sites (`cyberstrike-1.5-6500`) costs 1.8 ms
-per round - 7.5% at B=1, 4% at B=3 - which `nsys` attributes to 144 `lora_down`/`lora_up` pairs
-per forward rather than to bandwidth (the adapter is 84 MB). The down kernel ran on at most 16
-split-K blocks and took 8.5 µs median; raising the split cap to 64 blocks
-(`src/ops/launcher/lora_delta.h`) brings the pair from 15.2 µs to 11.1 µs, about 0.6 ms per
-round. The remaining cost is the two launches' latency chains, which a fused single-plane
-reduction could roughly halve again; that is the next LoRA step if adapter decode matters more
-than the batched-decode route above.
+per round).
+
+The grouped LoRA Op launches one shrink and one expand kernel for up to six sites. The sites
+share adapter selectors but can read different BF16 inputs. A negative selector skips both
+projections for that token. See the [grouped Op contract](../include/ninfer/ops/lora.h).
 
 ### System One decision latency
 
 Decisions were measured on the same card and toolchain with the decision adapter
-`decision-1` (rank 16 on the six registered modules, plus its pointer head). The KV
+`qwen3.8-27b-decision-1` (rank 16 on the six registered modules, plus its pointer head). The KV
 cache was BF16, the configuration decisions are qualified on
 ([System One fidelity](serving.md#system-one-fidelity)), with one lane and a 73,728-token context.
 `scripts/decision_probe.py` drives `/typesafe/v1/systemone` and reads every decision's
@@ -778,7 +1129,7 @@ is within 1% of the median except where noted. The SM clock held 2,625-2,715 MHz
 ```bash
 ./build-sm89/apps/ninfer-serve models/qwen3_8_27b.ninfer --lora-dir lora --kv-dtype bf16 \
   --max-context 73728 --kv-capacity 73728 --max-concurrency 1 \
-  --continuation-cache-l1-mib 8192 --request-log-jsonl decisions.jsonl
+  --continuation-cache-l1-mib 8192 --vision off --request-log-jsonl decisions.jsonl
 python3 scripts/decision_probe.py --url http://127.0.0.1:8080 --model <decision adapter> \
   --log decisions.jsonl --mode cached
 ```
@@ -828,7 +1179,7 @@ stay within kev's per-question tolerance.
 One `ninfer-serve` process served chat and decisions at once on the same card and toolchain,
 2026-09-30: BF16 KV, MTP with three draft tokens, four lanes, a 32,768-token context, prefix reuse
 and the continuation cache at their defaults, and a two-slot adapter bank. The pool held
-`decision-1` and one generative adapter, a rank-16 style adapter on the same seven sites,
+`qwen3.8-27b-decision-1` and one generative adapter, a rank-16 style adapter on the same seven sites,
 so both stayed resident and no measured phase swapped. `scripts/dual_load_probe.py` ran three 90 s
 phases. Decisions alone is a closed loop: each decision is submitted as soon as the previous one
 returns, with six questions over one 8,162-token state that stays retained. Chat alone is two greedy
@@ -840,7 +1191,7 @@ request log. The SM clock held 2,715 MHz throughout, and board power peaked at 3
 ```bash
 ./build-sm89/apps/ninfer-serve models/qwen3_8_27b.ninfer --kv-dtype bf16 --spec mtp \
   --draft-tokens 3 --lm-head-draft --max-concurrency 4 --max-context 32768 \
-  --lora-dir <chat and decision adapters> --lora-slots 2 --request-log-jsonl dual.jsonl
+  --lora-dir <chat and decision adapters> --lora-slots 2 --vision off --request-log-jsonl dual.jsonl
 python3 scripts/dual_load_probe.py --url http://127.0.0.1:8080 --log dual.jsonl \
   --chat-adapter <chat adapter>
 ```

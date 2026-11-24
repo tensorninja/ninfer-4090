@@ -9,6 +9,8 @@
 #include "ninfer/ops/sampling.h"
 #include "core/decode_graph.h"
 #include "runtime/cache/continuation_cache.h"
+#include "runtime/decision/plan.h"
+#include "runtime/lora/slot_residency.h"
 #include <ninfer/targets/qwen3_8/decision.h>
 #include <ninfer/targets/qwen3_8/prepared_prompt.h>
 
@@ -19,6 +21,7 @@
 #include "targets/qwen3_8/impl/runtime/schedule.h"
 #include "targets/qwen3_8/impl/runtime/text_context.h"
 #include "targets/qwen3_8/impl/runtime/vision_context.h"
+#include "runtime/contract/vision_lease.h"
 #include "targets/qwen3_8/impl/runtime/vision_prefill.h"
 
 #include <cstdint>
@@ -49,35 +52,7 @@ enum class MtpBridgeMode : std::uint8_t {
     AfterExactHit,
 };
 
-// The unit sequence of one System One decision (decision.h), fixed when the request is planned.
-// The state prefills in `prefill_chunk` chunks. Short branches are packed first-fit in request
-// order into passes of at most `pass_columns`; each pass is one weight stream in which every
-// branch continues the state independently and attends its own columns from the pass, so a pass
-// writes no KV page. A branch longer than a pass runs alone as a long branch, chunk by chunk,
-// over a copy of the state's GDN slot, with its KV in pages above the state.
-struct DecisionPlan {
-    struct Pass {
-        // Branch indices in pass column order, and the columns they occupy together.
-        std::vector<std::uint32_t> branches;
-        std::uint32_t columns = 0;
-    };
-
-    std::vector<Pass> passes;
-    // Branch indices in request order.
-    std::vector<std::uint32_t> long_branches;
-    std::uint32_t state_tokens   = 0;
-    std::uint32_t input_tokens   = 0;
-    std::uint32_t pass_columns   = 0;
-    // KV tokens a lane holds above the state for its longest long branch (zero without one);
-    // never interpreted afterwards.
-    std::uint32_t scratch_extent = 0;
-    // Passes plus long-branch chunks: every unit after the state.
-    std::uint64_t branch_units = 0;
-    // 1 / (sqrt(pointer_dim) * T): the pointer logit scale of the adapter's calibrated head.
-    float logit_scale = 0.0F;
-    // Keep the state [0, state_tokens) resident as a retained lane after the decision.
-    bool retain_state = false;
-};
+using runtime::decision::DecisionPlan;
 
 } // namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS
 
@@ -121,7 +96,7 @@ struct RequestBasePlanImpl<NINFER_QWEN38_VARIANT> {
     bool allow_prefix_reuse = false;
     // Present for a System One decision, which prefills its state and branches and reads its
     // pointer head instead of generating.
-    std::shared_ptr<const NINFER_QWEN38_RUNTIME_NS::DecisionPlan> decision;
+    std::shared_ptr<const runtime::decision::DecisionPlan> decision;
 };
 
 template <>
@@ -147,7 +122,7 @@ struct RequestPlanImpl<NINFER_QWEN38_VARIANT> {
     std::uint32_t backend_kv_page_entitlement = 0;
     std::uint32_t text_kv_page_ceiling        = 0;
     std::uint32_t backend_kv_page_ceiling     = 0;
-    std::shared_ptr<const NINFER_QWEN38_RUNTIME_NS::DecisionPlan> decision;
+    std::shared_ptr<const runtime::decision::DecisionPlan> decision;
 };
 
 } // namespace ninfer::targets::qwen3_8::detail
@@ -296,6 +271,7 @@ struct SequenceState {
 // Request/round control is not retained with a reusable SequenceState. A later concurrent Engine
 // gives every occupied request slot its own instance of this state.
 struct RequestControl {
+    std::unique_ptr<runtime::VisionLease> vision_lease;
     Lifecycle lifecycle = Lifecycle::Empty;
     PendingCandidate pending;
     ops::SamplingConfig sampling_host;
@@ -417,20 +393,27 @@ public:
                             const std::function<void(std::uint32_t)>& release_retained);
     // Stable cache scope for a pool adapter: "base", or its artifact content fingerprint as hex.
     [[nodiscard]] std::string adapter_scope(std::int32_t adapter) const;
-    [[nodiscard]] std::uint64_t lora_stage_count() const noexcept { return lora_stage_count_; }
 
-    [[nodiscard]] double lora_stage_seconds() const noexcept { return lora_stage_seconds_; }
+    [[nodiscard]] std::uint64_t lora_stage_count() const noexcept {
+        return lora_residency_.stage_count();
+    }
 
-    [[nodiscard]] std::vector<LoraSlotState> lora_slot_states() const;
+    [[nodiscard]] double lora_stage_seconds() const noexcept {
+        return lora_residency_.stage_seconds();
+    }
+
+    [[nodiscard]] std::vector<runtime::lora::SlotState> lora_slot_states() const;
 
     [[nodiscard]] std::int32_t retained_lane_adapter(std::uint32_t lane) const noexcept {
         return lane < max_concurrency && sequences[lane].retained ? sequences[lane].adapter : -1;
     }
 
-    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const RequestPlan& plan) const noexcept;
+    bool lease_fits(std::uint32_t lane, const RequestPlan& plan, bool evict) const noexcept;
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const RequestPlan& plan,
+                                      bool include_encoder = true) const noexcept;
     [[nodiscard]] bool
-    can_admit_lane_after_retained_eviction(std::uint32_t lane,
-                                           const RequestPlan& plan) const noexcept;
+    can_admit_lane_after_retained_eviction(std::uint32_t lane, const RequestPlan& plan,
+                                           bool include_encoder = true) const noexcept;
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
     [[nodiscard]] runtime::PrefillStepResult start_prefill_lane(std::uint32_t lane,
                                                                 PreparedPromptData&& prompt,
@@ -492,7 +475,7 @@ public:
     [[nodiscard]] std::string retained_lane_digest(std::uint32_t lane) const;
     [[nodiscard]] std::vector<SlotCheckpoint>
     retained_lane_checkpoints(std::uint32_t lane) const;
-    [[nodiscard]] qwen3_8::RetainedSessionSnapshot
+    [[nodiscard]] runtime::RetainedSessionSnapshot
     save_retained_lane(std::uint32_t lane, std::string_view model_binding);
     [[nodiscard]] std::uint32_t
     restore_retained_lane(std::uint32_t lane, std::span<const std::uint8_t> snapshot,
@@ -536,6 +519,10 @@ public:
     const cache::Bytes continuation_compatibility_key;
     const cache::Bytes decision_state_compatibility_key;
 
+    runtime::VisionLeaseLayout lease_layout;
+    PagedKVTailBacking tail;
+    std::optional<qwen3_8::VisionWeights> leased_weights;
+    std::optional<WorkspaceArena> encoder_work;
     DeviceArena persistent;
     DeviceArena workspace_storage;
     WorkspaceArena work;
@@ -590,27 +577,13 @@ public:
     std::size_t workspace_logical_peak_bytes = 0;
 
 private:
-    // Translates a pool adapter into the bank slot it occupies. -1 for the base weights, which
-    // the kernels read as "leave this column alone". A live sequence whose adapter is not
-    // resident is a scheduling fault, not a recoverable condition, because admission is the only
-    // place residency is decided.
-    [[nodiscard]] std::int32_t lora_slot(std::int32_t adapter) const;
-    // A slot is pinned while a lane that is prefilling, decoding or deciding executes against its
-    // occupant: swapping the bytes underneath would change that lane's arithmetic mid-request. A
-    // lane that merely retains state its occupant produced does not pin it; ensure_adapter_resident
-    // demotes such a lane through the caller before the swap.
-    [[nodiscard]] bool lora_slot_pinned(std::size_t slot) const noexcept;
+    // Whether a lane that is prefilling, decoding or deciding executes against `adapter`: such a
+    // lane pins its slot, because swapping the bytes underneath would change its arithmetic
+    // mid-request. A lane that merely retains state does not; ensure_adapter_resident demotes it
+    // through the caller before the swap.
+    [[nodiscard]] bool adapter_generating(std::int32_t adapter) const noexcept;
 
-    // Pool index resident in each slot, or -1 when the slot has never been staged. Parallel LRU
-    // stamps; the clock advances on every resolution, not only on a stage, so a repeatedly
-    // selected adapter keeps its slot.
-    std::vector<std::int32_t> lora_slot_pool_;
-    std::vector<std::uint64_t> lora_slot_used_;
-    std::uint64_t lora_clock_       = 0;
-    std::uint64_t lora_stage_count_ = 0;
-    // Execution-thread time of the stages counted above, from preparing the slab through the
-    // demotion of retained lanes to the completed upload.
-    double lora_stage_seconds_ = 0.0;
+    runtime::lora::SlotResidency lora_residency_;
 
     [[nodiscard]] cache::ContinuationImage
     export_stable_continuation(const SequenceState& sequence, const PreparedPromptData& prompt,

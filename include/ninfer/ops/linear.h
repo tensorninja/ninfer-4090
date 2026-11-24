@@ -57,8 +57,11 @@ enum class LinearPolicy : std::uint8_t {
  * @par Supported execution domain
  * Registered execution uses RowSplit Q4G64_F16S, Q5G64_F16S, Q6G64_F16S, or W8G32_F16S weights
  * with FP16 scales, block-scaled NVFP4 weights, plus registered contiguous BF16_CTRL problems.
- * Each format owns a finite registry of exact physical weight problems and selects its kernel
- * internally; a valid encoding and alignment do not imply arbitrary N/K support. The current
+ * The contiguous BF16 registrations include the spatial matrices [1024,1200], [1024,1024],
+ * [4096,1024], [1024,4096], [4096,4096], [2304,4096], plus [2304,3072], [2304,9216] and
+ * [{32,1024,3072,9216,201024},2304] with BF16 output. Each format owns a finite registry of exact
+ * physical weight problems and selects its kernel internally; a valid encoding and alignment do
+ * not imply arbitrary N/K support. The current
  * NVFP4 problems `[N,K]` in `{[14336,5120], [16384,5120], [34816,5120],
  * [5120,6144], [5120,17408]}` accept every positive T. Text and MTP packed-weight problems accept
  * every positive column extent T. Registered Vision problems accept raw-patch P in
@@ -111,5 +114,19 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
  * @param[in] stream CUDA stream on which execution is enqueued.
  */
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
+
+/** Affine projection: out[n,t] = bias[n] + sum_k w[n,k] * x[k,t]. Same BF16 A16
+ * matrix/layout contract as linear; contiguous, non-overlapping BF16 bias [N].
+ * Registered [N,K] = [1024,1024], [4096,1024], [1024,4096]. No workspace.
+ */
+void linear_bias(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out,
+                 cudaStream_t stream);
+
+/** Unrounded FP32 output of the same bias-free dot product. Exact registration:
+ * contiguous BF16_CTRL [201024,2304], contiguous BF16 x [2304,T], contiguous FP32 out
+ * [201024,T], T > 0. Nonoverlapping, 16-byte-aligned buffers; no workspace, softcap or bias.
+ * A last-column prefill readout passes the corresponding one-column input view.
+ */
+void linear_fp32(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 
 } // namespace ninfer::ops

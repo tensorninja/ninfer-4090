@@ -243,7 +243,7 @@ public:
         receive();
     }
 
-    Image rgb(const AVFrame* frame, int orientation, bool composite_alpha = false) {
+    Image rgb(const AVFrame* frame, int orientation, AlphaBackground background) {
         const int width  = frame->width;
         const int height = frame->height;
         if (width <= 0 || height <= 0) {
@@ -257,7 +257,7 @@ public:
         out.height = height;
         const AVPixFmtDescriptor* descriptor =
             av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
-        const bool alpha = composite_alpha && descriptor != nullptr &&
+        const bool alpha = background != AlphaBackground::Discard && descriptor != nullptr &&
                            (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
         const int channels = alpha ? 4 : 3;
         // sws_scale's SIMD converters write whole aligned chunks per row, so
@@ -290,9 +290,12 @@ public:
                 std::uint8_t* row       = out.rgb.data() + static_cast<std::size_t>(y) * width * 3;
                 for (int x = 0; x < width; ++x) {
                     const int a = src[4 * x + 3];
+                    const int gray = background == AlphaBackground::White
+                                         ? 255
+                                         : ((x / 8 + y / 8) % 2 == 0 ? 204 : 153);
                     for (int c = 0; c < 3; ++c) {
                         row[3 * x + c] = static_cast<std::uint8_t>(
-                            ((255 - a) * 255 + a * src[4 * x + c] + 127) / 255);
+                            ((255 - a) * gray + a * src[4 * x + c] + 127) / 255);
                     }
                 }
             }
@@ -439,7 +442,7 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     }
     Image result;
     decoder.frames([&](int index, const AVFrame* frame) {
-        if (index == 0) { result = decoder.rgb(frame, orientation); }
+        if (index == 0) { result = decoder.rgb(frame, orientation, policy.image_alpha); }
     });
     if (result.rgb.empty()) { throw std::invalid_argument("image contains no decoded frame"); }
     return result;
@@ -494,7 +497,7 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, do
                             "sampled source video pixels exceed processor limit");
             }
             retained_pixels += pixels;
-            out.frames.push_back(decoder.rgb(frame, orientation, true));
+            out.frames.push_back(decoder.rgb(frame, orientation, AlphaBackground::White));
             ++wanted;
         }
     });

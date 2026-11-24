@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -147,6 +148,18 @@ public:
                                                std::uint32_t new_pages) const noexcept;
     [[nodiscard]] PagedKVAllocation reserve(std::uint32_t page_entitlement);
 
+    // A fixed physical tail has two mutually exclusive consumers. Acquiring it withdraws both
+    // ids and entitlement; a cached upload is invalidated by the next KV mapping in the tail.
+    void configure_tail(std::uint32_t pages);
+
+    std::uint32_t tail_pages() const noexcept { return tail_pages_; }
+
+    bool tail_busy() const noexcept { return tail_busy_; }
+
+    std::uint32_t mapped_tail_pages() const noexcept;
+    bool acquire_tail(); // returns true if the upload is still valid
+    void release_tail(bool contents_valid) noexcept;
+
     // Zeros only the named physical page groups across every storage plane.
     void zero_pages(std::span<const std::int32_t> page_ids, cudaStream_t stream = nullptr);
 
@@ -169,14 +182,16 @@ private:
                                                          std::uint32_t valid_tokens,
                                                          cudaStream_t stream);
     friend PagedKVLogicalImage export_paged_kv_logical(const PagedKVAllocation& allocation,
-                                                        std::uint32_t valid_tokens,
-                                                        PinnedTransferBuffer& transfer,
-                                                        cudaStream_t stream);
+                                                       std::uint32_t valid_tokens,
+                                                       PinnedTransferBuffer& transfer,
+                                                       cudaStream_t stream,
+                                                       std::optional<std::size_t> leading_planes);
     friend void import_paged_kv_logical(PagedKVAllocation& allocation,
                                          const PagedKVLogicalImage& image, cudaStream_t stream);
     friend void import_paged_kv_logical(PagedKVAllocation& allocation,
-                                         const PagedKVLogicalImage& image,
-                                         PinnedTransferBuffer& transfer, cudaStream_t stream);
+                                        const PagedKVLogicalImage& image,
+                                        PinnedTransferBuffer& transfer, cudaStream_t stream,
+                                        std::optional<std::size_t> leading_planes);
 
     [[nodiscard]] std::vector<std::int32_t> take_pages(std::uint32_t count,
                                                        std::int32_t preferred_first);
@@ -186,6 +201,8 @@ private:
     void acquire_row(std::int32_t row);
     void release_row(std::int32_t row) noexcept;
 
+    std::uint32_t tail_pages_ = 0;
+    bool tail_busy_ = false, tail_valid_ = false;
     PagedKVPoolSpec spec_;
     std::vector<Tensor> planes_;
     Tensor block_tables_;
@@ -213,6 +230,7 @@ public:
     [[nodiscard]] std::span<const std::int32_t> page_ids() const noexcept;
     [[nodiscard]] bool belongs_to(const PagedKVPool& pool) const noexcept;
 
+    std::uint32_t tail_page_count() const noexcept;
     void set_page_entitlement(std::uint32_t pages);
     void cancel_unmapped_entitlement() noexcept;
     void materialize_pages(std::uint32_t pages, cudaStream_t stream = nullptr);
@@ -234,14 +252,16 @@ private:
                                                          std::uint32_t valid_tokens,
                                                          cudaStream_t stream);
     friend PagedKVLogicalImage export_paged_kv_logical(const PagedKVAllocation& allocation,
-                                                        std::uint32_t valid_tokens,
-                                                        PinnedTransferBuffer& transfer,
-                                                        cudaStream_t stream);
+                                                       std::uint32_t valid_tokens,
+                                                       PinnedTransferBuffer& transfer,
+                                                       cudaStream_t stream,
+                                                       std::optional<std::size_t> leading_planes);
     friend void import_paged_kv_logical(PagedKVAllocation& allocation,
                                          const PagedKVLogicalImage& image, cudaStream_t stream);
     friend void import_paged_kv_logical(PagedKVAllocation& allocation,
-                                         const PagedKVLogicalImage& image,
-                                         PinnedTransferBuffer& transfer, cudaStream_t stream);
+                                        const PagedKVLogicalImage& image,
+                                        PinnedTransferBuffer& transfer, cudaStream_t stream,
+                                        std::optional<std::size_t> leading_planes);
 
     PagedKVAllocation(PagedKVPool& pool, std::uint32_t page_entitlement);
     void publish_range(std::uint32_t first_page, std::uint32_t page_count,
@@ -254,17 +274,20 @@ private:
 };
 
 // These synchronous boundary operations never serialize physical page IDs. Import materializes
-// fresh pages as needed but does not bind a block-table row.
+// fresh pages as needed but does not bind a block-table row. Supply leading_planes when the
+// sequence owns only a prefix of the pool planes; otherwise the full inventory is required.
 [[nodiscard]] PagedKVLogicalImage
 export_paged_kv_logical(const PagedKVAllocation& allocation, std::uint32_t valid_tokens,
                          cudaStream_t stream = nullptr);
 [[nodiscard]] PagedKVLogicalImage
 export_paged_kv_logical(const PagedKVAllocation& allocation, std::uint32_t valid_tokens,
-                        PinnedTransferBuffer& transfer, cudaStream_t stream = nullptr);
+                        PinnedTransferBuffer& transfer, cudaStream_t stream = nullptr,
+                        std::optional<std::size_t> leading_planes = std::nullopt);
 void import_paged_kv_logical(PagedKVAllocation& allocation, const PagedKVLogicalImage& image,
                               cudaStream_t stream = nullptr);
 void import_paged_kv_logical(PagedKVAllocation& allocation, const PagedKVLogicalImage& image,
-                             PinnedTransferBuffer& transfer, cudaStream_t stream = nullptr);
+                             PinnedTransferBuffer& transfer, cudaStream_t stream = nullptr,
+                             std::optional<std::size_t> leading_planes = std::nullopt);
 
 struct PagedKVReservation {
     PagedKVPool* pool              = nullptr;

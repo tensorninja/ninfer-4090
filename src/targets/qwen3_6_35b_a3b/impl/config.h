@@ -4,6 +4,8 @@
 #include <ninfer/targets/qwen3_8/hybrid_topology.h>
 #include <ninfer/targets/qwen3_8/vision.h>
 
+#include "core/tensor.h"
+
 #include <array>
 #include <cstdint>
 
@@ -72,6 +74,7 @@ struct DFlashConfig {
     static constexpr bool supported        = true;
     static constexpr int layers            = 6;
     static constexpr int local_layers      = 5;
+    static constexpr int full_layers         = layers - local_layers;
     static constexpr int feature_layers    = 8;
     static constexpr int feature_rows      = feature_layers * TextConfig::hidden;
     static constexpr int hidden            = TextConfig::hidden;
@@ -86,6 +89,12 @@ struct DFlashConfig {
     static constexpr float rms_epsilon     = 1.0e-6F;
     static constexpr float rope_theta      = 1.0e7F;
     static constexpr float attention_scale = 0.08838834764831845F;
+    static constexpr QType weight_qtype      = QType::W8G32_F16S;
+    static constexpr bool fused_projections  = true;
+    static constexpr bool block_convolution  = false;
+    static constexpr int convolution_rows    = 0;
+    static constexpr bool candidate_selector = false;
+    static constexpr int selector_top_k      = 0;
     static constexpr std::array<int, feature_layers> target_feature_layers{1,  6,  11, 16,
                                                                            22, 27, 32, 37};
 };

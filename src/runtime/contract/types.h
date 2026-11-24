@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace ninfer::runtime {
 
@@ -75,6 +76,7 @@ struct RequestPlanSummary {
     FinishReason effective_limit_reason   = FinishReason::None;
     std::size_t transient_bytes           = 0;
     std::size_t transient_alignment       = 1;
+    std::uint32_t kv_tail_pages           = 0;
     AdmissionResources admission;
     std::uint64_t service_work_quanta = 0;
 };
@@ -101,6 +103,7 @@ struct PrefillStepResult {
     std::uint32_t processed_prompt_tokens = 0;
     bool complete                         = false;
     bool host_input_consumed              = false;
+    bool holding_kv_tail                  = false;
 };
 
 struct RoundBudget {
@@ -116,6 +119,11 @@ struct SequenceCapacityCurve {
     std::uint32_t maximum_main_page_groups           = 0;
     std::size_t minimum_device_reservation_bytes     = 0;
     std::size_t bytes_per_additional_main_page_group = 0;
+
+    // Growth first consumes padding in the minimum persistent allocation, then buys
+    // whole physical granules. Other startup allocations do not grow with page count.
+    std::size_t allocation_granularity = 1;
+    std::size_t minimum_padding_bytes  = 0;
 
     [[nodiscard]] std::size_t reservation_bytes(std::uint32_t main_page_groups) const;
     [[nodiscard]] std::uint32_t resolved_tokens(std::uint32_t main_page_groups) const;
@@ -133,6 +141,15 @@ struct KvCapacityResolution {
     std::size_t available_after_startup_bytes        = 0;
     std::size_t automatic_headroom_bytes             = 0;
     std::size_t planned_slack_bytes                  = 0;
+};
+
+// One retained lane's complete session image (host bytes) for save/restore persistence. The
+// byte layout is a target-private format; callers treat it as opaque and durable only across
+// processes serving the identical model and KV configuration.
+struct RetainedSessionSnapshot {
+    std::vector<std::uint8_t> bytes;
+    std::uint32_t tokens = 0;
+    std::string session_digest;
 };
 
 } // namespace ninfer::runtime

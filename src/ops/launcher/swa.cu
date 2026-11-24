@@ -47,17 +47,22 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 
 } // namespace
 
-SwaPlan swa_resolve_plan(std::int32_t tokens, SwaContextExecutionEnvelope envelope) {
+SwaPlan swa_resolve_plan(std::int32_t tokens, SwaContextExecutionEnvelope envelope,
+                         std::int32_t window) {
     if (tokens < 1 || tokens > 16) { throw std::invalid_argument("swa plan: T must be 1..16"); }
     if (envelope.min_context > envelope.max_context) {
         throw std::invalid_argument("swa plan: invalid envelope");
+    }
+    if (window != 2048 && window != 4096) {
+        throw std::invalid_argument("swa plan: window must be 2048 or 4096");
     }
     // Graph envelopes whose longest context fits three key tiles avoid the second kernel and
     // workspace round trip. At four tiles, split-KV is already faster for every qualified T.
     constexpr std::uint32_t direct_context_limit = 96;
     const bool direct                            = envelope.max_context <= direct_context_limit;
     constexpr std::int32_t key_block             = 32;
-    const std::uint32_t context_rows             = std::min(envelope.max_context, 4095u);
+    const std::uint32_t context_rows =
+        std::min(envelope.max_context, static_cast<std::uint32_t>(window - 1));
     const std::int32_t context_tiles =
         static_cast<std::int32_t>((context_rows + key_block - 1u) / key_block);
     constexpr std::int32_t split_limit = 32;
@@ -67,6 +72,7 @@ SwaPlan swa_resolve_plan(std::int32_t tokens, SwaContextExecutionEnvelope envelo
         .warps          = (tokens + 3) / 4,
         .split_capacity = direct ? 1 : std::min(split_limit, std::max(1, context_tiles)),
         .max_context    = static_cast<std::int32_t>(envelope.max_context),
+        .window         = window,
     };
 }
 
@@ -107,7 +113,7 @@ void swa_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
                     static_cast<const __nv_bfloat16*>(context.k.data),
                     static_cast<const __nv_bfloat16*>(context.v.data),
                     static_cast<int>(context.padded_capacity), plan.max_context, 1, scale,
-                    static_cast<__nv_bfloat16*>(partial_acc.data),
+                    plan.window, static_cast<__nv_bfloat16*>(partial_acc.data),
                     static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
                     static_cast<__nv_bfloat16*>(out.data));
             CUDA_CHECK(cudaGetLastError());
@@ -126,7 +132,7 @@ void swa_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
                 static_cast<const __nv_bfloat16*>(context.k.data),
                 static_cast<const __nv_bfloat16*>(context.v.data),
                 static_cast<int>(context.padded_capacity), plan.max_context, plan.split_capacity,
-                scale, static_cast<__nv_bfloat16*>(partial_acc.data),
+                scale, plan.window, static_cast<__nv_bfloat16*>(partial_acc.data),
                 static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
                 static_cast<__nv_bfloat16*>(out.data));
         CUDA_CHECK(cudaGetLastError());
@@ -141,7 +147,7 @@ void swa_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
                 static_cast<const float*>(partial_l.data),
                 static_cast<const std::int32_t*>(positions.data),
                 static_cast<const std::int32_t*>(valid_columns.data), plan.max_context,
-                plan.split_capacity, static_cast<__nv_bfloat16*>(out.data));
+                plan.split_capacity, plan.window, static_cast<__nv_bfloat16*>(out.data));
         CUDA_CHECK(cudaGetLastError());
     });
 }

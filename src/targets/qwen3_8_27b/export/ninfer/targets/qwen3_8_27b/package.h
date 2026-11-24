@@ -4,6 +4,7 @@
 #include "runtime/contract/types.h"
 #include "runtime/contract/transient_region.h"
 #include <ninfer/targets/qwen3_8/decision.h>
+#include <ninfer/targets/qwen3_8/family_types.h>
 #include <ninfer/targets/qwen3_8/frontend.h>
 #include <ninfer/targets/qwen3_8/runtime.h>
 
@@ -87,9 +88,14 @@ struct Package {
     // Serves System One decisions through decision adapters of its LoRA pool. Mirrors the
     // package's `DecisionConfig::supported`, which the family schedule reads.
     static constexpr bool supports_decisions = true;
-    static constexpr DecisionLimits decision_limits{qwen3_8::kDecisionMaxStateTokens,
-                                                    qwen3_8::kDecisionMaxRowTokens};
+    static constexpr bool supports_lora      = true;
+    // Vision weights can live in pinned host memory and borrow KV pages per request, so an
+    // unspecified Vision mode resolves to dynamic. Every artifact carries the Vision region.
+    static constexpr bool supports_dynamic_vision   = true;
+    static constexpr std::string_view vision_probe  = "vision/merger/fc2";
+    static constexpr DecisionLimits decision_limits = runtime::decision::kLimits;
 
+    using FamilyTypes     = qwen3_8::FamilyTypes;
     using WeightsProfile  = detail::WeightsProfile;
     using LoadPlan        = detail::LoadPlan;
     using LoadedModel     = detail::LoadedModel;
@@ -108,18 +114,15 @@ struct Package {
                                             WeightsProfile weights_profile);
     [[nodiscard]] static std::unique_ptr<LoadedModel>
     construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&& materialized);
-    // Materializes the startup-registered LoRA adapters into a bank owned by the loaded model
-    // and publishes the resident bank's inventory. Called after the base artifact is resident
-    // and before KV capacity is resolved, so the bank's bytes are already committed when the
-    // resolver reads free device memory.
-    [[nodiscard]] static LoraAttachment attach_lora(LoadedModel& model, const EngineOptions& options,
-                                                    DeviceContext& device);
+    [[nodiscard]] static runtime::lora::Discovery discover_lora(const EngineOptions& options);
+    [[nodiscard]] static LoraAttachment
+    attach_lora(LoadedModel& model, runtime::lora::Discovery discovery, DeviceContext& device);
     [[nodiscard]] static Frontend make_frontend(
         const LoadedModel& model,
         PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool);
-    [[nodiscard]] static SequencePlanner make_sequence_planner(DeviceContext& device,
-                                                               const EngineOptions& options,
-                                                               WeightsProfile weights_profile);
+    [[nodiscard]] static SequencePlanner
+    make_sequence_planner(DeviceContext& device, const EngineOptions& options,
+                          WeightsProfile weights_profile, runtime::lora::StartupSlots lora = {});
     [[nodiscard]] static std::unique_ptr<Program>
     create_program(const LoadedModel& model, SequencePlan&& plan, DeviceContext& device,
                    std::string_view model_id, std::string_view weights_id,

@@ -67,7 +67,7 @@ def run_mode(name: str, draft_tokens: int) -> dict:
         str(SERVER), str(MODEL), "--host", "127.0.0.1", "--port", str(PORT),
         "--max-context", str(MAX_CONTEXT), "--kv-capacity", str(MAX_CONTEXT),
         "--max-concurrency", "1", "--prefill-chunk", "1024", "--kv-dtype", "int8",
-        "--greedy", "--no-prefix-reuse", "--request-log-jsonl", str(request_log),
+        "--greedy", "--no-prefix-reuse", "--vision", "off", "--request-log-jsonl", str(request_log),
     ]
     if draft_tokens:
         command.extend(["--spec", "mtp", "--draft-tokens", str(draft_tokens), "--lm-head-draft"])

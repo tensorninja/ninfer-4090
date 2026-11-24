@@ -77,6 +77,14 @@ const runtime::SequenceCapacityCurve& SequencePlanner<Variant>::capacity_curve()
 }
 
 template <>
+bool SequencePlanner<Variant>::dynamic_vision_fits(std::uint32_t main_page_groups,
+                                                   std::size_t pinned_vision_bytes) const {
+    if (impl_ == nullptr) { throw std::logic_error("sequence planner is empty"); }
+    return detail::NINFER_QWEN38_RUNTIME_NS::dynamic_vision_fits_impl(*impl_, main_page_groups,
+                                                                      pinned_vision_bytes);
+}
+
+template <>
 SequencePlan<Variant> SequencePlanner<Variant>::finalize(std::uint32_t main_page_groups) && {
     if (impl_ == nullptr) { throw std::logic_error("sequence planner is empty"); }
     return SequencePlan<Variant>(detail::NINFER_QWEN38_RUNTIME_NS::finalize_sequence_plan_impl(
@@ -149,9 +157,9 @@ RequestPlan<Variant> Program<Variant>::plan_request_for_lane(
 }
 
 template <>
-bool Program<Variant>::can_admit_lane(std::uint32_t lane,
-                                      const RequestPlan<Variant>& plan) const noexcept {
-    return impl_->can_admit_lane(lane, plan);
+bool Program<Variant>::can_admit_lane(std::uint32_t lane, const RequestPlan<Variant>& plan,
+                                      bool include_encoder) const noexcept {
+    return impl_->can_admit_lane(lane, plan, include_encoder);
 }
 
 template <>
@@ -176,7 +184,7 @@ double Program<Variant>::lora_stage_seconds() const noexcept {
 }
 
 template <>
-std::vector<LoraSlotState> Program<Variant>::lora_slot_states() const {
+std::vector<runtime::lora::SlotState> Program<Variant>::lora_slot_states() const {
     return impl_->lora_slot_states();
 }
 
@@ -186,9 +194,10 @@ std::int32_t Program<Variant>::retained_lane_adapter(std::uint32_t lane) const n
 }
 
 template <>
-bool Program<Variant>::can_admit_lane_after_retained_eviction(
-    std::uint32_t lane, const RequestPlan<Variant>& plan) const noexcept {
-    return impl_->can_admit_lane_after_retained_eviction(lane, plan);
+bool Program<Variant>::can_admit_lane_after_retained_eviction(std::uint32_t lane,
+                                                              const RequestPlan<Variant>& plan,
+                                                              bool include_encoder) const noexcept {
+    return impl_->can_admit_lane_after_retained_eviction(lane, plan, include_encoder);
 }
 
 template <>
@@ -442,8 +451,8 @@ Program<Variant>::retained_lane_checkpoints(std::uint32_t lane) const {
 }
 
 template <>
-RetainedSessionSnapshot Program<Variant>::save_retained_lane(std::uint32_t lane,
-                                                             std::string_view model_binding) {
+runtime::RetainedSessionSnapshot
+Program<Variant>::save_retained_lane(std::uint32_t lane, std::string_view model_binding) {
     return impl_->save_retained_lane(lane, model_binding);
 }
 
@@ -477,9 +486,10 @@ void Program<Variant>::reset_memory_peaks() noexcept {
 template <>
 SequencePlanner<Variant> make_sequence_planner<Variant>(DeviceContext& device,
                                                         const EngineOptions& options,
-                                                        Variant::WeightsProfile weights_profile) {
+                                                        Variant::WeightsProfile weights_profile,
+                                                        runtime::lora::StartupSlots lora) {
     return SequencePlanner<Variant>(detail::NINFER_QWEN38_RUNTIME_NS::make_sequence_planner_impl(
-        device, options, weights_profile));
+        device, options, weights_profile, lora));
 }
 
 template <>

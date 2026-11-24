@@ -89,18 +89,6 @@ Package::construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&
     return std::unique_ptr<LoadedModel>(new LoadedModel(std::move(impl)));
 }
 
-LoraAttachment Package::attach_lora(LoadedModel& model, const EngineOptions& options,
-                                    DeviceContext& device) {
-    (void)model;
-    (void)device;
-    if (!options.lora.directory.empty()) {
-        throw std::invalid_argument("target '" + std::string(target_key) +
-                                    "' registers no LoRA site table, so it cannot load adapters"
-                                    " from '" + options.lora.directory.string() + "'");
-    }
-    return {};
-}
-
 Package::Frontend Package::make_frontend(const LoadedModel& model,
                                          PrefixCheckpointPolicy prefix_checkpoint_policy) {
     if (model.impl_ == nullptr) { throw std::invalid_argument("loaded model is empty"); }
@@ -112,8 +100,9 @@ Package::Frontend Package::make_frontend(const LoadedModel& model,
 
 Package::SequencePlanner Package::make_sequence_planner(DeviceContext& device,
                                                         const EngineOptions& options,
-                                                        WeightsProfile weights_profile) {
-    return qwen3_8::make_sequence_planner<detail::Variant>(device, options, weights_profile);
+                                                        WeightsProfile weights_profile,
+                                                        runtime::lora::StartupSlots lora) {
+    return qwen3_8::make_sequence_planner<detail::Variant>(device, options, weights_profile, lora);
 }
 
 std::unique_ptr<Package::Program>

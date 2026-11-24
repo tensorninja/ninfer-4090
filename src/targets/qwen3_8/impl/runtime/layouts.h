@@ -7,6 +7,7 @@
 #include "core/gdn_replay_records.h"
 #include "core/layout.h"
 #include "core/tensor.h"
+#include "runtime/contract/vision_lease.h"
 #include <ninfer/targets/qwen3_8/decoder_state.h>
 #include <ninfer/targets/qwen3_8/round_state.h>
 #include <ninfer/targets/qwen3_8/startup_features.h>
@@ -23,13 +24,14 @@ using TensorLayout = TensorRegion;
 struct DFlashPersistentLayout {
     CyclicKVCacheLayout local;
     CyclicKVCacheLayout turn_checkpoint_local;
-    qwen3_8::PagedKVCacheLayout full;
+    std::optional<qwen3_8::PagedKVCacheLayout> full;
     TensorLayout prefill_features;
     TensorLayout prefill_positions;
     TensorLayout pending_features;
 
     [[nodiscard]] std::size_t kv_payload_bytes() const noexcept {
-        return local.payload_bytes() + turn_checkpoint_local.payload_bytes() + full.payload_bytes();
+        return local.payload_bytes() + turn_checkpoint_local.payload_bytes() +
+               (full ? full->payload_bytes() : 0);
     }
 };
 
@@ -83,6 +85,7 @@ struct SequencePlanningInputs {
     bool kv_e8_root                        = false;
     ProposalHead proposal_head             = ProposalHead::Full;
     StartupFeatures features;
+    runtime::lora::StartupSlots lora;
     bool use_cuda_graph = true;
     int device          = 0;
 };
@@ -111,6 +114,7 @@ struct SequencePlanImpl<NINFER_QWEN38_VARIANT> {
     bool kv_e8_root                        = false;
     ProposalHead proposal_head             = ProposalHead::Full;
     StartupFeatures features;
+    runtime::lora::StartupSlots lora;
     bool use_cuda_graph = true;
     int device          = 0;
     NINFER_QWEN38_RUNTIME_NS::PersistentLayout persistent;
@@ -135,9 +139,21 @@ using SequencePlanImpl = qwen3_8::detail::SequencePlanImpl<Variant>;
 
 [[nodiscard]] std::unique_ptr<qwen3_8::detail::SequencePlannerImpl<Variant>>
 make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
-                           WeightsProfile weights_profile);
+                           WeightsProfile weights_profile, runtime::lora::StartupSlots lora);
 [[nodiscard]] std::unique_ptr<SequencePlanImpl>
 finalize_sequence_plan_impl(std::unique_ptr<qwen3_8::detail::SequencePlannerImpl<Variant>> planner,
                             std::uint32_t main_page_groups);
+
+// A small native-profile image and its chat framing can span two 64-token pages below the lease.
+inline constexpr std::uint32_t kVisionLeasePromptPages = 2;
+
+// The device bytes a dynamic Vision lease of `pinned_vision_bytes` encoder weights takes.
+[[nodiscard]] runtime::VisionLeaseLayout vision_lease_layout(const SequencePlanImpl& plan,
+                                                             std::size_t pinned_vision_bytes);
+
+// Whether the plan at `main_page_groups` can host the dynamic Vision lease and an image prompt.
+[[nodiscard]] bool
+dynamic_vision_fits_impl(const qwen3_8::detail::SequencePlannerImpl<Variant>& planner,
+                         std::uint32_t main_page_groups, std::size_t pinned_vision_bytes);
 
 } // namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS

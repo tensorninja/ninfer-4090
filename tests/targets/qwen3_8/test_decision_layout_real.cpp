@@ -186,7 +186,10 @@ void check_user_tokens(const q8::Frontend& frontend, const std::vector<TokenId>&
 
 void check_encode(const q8::Frontend& frontend, const Json& item, const std::string& label,
                   Failures& failures) {
-    const ninfer::DecisionInput input = decision_input(item.at("input"));
+    ninfer::DecisionInput input = decision_input(item.at("input"));
+    if (item.at("truncate_states").get<bool>()) {
+        input.overflow = ninfer::DecisionStateOverflow::TruncateText;
+    }
     if (item.contains("error")) {
         // kev's ContextOverflow text, which kev serves as the 422 detail.
         const auto expected = item.at("error").get<std::string>();
@@ -212,7 +215,7 @@ void check_encode(const q8::Frontend& frontend, const Json& item, const std::str
     failures.check(summary.state_tokens == state_tokens, label,
                    "state of " + std::to_string(summary.state_tokens) + " tokens, kev " +
                        std::to_string(state_tokens));
-    failures.check(summary.state_truncated == item.at("state_truncated").get<bool>(), label,
+    failures.check(summary.state_truncated() == item.at("state_truncated").get<bool>(), label,
                    "state truncation flag differs from kev's");
     failures.check(prompt.state.token_ids.size() == state_tokens &&
                        prompt.state.positions.size() == state_tokens * 3 &&
@@ -228,7 +231,7 @@ void check_encode(const q8::Frontend& frontend, const Json& item, const std::str
         }
         failures.check(linear, label, "text-only positions are not sequential");
     }
-    if (summary.state_truncated) {
+    if (summary.state_truncated()) {
         auto reject     = input;
         reject.overflow = ninfer::DecisionStateOverflow::Reject;
         bool rejected   = false;
@@ -248,7 +251,7 @@ void check_encode(const q8::Frontend& frontend, const Json& item, const std::str
     std::uint32_t longest = 0;
     std::uint32_t count   = 0;
     for (std::size_t k = 0; k < decide.size(); ++k) {
-        const q8::DecisionBranch& branch = prompt.branches[k];
+        const ninfer::DecisionBranch& branch = prompt.branches[k];
         const std::string where          = label + " branch " + std::to_string(k);
         const std::uint32_t length       = decide[k] + 1 - begin;
         failures.check(branch.begin == begin - state_tokens && branch.length == length, where,
@@ -279,10 +282,11 @@ int check_kev_parity(const std::filesystem::path& dir) {
 
     failures.check(layout.at("format") == "ninfer_systemone_kev_layout_v1", "fixture",
                    "unknown layout fixture format");
-    failures.check(
-        layout.at("serve_max_state").get<std::uint32_t>() == q8::kDecisionMaxStateTokens &&
-            layout.at("serve_max_branch").get<std::uint32_t>() == q8::kDecisionMaxRowTokens,
-        "limits", "SERVE_MAX_STATE or SERVE_MAX_BRANCH differs from kev's");
+    failures.check(layout.at("serve_max_state").get<std::uint32_t>() ==
+                           ninfer::runtime::decision::kMaxStateTokens &&
+                       layout.at("serve_max_branch").get<std::uint32_t>() ==
+                           ninfer::runtime::decision::kMaxRowTokens,
+                   "limits", "SERVE_MAX_STATE or SERVE_MAX_BRANCH differs from kev's");
     // kev's delimiter order is the layout's: state, question, option open, option close, decide.
     std::vector<TokenId> delimiters;
     for (const Json& delimiter : layout.at("delimiters")) {

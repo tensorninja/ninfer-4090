@@ -33,10 +33,12 @@ target_link_libraries(ninfer_continuation_cache PUBLIC ninfer_sha256)
 add_library(ninfer_core STATIC
   core/arena.cu
   core/pinned_transfer.cu
+  core/l2_prefetch.cu
   core/device.cu
   core/dtype.cpp
   core/gdn_replay_records.cpp
   core/cyclic_kv_cache.cpp
+  core/paged_kv_tail.cpp
   core/paged_kv_cache.cpp
   core/linear_attention_state.cpp
   core/layout.cpp
@@ -52,7 +54,7 @@ ninfer_cuda_archive(ninfer_core)
 # NVML is part of the driver this engine already requires. It is linked here rather than in the
 # serving layer because board power is a device primitive: the executor integrates it across
 # execution units to attribute energy to prefill and decode, and the CLI brackets a request with it.
-target_link_libraries(ninfer_core PUBLIC ${NINFER_CUDART_TARGET} CUDA::nvtx3 CUDA::nvml)
+target_link_libraries(ninfer_core PUBLIC ${NINFER_CUDART_TARGET} CUDA::nvtx3 CUDA::nvml CUDA::cuda_driver)
 
 # Generic .ninfer framing, binding, and direct final materialization.
 add_library(ninfer_artifact STATIC
@@ -90,10 +92,16 @@ add_library(ninfer_ops STATIC
   ops/launcher/cast.cu
   ops/launcher/causal_conv1d.cu
   ops/launcher/embed_gather.cu
+  ops/launcher/embedding_rmsnorm.cu
   ops/launcher/gdn_gating.cu
   ops/launcher/gelu.cu
   ops/launcher/bidirectional_gqa_attention.cu
+  ops/launcher/block_attention_residual.cu
   ops/launcher/swa.cu
+  ops/launcher/relative_attention.cu
+  ops/launcher/relative_attention_segmented.cu
+  ops/launcher/recurrent_readout.cu
+  ops/launcher/block_context.cu
   ops/launcher/gqa_attention_decode.cu
   ops/launcher/gqa_attention_prefill.cu
   ops/launcher/gqa_attention_segmented.cu
@@ -101,6 +109,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/l2norm.cu
   ops/launcher/layer_norm.cu
   ops/launcher/lora_delta.cu
+  ops/launcher/loop_message_blend.cu
   ops/launcher/mtp_pack.cu
   ops/launcher/mtp_round.cu
   ops/launcher/speculative_round.cu
@@ -114,8 +123,14 @@ add_library(ninfer_ops STATIC
   ops/launcher/sampling.cu
   ops/launcher/scalar.cu
   ops/launcher/scatter.cu
+  ops/launcher/short_conv.cu
+  ops/launcher/softcap.cu
+  ops/launcher/block_dynamic_conv.cu
+  ops/launcher/candidate_path.cu
   ops/launcher/sigmoid_gate_mul.cu
   ops/launcher/silu_and_mul.cu
+  ops/launcher/spatial_grid.cu
+  ops/wrapper/spatial_grid.cpp
   ops/launcher/vision_attention.cu
   ops/launcher/vision_pos_embed.cu
   # Gated DeltaNet Linear Attention core.
@@ -164,6 +179,8 @@ add_library(ninfer_ops STATIC
   ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_plan.cpp
   ops/linear/bf16/bf16_gemv.cu
   ops/linear/bf16/bf16_gemm_mma.cu
+  ops/linear/bf16/bf16_projection.cpp
+  ops/linear/bf16/bf16_projection.cu
   ops/linear/bf16/bf16_small_t.cu
   ops/linear/bf16/bf16_dispatch.cpp
   ops/linear/nvfp4/nvfp4_format.cpp
@@ -224,6 +241,9 @@ add_library(ninfer_ops STATIC
   ops/linear_pair/w8/w8_pair_gemm_mma.cu
   ops/linear_pair/w8/w8_pair_gemm_splitk.cu
   ops/linear_pair/w8/w8_pair_plan.cpp
+  ops/block_scaled_experts/quant_router.cu
+  ops/block_scaled_experts/expert_kernels.cu
+  ops/block_scaled_experts/wrapper.cpp
   ops/sparse_moe/decode/sparse_moe_decode_kernels.cu
   ops/sparse_moe/decode/sparse_moe_decode_plan.cpp
   ops/sparse_moe/prefill/sparse_moe_prefill_kernels.cu
@@ -236,13 +256,18 @@ add_library(ninfer_ops STATIC
   ops/wrapper/cast.cpp
   ops/wrapper/causal_conv1d_silu.cpp
   ops/wrapper/embedding.cpp
+  ops/wrapper/embedding_rmsnorm.cpp
   ops/wrapper/gdn_gating.cpp
   ops/wrapper/gdn_gating_proj.cpp
   ops/wrapper/gdn_input_proj.cpp
   ops/wrapper/gelu.cpp
   ops/wrapper/bidirectional_gqa_attention.cpp
+  ops/wrapper/block_attention_residual.cpp
   ops/wrapper/swa.cpp
   ops/wrapper/gqa_attention.cpp
+  ops/wrapper/relative_attention.cpp
+  ops/wrapper/block_context.cpp
+  ops/wrapper/recurrent_readout.cpp
   ops/wrapper/kv_cache_append_prefix.cpp
   ops/wrapper/attn_input_proj.cpp
   ops/wrapper/l2norm.cpp
@@ -251,6 +276,7 @@ add_library(ninfer_ops STATIC
   ops/wrapper/linear_pair.cpp
   ops/wrapper/linear_swiglu.cpp
   ops/wrapper/lora.cpp
+  ops/wrapper/loop_message_blend.cpp
   ops/wrapper/mtp_pack.cpp
   ops/wrapper/mtp_round.cpp
   ops/wrapper/speculative_round.cpp
@@ -264,6 +290,10 @@ add_library(ninfer_ops STATIC
   ops/wrapper/sampling.cpp
   ops/wrapper/scalar.cpp
   ops/wrapper/scatter.cpp
+  ops/wrapper/short_conv.cpp
+  ops/wrapper/softcap.cpp
+  ops/wrapper/block_dynamic_conv.cpp
+  ops/wrapper/candidate_path.cpp
   ops/wrapper/sigmoid_mul.cpp
   ops/wrapper/silu_mul.cpp
   ops/wrapper/sparse_moe.cpp
@@ -383,25 +413,42 @@ if(NINFER_BUILD_APPS OR BUILD_TESTING)
   endif()
 endif()
 
+add_library(ninfer_runtime_decision STATIC runtime/decision/decision.cpp runtime/decision/plan.cpp)
+ninfer_internal_includes(ninfer_runtime_decision)
+
 # One cold closed registry plus the opaque public product Engine. Family and exact-target
 # directories contribute their sources directly to this single compile owner below.
 add_library(ninfer_engine STATIC
   targets/registry.cpp
   runtime/contract/sampling.cpp
-  runtime/engine/engine.cpp)
+  runtime/engine/engine.cpp
+  runtime/lora/bank.cpp
+  runtime/lora/slot_residency.cpp)
 ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
-add_subdirectory(targets/qwen3_8)
+if(NINFER_BUILD_QWEN3_8_FAMILY)
+  add_subdirectory(targets/qwen3_8)
+endif()
 if(NINFER_BUILD_QWEN3_8_27B)
   add_subdirectory(targets/qwen3_8_27b)
 endif()
 if(NINFER_BUILD_QWEN3_6_35B_A3B)
   add_subdirectory(targets/qwen3_6_35b_a3b)
 endif()
+if(NINFER_BUILD_INKLING2_MINI)
+  add_subdirectory(targets/inkling2)
+  add_subdirectory(targets/inkling2_mini)
+endif()
+
+if(NINFER_BUILD_SERVE OR NINFER_BUILD_INKLING2_MINI)
+  add_library(ninfer_inkling_tool_call_parser STATIC serve/inkling_tool_call_parser.cpp)
+  ninfer_internal_includes(ninfer_inkling_tool_call_parser)
+endif()
 
 target_link_libraries(ninfer_engine
   PRIVATE
+    ninfer_runtime_decision
     ninfer_artifact
     ninfer_continuation_cache
     ninfer_core
@@ -440,5 +487,5 @@ if(NINFER_BUILD_SERVE)
   # utilization, temperature, power and clocks from it.
   target_link_libraries(ninfer_serve
     PUBLIC ninfer_engine ninfer_product_systemone ninfer_product_openai_decisions Threads::Threads
-    PRIVATE ninfer_media_acquire ${NINFER_CUDART_TARGET} CUDA::nvml)
+    PRIVATE ninfer_media_acquire ninfer_inkling_tool_call_parser ${NINFER_CUDART_TARGET} CUDA::nvml)
 endif()

@@ -6,8 +6,11 @@
 //     -> xq[padded_k, T] (INT8)  +  xs[n_groups, T] (FP32, T contiguous)
 //
 //   s[g, t]  = max(|x[64g .. 64g+63, t]|) / 127
-//   xq[k, t] = round_to_nearest_even(x[k, t] / s[g, t])          , s > 0
+//   xq[k, t] = round_to_nearest_even(x[k, t] * (127 / max))      , s > 0
 //   xq[k, t] = 0                                                 , s == 0
+//
+// Within every 64-channel group the codes are stored in the lane order of int8_mma.cuh, which the
+// INT8 GEMM's weight lift mirrors; the order is private to that pair.
 //
 // The 64-channel group matches Q4G64/Q5G64 exactly, so one activation scale
 // spans one weight group and a quantized GEMM rescales with a single product.
@@ -19,9 +22,8 @@
 // enclosing contraction. It is shared by every INT8 route, so it is one
 // compilation unit rather than a header each route would re-emit.
 //
-// `padded_k` must be a multiple of 64; the caller pads to whatever boundary its
-// GEMM contracts. Groups past K are zero-filled and carry a zero scale, so they
-// contribute exactly zero.
+// `padded_k` is int8_act_padded_k(K), the K_pad of the row-split-k128-v1 weight the GEMM reads.
+// Groups past K are zero-filled and carry a zero scale, so they contribute exactly zero.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -29,6 +31,10 @@
 #include <cstdint>
 
 namespace ninfer::ops::detail {
+
+constexpr std::int32_t int8_act_padded_k(std::int32_t k) noexcept {
+    return ((k + 127) / 128) * 128;
+}
 
 void act_quant_g64_launch(const __nv_bfloat16* x, std::int8_t* xq, float* xs, std::int32_t k,
                           std::int32_t cols, std::int32_t padded_k, cudaStream_t stream);

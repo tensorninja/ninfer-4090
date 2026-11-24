@@ -590,7 +590,7 @@ int exercise(const char* artifact, const char* zero_path, const char* trained_pa
     // Four lanes so a mixed-adapter decode batch is reachable; the prompts are short, so the
     // shared KV pool is far from its bound.
     options.max_concurrency = 4;
-    options.enable_vision   = true;
+    options.vision_mode     = ninfer::VisionMode::On;
     // Both adapters resident, so this file's routing checks are not also exercising residency.
     options.lora.directory = pool.path();
     options.lora.slots     = 2;

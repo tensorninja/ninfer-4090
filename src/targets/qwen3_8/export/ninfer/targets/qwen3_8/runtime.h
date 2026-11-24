@@ -4,6 +4,7 @@
 #include "runtime/contract/transient_region.h"
 #include "runtime/contract/types.h"
 #include "runtime/cache/continuation_cache.h"
+#include "runtime/lora/slot_residency.h"
 #include <ninfer/targets/qwen3_8/decision.h>
 #include <ninfer/targets/qwen3_8/prepared_prompt.h>
 
@@ -42,15 +43,6 @@ struct GraphExecutionProfile {
     std::uint32_t topology_class = 0;
 };
 
-// One retained lane's complete session image (host bytes) for save/restore persistence. The
-// byte layout is a target-private format; callers treat it as opaque and durable only across
-// processes serving the identical model and KV configuration.
-struct RetainedSessionSnapshot {
-    std::vector<std::uint8_t> bytes;
-    std::uint32_t tokens = 0;
-    std::string session_digest;
-};
-
 // One prompt boundary with its content-addressed continuation alias. Every entry is a lookup
 // candidate. A `publish` entry below the rewrite frontier is captured during prefill by the
 // request that builds it; the entry at the rewrite frontier is where the lane keeps its turn
@@ -68,13 +60,6 @@ struct PromptBoundaryAlias {
 struct CapturedContinuation {
     std::uint32_t depth = 0;
     cache::ContinuationImage image;
-};
-
-// One device slot of the LoRA bank: the pool index staged into it (-1 when never staged), and
-// whether a lane executing against it pins it against a swap.
-struct LoraSlotState {
-    std::int32_t adapter = -1;
-    bool pinned          = false;
 };
 
 namespace detail {
@@ -134,6 +119,10 @@ public:
     SequencePlanner& operator=(const SequencePlanner&) = delete;
 
     [[nodiscard]] const runtime::SequenceCapacityCurve& capacity_curve() const noexcept;
+    // Whether `main_page_groups` of KV leave room for a dynamic Vision lease of
+    // `pinned_vision_bytes` encoder weights and an image prompt.
+    [[nodiscard]] bool dynamic_vision_fits(std::uint32_t main_page_groups,
+                                           std::size_t pinned_vision_bytes) const;
     [[nodiscard]] SequencePlan<Variant> finalize(std::uint32_t main_page_groups) &&;
 
 public:
@@ -142,7 +131,8 @@ public:
 
     template <class V>
     friend SequencePlanner<V> make_sequence_planner(DeviceContext&, const EngineOptions&,
-                                                    typename V::WeightsProfile);
+                                                    typename V::WeightsProfile,
+                                                    runtime::lora::StartupSlots);
 };
 
 template <class Variant>
@@ -202,11 +192,11 @@ public:
     plan_request_for_lane(std::uint32_t lane, const PreparedPrompt& prompt,
                           const RequestBasePlan<Variant>& base,
                           std::span<const std::uint32_t> capture_depths);
-    [[nodiscard]] bool can_admit_lane(std::uint32_t lane,
-                                      const RequestPlan<Variant>& plan) const noexcept;
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const RequestPlan<Variant>& plan,
+                                      bool include_encoder = true) const noexcept;
     [[nodiscard]] bool
-    can_admit_lane_after_retained_eviction(std::uint32_t lane,
-                                           const RequestPlan<Variant>& plan) const noexcept;
+    can_admit_lane_after_retained_eviction(std::uint32_t lane, const RequestPlan<Variant>& plan,
+                                           bool include_encoder = true) const noexcept;
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
     // Make a pool adapter device-resident, staging it over the least recently used slot that no
     // generating lane depends on. Retained lanes holding the displaced adapter are handed to
@@ -227,7 +217,7 @@ public:
     // slot's occupant in bank order. The slot list is empty for a Program without a LoRA bank.
     [[nodiscard]] std::uint64_t lora_stage_count() const noexcept;
     [[nodiscard]] double lora_stage_seconds() const noexcept;
-    [[nodiscard]] std::vector<LoraSlotState> lora_slot_states() const;
+    [[nodiscard]] std::vector<runtime::lora::SlotState> lora_slot_states() const;
     // Pool index of the adapter whose state a retained lane holds; -1 for the base weights and
     // for a lane that retains nothing.
     [[nodiscard]] std::int32_t retained_lane_adapter(std::uint32_t lane) const noexcept;
@@ -368,8 +358,8 @@ public:
     // Session persistence for one idle retained lane. `model_binding` pins the snapshot to the
     // serving weights identity; restore rejects a mismatched binding or configuration. Both
     // synchronize the device before returning and require the lane to hold no active request.
-    [[nodiscard]] RetainedSessionSnapshot save_retained_lane(std::uint32_t lane,
-                                                             std::string_view model_binding);
+    [[nodiscard]] runtime::RetainedSessionSnapshot
+    save_retained_lane(std::uint32_t lane, std::string_view model_binding);
     // `release_retained` is used only when the snapshot names a LoRA adapter that is not
     // resident and a slot must be freed for it; see ensure_adapter_resident.
     [[nodiscard]] std::uint32_t
@@ -397,7 +387,8 @@ private:
 template <class Variant>
 [[nodiscard]] SequencePlanner<Variant>
 make_sequence_planner(DeviceContext& device, const EngineOptions& options,
-                      typename Variant::WeightsProfile weights_profile);
+                      typename Variant::WeightsProfile weights_profile,
+                      runtime::lora::StartupSlots lora);
 
 template <class Variant>
 [[nodiscard]] std::unique_ptr<Program<Variant>>

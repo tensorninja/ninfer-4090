@@ -57,9 +57,9 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-This default matrix builds Qwen3.8-27B only. Add `-DNINFER_BUILD_QWEN3_6_35B_A3B=ON` for both
-packages, or also set `-DNINFER_BUILD_QWEN3_8_27B=OFF` for a 35B-only build. Target-specific CTest
-executables exist only when their package is enabled.
+This default matrix builds Qwen3.8-27B and Inkling 2 Mini. Add `-DNINFER_BUILD_QWEN3_6_35B_A3B=ON`
+for the 35B package, and set `-DNINFER_BUILD_QWEN3_8_27B=OFF` or `-DNINFER_BUILD_INKLING2_MINI=OFF`
+to leave a package out. Target-specific CTest executables exist only when their package is enabled.
 
 Run a focused target for a localized change:
 
@@ -153,7 +153,7 @@ Run the serving contract manually after starting a resident server in another te
 
 ```bash
 ./build/apps/ninfer-serve out/qwen3_8_27b.ninfer \
-  --host 127.0.0.1 --port 18080 --vision
+  --host 127.0.0.1 --port 18080 --vision on
 ```
 
 ```bash
@@ -164,7 +164,7 @@ python3 -m tools.smoke.serve_contract \
 This smoke check is intentionally not a CTest: it needs the real artifact, a supported GPU, and a
 server process that remains alive while the client exercises OpenAI Responses/Chat, Anthropic,
 state, streaming, and multimodal requests.
-When the server is intentionally launched without `--vision`, pass `--vision-disabled` to verify
+When the server is intentionally launched without `--vision on`, pass `--vision-disabled` to verify
 the explicit `vision_disabled` capability response instead.
 
 The AI SDK harness has deterministic no-server wire fixtures and opt-in live checks. Install its

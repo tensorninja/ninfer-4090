@@ -3,6 +3,8 @@
 #include "core/power_meter.h"
 #include "product/load_progress/load_progress.h"
 #include "product/prompt_input/prompt_input.h"
+#include "product/speculative_options.h"
+#include "product/vision_options.h"
 
 #include "ninfer/engine.h"
 
@@ -223,6 +225,8 @@ void print_load_summary(const ninfer::LoadSummary& load, double wall_seconds) {
     print_stage("load", "host to device", load.upload_seconds);
     print_metric("target", load.target);
     print_metric("weights", load.weights_id);
+    print_metric("vision", std::string(ninfer::product::vision_mode_name(load.vision_mode)) + " (" +
+                               load.vision_mode_reason + ")");
     print_metric("artifact file read", format_bytes(load.artifact_bytes_read));
     print_metric("weight H2D", format_bytes(load.host_to_device_bytes));
     print_metric("pinned staging peak", format_bytes(load.peak_staging_bytes));
@@ -321,8 +325,7 @@ void print_generation_summary(const ninfer::GenerationResult& result,
 
     const ninfer::SpeculativeStats& speculative = result.speculative;
     if (speculative.enabled) {
-        const std::string backend =
-            speculative.backend == ninfer::SpeculativeBackend::DFlash ? "dflash" : "mtp";
+        const std::string backend = ninfer::product::speculative_backend_name(speculative.backend);
         print_metric(backend + " draft window", std::to_string(speculative.draft_window));
         print_metric(backend + " rounds", std::to_string(speculative.rounds));
         print_metric(backend + " fallback steps", std::to_string(speculative.fallback_steps));
@@ -362,10 +365,13 @@ int main(int argc, char** argv) {
         const bool systemone = !cli.systemone_path.empty();
         std::optional<ninfer::PromptInput> input;
         if (!systemone) {
-            input = cli.messages_path.empty()
-                        ? ninfer::product::prompt_from_text(cli.prompt, cli.enable_thinking)
-                        : ninfer::product::prompt_from_messages(
-                              cli.messages_path, cli.enable_thinking, cli.enable_vision);
+            // Only an explicit off rejects media before load; when Vision resolves off at
+            // startup, Engine::prepare rejects it.
+            input                           = cli.messages_path.empty()
+                                                  ? ninfer::product::prompt_from_text(cli.prompt, cli.enable_thinking)
+                                                  : ninfer::product::prompt_from_messages(
+                              cli.messages_path, cli.enable_thinking,
+                              (cli.vision_mode != ninfer::VisionMode::Off));
             input->options.reasoning_effort = cli.reasoning_effort;
         }
 
@@ -384,7 +390,7 @@ int main(int argc, char** argv) {
         engine_options.prefix_checkpoint_policy = cli.prefix_checkpoint_policy;
         engine_options.continuation_cache = cli.continuation_cache;
         engine_options.vision_max_tokens = cli.vision_max_tokens;
-        engine_options.enable_vision  = cli.enable_vision;
+        engine_options.vision_mode              = cli.vision_mode;
         engine_options.use_cuda_graph = cli.use_cuda_graph;
         engine_options.lora           = cli.lora;
         engine_options.load_progress  = load_progress.callback();

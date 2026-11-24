@@ -23,6 +23,17 @@ void speculative_accept_greedy_drafts_launch(const Tensor& target_tokens, const 
                                              const SamplingConfig* configs, DeviceSpan workspace,
                                              cudaStream_t stream);
 
+void speculative_prepare_block_verify_ids_launch(const Tensor& anchors, const Tensor& drafts,
+                                                 Tensor& verify_ids, cudaStream_t stream);
+
+void speculative_accept_block_drafts_launch(const Tensor& target_logits, const Tensor& draft_logits,
+                                            const Tensor& drafts, const Tensor& lengths,
+                                            Tensor& licensed_tokens, Tensor& licensed_counts,
+                                            Tensor& accepted, std::int32_t token_domain,
+                                            const SamplingConfig* configs,
+                                            const SamplingConfig* draft_configs,
+                                            DeviceSpan workspace, cudaStream_t stream);
+
 void speculative_select_accepted_hidden_launch(const Tensor& hidden, const Tensor& selectors,
                                                Tensor& out, cudaStream_t stream);
 

@@ -58,6 +58,10 @@ ninfer_add_test(ninfer_sha256_test
 ninfer_add_test(ninfer_artifact_reader_test
   SOURCES test_ninfer_artifact_reader.cpp
   LIBRARIES ninfer_artifact)
+ninfer_add_test(ninfer_inkling2_mini_artifact_test NEEDS_SOURCE_DIR
+  SOURCES targets/inkling2_mini/test_artifact.cpp
+  LIBRARIES ninfer_artifact)
+set_tests_properties(ninfer_inkling2_mini_artifact_test PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_add_test(ninfer_artifact_materialization_test
   SOURCES test_artifact_materialization.cpp
   LIBRARIES ninfer_artifact)
@@ -74,6 +78,7 @@ ninfer_add_test(ninfer_stable_prefix_flights_test
   SOURCES test_stable_prefix_flights.cpp
   LIBRARIES Threads::Threads)
 ninfer_add_test(ninfer_kv_capacity_test SOURCES test_kv_capacity.cpp)
+ninfer_add_test(ninfer_vision_mode_test SOURCES test_vision_mode.cpp)
 ninfer_add_test(ninfer_continuation_cache_test
   SOURCES test_continuation_cache.cpp
   LIBRARIES ninfer_continuation_cache Threads::Threads)
@@ -115,6 +120,7 @@ set_tests_properties(
   ninfer_state_store_test
   PROPERTIES SKIP_RETURN_CODE 77)
 # Family frontend and one opt-in real-artifact prefix/MTP integration test.
+if(NINFER_BUILD_QWEN3_8_FAMILY)
 ninfer_add_test(ninfer_qwen3_8_frontend_test
   SOURCES targets/qwen3_8/test_frontend.cpp
   NEEDS_SOURCE_DIR
@@ -142,6 +148,90 @@ ninfer_add_test(ninfer_qwen3_8_runtime_mechanisms_test
   LIBRARIES ninfer_engine ninfer_core)
 target_include_directories(ninfer_qwen3_8_runtime_mechanisms_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export)
+endif()
+# Inkling 2 family frontend: host-only, opt-in through NINFER_INKLING2_CHECKPOINT.
+if(NINFER_BUILD_INKLING2_MINI)
+  ninfer_add_test(ninfer_inkling2_image_test SOURCES targets/inkling2/test_image.cpp LIBRARIES ninfer_inkling2_frontend)
+  target_compile_options(ninfer_inkling2_image_test PRIVATE -ffp-contract=off)
+  add_executable(ninfer_inkling2_vision_runner targets/inkling2_mini/test_vision.cpp)
+  ninfer_internal_includes(ninfer_inkling2_vision_runner)
+  target_link_libraries(ninfer_inkling2_vision_runner PRIVATE ninfer_ops ninfer_inkling2_frontend ninfer_artifact)
+  add_test(NAME ninfer_inkling2_vision_parity COMMAND ${Python3_EXECUTABLE} -m tools.parity.inkling2_mini.vision $<TARGET_FILE:ninfer_inkling2_vision_runner>)
+  set_tests_properties(ninfer_inkling2_vision_parity PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_inkling2_frontend_test
+    SOURCES targets/inkling2/test_frontend.cpp
+    NEEDS_SOURCE_DIR
+    LIBRARIES ninfer_inkling2_frontend ninfer_inkling_tool_call_parser)
+  set_tests_properties(ninfer_inkling2_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_inkling2_decision_layout_real_test
+    SOURCES targets/inkling2/test_decision_layout_real.cpp
+    LIBRARIES ninfer_inkling2_frontend)
+  set_tests_properties(ninfer_inkling2_decision_layout_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_inkling_tool_call_parser_test
+    SOURCES test_inkling_tool_call_parser.cpp
+    LIBRARIES ninfer_inkling_tool_call_parser)
+  # Real-artifact package load, opt-in through NINFER_INKLING2_MINI_WEIGHTS.
+  ninfer_add_test(ninfer_inkling2_mini_load_test
+    SOURCES targets/inkling2_mini/test_load.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_inkling2_mini_load_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+  target_link_libraries(ninfer_inkling2_mini_load_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_inkling2_mini_load_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Program qualification against the reference oracle's fixtures, opt-in through
+  # NINFER_INKLING2_MINI_WEIGHTS and NINFER_INKLING2_MINI_FIXTURES.
+  ninfer_add_test(ninfer_inkling2_mini_program_parity_test
+    SOURCES targets/inkling2_mini/test_program_parity.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_inkling2_mini_program_parity_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+  target_link_libraries(ninfer_inkling2_mini_program_parity_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_inkling2_mini_program_parity_test PROPERTIES SKIP_RETURN_CODE 77)
+  # DSpark round qualification: draft logits against the drafter oracle's fixture and verify-span
+  # call invariance, opt-in through NINFER_INKLING2_MINI_WEIGHTS and NINFER_INKLING2_MINI_FIXTURES.
+  ninfer_add_test(ninfer_inkling2_mini_dspark_test
+    SOURCES targets/inkling2_mini/test_dspark.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_inkling2_mini_dspark_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+  target_link_libraries(ninfer_inkling2_mini_dspark_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_inkling2_mini_dspark_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Real-artifact Engine route, opt-in through NINFER_INKLING2_MINI_WEIGHTS.
+  ninfer_add_test(ninfer_inkling2_mini_engine_real_test
+    SOURCES targets/inkling2_mini/test_engine_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_inkling2_mini_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_inkling2_mini_vision_real_test
+    SOURCES targets/inkling2_mini/test_vision_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_inkling2_mini_vision_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # LoRA through the public Engine, opt-in through NINFER_INKLING2_MINI_WEIGHTS and
+  # NINFER_INKLING2_MINI_LORA_{ZERO,ATTN,MOE,ALL}.
+  ninfer_add_test(ninfer_inkling2_mini_lora_real_test
+    SOURCES targets/inkling2_mini/test_engine_lora_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_inkling2_mini_lora_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # System One decisions through the public Engine, opt-in through NINFER_INKLING2_MINI_WEIGHTS
+  # and NINFER_INKLING2_MINI_LORA_DECISION.
+  ninfer_add_test(ninfer_inkling2_mini_decision_real_test
+    SOURCES targets/inkling2_mini/test_engine_decision_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_inkling2_mini_decision_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Pool identity and slot staging, opt-in through NINFER_INKLING2_MINI_LORA_{ATTN,EXPERTS}.
+  ninfer_add_test(ninfer_inkling2_mini_lora_pool_test
+    SOURCES targets/inkling2_mini/test_lora_pool.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_inkling2_mini_lora_pool_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export)
+  target_link_libraries(ninfer_inkling2_mini_lora_pool_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_inkling2_mini_lora_pool_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 if(NINFER_BUILD_QWEN3_8_27B)
   ninfer_add_test(ninfer_qwen3_8_27b_prefix_real_test
   SOURCES targets/qwen3_8_27b/test_engine_prefix_real.cpp
@@ -155,6 +245,10 @@ ninfer_add_test(ninfer_qwen3_8_27b_decision_real_test
   SOURCES targets/qwen3_8_27b/test_engine_decision_real.cpp
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_qwen3_8_27b_decision_real_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_add_test(ninfer_qwen3_8_27b_dflash_real_test
+  SOURCES targets/qwen3_8_27b/test_engine_dflash_real.cpp
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_qwen3_8_27b_dflash_real_test PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_add_test(ninfer_qwen3_8_27b_load_plan_test
   SOURCES targets/qwen3_8_27b/test_load_plan.cpp
   NEEDS_SOURCE_DIR
@@ -198,6 +292,24 @@ endif()
 ninfer_add_test(ninfer_openai_schema_test
   SOURCES test_openai_schema.cpp
   LIBRARIES ninfer_serve)
+# Model discovery is checked against each registered package's declared identity and limits.
+if(NINFER_BUILD_QWEN3_8_FAMILY)
+  target_include_directories(ninfer_openai_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export)
+endif()
+if(NINFER_BUILD_QWEN3_8_27B)
+  target_include_directories(ninfer_openai_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export)
+endif()
+if(NINFER_BUILD_QWEN3_6_35B_A3B)
+  target_include_directories(ninfer_openai_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6_35b_a3b/export)
+endif()
+if(NINFER_BUILD_INKLING2_MINI)
+  target_include_directories(ninfer_openai_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+endif()
 ninfer_add_test(ninfer_responses_schema_test
   SOURCES test_responses_schema.cpp
   LIBRARIES ninfer_serve)
@@ -246,6 +358,8 @@ endif()
 
 # Shared Op numerical tests. Target-composed schedule tests are registered separately below.
 set(ninfer_op_tests
+  block_scaled_quant_router
+  block_scaled_experts
   add_bias
   gelu
   silu_mul
@@ -263,6 +377,8 @@ set(ninfer_op_tests
   gdn_gating
   gdn_gating_proj
   rope
+  spatial_grid
+  spatial_linear
   vision_pos_embed
   vision_attention
   sampling
@@ -270,12 +386,25 @@ set(ninfer_op_tests
   cast
   scatter
   pointer_head
-  position)
+  relative_attention
+  relative_attention_segmented
+  position
+  block_attention_residual
+  short_conv
+  embedding_rmsnorm
+  softcap
+  block_dynamic_conv
+  candidate_path
+  loop_message_blend)
 foreach(op IN LISTS ninfer_op_tests)
   ninfer_add_op_test(ninfer_${op}_test
     SOURCES ops/test_${op}.cpp
     LIBRARIES ninfer_ops)
 endforeach()
+
+add_test(NAME ninfer_block_scaled_checkpoint_test COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/ops/block_scaled_checkpoint.py $<TARGET_FILE:ninfer_block_scaled_experts_test>)
+set_tests_properties(ninfer_block_scaled_checkpoint_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # Stateful, fused, and exact-shape Ops remain central even when the current implementation domain
 # is one checkpoint/device.
@@ -321,6 +450,10 @@ ninfer_add_op_test(ninfer_linear_bf16_a16_test
 ninfer_add_op_test(ninfer_attn_input_proj_test
   SOURCES ops/test_attn_input_proj.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_direct_projection_test
+  SOURCES ops/linear/test_direct_projection.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_block_draft_test SOURCES ops/test_block_draft.cpp LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_gdn_input_proj_test
   SOURCES ops/test_gdn_input_proj.cpp
   LIBRARIES ninfer_ops)
@@ -407,4 +540,26 @@ if(NINFER_BUILD_QWEN3_8_27B)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/impl
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export)
+endif()
+if(NINFER_BUILD_QWEN3_8_27B OR NINFER_BUILD_INKLING2_MINI)
+  add_executable(ninfer_vision_lease_real test_vision_lease_real.cpp)
+  target_compile_definitions(ninfer_vision_lease_real PRIVATE
+    VISION_TEST_QWEN=$<BOOL:${NINFER_BUILD_QWEN3_8_27B}>
+    VISION_TEST_INKLING=$<BOOL:${NINFER_BUILD_INKLING2_MINI}>)
+  target_include_directories(ninfer_vision_lease_real PRIVATE ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/third_party ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+  target_link_libraries(ninfer_vision_lease_real PRIVATE ninfer_engine ninfer_core)
+  set(vision_families)
+  if(NINFER_BUILD_QWEN3_8_27B)
+    list(APPEND vision_families qwen)
+  endif()
+  if(NINFER_BUILD_INKLING2_MINI)
+    list(APPEND vision_families inkling)
+  endif()
+  foreach(family IN LISTS vision_families)
+    add_test(NAME ninfer_${family}_vision_lease_embeddings COMMAND ninfer_vision_lease_real ${family})
+    set_tests_properties(ninfer_${family}_vision_lease_embeddings PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
 endif()

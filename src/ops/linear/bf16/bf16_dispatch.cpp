@@ -2,6 +2,7 @@
 
 #include "ops/linear/bf16/bf16_config.h"
 #include "ops/linear/bf16/bf16_launch.h"
+#include "ops/linear/bf16/bf16_projection.h"
 
 #include <cstdint>
 #include <stdexcept>
@@ -9,6 +10,12 @@
 namespace ninfer::ops::detail {
 
 Bf16Launch select_bf16_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
+    const bool spatial = (k == 1200 && n == 1024) || (k == 1024 && (n == 1024 || n == 4096)) ||
+                         (k == 4096 && (n == 1024 || n == 4096 || n == 2304));
+    const bool text =
+        (n == 2304 && (k == 3072 || k == 9216)) ||
+        (k == 2304 && (n == 32 || n == 1024 || n == 3072 || n == 9216 || n == 201024));
+    if (t > 0 && (spatial || text)) { return bf16_direct_linear; }
     const bool supported_problem = (n == 14336 && k == 5120) || (n == 5120 && k == 6144);
     if (!supported_problem || t <= 0) {
         throw std::invalid_argument("bf16 linear: unsupported shape or T");

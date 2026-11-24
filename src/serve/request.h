@@ -44,6 +44,7 @@ private:
 // Server-side context needed while parsing/validating a request.
 struct RequestLimits {
     int default_max_tokens = 8192;
+    bool numeric_reasoning_effort = false;
 };
 
 struct CompletionUsage {
@@ -156,47 +157,34 @@ struct SamplingParams {
     int n = 1;
 };
 
-// Protocol-level effort vocabulary. Each wire adapter accepts the values from
-// its external contract; translation then resolves them against the capabilities
-// advertised by the chat template embedded in the loaded artifact.
-enum class RequestedReasoningEffort : std::uint8_t {
-    None,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    XHigh,
-    Max,
-};
-
-[[nodiscard]] constexpr std::optional<RequestedReasoningEffort>
+[[nodiscard]] constexpr std::optional<ReasoningEffort>
 parse_requested_reasoning_effort(std::string_view value) noexcept {
-    if (value == "none") { return RequestedReasoningEffort::None; }
-    if (value == "minimal") { return RequestedReasoningEffort::Minimal; }
-    if (value == "low") { return RequestedReasoningEffort::Low; }
-    if (value == "medium") { return RequestedReasoningEffort::Medium; }
-    if (value == "high") { return RequestedReasoningEffort::High; }
-    if (value == "xhigh") { return RequestedReasoningEffort::XHigh; }
-    if (value == "max") { return RequestedReasoningEffort::Max; }
+    if (value == "none") { return ReasoningEffort::None; }
+    if (value == "minimal") { return ReasoningEffort::Minimal; }
+    if (value == "low") { return ReasoningEffort::Low; }
+    if (value == "medium") { return ReasoningEffort::Medium; }
+    if (value == "high") { return ReasoningEffort::High; }
+    if (value == "xhigh") { return ReasoningEffort::XHigh; }
+    if (value == "max") { return ReasoningEffort::Max; }
     return std::nullopt;
 }
 
 [[nodiscard]] constexpr std::string_view
-requested_reasoning_effort_name(RequestedReasoningEffort effort) noexcept {
+requested_reasoning_effort_name(ReasoningEffort::Level effort) noexcept {
     switch (effort) {
-    case RequestedReasoningEffort::None:
+    case ReasoningEffort::None:
         return "none";
-    case RequestedReasoningEffort::Minimal:
+    case ReasoningEffort::Minimal:
         return "minimal";
-    case RequestedReasoningEffort::Low:
+    case ReasoningEffort::Low:
         return "low";
-    case RequestedReasoningEffort::Medium:
+    case ReasoningEffort::Medium:
         return "medium";
-    case RequestedReasoningEffort::High:
+    case ReasoningEffort::High:
         return "high";
-    case RequestedReasoningEffort::XHigh:
+    case ReasoningEffort::XHigh:
         return "xhigh";
-    case RequestedReasoningEffort::Max:
+    case ReasoningEffort::Max:
         return "max";
     }
     return {};
@@ -216,7 +204,7 @@ struct GenerationRequest {
     bool stream         = false;
     bool include_usage  = false;
     std::optional<bool> enable_thinking; // non-standard extension; falls back to server default
-    std::optional<RequestedReasoningEffort> reasoning_effort;
+    std::optional<ReasoningEffort> reasoning_effort;
     std::string reasoning_effort_param = "reasoning_effort";
     std::optional<bool> preserve_thinking;
     bool preserve_thinking_semantic_change = false;

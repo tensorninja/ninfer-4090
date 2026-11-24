@@ -188,7 +188,7 @@ export function describeFailure(
     if (error?.code === 'vision_disabled') {
       return {
         title: 'Vision is disabled (HTTP 400)',
-        help: 'Start the server with --vision to use inline images, or remove the image parts. GET /v1/models advertises modalities.vision for each decision model.',
+        help: 'Start the server with --vision on or --vision dynamic to use inline images, or remove the image parts. GET /v1/models advertises modalities.vision for each decision model.',
         lines,
       }
     }
@@ -202,7 +202,7 @@ export function describeFailure(
     if (error?.code === 'unsupported_modality') {
       return {
         title: 'Unsupported input modality (HTTP 400)',
-        help: 'OpenAI Decisions accepts inline base64 images only when the server starts with --vision. Remote URLs, file IDs and video are not supported; check the selected model’s modalities.vision.',
+        help: 'OpenAI Decisions accepts inline base64 images only when the server starts with --vision on or --vision dynamic. Remote URLs, file IDs and video are not supported; check the selected model’s modalities.vision.',
         lines,
       }
     }

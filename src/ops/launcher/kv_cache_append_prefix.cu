@@ -20,7 +20,8 @@ void validate_plan(const Tensor& k, const KVCacheAppendPrefixPlan& plan) {
 
 void launch_paged(const Tensor& k, const Tensor& v, const Tensor& positions, const Tensor& counts,
                   const Tensor& table_rows, PagedKVBatchLayerView cache,
-                  const KVCacheAppendPrefixPlan& plan, cudaStream_t stream) {
+                  const KVCacheAppendPrefixPlan& plan, cudaStream_t stream,
+                  PagedKVPlaneOrder order) {
     validate_plan(k, plan);
     if (plan.max_count == 0) return;
     auto* cache_k       = static_cast<__nv_bfloat16*>(cache.k_pages.data);
@@ -34,8 +35,9 @@ void launch_paged(const Tensor& k, const Tensor& v, const Tensor& positions, con
 
     const dim3 grid(1 + (plan.max_count - 1) / 4, k.ne[3], 1);
     kv_cache_append_prefix_paged_kernel<<<grid, kBlock, 0, stream>>>(
-        input_k, input_v, pos, count, rows, cache_k, cache_v, tables, cache.k_pages.ne[2],
-        cache.block_tables.ne[0], plan.min_count, plan.max_count, plan.tokens);
+        input_k, input_v, pos, count, rows, cache_k, cache_v, tables,
+        order == PagedKVPlaneOrder::PageMajor ? 0 : cache.k_pages.ne[2], cache.block_tables.ne[0],
+        plan.min_count, plan.max_count, plan.tokens);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -56,7 +58,7 @@ void launch_cyclic(const Tensor& k, const Tensor& v, const Tensor& positions, co
     const dim3 grid(1 + (plan.max_count - 1) / 4, k.ne[3], 1);
     kv_cache_append_prefix_cyclic_kernel<<<grid, kBlock, 0, stream>>>(
         input_k, input_v, pos, count, lane, cache_k, cache_v, plan.min_count, plan.max_count,
-        plan.tokens, padded);
+        plan.tokens, padded, cache.capacity);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -82,8 +84,8 @@ kv_cache_append_prefix_resolve_plan(std::int32_t tokens,
 void kv_cache_append_prefix_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                                    const Tensor& counts, const Tensor& table_rows,
                                    PagedKVBatchLayerView cache, const KVCacheAppendPrefixPlan& plan,
-                                   cudaStream_t stream) {
-    launch_paged(k, v, positions, counts, table_rows, cache, plan, stream);
+                                   cudaStream_t stream, PagedKVPlaneOrder order) {
+    launch_paged(k, v, positions, counts, table_rows, cache, plan, stream, order);
 }
 
 void kv_cache_append_prefix_launch(const Tensor& k, const Tensor& v, const Tensor& positions,

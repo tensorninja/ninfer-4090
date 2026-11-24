@@ -1,0 +1,137 @@
+[
+  {"indices": [0, 1, 2, 3, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21], "tensors": {
+    "text/attn_res/attn_queries/#": ["FP32", "F32", [2304]]
+  }},
+  {"indices": [4, 10, 16, 22], "tensors": {
+    "text/attn_res/attn_queries/#": ["FP32", "F32", [3, 2304]]
+  }},
+  {"indices": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23], "tensors": {
+    "text/attn_res/mlp_queries/#": ["FP32", "F32", [2304]],
+    "text/layers/#/attn/attn_sink_proj/weight": ["BF16", "BF16", [24, 2304]],
+    "text/layers/#/attn/gate_attn/weight": ["BF16", "BF16", [3072, 2304]],
+    "text/layers/#/attn/q_l2_clip/scale": ["BF16", "BF16", [24, 128]],
+    "text/layers/#/attn/rel_l2_clip/scale": ["BF16", "BF16", [24, 16]],
+    "text/layers/#/attn/rel_logits_proj/proj": ["BF16", "BF16", [16, 1024]],
+    "text/layers/#/attn/wk_dv/weight": ["BF16", "BF16", [1024, 2304]],
+    "text/layers/#/attn/wo_ud/weight": ["BF16", "BF16", [2304, 3072]],
+    "text/layers/#/attn/wq_du/weight": ["BF16", "BF16", [3072, 2304]],
+    "text/layers/#/attn/wr_du/weight": ["BF16", "BF16", [384, 2304]],
+    "text/layers/#/attn/wv_dv/weight": ["BF16", "BF16", [1024, 2304]],
+    "text/layers/#/attn_sconv/weight": ["BF16", "BF16", [2304, 1, 4]],
+    "text/layers/#/mlp/gate/bias": ["FP32", "F32", [128]],
+    "text/layers/#/mlp/gate/weight": ["BF16", "BF16", [128, 2304]],
+    "text/layers/#/mlp_norm/weight": ["BF16", "BF16", [2304]],
+    "text/layers/#/mlp_sconv/weight": ["BF16", "BF16", [2304, 1, 4]]
+  }},
+  {"indices": [null], "tensors": {
+    "text/attn_res/output_query": ["FP32", "F32", [2304]],
+    "text/embed/weight": ["BF16", "BF16", [201024, 2304]],
+    "text/embed_norm/weight": ["BF16", "BF16", [2304]],
+    "text/middle_cycle_cross_pass_kv_queries": ["FP32", "F32", [24, 2304]],
+    "text/middle_cycle_cross_pass_queries": ["FP32", "F32", [24, 2304]],
+    "text/norm/weight": ["BF16", "BF16", [2304]],
+    "text/unembed/weight": ["BF16", "BF16", [201024, 2304]]
+  }},
+  {"indices": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22], "tensors": {
+    "text/layers/#/attn/k_sconv/weight": ["BF16", "BF16", [1024, 1, 4]],
+    "text/layers/#/attn/v_sconv/weight": ["BF16", "BF16", [1024, 1, 4]],
+    "text/layers/#/attn_norm/weight": ["BF16", "BF16", [2304]]
+  }},
+  {"indices": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19], "tensors": {
+    "text/layers/#/mlp/experts/w13_weight": ["E2M1", "U8", [128, 2304, 2304]],
+    "text/layers/#/mlp/experts/w13_weight_amax": ["FP32", "F32", [128]],
+    "text/layers/#/mlp/experts/w13_weight_outer_scale_denominator": ["FP32", "F32", [1]],
+    "text/layers/#/mlp/experts/w13_weight_scale": ["E4M3FN", "F8_E4M3", [128, 2304, 144]],
+    "text/layers/#/mlp/experts/w2_weight": ["E2M1", "U8", [128, 2304, 1152]],
+    "text/layers/#/mlp/experts/w2_weight_amax": ["FP32", "F32", [128]],
+    "text/layers/#/mlp/experts/w2_weight_outer_scale_denominator": ["FP32", "F32", [1]],
+    "text/layers/#/mlp/experts/w2_weight_scale": ["E4M3FN", "F8_E4M3", [128, 2304, 72]]
+  }},
+  {"indices": [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17], "tensors": {
+    "text/layers/#/controllers/attn/down_weight": ["BF16", "BF16", [64, 4608]],
+    "text/layers/#/controllers/attn/forget_weight": ["BF16", "BF16", [2304, 64]],
+    "text/layers/#/controllers/attn/gain_weight": ["BF16", "BF16", [2304, 64]],
+    "text/layers/#/controllers/k/down_weight": ["BF16", "BF16", [64, 4608]],
+    "text/layers/#/controllers/k/forget_weight": ["BF16", "BF16", [2304, 64]],
+    "text/layers/#/controllers/k/gain_weight": ["BF16", "BF16", [2304, 64]],
+    "text/layers/#/controllers/mlp/down_weight": ["BF16", "BF16", [64, 4608]],
+    "text/layers/#/controllers/mlp/forget_weight": ["BF16", "BF16", [2304, 64]],
+    "text/layers/#/controllers/mlp/gain_weight": ["BF16", "BF16", [2304, 64]],
+    "text/layers/#/controllers/v/down_weight": ["BF16", "BF16", [64, 4608]],
+    "text/layers/#/controllers/v/forget_weight": ["BF16", "BF16", [2304, 64]],
+    "text/layers/#/controllers/v/gain_weight": ["BF16", "BF16", [2304, 64]]
+  }},
+  {"indices": [5, 11, 17, 23], "tensors": {
+    "text/layers/#/attn/k_sconv/static_w": ["BF16", "BF16", [4, 1024]],
+    "text/layers/#/attn/k_sconv/weight_proj": ["BF16", "BF16", [32, 2304]],
+    "text/layers/#/attn/v_sconv/static_w": ["BF16", "BF16", [4, 1024]],
+    "text/layers/#/attn/v_sconv/weight_proj": ["BF16", "BF16", [32, 2304]],
+    "text/layers/#/k_input_norm/weight": ["BF16", "BF16", [2304]],
+    "text/layers/#/q_input_norm/weight": ["BF16", "BF16", [2304]],
+    "text/layers/#/v_input_norm/weight": ["BF16", "BF16", [2304]]
+  }},
+  {"indices": [20, 21, 22, 23], "tensors": {
+    "text/layers/#/mlp/experts/w13_weight": ["E4M3FN", "F8_E4M3", [128, 2304, 2304]],
+    "text/layers/#/mlp/experts/w13_weight_scale": ["UE8M0", "U8", [128, 2304, 72]],
+    "text/layers/#/mlp/experts/w2_weight": ["E4M3FN", "F8_E4M3", [128, 2304, 1152]],
+    "text/layers/#/mlp/experts/w2_weight_scale": ["UE8M0", "U8", [128, 2304, 36]]
+  }},
+  {"indices": [null], "tensors": {
+    "vision/backbone/embeddings/class_embedding": ["BF16", "BF16", [1024]],
+    "vision/backbone/embeddings/cls_position_embedding": ["BF16", "BF16", [1024]],
+    "vision/backbone/embeddings/patch_embedding/weight": ["BF16", "BF16", [1024, 1200]],
+    "vision/backbone/embeddings/position_embedding": ["BF16", "BF16", [1024, 1024]],
+    "vision/backbone/ln_pre/bias": ["BF16", "BF16", [1024]],
+    "vision/backbone/ln_pre/weight": ["BF16", "BF16", [1024]],
+    "vision/proj_in/weight": ["BF16", "BF16", [4096, 4096]],
+    "vision/proj_out/weight": ["BF16", "BF16", [2304, 4096]]
+  }},
+  {"indices": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22], "tensors": {
+    "vision/backbone/layers/#/ln_1/bias": ["BF16", "BF16", [1024]],
+    "vision/backbone/layers/#/ln_1/weight": ["BF16", "BF16", [1024]],
+    "vision/backbone/layers/#/ln_2/bias": ["BF16", "BF16", [1024]],
+    "vision/backbone/layers/#/ln_2/weight": ["BF16", "BF16", [1024]],
+    "vision/backbone/layers/#/ls_1/gamma": ["BF16", "BF16", [1024]],
+    "vision/backbone/layers/#/ls_2/gamma": ["BF16", "BF16", [1024]],
+    "vision/backbone/layers/#/mlp/c_fc/bias": ["BF16", "BF16", [4096]],
+    "vision/backbone/layers/#/mlp/c_fc/weight": ["BF16", "BF16", [4096, 1024]],
+    "vision/backbone/layers/#/mlp/c_proj/bias": ["BF16", "BF16", [1024]],
+    "vision/backbone/layers/#/mlp/c_proj/weight": ["BF16", "BF16", [1024, 4096]],
+    "vision/backbone/layers/#/self_attn/k_proj/bias": ["BF16", "BF16", [1024]],
+    "vision/backbone/layers/#/self_attn/k_proj/weight": ["BF16", "BF16", [1024, 1024]],
+    "vision/backbone/layers/#/self_attn/out_proj/bias": ["BF16", "BF16", [1024]],
+    "vision/backbone/layers/#/self_attn/out_proj/weight": ["BF16", "BF16", [1024, 1024]],
+    "vision/backbone/layers/#/self_attn/q_proj/bias": ["BF16", "BF16", [1024]],
+    "vision/backbone/layers/#/self_attn/q_proj/weight": ["BF16", "BF16", [1024, 1024]],
+    "vision/backbone/layers/#/self_attn/v_proj/bias": ["BF16", "BF16", [1024]],
+    "vision/backbone/layers/#/self_attn/v_proj/weight": ["BF16", "BF16", [1024, 1024]]
+  }},
+  {"indices": [null], "tensors": {
+    "dspark/fuse_weight": ["BF16", "BF16", [4, 4]],
+    "dspark/markov_head/dflare_norm/weight": ["BF16", "BF16", [2304]],
+    "dspark/markov_head/hidden_out/bias": ["BF16", "BF16", [2304]],
+    "dspark/markov_head/hidden_out/weight": ["BF16", "BF16", [2304, 256]],
+    "dspark/markov_head/markov_w1/weight": ["BF16", "BF16", [201024, 256]],
+    "dspark/markov_head/rnn_proj/bias": ["BF16", "BF16", [768]],
+    "dspark/markov_head/rnn_proj/weight": ["BF16", "BF16", [768, 5120]],
+    "dspark/mask_embed": ["BF16", "BF16", [2304]],
+    "dspark/norm/weight": ["BF16", "BF16", [2304]]
+  }},
+  {"indices": [0, 1, 2], "tensors": {
+    "dspark/layers/#/dflare_norm/weight": ["BF16", "BF16", [2304]],
+    "dspark/layers/#/input_layernorm/weight": ["BF16", "BF16", [2304]],
+    "dspark/layers/#/mlp/down_proj/weight": ["BF16", "BF16", [2304, 9216]],
+    "dspark/layers/#/mlp/gate_proj/weight": ["BF16", "BF16", [9216, 2304]],
+    "dspark/layers/#/mlp/up_proj/weight": ["BF16", "BF16", [9216, 2304]],
+    "dspark/layers/#/post_attention_layernorm/weight": ["BF16", "BF16", [2304]],
+    "dspark/layers/#/self_attn/k_norm/weight": ["BF16", "BF16", [128]],
+    "dspark/layers/#/self_attn/k_norm_ctx/weight": ["BF16", "BF16", [128]],
+    "dspark/layers/#/self_attn/k_proj/weight": ["BF16", "BF16", [1024, 2304]],
+    "dspark/layers/#/self_attn/k_proj_ctx/weight": ["BF16", "BF16", [1024, 2304]],
+    "dspark/layers/#/self_attn/o_proj/weight": ["BF16", "BF16", [2304, 3072]],
+    "dspark/layers/#/self_attn/q_norm/weight": ["BF16", "BF16", [128]],
+    "dspark/layers/#/self_attn/q_proj/weight": ["BF16", "BF16", [3072, 2304]],
+    "dspark/layers/#/self_attn/v_proj/weight": ["BF16", "BF16", [1024, 2304]],
+    "dspark/layers/#/self_attn/v_proj_ctx/weight": ["BF16", "BF16", [1024, 2304]]
+  }}
+]

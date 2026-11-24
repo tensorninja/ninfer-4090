@@ -138,11 +138,7 @@ void copy_host(const void* src, Tensor& dst, cudaStream_t stream) {
 
 } // namespace
 
-VisionContext::VisionContext(DeviceContext& ctx, const LoadedModelData& weights) : ctx_(ctx) {
-    if (!weights.vision) {
-        throw std::invalid_argument("Vision execution was requested without materialized weights");
-    }
-    const auto& vision = *weights.vision;
+VisionContext::VisionContext(DeviceContext& ctx, const qwen3_8::VisionWeights& vision) : ctx_(ctx) {
     patch_embed_       = &vision.common.patch_embedding;
     patch_embed_bias_  = &vision.common.patch_embedding_bias;
     position_embed_    = &vision.common.position_embedding;
@@ -317,13 +313,14 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output,
     ops::add_bias(*merger_.fc2_bias, output, stream);
 }
 
-VisionPrefillSession::VisionPrefillSession(DeviceContext& device, const LoadedModelData& model,
+VisionPrefillSession::VisionPrefillSession(DeviceContext& device,
+                                           const qwen3_8::VisionWeights& vision,
                                            WorkspaceArena& workspace,
                                            qwen3_8::PreparedPromptData& prompt,
                                            const VisionPrefillPlan& plan,
                                            runtime::TransientRegion transient)
     : device_(device), workspace_(workspace), prompt_(prompt), plan_(plan), transient_(transient),
-      context_(device, model) {
+      context_(device, vision) {
     if (plan_.control == nullptr || plan_.control->items.empty() || plan_.uses.empty()) {
         throw std::invalid_argument("Vision prefill plan has no suffix item spans");
     }

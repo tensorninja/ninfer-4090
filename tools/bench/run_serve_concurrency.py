@@ -191,8 +191,6 @@ def build_points(
     for target, artifact in artifacts:
         for mode_name in mode_names:
             backend, draft_tokens = corpus.SPECULATIVE_MODES[mode_name]
-            if backend == "dflash" and target != "qwen3_6_35b_a3b":
-                raise corpus.CampaignError("DFlash measurements require the 35B-A3B target")
             for suite in args.suite:
                 for concurrency in args.concurrency:
                     points.append(
@@ -308,6 +306,9 @@ def server_command(
         "--kv-dtype",
         "int8",
         "--no-prefix-reuse",
+        # Text corpus: measure without the default dynamic Vision reservation.
+        "--vision",
+        "off",
     ]
     if point.speculative_backend != "none":
         command.extend(

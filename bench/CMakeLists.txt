@@ -34,6 +34,7 @@ ninfer_add_op_bench(ninfer_cast_bench SOURCES ops/cast_bench.cu)
 ninfer_add_op_bench(ninfer_argmax_bench SOURCES ops/argmax_bench.cu)
 ninfer_add_op_bench(ninfer_causal_conv1d_silu_bench SOURCES ops/causal_conv1d_silu_bench.cu)
 ninfer_add_op_bench(ninfer_linear_bench SOURCES ops/linear_bench.cu)
+ninfer_add_op_bench(ninfer_direct_projection_bench SOURCES ops/direct_projection_bench.cu)
 ninfer_add_op_bench(ninfer_output_stage_bench SOURCES ops/output_stage_bench.cu)
 ninfer_add_op_bench(ninfer_gdn_input_proj_bench SOURCES ops/gdn_input_proj_bench.cu)
 ninfer_add_op_bench(ninfer_gdn_input_proj_conv_snapshot_bench
@@ -50,6 +51,11 @@ ninfer_add_op_bench(ninfer_causal_softmax_attention_bench
   SOURCES ops/causal_softmax_attention_bench.cu)
 ninfer_add_op_bench(ninfer_gqa_attention_segmented_bench
   SOURCES ops/gqa_attention_segmented_bench.cu)
+ninfer_add_op_bench(ninfer_relative_attention_bench SOURCES ops/relative_attention_bench.cu)
+ninfer_add_op_bench(ninfer_relative_attention_segmented_bench
+  SOURCES ops/relative_attention_segmented_bench.cu)
+ninfer_add_op_bench(ninfer_block_draft_bench SOURCES ops/block_draft_bench.cu)
+target_link_libraries(ninfer_block_draft_bench PRIVATE ninfer_artifact)
 ninfer_add_op_bench(ninfer_context_softmax_attention_bench
   SOURCES ops/context_softmax_attention_bench.cu)
 ninfer_add_op_bench(ninfer_sliding_window_attention_bench
@@ -59,6 +65,8 @@ ninfer_add_op_bench(ninfer_prepare_masked_block_bench
   SOURCES ops/prepare_masked_block_bench.cu)
 ninfer_add_op_bench(ninfer_sampling_select_bench SOURCES ops/sampling_select_bench.cu)
 ninfer_add_op_bench(ninfer_sparse_moe_bench SOURCES ops/sparse_moe_bench.cu)
+ninfer_add_op_bench(ninfer_block_scaled_experts_chain SOURCES ops/block_scaled_experts_chain.cu)
+target_link_libraries(ninfer_block_scaled_experts_chain PRIVATE CUDA::cuda_driver)
 ninfer_add_op_bench(ninfer_linear_pair_bench SOURCES ops/linear_pair_bench.cu)
 ninfer_add_op_bench(ninfer_mtp_pack_bench SOURCES ops/mtp_pack_bench.cu)
 ninfer_add_op_bench(ninfer_proposal_remap_bench SOURCES ops/proposal_remap_bench.cu)
@@ -104,3 +112,22 @@ target_link_libraries(ninfer_qwen3_6_35b_a3b_dflash_round_bench PRIVATE
 endif()
 
 ninfer_add_op_bench(ninfer_q4_linear_swiglu_variants_bench SOURCES ops/q4_linear_swiglu_variants_bench.cu)
+
+if(NINFER_BUILD_INKLING2_MINI)
+  add_executable(ninfer_inkling2_decode_bench targets/inkling2_mini/decode_bench.cpp)
+  target_include_directories(ninfer_inkling2_decode_bench PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  target_compile_definitions(ninfer_inkling2_decode_bench PRIVATE
+    NINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+  target_link_libraries(ninfer_inkling2_decode_bench PRIVATE ninfer_engine)
+endif()
+if(NINFER_BUILD_QWEN3_8_27B OR NINFER_BUILD_INKLING2_MINI)
+  add_executable(ninfer_vision_capacity vision_capacity.cpp)
+  target_compile_definitions(ninfer_vision_capacity PRIVATE
+    VISION_TEST_QWEN=$<BOOL:${NINFER_BUILD_QWEN3_8_27B}>
+    VISION_TEST_INKLING=$<BOOL:${NINFER_BUILD_INKLING2_MINI}>)
+  target_include_directories(ninfer_vision_capacity PRIVATE
+    ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+  target_link_libraries(ninfer_vision_capacity PRIVATE ninfer_engine ninfer_core)
+endif()

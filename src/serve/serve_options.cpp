@@ -1,3 +1,4 @@
+#include "product/vision_options.h"
 #include "serve/serve_options.h"
 #include "product/prefix_checkpoint_options.h"
 #include "product/speculative_options.h"
@@ -176,11 +177,13 @@ std::string serve_usage_text(const char* argv0) {
            "[--max-request-mib N] [--request-log-jsonl FILE] [--slot-save-path DIR] "
            "[--web-dir DIR] [--auto-save-evicted] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
-           "[--kv-dtype bf16|int8|rk8v4|rk4v4|rk2v4-e8] [--spec mtp|dflash --draft-tokens "
+           "[--kv-dtype bf16|int8|rk8v4|rk4v4|rk2v4-e8] [--spec mtp|dflash|dspark --draft-tokens "
            "N] "
            "[--default-max-tokens N] "
            "[--lora-dir DIR] [--lora-slots N] [--lora-rank N] [--systemone-default NAME] "
-           "[--vision] [--vision-max-tokens N] [--no-cuda-graph] [--no-prefix-reuse] "
+           "[--systemone-truncate-states] "
+           "[--vision off|on|dynamic] [--vision-max-tokens N] [--no-cuda-graph] "
+           "[--no-prefix-reuse] "
            "[--prefix-checkpoint-policy stable-turn|rolling-tool] "
            "[--continuation-cache off|l1|l1-l2|l1-l2-l3] "
            "[--continuation-cache-policy adaptive] [--continuation-cache-dir DIR] "
@@ -223,15 +226,25 @@ std::string serve_usage_text(const char* argv0) {
            "       Responses state is process-local and bounded to 1024 records / 256 MiB by "
            "default\n"
            "       --log-stats-interval-ms defaults to 5000; 0 disables periodic throughput logs\n"
-           "       --vision enables media and loads the fixed Vision GPU allocations\n"
+           "       --vision on keeps Vision resident; dynamic borrows KV capacity for media; off\n"
+           "         omits Vision. Without --vision the Engine selects off with DFlash, on\n"
+           "         Qwen3.6-35B-A3B, or for an artifact without Vision weights; otherwise\n"
+           "         dynamic when its lease fits the KV pool, else on\n"
            "       --vision-max-tokens sets the Vision scratchpad token capacity (default 8192)\n"
+           "       --draft-tokens accepts 1..5 for MTP, 1..7 for DFlash on Qwen3.8-27B, 1..15 for\n"
+           "         DFlash on Qwen3.6-35B-A3B, and 1..7 for DSpark\n"
            "       --lora-dir discovers every .ninfer adapter in DIR; each is served as model\n"
            "         id <model>-<name>, where name strips .ninfer and a trailing .lora from the\n"
            "         filename. --lora-slots sets how many stay device-resident\n"
-           "         (default 2); the engine swaps the rest in on demand. A decision adapter is\n"
-           "         named by its filename on POST /v1/decisions (OpenAI, text only) and\n"
-           "         POST /typesafe/v1/systemone (TypeSafe). Models are listed at\n"
-           "         GET /v1/models and GET /typesafe/v1/models in each protocol's format\n"
+           "         (default 2); the engine swaps the rest in on demand. Every .ninfer file\n"
+           "         in DIR must be an adapter converted for the loaded model, or startup\n"
+           "         fails.\n"
+           "         A decision adapter is named by its filename on POST /v1/decisions\n"
+           "         (OpenAI; images unless Vision is off) and POST /typesafe/v1/systemone\n"
+           "         (TypeSafe, text only). Models are listed at GET /v1/models and\n"
+           "         GET /typesafe/v1/models in each protocol's format\n"
+           "       --systemone-truncate-states reads only the first 65,536 state tokens on "
+           "TypeSafe requests\n"
            "       --systemone-default binds the System One SDK default model jev-latest to a\n"
            "         decision adapter; without it jev-latest answers with the only one\n"
            "       --kv-capacity auto leaves " +
@@ -260,6 +273,9 @@ std::string serve_usage_text(const char* argv0) {
 
 ServeOptions parse_serve_options(int argc, char** argv) {
     ServeOptions options;
+    if (const char* value = std::getenv("KEV_TRUNCATE_STATES")) {
+        options.systemone_truncate_states = std::string_view(value) == "1";
+    }
     options.startup_argv.reserve(static_cast<std::size_t>(argc));
     bool redact_next = false;
     for (int i = 0; i < argc; ++i) {
@@ -387,19 +403,20 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 parse_nonnegative_int(require_value("--default-max-tokens"), "default-max-tokens");
             default_max_tokens_explicit = true;
         } else if (arg == "--vision") {
-            options.enable_vision = true;
+            options.vision_mode = ninfer::product::parse_vision_mode(require_value("--vision"));
         } else if (arg == "--vision-max-tokens" || arg == "--vision-limit") {
             const int val = parse_nonnegative_int(require_value(arg.c_str()), "vision-max-tokens");
             if (val <= 0) {
                 throw std::invalid_argument(std::string(arg) + " must be positive");
             }
             options.vision_max_tokens = static_cast<std::uint32_t>(val);
-            options.enable_vision     = true;
         } else if (arg == "--lora-dir") {
             options.lora.directory = std::filesystem::path(require_value("--lora-dir"));
             if (options.lora.directory.empty()) {
                 throw std::invalid_argument("--lora-dir must name a directory");
             }
+        } else if (arg == "--systemone-truncate-states") {
+            options.systemone_truncate_states = true;
         } else if (arg == "--systemone-default") {
             options.systemone_default = require_value("--systemone-default");
             if (options.systemone_default.empty()) {
@@ -550,8 +567,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");
     }
     product::validate_speculative_cli_options(options.speculative);
-    if (options.speculative.backend == SpeculativeBackend::DFlash && options.enable_vision) {
-        throw std::invalid_argument("--spec dflash cannot be combined with --vision");
+    if (options.speculative.backend == SpeculativeBackend::DFlash &&
+        (options.vision_mode == VisionMode::On || options.vision_mode == VisionMode::Dynamic)) {
+        throw std::invalid_argument(
+            "--spec dflash cannot be combined with --vision on or --vision dynamic");
     }
     if (default_max_tokens_explicit) {
         if (options.default_max_tokens <= 0) {

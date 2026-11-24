@@ -53,8 +53,10 @@ inline constexpr DumpStyle kFastApi{
 // "output_tokens"}, "latency_ms"} with latency_ms = round(latency_ms, 1), rendered as FastAPI does.
 [[nodiscard]] std::string response_body(std::string_view model,
                                         const nlohmann::ordered_json& answers,
-                                        std::uint32_t input_tokens, std::uint32_t output_tokens,
-                                        double latency_ms);
+                                        const DecisionSummary& summary, std::uint32_t output_tokens,
+                                        double latency_ms, bool truncate_states);
+
+[[nodiscard]] std::string state_overflow_detail(const DecisionStateTooLong& error);
 
 // A failed request's body {"detail": detail}, rendered as FastAPI renders an HTTPException.
 [[nodiscard]] std::string error_body(const nlohmann::ordered_json& detail);

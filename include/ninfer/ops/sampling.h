@@ -17,6 +17,8 @@ enum SamplePurpose : std::int32_t {
     kSamplePurposeSpeculativeAccept     = 2,
     kSamplePurposeSpeculativeCorrection = 3,
     kSamplePurposeSpeculativeBonus      = 4,
+    // A drafter's own proposal draw (DSpark), at the proposed token's logical position.
+    kSamplePurposeSpeculativeDraft = 5,
 };
 
 // Device-resident sampling parameters. token_counts is an optional device I32
@@ -41,9 +43,10 @@ struct SamplingConfig {
                                                             std::int32_t max_lanes);
 
 /**
- * Produces one token id per independent request row. `logits` is contiguous BF16
- * [physical_rows,B], `out` and `logical_positions` are contiguous I32 [B], and only vocabulary
- * rows v in [0,token_domain) participate. `configs` is a device-resident contiguous
+ * Produces one token id per independent request row. `logits` is contiguous BF16 or FP32
+ * [physical_rows,B] (float(.) below is the exact FP32 value of the stored element), `out` and
+ * `logical_positions` are contiguous I32 [B], and only vocabulary rows v in [0,token_domain)
+ * participate; rows [token_domain,physical_rows) are padding and are never read. `configs` is a device-resident contiguous
  * SamplingConfig[B] array. Greedy and stochastic rows may coexist in one invocation.
  *
  * For row b with configs[b].temperature<=0:

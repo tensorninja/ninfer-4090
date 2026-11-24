@@ -120,7 +120,7 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
     if (speculative_backend == SpeculativeBackend::Mtp) {
         base->backend_kv_page_entitlement = pages_for_tokens(mtp_extent(reserved_context_tokens));
         base->backend_kv_page_ceiling     = pages_for_tokens(mtp_extent(ceiling_context_tokens));
-    } else if (speculative_backend == SpeculativeBackend::DFlash) {
+    } else if (speculative_backend == SpeculativeBackend::DFlash && kDFlashFullContext) {
         base->backend_kv_page_entitlement = pages_for_tokens(reserved_context_tokens);
         base->backend_kv_page_ceiling     = pages_for_tokens(ceiling_context_tokens);
     }
@@ -149,7 +149,8 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
             if (end > base->summary.prompt_tokens) {
                 throw std::invalid_argument("vision item consumer span exceeds prompt");
             }
-            if (schedule::VisionContext::workspace_bytes(item) > work.capacity()) {
+            if (schedule::VisionContext::workspace_bytes(item) >
+                (encoder_work ? encoder_work->capacity() : work.capacity())) {
                 throw std::invalid_argument("vision item exceeds the Program workspace envelope");
             }
             previous_end = end;
@@ -316,12 +317,21 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
 
     if (plan->reuse == ReusePath::RestoreTurnCheckpoint &&
         speculative_backend == SpeculativeBackend::DFlash &&
-        (!dflash || !sequence.kv || !sequence.kv->backend ||
+        (!dflash || !sequence.kv || (kDFlashFullContext && !sequence.kv->backend) ||
          sequence.dflash_context_frontier < plan->reuse_base)) {
         plan->reuse      = ReusePath::FullReset;
         plan->reuse_base = 0;
     }
 
+    if (sequence.kv && sequence.kv->text.tail_page_count() && base.vision_control &&
+        std::any_of(base.vision_control->items.begin(), base.vision_control->items.end(),
+                    [&](const auto& item) {
+                        return static_cast<std::uint32_t>(item.scatter_indices.back()) >=
+                               plan->reuse_base;
+                    })) {
+        plan->reuse      = ReusePath::FullReset;
+        plan->reuse_base = 0;
+    }
     const std::optional<std::uint32_t> desired = base.turn_rewrite_boundary;
     const bool can_keep                        = desired && plan->reuse != ReusePath::FullReset &&
                           sequence.turn_checkpoint.valid &&
@@ -404,7 +414,7 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
         }
         if (!vision.uses.empty()) {
             plan->summary.transient_alignment = 256;
-            plan->summary.transient_bytes     = base.vision_transient_bytes;
+            plan->summary.transient_bytes     = encoder_work ? 0 : base.vision_transient_bytes;
             plan->vision                      = std::move(vision);
         }
     }
@@ -419,6 +429,9 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
         (plan->user_turn_capture_frontier ? 1ULL : 0ULL) + capture_splits;
     plan->summary.service_work_quanta =
         projected_service_work(plan->summary, plan->reuse_base, prefill_chunk, prefill_splits);
+    plan->summary.kv_tail_pages = plan->vision.has_value() ? tail.tail_pages() : 0;
+    plan->summary.admission.main_kv_pages =
+        plan->text_kv_page_entitlement + plan->summary.kv_tail_pages;
     return RequestPlan(std::move(plan));
 }
 

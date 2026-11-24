@@ -105,3 +105,9 @@ export function energyPerMillionTokens(joulesPerTok: number | null): string {
   if (wh > 0) return `${wh.toFixed(1)} Wh`
   return '0 Wh'
 }
+
+/**
+ * Shown only when the server opted into truncation and actually cut this state.
+ */
+export const stateCutNote = (limit: number | undefined) =>
+  limit ? ` (cut to ${limit.toLocaleString('en-US')})` : ' (cut to the state limit)'

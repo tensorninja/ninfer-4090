@@ -3,7 +3,7 @@ import { DECISION_PHASES as PHASES, DecisionWaterfall } from '../components/deci
 import { Term, Tooltip } from '../components/tooltip'
 import { Empty, Panel, Pill, Stat } from '../components/ui'
 import { decisionLatency, SOURCE_COLOR, type DecisionSummary, type PoolEntry } from '../lib/derive'
-import { clock, count, percent, rate, seconds } from '../lib/format'
+import { clock, count, percent, rate, seconds, stateCutNote } from '../lib/format'
 import type {
   DecisionDoneRecord,
   DecisionErrorRecord,
@@ -12,7 +12,7 @@ import type {
 } from '../lib/records'
 
 /** Everything the record knows about one decision, shown on its timestamp. */
-function detail(record: DecisionDoneRecord): string {
+function detail(record: DecisionDoneRecord, stateLimit: number | undefined): string {
   const request = record.request
   const result = record.result
   const timings = record.timings_seconds
@@ -26,7 +26,7 @@ function detail(record: DecisionDoneRecord): string {
       request.longest_branch,
     )} tokens`,
     `state ${count(request.state_tokens)} tokens${
-      request.state_truncated ? ' (cut to 65,536)' : ''
+      request.state_truncated ? stateCutNote(stateLimit) : ''
     }: ${count(result.reused_state_tokens)} reused from ${result.state_source}, ${count(
       result.computed_state_tokens,
     )} prefilled`,
@@ -175,7 +175,7 @@ export function SystemOnePanel({
                 : `${rate(summary.branchTokensPerSecond)} tok/s`}{' '}
               over {count(summary.branchPasses)} passes
               {summary.truncatedStates > 0
-                ? ` · ${summary.truncatedStates} state(s) cut to 65,536 tokens`
+                ? ` · ${summary.truncatedStates} state(s)${stateCutNote(surface?.max_state_tokens)}`
                 : ''}
               .
             </p>
@@ -215,7 +215,11 @@ export function SystemOnePanel({
                     <td>
                       <Tooltip
                         title={clock(record.timestamp_unix_ms)}
-                        body={<span className="tipwrap">{detail(record)}</span>}
+                        body={
+                          <span className="tipwrap">
+                            {detail(record, surface?.max_state_tokens)}
+                          </span>
+                        }
                         className="tip--term"
                       >
                         {clock(record.timestamp_unix_ms)}

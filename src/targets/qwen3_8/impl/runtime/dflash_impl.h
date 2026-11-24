@@ -5,6 +5,8 @@
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/bidirectional_gqa_attention.h"
+#include "ninfer/ops/block_dynamic_conv.h"
+#include "ninfer/ops/candidate_path.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/kv_cache_append_prefix.h"
 #include "ninfer/ops/linear.h"
@@ -154,8 +156,15 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                 layer_roots.value.view({Config::head_dim, Config::kv_heads, layer_columns});
             Tensor key_flat   = key_raw.view({Config::kv_size, layer_columns});
             Tensor value_flat = value.view({Config::kv_size, layer_columns});
-            ops::linear_pair(layer_context, weight.context_key, weight.context_value, key_flat,
-                             value_flat, state.execution.device.stream);
+            if constexpr (Config::fused_projections) {
+                ops::linear_pair(layer_context, weight.context_key, weight.context_value, key_flat,
+                                 value_flat, state.execution.device.stream);
+            } else {
+                ops::linear(layer_context, weight.context_key, key_flat,
+                            state.execution.device.stream);
+                ops::linear(layer_context, weight.context_value, value_flat,
+                            state.execution.device.stream);
+            }
             Tensor key = layer_roots.key.view({Config::head_dim, Config::kv_heads, layer_columns});
             ops::rmsnorm(key_raw, weight.key_norm, Config::rms_epsilon, false, key,
                          state.execution.device.stream);
@@ -170,10 +179,12 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                     key_batch, value_batch, position_batch, local_counts, lanes, local_envelope,
                     dflash_state(state).local_layer(static_cast<std::uint32_t>(layer)),
                     state.execution.device.stream);
-            } else {
+            } else if constexpr (kDFlashFullContext) {
                 ops::kv_cache_append_prefix(
                     key_batch, value_batch, position_batch, commit_counts, table_rows, envelope,
                     dflash_state(state).full_batch_layer(0), state.execution.device.stream);
+            } else {
+                throw std::logic_error("DFlash drafter has no full-context layer");
             }
         }
     }
@@ -204,6 +215,30 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_8::DFlashDecodeState& f
         ops::embedding(ids.view({columns}), state.execution.model.token_embedding, residual,
                        state.execution.device.stream);
 
+        cudaStream_t stream = state.execution.device.stream;
+        // A block-convolution drafter wraps each sublayer in the two halves of one grouped
+        // dynamic convolution whose coefficients are projected from the sublayer's normalized
+        // input: the pre half convolves that input, the post half convolves the sublayer output
+        // and accumulates it into the residual (docs/maintainer/qwen3.8-27b-model.md).
+        const auto pre_convolve = [&](const Tensor& normalized,
+                                      const qwen3_8::DFlashConvolutionWeights& convolution,
+                                      workspace_recipe::DFlashConvolutionRoots& roots) {
+            ops::linear(normalized, convolution.projection, roots.coefficients, stream);
+            const Tensor coefficients =
+                roots.coefficients.slice(0, 0, Config::convolution_rows / 2);
+            const Tensor base = convolution.base.slice(2, 0, 1).view({Config::hidden, 2});
+            ops::block_dynamic_conv(normalized, coefficients, base, width, false, roots.convolved,
+                                    stream);
+        };
+        const auto post_convolve = [&](const qwen3_8::DFlashConvolutionWeights& convolution,
+                                       const workspace_recipe::DFlashConvolutionRoots& roots) {
+            const Tensor coefficients = roots.coefficients.slice(0, Config::convolution_rows / 2,
+                                                                 Config::convolution_rows / 2);
+            const Tensor base         = convolution.base.slice(2, 1, 1).view({Config::hidden, 2});
+            ops::block_dynamic_conv(roots.output, coefficients, base, width, true, residual,
+                                    stream);
+        };
+
         for (int layer = 0; layer < Config::layers; ++layer) {
             const auto& weight =
                 state.execution.model.dflash->layers.at(static_cast<std::size_t>(layer));
@@ -220,8 +255,19 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_8::DFlashDecodeState& f
                 Tensor query_flat = query_raw.view({Config::query_size, columns});
                 Tensor key_flat   = key_raw.view({Config::kv_size, columns});
                 Tensor value_flat = value.view({Config::kv_size, columns});
-                ops::attn_input_proj(roots.hidden, weight.query_key_value, query_flat, key_flat,
-                                     value_flat, state.execution.device.stream);
+                if constexpr (Config::block_convolution) {
+                    pre_convolve(roots.hidden, weight.attention_convolution, roots.convolution);
+                }
+                const Tensor& projection_input =
+                    Config::block_convolution ? roots.convolution.convolved : roots.hidden;
+                if constexpr (Config::fused_projections) {
+                    ops::attn_input_proj(projection_input, weight.query_key_value, query_flat,
+                                         key_flat, value_flat, stream);
+                } else {
+                    ops::linear(projection_input, weight.query, query_flat, stream);
+                    ops::linear(projection_input, weight.key, key_flat, stream);
+                    ops::linear(projection_input, weight.value, value_flat, stream);
+                }
                 Tensor query = roots.query.view({Config::head_dim, Config::query_heads, columns});
                 Tensor key   = roots.key.view({Config::head_dim, Config::kv_heads, columns});
                 ops::rmsnorm(query_raw, weight.query_norm, Config::rms_epsilon, false, query,
@@ -244,31 +290,51 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_8::DFlashDecodeState& f
                              dflash_state(state).local_layer(static_cast<std::uint32_t>(layer)),
                              envelopes.local, state.execution.work, attention_batch,
                              state.execution.device.stream);
-                } else {
+                } else if constexpr (kDFlashFullContext) {
                     ops::bidirectional_gqa_attention(
                         query_batch, key_batch, value_batch, frontiers, valid_columns, full_rows,
                         Config::attention_scale, dflash_state(state).full_batch_layer(0),
                         envelopes.full, state.execution.work, attention_batch,
                         state.execution.device.stream);
+                } else {
+                    throw std::logic_error("DFlash drafter has no full-context layer");
                 }
-                ops::linear_add(roots.attention.view({Config::query_size, columns}),
-                                weight.attention_output, residual, state.execution.work,
-                                state.execution.device.stream);
+                const Tensor attention_flat = roots.attention.view({Config::query_size, columns});
+                if constexpr (Config::block_convolution) {
+                    ops::linear(attention_flat, weight.attention_output, roots.convolution.output,
+                                stream);
+                    post_convolve(weight.attention_convolution, roots.convolution);
+                } else {
+                    ops::linear_add(attention_flat, weight.attention_output, residual,
+                                    state.execution.work, stream);
+                }
             }
             {
                 auto mlp_scope = state.execution.work.scope();
                 auto roots = workspace_recipe::dflash_mlp<Config>(state.execution.work, columns);
                 ops::rmsnorm(residual, weight.post_attention_norm, Config::rms_epsilon, false,
                              roots.hidden, state.execution.device.stream);
-                ops::linear_swiglu(roots.hidden, weight.gate_up, roots.intermediate,
-                                   state.execution.work, state.execution.device.stream);
-                ops::linear_add(roots.intermediate, weight.down, residual, state.execution.work,
-                                state.execution.device.stream);
+                if constexpr (Config::block_convolution) {
+                    pre_convolve(roots.hidden, weight.mlp_convolution, roots.convolution);
+                    ops::linear_swiglu(roots.convolution.convolved, weight.gate_up,
+                                       roots.intermediate, state.execution.work, stream);
+                    ops::linear(roots.intermediate, weight.down, roots.convolution.output, stream);
+                    post_convolve(weight.mlp_convolution, roots.convolution);
+                } else {
+                    ops::linear_swiglu(roots.hidden, weight.gate_up, roots.intermediate,
+                                       state.execution.work, stream);
+                    ops::linear_add(roots.intermediate, weight.down, residual, state.execution.work,
+                                    stream);
+                }
             }
         }
 
-        Tensor packed = state.execution.work.alloc(
-            DType::BF16, {Config::hidden, static_cast<std::int32_t>(k) * batch_size});
+        const std::int32_t proposals = static_cast<std::int32_t>(k) * batch_size;
+        const bool optimized_head    = state.execution.proposal_head != ProposalHead::Full;
+        auto readout                 = workspace_recipe::dflash_readout<Config>(
+            state.execution.work, proposals,
+            optimized_head ? V::draft_head_rows : TextConfig::output_rows);
+        Tensor packed                   = readout.packed;
         const std::size_t element_bytes = dtype_size(DType::BF16);
         const std::size_t row_bytes =
             static_cast<std::size_t>(Config::hidden) * static_cast<std::size_t>(k) * element_bytes;
@@ -279,30 +345,46 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_8::DFlashDecodeState& f
         CUDA_CHECK(cudaMemcpy2DAsync(packed.data, row_bytes, source, source_pitch, row_bytes,
                                      static_cast<std::size_t>(batch_size), cudaMemcpyDeviceToDevice,
                                      state.execution.device.stream));
-        Tensor proposal_hidden = state.execution.work.alloc(
-            DType::BF16, {Config::hidden, static_cast<std::int32_t>(k) * batch_size});
+        Tensor proposal_hidden = readout.hidden;
         ops::rmsnorm(packed, state.execution.model.dflash->final_norm, Config::rms_epsilon, false,
                      proposal_hidden, state.execution.device.stream);
-        Tensor flat_drafts = drafts.view({static_cast<std::int32_t>(k) * batch_size});
-        if (state.execution.proposal_head == ProposalHead::Full) {
-            Tensor logits = state.execution.work.alloc(
-                DType::BF16, {TextConfig::output_rows, static_cast<std::int32_t>(k) * batch_size});
-            ops::linear(proposal_hidden, state.execution.model.output_head, logits,
-                        state.execution.device.stream);
-            ops::argmax(logits, flat_drafts, TextConfig::token_domain,
-                        state.execution.device.stream);
-        } else {
-            if (!state.execution.model.optimized_proposal.has_value()) {
-                throw std::logic_error("optimized DFlash proposal head is unavailable");
+        Tensor flat_drafts = drafts.view({proposals});
+        if (optimized_head && !state.execution.model.optimized_proposal.has_value()) {
+            throw std::logic_error("optimized DFlash proposal head is unavailable");
+        }
+        const Weight& head = optimized_head ? state.execution.model.optimized_proposal->head
+                                            : state.execution.model.output_head;
+        const std::int32_t head_domain =
+            optimized_head ? V::draft_head_rows : TextConfig::token_domain;
+        ops::linear(proposal_hidden, head, readout.logits, stream);
+        if constexpr (Config::candidate_selector) {
+            // The selector reads the head's top-16 candidates per position and walks one greedy
+            // path from the anchor through the bilinear predecessor/successor codebooks. With the
+            // optimized head the candidates are head rows, remapped to token ids before the walk.
+            ops::top_k_logits(readout.logits, head_domain, readout.candidate_values,
+                              readout.candidate_ids, state.execution.work, stream);
+            if (optimized_head) {
+                Tensor ids_flat = readout.candidate_ids.view({Config::selector_top_k * proposals});
+                ops::proposal_remap_token_ids(
+                    ids_flat,
+                    static_cast<const std::int32_t*>(
+                        state.execution.model.optimized_proposal->token_ids.data),
+                    V::draft_head_rows, stream);
             }
-            const auto& proposal = *state.execution.model.optimized_proposal;
-            Tensor logits        = state.execution.work.alloc(
-                DType::BF16, {V::draft_head_rows, static_cast<std::int32_t>(k) * batch_size});
-            ops::linear(proposal_hidden, proposal.head, logits, state.execution.device.stream);
-            ops::argmax(logits, flat_drafts, V::draft_head_rows, state.execution.device.stream);
-            ops::proposal_remap_token_ids(flat_drafts,
-                                          static_cast<const std::int32_t*>(proposal.token_ids.data),
-                                          V::draft_head_rows, state.execution.device.stream);
+            const auto& selector = state.execution.model.dflash->selector;
+            ops::candidate_path_select(proposal_hidden, selector.projection,
+                                       readout.candidate_values, readout.candidate_ids, anchors,
+                                       selector.predecessor, selector.successor, drafts,
+                                       state.execution.work, stream);
+        } else {
+            ops::argmax(readout.logits, flat_drafts, head_domain, stream);
+            if (optimized_head) {
+                ops::proposal_remap_token_ids(
+                    flat_drafts,
+                    static_cast<const std::int32_t*>(
+                        state.execution.model.optimized_proposal->token_ids.data),
+                    V::draft_head_rows, stream);
+            }
         }
         state.execution.work.reset();
     }

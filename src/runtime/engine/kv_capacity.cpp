@@ -23,7 +23,8 @@ std::size_t checked_mul(std::size_t a, std::size_t b, const char* label) {
 void validate_curve(const SequenceCapacityCurve& curve) {
     if (curve.main_page_tokens == 0 || curve.minimum_main_page_groups == 0 ||
         curve.minimum_main_page_groups > curve.maximum_main_page_groups ||
-        curve.minimum_device_reservation_bytes == 0) {
+        curve.minimum_device_reservation_bytes == 0 ||
+        curve.minimum_padding_bytes >= curve.allocation_granularity) {
         throw std::invalid_argument("sequence capacity curve is invalid");
     }
     if (curve.minimum_main_page_groups < curve.maximum_main_page_groups &&
@@ -55,9 +56,12 @@ std::size_t SequenceCapacityCurve::reservation_bytes(std::uint32_t main_page_gro
     }
     const std::size_t additional =
         static_cast<std::size_t>(main_page_groups - minimum_main_page_groups);
+    const auto growth = checked_mul(additional, bytes_per_additional_main_page_group,
+                                    "sequence capacity increment overflows size_t");
+    if (growth <= minimum_padding_bytes) { return minimum_device_reservation_bytes; }
+    const auto granules = 1 + (growth - minimum_padding_bytes - 1) / allocation_granularity;
     return checked_add(minimum_device_reservation_bytes,
-                       checked_mul(additional, bytes_per_additional_main_page_group,
-                                   "sequence capacity increment overflows size_t"),
+                       checked_mul(granules, allocation_granularity, "KV granule overflow"),
                        "sequence capacity reservation overflows size_t");
 }
 
@@ -105,13 +109,15 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
                 std::to_string(available_runtime_bytes) + " bytes are available after weights");
         }
         if (curve.minimum_main_page_groups < curve.maximum_main_page_groups) {
-            const std::size_t additional =
-                (capacity_budget - curve.minimum_device_reservation_bytes) /
-                curve.bytes_per_additional_main_page_group;
-            const std::uint64_t candidate =
-                static_cast<std::uint64_t>(curve.minimum_main_page_groups) + additional;
-            pages = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(candidate, curve.maximum_main_page_groups));
+            auto hi = curve.maximum_main_page_groups;
+            while (pages < hi) {
+                const auto mid = pages + (hi - pages) / 2 + (hi - pages) % 2;
+                if (curve.reservation_bytes(mid) <= capacity_budget) {
+                    pages = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
         }
         break;
     default:

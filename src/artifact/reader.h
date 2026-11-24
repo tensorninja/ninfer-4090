@@ -30,12 +30,16 @@ enum class NumericFormat {
     Q6G64_F16S,
     W8G32_F16S,
     NVFP4,
+    E2M1,
+    E4M3FN,
+    UE8M0,
 };
 
 enum class StorageLayout {
     ContiguousLeV1,
     RowSplitK128V1,
     BlockScaleK16M128x4V1,
+    ExpertPlaneRowMajorV1,
 };
 
 enum class ResourceEncoding {

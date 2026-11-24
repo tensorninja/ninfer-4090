@@ -95,6 +95,9 @@ void validate_draft_ids(const artifact::Binder& binder, artifact::ObjectHandle h
 } // namespace
 
 ArtifactLoadPlan bind_artifact(artifact::Binder& binder, qwen3_8::StartupFeatures features) {
+    if (features.dynamic_vision) {
+        throw artifact::ArtifactError("dynamic Vision is not supported by the 35B-A3B package");
+    }
     ArtifactLoadPlan load_plan;
     BindingPlan& out    = load_plan.bindings;
     out.frontend        = qwen3_8::bind_frontend_resources(binder);

@@ -17,9 +17,11 @@ struct SwaPlan {
     std::int32_t warps;
     std::int32_t split_capacity;
     std::int32_t max_context;
+    std::int32_t window;
 };
 
-[[nodiscard]] SwaPlan swa_resolve_plan(std::int32_t tokens, SwaContextExecutionEnvelope envelope);
+[[nodiscard]] SwaPlan swa_resolve_plan(std::int32_t tokens, SwaContextExecutionEnvelope envelope,
+                                       std::int32_t window);
 [[nodiscard]] const char* swa_route_name(SwaRoute route);
 
 void swa_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,

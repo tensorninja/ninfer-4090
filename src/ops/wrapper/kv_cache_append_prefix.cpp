@@ -69,23 +69,23 @@ detail::KVCacheAppendPrefixPlan validate_inputs(const Tensor& k, const Tensor& v
 }
 
 void validate_paged_cache(const PagedKVBatchLayerView& cache,
-                          KVCacheAppendPrefixExecutionEnvelope envelope) {
+                          KVCacheAppendPrefixExecutionEnvelope envelope, PagedKVPlaneOrder order) {
+    int page_dim = order == PagedKVPlaneOrder::PageMajor ? 3 : 2, head_dim = 5 - page_dim;
     if (cache.dtype != DType::BF16 || cache.quant_group != 0 || cache.num_kv_heads != kKVHeads ||
-        cache.head_dim != kHeadDim || cache.k_pages.ne[2] <= 0 ||
-        cache.k_pages.ne[2] != cache.v_pages.ne[2] || cache.block_tables.ne[0] <= 0 ||
+        cache.head_dim != kHeadDim || cache.k_pages.ne[page_dim] <= 0 || cache.packed_k ||
+        cache.packed_v || cache.rotate_k || cache.rotate_v || cache.e8_root ||
+        cache.k_pages.ne[page_dim] != cache.v_pages.ne[page_dim] || cache.block_tables.ne[0] <= 0 ||
         envelope.max_count >
             static_cast<std::uint32_t>(cache.block_tables.ne[0]) * kPagedKVPageSize) {
         throw std::invalid_argument("kv_cache_append_prefix: invalid paged cache");
     }
-    const std::int32_t physical_pages = cache.k_pages.ne[2];
     if (cache.k_pages.dtype != DType::BF16 || cache.v_pages.dtype != DType::BF16 ||
         cache.k_pages.ne[0] != kHeadDim || cache.k_pages.ne[1] != kPagedKVPageSize ||
-        cache.k_pages.ne[3] != kKVHeads || cache.v_pages.ne[0] != kHeadDim ||
-        cache.v_pages.ne[1] != kPagedKVPageSize || cache.v_pages.ne[2] != physical_pages ||
-        cache.v_pages.ne[3] != kKVHeads || cache.k_scale_pages.data != nullptr ||
-        cache.v_scale_pages.data != nullptr || cache.block_tables.dtype != DType::I32 ||
-        cache.block_tables.ne[1] <= 0 || cache.block_tables.ne[2] != 1 ||
-        cache.block_tables.ne[3] != 1) {
+        cache.k_pages.ne[head_dim] != kKVHeads || cache.v_pages.ne[0] != kHeadDim ||
+        cache.v_pages.ne[1] != kPagedKVPageSize || cache.v_pages.ne[head_dim] != kKVHeads ||
+        cache.k_scale_pages.data != nullptr || cache.v_scale_pages.data != nullptr ||
+        cache.block_tables.dtype != DType::I32 || cache.block_tables.ne[1] <= 0 ||
+        cache.block_tables.ne[2] != 1 || cache.block_tables.ne[3] != 1) {
         throw std::invalid_argument("kv_cache_append_prefix: invalid paged cache tensors");
     }
     require_vector_aligned(cache.k_pages, "cache k pages");
@@ -95,7 +95,8 @@ void validate_paged_cache(const PagedKVBatchLayerView& cache,
 
 void validate_cyclic_cache(const CyclicKVCacheLayerView& cache,
                            KVCacheAppendPrefixExecutionEnvelope envelope) {
-    if (cache.num_kv_heads != kKVHeads || cache.head_dim != kHeadDim || cache.capacity != kWindow ||
+    if (cache.num_kv_heads != kKVHeads || cache.head_dim != kHeadDim ||
+        (cache.capacity != kWindow && cache.capacity != 2048 && cache.capacity != 1032) ||
         cache.padded_capacity < cache.capacity ||
         cache.padded_capacity >
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
@@ -119,10 +120,12 @@ void validate_cyclic_cache(const CyclicKVCacheLayerView& cache,
 void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& positions,
                             const Tensor& counts, const Tensor& table_rows,
                             KVCacheAppendPrefixExecutionEnvelope envelope,
-                            PagedKVBatchLayerView cache, cudaStream_t stream) {
+                            PagedKVBatchLayerView cache, cudaStream_t stream,
+                            PagedKVPlaneOrder order) {
     const auto plan = validate_inputs(k, v, positions, counts, table_rows, envelope);
-    validate_paged_cache(cache, envelope);
-    detail::kv_cache_append_prefix_launch(k, v, positions, counts, table_rows, cache, plan, stream);
+    validate_paged_cache(cache, envelope, order);
+    detail::kv_cache_append_prefix_launch(k, v, positions, counts, table_rows, cache, plan, stream,
+                                          order);
 }
 
 void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& positions,

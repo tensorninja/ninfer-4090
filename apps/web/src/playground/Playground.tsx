@@ -8,11 +8,10 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } f
 import { Tooltip } from '../components/tooltip'
 import { cx, Pill } from '../components/ui'
 import { count } from '../lib/format'
-import { GLOSSARY } from '../lib/glossary'
 import { copyText } from './clipboard'
 import { MOD, smoothScroll, type CodeEditorHandle } from './CodeEditor'
-import type { EngineView } from './engine'
-import { cardFor, modelOptions, rotatedCodec, type ModelCard } from './models'
+import type { DecisionTarget, EngineView } from './engine'
+import { cardFor, codecCaution, modelOptions, type ModelCard } from './models'
 import { Popover, usePopover } from './Popover'
 import { QuestionsEditor } from './QuestionsEditor'
 import { plural, quote } from './request'
@@ -67,8 +66,20 @@ function CardTip({ card }: { card: ModelCard }) {
     ['max context', card.max_context ? `${count(card.max_context)} tokens` : ''],
     ['max state', card.max_state_tokens ? `${count(card.max_state_tokens)} tokens` : ''],
     [
+      'overlong states',
+      card.truncate_states === undefined
+        ? ''
+        : card.truncate_states
+          ? 'truncated'
+          : 'rejected (HTTP 422)',
+    ],
+    [
       'vision',
-      card.vision === undefined ? '' : card.vision ? 'enabled' : 'disabled (--vision required)',
+      card.vision === undefined
+        ? ''
+        : card.vision
+          ? 'enabled'
+          : 'disabled (use --vision on or --vision dynamic)',
     ],
     ['prefix reuse', card.prefix_reuse === undefined ? '' : card.prefix_reuse ? 'on' : 'off'],
   ]
@@ -97,7 +108,15 @@ function CardTip({ card }: { card: ModelCard }) {
   )
 }
 
-function ModelPicker({ s, store }: { s: PlaygroundSnapshot; store: PlaygroundStore }) {
+function ModelPicker({
+  s,
+  store,
+  target,
+}: {
+  s: PlaygroundSnapshot
+  store: PlaygroundStore
+  target: DecisionTarget
+}) {
   const { catalog, editor } = s
   const cards = catalog.state === 'ready' ? catalog.cards : []
   const options =
@@ -113,6 +132,9 @@ function ModelPicker({ s, store }: { s: PlaygroundSnapshot; store: PlaygroundSto
           },
         ]
   const card = cardFor(cards, editor.model)
+  // OpenAI model cards carry no codec, so the server's own surface supplies it.
+  const kv = card?.kv_cache || target.kv_cache || ''
+  const caution = card ? codecCaution(target.target, kv) : null
   const warned = s.analysis.problems.some((p) => p.sec === 'model')
   return (
     <span className="pg-model">
@@ -150,13 +172,9 @@ function ModelPicker({ s, store }: { s: PlaygroundSnapshot; store: PlaygroundSto
         ))}
       </select>
       {card ? <CardTip card={card} /> : null}
-      {card && rotatedCodec(card.kv_cache) ? (
-        <Tooltip
-          title={GLOSSARY.kvCodecCaution.title}
-          body={GLOSSARY.kvCodecCaution.body}
-          className="pg-caution"
-        >
-          {card.kv_cache} kv
+      {caution ? (
+        <Tooltip title={caution.title} body={caution.body} className="pg-caution">
+          {kv} kv
         </Tooltip>
       ) : null}
       {catalog.state === 'loading' ? <span className="pg-model__note">loading models…</span> : null}
@@ -512,7 +530,7 @@ export function Playground({
             onJump={jumpTo}
           />
           <div ref={runbar} className="pg-runbar">
-            <ModelPicker s={s} store={store} />
+            <ModelPicker s={s} store={store} target={engine.target} />
             {noModels ? (
               <span className="pg-runmsg pg-runmsg--bad">
                 This server lists no decision model: start ninfer-serve with a decision adapter in

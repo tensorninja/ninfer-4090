@@ -1,3 +1,4 @@
+#include "product/vision_options.h"
 #include "serve/request_log.h"
 #include "product/prefix_checkpoint_options.h"
 #include "product/speculative_options.h"
@@ -87,10 +88,15 @@ nlohmann::json adapter_inventory_json(const ninfer::LoadSummary& load,
             {"file_bytes", load.lora_file_bytes}, {"pool", std::move(pool)}};
 }
 
-nlohmann::json systemone_json(const ninfer::LoadSummary& load, const std::string& binding) {
+nlohmann::json systemone_json(const ninfer::LoadSummary& load, const std::string& binding,
+                              ninfer::KvCacheStorage kv_cache) {
     return {{"supported", load.decisions_supported},
             {"alias", std::string(product::systemone::kDefaultModel)},
-            {"binding", binding}};
+            {"binding", binding},
+            {"target", load.target},
+            {"kv_cache", kv_cache_name(kv_cache)},
+            {"max_state_tokens", load.decision_limits.max_state_tokens},
+            {"max_row_tokens", load.decision_limits.max_row_tokens}};
 }
 
 namespace {
@@ -314,7 +320,7 @@ Json decision_request_json(const DecisionLogContext& context) {
                 {"images", summary.images},
                 {"vision_tokens", summary.vision_tokens},
                 {"state_tokens", summary.state_tokens},
-                {"state_truncated", summary.state_truncated},
+                {"state_truncated", summary.state_truncated()},
                 {"branch_tokens", summary.branch_tokens},
                 {"longest_branch", summary.longest_branch},
                 {"input_tokens", summary.input_tokens()}};
@@ -571,7 +577,7 @@ std::string format_decision_start(const DecisionLogContext& context) {
         << context.protocol << " model=" << context.model << " adapter=" << context.adapter
         << " questions=" << summary.questions << " options=" << summary.options
         << " images=" << summary.images << " vision_tokens=" << summary.vision_tokens
-        << " state=" << summary.state_tokens << (summary.state_truncated ? " (truncated)" : "")
+        << " state=" << summary.state_tokens << (summary.state_truncated() ? " (truncated)" : "")
         << " branches=" << summary.branch_tokens << " longest_branch=" << summary.longest_branch
         << " reuse=" << (context.allow_prefix_reuse ? "on" : "off") << " \xE2\x86\x92 submitted";
     return out.str();
@@ -730,44 +736,45 @@ std::string format_server_start_json(
     // The discovered adapter pool, so a replayed log can name and classify every selectable
     // adapter even when no request used one, and the System One surface it serves.
     record["adapters"]  = adapter_inventory_json(load, public_model_id);
-    record["systemone"] = systemone_json(load, systemone_binding);
-    record["engine"]   = Json{
-          {"device", options.device},
-          {"max_context", options.max_context},
-          {"kv_capacity_mode", kv_capacity_mode_name(memory.kv_capacity_mode)},
-          {"kv_capacity", memory.kv_capacity},
-          {"kv_capacity_page_groups", memory.kv_capacity_page_groups},
-          {"kv_capacity_max_page_groups", memory.kv_capacity_max_page_groups},
-          {"max_concurrency", options.max_concurrency},
-          {"max_pending_requests", options.max_pending_requests},
-          {"pending_timeout_ms", options.pending_timeout_ms},
-          {"prefill_chunk", options.prefill_chunk},
-          {"log_stats_interval_ms", options.log_stats_interval_ms},
-          {"kv_cache", kv_cache_name(options.kv_cache)},
-          {"vision", options.enable_vision},
-          {"cuda_graph", options.use_cuda_graph},
-          {"prefix_reuse", options.allow_prefix_reuse},
-          {"prefix_checkpoint_policy",
-           product::prefix_checkpoint_policy_name(options.prefix_checkpoint_policy)},
-          {"speculative_backend", product::speculative_backend_name(options.speculative.backend)},
-          {"speculative_draft_window", options.speculative.draft_tokens},
-          {"proposal_head", proposal_head_name(options.speculative.proposal_head)},
-          {"continuation_cache",
-           Json{
-               {"tiers", continuation_cache_tiers_name(options.continuation_cache.tiers)},
-               {"policy", continuation_cache_policy_name(options.continuation_cache.policy)},
-               {"l1_capacity_mib", options.continuation_cache.l1_capacity_mib},
-               {"l2_capacity_mib", options.continuation_cache.l2_capacity_mib},
-               {"l3_capacity_mib", options.continuation_cache.l3_capacity_mib},
-               {"directory", options.continuation_cache.directory.string()},
-               {"namespace", options.continuation_cache.cache_namespace},
-               {"l1_idle_ttl_seconds", options.continuation_cache.l1_idle_ttl_seconds},
-               {"l2_idle_ttl_seconds", options.continuation_cache.l2_idle_ttl_seconds},
-               {"l3_idle_ttl_seconds", options.continuation_cache.l3_idle_ttl_seconds},
-               {"persist_interval_seconds", options.continuation_cache.persist_interval_seconds},
-               {"persist_min_tokens", options.continuation_cache.persist_min_tokens},
-               {"filesystem_reserve_mib", options.continuation_cache.filesystem_reserve_mib},
-               {"prefix_checkpoint_history", options.continuation_cache.prefix_checkpoint_history}}}};
+    record["systemone"] = systemone_json(load, systemone_binding, options.kv_cache);
+    record["engine"]    = Json{
+           {"device", options.device},
+           {"max_context", options.max_context},
+           {"kv_capacity_mode", kv_capacity_mode_name(memory.kv_capacity_mode)},
+           {"kv_capacity", memory.kv_capacity},
+           {"kv_capacity_page_groups", memory.kv_capacity_page_groups},
+           {"kv_capacity_max_page_groups", memory.kv_capacity_max_page_groups},
+           {"max_concurrency", options.max_concurrency},
+           {"max_pending_requests", options.max_pending_requests},
+           {"pending_timeout_ms", options.pending_timeout_ms},
+           {"prefill_chunk", options.prefill_chunk},
+           {"log_stats_interval_ms", options.log_stats_interval_ms},
+           {"kv_cache", kv_cache_name(options.kv_cache)},
+           {"vision", ninfer::product::vision_mode_name(load.vision_mode)},
+           {"vision_reason", load.vision_mode_reason},
+           {"cuda_graph", options.use_cuda_graph},
+           {"prefix_reuse", options.allow_prefix_reuse},
+           {"prefix_checkpoint_policy",
+            product::prefix_checkpoint_policy_name(options.prefix_checkpoint_policy)},
+           {"speculative_backend", product::speculative_backend_name(options.speculative.backend)},
+           {"speculative_draft_window", options.speculative.draft_tokens},
+           {"proposal_head", proposal_head_name(options.speculative.proposal_head)},
+           {"continuation_cache",
+            Json{
+                {"tiers", continuation_cache_tiers_name(options.continuation_cache.tiers)},
+                {"policy", continuation_cache_policy_name(options.continuation_cache.policy)},
+                {"l1_capacity_mib", options.continuation_cache.l1_capacity_mib},
+                {"l2_capacity_mib", options.continuation_cache.l2_capacity_mib},
+                {"l3_capacity_mib", options.continuation_cache.l3_capacity_mib},
+                {"directory", options.continuation_cache.directory.string()},
+                {"namespace", options.continuation_cache.cache_namespace},
+                {"l1_idle_ttl_seconds", options.continuation_cache.l1_idle_ttl_seconds},
+                {"l2_idle_ttl_seconds", options.continuation_cache.l2_idle_ttl_seconds},
+                {"l3_idle_ttl_seconds", options.continuation_cache.l3_idle_ttl_seconds},
+                {"persist_interval_seconds", options.continuation_cache.persist_interval_seconds},
+                {"persist_min_tokens", options.continuation_cache.persist_min_tokens},
+                {"filesystem_reserve_mib", options.continuation_cache.filesystem_reserve_mib},
+                {"prefix_checkpoint_history", options.continuation_cache.prefix_checkpoint_history}}}};
     record["sampling_defaults"] =
         Json{{"thinking", preset_json(sampling_defaults.thinking)},
              {"non_thinking", preset_json(sampling_defaults.non_thinking)},

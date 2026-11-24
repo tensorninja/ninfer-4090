@@ -69,7 +69,7 @@ auto visit_routes(LinearPolicy policy, Visit&& visit) {
 
 template <class Allocator>
 Int8ProjWorkspace allocate_int8_workspace(Allocator& allocator, std::int32_t k, std::int32_t cols) {
-    const std::int32_t padded_k = int8_proj_padded_k(k);
+    const std::int32_t padded_k = int8_act_padded_k(k);
     const std::int32_t groups   = padded_k / 64;
     const std::int32_t tile     = int8_proj_token_tile(cols);
     Tensor codes                = allocator.alloc(DType::I8, {padded_k, tile});

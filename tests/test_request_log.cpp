@@ -58,7 +58,6 @@ int main() {
     options.speculative.backend          = ninfer::SpeculativeBackend::Mtp;
     options.speculative.draft_tokens     = 3;
     options.speculative.proposal_head    = ninfer::ProposalHead::Optimized;
-    options.enable_vision                = false;
     options.allow_prefix_reuse           = false;
     options.preserve_thinking            = false;
     options.continuation_cache.tiers     = ninfer::ContinuationCacheTiers::L1L2L3;
@@ -95,6 +94,10 @@ int main() {
                                                          .description  = "routing decisions",
                                                          .release_date = "2026-09-20"}};
     load.decisions_supported  = true;
+    // The server ran with no --vision; the log reports what the Engine resolved.
+    load.vision_mode          = ninfer::VisionMode::Dynamic;
+    load.vision_mode_reason   = "the dynamic Vision lease fits the KV pool";
+    load.decision_limits      = {.max_state_tokens = 65536, .max_row_tokens = 73728};
     load.lora_rank            = 16;
     load.lora_device_bytes    = 176947200;
     load.lora_file_bytes      = 88473600;
@@ -165,6 +168,11 @@ int main() {
                           server.at("systemone").at("alias") == "jev-latest" &&
                           server.at("systemone").at("binding") == "decider",
                       "System One surface missing from server_start");
+    failures += check(server.at("systemone").at("target") == "qwen3_8_27b" &&
+                          server.at("systemone").at("kv_cache") == "int8-group64" &&
+                          server.at("systemone").at("max_state_tokens") == 65536 &&
+                          server.at("systemone").at("max_row_tokens") == 73728,
+                      "System One surface missing its target, KV codec or decision limits");
     failures += check(server.at("adapters").at("rank") == 16, "adapter rank missing");
     failures += check(server.at("adapters").at("device_bytes") == 176947200,
                       "adapter bank device bytes missing");
@@ -181,7 +189,10 @@ int main() {
     failures += check(server.at("server").at("request_log_jsonl") == "requests.jsonl",
                       "request log path missing");
     failures += check(server.at("engine").at("kv_cache") == "int8-group64", "KV type missing");
-    failures += check(server.at("engine").at("vision") == false, "Vision state missing");
+    failures += check(server.at("engine").at("vision") == "dynamic" &&
+                          server.at("engine").at("vision_reason") ==
+                              "the dynamic Vision lease fits the KV pool",
+                      "Vision state missing");
     failures += check(server.at("engine").at("speculative_backend") == "mtp",
                       "speculative backend missing");
     failures +=
@@ -469,9 +480,9 @@ int main() {
         const Json& decision_request = decision_done.at("request");
         failures +=
             check(decision_start.at("event") == "decision_start" &&
-                      decision_start.at("schema_version") == 25 &&
-                      decision_done.at("schema_version") == 25 &&
-                      decision_error.at("schema_version") == 25 &&
+                      decision_start.at("schema_version") == kRequestLogSchemaVersion &&
+                      decision_done.at("schema_version") == kRequestLogSchemaVersion &&
+                      decision_error.at("schema_version") == kRequestLogSchemaVersion &&
                       decision_start.at("request") == decision_request &&
                       decision_error.at("request") == decision_request &&
                       decision_request.at("request_id") == logged.id &&

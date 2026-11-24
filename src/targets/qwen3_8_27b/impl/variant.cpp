@@ -1,7 +1,5 @@
 #include "targets/qwen3_8_27b/impl/variant.h"
 
-#include "targets/qwen3_8_27b/impl/load/lora_bindings.h"
-
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
@@ -153,9 +151,36 @@ std::vector<GraphExecutionProfile> Variant::mtp_graph_profiles(std::uint32_t cap
     return graph_profiles_through(capacity - 1, ends);
 }
 
-std::vector<GraphExecutionProfile> Variant::dflash_graph_profiles(std::uint32_t, std::uint32_t,
-                                                                  std::uint32_t) {
-    return {};
+std::vector<GraphExecutionProfile> Variant::dflash_graph_profiles(std::uint32_t capacity,
+                                                                  std::uint32_t draft_window,
+                                                                  std::uint32_t batch_size) {
+    if (draft_window == 0 || capacity == 0) { return {}; }
+    const std::uint32_t block = draft_window + 1;
+    // Drafter SWA: the direct route ends at 96 context rows and the split count saturates at the
+    // 2048 window. Target verify (T=K+1, W=E+K+1) keeps the MTP split-policy transitions and, for
+    // T>6, the chunked small-T boundaries of the GQA Op.
+    std::vector<std::uint32_t> ends{96U, 511U, 1023U, 2047U, 65535U, 131071U, 196607U};
+    const auto add_target_boundary = [&](std::uint32_t visible_end) {
+        if (visible_end >= block) { ends.push_back(visible_end - block); }
+    };
+    for (const std::uint32_t visible_end :
+         {128U, 512U, 1024U, 2048U, 4096U, 8198U, 16390U, 32768U}) {
+        add_target_boundary(visible_end);
+    }
+    std::sort(ends.begin(), ends.end());
+    ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
+    std::vector<GraphExecutionProfile> profiles = graph_profiles_through(capacity - 1, ends);
+    for (GraphExecutionProfile& profile : profiles) {
+        const std::uint32_t target_max = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(capacity, static_cast<std::uint64_t>(profile.max) + block));
+        const bool split_swa = profile.max > 96U;
+        bool chunked_target  = false;
+        if (block > 6) {
+            chunked_target = batch_size > 1 || target_max > (block <= 12 ? 512U : 1024U);
+        }
+        profile.topology_class = (chunked_target ? 2U : 0U) | (split_swa ? 1U : 0U);
+    }
+    return profiles;
 }
 
 void Variant::attention_projection(const Tensor& hidden,
@@ -297,7 +322,7 @@ void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, 
 }
 
 void Variant::post_mixer_lora(const Tensor& hidden, const PostMixerWeights& weights,
-                              Tensor& residual, const qwen3_8::LoraApplication& lora,
+                              Tensor& residual, const runtime::lora::Application& lora,
                               qwen3_8::TextPhase phase, WorkspaceArena& workspace,
                               cudaStream_t stream) {
     if (!lora.active()) {
@@ -329,20 +354,6 @@ void Variant::post_mixer_lora(const Tensor& hidden, const PostMixerWeights& weig
     };
     std::array<Tensor*, 1> destinations{&residual};
     ops::lora_delta_add(activation, group, *lora.adapter_index, destinations, workspace, stream);
-}
-
-void Variant::lora_prepare_slot(const ModelView& model, std::size_t index) {
-    if (!model.lora || model.lora->pool == nullptr) {
-        throw std::logic_error("no LoRA bank is attached to this model");
-    }
-    model.lora->pool->prepare(index);
-}
-
-void Variant::lora_commit_slot(const ModelView& model, std::uint32_t slot, DeviceContext& device) {
-    if (!model.lora || model.lora->pool == nullptr) {
-        throw std::logic_error("no LoRA bank is attached to this model");
-    }
-    model.lora->pool->commit(slot, device);
 }
 
 std::size_t Variant::post_mixer_lora_workspace_capacity_bytes(WeightsProfile weights_profile,

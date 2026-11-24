@@ -90,7 +90,7 @@ def run_cohort(cohort: int) -> dict:
         "--max-context", str(MAX_CONTEXT), "--kv-capacity", str(kv_capacity),
         "--max-concurrency", str(cohort), "--prefill-chunk", "1024", "--kv-dtype", "int8",
         "--spec", "mtp", "--draft-tokens", "3", "--lm-head-draft", "--greedy",
-        "--no-prefix-reuse", "--request-log-jsonl", str(request_log),
+        "--no-prefix-reuse", "--vision", "off", "--request-log-jsonl", str(request_log),
     ]
     (out / "command.json").write_text(json.dumps(command, indent=2), encoding="utf-8")
     with (out / "stdout.log").open("w", encoding="utf-8") as stdout, (

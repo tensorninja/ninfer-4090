@@ -26,4 +26,4 @@ exec "$server" "$model" \
   --max-context 32768 --kv-capacity 32768 \
   --max-concurrency 1 --max-pending-requests 8 \
   --prefill-chunk 512 --kv-dtype int8 --default-max-tokens 512 \
-  --vision --no-thinking --temperature 0.2
+  --vision on --no-thinking --temperature 0.2

@@ -2,7 +2,7 @@
 
 `build/apps/ninfer-serve` loads one registered artifact and exposes OpenAI- and
 Anthropic-compatible HTTP endpoints, including OpenAI Decisions and TypeSafe System One for
-Qwen3.8-27B decision adapters, over one resident NInfer Engine.
+Qwen3.8-27B and Inkling 2 Mini decision adapters, over one resident NInfer Engine.
 
 ## Start the server
 
@@ -32,13 +32,33 @@ When `--model-id` is omitted, the server advertises and accepts the loaded conta
 `identity.model_id`. An explicit `--model-id` remains a public HTTP alias override and does not
 select or alter the artifact.
 
-Vision is disabled by default: its weights, Vision scratch phase, and frozen request-transient
-buffer are not allocated, and media
-requests and token-count requests fail with HTTP 400 `vision_disabled`. Add `--vision` when the
-server must accept image or video input. Speculative residency is likewise frozen by
-`--spec mtp|dflash` and `--draft-tokens`; omitting `--spec` loads neither backend.
-`--lm-head-draft` additionally loads the optimized proposal head. DFlash is 35B-A3B text-only and
-cannot be combined with `--vision`. A later request cannot enable a capability omitted at startup.
+The default build also serves `inkling-2-mini`. It supports text
+generation on Chat Completions, Responses, and Messages. With `--lora-dir` it also serves
+generative adapters and decision adapters such as `inkling-2-mini-decision-2`
+([adapter authority](maintainer/inkling-2-mini-lora-adapters.md)). Unless Vision is off, it also
+accepts still images, including in token-count requests. With `--vision off`, image requests
+return HTTP 400 `vision_disabled`. Inkling does not accept video. Its speculative backend is
+DSpark (`--spec dspark --draft-tokens K`). With an adapter, the drafter proposes from the base
+weights and the target verifies with the adapter.
+
+Without `--vision`, the server selects `off` with DFlash, on Qwen3.6-35B-A3B, and for an artifact
+without Vision weights. On Qwen3.8-27B and Inkling 2 Mini it selects `dynamic` when the lease and
+an image prompt fit the KV pool, and `on` when they do not. The startup log line
+`model loaded in ... s, vision MODE (REASON)`, the request log's `server_start` record (`vision`
+and `vision_reason`), and the image capability in `GET /v1/models` report the selected mode.
+`--vision dynamic` pins the encoder weights in host RAM (about 282 MiB on Qwen3.8-27B and 636 MB
+on Inkling 2 Mini). Image prefill borrows a tail of the main KV pool; a blocked image waits
+without preempting live requests. Text can use the whole pool again after prefill. In the
+measured configurations, dynamic costs at most one 64-token KV page per lane compared with off
+([context capacity](performance.md#context-capacity)). `--vision on` keeps the encoder on the
+GPU. With `--vision off`, the weights, Vision scratch phase, and frozen request-transient buffer
+are not allocated, and media requests and token-count requests fail with HTTP 400
+`vision_disabled`. Speculative residency is likewise frozen by
+`--spec mtp|dflash|dspark` and `--draft-tokens`; omitting `--spec` loads no drafter.
+`--lm-head-draft` additionally loads the optimized proposal head. DFlash is text-only and
+cannot be combined with `--vision on` or `--vision dynamic`. On Qwen3.8-27B it is opt-in and needs
+an artifact converted with `--dflash`. DSpark is Inkling 2 Mini's only drafter and has no optimized
+proposal head. A later request cannot enable a capability omitted at startup.
 
 ## Endpoints
 
@@ -48,7 +68,7 @@ cannot be combined with `--vision`. A later request cannot enable a capability o
 | `GET /v1/models` | base model, generative adapters, and decision-only adapter model objects |
 | `GET /v1/models/{id}` | lookup of a listed OpenAI model object |
 | `POST /v1/chat/completions` | OpenAI-style chat generation |
-| `POST /v1/decisions` | [OpenAI Decisions](#openai-decisions): typed questions over text and, with `--vision`, inline images, answered by a decision adapter |
+| `POST /v1/decisions` | [OpenAI Decisions](#openai-decisions): typed questions over text and, unless Vision is off, inline images, answered by a decision adapter |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
 | `POST /v1/responses/input_tokens` | Responses prompt-token count without generation |
 | `GET /v1/responses/{id}` | retrieve a locally stored terminal Response |
@@ -107,8 +127,11 @@ reduced free memory. `adapters` carries:
 A generative adapter's `model_id` is `<model>-<name>` on `/v1`; a decision adapter's is its bare
 name on both `/v1/decisions` and `/typesafe`. The pool comes from the load summary rather than
 from served model ids, so an adapter that has taken no traffic is still reported. `systemone`
-carries `supported` (the target can answer decisions), `alias` (`jev-latest`), and `binding`, the
-decision adapter the alias resolves to, empty when it is unbound.
+carries `supported` (the target can answer decisions), `alias` (`jev-latest`), `binding` (the
+decision adapter the alias resolves to, empty when it is unbound), `target` (the loaded target,
+such as `qwen3_8_27b` or `inkling2_mini`), `kv_cache` (the startup KV codec), and the target's
+declared decision limits `max_state_tokens` and `max_row_tokens`, before the lane context caps
+them. The playground reads its codec caution and truncation note from these fields.
 
 `cache.l2` and `cache.l3` additionally carry `evictions` and `evicted_bytes`, counting only
 entries pushed out because the live working set exceeded that tier's byte budget. A TTL expiry is
@@ -216,7 +239,7 @@ fields are rejected rather than silently ignored.
 
 At startup, NInfer resolves prompt capabilities from the exact `frontend/chat_template.jinja`
 resource embedded in the loaded artifact. It does not infer them from the request's `model` field,
-the artifact identity, or a target profile. A recognized effort-capable template exposes `low`,
+the artifact identity, or a target profile. The effort-capable Qwen template exposes `low`,
 `medium`, and `xhigh`; omitting effort uses that template's declared default. An explicit effort
 not exposed by the loaded template returns HTTP 400 with code
 `reasoning_effort_not_supported` before prompt preparation.
@@ -226,6 +249,11 @@ select the corresponding template effort when available. The other OpenAI protoc
 `minimal`, `high`, and `max` are parsed but rejected when the loaded template does not expose them.
 `enable_thinking` controls the same new-turn thinking switch; a contradictory combination with
 `reasoning_effort` returns `conflicting_template_option`.
+
+Inkling accepts all seven names. Its template writes a system message with level `0` (none),
+`0.1` (minimal), `0.2` (low), `0.7` (medium), `0.9` (high), or `0.99` (xhigh and max).
+The default is `0.9`. Chat `reasoning_effort` and Responses `reasoning.effort` also accept a JSON
+number between `0` and `0.99` inclusive. Zero selects the same prompt as `none`.
 
 `preserve_thinking` controls whether reasoning from closed assistant turns remains in later
 prompts. It defaults to the server setting, which is on, as in the model's chat template, unless
@@ -244,7 +272,18 @@ announcement, argument conversion, and the finish reason of a call the output cu
 
 ### Multimodal request
 
-Start the server with `--vision` before sending media:
+Inkling keeps the decoded resolution. It pads the right and bottom edges to multiples of 40
+pixels using the model's pad value, rather than replicating edge pixels. An image contributes
+one marker followed by `ceil(height / 40) * ceil(width / 40)` image tokens. Only the latter
+count toward `--vision-max-tokens`, summed across the request. Both generation and token
+counts reject images over that budget.
+
+For Inkling Chat Completions, `image_url.detail` values `low`, `high`, `auto` (the default),
+and `original` all use this native grid. Inkling has no low-resolution or tiled profile. To
+reduce token use, resize the image before sending it. The Qwen Decisions detail profiles below
+do not apply to Inkling; Responses still accepts only omitted or `auto` detail.
+
+Media needs a server whose Vision is not off:
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -321,7 +360,7 @@ wire response contains typed `output` Items.
 | `temperature` | finite number in `[0,2]` |
 | `top_p` | finite number in `[0,1]` |
 | `metadata` | at most 16 string pairs; keys at most 64 characters and values at most 512 |
-| `reasoning.effort` | `none` disables thinking; `low`, `medium`, or `xhigh` selects an effort exposed by the loaded chat template; `minimal`, `high`, and `max` return `reasoning_effort_not_supported` for the registered templates |
+| `reasoning.effort` | Same named levels as Chat Completions; Inkling also accepts a number in `[0, 0.99]` |
 | `reasoning.summary` | optional `auto` or `detailed`; omitted uses the effective default `auto`; generated Qwen thinking is always disclosed as native Responses `summary_text` Items and SSE events |
 | `chat_template_kwargs.preserve_thinking` | optional boolean controlling whether closed-turn reasoning remains in reconstructed prompts |
 | `preserve_thinking` | top-level alias for the same option; conflicting values are rejected |
@@ -348,8 +387,8 @@ String `input` is normalized to one user `message` with an `input_text` part. Ar
 | `message` | roles `user`, `assistant`, `system`, and `developer`; string content or typed content array |
 | `input_text` | message content part containing string `text`; optional `prompt_cache_breakpoint` |
 | `output_text` | assistant-message replay part containing string `text`; optional `prompt_cache_breakpoint` |
-| `input_image` | user-message part with HTTP(S) or data-URI `image_url`; detail omitted or `auto`; requires server `--vision` |
-| `input_video` | NInfer extension with HTTP(S) or data-URI `video_url`; requires server `--vision` |
+| `input_image` | user-message part with HTTP(S) or data-URI `image_url`; detail omitted or `auto`; requires a server whose Vision is not off |
+| `input_video` | NInfer extension with HTTP(S) or data-URI `video_url`; requires a server whose Vision is not off |
 | `reasoning` | native `summary_text` replay Item; legacy raw `reasoning_text` content is also accepted; `encrypted_content` may be null for SDK compatibility but non-null values return `encrypted_reasoning_not_supported` |
 | `function_call` | completed assistant call with optional `id`, and required `call_id`, `name`, and JSON-object string `arguments` |
 | `function_call_output` | completed tool result with required `call_id`; `output` may be a string or a non-empty array of `input_text` and `input_image` parts; an `input_text` part accepts `prompt_cache_breakpoint` |
@@ -631,7 +670,9 @@ concatenate to the call's input and stops when the model closes the call. See
 
 Anthropic `output_config.effort` accepts the protocol values `low`, `medium`, `high`, `xhigh`, and
 `max`. The value is then checked against the loaded chat template in the same way as the OpenAI
-endpoints; the registered effort-capable template exposes `low`, `medium`, and `xhigh`. Combining
+endpoints; Qwen's effort-capable template exposes `low`, `medium`, and `xhigh`. Inkling accepts
+all five levels. `thinking.budget_tokens` does not set a numeric effort or cap reasoning tokens;
+`thinking.type` controls whether thinking is enabled. Combining
 an effort with `thinking.type: "disabled"` is rejected as contradictory.
 
 Anthropic's `model` field is treated as a response label and does not select the loaded artifact.
@@ -671,19 +712,20 @@ curl http://127.0.0.1:8080/v1/messages/count_tokens \
 **3.26.0 or newer** for `client.decisions.create`; its generated
 [request types](https://github.com/openai/openai-python/blob/main/src/openai/types/decision_create_params.py)
 and [response types](https://github.com/openai/openai-python/blob/main/src/openai/types/decision.py)
-describe the SDK wire shape. NInfer runs the local Qwen3.8-27B decision adapter, not Luna. This
+describe the SDK wire shape. NInfer runs a local decision adapter for the loaded model, not Luna. This
 compatibility does not promise Luna outputs, image preprocessing, confidence calibration or refusal policy.
 There is no trained refusal detector, and NInfer does not fabricate `refusal` answers.
 
 Both decision surfaces use the same Engine, weights, `--lora-slots`, bounded FIFO, KV pool and
 continuation cache as chat. They are prefill-only: one state, then one independent branch per
-question. Use an actual decision adapter pool name such as `decision-1`; there is no
+question. Use the decision adapter's pool name, such as `qwen3.8-27b-decision-2`. There is no
 `gpt-6-luna` alias, and `jev-latest` exists only on TypeSafe. Root `/v1/models` and
 `/v1/models/{id}` advertise decision adapters as OpenAI model objects with
 `supported_endpoints: ["/v1/decisions"]`, `modalities.vision` reflecting startup Vision capability,
 and `context_window` capped
-by the decision row budget and configured lane context. `max_state_tokens` is the smaller of
-65,536 and the configured lane context. Generative endpoints still reject these
+by the target's decision row budget and configured lane context. `max_state_tokens` is the smaller
+of the target's state limit and the configured lane context. Both registered decision targets
+declare 65,536 state tokens and 73,728 row tokens. Generative endpoints still reject these
 models, and Decisions rejects base and generative models. Anthropic Messages and its token-count
 endpoint retain the ordinary Claude-name fallback but reject registered decision model names.
 
@@ -692,7 +734,7 @@ from openai import OpenAI
 
 client = OpenAI(api_key="local", base_url="http://127.0.0.1:8080/v1")
 result = client.decisions.create(
-    model="decision-1",
+    model="qwen3.8-27b-decision-2",
     input="I was charged twice this month. Please refund one charge before Friday.",
     questions=[
         {"type": "predicate", "name": "billing",
@@ -727,7 +769,7 @@ accepted caller metadata, never authentication or prompt text.
 of `{"type": "input_text", "text": "..."}` and `input_image` parts. Adjacent text parts concatenate
 verbatim within each message; messages join with exactly `\n\n`, without trimming. Images retain
 their position among the text parts. Non-user roles, video, audio and files are not supported.
-Images require `--vision`; no image is stripped when the server cannot process it.
+Images require a server whose Vision is not off; no image is stripped when the server cannot process it.
 
 String-only choices render as `value` or `value: description`, matching TypeSafe's choice
 rendering. If any choice is boolean, **every** value renders as a JSON scalar label, so boolean
@@ -737,13 +779,13 @@ rendering. If any choice is boolean, **every** value renders as a JSON scalar la
 The state budget is **65,536 tokens including its delimiter**; each state-plus-branch row must
 fit **73,728 tokens** and the configured lane's `--max-context`. Expanded visual tokens and image
 delimiters count toward these limits. OpenAI rejects overflow during preparation rather than
-silently truncating; an image span is never clipped. TypeSafe retains its original state truncation
-behavior below.
+silently truncating; an image span is never clipped. Only [System One](#system-one-decisions)
+allows the server to opt into truncation.
 
 ### Decisions image input
 
-Start the server with `--vision` to load the Vision weights and startup-fixed workspace. The flag
-cannot be enabled by a request. Without it, a valid image request returns HTTP 400 `vision_disabled`
+The server accepts images unless its Vision is off. A request cannot enable Vision. When Vision
+is off, a valid image request returns HTTP 400 `vision_disabled`
 and the decision model cards report `modalities.vision: false`. TypeSafe's state format is unchanged;
 this image contract belongs only to OpenAI Decisions.
 
@@ -762,7 +804,7 @@ from openai import OpenAI
 client = OpenAI(api_key="local", base_url="http://127.0.0.1:8080/v1")
 image = base64.b64encode(Path("product.png").read_bytes()).decode("ascii")
 result = client.decisions.create(
-    model="decision-1",
+    model="qwen3.8-27b-decision-2",
     input=[{"role": "user", "content": [
         {"type": "input_text", "text": "Inspect this product."},
         {"type": "input_image", "image_url": f"data:image/png;base64,{image}",
@@ -788,6 +830,12 @@ queue state or cache reuse. Every transformed image must fit the resource bounds
 can therefore fail even after native resizing. The server never silently lowers detail or retries
 an oversized `original` image at a reduced resolution. The existing generation preprocessing and
 generation endpoints' accepted `detail` values are unchanged.
+
+Inkling 2 Mini accepts and ignores `detail`, as in its [chat requests](#multimodal-request): each
+image keeps its decoded resolution, padded right and bottom to multiples of 40 pixels, and
+contributes one marker plus `ceil(H/40) × ceil(W/40)` image tokens. The raw-patch and
+attention-pair figures that follow are Qwen's. Inkling's images are bounded by the request
+byte limits, `--vision-max-tokens`, and the state and row token limits.
 
 For an aligned still image, raw patches are `P = (H/16) * (W/16)`, merged image tokens are
 `V = P/4 = H*W/1024`, and the attention-work charge is **`P*P`**, not `V*V`. Request-wide charges
@@ -816,11 +864,12 @@ effective preprocessing: resizing and edge-padding the same image to the same gr
 
 **Image execution support is not image-task qualification.** The existing decision adapters were
 trained on text. Their image-task accuracy and confidence calibration need separate evaluation;
-the text-only fidelity and mixed-load measurements do not establish either. The same pointer head
-and six LoRA modules are used, and no image-trained adapter or refusal detector is fabricated.
+the text-only fidelity and mixed-load measurements do not establish either. Image decisions use
+the same pointer head and LoRA factors as text decisions, and no image-trained adapter or refusal
+detector is fabricated.
 
 Numerical integration checked on 2026-10-07 with RTX 4090 (`sm_89`, CUDA 13.2), the groupwise-int
-27B artifact, `decision-1` and BF16 KV: 10 cold synthetic image requests / 30 questions
+27B artifact, `qwen3.8-27b-decision-1` and BF16 KV: 10 cold synthetic image requests / 30 questions
 had max |Δp| **0.001869**, mean per-question max |Δp| **0.000397**, **zero changed argmax answers**,
 and exact input-token accounting against the independent PyTorch reference. Cases covered all
 effective detail profiles, same-grid resize versus padding, changed pixels, multiple images and a
@@ -830,7 +879,8 @@ resources, evaluates Vision and the shared state, restores that state for each b
 the BF16 pointer-head parameters in FP64. This checks implementation fidelity, not image-task
 accuracy. To compare another native requests JSONL, use `image-capture` and then `image-gates` in
 [`tools/parity/qwen3_8_27b/decision.py`](../tools/parity/qwen3_8_27b/decision.py); capture from a cold
-BF16 server and stop it before running the reference on the same GPU.
+BF16 server and stop it before running the reference on the same GPU. Inkling 2 Mini's image
+results are in [Inkling 2 Mini fidelity](#inkling-2-mini-fidelity).
 
 ### Decisions answers, usage and errors
 
@@ -870,18 +920,19 @@ surfaces, and both use the same retained-state and continuation-cache reuse rule
 
 ## System One decisions
 
-Qwen3.8-27B also serves TypeSafe's System One protocol: one state and a set of typed questions
-(`noul`, `choice`, `score`) in, calibrated option probabilities out. A System One model is a
-*decision adapter* in the `--lora-dir` pool: a LoRA adapter plus a pointer head, converted with
-`convert_lora.py --decision-head` (see the
-[adapter authority](maintainer/qwen3.8-27b-lora-adapters.md)). Decisions run in the same process as
-chat and OpenAI Decisions and share their weights, KV pool, lanes, and `--lora-slots` residency;
-they are prefill-only and never sample, decode, or draft. Qwen3.6-35B-A3B has no adapter pool and
-serves no System One model.
+Qwen3.8-27B and Inkling 2 Mini also serve TypeSafe's System One protocol: one state and a set of
+typed questions (`noul`, `choice`, `score`) in, calibrated option probabilities out. A System One
+model is a *decision adapter* in the `--lora-dir` pool: a LoRA adapter plus a pointer head,
+converted with the target's `convert_lora.py --decision-head` (see the
+[Qwen](maintainer/qwen3.8-27b-lora-adapters.md) and
+[Inkling](maintainer/inkling-2-mini-lora-adapters.md) adapter authorities). Decisions run in the
+same process as chat and OpenAI Decisions and share their weights, KV pool, lanes, and
+`--lora-slots` residency; they are prefill-only and never sample, decode, or draft.
+Qwen3.6-35B-A3B has no adapter pool and serves no System One model.
 
 ```bash
 ./build/apps/ninfer-serve models/qwen3_8_27b.ninfer \
-  --lora-dir lora --systemone-default decider --max-context 16384
+  --lora-dir lora --systemone-default qwen3.8-27b-decision-2 --max-context 16384
 ```
 
 TypeSafe's `GET /v1/models` shares OpenAI's path but not its body, so the System One routes live
@@ -918,10 +969,23 @@ A `noul` answer is `{"type": "noul", "noul": p}` and carries no `confidence`; `c
 `usage.input_tokens` counts the state and every question branch; `usage.output_tokens` is the token
 count of the answers' Python `json.dumps` text. `latency_ms` is the engine's time on the decision,
 to 0.1 ms: the restore of a cached state image, if any, plus execution from admission to result,
-excluding the queue wait. A state is cut to its first 65,536
-tokens, delimiter included. A question whose branch does not fit the 73,728-token row with its
-state, or a decision whose state plus its longest branch exceeds a lane's `--max-context`, is refused
-with 422 and a `detail` string.
+excluding the queue wait.
+
+By default, System One rejects a rendered, encoded state over 65,536 tokens, including the state
+delimiter. For a state one token over the limit, HTTP 422 has this body:
+
+```json
+{"detail":"state is 65,537 tokens, over the 65,536-token limit (the <state> token included): shorten the document or split it across requests; or start the server with KEV_TRUNCATE_STATES=1 to read only its first 65,536 tokens (responses then say truncated: true)"}
+```
+
+Start `ninfer-serve` with `--systemone-truncate-states` or set `KEV_TRUNCATE_STATES=1` to read only
+the first 65,536 tokens. Every successful answer in this mode includes `truncated` (true or false),
+`usage.state_tokens` (the original count) and `usage.state_tokens_used` (the count the model read).
+Both counts include the delimiter. The default mode omits all three fields. Each System One model
+card, including `jev-latest`, reports `max_state_tokens` and `truncate_states`.
+
+In either mode, each question branch plus the state the model reads must fit both the 73,728-token
+row limit and the lane's `--max-context`. A row that exceeds either limit gets HTTP 422.
 
 | Status | When |
 |---|---|
@@ -941,9 +1005,11 @@ its first decision published to the L2/L3 continuation tiers
 ([decision states](continuation-cache.md#system-one-decision-states)); `--no-prefix-reuse` disables
 both. A decision that reuses its exact state, retained or restored, reads the bytes the cold
 decision computed and repeats its probabilities exactly. One that continues a shorter retained state
-reproduces the input semantics of a cold decision, not its arithmetic, so its probabilities agree
-within kev's 0.03 tolerance rather than bit for bit. kev's demo routes (`/permute`, `/separate`) are
-not served, and only `jev-latest` is an alias, exclusively under `/typesafe`.
+reproduces the input semantics of a cold decision, not its arithmetic. On Qwen its probabilities
+agree within kev's 0.03 tolerance rather than bit for bit. On Inkling 2 Mini the native A4 route
+moves them further ([Inkling 2 Mini fidelity](#inkling-2-mini-fidelity)). kev's demo routes
+(`/permute`, `/separate`) are not served, and only `jev-latest` is an alias, exclusively under
+`/typesafe`.
 
 The request log records each submitted decision as `decision_start` and `decision_done` or
 `decision_error` (see [Structured request log](#structured-request-log)). `/metrics` counts answered
@@ -967,7 +1033,7 @@ process; raw HTTP checks cover both surfaces regardless. No SDK is installed by 
 ```bash
 /path/to/python3.11 tools/smoke/serve_systemone_sdk.py \
   --server-bin build-sm89/apps/ninfer-serve --artifact models/qwen3_8_27b.ninfer \
-  --lora-dir lora --adapter decision-1 \
+  --lora-dir lora --adapter qwen3.8-27b-decision-2 \
   --sdk-python /path/to/typesafe-0.6/bin/python \
   --sdk-python /path/to/typesafe-0.7/bin/python \
   --openai-sdk-python /path/to/openai/bin/python
@@ -975,9 +1041,27 @@ process; raw HTTP checks cover both surfaces regardless. No SDK is installed by 
 
 The smoke checks discovery, errors, ordered typed answers, equivalent text rendering, usage,
 cross-surface probabilities with TypeSafe's four-decimal rounding allowance, and both decision
-surfaces beside greedy chat. By default `--vision-mode both` runs with Vision disabled and enabled;
-image checks cover detail profiles, budgets, accounting, overload-before-decode and queued
-cancellation/recovery. The script disables prefix reuse to compare cold requests.
+surfaces beside greedy chat. It reads the state and row limits that overflow checks use from
+`/telemetry`, so it runs unchanged against any decision target. By default `--vision-mode both`
+runs with Vision disabled and enabled; image checks cover detail profiles, budgets, accounting,
+overload-before-decode and queued cancellation/recovery. The script disables prefix reuse to
+compare cold requests.
+
+`tools/smoke/serve_inkling.py` runs the same checks against Inkling 2 Mini. Give it a decision
+adapter and a generative adapter, and it links both into a temporary pool. It also checks base
+chat tool round trips over the OpenAI and Anthropic SDKs, chat with the generative adapter, and
+System One by pool name, by `jev-latest` and with `model` omitted. It waits at least 120 s for
+startup.
+
+```bash
+/path/to/python3.11 tools/smoke/serve_inkling.py \
+  --server-bin build-sm89/apps/ninfer-serve --artifact "$NINFER_INKLING2_MINI_WEIGHTS" \
+  --decision-adapter lora/inkling-2-mini/inkling-2-mini-decision-2.lora.ninfer \
+  --generative-adapter /path/to/generative.lora.ninfer \
+  --sdk-python /path/to/typesafe-0.6/bin/python \
+  --sdk-python /path/to/typesafe-0.7/bin/python \
+  --openai-sdk-python /path/to/openai/bin/python
+```
 
 ### System One fidelity
 
@@ -994,7 +1078,7 @@ Every unit of a decision, state chunks and branch passes alike, runs BF16 activa
 activation routes of chat prefill are never admitted. The KV codec is therefore the one lossy choice
 left to the operator, and it touches only the state: a branch pass attends its own question tokens
 from their BF16 values and writes no KV, so only a branch longer than one pass stores its tokens
-through the codec. Measured on an RTX 4090, 2026-09-30, with `decision-1`:
+through the codec. Measured on an RTX 4090, 2026-09-30, with `qwen3.8-27b-decision-1`:
 
 | `--kv-dtype` | Served vs reference, max \|Δp\| (mean) | Changed answers / 290 | Alone vs full request, max \|Δp\| | kev's bars |
 |---|---:|---:|---:|---|
@@ -1017,14 +1101,78 @@ bars here, but measured 0.031 before the segmented branch Ops, so it sits near t
 well inside it. Choose a rotated codec for chat context capacity (`rk4v4` stores about 3.8 times as
 many tokens per GiB as `bf16`) knowing that decisions served beside chat on it keep task-level
 quality but are not qualified to kev's bar. A trainer on another quantization of the
-base, such as the NF4 QLoRA base `llm-datasets` trains on, differs from any served codec by more than
+base, such as the NF4 QLoRA base the training pipeline trains on, differs from any served codec by more than
 the codec does ([adapter authority](maintainer/qwen3.8-27b-lora-adapters.md#33-revisit-decision-adapters-use-only-these-six-modules)).
+
+### Inkling 2 Mini fidelity
+
+Inkling 2 Mini has no A16 expert path. Every decision unit runs the checkpoint's native A4/A8
+experts, so there is no BF16-activation evaluation path to hold it to. Across 48 visits the A4
+route is chaotic. A moved BF16 rounding, router choice or NVFP4 scale shifts the probabilities
+more than it would on Qwen. NInfer therefore measures fidelity against the independent reference
+[`tools/reference/inkling2_mini/decision.py`](../tools/reference/inkling2_mini/decision.py),
+evaluated in FP64 with one isolated state-plus-branch row per question. The bar is the
+reference's own variation, taken per column as the worst of its FP32 isolated, continuation,
+chunked and unbatched evaluations against FP64. A codec meets the bar when its mean and max |Δp|
+and its changed answers are each no larger.
+[`tools/parity/inkling2_mini/decision.py`](../tools/parity/inkling2_mini/decision.py) compares
+captured probabilities with the reference, given as `REFERENCE ENGINE --bar BAR` JSONL files.
+
+Measured on an RTX 4090 (CUDA 13.4) on 2026-11-22 with `inkling-2-mini-decision-1` and cold
+states, through `ninfer --systemone` for text and the server for images. The text set is 28
+TypeSafe requests with 55 questions. The image set is 10 OpenAI requests with 26 questions over
+20 to 329 state tokens, and every token count matches the reference.
+
+| Set | Evaluation | Mean \|Δp\| | p95 \|Δp\| | Max \|Δp\| | Changed answers |
+|---|---|---:|---:|---:|---:|
+| text | FP32 reference, isolated | 0.0302 | 0.0761 | 0.113 | 8 |
+| text | FP32 reference, worst mode (bar) | 0.0302 | 0.0803 | 0.137 | 10 |
+| text | engine, `bf16` | 0.0250 | 0.0698 | 0.0974 | 6 |
+| text | engine, `rk4v4` | 0.0289 | 0.0701 | 0.1114 | 9 |
+| image | FP32 reference, isolated | 0.0155 | 0.0469 | 0.122 | 1 |
+| image | FP32 reference, worst mode (bar) | 0.0253 | 0.1537 | 0.3355 | 3 |
+| image | engine, `bf16` | 0.0226 | 0.0964 | 0.151 | 3 |
+| image | engine, `rk4v4` | 0.0263 | 0.0757 | 0.366 | 2 |
+
+`bf16` meets the bar on both sets. `rk4v4` meets it on text and misses it on images in mean
+(0.0263 against 0.0253) and max (0.366 against 0.3355). That max comes from one question whose
+four options nearly tie. Reordering a request's questions and repeating a cold decision both give
+bit-identical probabilities. Asking a question alone instead of packed with others changes its
+probabilities by up to about 0.05.
+
+Task quality, through the training pipeline's System One probe with four lanes of 8,192 tokens, on
+decision-v7's clean knowable questions. The trainer's row is its own evaluation of the same
+weights:
+
+| Evaluation | Split | Questions | Accuracy | Brier | NLL | ECE |
+|---|---|---:|---:|---:|---:|---:|
+| trainer | development | 1,264 | 0.8576 | 0.2047 | 0.3971 | 0.0321 |
+| served, `bf16` | development | 1,264 | 0.8513 | 0.2047 | 0.3903 | 0.0218 |
+| served, `rk4v4` | development | 1,264 | 0.8544 | 0.2003 | 0.3829 | 0.0170 |
+| served, `bf16` | locked test | 1,200 | 0.8367 | 0.2156 | 0.3867 | 0.0133 |
+| served, `rk4v4` | locked test | 1,200 | 0.8358 | 0.2155 | 0.3889 | 0.0129 |
+
+The locked test ran once per codec, under a procedure declared before the run. The codec makes no
+measurable difference to task quality. Question by question, though, served probabilities do not
+meet kev's bar against the trainer's rows. With `bf16` the median |Δp| is 0.0064, the p95 0.097
+and the max 0.52, with 43 changed answers in 1,468 questions, where kev allows about 5. `rk4v4`
+gives 0.0068, 0.101, 0.40 and 44. The trainer shows the same A4 route noise against itself. Its
+check of packed against alone on the same weights reaches a max of 0.53, with 1 changed answer
+in 8 questions. Choose `bf16` for the closer image fidelity and `rk4v4` for context capacity.
 
 ## Tool calls
 
-Chat Completions, Responses, and Messages use the same tool-call parser. NInfer renders function
-definitions into the Qwen prompt and does not execute tools. It also does not use constrained
-decoding to enforce the client's JSON Schema. The model writes a call in the template's XML form:
+Chat Completions, Responses, and Messages use the loaded model's tool-call format. NInfer renders
+function definitions into the prompt. It does not execute tools or constrain decoding to the
+client's JSON Schema.
+
+Inkling puts function declarations in a `tool_declare` block with `<|content_xml|>`. A generated
+call has the form `<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris"}}<|end_message|>`.
+The server announces the call when it reads the `args` key and colon, streams the JSON object as
+written, and completes the call at the end marker. Text after a call remains visible. Inkling's
+thinking blocks stay on the reasoning channel, outside the tool parser.
+
+Qwen writes a call in the template's XML form:
 
 ```text
 <tool_call>
@@ -1133,14 +1281,15 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
 | `--kv-dtype bf16\|int8\|rk8v4\|rk4v4\|rk2v4-e8` | KV-cache storage; the Hadamard-rotated modes trade key/value precision for capacity | `bf16` |
-| `--spec mtp\|dflash` | speculative backend | off |
-| `--draft-tokens N` | MTP `1..5`; DFlash `1..15` | unset |
+| `--spec mtp\|dflash\|dspark` | speculative backend | off |
+| `--draft-tokens N` | MTP `1..5`; DFlash `1..7` on 27B, `1..15` on 35B-A3B; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--default-max-tokens N` | output limit when omitted by a request | `8192` |
-| `--lora-dir DIR` | discover the adapter pool: each `NAME.lora.ninfer` is chat model `<model id>-NAME`, or decision model `NAME` on OpenAI Decisions and TypeSafe | unset |
+| `--lora-dir DIR` | discover the adapter pool: each `NAME.lora.ninfer` is chat model `<model id>-NAME`, or decision model `NAME` on OpenAI Decisions and TypeSafe. Startup fails on an adapter converted for another model, naming both models | unset |
 | `--lora-slots N` | device-resident adapter slabs; the rest swap in on admission | `2` |
 | `--systemone-default NAME` | decision adapter the System One default model `jev-latest` answers with | the only decision adapter |
-| `--vision` | enable media input and load Vision GPU allocations | off |
+| `--systemone-truncate-states` | read only the first 65,536 state tokens on TypeSafe requests; same as `KEV_TRUNCATE_STATES=1` | reject longer states |
+| `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | dynamic; on when the lease does not fit the KV pool; off with DFlash, on Qwen3.6-35B-A3B, or without Vision weights |
 | `--vision-max-tokens N` | aggregate prepared Vision-token limit and startup Vision capacity; does not change the image profile or attention-pair budget | `8192` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |

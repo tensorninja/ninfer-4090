@@ -1,0 +1,272 @@
+#pragma once
+
+#include "ninfer/types.h"
+#include "runtime/cache/continuation_cache.h"
+#include "runtime/contract/transient_region.h"
+#include "runtime/contract/types.h"
+#include "runtime/lora/slot_residency.h"
+#include <ninfer/targets/inkling2/frontend.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer {
+struct DeviceContext;
+}
+
+namespace ninfer::targets::inkling2 {
+
+// Owned host payload of a decoded continuation image; opaque outside the family runtime.
+struct DecodedContinuation;
+
+// One prompt boundary with its content-addressed continuation alias (see the Qwen3.8 family for
+// the executor's use of `publish` and `rewrite_frontier`).
+struct PromptBoundaryAlias {
+    std::uint32_t depth   = 0;
+    bool publish          = false;
+    bool rewrite_frontier = false;
+    std::string alias;
+};
+
+// A complete continuation image captured at one prompt boundary during prefill.
+struct CapturedContinuation {
+    std::uint32_t depth = 0;
+    cache::ContinuationImage image;
+};
+
+struct FamilyTypes {
+    using DecisionPrompt      = inkling2::DecisionPrompt;
+    using DecisionOutcome     = inkling2::DecisionOutcome;
+    using PreparedPrompt      = inkling2::PreparedPrompt;
+    using OutputSession       = inkling2::OutputSession;
+    using PublishedOutput     = inkling2::PublishedOutput;
+    using DecodedContinuation = inkling2::DecodedContinuation;
+};
+
+namespace detail {
+template <class Variant>
+struct SequencePlanImpl;
+template <class Variant>
+struct SequencePlannerImpl;
+template <class Variant>
+struct RequestPlanImpl;
+template <class Variant>
+struct RequestBasePlanImpl;
+template <class Variant>
+class ProgramImpl;
+} // namespace detail
+
+template <class Variant>
+class SequencePlan {
+public:
+    explicit SequencePlan(std::unique_ptr<detail::SequencePlanImpl<Variant>> impl) noexcept;
+    SequencePlan(SequencePlan&&) noexcept;
+    SequencePlan& operator=(SequencePlan&&) noexcept;
+    ~SequencePlan();
+
+    [[nodiscard]] std::uint32_t capacity() const noexcept;
+    [[nodiscard]] std::uint32_t kv_capacity() const noexcept;
+    [[nodiscard]] std::uint32_t max_concurrency() const noexcept;
+    [[nodiscard]] std::size_t device_reservation_bytes() const noexcept;
+    [[nodiscard]] std::size_t request_transient_capacity_bytes() const noexcept;
+
+    std::unique_ptr<detail::SequencePlanImpl<Variant>> impl_;
+};
+
+template <class Variant>
+class SequencePlanner {
+public:
+    explicit SequencePlanner(std::unique_ptr<detail::SequencePlannerImpl<Variant>> impl) noexcept;
+    SequencePlanner(SequencePlanner&&) noexcept;
+    SequencePlanner& operator=(SequencePlanner&&) noexcept;
+    ~SequencePlanner();
+
+    [[nodiscard]] const runtime::SequenceCapacityCurve& capacity_curve() const noexcept;
+    // Whether `main_page_groups` of KV leave room for a dynamic Vision lease of
+    // `pinned_vision_bytes` encoder weights and an image prompt.
+    [[nodiscard]] bool dynamic_vision_fits(std::uint32_t main_page_groups,
+                                           std::size_t pinned_vision_bytes) const;
+    [[nodiscard]] SequencePlan<Variant> finalize(std::uint32_t main_page_groups) &&;
+
+    std::unique_ptr<detail::SequencePlannerImpl<Variant>> impl_;
+};
+
+template <class Variant>
+class RequestBasePlan {
+public:
+    explicit RequestBasePlan(std::unique_ptr<detail::RequestBasePlanImpl<Variant>> impl) noexcept;
+    RequestBasePlan(RequestBasePlan&&) noexcept;
+    RequestBasePlan& operator=(RequestBasePlan&&) noexcept;
+    ~RequestBasePlan();
+
+    [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
+
+    std::unique_ptr<detail::RequestBasePlanImpl<Variant>> impl_;
+};
+
+template <class Variant>
+class RequestPlan {
+public:
+    explicit RequestPlan(std::unique_ptr<detail::RequestPlanImpl<Variant>> impl) noexcept;
+    RequestPlan(RequestPlan&&) noexcept;
+    RequestPlan& operator=(RequestPlan&&) noexcept;
+    ~RequestPlan();
+
+    [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
+
+    std::unique_ptr<detail::RequestPlanImpl<Variant>> impl_;
+};
+
+// The engine-internal fixed-lane execution surface of the Inkling2 family. The call contract is
+// the Qwen3.8 family Program's (src/targets/qwen3_8/export/ninfer/targets/qwen3_8/runtime.h),
+// including its LoRA residency and System One decision calls. Decisions need the LoRA pool, whose
+// adapter slots carry the pointer heads.
+template <class Variant>
+class Program {
+public:
+    explicit Program(std::unique_ptr<detail::ProgramImpl<Variant>> impl) noexcept;
+    ~Program() noexcept;
+
+    Program(const Program&)            = delete;
+    Program& operator=(const Program&) = delete;
+    Program(Program&&)                 = delete;
+    Program& operator=(Program&&)      = delete;
+
+    [[nodiscard]] RequestBasePlan<Variant>
+    plan_request_base(const PreparedPrompt& prompt,
+                      const runtime::ResolvedExecutionOptions& options);
+    [[nodiscard]] RequestPlan<Variant>
+    plan_request_for_lane(std::uint32_t lane, const PreparedPrompt& prompt,
+                          const RequestBasePlan<Variant>& base,
+                          std::span<const std::uint32_t> capture_depths);
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const RequestPlan<Variant>& plan,
+                                      bool include_encoder = true) const noexcept;
+    [[nodiscard]] bool
+    can_admit_lane_after_retained_eviction(std::uint32_t lane, const RequestPlan<Variant>& plan,
+                                           bool include_encoder = true) const noexcept;
+    [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
+    [[nodiscard]] bool
+    ensure_adapter_resident(std::int32_t adapter,
+                            const std::function<void(std::uint32_t)>& release_retained);
+    [[nodiscard]] std::string adapter_scope(std::int32_t adapter) const;
+    [[nodiscard]] std::uint64_t lora_stage_count() const noexcept;
+    [[nodiscard]] double lora_stage_seconds() const noexcept;
+    [[nodiscard]] std::vector<runtime::lora::SlotState> lora_slot_states() const;
+    [[nodiscard]] std::int32_t retained_lane_adapter(std::uint32_t lane) const noexcept;
+    [[nodiscard]] runtime::PrefillStepResult start_prefill_lane(std::uint32_t lane,
+                                                                PreparedPrompt&& prompt,
+                                                                RequestPlan<Variant>&& plan,
+                                                                runtime::TransientRegion transient);
+    // Advances a staged generation prefill or a decision by one unit.
+    [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane);
+    // System One decisions: a prefill-only lane whose units are its state chunks, branch passes
+    // and long-branch chunks. take_decision_lane returns the probabilities and, when the plan
+    // allows reuse, leaves the state [0, state_tokens) retained for a later decision of the same
+    // adapter. A decision-state image (`@decision/inkling2/v1/` aliases) serves only a decision of
+    // exactly that state, adapter and preprocessing.
+    [[nodiscard]] RequestBasePlan<Variant>
+    plan_decision_base(const DecisionPrompt& prompt,
+                       const runtime::ResolvedDecisionOptions& options);
+    [[nodiscard]] RequestPlan<Variant> plan_decision_for_lane(std::uint32_t lane,
+                                                              const DecisionPrompt& prompt,
+                                                              const RequestBasePlan<Variant>& base);
+    [[nodiscard]] runtime::PrefillStepResult
+    start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt, RequestPlan<Variant>&& plan,
+                        runtime::TransientRegion transient);
+    [[nodiscard]] DecisionOutcome take_decision_lane(std::uint32_t lane);
+    [[nodiscard]] bool retained_lane_holds_decision(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::optional<std::string>
+    decision_state_alias(const DecisionPrompt& prompt) const;
+    [[nodiscard]] cache::ContinuationImage
+    export_decision_state_background(std::uint32_t lane) const;
+    [[nodiscard]] std::uint32_t
+    preflight_decision_state_metadata(const cache::SessionCandidateDescriptor& candidate,
+                                      const DecisionPrompt& prompt) const noexcept;
+    [[nodiscard]] std::uint32_t
+    preflight_decision_state(const cache::ContinuationImage& image, const DecisionPrompt& prompt,
+                             std::int32_t adapter,
+                             std::uint32_t* divergence_tokens = nullptr) const noexcept;
+    [[nodiscard]] std::shared_ptr<DecodedContinuation>
+    decode_decision_state(const cache::ContinuationImage& image) const;
+    [[nodiscard]] ContinuationRestoreFailure
+    import_decision_state_lane(std::uint32_t lane, const cache::ContinuationImage& image,
+                               const DecodedContinuation& decoded, const DecisionPrompt& prompt,
+                               std::int32_t adapter, runtime::KvPageFootprint entitlement) noexcept;
+    [[nodiscard]] runtime::BatchedGeneratedRound
+    decode_batch(std::span<const std::uint32_t> lanes,
+                 std::span<const runtime::RoundBudget> budgets);
+    void resolve_prefill_lane(std::uint32_t lane, bool terminal);
+    void retire_lane(std::uint32_t lane);
+    void resolve_pending_batch(std::span<const std::uint32_t> lanes,
+                               std::span<const std::uint32_t> accepted_tokens,
+                               std::span<const std::uint8_t> terminal,
+                               std::span<const std::uint8_t> cancelled);
+    void abort_lane(std::uint32_t lane) noexcept;
+    [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::size_t retained_lane_resident_bytes(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::size_t
+    retained_lane_reused_bytes(std::uint32_t lane, const RequestPlan<Variant>& plan) const noexcept;
+    void evict_retained_lane(std::uint32_t lane) noexcept;
+    [[nodiscard]] cache::ContinuationImage export_continuation_lane(std::uint32_t lane) const;
+    void fence_lane_for_export(std::uint32_t lane);
+    [[nodiscard]] cache::ContinuationImage
+    export_continuation_lane_background(std::uint32_t lane) const;
+    [[nodiscard]] std::vector<PromptBoundaryAlias>
+    boundary_aliases(const PreparedPrompt& prompt) const;
+    [[nodiscard]] std::vector<CapturedContinuation>
+    take_captured_continuations_lane(std::uint32_t lane);
+    [[nodiscard]] std::uint32_t
+    preflight_continuation_metadata(const cache::SessionCandidateDescriptor& candidate,
+                                    const PreparedPrompt& prompt) const noexcept;
+    [[nodiscard]] std::uint32_t
+    preflight_continuation(const cache::ContinuationImage& image, const PreparedPrompt& prompt,
+                           std::uint32_t* divergence_tokens = nullptr) const noexcept;
+    [[nodiscard]] std::shared_ptr<DecodedContinuation>
+    decode_continuation(const cache::ContinuationImage& image) const;
+    [[nodiscard]] ContinuationRestoreFailure
+    import_continuation_lane(std::uint32_t lane, const cache::ContinuationImage& image,
+                             const DecodedContinuation& decoded, const PreparedPrompt& prompt,
+                             std::int32_t adapter, runtime::KvPageFootprint entitlement) noexcept;
+    [[nodiscard]] bool kv_reservation_fits(std::uint32_t text_pages,
+                                           std::uint32_t backend_pages) const noexcept;
+    [[nodiscard]] bool try_grow_decode_headroom(std::uint32_t lane);
+    [[nodiscard]] runtime::KvPageFootprint
+    retained_lane_kv_footprint(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::uint32_t retained_lane_depth(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::uint32_t retained_lane_boundary_tokens(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::string retained_lane_digest(std::uint32_t lane) const;
+    [[nodiscard]] std::vector<SlotCheckpoint> retained_lane_checkpoints(std::uint32_t lane) const;
+    [[nodiscard]] runtime::RetainedSessionSnapshot save_retained_lane(std::uint32_t lane,
+                                                                      std::string_view binding);
+    [[nodiscard]] std::uint32_t
+    restore_retained_lane(std::uint32_t lane, std::span<const std::uint8_t> snapshot,
+                          std::string_view binding,
+                          const std::function<void(std::uint32_t)>& release_retained);
+    [[nodiscard]] GenerationTimings generation_timings_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] MemorySummary memory_summary() const noexcept;
+    void reset_memory_peaks() noexcept;
+
+private:
+    std::unique_ptr<detail::ProgramImpl<Variant>> impl_;
+};
+
+template <class Variant>
+[[nodiscard]] SequencePlanner<Variant> make_sequence_planner(DeviceContext& device,
+                                                             const EngineOptions& options,
+                                                             runtime::lora::StartupSlots lora);
+
+template <class Variant>
+[[nodiscard]] std::unique_ptr<Program<Variant>>
+create_program(const typename Variant::ModelView& model, SequencePlan<Variant>&& plan,
+               DeviceContext& device, std::string_view model_id, std::string_view weights_id,
+               std::span<const std::uint8_t> artifact_fingerprint);
+
+} // namespace ninfer::targets::inkling2

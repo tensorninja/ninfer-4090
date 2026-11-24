@@ -80,6 +80,12 @@ std::string_view format_name(NumericFormat format) noexcept {
         return "W8G32_F16S";
     case NumericFormat::NVFP4:
         return "NVFP4";
+    case NumericFormat::E2M1:
+        return "E2M1";
+    case NumericFormat::E4M3FN:
+        return "E4M3FN";
+    case NumericFormat::UE8M0:
+        return "UE8M0";
     }
     return {};
 }
@@ -92,6 +98,8 @@ std::string_view layout_name(StorageLayout layout) noexcept {
         return "row-split-k128-v1";
     case StorageLayout::BlockScaleK16M128x4V1:
         return "blockscale-k16-m128x4-v1";
+    case StorageLayout::ExpertPlaneRowMajorV1:
+        return "expert-plane-row-major-v1";
     }
     return {};
 }
@@ -122,6 +130,20 @@ std::uint64_t tensor_encoded_size(StorageLayout layout, NumericFormat format,
         return checked_mul(elements, direct_word_bytes(format), "tensor encoded size");
     }
 
+    if (layout == StorageLayout::ExpertPlaneRowMajorV1) {
+        if (shape.size() != 3 || shape[0] == 0 || shape[1] == 0 || shape[2] == 0) {
+            throw ArtifactError("expert plane requires a positive rank-three shape");
+        }
+        auto columns = shape[2];
+        if (format == NumericFormat::E2M1) {
+            if (columns % 2 != 0) { throw ArtifactError("packed E2M1 requires even row width"); }
+            columns /= 2;
+        } else if (format != NumericFormat::E4M3FN && format != NumericFormat::UE8M0) {
+            throw ArtifactError("expert plane requires E2M1, E4M3FN or UE8M0");
+        }
+        return checked_mul(checked_mul(shape[0], shape[1], "expert rows"), columns,
+                           "expert plane bytes");
+    }
     if (layout == StorageLayout::RowSplitK128V1) {
         if (shape.size() != 2 || shape[0] == 0 || shape[1] == 0) {
             throw ArtifactError("row-split-k128-v1 requires a positive rank-two shape");

@@ -1,19 +1,27 @@
 #pragma once
 
-// INT8 Tensor Core primitives for large-token (prefill) quantized GEMM on sm_89.
+// INT8 Tensor Core primitives for large-token (prefill) groupwise-int GEMM on sm_89.
 //
-// Ada runs mma.sync.m16n8k32.s32.s8.s8.s32 at 660.6 TOPS, four times the
-// 165.2 TFLOPS BF16-with-FP32-accumulate rate, and covers twice the K depth per
-// instruction. Q4G64 codes live in [-8, 7] and Q5G64 codes in [-16, 15], so both
-// fit INT8 exactly: the weight side of an INT8 route carries no additional
-// quantization error and needs no floating-point decode at all.
+// Ada runs mma.sync.m16n8k32.s32.s8.s8.s32 at 686 TOPS, four times the BF16-with-FP32-accumulate
+// rate. Q4G64 codes live in [-8, 7] and Q5G64 codes in [-16, 15], so a code scaled by an exact
+// power of two (16q for Q4, 8q for Q5) is still an exact INT8 value and the weight side of the
+// route carries no additional quantization error.
 //
-// The helpers below convert four consecutive stored codes into the four signed
-// bytes of one MMA A-fragment register using integer logic only. Both forms were
-// verified exhaustively against Q4SimtDecodeAtom and Q5ScalarDecodeAtom
-// (all 65536 Q4 code pairs; all Q5 code-pair x high-byte x nibble-offset cases).
-
-#include "ops/common/mma.cuh"
+// Both operand sides use a fixed **lane order** inside every 64-channel quant group. Because a
+// group's INT32 dot product is exact, any permutation of K applied identically to both operands
+// leaves it bit-identical; the order below is the one that makes both sides cheap.
+//
+// MMA lane (gr, gc) owns 16-channel block gc of the group for every k-slot it holds. On the weight
+// side one 8-byte load of a row-split code row yields that block as two words whose low nibbles
+// are the even channels and high nibbles the odd ones, so its four B registers are
+//
+//   k32 step 0: b0 = channels {0 2 4 6},    b1 = {1 3 5 7}
+//   k32 step 1: b0 = channels {8 10 12 14}, b1 = {9 11 13 15}     (relative to 16 * gc)
+//
+// each a single mask (and shift) away. act_quant_g64 stores the activation so that 16-byte chunk c
+// of the group holds those registers for all four blocks: chunk c, bytes 4 * gc .. 4 * gc + 3 are
+// register c (in the order above) of block gc. One ldmatrix.x4 per k32 step then yields the four A
+// registers of a 16-token tile directly.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -22,78 +30,82 @@
 
 namespace ninfer::ops::detail {
 
-// Activation quantization group. Matches Q4G64/Q5G64 so one activation scale
-// spans exactly the K extent of one weight group.
+// Activation quantization group. Matches Q4G64/Q5G64 so one activation scale spans exactly the K
+// extent of one weight group.
 inline constexpr int kInt8ActGroupK = 64;
 
-// Symmetric INT8 range. -128 is excluded so negation is exact and the decode
-// stays symmetric with the weight codes.
+// Symmetric INT8 range. -128 is excluded so negation is exact and the decode stays symmetric with
+// the weight codes.
 inline constexpr float kInt8ActMax = 127.0f;
 
-// Spread four consecutive stored codes into one nibble per byte lane, in K order.
-//
-// Storage packs code 2j in the low nibble of byte j and code 2j+1 in the high
-// nibble, so two consecutive bytes carry exactly the four codes an A-fragment
-// register needs. __byte_perm replicates the pair to {b0, b0, b1, b1}; the two
-// masked selections then place n0..n3 in byte lanes 0..3.
-__device__ __forceinline__ std::uint32_t int8_spread_code_nibbles(std::uint32_t packed_pair) {
-    const std::uint32_t d = __byte_perm(packed_pair, 0u, 0x1100u);
-    return (d & 0x000F000Fu) | ((d >> 4) & 0x0F000F00u);
+// Stored byte of channel `j` (0 <= j < 64) within its quant group (see the file comment).
+__host__ __device__ constexpr int int8_lane_order_position(int j) {
+    const int q        = j & 15;
+    const int reg      = 2 * (q >> 3) + (q & 1); // B register of the block
+    const int byte     = (q & 7) >> 1;           // byte lane within the register
+    const int block_gc = j >> 4;
+    return 16 * reg + 4 * block_gc + byte;
 }
 
-// Sign-extend a 4-bit code in each byte lane to int8.
-// (x & 0x08) * 0x1E == 0xF0 exactly when the code is negative, and 0x08 * 0x1E
-// fits one byte, so the multiply never carries between lanes.
-__device__ __forceinline__ std::uint32_t int8_sign_extend_4(std::uint32_t x) {
-    return x | ((x & 0x08080808u) * 0x1Eu);
+// int32 -> float without I2F. An MMA whose addend is kInt8MagicSeed leaves 1.5 * 2^23 + d in the
+// accumulator, which reinterpreted as FP32 is exact for |d| < 2^22 (every lifted Q4/Q5 group dot
+// is below 2^20.0). Then fma(f, w, -1.5 * 2^23 * w) == round(d * w): the bias product is exact
+// because w has at most 11 significant bits, and the FMA rounds d * w once, exactly as
+// (float)d * w does. I2F issues at 16 lanes/clk/SM on sm_89, a quarter of the FFMA rate.
+inline constexpr std::uint32_t kInt8MagicSeed = 0x4B400000u;
+inline constexpr float kInt8MagicBias         = 12582912.0f; // 1.5 * 2^23
+
+// Q4 code lift. `w` holds channels 2i (low nibble) and 2i + 1 (high nibble) of byte i. The results
+// are 16 * code in each byte lane: the even channels, then the odd channels.
+__device__ __forceinline__ std::uint32_t q4_lift_even(std::uint32_t w) {
+    return (w << 4) & 0xF0F0F0F0u;
 }
 
-// Sign-extend a 5-bit code in each byte lane to int8. 0x10 * 0x0E == 0xE0.
-__device__ __forceinline__ std::uint32_t int8_sign_extend_5(std::uint32_t x) {
-    return x | ((x & 0x10101010u) * 0x0Eu);
+__device__ __forceinline__ std::uint32_t q4_lift_odd(std::uint32_t w) { return w & 0xF0F0F0F0u; }
+
+// Place bits 0, 2, 4, 6 of `h` at bit 7 of byte lanes 0..3. Bit 2a lands at 2a + 6b + 7 for each
+// multiplier term b; wanted terms (a == b) never share a position with another term, and at most
+// two unwanted terms meet at any (odd) position, so their carries stop in an even bit the mask
+// drops. Verified exhaustively over all 256 inputs.
+__device__ __forceinline__ std::uint32_t q5_sign_bits(std::uint32_t h) {
+    return ((h & 0x55u) * 0x02082080u) & 0x80808080u;
 }
 
-// Place four consecutive Q5 high bits at bit 4 of byte lanes 0..3.
-//
-// The high plane is a lane-major bitstream: the high bit of code c is
-// high[c >> 3] bit (c & 7). Four consecutive codes therefore occupy four
-// consecutive bits of one byte, starting at bit 0 or bit 4. The multiply moves
-// bit i to bit 8i + 4; the 16 partial products land on 16 distinct bit
-// positions, so nothing carries and the mask keeps only the four wanted bits.
-__device__ __forceinline__ std::uint32_t int8_spread_high_bits(std::uint32_t high_byte,
-                                                               int bit_offset) {
-    const std::uint32_t h = (high_byte >> bit_offset) & 0xFu;
-    return (h * 0x02040810u) & 0x10101010u;
+// Q5 code lift: 8 * code in each byte lane. The four low code bits come from the nibble; the high
+// plane bit is the two's-complement sign of the 5-bit code and lands at bit 7. `h` holds the high
+// bits of the same eight channels as `w`, channel c at bit c.
+__device__ __forceinline__ std::uint32_t q5_lift_even(std::uint32_t w, std::uint32_t h) {
+    return ((w << 3) & 0x78787878u) | q5_sign_bits(h);
 }
 
-// Four consecutive Q4G64 codes -> one MMA A-fragment register (4 signed bytes).
-__device__ __forceinline__ std::uint32_t q4_codes_to_s8x4(std::uint32_t packed_pair) {
-    return int8_sign_extend_4(int8_spread_code_nibbles(packed_pair));
+__device__ __forceinline__ std::uint32_t q5_lift_odd(std::uint32_t w, std::uint32_t h) {
+    return ((w >> 1) & 0x78787878u) | q5_sign_bits(h >> 1);
 }
 
-// Four consecutive Q5G64 codes -> one MMA A-fragment register (4 signed bytes).
-// `bit_offset` is (first_code_index & 7); it is 0 or 4 for every A-fragment.
-__device__ __forceinline__ std::uint32_t q5_codes_to_s8x4(std::uint32_t packed_pair,
-                                                          std::uint32_t high_byte, int bit_offset) {
-    const std::uint32_t nibbles = int8_spread_code_nibbles(packed_pair);
-    return int8_sign_extend_5(nibbles | int8_spread_high_bits(high_byte, bit_offset));
+// d = a * b + {seed, seed, seed, seed}
+__device__ __forceinline__ void mma_s8_seeded(int (&d)[4], const unsigned (&a)[4], unsigned b0,
+                                              unsigned b1, std::uint32_t seed) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(seed));
 }
 
-// Round-to-nearest-even float -> int8 with saturation, matching the quantizer
-// oracle. cvt.rni.s8.f32 saturates, so no explicit clamp is needed.
+// d += a * b
+__device__ __forceinline__ void mma_s8_accumulate(int (&d)[4], const unsigned (&a)[4], unsigned b0,
+                                                  unsigned b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Round-to-nearest-even float -> int8 with saturation, matching the quantizer oracle.
+// cvt.rni.s8.f32 saturates, so no explicit clamp is needed.
 __device__ __forceinline__ int int8_quantize_rn(float v) {
     int r;
     asm volatile("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(r) : "f"(v));
     return r;
-}
-
-// Pack four signed values into the four byte lanes of one word.
-__device__ __forceinline__ std::uint32_t int8_pack_s8x4(int a, int b, int c, int d) {
-    const std::uint32_t lo = __byte_perm(static_cast<std::uint32_t>(a),
-                                         static_cast<std::uint32_t>(b), 0x0040u);
-    const std::uint32_t hi = __byte_perm(static_cast<std::uint32_t>(c),
-                                         static_cast<std::uint32_t>(d), 0x0040u);
-    return __byte_perm(lo, hi, 0x5410u);
 }
 
 } // namespace ninfer::ops::detail

@@ -5,6 +5,7 @@
 #include "ops/launcher/speculative_round.h"
 
 #include "ops/common/math.h"
+#include "ops/kernel/speculative_block_accept.cuh"
 #include "ops/kernel/speculative_round.cuh"
 #include "core/device.h"
 
@@ -95,6 +96,61 @@ void speculative_accept_greedy_drafts_launch(const Tensor& target_tokens, const 
         static_cast<std::int32_t*>(licensed_tokens.data),
         static_cast<std::int32_t*>(licensed_counts.data), static_cast<std::int32_t*>(accepted.data),
         configs, token_domain, cols, partial_blocks, groups, scratch, layout.bytes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void speculative_prepare_block_verify_ids_launch(const Tensor& anchors, const Tensor& drafts,
+                                                 Tensor& verify_ids, cudaStream_t stream) {
+    const int batch = drafts.ne[0];
+    const int k     = drafts.ne[1];
+    block_verify_ids_kernel<<<1, 128, 0, stream>>>(static_cast<const std::int32_t*>(anchors.data),
+                                                   static_cast<const std::int32_t*>(drafts.data),
+                                                   static_cast<std::int32_t*>(verify_ids.data), k,
+                                                   batch);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void speculative_accept_block_drafts_launch(const Tensor& target_logits, const Tensor& draft_logits,
+                                            const Tensor& drafts, const Tensor& lengths,
+                                            Tensor& licensed_tokens, Tensor& licensed_counts,
+                                            Tensor& accepted, std::int32_t token_domain,
+                                            const SamplingConfig* configs,
+                                            const SamplingConfig* draft_configs,
+                                            DeviceSpan workspace, cudaStream_t stream) {
+    const BlockAcceptColumns columns{
+        .target        = static_cast<const float*>(target_logits.data),
+        .drafts        = static_cast<const __nv_bfloat16*>(draft_logits.data),
+        .ids           = static_cast<const std::int32_t*>(drafts.data),
+        .configs       = configs,
+        .draft_configs = draft_configs,
+        .physical_rows = target_logits.ne[0],
+        .token_domain  = token_domain,
+        .k             = drafts.ne[1],
+        .batch         = drafts.ne[0],
+    };
+    const int cols                       = 2 * columns.k + 1;
+    const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, cols);
+    const std::int32_t partial_blocks    = div_up(token_domain, kSamplerPartialTileItems);
+    const std::int32_t groups            = sampler_group_count(partial_blocks);
+    const SamplingWorkspace scratch      = layout.bind(workspace);
+    const auto batch                     = static_cast<unsigned int>(columns.batch);
+    block_accept_partial_kernel<<<dim3(static_cast<unsigned int>(partial_blocks),
+                                       static_cast<unsigned int>(cols), batch),
+                                  kSamplerBlock, 0, stream>>>(columns, scratch, layout.bytes);
+    CUDA_CHECK(cudaGetLastError());
+    block_accept_group_kernel<<<dim3(static_cast<unsigned int>(groups),
+                                     static_cast<unsigned int>(cols), batch),
+                                kSamplerGroupBlock, 0, stream>>>(columns, partial_blocks, scratch,
+                                                                 layout.bytes);
+    CUDA_CHECK(cudaGetLastError());
+    block_accept_final_kernel<<<dim3(static_cast<unsigned int>(cols), batch), kSamplerGroupBlock, 0,
+                                stream>>>(columns, partial_blocks, groups, scratch, layout.bytes);
+    CUDA_CHECK(cudaGetLastError());
+    block_accept_commit_kernel<<<batch, 32, 0, stream>>>(
+        columns, static_cast<const std::int32_t*>(lengths.data),
+        static_cast<std::int32_t*>(licensed_tokens.data),
+        static_cast<std::int32_t*>(licensed_counts.data), static_cast<std::int32_t*>(accepted.data),
+        scratch, layout.bytes);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "ops/common/act_quant_g64.h"
 #include "ops/common/small_t_rowsplit_mma.h"
 
 #include <cuda_runtime.h>
@@ -17,12 +18,6 @@ struct Q4LinearSwiGluInt8Workspace {
     float* scales      = nullptr;
 };
 
-// The INT8 GEMM contracts whole 256-element weight super-groups, so K is padded
-// to that boundary rather than to the 128 the BF16 routes use.
-constexpr std::int32_t q4_linear_swiglu_int8_padded_k(std::int32_t k) noexcept {
-    return ((k + 255) / 256) * 256;
-}
-
 // The quantized activation staging is O(T), so the route processes tokens in
 // bounded tiles and its workspace never scales with the context length. At
 // K = 5120 a tile costs 5,440 bytes per token, so the cap holds the workspace at
@@ -34,9 +29,6 @@ inline constexpr std::int32_t kQ4LinearSwiGluInt8MaxTokenTile = 4096;
 constexpr std::int32_t q4_linear_swiglu_int8_token_tile(std::int32_t cols) noexcept {
     return cols < kQ4LinearSwiGluInt8MaxTokenTile ? cols : kQ4LinearSwiGluInt8MaxTokenTile;
 }
-
-// Token tile of the registered INT8 schedule; the workspace is sized per slice.
-[[nodiscard]] std::int32_t q4_linear_swiglu_int8_block_cols() noexcept;
 
 void q4_linear_swiglu_int8_folded_launch(const Tensor& x, const Weight& w, Tensor& out,
                                          const Q4LinearSwiGluInt8Workspace& scratch,

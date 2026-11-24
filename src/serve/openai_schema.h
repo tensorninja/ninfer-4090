@@ -28,6 +28,9 @@ GenerationRequest parse_chat_completion_request(const nlohmann::json& body,
 
 std::optional<bool> parse_openai_preserve_thinking(const nlohmann::json& body);
 
+std::optional<ReasoningEffort> parse_numeric_effort(const nlohmann::json& value,
+                                                    const RequestLimits& limits, const char* param);
+
 // Non-streaming chat completion response body (JSON string). When `reasoning` is
 // non-empty it is attached as `message.reasoning_content` (the DeepSeek/vLLM-style
 // convention consumed by Chatbox, Open WebUI, etc.), leaving `content` = answer.
@@ -94,6 +97,11 @@ struct OpenAIModel {
     bool decisions                 = false;
     std::uint32_t max_state_tokens = 0;
 };
+
+// A decision adapter's model object. The lane context bounds both the target's declared
+// state-plus-branch row (`context_window`) and its state (`max_state_tokens`).
+OpenAIModel decision_model(std::string id, const DecisionLimits& limits, std::uint32_t max_context,
+                           bool vision);
 
 std::string make_models_list(std::span<const OpenAIModel> models, std::int64_t created);
 std::string make_model_object(const OpenAIModel& model, std::int64_t created);

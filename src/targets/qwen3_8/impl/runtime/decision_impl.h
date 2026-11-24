@@ -77,30 +77,6 @@ void upload_i32(const std::vector<std::int32_t>& host, const Tensor& device, cud
                                stream));
 }
 
-// The pointer head planes of one bank slot.
-struct DecisionHeadPlanes {
-    Tensor query_weight;
-    Tensor query_bias;
-    Tensor key_weight;
-    Tensor key_bias;
-};
-
-template <class Lora>
-DecisionHeadPlanes decision_head_planes(const Lora& lora, std::int32_t slot) {
-    const DecisionHeadWeights& head = lora.decision_head;
-    if (!head.present() || slot < 0 || static_cast<std::uint32_t>(slot) >= lora.slots) {
-        throw std::logic_error("decision adapter slot holds no pointer head");
-    }
-    const auto at = [&](const Tensor& plane) {
-        Tensor out = plane;
-        out.data   = static_cast<std::uint8_t*>(plane.data) +
-                   head.slot_stride * static_cast<std::size_t>(slot);
-        return out;
-    };
-    return DecisionHeadPlanes{at(head.query_weight), at(head.query_bias), at(head.key_weight),
-                              at(head.key_bias)};
-}
-
 // One decision unit's head scratch, in the allocation order build_workspace_plan reserves as
 // WorkspacePlan::decision_head.
 struct DecisionHeadScratch {
@@ -168,7 +144,7 @@ schedule::PrefillContext ProgramImplCore::decision_prefill_context(SequenceState
                                     current_slot == checkpoint ? resident : checkpoint,
                                     0,
                                     nullptr,
-                                    lora_slot(sequence.adapter),
+                                    lora_residency_.slot_of(sequence.adapter),
                                     qwen3_8::TextPhase::Decision,
                                     sequence.rope_delta};
 }
@@ -203,7 +179,7 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
         prompt.state.has_media() != !prompt.state.patches.empty()) {
         throw std::invalid_argument("decision state metadata or media payload is incomplete");
     }
-    if (prompt.state.has_media() && (!vision_enabled || !model.vision)) {
+    if (prompt.state.has_media() && (!vision_enabled || (!model.vision && !leased_weights))) {
         throw std::invalid_argument("Vision is disabled for this Engine");
     }
     if (std::any_of(
@@ -211,28 +187,7 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
             [](const VisionItem& item) { return item.modality != PromptModality::Image; })) {
         throw std::invalid_argument("decisions support image media only");
     }
-    std::uint64_t cursor = 0;
-    for (const DecisionBranch& branch : prompt.branches) {
-        if (branch.begin != cursor || branch.length < 2 ||
-            branch.length > prompt.branch_tokens.size() - cursor) {
-            throw std::invalid_argument("decision branches must tile their token buffer");
-        }
-        if (branch.option_readouts.empty() ||
-            branch.option_readouts.size() > kMaximumDecisionOptions) {
-            throw std::invalid_argument("decision question option count is outside [1, 255]");
-        }
-        const std::vector<std::uint32_t>& readouts = branch.option_readouts;
-        for (std::size_t option = 0; option < readouts.size(); ++option) {
-            if (readouts[option] >= branch.length - 1 ||
-                (option != 0 && readouts[option] <= readouts[option - 1])) {
-                throw std::invalid_argument("decision option readouts must ascend inside the branch");
-            }
-        }
-        cursor += branch.length;
-    }
-    if (cursor != prompt.branch_tokens.size()) {
-        throw std::invalid_argument("decision branches must end their token buffer");
-    }
+    runtime::decision::validate_layout(prompt);
     for (const auto* tokens : {&prompt.state.token_ids, &prompt.branch_tokens}) {
         for (const TokenId id : *tokens) {
             if (id < 0 || id >= TextConfig::token_domain) {
@@ -242,37 +197,14 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
         }
     }
 
-    const std::uint32_t pass_columns = std::min(prefill_chunk, capacity);
-    auto plan                        = std::make_shared<DecisionPlan>();
-    plan->state_tokens               = state;
-    plan->input_tokens = state + static_cast<std::uint32_t>(prompt.branch_tokens.size());
-    plan->pass_columns               = pass_columns;
-    for (std::uint32_t index = 0; index < prompt.branches.size(); ++index) {
-        const std::uint32_t length = prompt.branches[index].length;
-        if (length > pass_columns) {
-            plan->long_branches.push_back(index);
-            plan->branch_units += 1ULL + (static_cast<std::uint64_t>(length) - 1ULL) / pass_columns;
-            plan->scratch_extent = std::max(plan->scratch_extent, length);
-            continue;
-        }
-        auto pass = std::find_if(plan->passes.begin(), plan->passes.end(),
-                                 [&](const DecisionPlan::Pass& candidate) {
-                                     return candidate.columns + length <= pass_columns;
-                                 });
-        if (pass == plan->passes.end()) {
-            plan->passes.emplace_back();
-            pass = std::prev(plan->passes.end());
-            ++plan->branch_units;
-        }
-        pass->branches.push_back(index);
-        pass->columns += length;
-    }
+    auto plan = std::make_shared<DecisionPlan>(
+        runtime::decision::plan_decision(prompt, std::min(prefill_chunk, capacity)));
     if (decision_context_tokens(prompt) > capacity) {
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
                            "decision state and its longest branch exceed Engine context capacity");
     }
-    plan->logit_scale = static_cast<float>(
-        1.0 / (std::sqrt(static_cast<double>(Variant::DecisionConfig::pointer_dim)) * temperature));
+    plan->logit_scale =
+        runtime::decision::pointer_logit_scale(Variant::DecisionConfig::pointer_dim, temperature);
     plan->retain_state = options.allow_prefix_reuse;
 
     auto base                            = std::make_unique<RequestBasePlanImpl>();
@@ -290,7 +222,8 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
                 static_cast<std::uint32_t>(item.scatter_indices.back()) >= state) {
                 throw std::invalid_argument("decision image consumer spans are invalid");
             }
-            if (schedule::VisionContext::workspace_bytes(item) > work.capacity()) {
+            if (schedule::VisionContext::workspace_bytes(item) >
+                (encoder_work ? encoder_work->capacity() : work.capacity())) {
                 throw std::invalid_argument(
                     "decision image exceeds the Program workspace envelope");
             }
@@ -301,7 +234,7 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
         }
         base->vision_control              = std::move(control);
         base->summary.transient_alignment = 256;
-        base->summary.transient_bytes     = base->vision_transient_bytes;
+        base->summary.transient_bytes     = encoder_work ? 0 : base->vision_transient_bytes;
     }
     base->text_kv_page_entitlement       = pages_for_tokens(state + plan->scratch_extent);
     base->text_kv_page_ceiling           = base->text_kv_page_entitlement;
@@ -311,7 +244,7 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
                      .backend_kv_pages = 0,
     };
     base->summary.service_work_quanta =
-        decision_state_units(state, 0, pass_columns, base->vision_control.get()) +
+        decision_state_units(state, 0, plan->pass_columns, base->vision_control.get()) +
         plan->branch_units;
     base->adapter            = options.adapter;
     base->allow_prefix_reuse = options.allow_prefix_reuse;
@@ -355,6 +288,15 @@ RequestPlan ProgramImplCore::plan_decision_for_lane(std::uint32_t lane, const De
         plan->reuse      = ReusePath::AppendAtFrontier;
         plan->reuse_base = sequence.execution_frontier;
     }
+    if (sequence.kv && sequence.kv->text.tail_page_count() && base.vision_control &&
+        std::any_of(base.vision_control->items.begin(), base.vision_control->items.end(),
+                    [&](const auto& item) {
+                        return static_cast<std::uint32_t>(item.scatter_indices.back()) >=
+                               plan->reuse_base;
+                    })) {
+        plan->reuse      = ReusePath::FullReset;
+        plan->reuse_base = 0;
+    }
     plan->summary.reusable_prompt_tokens = plan->reuse_base;
     plan->summary.transient_alignment    = 1;
     plan->summary.transient_bytes        = 0;
@@ -372,6 +314,7 @@ RequestPlan ProgramImplCore::plan_decision_for_lane(std::uint32_t lane, const De
                          schedule::VisionContext::output_transient_bytes(item.merged_count));
         }
         if (!vision.uses.empty()) {
+            if (encoder_work) { plan->summary.transient_bytes = 0; }
             plan->summary.transient_alignment = 256;
             plan->vision                      = std::move(vision);
         }
@@ -380,6 +323,9 @@ RequestPlan ProgramImplCore::plan_decision_for_lane(std::uint32_t lane, const De
         decision_state_units(decision.state_tokens, plan->reuse_base, decision.pass_columns,
                              base.vision_control.get()) +
         decision.branch_units;
+    plan->summary.kv_tail_pages = plan->vision.has_value() ? tail.tail_pages() : 0;
+    plan->summary.admission.main_kv_pages =
+        plan->text_kv_page_entitlement + plan->summary.kv_tail_pages;
     return RequestPlan(std::move(plan));
 }
 
@@ -434,6 +380,13 @@ ProgramImplCore::start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt
         }
         sequence.text_kv_valid = base;
         bind_sequence_kv(sequence);
+        if (request_plan.vision && encoder_work) {
+            request.vision_lease = std::make_unique<runtime::VisionLease>(
+                decoder->text_kv.pool(), *model.pinned_vision,
+                lease_layout.weights.bind(tail.alias()), device.stream);
+            auto out  = lease_layout.output.bind(tail.alias());
+            transient = {static_cast<std::byte*>(out.data), out.bytes, 256};
+        }
         materialize_sequence_kv(sequence, state + decision_plan->scratch_extent, 0);
         sequence.rope_delta = prompt.state.rope_delta;
 
@@ -466,7 +419,9 @@ ProgramImplCore::start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt
         auto& staged = *request.decision;
         if (staged.vision_plan) {
             staged.vision = std::make_unique<schedule::VisionPrefillSession>(
-                device, model, work, staged.prompt.state, *staged.vision_plan, transient);
+                device, leased_weights ? *leased_weights : *model.vision,
+                encoder_work ? *encoder_work : work, staged.prompt.state, *staged.vision_plan,
+                transient);
         }
         request.decision->outcome.probabilities.resize(questions);
         request.decision->outcome.reused_state_tokens = base;
@@ -509,7 +464,9 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
             mark_workspace_usage(workspace_plan.decision_pass);
             schedule::PrefillChunkResult result;
             if (decision.prompt.state.has_media()) {
-                if (decision.vision) { mark_workspace_usage(workspace_plan.vision_encode); }
+                if (decision.vision && !encoder_work) {
+                    mark_workspace_usage(workspace_plan.vision_encode);
+                }
                 result = schedule::prefill_multimodal_chunk(context, decision.prompt.state,
                                                             decision.vision.get(), nominal,
                                                             std::nullopt, false);
@@ -525,6 +482,10 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
             }
             processed = result.processed_tokens;
             decision.state_cursor += processed;
+            if (request.vision_lease &&
+                decision.state_cursor >= decision.vision_plan->uses.back().end) {
+                request.vision_lease.reset();
+            }
             sequence.text_kv_valid = decision.state_cursor;
             if (decision.state_cursor == plan.state_tokens && decision.vision) {
                 decision.outcome.vision_seconds = decision.vision->elapsed_seconds();
@@ -553,7 +514,8 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
         return runtime::PrefillStepResult{.summary                 = summary,
                                           .processed_prompt_tokens = processed,
                                           .complete                = decision.complete,
-                                          .host_input_consumed     = host_input_consumed};
+                                          .host_input_consumed     = host_input_consumed,
+                                          .holding_kv_tail         = bool(request.vision_lease)};
     } catch (...) {
         try {
             device.synchronize();
@@ -566,59 +528,32 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
 void ProgramImplCore::decision_pass_unit(SequenceState& sequence,
                                          RequestControl::Decision& decision,
                                          const DecisionPlan::Pass& pass) {
-    const DecisionPrompt& prompt = decision.prompt;
-    const DecisionPlan& plan     = *decision.plan;
-    std::vector<TokenId> ids;
-    ids.reserve(pass.columns);
-    std::vector<schedule::DecisionSegment> segments;
-    segments.reserve(pass.branches.size());
-    // Per question: its decide column in `queries`, its first option column in `keys` and its
-    // option count (the pointer_head_score table).
-    std::vector<std::int32_t> query_columns;
-    std::vector<std::int32_t> key_columns;
-    std::vector<std::int32_t> questions;
-    query_columns.reserve(pass.branches.size());
-    questions.reserve(3 * pass.branches.size());
-    for (const std::uint32_t index : pass.branches) {
-        const DecisionBranch& branch = prompt.branches[index];
-        const auto column            = static_cast<std::int32_t>(ids.size());
-        const auto length            = static_cast<std::int32_t>(branch.length);
-        segments.push_back(schedule::DecisionSegment{.column = column, .length = length});
-        const auto first = prompt.branch_tokens.begin() + static_cast<std::ptrdiff_t>(branch.begin);
-        ids.insert(ids.end(), first, first + length);
-        questions.push_back(static_cast<std::int32_t>(query_columns.size()));
-        questions.push_back(static_cast<std::int32_t>(key_columns.size()));
-        questions.push_back(static_cast<std::int32_t>(branch.option_readouts.size()));
-        query_columns.push_back(column + length - 1);
-        for (const std::uint32_t readout : branch.option_readouts) {
-            key_columns.push_back(column + static_cast<std::int32_t>(readout));
-        }
-    }
-    if (ids.size() != pass.columns) {
-        throw std::logic_error("decision pass does not hold its planned columns");
-    }
-
+    const DecisionPlan& plan = *decision.plan;
+    const runtime::decision::PassReadouts readouts =
+        runtime::decision::pass_readouts(decision.prompt, pass);
     schedule::PrefillContext context = decision_prefill_context(
         sequence, plan.state_tokens,
         LinearStateSlots::current_state_slot(sequence.lane, max_concurrency));
     mark_workspace_usage(workspace_plan.decision_pass);
-    schedule::decision_pass(context, ids, segments);
+    schedule::decision_pass(context, readouts.ids, readouts.segments);
 
-    const DecisionHeadPlanes head = decision_head_planes(*model.lora, lora_slot(sequence.adapter));
-    const auto chunk = static_cast<std::int32_t>(std::min(prefill_chunk, capacity));
-    const auto query_count = static_cast<std::int32_t>(query_columns.size());
-    const auto key_count   = static_cast<std::int32_t>(key_columns.size());
+    const runtime::lora::DecisionHeadPlanes head = model.lora->decision_head.slot(
+        lora_residency_.slot_of(sequence.adapter), model.lora->slots);
+    const auto chunk       = static_cast<std::int32_t>(std::min(prefill_chunk, capacity));
+    const auto query_count = static_cast<std::int32_t>(readouts.query_columns.size());
+    const auto key_count   = static_cast<std::int32_t>(readouts.key_columns.size());
     work.reset();
     mark_workspace_usage(workspace_plan.decision_head);
     const DecisionHeadScratch scratch = allocate_decision_head(work, chunk);
     Tensor queries                    = scratch.queries.slice(1, 0, query_count);
-    project_readouts(prefill_hidden, query_columns, scratch.query_columns, scratch.query_hidden,
-                     head.query_weight, head.query_bias, queries, device.stream);
+    project_readouts(prefill_hidden, readouts.query_columns, scratch.query_columns,
+                     scratch.query_hidden, head.query_weight, head.query_bias, queries,
+                     device.stream);
     Tensor keys = scratch.keys.slice(1, 0, key_count);
-    project_readouts(prefill_hidden, key_columns, scratch.key_columns, scratch.key_hidden,
+    project_readouts(prefill_hidden, readouts.key_columns, scratch.key_columns, scratch.key_hidden,
                      head.key_weight, head.key_bias, keys, device.stream);
     const Tensor table = scratch.questions.slice(1, 0, query_count);
-    upload_i32(questions, table, device.stream);
+    upload_i32(readouts.questions, table, device.stream);
     Tensor probabilities = scratch.probabilities.slice(1, 0, key_count).view({key_count});
     ops::pointer_head_score(queries, keys, table, plan.logit_scale, probabilities, device.stream);
     CUDA_CHECK(cudaMemcpyAsync(decision_host->data(), probabilities.data, probabilities.bytes(),
@@ -626,13 +561,11 @@ void ProgramImplCore::decision_pass_unit(SequenceState& sequence,
     device.synchronize();
     work.reset();
 
-    const auto* host = static_cast<const float*>(decision_host->data());
-    for (std::size_t question = 0; question < pass.branches.size(); ++question) {
-        const auto first = static_cast<std::size_t>(questions[3 * question + 1]);
-        const auto count = static_cast<std::size_t>(questions[3 * question + 2]);
-        decision.outcome.probabilities[pass.branches[question]].assign(host + first,
-                                                                        host + first + count);
-    }
+    runtime::decision::store_pass_probabilities(
+        pass, readouts,
+        std::span<const float>(static_cast<const float*>(decision_host->data()),
+                               static_cast<std::size_t>(key_count)),
+        decision.outcome);
 }
 
 std::uint32_t ProgramImplCore::decision_long_unit(SequenceState& sequence,
@@ -669,15 +602,11 @@ std::uint32_t ProgramImplCore::decision_long_unit(SequenceState& sequence,
     const std::uint32_t end = begin + result.processed_tokens;
     const bool final        = end == branch.length;
 
-    std::vector<std::int32_t> key_columns;
-    for (const std::uint32_t readout : branch.option_readouts) {
-        if (readout >= begin && readout < end) {
-            key_columns.push_back(static_cast<std::int32_t>(readout - begin));
-        }
-    }
+    const std::vector<std::int32_t> key_columns =
+        runtime::decision::chunk_option_columns(branch, begin, end);
     if (!key_columns.empty() || final) {
-        const DecisionHeadPlanes head =
-            decision_head_planes(*model.lora, lora_slot(sequence.adapter));
+        const runtime::lora::DecisionHeadPlanes head = model.lora->decision_head.slot(
+            lora_residency_.slot_of(sequence.adapter), model.lora->slots);
         const auto chunk = static_cast<std::int32_t>(std::min(prefill_chunk, capacity));
         work.reset();
         mark_workspace_usage(workspace_plan.decision_head);

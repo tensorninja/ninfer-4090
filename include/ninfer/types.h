@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace ninfer {
@@ -18,6 +19,11 @@ namespace ninfer {
 using TokenId = std::int32_t;
 
 inline constexpr std::uint32_t kMaximumConcurrency = 8;
+
+// Auto is the unspecified startup default. The Engine resolves it once at load to Dynamic, or to
+// Off when the speculative backend is DFlash, the package has no dynamic Vision, or the artifact
+// carries no Vision weights. An explicit mode is honored exactly.
+enum class VisionMode : std::uint8_t { Auto, Off, On, Dynamic };
 
 enum class KvCacheStorage : std::uint8_t {
     BFloat16,
@@ -59,6 +65,7 @@ enum class SpeculativeBackend : std::uint8_t {
     None,
     Mtp,
     DFlash,
+    DSpark,
 };
 
 struct SpeculativeOptions {
@@ -223,7 +230,7 @@ struct EngineOptions {
     PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool;
     ContinuationCacheOptions continuation_cache;
     std::uint32_t vision_max_tokens = 8192;
-    bool enable_vision  = false;
+    VisionMode vision_mode          = VisionMode::Auto;
     bool use_cuda_graph = true;
     LoraOptions lora;
     LoadProgress load_progress;
@@ -382,20 +389,41 @@ struct ChatMessage {
     std::string tool_call_id;
 };
 
-enum class ReasoningEffort : std::uint8_t {
-    Low,
-    Medium,
-    XHigh,
+struct ReasoningEffort {
+    enum Level : std::uint8_t { None, Minimal, Low, Medium, High, XHigh, Max };
+
+    std::variant<Level, double> value;
+
+    constexpr ReasoningEffort(Level level) : value(level) {}
+
+    explicit constexpr ReasoningEffort(double level) : value(level) {}
+
+    bool operator==(const ReasoningEffort&) const = default;
 };
 
 struct ReasoningEffortCapabilities {
     bool low    = false;
     bool medium = false;
     bool xhigh  = false;
+    bool minimal = false;
+    bool high    = false;
+    bool max     = false;
+    bool numeric = false;
     std::optional<ReasoningEffort> default_effort;
 
     [[nodiscard]] constexpr bool supports(ReasoningEffort effort) const noexcept {
-        switch (effort) {
+        if (const auto* number = std::get_if<double>(&effort.value)) {
+            return numeric && *number >= 0.0 && *number <= 0.99;
+        }
+        switch (std::get<ReasoningEffort::Level>(effort.value)) {
+        case ReasoningEffort::None:
+            return false; // handled by the new-turn thinking switch
+        case ReasoningEffort::Minimal:
+            return minimal;
+        case ReasoningEffort::High:
+            return high;
+        case ReasoningEffort::Max:
+            return max;
         case ReasoningEffort::Low:
             return low;
         case ReasoningEffort::Medium:
@@ -407,9 +435,13 @@ struct ReasoningEffortCapabilities {
     }
 };
 
+enum class ToolCallFormat : std::uint8_t { Qwen, Inkling };
+
 struct PromptCapabilities {
     bool enable_thinking = false;
     ReasoningEffortCapabilities reasoning_effort;
+    ToolCallFormat tool_call_format = ToolCallFormat::Qwen;
+    bool media_input                = false;
 };
 
 // Which prompt-cache boundaries a request publishes and looks up. Implicit boundaries are the
@@ -722,7 +754,7 @@ struct DecisionQuestion {
 
 enum class ImageDetail : std::uint8_t { Auto, Low, High, Original };
 enum class DecisionPartKind : std::uint8_t { Text, Image };
-enum class DecisionStateOverflow : std::uint8_t { TruncateText, Reject };
+enum class DecisionStateOverflow : std::uint8_t { Reject, TruncateText };
 
 struct DecisionPart {
     DecisionPartKind kind = DecisionPartKind::Text;
@@ -735,7 +767,7 @@ struct DecisionPart {
 struct DecisionInput {
     std::vector<DecisionPart> state;
     std::vector<DecisionQuestion> questions;
-    DecisionStateOverflow overflow = DecisionStateOverflow::TruncateText;
+    DecisionStateOverflow overflow = DecisionStateOverflow::Reject;
 };
 
 // Token accounting of one prepared decision.
@@ -749,8 +781,9 @@ struct DecisionSummary {
     std::uint32_t options        = 0;
     std::uint32_t images         = 0;
     std::uint32_t vision_tokens  = 0;
-    // The state text encoded to more tokens than a state holds and was cut to its head.
-    bool state_truncated = false;
+    std::size_t discarded_state_tokens = 0;
+
+    [[nodiscard]] bool state_truncated() const noexcept { return discarded_state_tokens != 0; }
 
     [[nodiscard]] std::uint32_t input_tokens() const noexcept {
         return state_tokens + branch_tokens;
@@ -770,9 +803,20 @@ struct DecisionBranch {
 };
 
 // A decision that does not fit its token budgets. `what()` is the client-visible detail.
-class DecisionInputError final : public std::invalid_argument {
+class DecisionInputError : public std::invalid_argument {
 public:
     using std::invalid_argument::invalid_argument;
+};
+
+class DecisionStateTooLong final : public DecisionInputError {
+public:
+    DecisionStateTooLong(std::size_t count, std::uint32_t limit)
+        : DecisionInputError("state too long: " + std::to_string(count) + " tokens (state limit " +
+                             std::to_string(limit) + ")"),
+          state_tokens(count), max_state_tokens(limit) {}
+
+    const std::size_t state_tokens;
+    const std::uint32_t max_state_tokens;
 };
 
 enum class DecisionMediaErrorKind : std::uint8_t { InvalidMedia, BudgetExceeded };
@@ -1139,6 +1183,9 @@ struct LoadSummary {
     // The loaded target serves System One decisions (a compile-time trait of its package).
     bool decisions_supported = false;
     bool decision_images_supported = false;
+    // The Vision mode the Engine resolved at startup (never Auto) and why it chose that mode.
+    VisionMode vision_mode = VisionMode::Off;
+    std::string vision_mode_reason;
     DecisionLimits decision_limits;
     // Bank rank, resident slot count, the device bytes the bank cost, and the disk bytes the
     // whole pool occupies. A lower-rank pool adapter is zero-padded into the bank rank.

@@ -5,9 +5,11 @@ Canonical invocation::
     python3 -m tools.convert.qwen3_8_27b.convert \
       --model /path/to/Qwen3.8-27B \
       --importance /path/to/importance.safetensors \
-      --out out/qwen3_8_27b.ninfer
+      --out out/qwen3_8_27b.ninfer \
+      [--dflash /path/to/Qwen3.8-27B-DFlash2]
 
-The importance file comes from ``tools.convert.qwen3_8_27b.calibrate``.
+The importance file comes from ``tools.convert.qwen3_8_27b.calibrate``. ``--dflash`` appends the
+optional DFlash 2 drafter companion (``tools.convert.qwen3_8_27b.dflash``).
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from tools.convert.common.quantize import pick_device
 from tools.convert.common.safetensors import ShardReader
 from tools.convert.qwen3_8.common import conversion as family_conversion
 from tools.convert.qwen3_8_27b import base_convert
-from tools.convert.qwen3_8_27b import calibrate, draft_head, recipe
+from tools.convert.qwen3_8_27b import calibrate, dflash, draft_head, recipe
 
 from . import inventory
 
@@ -67,6 +69,10 @@ class ConversionPreflight:
     resources: tuple[ResourcePayload, ...]
     draft: draft_head.DraftHeadContext
     object_plan: ObjectPlan
+    object_specs: tuple[inventory.StoredObjectSpec, ...]
+    dflash_dir: Path | None = None
+    dflash_config: dict[str, object] | None = None
+    dflash_source: recipe.SourcePreflight | None = None
 
 
 def _repo_root() -> Path:
@@ -87,9 +93,13 @@ def preflight_inventory() -> None:
     recipe.validate_recipe_coverage()
 
 
-def build_object_plan(resources: Mapping[str, bytes]) -> ObjectPlan:
+def object_specs(with_dflash: bool) -> tuple[inventory.StoredObjectSpec, ...]:
+    return inventory.OBJECT_SPECS + (dflash.TENSOR_SPECS if with_dflash else ())
+
+
+def build_object_plan(resources: Mapping[str, bytes], with_dflash: bool = False) -> ObjectPlan:
     preflight_inventory()
-    return family_conversion.build_object_plan(inventory.OBJECT_SPECS, resources)
+    return family_conversion.build_object_plan(object_specs(with_dflash), resources)
 
 
 def load_resources(model_dir: str | Path) -> tuple[ResourcePayload, ...]:
@@ -119,7 +129,9 @@ def load_resources(model_dir: str | Path) -> tuple[ResourcePayload, ...]:
     return resources
 
 
-def preflight_conversion(model_dir: str | Path) -> ConversionPreflight:
+def preflight_conversion(
+    model_dir: str | Path, dflash_dir: str | Path | None = None
+) -> ConversionPreflight:
     model = Path(model_dir)
     config = family_conversion.load_json(model / "config.json")
     config_summary = base_convert.validate_config(config)
@@ -127,9 +139,10 @@ def preflight_conversion(model_dir: str | Path) -> ConversionPreflight:
     source = recipe.preflight_sources(model)
     resources = load_resources(model)
     resource_map = {resource.name: resource.data for resource in resources}
-    object_plan = build_object_plan(resource_map)
+    object_plan = build_object_plan(resource_map, dflash_dir is not None)
     ranking = _repo_root() / draft_head.DEFAULT_RANKING
     draft = draft_head.compute_shortlist(ranking, model)
+    drafter = Path(dflash_dir) if dflash_dir is not None else None
     return ConversionPreflight(
         model_dir=model,
         config_summary=config_summary,
@@ -137,6 +150,10 @@ def preflight_conversion(model_dir: str | Path) -> ConversionPreflight:
         resources=resources,
         draft=draft,
         object_plan=object_plan,
+        object_specs=object_specs(drafter is not None),
+        dflash_dir=drafter,
+        dflash_config=dflash.validate_config(drafter) if drafter is not None else None,
+        dflash_source=dflash.preflight(drafter) if drafter is not None else None,
     )
 
 
@@ -209,13 +226,14 @@ def convert(
     importance_path: str | Path,
     *,
     device: str | torch.device = "cuda",
+    dflash_dir: str | Path | None = None,
 ) -> Path:
     started = time.perf_counter()
     model = Path(model_dir)
     output = Path(out_path)
     requested_device = str(device)
     resolved_device = pick_device(device)
-    preflight = preflight_conversion(model)
+    preflight = preflight_conversion(model, dflash_dir)
     importance = calibrate.load_importance(importance_path)
 
     print(
@@ -225,6 +243,9 @@ def convert(
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     resources = {resource.name: resource.data for resource in preflight.resources}
+    drafter_reader = (
+        dflash.open_reader(preflight.dflash_dir) if preflight.dflash_dir is not None else None
+    )
     with ShardReader(model) as reader:
         with ArtifactWriter(
             output,
@@ -233,9 +254,17 @@ def convert(
         ) as writer:
             if writer.objects != preflight.object_plan.objects:
                 raise RuntimeError("writer object plan differs from completed preflight")
-            for index, spec in enumerate(inventory.OBJECT_SPECS, start=1):
+            for index, spec in enumerate(preflight.object_specs, start=1):
                 if isinstance(spec, inventory.ResourceSpec):
                     payload = resources[spec.name]
+                elif spec.name in dflash.RECIPES_BY_NAME:
+                    tensor = recipe.materialize_recipe(
+                        dflash.RECIPES_BY_NAME[spec.name], drafter_reader, None
+                    )
+                    if tuple(tensor.shape) != spec.shape:
+                        raise ValueError(f"{spec.name}: materialized shape {tuple(tensor.shape)}")
+                    payload = encode_tensor_payload(tensor, spec, resolved_device, importance)
+                    del tensor
                 else:
                     tensor = materialize_tensor(spec, reader, preflight.draft)
                     payload = encode_tensor_payload(
@@ -245,9 +274,11 @@ def convert(
                 writer.write(spec.name, payload)
                 del payload
                 print(
-                    f"[{index}/{len(inventory.OBJECT_SPECS)}] {spec.name}",
+                    f"[{index}/{len(preflight.object_specs)}] {spec.name}",
                     flush=True,
                 )
+    if drafter_reader is not None:
+        drafter_reader.close()
 
     elapsed = time.perf_counter() - started
     final_bytes = output.stat().st_size
@@ -258,6 +289,8 @@ def convert(
         "importance": str(importance_path),
         "device": requested_device,
     }
+    if dflash_dir is not None:
+        arguments["dflash"] = str(dflash_dir)
     report = build_conversion_report(
         model_dir=model,
         out_path=output,
@@ -272,6 +305,13 @@ def convert(
         importance=importance,
         importance_path=importance_path,
     )
+    if preflight.dflash_config is not None:
+        report["dflash"] = {
+            "path": str(preflight.dflash_dir),
+            **preflight.dflash_config,
+            "source_tensor_count": preflight.dflash_source.source_tensor_count,
+            "objects": len(dflash.TENSOR_SPECS),
+        }
     report_path = Path(str(output) + ".conversion.json")
     with report_path.open("w", encoding="utf-8") as handle:
         json.dump(report, handle, ensure_ascii=False, indent=2)
@@ -289,8 +329,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--importance", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--dflash", type=Path, help="DFlash 2 drafter checkpoint directory")
     args = parser.parse_args(argv)
-    convert(args.model, args.out, args.importance, device=args.device)
+    convert(args.model, args.out, args.importance, device=args.device, dflash_dir=args.dflash)
 
 
 if __name__ == "__main__":

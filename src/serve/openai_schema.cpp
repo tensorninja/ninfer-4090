@@ -1,5 +1,6 @@
 #include "serve/openai_schema.h"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <chrono>
@@ -716,13 +717,29 @@ std::optional<bool> parse_openai_preserve_thinking(const Json& body) {
     return template_value ? template_value : top_level;
 }
 
-void parse_openai_reasoning_effort(const Json& body, GenerationRequest& out) {
+std::optional<ReasoningEffort> parse_numeric_effort(const Json& value, const RequestLimits& limits,
+                                                    const char* param) {
+    if (!limits.numeric_reasoning_effort || !value.is_number()) { return std::nullopt; }
+    const double level = value.get<double>();
+    if (!(level >= 0.0 && level <= 0.99)) {
+        bad_request(std::string(param) + " must be in [0, 0.99]", param);
+    }
+    return ReasoningEffort(level);
+}
+
+void parse_openai_reasoning_effort(const Json& body, GenerationRequest& out,
+                                   const RequestLimits& limits) {
     if (!body.contains("reasoning_effort") || body.at("reasoning_effort").is_null()) { return; }
+    if (auto effort =
+            parse_numeric_effort(body.at("reasoning_effort"), limits, "reasoning_effort")) {
+        out.reasoning_effort = effort;
+        return;
+    }
     if (!body.at("reasoning_effort").is_string()) {
         bad_request("reasoning_effort must be a string or null", "reasoning_effort");
     }
     const std::string value = body.at("reasoning_effort").get<std::string>();
-    const std::optional<RequestedReasoningEffort> effort = parse_requested_reasoning_effort(value);
+    const std::optional<ReasoningEffort> effort = parse_requested_reasoning_effort(value);
     if (!effort) {
         bad_request("reasoning_effort must be one of none, minimal, low, medium, high, xhigh, or "
                     "max",
@@ -764,7 +781,7 @@ GenerationRequest parse_chat_completion_request(const Json& body, const RequestL
     if (body.contains("enable_thinking") && !body.at("enable_thinking").is_null()) {
         out.enable_thinking = get_bool(body, "enable_thinking", false);
     }
-    parse_openai_reasoning_effort(body, out);
+    parse_openai_reasoning_effort(body, out, limits);
     out.preserve_thinking = parse_openai_preserve_thinking(body);
 
     std::optional<int> max_tokens = get_int(body, "max_completion_tokens");
@@ -917,6 +934,15 @@ static Json model_object(const OpenAIModel& model, std::int64_t created) {
                         : Json::array({"/v1/chat/completions", "/v1/responses", "/v1/messages"});
     if (model.decisions) { payload["max_state_tokens"] = model.max_state_tokens; }
     return payload;
+}
+
+OpenAIModel decision_model(std::string id, const DecisionLimits& limits, std::uint32_t max_context,
+                           bool vision) {
+    return {.id               = std::move(id),
+            .context_window   = std::min(max_context, limits.max_row_tokens),
+            .vision           = vision,
+            .decisions        = true,
+            .max_state_tokens = std::min(max_context, limits.max_state_tokens)};
 }
 
 std::string make_models_list(std::span<const OpenAIModel> models, std::int64_t created) {

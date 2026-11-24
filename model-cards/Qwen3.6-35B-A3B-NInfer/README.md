@@ -134,7 +134,7 @@ For text-only DFlash, the measured block-8 configuration uses seven draft tokens
 `--draft-tokens` accepts `1..5` for MTP and `1..15` for DFlash. The DFlash value `7` is the
 current measured recommendation, not a semantic limit; `15` uses the companion's full native
 16-position block. MTP and DFlash are mutually exclusive. DFlash is text-only and cannot be
-combined with `--vision`; use a separate non-DFlash process for image or video requests.
+combined with `--vision on`; use a separate non-DFlash process for image or video requests.
 
 For images, videos, structured chat history, and HTTP serving, see the
 [NInfer documentation](https://github.com/Neroued/ninfer/tree/master/docs).
