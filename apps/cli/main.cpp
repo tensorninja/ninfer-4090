@@ -362,10 +362,11 @@ int main(int argc, char** argv) {
         const bool systemone = !cli.systemone_path.empty();
         std::optional<ninfer::PromptInput> input;
         if (!systemone) {
-            input = cli.messages_path.empty()
-                        ? ninfer::product::prompt_from_text(cli.prompt, cli.enable_thinking)
-                        : ninfer::product::prompt_from_messages(
-                              cli.messages_path, cli.enable_thinking, cli.enable_vision);
+            input                           = cli.messages_path.empty()
+                                                  ? ninfer::product::prompt_from_text(cli.prompt, cli.enable_thinking)
+                                                  : ninfer::product::prompt_from_messages(
+                              cli.messages_path, cli.enable_thinking,
+                              (cli.vision_mode != ninfer::VisionMode::Off));
             input->options.reasoning_effort = cli.reasoning_effort;
         }
 
@@ -384,7 +385,7 @@ int main(int argc, char** argv) {
         engine_options.prefix_checkpoint_policy = cli.prefix_checkpoint_policy;
         engine_options.continuation_cache = cli.continuation_cache;
         engine_options.vision_max_tokens = cli.vision_max_tokens;
-        engine_options.enable_vision  = cli.enable_vision;
+        engine_options.vision_mode              = cli.vision_mode;
         engine_options.use_cuda_graph = cli.use_cuda_graph;
         engine_options.lora           = cli.lora;
         engine_options.load_progress  = load_progress.callback();

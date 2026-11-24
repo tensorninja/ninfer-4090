@@ -123,7 +123,8 @@ public:
     }
 
     [[nodiscard]] bool media_enabled() const noexcept {
-        return options_.enable_vision && prompt_capabilities_.media_input;
+        return (options_.vision_mode != ninfer::VisionMode::Off) &&
+               prompt_capabilities_.media_input;
     }
 
     [[nodiscard]] ninfer::LoadSummary load_summary() const { return engine_->load_summary(); }

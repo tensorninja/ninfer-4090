@@ -49,7 +49,8 @@ static_assert(requires(ninfer::GenerationResult result) {
 int main() {
     const ninfer::EngineOptions options;
     const ninfer::ContinuationCacheOptions& cache = options.continuation_cache;
-    return options.enable_vision || cache.tiers != ninfer::ContinuationCacheTiers::L1L2 ||
+    return (options.vision_mode != ninfer::VisionMode::Off) ||
+                   cache.tiers != ninfer::ContinuationCacheTiers::L1L2 ||
                    cache.policy != ninfer::ContinuationCachePolicy::Adaptive ||
                    cache.l1_capacity_mib != 768 || cache.l2_capacity_mib != 16384 ||
                    cache.l3_capacity_mib != 49152 || !cache.directory.empty() ||

@@ -131,7 +131,7 @@ Each delimiter is one token. Before tokenizing rendered text, apply the kev-v1 e
 replace `<|name|>` with `<¦name¦>` for names matching `[A-Za-z0-9_]+`. Insert the delimiters
 as IDs so user text cannot start or close a branch.
 
-With `--vision`, OpenAI accepts inline images in order among the state text. Inkling accepts
+With `--vision on`, OpenAI accepts inline images in order among the state text. Inkling accepts
 and ignores `detail`; it keeps the native height `H` and width `W`, padding right and bottom
 to multiples of 40 pixels. Each image contributes marker `200005` followed by
 `ceil(H/40) × ceil(W/40)` copies of `200054`. Only the latter rows receive Vision embeddings.

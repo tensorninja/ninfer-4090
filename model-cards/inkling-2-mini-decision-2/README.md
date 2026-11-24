@@ -131,7 +131,7 @@ steps at a learning rate of 2e-5 with seed 1. The run took about 8.5 hours and p
   agreement with the trainer within kev's 0.03 tolerance.
 - Short-state high-confidence errors exceeded the allowed increase over decision-1.
 - Breadth-v1 test accuracy fell by 1.3 pp from decision-1.
-- Training used text. OpenAI Decisions accepts images with `--vision`, but no evaluation here
+- Training used text. OpenAI Decisions accepts images with `--vision on`, but no evaluation here
   establishes image accuracy or calibration.
 - A state holds at most 65,536 tokens. The state and one question together must fit in 73,728.
 - The adapter has no refusal detector. Its outputs and calibration do not reproduce OpenAI's or

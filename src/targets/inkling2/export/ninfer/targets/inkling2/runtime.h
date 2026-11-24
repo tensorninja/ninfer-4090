@@ -142,11 +142,11 @@ public:
     plan_request_for_lane(std::uint32_t lane, const PreparedPrompt& prompt,
                           const RequestBasePlan<Variant>& base,
                           std::span<const std::uint32_t> capture_depths);
-    [[nodiscard]] bool can_admit_lane(std::uint32_t lane,
-                                      const RequestPlan<Variant>& plan) const noexcept;
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const RequestPlan<Variant>& plan,
+                                      bool include_encoder = true) const noexcept;
     [[nodiscard]] bool
-    can_admit_lane_after_retained_eviction(std::uint32_t lane,
-                                           const RequestPlan<Variant>& plan) const noexcept;
+    can_admit_lane_after_retained_eviction(std::uint32_t lane, const RequestPlan<Variant>& plan,
+                                           bool include_encoder = true) const noexcept;
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
     [[nodiscard]] bool
     ensure_adapter_resident(std::int32_t adapter,

@@ -46,6 +46,11 @@ public:
 
     DeviceArena& device_arena();
 
+    const PinnedHostBuffer* pinned_tensors() const noexcept { return pinned_.get(); }
+
+    // Reconstruct non-owning typed device views at a Program-specific upload destination.
+    MaterializedArtifact pinned_views(DeviceSpan destination) const;
+
 private:
     friend MaterializedArtifact materialize(const Reader&, const MaterializationPlan&,
                                             DeviceContext&, LoadProgress*);
@@ -56,6 +61,8 @@ private:
     };
 
     std::unique_ptr<DeviceArena> device_arena_;
+    std::unique_ptr<PinnedHostBuffer> pinned_;
+    std::vector<DeviceMaterialization> pinned_objects_;
     std::vector<ObjectStorage> objects_;
     MaterializationStats stats_;
 };

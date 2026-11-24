@@ -317,7 +317,8 @@ void walk_dspark(Sink& sink, RuntimeModelView::DSpark& dspark) {
 // validated and never uploaded.
 template <class Region, class Walk>
 bool bind_region(artifact::Binder& binder, std::string_view probe, bool enabled,
-                 std::string_view region, std::vector<artifact::ObjectHandle>& handles, Walk walk) {
+                 std::string_view region, std::vector<artifact::ObjectHandle>& handles, Walk walk,
+                 artifact::TensorPlacement placement = artifact::TensorPlacement::Device) {
     const bool present = binder.has_object(probe);
     if (enabled && !present) {
         throw artifact::ArtifactError(std::string(region) +
@@ -326,9 +327,7 @@ bool bind_region(artifact::Binder& binder, std::string_view probe, bool enabled,
     }
     if (present) {
         auto scratch = std::make_unique<Region>();
-        BindSink sink(binder,
-                      enabled ? artifact::TensorPlacement::Device
-                              : artifact::TensorPlacement::ValidateOnly,
+        BindSink sink(binder, enabled ? placement : artifact::TensorPlacement::ValidateOnly,
                       enabled ? &handles : nullptr);
         walk(sink, *scratch);
     }
@@ -352,8 +351,10 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, inkling2::StartupFeatur
         binder, kDSparkProbe, features.dspark, "DSpark", out.device_objects,
         [](BindSink& sink, RuntimeModelView::DSpark& region) { walk_dspark(sink, region); });
     out.artifact_has_vision = bind_region<RuntimeModelView::Vision>(
-        binder, kVisionProbe, features.vision, "Vision", out.device_objects,
-        [](BindSink& sink, RuntimeModelView::Vision& region) { walk_vision(sink, region); });
+        binder, kVisionProbe, features.vision, "Vision", out.vision_objects,
+        [](BindSink& sink, RuntimeModelView::Vision& region) { walk_vision(sink, region); },
+        features.dynamic_vision ? artifact::TensorPlacement::PinnedHost
+                                : artifact::TensorPlacement::Device);
 
     load_plan.materialization = binder.finish();
     return load_plan;
@@ -383,13 +384,33 @@ LoadedModelData::LoadedModelData(const BindingPlan& plan,
     runtime.features      = plan.features;
     artifact_has_dspark   = plan.artifact_has_dspark;
     artifact_has_vision   = plan.artifact_has_vision;
-    device_objects        = plan.device_objects.size();
+    device_objects        = plan.device_objects.size() +
+                     (plan.features.dynamic_vision ? 0 : plan.vision_objects.size());
 
     MaterializeSink sink(backing, plan.device_objects);
     walk_text(sink, runtime);
     if (plan.features.dspark) { walk_dspark(sink, runtime.dspark.emplace()); }
-    if (plan.features.vision) { walk_vision(sink, runtime.vision.emplace()); }
     sink.finish();
+    if (plan.features.vision) {
+        if (plan.features.dynamic_vision) {
+            runtime.pinned_vision  = backing.pinned_tensors();
+            runtime.vision_source  = &backing;
+            runtime.vision_objects = plan.vision_objects;
+        } else {
+            MaterializeSink vision(backing, plan.vision_objects);
+            walk_vision(vision, runtime.vision.emplace());
+            vision.finish();
+        }
+    }
+}
+
+RuntimeModelView::Vision RuntimeModelView::bind_vision(DeviceSpan dst) const {
+    auto views = vision_source->pinned_views(dst);
+    Vision weights;
+    MaterializeSink sink(views, vision_objects);
+    walk_vision(sink, weights);
+    sink.finish();
+    return weights;
 }
 
 } // namespace ninfer::targets::inkling2_mini::detail

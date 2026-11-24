@@ -9,6 +9,7 @@ namespace ninfer::targets::inkling2 {
 // Startup-fixed optional regions. A disabled region is still validated in the artifact but never
 // uploaded. DSpark is the family's only drafter and is selected by `SpeculativeBackend::DSpark`.
 struct StartupFeatures {
+    bool dynamic_vision = false;
     bool vision = false;
     bool dspark = false;
     // Proposals per DSpark round, K in [1,7]; the verify span is K+1 columns. Zero without DSpark.
@@ -41,11 +42,12 @@ inline constexpr std::uint32_t kMaximumDSparkDraftTokens = 7;
     case SpeculativeBackend::DFlash:
         throw std::invalid_argument("the Inkling2 family has no MTP or DFlash drafter");
     }
-    if (options.enable_vision && options.vision_max_tokens == 0) {
+    if ((options.vision_mode != ninfer::VisionMode::Off) && options.vision_max_tokens == 0) {
         throw std::invalid_argument("Inkling2 vision_max_tokens must be positive");
     }
     const bool dspark = speculative.backend == SpeculativeBackend::DSpark;
-    return StartupFeatures{.vision              = options.enable_vision,
+    return StartupFeatures{.dynamic_vision      = options.vision_mode == VisionMode::Dynamic,
+                           .vision              = (options.vision_mode != ninfer::VisionMode::Off),
                            .dspark              = dspark,
                            .dspark_draft_tokens = dspark ? speculative.draft_tokens : 0U,
                            .vision_max_tokens   = options.vision_max_tokens};

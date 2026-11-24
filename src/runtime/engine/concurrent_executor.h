@@ -942,6 +942,8 @@ private:
                 : static_cast<std::uint32_t>((image.frontier_tokens + kPageTokens - 1) /
                                              kPageTokens);
         if (!request->base_plan) { return {.text_pages = frontier_pages, .backend_pages = 0}; }
+        // Base plans contain sequence KV only. Lane-specific encoder leases are neither
+        // serialized in the image nor part of the per-sequence import allocation.
         const AdmissionResources& planned = request->base_plan->summary().admission;
         return {.text_pages    = std::max(frontier_pages, planned.main_kv_pages),
                 .backend_pages = planned.backend_kv_pages};
@@ -1825,6 +1827,7 @@ private:
         std::array<std::optional<Plan>, kMaximumConcurrency> lane_plans{};
         std::array<std::uint64_t, kMaximumConcurrency> lane_plan_versions{};
         AdmissionResources admission_resources;
+        std::uint32_t kv_tail_pages          = 0;
         std::uint64_t remaining_service_work = 0;
         std::uint64_t backfill_epoch         = 0;
         BackfillClass backfill_class         = BackfillClass::None;
@@ -2424,8 +2427,9 @@ private:
             if (slots_[lane] != nullptr) { continue; }
             ensure_lane_plan(request, lane);
             const Plan& plan = *request->lane_plans[lane];
-            if (instance_.program->can_admit_lane(lane, plan) ||
-                instance_.program->can_admit_lane_after_retained_eviction(lane, plan)) {
+            if (instance_.program->can_admit_lane(lane, plan, /*include_encoder=*/false) ||
+                instance_.program->can_admit_lane_after_retained_eviction(
+                    lane, plan, /*include_encoder=*/false)) {
                 return true;
             }
         }
@@ -2439,9 +2443,12 @@ private:
     // unless eviction would actually be enough, because a restore that is going to be refused
     // anyway must not also destroy a healthy session.
     [[nodiscard]] bool prepare_lane_for_restore(std::uint32_t target, const Plan& plan) noexcept {
-        const auto fits = [&] { return instance_.program->can_admit_lane(target, plan); };
+        const auto fits = [&] {
+            return instance_.program->can_admit_lane(target, plan, /*include_encoder=*/false);
+        };
         if (!fits()) {
-            if (!instance_.program->can_admit_lane_after_retained_eviction(target, plan)) {
+            if (!instance_.program->can_admit_lane_after_retained_eviction(
+                    target, plan, /*include_encoder=*/false)) {
                 return false;
             }
             std::array<Reclaimable, kMaximumConcurrency> victims{};
@@ -2621,7 +2628,11 @@ private:
             if (!request->budget) {
                 throw std::logic_error("decode-ready request has no generation budget");
             }
-            if (!grow_decode_headroom(lane)) {
+            const auto growth = grow_decode_headroom(lane);
+            // Omit the lane from this round, not from the active set. An empty membership
+            // still allows prefill (and the release at the final image chunk) to advance.
+            if (growth == DecodeGrowth::WaitForLease) { continue; }
+            if (growth == DecodeGrowth::Exhausted) {
                 // Copied before the slot is released: curtail_request resets slots_[lane].
                 std::shared_ptr<Request> ending = request;
                 curtail_request(ending, lane);
@@ -2646,13 +2657,19 @@ private:
     // Acquire the pages this lane needs for one more round. Three rungs, cheapest first: take
     // free pages; reclaim pages from a retained session that no request is using; and failing
     // both, report that the lane cannot continue.
-    [[nodiscard]] bool grow_decode_headroom(std::uint32_t lane) {
+    [[nodiscard]] DecodeGrowth grow_decode_headroom(std::uint32_t lane) {
         ++cumulative_stats_.kv_growth_attempts;
-        while (!instance_.program->try_grow_decode_headroom(lane)) {
-            if (!spill_lru_retained_lane(lane)) { return false; }
-            ++cumulative_stats_.kv_growth_forced_spills;
-        }
-        return true;
+        return resolve_decode_growth(
+            [&] { return instance_.program->try_grow_decode_headroom(lane); },
+            [&] {
+                if (!spill_lru_retained_lane(lane)) { return false; }
+                ++cumulative_stats_.kv_growth_forced_spills;
+                return true;
+            },
+            [&] {
+                return std::any_of(slots_.begin(), slots_.end(),
+                                   [](const auto& r) { return r && r->kv_tail_pages != 0; });
+            });
     }
 
     // End a request at its current length because the pool cannot hold another round. The request
@@ -2814,6 +2831,9 @@ private:
 
     void resolve_prefill_step(const std::shared_ptr<Request>& request,
                               const PrefillStepResult& step, bool cancel_at_boundary) {
+        if (!step.holding_kv_tail) {
+            request->admission_resources.main_kv_pages -= std::exchange(request->kv_tail_pages, 0U);
+        }
         if constexpr (kDecisions) {
             if (request->decision) {
                 resolve_decision_step(request, step, cancel_at_boundary);
@@ -3686,6 +3706,7 @@ private:
             request->lane                   = lane;
             request->admitted               = admitted_at;
             request->admission_resources    = summary.admission;
+            request->kv_tail_pages          = summary.kv_tail_pages;
             request->remaining_service_work = summary.service_work_quanta;
             request->backfill_epoch         = backfill_epoch;
             request->backfill_class         = backfill_class;
@@ -3827,7 +3848,20 @@ private:
                 control_progress = true;
                 continue;
             }
-            if (head_lane) {
+            // A restore can turn a cold, lease-blocked request into a lease-free suffix.
+            // Only idle lanes have valid plans; an incumbent may become reusable later.
+            const auto needs_tail = [&] {
+                bool idle = false;
+                for (std::uint32_t n = 0; n < max_concurrency_; ++n) {
+                    if (slots_[n]) { continue; }
+                    idle = true;
+                    if (!head->lane_plans[n] || !head->lane_plans[n]->summary().kv_tail_pages) {
+                        return false;
+                    }
+                }
+                return idle;
+            };
+            if (head_lane || needs_tail()) {
                 bool adapter_resident = false;
                 try {
                     adapter_resident = ensure_adapter_resident(head);
@@ -3866,7 +3900,25 @@ private:
 
             const ActiveAdmissionSet active = active_admission_set();
             if (active.size == 0) {
+                if (needs_tail()) {
+                    (void)remove_pending_error(
+                        head,
+                        std::make_exception_ptr(RequestError(
+                            RequestErrorKind::ContextLengthExceeded,
+                            "image prompt and encoder lease exceed Engine shared KV capacity")));
+                    control_progress = true;
+                    continue;
+                }
                 throw std::logic_error("exclusive-feasible request cannot enter an idle Engine");
+            }
+            // Tail availability is a physical constraint, not just a page count. Do not
+            // backfill past an image waiting on the live owner of a particular page id.
+            // Aggregate backfill reservations don't pin specific low ids. Only drain when
+            // all actual plans need the physical tail, not for cached media in a prefix.
+            if (needs_tail()) {
+                protection_.reset();
+                return control_progress ? AdmissionProgress::ControlProgress
+                                        : AdmissionProgress::None;
             }
             if (!protection_) {
                 protection_.emplace(make_admission_protection(next_protection_epoch_++, head->id,

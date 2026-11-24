@@ -5,6 +5,7 @@
 namespace ninfer::targets::qwen3_8 {
 
 struct StartupFeatures {
+    bool dynamic_vision             = false;
     bool vision                    = false;
     std::uint32_t vision_max_tokens = 8192;
     SpeculativeBackend speculative = SpeculativeBackend::None;
@@ -27,7 +28,8 @@ struct StartupFeatures {
 
 [[nodiscard]] inline StartupFeatures startup_features(const EngineOptions& options) noexcept {
     return StartupFeatures{
-        .vision            = options.enable_vision,
+        .dynamic_vision    = options.vision_mode == VisionMode::Dynamic,
+        .vision            = (options.vision_mode != ninfer::VisionMode::Off),
         .vision_max_tokens = options.vision_max_tokens > 0 ? options.vision_max_tokens : 8192,
         .speculative       = options.speculative.backend,
         .proposal_head     = options.speculative.proposal_head,

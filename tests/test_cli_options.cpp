@@ -23,6 +23,14 @@ ninfer::cli::Options parse(std::vector<const char*> arguments) {
 
 int main() {
     using ninfer::ContinuationCacheTiers;
+    check(
+        parse({"ninfer", "model.ninfer", "--prompt", "hello", "--vision", "dynamic"}).vision_mode ==
+            ninfer::VisionMode::Dynamic,
+        "dynamic encoder placement");
+    try {
+        (void)parse({"ninfer", "model.ninfer", "--prompt", "hello", "--vision"});
+        check(false, "missing Vision mode accepted");
+    } catch (const std::invalid_argument&) {}
     check(parse({"ninfer", "model.ninfer", "--prompt", "hello"}).continuation_cache.tiers ==
               ContinuationCacheTiers::Off,
           "native one-shot continuation cache defaults to off");

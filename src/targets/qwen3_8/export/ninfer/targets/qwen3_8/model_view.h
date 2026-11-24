@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <ninfer/targets/qwen3_8/startup_features.h>
 #include <ninfer/targets/qwen3_8/vision.h>
 
@@ -16,6 +18,8 @@
 namespace ninfer {
 
 class DeviceArena;
+class PinnedHostBuffer;
+struct DeviceSpan;
 
 namespace targets::qwen3_8 {
 
@@ -115,6 +119,7 @@ struct ModelView {
     using DFlash    = DFlashPayload;
     using Lora      = LoraWeights<FullAttentionLayers, GdnLayers>;
 
+    const PinnedHostBuffer* pinned_vision = nullptr;
     DeviceArena* weights_arena = nullptr;
     Weight token_embedding;
     std::array<FullLayer, FullAttentionLayers> full_layers;

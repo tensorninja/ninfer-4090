@@ -149,9 +149,9 @@ RequestPlan<Variant> Program<Variant>::plan_request_for_lane(
 }
 
 template <>
-bool Program<Variant>::can_admit_lane(std::uint32_t lane,
-                                      const RequestPlan<Variant>& plan) const noexcept {
-    return impl_->can_admit_lane(lane, plan);
+bool Program<Variant>::can_admit_lane(std::uint32_t lane, const RequestPlan<Variant>& plan,
+                                      bool include_encoder) const noexcept {
+    return impl_->can_admit_lane(lane, plan, include_encoder);
 }
 
 template <>
@@ -186,9 +186,10 @@ std::int32_t Program<Variant>::retained_lane_adapter(std::uint32_t lane) const n
 }
 
 template <>
-bool Program<Variant>::can_admit_lane_after_retained_eviction(
-    std::uint32_t lane, const RequestPlan<Variant>& plan) const noexcept {
-    return impl_->can_admit_lane_after_retained_eviction(lane, plan);
+bool Program<Variant>::can_admit_lane_after_retained_eviction(std::uint32_t lane,
+                                                              const RequestPlan<Variant>& plan,
+                                                              bool include_encoder) const noexcept {
+    return impl_->can_admit_lane_after_retained_eviction(lane, plan, include_encoder);
 }
 
 template <>

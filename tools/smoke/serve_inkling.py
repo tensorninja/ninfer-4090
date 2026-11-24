@@ -431,7 +431,7 @@ def main() -> None:
     parser.add_argument("--server-arg", action="append", default=[],
                         help="an extra ninfer-serve argument; repeatable")
     parser.add_argument("--startup-timeout", type=float, default=900.0)
-    parser.add_argument("--vision-mode", choices=("off", "on", "both"), default="both")
+    parser.add_argument("--vision-mode", choices=("off", "on", "dynamic", "both"), default="both")
     args = parser.parse_args()
     require(sys.version_info[:2] == (3, 11), "select a Python 3.11 interpreter for this smoke")
     require(args.startup_timeout >= 120, "the startup timeout must be at least 120 s")
@@ -445,18 +445,20 @@ def main() -> None:
     decision, generative = (pool_name(path) for path in adapters)
     interpreters = sdk_interpreters(args.sdk_python, args.openai_sdk_python)
 
-    def run_mode(vision: bool, temporary: Path) -> dict[str, Any]:
+    def run_mode(mode: str, temporary: Path) -> dict[str, Any]:
+        vision = mode != "off"
         request_log = temporary / f"requests-vision-{vision}.jsonl"
         launch = [
             str(artifact),
             "--api-key", API_KEY,
             "--lora-dir", str(temporary / "pool"),
             "--systemone-default", decision,
-            "--max-context", "4096", "--kv-capacity", "8192",
+            *( ["--max-context", "32768", "--kv-capacity", "65536", "--kv-dtype", "bf16"]
+               if mode == "dynamic" else ["--max-context", "4096", "--kv-capacity", "8192"] ),
             "--max-concurrency", "2", "--max-pending-requests", "1",
             "--log-stats-interval-ms", "0", "--no-prefix-reuse",
             "--request-log-jsonl", str(request_log),
-            *(["--vision"] if vision else []),
+            "--vision", mode,
             *args.server_arg,
         ]
         log = temporary / f"server-vision-{vision}.log"
@@ -476,13 +478,13 @@ def main() -> None:
             print(f"vision={vision}: passed", file=sys.stderr, flush=True)
             return report
 
-    modes = (False, True) if args.vision_mode == "both" else (args.vision_mode == "on",)
+    modes = ("off", "on") if args.vision_mode == "both" else (args.vision_mode,)
     with tempfile.TemporaryDirectory(prefix="ninfer-inkling-smoke-") as name:
         temporary = Path(name)
         (temporary / "pool").mkdir()
         for path in adapters:
             (temporary / "pool" / path.name).symlink_to(path)
-        reports = {"on" if vision else "off": run_mode(vision, temporary) for vision in modes}
+        reports = {mode: run_mode(mode, temporary) for mode in modes}
     print(json.dumps(reports, ensure_ascii=False, indent=2))
 
 

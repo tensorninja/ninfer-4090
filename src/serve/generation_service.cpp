@@ -328,7 +328,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.kv_cache             = options_.kv_cache;
     engine_options.prefix_checkpoint_policy = options_.prefix_checkpoint_policy;
     engine_options.continuation_cache   = options_.continuation_cache;
-    engine_options.enable_vision        = options_.enable_vision;
+    engine_options.vision_mode              = options_.vision_mode;
     engine_options.vision_max_tokens    = options_.vision_max_tokens;
     engine_options.use_cuda_graph       = options_.use_cuda_graph;
     engine_options.lora                 = options_.lora;

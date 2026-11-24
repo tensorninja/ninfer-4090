@@ -157,6 +157,26 @@ main/backend bytes-per-token 比例推导，也不能独立配置。Explicit 要
 都要求 `M >= max_concurrency` 且 `M <= max_concurrency*L`，分别保证一个 request 可达到 `S`、每个
 active lane 至少可获得一页、且不接受 lanes 永远无法使用的 physical capacity。
 
+### Dynamic Vision lease
+
+For dynamic Vision, `F` excludes only device-resident weights; `B(M)` excludes the encoder phase
+and its output. The main pool still owns the physical memory. CUDA VMM exposes a contiguous alias
+of whole allocation-granularity chunks inside the last `L` page groups (per plane and, for
+head-major storage, per head). No graph pointer or block-table entry is rebased. `L` is the
+smallest tail covering the encoder layout after alignment. Startup also requires space outside
+`L` for a small image prompt: two 64-token pages for Qwen's native resize and chat framing, one
+for Inkling. This is a minimum, not a promise that every image will fit; admission uses the actual
+request's page entitlement.
+
+An uncached image needs `prompt entitlement + L` available, with all `L` tail ids free. A
+cached image before the reusable frontier needs no lease, even if the retained lane owns tail
+ids. L2/L3 import reserves sequence pages only. Dynamic planning rounds the persistent arena
+up to the device's VMM allocation granularity. Idle retained
+lanes may be released; live ids and outstanding entitlements are never taken. While projections
+are needed during prefill, the tail ids cannot be allocated. Releasing the lease returns them to
+text. A decoder unable to grow while a lease is active waits and retries rather than finishing
+with a length limit. The next lease skips the host upload unless KV has since mapped a tail id.
+
 ### 3.3 Physical separation, coordinated capacity
 
 物理分池不表示 Main 与 backend 可以互借容量，但两者的即时 mapped extent 也不要求保持大小关系。

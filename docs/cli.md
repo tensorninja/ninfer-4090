@@ -42,7 +42,10 @@ GPU residency is frozen when the Engine starts:
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - Vision is disabled by default, omitting its weights, Vision scratch phase, and frozen
   request-transient allocation;
-- `--vision` loads those allocations and enables image input, and video on Qwen.
+- `--vision on` keeps the encoder on the GPU for image input (and video on Qwen);
+- `--vision dynamic` on Qwen3.8-27B and Inkling 2 Mini pins the encoder weights in host RAM.
+  Encoding borrows free KV pages for weights, scratch and output. Text can reclaim all of them;
+  an image needs room for both the lease and its prompt. Small explicit KV pools may not fit.
 
 The complete `.ninfer` inventory is still validated. These choices are not lazy loading: a
 text-only Engine rejects media and cannot enable Vision later. DFlash and Vision are mutually
@@ -82,7 +85,7 @@ Run message files from the repository root when they contain repository-relative
   --messages examples/cli/messages/image_chart.json \
   --max-context 8192 \
   --max-new 128 \
-  --vision
+  --vision on
 ```
 
 Supported roles are `system`, `developer`, `user`, `assistant`, and `tool`. Message content
@@ -205,7 +208,7 @@ without DSpark.
 | `--spec mtp\|dflash\|dspark` | speculative backend | off |
 | `--draft-tokens N` | MTP `1..5`; DFlash `1..15`; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
-| `--vision` | enable image input (and video on Qwen) and load Vision GPU allocations | off |
+| `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | off |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-repetition-guard` | let a generation that has locked into a repeating cycle run to its output limit | guard on |
 | `--repetition-guard-window N` | how far back a repeat may reach, which also bounds the detectable period | `512` |

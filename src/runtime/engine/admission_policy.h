@@ -41,6 +41,18 @@ struct AdmissionProtection {
     ProtectionPhase phase         = ProtectionPhase::Open;
 };
 
+enum class DecodeGrowth { Ready, WaitForLease, Exhausted };
+
+// Try to grow in place. Reclaim only idle retained lanes; a temporary encoder lease
+// never turns an already-admitted text sequence into a length-limited completion.
+template <class Grow, class Spill, class Leased>
+DecodeGrowth resolve_decode_growth(Grow grow, Spill spill, Leased leased) {
+    while (!grow()) {
+        if (!spill()) { return leased() ? DecodeGrowth::WaitForLease : DecodeGrowth::Exhausted; }
+    }
+    return DecodeGrowth::Ready;
+}
+
 [[nodiscard]] bool admission_resources_fit(const AdmissionResources& used,
                                            const AdmissionResources& capacity) noexcept;
 

@@ -90,7 +90,8 @@ auto ProgramImpl<Variant>::plan_decision_base(
     if (prompt.state.media.size() != prompt.state.images.size()) {
         throw std::invalid_argument("decision state media payload is incomplete");
     }
-    if (prompt.state.has_media() && (!inputs.features.vision || !model.vision)) {
+    if (prompt.state.has_media() &&
+        (!inputs.features.vision || (!model.vision && !leased_weights))) {
         throw std::invalid_argument("Vision is disabled for this Engine");
     }
     runtime::decision::validate_layout(prompt);
@@ -161,7 +162,14 @@ auto ProgramImpl<Variant>::plan_decision_for_lane(std::uint32_t lane, const Deci
         plan->reuse      = PrefixReusePath::AppendAtFrontier;
         plan->reuse_base = state.execution_frontier;
     }
+    if (state.kv && state.kv->tail_page_count() && media_after(prompt.state, plan->reuse_base)) {
+        plan->reuse      = PrefixReusePath::FullReset;
+        plan->reuse_base = 0;
+    }
     plan->summary.reusable_prompt_tokens = plan->reuse_base;
+    const bool needs_encoder              = media_after(prompt.state, plan->reuse_base);
+    plan->summary.kv_tail_pages           = needs_encoder ? tail.tail_pages() : 0;
+    plan->summary.admission.main_kv_pages = plan->kv_page_entitlement + plan->summary.kv_tail_pages;
     plan->summary.service_work_quanta =
         decision_detail::state_units(decision.state_tokens, plan->reuse_base,
                                      decision.pass_columns) +
@@ -212,6 +220,7 @@ ProgramImpl<Variant>::start_decision_lane(std::uint32_t lane, DecisionPrompt&& p
         state.retained       = false;
         state.decision_state = false;
         state.adapter        = plan.adapter;
+        if (plan.summary.kv_tail_pages) { acquire_vision(state); }
         state.kv->materialize_tokens(decision->state_tokens + decision->scratch_extent,
                                      device.stream);
         state.ledger             = prompt.state.token_ids;
@@ -265,6 +274,9 @@ runtime::PrefillStepResult ProgramImpl<Variant>::advance_decision(std::uint32_t 
     std::uint32_t processed = 0;
     if (run.state_cursor < plan.state_tokens) {
         processed = decision_state_unit(lane, run);
+        if (state.vision_lease && !media_after(run.prompt.state, run.state_cursor)) {
+            state.vision_lease.reset();
+        }
         run.outcome.state_seconds += elapsed();
     } else if (run.next_pass < plan.passes.size()) {
         const auto& pass = plan.passes[run.next_pass];
@@ -287,6 +299,7 @@ runtime::PrefillStepResult ProgramImpl<Variant>::advance_decision(std::uint32_t 
                               .prefix_reuse_path    = run.outcome.reused_state_tokens != 0
                                                           ? PrefixReusePath::AppendAtFrontier
                                                           : PrefixReusePath::FullReset};
+    result.holding_kv_tail         = bool(state.vision_lease);
     result.processed_prompt_tokens = processed;
     result.complete                = run.complete;
     result.host_input_consumed     = true;
@@ -402,9 +415,10 @@ std::uint32_t ProgramImpl<Variant>::decision_state_unit(std::uint32_t lane, Deci
     const std::uint32_t width = std::min(run.plan->pass_columns, total - begin);
     const std::span<const TokenId> ids(run.prompt.state.token_ids);
     SpanControl span = stage_decision_span(lane, ids.subspan(begin, width), begin, {});
-    if (run.prompt.state.has_media()) {
+    if (run.prompt.state.has_media() && (!encoder_work || state.vision_lease)) {
         span.image_prompt = &run.prompt.state;
-        span.image_rows   = image_rows.slice(2, static_cast<std::int32_t>(lane), 1);
+        span.image_rows =
+            image_rows.slice(2, encoder_work ? 0 : static_cast<std::int32_t>(lane), 1);
         span.begin        = begin;
     }
     span.readout_first = span.width - 1;
@@ -539,6 +553,7 @@ DecisionOutcome ProgramImpl<Variant>::take_decision_lane(std::uint32_t lane) {
     }
     state.execution_frontier = frontier;
     state.ledger_frontier    = frontier;
+    state.vision_lease.reset();
     state.decision.reset();
     state.decision_state = true;
     state.retained       = true;

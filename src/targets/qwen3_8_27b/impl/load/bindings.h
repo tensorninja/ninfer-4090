@@ -97,7 +97,15 @@ struct MtpPlan {
     artifact::ObjectHandle final_norm;
 };
 
-struct BindingPlan {
+struct VisionBindingPlan {
+    qwen3_8::VisionBackbonePlan vision_backbone;
+    qwen3_8::VisionMergerInputPlan vision_merger_input;
+    artifact::ObjectHandle vision_merger_fc2;
+    artifact::ObjectHandle vision_merger_fc2_bias;
+    qwen3_8::VisionMergerNormPlan vision_merger_norm;
+};
+
+struct BindingPlan : VisionBindingPlan {
     qwen3_8::FrontendResourcePlan frontend;
     qwen3_8::StartupFeatures features;
 
@@ -108,12 +116,6 @@ struct BindingPlan {
     artifact::ObjectHandle draft_head;
     artifact::ObjectHandle draft_head_token_ids;
     MtpPlan mtp;
-
-    qwen3_8::VisionBackbonePlan vision_backbone;
-    qwen3_8::VisionMergerInputPlan vision_merger_input;
-    artifact::ObjectHandle vision_merger_fc2;
-    artifact::ObjectHandle vision_merger_fc2_bias;
-    qwen3_8::VisionMergerNormPlan vision_merger_norm;
 };
 
 struct ArtifactLoadPlan {
@@ -169,10 +171,14 @@ struct MtpAttentionPayload {
     Weight value;
 };
 
-using RuntimeModelView =
-    qwen3_8::ModelView<FullAttentionProjectionPayload, GdnProjectionPayload, DensePostMixerPayload,
-                       MtpAttentionPayload, DensePostMixerPayload, qwen3_8::DFlashWeights<6>,
-                       kFullAttentionLayers, kGdnLayers>;
+struct RuntimeModelView
+    : qwen3_8::ModelView<FullAttentionProjectionPayload, GdnProjectionPayload,
+                         DensePostMixerPayload, MtpAttentionPayload, DensePostMixerPayload,
+                         qwen3_8::DFlashWeights<6>, kFullAttentionLayers, kGdnLayers> {
+    const artifact::MaterializedArtifact* vision_source = nullptr;
+    VisionBindingPlan vision_binding;
+    qwen3_8::VisionWeights bind_vision(DeviceSpan dst) const;
+};
 using FullAttentionWeights = RuntimeModelView::FullLayer;
 using GdnWeights           = RuntimeModelView::GdnLayer;
 using MtpWeights           = RuntimeModelView::MtpLayer;

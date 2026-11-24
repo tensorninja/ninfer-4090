@@ -19,7 +19,7 @@ ninfer::EngineOptions ordinary_engine_options(const char* artifact) {
     options.prefill_chunk  = 128;
     options.kv_cache       = ninfer::KvCacheStorage::BFloat16;
     options.use_cuda_graph = false;
-    options.enable_vision  = false;
+    options.vision_mode    = ninfer::VisionMode::Off;
     return options;
 }
 

@@ -87,7 +87,7 @@ result = client.system_one(
 )
 ```
 
-With `--vision`, OpenAI Decisions also accepts inline images in the state. They keep their
+With `--vision on`, OpenAI Decisions also accepts inline images in the state. They keep their
 native resolution, and `detail` is accepted and ignored.
 
 On an RTX 4090 with a cached 8K-token state, one question takes about 29 ms and six questions
