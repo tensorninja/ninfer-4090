@@ -37,8 +37,8 @@ int main() {
     failures +=
         check(defaults.prefix_checkpoint_policy == ninfer::PrefixCheckpointPolicy::RollingTool,
               "rolling tool checkpoints are not enabled by default");
-    failures += check((defaults.vision_mode == ninfer::VisionMode::Off),
-                      "Vision is not disabled by default");
+    failures += check(defaults.vision_mode == ninfer::VisionMode::Auto,
+                      "Vision mode is not left to the Engine by default");
     failures += check(defaults.request_log_jsonl.empty(),
                       "request JSONL logging is not disabled by default");
     failures += check(defaults.slot_save_path.empty(),
@@ -142,6 +142,17 @@ int main() {
                       "--draft-tokens did not preserve the DFlash window");
     failures += check(dflash.speculative.proposal_head == ninfer::ProposalHead::Optimized,
                       "--lm-head-draft did not select the optimized proposal head");
+    failures += check(dflash.vision_mode == ninfer::VisionMode::Auto,
+                      "DFlash without --vision did not leave Vision to the Engine");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens",
+                             "7", "--vision", "off"})
+                              .vision_mode == ninfer::VisionMode::Off,
+                      "DFlash with --vision off was not accepted");
+    bool auto_spelling_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--vision", "auto"});
+    } catch (const std::invalid_argument&) { auto_spelling_rejected = true; }
+    failures += check(auto_spelling_rejected, "--vision auto was accepted");
 
     failures += check(
         parse({"ninfer-serve", "model.ninfer", "--vision", "dynamic", "--vision-max-tokens", "32"})
@@ -206,8 +217,8 @@ int main() {
                                            "stable-turn"});
     failures += check(!configured.allow_prefix_reuse,
                       "--no-prefix-reuse did not disable server prefix reuse");
-    failures += check((configured.vision_mode != ninfer::VisionMode::Off),
-                      "--vision did not enable Vision");
+    failures += check(configured.vision_mode == ninfer::VisionMode::On,
+                      "--vision on did not select resident Vision");
     failures += check(!configured.preserve_thinking,
                       "--no-preserve-thinking did not reach serving options");
     failures +=

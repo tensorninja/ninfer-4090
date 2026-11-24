@@ -41,16 +41,25 @@ GPU residency is frozen when the Engine starts:
   35B-A3B companion, or DFlash 2 on a 27B artifact converted with `--dflash`), and `--spec dspark`
   loads only the Inkling 2 Mini DSpark drafter;
 - a speculative backend with the full proposal head omits the optimized proposal head;
-- Vision is disabled by default, omitting its weights, Vision scratch phase, and frozen
+- `--vision off` omits the encoder weights, the Vision scratch phase, and the frozen
   request-transient allocation;
 - `--vision on` keeps the encoder on the GPU for image input (and video on Qwen);
 - `--vision dynamic` on Qwen3.8-27B and Inkling 2 Mini pins the encoder weights in host RAM.
   Encoding borrows free KV pages for weights, scratch and output. Text can reclaim all of them;
-  an image needs room for both the lease and its prompt. Small explicit KV pools may not fit.
+  an image needs room for both the lease and its prompt. A small explicit KV pool may not fit,
+  and then `--vision dynamic` fails at startup.
+- Without `--vision`, the Engine selects `off` with DFlash, on Qwen3.6-35B-A3B, and for an
+  artifact without Vision weights. Otherwise it selects `dynamic` when the lease fits the KV
+  pool, and `on` when it does not. The startup summary prints the selected mode and the reason.
 
 The complete `.ninfer` inventory is still validated. These choices are not lazy loading: a
 text-only Engine rejects media and cannot enable Vision later. DFlash and Vision are mutually
-exclusive. The default speculative and Vision settings produce the smallest resident profile.
+exclusive, so an explicit `--vision on` or `--vision dynamic` with `--spec dflash` is an error.
+Compared with `--vision off`, the default `dynamic` pins the encoder weights in host RAM (about
+282 MiB on Qwen3.8-27B and 636 MB on Inkling 2 Mini). In the measured configurations it costs
+at most one 64-token KV page per lane
+([context capacity](performance.md#context-capacity)). Pass `--vision off` for the smallest
+resident profile.
 
 ## Structured messages
 
@@ -225,7 +234,7 @@ without DSpark.
 | `--spec mtp\|dflash\|dspark` | speculative backend | off |
 | `--draft-tokens N` | MTP `1..5`; DFlash `1..7` on 27B, `1..15` on 35B-A3B; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
-| `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | off |
+| `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | dynamic; on when the lease does not fit the KV pool; off with DFlash, on Qwen3.6-35B-A3B, or without Vision weights |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-repetition-guard` | let a generation that has locked into a repeating cycle run to its output limit | guard on |
 | `--repetition-guard-window N` | how far back a repeat may reach, which also bounds the detectable period | `512` |

@@ -78,6 +78,7 @@ ninfer_add_test(ninfer_stable_prefix_flights_test
   SOURCES test_stable_prefix_flights.cpp
   LIBRARIES Threads::Threads)
 ninfer_add_test(ninfer_kv_capacity_test SOURCES test_kv_capacity.cpp)
+ninfer_add_test(ninfer_vision_mode_test SOURCES test_vision_mode.cpp)
 ninfer_add_test(ninfer_continuation_cache_test
   SOURCES test_continuation_cache.cpp
   LIBRARIES ninfer_continuation_cache Threads::Threads)

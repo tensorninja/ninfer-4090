@@ -226,7 +226,10 @@ std::string serve_usage_text(const char* argv0) {
            "       Responses state is process-local and bounded to 1024 records / 256 MiB by "
            "default\n"
            "       --log-stats-interval-ms defaults to 5000; 0 disables periodic throughput logs\n"
-           "       --vision on keeps Vision resident; dynamic borrows KV capacity for media\n"
+           "       --vision on keeps Vision resident; dynamic borrows KV capacity for media; off\n"
+           "         omits Vision. Without --vision the Engine selects off with DFlash, on\n"
+           "         Qwen3.6-35B-A3B, or for an artifact without Vision weights; otherwise\n"
+           "         dynamic when its lease fits the KV pool, else on\n"
            "       --vision-max-tokens sets the Vision scratchpad token capacity (default 8192)\n"
            "       --draft-tokens accepts 1..5 for MTP, 1..7 for DFlash on Qwen3.8-27B, 1..15 for\n"
            "         DFlash on Qwen3.6-35B-A3B, and 1..7 for DSpark\n"
@@ -237,7 +240,7 @@ std::string serve_usage_text(const char* argv0) {
            "         in DIR must be an adapter converted for the loaded model, or startup\n"
            "         fails.\n"
            "         A decision adapter is named by its filename on POST /v1/decisions\n"
-           "         (OpenAI; images need --vision on|dynamic) and POST /typesafe/v1/systemone\n"
+           "         (OpenAI; images unless Vision is off) and POST /typesafe/v1/systemone\n"
            "         (TypeSafe, text only). Models are listed at GET /v1/models and\n"
            "         GET /typesafe/v1/models in each protocol's format\n"
            "       --systemone-truncate-states reads only the first 65,536 state tokens on "
@@ -565,7 +568,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     product::validate_speculative_cli_options(options.speculative);
     if (options.speculative.backend == SpeculativeBackend::DFlash &&
-        (options.vision_mode != ninfer::VisionMode::Off)) {
+        (options.vision_mode == VisionMode::On || options.vision_mode == VisionMode::Dynamic)) {
         throw std::invalid_argument(
             "--spec dflash cannot be combined with --vision on or --vision dynamic");
     }

@@ -75,7 +75,7 @@ size of a gap, not exact ratios. [Speed](#speed-on-one-rtx-4090) and
 | Decode, three streams together | 299 tok/s with MTP3 | 257 tok/s without a drafter, 336 with DSpark on code |
 | Speculative decoding | MTP head in the artifact, `--spec mtp`; opt-in DFlash 2 drafter, `--spec dflash` | DSpark block drafter from the checkpoint, `--spec dspark`, 1 to 7 draft tokens, 3 recommended |
 | Longest context | 262,144 tokens | 262,144 tokens (the checkpoint advertises 1,048,576) |
-| Media with `--vision on` | images and video | images only |
+| Media, unless `--vision off` | images and video | images only |
 | KV modes | `bf16`, `int8`, `rk8v4`, `rk4v4`, `rk2v4-e8` | qualified on `bf16` and `rk4v4` |
 | LoRA adapters | yes, 80.5 MiB per rank-16 slot | yes, 20.4 MiB per rank-16 attention slot, 776 MiB with expert sites |
 | Decision adapter | `qwen3.8-27b-decision-2`, 0.881 accuracy on decision-v7 dev | `inkling-2-mini-decision-2`, 0.854 accuracy on decision-v7 dev |
@@ -483,7 +483,7 @@ Two wire protocols reach the same decision adapter:
 | Client | OpenAI Python SDK 3.26.0 or newer | TypeSafe SDK 0.6 and 0.7, unchanged, with `base_url="http://127.0.0.1:8080/typesafe"` |
 | Question types | `predicate`, `choice`, `score` | `noul`, `choice`, `score` |
 | `model` | the adapter's pool name, such as `qwen3.8-27b-decision-1` | the pool name, or `jev-latest`, which resolves to `--systemone-default` or the only decision adapter |
-| Images | inline base64 images in the state with `--vision on` | text only |
+| Images | inline base64 images in the state, unless Vision is off | text only |
 | State over 65,536 tokens | rejected | HTTP 422 unless the server enables `--systemone-truncate-states` |
 
 The TypeSafe surface reproduces the request rendering, token layout, and answer arithmetic of kev,
@@ -843,7 +843,9 @@ holds a long context, and `bf16` is the qualified mode for decisions at shorter 
 with `media_budget_exceeded` before it reaches the encoder.
 
 A native `ninfer-serve` without these flags starts with `bf16` KV, an 8,192-token context, one
-lane, and no speculation. The Docker image sets the profile above.
+lane, no speculation, and dynamic Vision. Dynamic Vision keeps the encoder weights in host RAM
+(about 282 MiB) and borrows KV pages only while it encodes an image. `--vision off` drops it.
+The Docker image sets the profile above.
 
 These profiles are for Qwen3.8-27B. Inkling 2 Mini is qualified on `bf16` and `rk4v4`. With
 `rk4v4` and one lane it fits the full 262,144-token context with Vision, or 190,208 tokens with
@@ -897,7 +899,7 @@ add `--web-dir apps/web/dist` to the server command.
 Inkling 2 Mini is a looped mixture-of-experts model. Its 24 stored layers make 48 layer visits per
 token, and every layer routes to 8 of 128 experts. NInfer runs the checkpoint's own expert
 formats: 4-bit NVFP4 weights and activations in layers 0 to 19 and 8-bit MXFP8 in layers 20 to 23,
-on the 4090's INT8 and FP16 tensor cores. It supports text, images with `--vision on` (no video),
+on the 4090's INT8 and FP16 tensor cores. It supports text, images (no video),
 DSpark speculative decoding, prefix reuse, the tiered continuation cache, OpenAI and Anthropic
 serving with its own tool-call and reasoning formats, LoRA adapters, and both decision APIs. It
 has no MTP, and its KV is qualified on `bf16` and `rk4v4`. Its numbers are under

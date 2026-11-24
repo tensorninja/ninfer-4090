@@ -915,7 +915,7 @@ def main() -> None:
 
     def run_mode(vision: bool, temporary: str) -> dict[str, Any]:
         request_log = Path(temporary) / f"requests-vision-{vision}.jsonl"
-        launch = [*arguments, "--request-log-jsonl", str(request_log), *(["--vision", "on"] if vision else [])]
+        launch = [*arguments, "--request-log-jsonl", str(request_log), "--vision", "on" if vision else "off"]
         with ManagedServer(server_bin, launch, Path(temporary) / f"server-vision-{vision}.log",
                            args.startup_timeout, args.port) as server:
             return run_decision_suite(server.base_url, args.adapter, args.generative_adapter, vision,

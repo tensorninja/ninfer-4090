@@ -21,7 +21,11 @@ struct StartupFeatures {
 
 inline constexpr std::uint32_t kMaximumDSparkDraftTokens = 7;
 
+// Reads options whose Vision mode the Engine has already resolved.
 [[nodiscard]] inline StartupFeatures startup_features(const EngineOptions& options) {
+    if (options.vision_mode == VisionMode::Auto) {
+        throw std::logic_error("Inkling2 startup features need a resolved Vision mode");
+    }
     const SpeculativeOptions& speculative = options.speculative;
     switch (speculative.backend) {
     case SpeculativeBackend::None:

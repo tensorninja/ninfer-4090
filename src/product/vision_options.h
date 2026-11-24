@@ -16,6 +16,8 @@ inline VisionMode parse_vision_mode(std::string_view value) {
 
 inline const char* vision_mode_name(VisionMode mode) {
     switch (mode) {
+    case VisionMode::Auto:
+        return "auto";
     case VisionMode::Off:
         return "off";
     case VisionMode::On:

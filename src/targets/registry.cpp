@@ -5,6 +5,7 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "runtime/engine/kv_capacity.h"
+#include "runtime/engine/vision_mode.h"
 #include "runtime/lora/bank.h"
 
 #include <chrono>
@@ -94,24 +95,51 @@ void validate_lora_support(const EngineOptions& options) {
 }
 
 template <class Target, class Loaded, class Instance>
-ConstructedTarget construct_registered(const EngineOptions& options, DeviceContext& device,
+ConstructedTarget construct_registered(const EngineOptions& requested, DeviceContext& device,
                                        artifact::Reader& reader, Clock::time_point load_start,
                                        std::string_view target_key) {
     const auto& identity                          = reader.identity();
     const auto weights_profile                    = Target::resolve_weights(identity);
     const ModelSamplingDefaults sampling_defaults = Target::sampling_defaults(identity.model_id);
-    validate_lora_support<Target>(options);
+    validate_lora_support<Target>(requested);
 
-    artifact::Binder binder(reader);
-    auto load_plan        = Target::plan_load(binder, options, weights_profile);
+    // Every consumer below, and the Engine through the load summary, sees the resolved mode.
+    EngineOptions options                = requested;
+    runtime::VisionModeResolution vision = runtime::resolve_vision_mode(
+        requested.vision_mode, requested.speculative.backend, Target::supports_dynamic_vision,
+        artifact::Binder(reader).has_object(Target::vision_probe));
+    options.vision_mode = vision.mode;
+
+    const auto plan_weights = [&] {
+        artifact::Binder binder(reader);
+        return Target::plan_load(binder, options, weights_profile);
+    };
+    auto load_plan = plan_weights();
     runtime::lora::Discovery discovery;
     if constexpr (Target::supports_lora) { discovery = Target::discover_lora(options); }
-    auto sequence_planner =
-        Target::make_sequence_planner(device, options, weights_profile, discovery.startup_slots());
+    const auto plan_sequence = [&] {
+        return Target::make_sequence_planner(device, options, weights_profile,
+                                             discovery.startup_slots());
+    };
+    auto sequence_planner = plan_sequence();
+    const auto preflight  = [&] {
+        return runtime::resolve_kv_capacity(
+            options.kv_capacity, sequence_planner.capacity_curve(),
+            runtime_bytes_after_planned_weights(load_plan.materialization().device_capacity_bytes));
+    };
+    const runtime::KvCapacityResolution planned = preflight();
+    // Auto runs dynamic only when the lease and an image prompt fit the planned KV pool;
+    // otherwise the encoder stays resident and the plan is redone for it.
+    if (requested.vision_mode == VisionMode::Auto && vision.mode == VisionMode::Dynamic &&
+        !sequence_planner.dynamic_vision_fits(planned.main_page_groups,
+                                              load_plan.materialization().pinned_capacity_bytes)) {
+        vision              = runtime::kVisionLeaseDoesNotFit;
+        options.vision_mode = vision.mode;
+        load_plan           = plan_weights();
+        sequence_planner    = plan_sequence();
+        (void)preflight();
+    }
     const runtime::SequenceCapacityCurve curve = sequence_planner.capacity_curve();
-    const std::size_t preflight_runtime_bytes =
-        runtime_bytes_after_planned_weights(load_plan.materialization().device_capacity_bytes);
-    (void)runtime::resolve_kv_capacity(options.kv_capacity, curve, preflight_runtime_bytes);
 
     auto progress     = artifact_progress(options.load_progress);
     auto materialized = artifact::materialize(reader, load_plan.materialization(), device,
@@ -158,6 +186,8 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
     summary.decisions_supported  = Target::supports_decisions;
     summary.decision_images_supported =
         Target::supports_decisions && (options.vision_mode != ninfer::VisionMode::Off);
+    summary.vision_mode          = options.vision_mode;
+    summary.vision_mode_reason   = std::string(vision.reason);
     summary.decision_limits      = Target::decision_limits;
     summary.lora_rank            = lora.rank;
     summary.lora_slots           = lora.slots;

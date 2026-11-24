@@ -35,19 +35,25 @@ select or alter the artifact.
 The default build also serves `inkling-2-mini`. It supports text
 generation on Chat Completions, Responses, and Messages. With `--lora-dir` it also serves
 generative adapters and decision adapters such as `inkling-2-mini-decision-2`
-([adapter authority](maintainer/inkling-2-mini-lora-adapters.md)). With `--vision on` or `--vision dynamic` it also
-accepts still images, including in token-count requests. Without the flag, image requests
+([adapter authority](maintainer/inkling-2-mini-lora-adapters.md)). Unless Vision is off, it also
+accepts still images, including in token-count requests. With `--vision off`, image requests
 return HTTP 400 `vision_disabled`. Inkling does not accept video. Its speculative backend is
 DSpark (`--spec dspark --draft-tokens K`). With an adapter, the drafter proposes from the base
 weights and the target verifies with the adapter.
 
-Vision is disabled by default: its weights, Vision scratch phase, and frozen request-transient
-buffer are not allocated, and media
-requests and token-count requests fail with HTTP 400 `vision_disabled`. Add `--vision on` when the
-server must accept image or video input. On Qwen3.8-27B and Inkling 2 Mini, `--vision dynamic`
-accepts the same media but pins the weights in host RAM. Image prefill borrows a tail of the
-main KV pool; a blocked image waits without preempting live requests. Text can use the whole
-pool again after prefill. Speculative residency is likewise frozen by
+Without `--vision`, the server selects `off` with DFlash, on Qwen3.6-35B-A3B, and for an artifact
+without Vision weights. On Qwen3.8-27B and Inkling 2 Mini it selects `dynamic` when the lease and
+an image prompt fit the KV pool, and `on` when they do not. The startup log line
+`model loaded in ... s, vision MODE (REASON)`, the request log's `server_start` record (`vision`
+and `vision_reason`), and the image capability in `GET /v1/models` report the selected mode.
+`--vision dynamic` pins the encoder weights in host RAM (about 282 MiB on Qwen3.8-27B and 636 MB
+on Inkling 2 Mini). Image prefill borrows a tail of the main KV pool; a blocked image waits
+without preempting live requests. Text can use the whole pool again after prefill. In the
+measured configurations, dynamic costs at most one 64-token KV page per lane compared with off
+([context capacity](performance.md#context-capacity)). `--vision on` keeps the encoder on the
+GPU. With `--vision off`, the weights, Vision scratch phase, and frozen request-transient buffer
+are not allocated, and media requests and token-count requests fail with HTTP 400
+`vision_disabled`. Speculative residency is likewise frozen by
 `--spec mtp|dflash|dspark` and `--draft-tokens`; omitting `--spec` loads no drafter.
 `--lm-head-draft` additionally loads the optimized proposal head. DFlash is text-only and
 cannot be combined with `--vision on` or `--vision dynamic`. On Qwen3.8-27B it is opt-in and needs
@@ -62,7 +68,7 @@ proposal head. A later request cannot enable a capability omitted at startup.
 | `GET /v1/models` | base model, generative adapters, and decision-only adapter model objects |
 | `GET /v1/models/{id}` | lookup of a listed OpenAI model object |
 | `POST /v1/chat/completions` | OpenAI-style chat generation |
-| `POST /v1/decisions` | [OpenAI Decisions](#openai-decisions): typed questions over text and, with `--vision on` or `--vision dynamic`, inline images, answered by a decision adapter |
+| `POST /v1/decisions` | [OpenAI Decisions](#openai-decisions): typed questions over text and, unless Vision is off, inline images, answered by a decision adapter |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
 | `POST /v1/responses/input_tokens` | Responses prompt-token count without generation |
 | `GET /v1/responses/{id}` | retrieve a locally stored terminal Response |
@@ -277,7 +283,7 @@ and `original` all use this native grid. Inkling has no low-resolution or tiled 
 reduce token use, resize the image before sending it. The Qwen Decisions detail profiles below
 do not apply to Inkling; Responses still accepts only omitted or `auto` detail.
 
-Start the server with `--vision on` before sending media:
+Media needs a server whose Vision is not off:
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -381,8 +387,8 @@ String `input` is normalized to one user `message` with an `input_text` part. Ar
 | `message` | roles `user`, `assistant`, `system`, and `developer`; string content or typed content array |
 | `input_text` | message content part containing string `text`; optional `prompt_cache_breakpoint` |
 | `output_text` | assistant-message replay part containing string `text`; optional `prompt_cache_breakpoint` |
-| `input_image` | user-message part with HTTP(S) or data-URI `image_url`; detail omitted or `auto`; requires server `--vision on` or `--vision dynamic` |
-| `input_video` | NInfer extension with HTTP(S) or data-URI `video_url`; requires server `--vision on` or `--vision dynamic` |
+| `input_image` | user-message part with HTTP(S) or data-URI `image_url`; detail omitted or `auto`; requires a server whose Vision is not off |
+| `input_video` | NInfer extension with HTTP(S) or data-URI `video_url`; requires a server whose Vision is not off |
 | `reasoning` | native `summary_text` replay Item; legacy raw `reasoning_text` content is also accepted; `encrypted_content` may be null for SDK compatibility but non-null values return `encrypted_reasoning_not_supported` |
 | `function_call` | completed assistant call with optional `id`, and required `call_id`, `name`, and JSON-object string `arguments` |
 | `function_call_output` | completed tool result with required `call_id`; `output` may be a string or a non-empty array of `input_text` and `input_image` parts; an `input_text` part accepts `prompt_cache_breakpoint` |
@@ -763,7 +769,7 @@ accepted caller metadata, never authentication or prompt text.
 of `{"type": "input_text", "text": "..."}` and `input_image` parts. Adjacent text parts concatenate
 verbatim within each message; messages join with exactly `\n\n`, without trimming. Images retain
 their position among the text parts. Non-user roles, video, audio and files are not supported.
-Images require `--vision on` or `--vision dynamic`; no image is stripped when the server cannot process it.
+Images require a server whose Vision is not off; no image is stripped when the server cannot process it.
 
 String-only choices render as `value` or `value: description`, matching TypeSafe's choice
 rendering. If any choice is boolean, **every** value renders as a JSON scalar label, so boolean
@@ -778,8 +784,8 @@ allows the server to opt into truncation.
 
 ### Decisions image input
 
-Start the server with `--vision on` or `--vision dynamic` to accept images. Vision
-cannot be enabled by a request. Without it, a valid image request returns HTTP 400 `vision_disabled`
+The server accepts images unless its Vision is off. A request cannot enable Vision. When Vision
+is off, a valid image request returns HTTP 400 `vision_disabled`
 and the decision model cards report `modalities.vision: false`. TypeSafe's state format is unchanged;
 this image contract belongs only to OpenAI Decisions.
 
@@ -1283,7 +1289,7 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--lora-slots N` | device-resident adapter slabs; the rest swap in on admission | `2` |
 | `--systemone-default NAME` | decision adapter the System One default model `jev-latest` answers with | the only decision adapter |
 | `--systemone-truncate-states` | read only the first 65,536 state tokens on TypeSafe requests; same as `KEV_TRUNCATE_STATES=1` | reject longer states |
-| `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | off |
+| `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | dynamic; on when the lease does not fit the KV pool; off with DFlash, on Qwen3.6-35B-A3B, or without Vision weights |
 | `--vision-max-tokens N` | aggregate prepared Vision-token limit and startup Vision capacity; does not change the image profile or attention-pair budget | `8192` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |

@@ -119,6 +119,10 @@ public:
     SequencePlanner& operator=(const SequencePlanner&) = delete;
 
     [[nodiscard]] const runtime::SequenceCapacityCurve& capacity_curve() const noexcept;
+    // Whether `main_page_groups` of KV leave room for a dynamic Vision lease of
+    // `pinned_vision_bytes` encoder weights and an image prompt.
+    [[nodiscard]] bool dynamic_vision_fits(std::uint32_t main_page_groups,
+                                           std::size_t pinned_vision_bytes) const;
     [[nodiscard]] SequencePlan<Variant> finalize(std::uint32_t main_page_groups) &&;
 
 public:

@@ -17,6 +17,10 @@ public:
         return (gran - bytes % gran) % gran;
     }
 
+    // Whether the constructor would find a tail for `alias_bytes`, without reserving anything.
+    static bool fits(const PagedKVPoolLayout& layout, std::size_t alias_bytes,
+                     std::uint32_t min_prompt_pages = 1);
+
     PagedKVTailBacking(std::size_t persistent_bytes, const PagedKVPoolLayout& layout,
                        std::size_t alias_bytes, std::uint32_t min_prompt_pages = 1);
     ~PagedKVTailBacking();

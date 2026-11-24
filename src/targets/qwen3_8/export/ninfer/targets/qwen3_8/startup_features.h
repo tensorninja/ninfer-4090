@@ -2,6 +2,8 @@
 
 #include "ninfer/types.h"
 
+#include <stdexcept>
+
 namespace ninfer::targets::qwen3_8 {
 
 struct StartupFeatures {
@@ -26,7 +28,11 @@ struct StartupFeatures {
     }
 };
 
-[[nodiscard]] inline StartupFeatures startup_features(const EngineOptions& options) noexcept {
+// Reads options whose Vision mode the Engine has already resolved.
+[[nodiscard]] inline StartupFeatures startup_features(const EngineOptions& options) {
+    if (options.vision_mode == VisionMode::Auto) {
+        throw std::logic_error("Qwen3.8 startup features need a resolved Vision mode");
+    }
     return StartupFeatures{
         .dynamic_vision    = options.vision_mode == VisionMode::Dynamic,
         .vision            = (options.vision_mode != ninfer::VisionMode::Off),

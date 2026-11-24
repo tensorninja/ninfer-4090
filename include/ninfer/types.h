@@ -20,7 +20,10 @@ using TokenId = std::int32_t;
 
 inline constexpr std::uint32_t kMaximumConcurrency = 8;
 
-enum class VisionMode : std::uint8_t { Off, On, Dynamic };
+// Auto is the unspecified startup default. The Engine resolves it once at load to Dynamic, or to
+// Off when the speculative backend is DFlash, the package has no dynamic Vision, or the artifact
+// carries no Vision weights. An explicit mode is honored exactly.
+enum class VisionMode : std::uint8_t { Auto, Off, On, Dynamic };
 
 enum class KvCacheStorage : std::uint8_t {
     BFloat16,
@@ -227,7 +230,7 @@ struct EngineOptions {
     PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool;
     ContinuationCacheOptions continuation_cache;
     std::uint32_t vision_max_tokens = 8192;
-    VisionMode vision_mode          = VisionMode::Off;
+    VisionMode vision_mode          = VisionMode::Auto;
     bool use_cuda_graph = true;
     LoraOptions lora;
     LoadProgress load_progress;
@@ -1180,6 +1183,9 @@ struct LoadSummary {
     // The loaded target serves System One decisions (a compile-time trait of its package).
     bool decisions_supported = false;
     bool decision_images_supported = false;
+    // The Vision mode the Engine resolved at startup (never Auto) and why it chose that mode.
+    VisionMode vision_mode = VisionMode::Off;
+    std::string vision_mode_reason;
     DecisionLimits decision_limits;
     // Bank rank, resident slot count, the device bytes the bank cost, and the disk bytes the
     // whole pool occupies. A lower-rank pool adapter is zero-padded into the bank rank.

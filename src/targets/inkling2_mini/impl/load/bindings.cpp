@@ -20,7 +20,6 @@ using artifact::NumericFormat;
 using Shape = std::initializer_list<std::uint64_t>;
 
 constexpr std::string_view kDSparkProbe = "dspark/norm/weight";
-constexpr std::string_view kVisionProbe = "vision/proj_out/weight";
 
 DType view_dtype(NumericFormat format) {
     switch (format) {
@@ -351,7 +350,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, inkling2::StartupFeatur
         binder, kDSparkProbe, features.dspark, "DSpark", out.device_objects,
         [](BindSink& sink, RuntimeModelView::DSpark& region) { walk_dspark(sink, region); });
     out.artifact_has_vision = bind_region<RuntimeModelView::Vision>(
-        binder, kVisionProbe, features.vision, "Vision", out.vision_objects,
+        binder, Package::vision_probe, features.vision, "Vision", out.vision_objects,
         [](BindSink& sink, RuntimeModelView::Vision& region) { walk_vision(sink, region); },
         features.dynamic_vision ? artifact::TensorPlacement::PinnedHost
                                 : artifact::TensorPlacement::Device);

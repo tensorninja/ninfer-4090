@@ -148,8 +148,9 @@ std::string usage_text(const char* argv0) {
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
            "media sources may be local paths, HTTP(S) URLs, or base64 data URIs.\n"
            "--vision on keeps Vision resident; dynamic borrows KV capacity for media; off omits "
-           "Vision GPU "
-           "allocations.\n"
+           "Vision GPU allocations. Without --vision the Engine selects off with DFlash, on\n"
+           "Qwen3.6-35B-A3B, or for an artifact without Vision weights; otherwise dynamic when\n"
+           "its lease fits the KV pool, else on.\n"
            "--vision-max-tokens sets the Vision scratchpad token capacity (default 8192).\n"
            "--draft-tokens accepts 1..5 for MTP, 1..7 for DFlash on Qwen3.8-27B, 1..15 for DFlash\n"
            "on Qwen3.6-35B-A3B, and 1..7 for DSpark.\n"
@@ -405,7 +406,7 @@ Options parse_options(int argc, char** argv) {
     }
     product::validate_speculative_cli_options(options.speculative);
     if (options.speculative.backend == SpeculativeBackend::DFlash &&
-        (options.vision_mode != ninfer::VisionMode::Off)) {
+        (options.vision_mode == VisionMode::On || options.vision_mode == VisionMode::Dynamic)) {
         throw std::invalid_argument(
             "--spec dflash cannot be combined with --vision on or --vision dynamic");
     }

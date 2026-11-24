@@ -706,6 +706,9 @@ def server_command(
         "--kv-dtype",
         "int8",
         "--no-prefix-reuse",
+        # Text corpus: measure without the default dynamic Vision reservation.
+        "--vision",
+        "off",
     ]
     if spec.speculative_backend != "none":
         command.extend(

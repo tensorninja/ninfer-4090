@@ -924,4 +924,20 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen3_8::detail::SequencePlannerImpl
     return plan;
 }
 
+runtime::VisionLeaseLayout vision_lease_layout(const SequencePlanImpl& plan,
+                                               std::size_t pinned_vision_bytes) {
+    return runtime::VisionLeaseLayout(pinned_vision_bytes, plan.workspace.vision_encode,
+                                      schedule::VisionContext::output_transient_bytes(std::min(
+                                          plan.capacity, plan.features.vision_max_tokens)));
+}
+
+bool dynamic_vision_fits_impl(const qwen3_8::detail::SequencePlannerImpl<Variant>& planner,
+                              std::uint32_t main_page_groups, std::size_t pinned_vision_bytes) {
+    const std::unique_ptr<SequencePlanImpl> candidate =
+        build_sequence_candidate(planner.inputs, main_page_groups);
+    return PagedKVTailBacking::fits(candidate->persistent.decoder.text_kv.pool,
+                                    vision_lease_layout(*candidate, pinned_vision_bytes).bytes,
+                                    kVisionLeasePromptPages);
+}
+
 } // namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS

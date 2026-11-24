@@ -207,7 +207,7 @@ For the 27B NVFP4 accuracy run, start the model service with:
 build/apps/ninfer-serve out/qwen3_8_27b_nvfp4.ninfer \
   --host 127.0.0.1 --port 18080 \
   --max-context 262144 --prefill-chunk 1024 --kv-dtype int8 \
-  --spec mtp --draft-tokens 3 --lm-head-draft
+  --spec mtp --draft-tokens 3 --lm-head-draft --vision off
 ```
 
 Then run the repository's full 27B reasoning suite in a separate shell:
@@ -599,7 +599,7 @@ prompts are random dictionary words with seed 0: 2,565, 20,723 and 82,966 words 
 ```bash
 build/apps/ninfer-serve inkling2_mini.ninfer --kv-dtype rk4v4 --max-concurrency 1 \
   --max-context $((N + 512)) --prefill-chunk 2048 \
-  --continuation-cache off --no-prefix-reuse --request-log-jsonl FILE
+  --continuation-cache off --no-prefix-reuse --vision off --request-log-jsonl FILE
 python3 scripts/prefill_probe.py --model inkling-2-mini --url URL --log FILE --max-tokens 1 \
   --targets N --words-per-token "$(python3 -c "print((W + 0.1) / N)")"
 ```
@@ -640,7 +640,7 @@ DSpark K=7 together.
 
 | Features | BF16, B=1 | BF16, B=3 | `rk4v4`, B=1 | `rk4v4`, B=3 |
 |---|---:|---:|---:|---:|
-| Text | 124,800 | 37,376 | 262,144 | 140,736 |
+| Text (`--vision off`) | 124,800 | 37,376 | 262,144 | 140,736 |
 | Text + resident Vision (`--vision on`) | 97,088 | 27,392 | 262,144 | 103,168 |
 | Text + DSpark K=7 | 89,024 | 25,728 | 256,384 | 74,176 |
 | All | 66,048 | 17,408 | 190,208 | 50,176 |
@@ -788,7 +788,7 @@ Cached states stay in L1 with `--continuation-cache-l1-mib 4096`. Cold states us
 ```bash
 build/apps/ninfer-serve inkling2_mini.ninfer --lora-dir lora/inkling-2-mini --kv-dtype bf16 \
   --max-context 73728 --kv-capacity 73728 --max-concurrency 1 \
-  --continuation-cache-l1-mib 4096 --request-log-jsonl decisions.jsonl
+  --continuation-cache-l1-mib 4096 --vision off --request-log-jsonl decisions.jsonl
 python3 scripts/decision_probe.py --url http://127.0.0.1:8080 --model inkling-2-mini-decision-1 \
   --log decisions.jsonl --mode cached --states 301,8205 --questions 1,6,16 --repeats 5
 ```
@@ -821,7 +821,7 @@ throughput only.
 ```bash
 ./build-sm89/apps/ninfer-serve models/qwen3_8_27b.ninfer \
   --max-context 262144 --kv-capacity 262144 --prefill-chunk 1024 \
-  --kv-dtype rk4v4 --continuation-cache off --no-prefix-reuse
+  --kv-dtype rk4v4 --continuation-cache off --no-prefix-reuse --vision off
 ```
 
 Prefill rate is read from the structured request log, as `request_done.result.computed_prefill_tokens`
@@ -1129,7 +1129,7 @@ is within 1% of the median except where noted. The SM clock held 2,625-2,715 MHz
 ```bash
 ./build-sm89/apps/ninfer-serve models/qwen3_8_27b.ninfer --lora-dir lora --kv-dtype bf16 \
   --max-context 73728 --kv-capacity 73728 --max-concurrency 1 \
-  --continuation-cache-l1-mib 8192 --request-log-jsonl decisions.jsonl
+  --continuation-cache-l1-mib 8192 --vision off --request-log-jsonl decisions.jsonl
 python3 scripts/decision_probe.py --url http://127.0.0.1:8080 --model <decision adapter> \
   --log decisions.jsonl --mode cached
 ```
@@ -1191,7 +1191,7 @@ request log. The SM clock held 2,715 MHz throughout, and board power peaked at 3
 ```bash
 ./build-sm89/apps/ninfer-serve models/qwen3_8_27b.ninfer --kv-dtype bf16 --spec mtp \
   --draft-tokens 3 --lm-head-draft --max-concurrency 4 --max-context 32768 \
-  --lora-dir <chat and decision adapters> --lora-slots 2 --request-log-jsonl dual.jsonl
+  --lora-dir <chat and decision adapters> --lora-slots 2 --vision off --request-log-jsonl dual.jsonl
 python3 scripts/dual_load_probe.py --url http://127.0.0.1:8080 --log dual.jsonl \
   --chat-adapter <chat adapter>
 ```

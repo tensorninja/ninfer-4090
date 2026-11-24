@@ -77,6 +77,14 @@ const runtime::SequenceCapacityCurve& SequencePlanner<Variant>::capacity_curve()
 }
 
 template <>
+bool SequencePlanner<Variant>::dynamic_vision_fits(std::uint32_t main_page_groups,
+                                                   std::size_t pinned_vision_bytes) const {
+    if (impl_ == nullptr) { throw std::logic_error("sequence planner is empty"); }
+    return detail::NINFER_QWEN38_RUNTIME_NS::dynamic_vision_fits_impl(*impl_, main_page_groups,
+                                                                      pinned_vision_bytes);
+}
+
+template <>
 SequencePlan<Variant> SequencePlanner<Variant>::finalize(std::uint32_t main_page_groups) && {
     if (impl_ == nullptr) { throw std::logic_error("sequence planner is empty"); }
     return SequencePlan<Variant>(detail::NINFER_QWEN38_RUNTIME_NS::finalize_sequence_plan_impl(

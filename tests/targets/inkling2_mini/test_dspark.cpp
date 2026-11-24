@@ -208,6 +208,7 @@ Capture run(const RuntimeModelView& model, ninfer::DeviceContext& device,
     options.prefill_chunk   = kChunk;
     options.kv_cache        = codec;
     options.use_cuda_graph  = false;
+    options.vision_mode     = ninfer::VisionMode::Off;
     if (dspark) {
         options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
         options.speculative.draft_tokens = kDrafts;

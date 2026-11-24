@@ -11,10 +11,14 @@ struct VisionLeaseLayout {
     LayoutRegion weights, scratch, output;
     std::size_t bytes = 0;
 
-    VisionLeaseLayout(const PinnedHostBuffer* host, std::size_t workspace, std::size_t rows) {
-        if (!host) { return; }
+    VisionLeaseLayout(const PinnedHostBuffer* host, std::size_t workspace, std::size_t rows)
+        : VisionLeaseLayout(host ? host->size() : 0, workspace, rows) {}
+
+    // The layout a lease of `weight_bytes` pinned encoder weights would take; zero means none.
+    VisionLeaseLayout(std::size_t weight_bytes, std::size_t workspace, std::size_t rows) {
+        if (!weight_bytes) { return; }
         LayoutBuilder layout;
-        weights = layout.add(host->size(), 256, "leased weights");
+        weights = layout.add(weight_bytes, 256, "leased weights");
         scratch = layout.add(workspace, 256, "leased encoder scratch");
         output  = layout.add(rows, 256, "leased output");
         bytes   = layout.finish(256);

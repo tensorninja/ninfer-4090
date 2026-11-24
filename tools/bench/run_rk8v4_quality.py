@@ -55,6 +55,8 @@ def run_mode(mode: str) -> dict:
         "--lm-head-draft",
         "--greedy",
         "--no-thinking",
+        "--vision",
+        "off",
     ]
     completed = subprocess.run(command, text=True, capture_output=True, timeout=300, check=False)
     (OUTPUT_DIR / f"{mode}.answer.md").write_text(completed.stdout, encoding="utf-8")

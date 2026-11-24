@@ -86,6 +86,9 @@ struct Package {
     static constexpr bool supports_decisions = false;
     // This identity registers no LoRA site table.
     static constexpr bool supports_lora = false;
+    // Vision is device-resident or off; an unspecified Vision mode resolves to off.
+    static constexpr bool supports_dynamic_vision  = false;
+    static constexpr std::string_view vision_probe = "vision/merger/fc2";
     static constexpr DecisionLimits decision_limits{};
 
     using FamilyTypes     = qwen3_8::FamilyTypes;

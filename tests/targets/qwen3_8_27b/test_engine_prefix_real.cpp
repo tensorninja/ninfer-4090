@@ -578,9 +578,14 @@ int exercise_artifact(const char* artifact) {
         auto options        = engine_options(artifact);
         options.max_context = 24576;
         options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(options.max_context);
-        options.vision_mode = ninfer::VisionMode::Dynamic;
+        // Unspecified Vision with MTP resolves to dynamic.
+        options.vision_mode       = ninfer::VisionMode::Auto;
         options.vision_max_tokens = 256;
         ninfer::Engine engine(options);
+        if (engine.load_summary().vision_mode != ninfer::VisionMode::Dynamic) {
+            std::cerr << "unspecified Vision with MTP did not resolve to dynamic\n";
+            return 1;
+        }
         if (const int result = exercise_vision(engine); result != 0) { return result; }
     }
     // Own Engine (and scope) per exercise: both features are startup options.

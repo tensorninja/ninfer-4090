@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ninfer {
 namespace {
@@ -39,37 +40,15 @@ CUmemAllocationProp device_properties() {
     check(cuCtxGetDevice(&prop.location.id), "get KV device");
     return prop;
 }
-} // namespace
 
-struct PagedKVTailBacking::Impl {
-    Address persistent, alias;
-    std::vector<std::pair<CUdeviceptr, std::size_t>> mappings;
-    std::uint32_t pages = 0;
-
-    ~Impl() {
-        for (auto [address, bytes] : mappings) { cuMemUnmap(address, bytes); }
-    }
-};
-
-std::size_t PagedKVTailBacking::allocation_granularity() {
-    auto prop = device_properties();
-    std::size_t gran;
-    check(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
-          "get KV granularity");
-    return gran;
-}
-
-PagedKVTailBacking::PagedKVTailBacking(std::size_t bytes, const PagedKVPoolLayout& layout,
-                                       std::size_t requested, std::uint32_t min_prompt_pages) {
-    if (!requested) { return; }
-    impl_            = std::make_unique<Impl>();
-    auto& v          = *impl_;
-    auto prop        = device_properties();
-    const auto gran  = allocation_granularity();
+// Finds the fewest trailing page groups whose whole VMM chunks hold `requested` bytes, leaving at
+// least `min_prompt_pages` groups below them. Returns false when the pool is too small.
+bool plan_tail(const PagedKVPoolLayout& layout, std::size_t requested,
+               std::uint32_t min_prompt_pages, std::size_t gran, std::vector<Range>& ranges,
+               std::uint32_t& pages) {
     auto up          = [gran](std::size_t n) { return (n + gran - 1) / gran * gran; };
     const auto count = layout.spec.page_group_count;
-    std::vector<Range> ranges;
-    auto collect = [&](std::uint32_t tail) {
+    auto collect     = [&](std::uint32_t tail) {
         ranges.clear();
         std::size_t total = 0;
         for (const auto& plane : layout.planes) {
@@ -101,11 +80,43 @@ PagedKVTailBacking::PagedKVTailBacking(std::size_t bytes, const PagedKVPoolLayou
             lo = mid + 1;
         }
     }
-    if (count - lo < min_prompt_pages || !collect(lo)) {
+    if (count - lo < min_prompt_pages || !collect(lo)) { return false; }
+    pages = lo;
+    return true;
+}
+} // namespace
+
+struct PagedKVTailBacking::Impl {
+    Address persistent, alias;
+    std::vector<std::pair<CUdeviceptr, std::size_t>> mappings;
+    std::uint32_t pages = 0;
+
+    ~Impl() {
+        for (auto [address, bytes] : mappings) { cuMemUnmap(address, bytes); }
+    }
+};
+
+std::size_t PagedKVTailBacking::allocation_granularity() {
+    auto prop = device_properties();
+    std::size_t gran;
+    check(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
+          "get KV granularity");
+    return gran;
+}
+
+PagedKVTailBacking::PagedKVTailBacking(std::size_t bytes, const PagedKVPoolLayout& layout,
+                                       std::size_t requested, std::uint32_t min_prompt_pages) {
+    if (!requested) { return; }
+    impl_           = std::make_unique<Impl>();
+    auto& v         = *impl_;
+    auto prop       = device_properties();
+    const auto gran = allocation_granularity();
+    auto up         = [gran](std::size_t n) { return (n + gran - 1) / gran * gran; };
+    std::vector<Range> ranges;
+    if (!plan_tail(layout, requested, min_prompt_pages, gran, ranges, v.pages)) {
         throw std::invalid_argument(
             "dynamic Vision needs more KV capacity for its lease and an image prompt");
     }
-    v.pages = lo;
     v.persistent.reserve(up(bytes));
     v.alias.reserve(up(requested));
     v.mappings.reserve(3 * ranges.size() + 1);
@@ -140,6 +151,15 @@ PagedKVTailBacking::PagedKVTailBacking(std::size_t bytes, const PagedKVPoolLayou
         chunk(r.size, true);
     }
     chunk(v.persistent.bytes - offset, false);
+}
+
+bool PagedKVTailBacking::fits(const PagedKVPoolLayout& layout, std::size_t alias_bytes,
+                              std::uint32_t min_prompt_pages) {
+    if (!alias_bytes) { return true; }
+    std::vector<Range> ranges;
+    std::uint32_t pages = 0;
+    return plan_tail(layout, alias_bytes, min_prompt_pages, allocation_granularity(), ranges,
+                     pages);
 }
 
 PagedKVTailBacking::~PagedKVTailBacking() = default;

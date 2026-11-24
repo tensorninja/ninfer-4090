@@ -31,6 +31,17 @@ int main() {
         (void)parse({"ninfer", "model.ninfer", "--prompt", "hello", "--vision"});
         check(false, "missing Vision mode accepted");
     } catch (const std::invalid_argument&) {}
+    check(parse({"ninfer", "model.ninfer", "--prompt", "hello"}).vision_mode ==
+              ninfer::VisionMode::Auto,
+          "Vision mode is left to the Engine by default");
+    try {
+        (void)parse({"ninfer", "model.ninfer", "--prompt", "hello", "--vision", "auto"});
+        check(false, "--vision auto accepted");
+    } catch (const std::invalid_argument&) {}
+    check(parse({"ninfer", "model.ninfer", "--prompt", "hello", "--spec", "dflash",
+                 "--draft-tokens", "7"})
+                  .vision_mode == ninfer::VisionMode::Auto,
+          "DFlash without --vision is accepted and left to the Engine");
     for (const char* mode : {"on", "dynamic"}) {
         try {
             (void)parse({"ninfer", "model.ninfer", "--prompt", "hello", "--spec", "dflash",

@@ -41,7 +41,7 @@ struct Options {
     PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool;
     ContinuationCacheOptions continuation_cache{.tiers = ContinuationCacheTiers::Off};
     std::uint32_t vision_max_tokens = 8192;
-    VisionMode vision_mode          = VisionMode::Off;
+    VisionMode vision_mode          = VisionMode::Auto;
     bool use_cuda_graph = true;
     // LoRA adapter pool discovered from a directory, and how many are device-resident at once.
     LoraOptions lora;

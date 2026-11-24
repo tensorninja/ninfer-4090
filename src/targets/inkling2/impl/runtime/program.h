@@ -134,6 +134,27 @@ build_sequence_plan(const PlanInputs& inputs, std::uint32_t page_groups) {
     return plan;
 }
 
+// The device bytes a dynamic Vision lease of `pinned_vision_bytes` encoder weights takes.
+template <class Variant>
+[[nodiscard]] runtime::VisionLeaseLayout vision_lease_layout(const PlanInputs& inputs,
+                                                             std::size_t pinned_vision_bytes) {
+    using Text = typename Variant::TextConfig;
+    return runtime::VisionLeaseLayout(
+        pinned_vision_bytes, encoder_workspace(inputs),
+        sizeof(std::uint16_t) * Text::hidden *
+            static_cast<std::size_t>(std::min(inputs.capacity, inputs.features.vision_max_tokens)));
+}
+
+// Whether `page_groups` of KV leave room for that lease and an image prompt.
+template <class Variant>
+[[nodiscard]] bool dynamic_vision_fits(const PlanInputs& inputs, std::uint32_t page_groups,
+                                       std::size_t pinned_vision_bytes) {
+    using Text = typename Variant::TextConfig;
+    return PagedKVTailBacking::fits(
+        plan_persistent<Text>(inputs, page_groups).pool,
+        vision_lease_layout<Variant>(inputs, pinned_vision_bytes).bytes);
+}
+
 // Decode graph envelopes: the largest execution frontier each captured profile serves (its
 // attention envelope is that frontier plus one). Ranges follow the relative-attention split policy:
 // the sliding grid saturates at 1088 visible keys, the global grid is 32-key splits below 4096 and
@@ -393,10 +414,8 @@ public:
           capacity(plan.inputs.capacity), kv_capacity(plan.kv_capacity),
           max_concurrency(plan.inputs.max_concurrency), prefill_chunk(plan.inputs.prefill_chunk),
           codec(plan.inputs.codec), layout(plan_persistent<Text>(plan.inputs, plan.page_groups)),
-          lease_layout(
-              model.pinned_vision, encoder_workspace(inputs),
-              sizeof(std::uint16_t) * Text::hidden *
-                  static_cast<std::size_t>(std::min(capacity, inputs.features.vision_max_tokens))),
+          lease_layout(vision_lease_layout<Variant>(
+              inputs, model.pinned_vision ? model.pinned_vision->size() : std::size_t{0})),
           tail(layout.bytes, layout.pool, lease_layout.bytes),
           persistent(tail.persistent_arena(layout.bytes)), workspace(plan.workspace_bytes),
           graph_allowance_bytes(plan.graph_allowance_bytes),

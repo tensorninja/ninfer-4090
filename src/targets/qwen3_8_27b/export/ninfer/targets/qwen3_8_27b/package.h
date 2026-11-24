@@ -89,6 +89,10 @@ struct Package {
     // package's `DecisionConfig::supported`, which the family schedule reads.
     static constexpr bool supports_decisions = true;
     static constexpr bool supports_lora      = true;
+    // Vision weights can live in pinned host memory and borrow KV pages per request, so an
+    // unspecified Vision mode resolves to dynamic. Every artifact carries the Vision region.
+    static constexpr bool supports_dynamic_vision   = true;
+    static constexpr std::string_view vision_probe  = "vision/merger/fc2";
     static constexpr DecisionLimits decision_limits = runtime::decision::kLimits;
 
     using FamilyTypes     = qwen3_8::FamilyTypes;

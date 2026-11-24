@@ -7,6 +7,7 @@
 #include "core/gdn_replay_records.h"
 #include "core/layout.h"
 #include "core/tensor.h"
+#include "runtime/contract/vision_lease.h"
 #include <ninfer/targets/qwen3_8/decoder_state.h>
 #include <ninfer/targets/qwen3_8/round_state.h>
 #include <ninfer/targets/qwen3_8/startup_features.h>
@@ -142,5 +143,17 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
 [[nodiscard]] std::unique_ptr<SequencePlanImpl>
 finalize_sequence_plan_impl(std::unique_ptr<qwen3_8::detail::SequencePlannerImpl<Variant>> planner,
                             std::uint32_t main_page_groups);
+
+// A small native-profile image and its chat framing can span two 64-token pages below the lease.
+inline constexpr std::uint32_t kVisionLeasePromptPages = 2;
+
+// The device bytes a dynamic Vision lease of `pinned_vision_bytes` encoder weights takes.
+[[nodiscard]] runtime::VisionLeaseLayout vision_lease_layout(const SequencePlanImpl& plan,
+                                                             std::size_t pinned_vision_bytes);
+
+// Whether the plan at `main_page_groups` can host the dynamic Vision lease and an image prompt.
+[[nodiscard]] bool
+dynamic_vision_fits_impl(const qwen3_8::detail::SequencePlannerImpl<Variant>& planner,
+                         std::uint32_t main_page_groups, std::size_t pinned_vision_bytes);
 
 } // namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS

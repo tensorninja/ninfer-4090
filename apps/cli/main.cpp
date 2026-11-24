@@ -4,6 +4,7 @@
 #include "product/load_progress/load_progress.h"
 #include "product/prompt_input/prompt_input.h"
 #include "product/speculative_options.h"
+#include "product/vision_options.h"
 
 #include "ninfer/engine.h"
 
@@ -224,6 +225,8 @@ void print_load_summary(const ninfer::LoadSummary& load, double wall_seconds) {
     print_stage("load", "host to device", load.upload_seconds);
     print_metric("target", load.target);
     print_metric("weights", load.weights_id);
+    print_metric("vision", std::string(ninfer::product::vision_mode_name(load.vision_mode)) + " (" +
+                               load.vision_mode_reason + ")");
     print_metric("artifact file read", format_bytes(load.artifact_bytes_read));
     print_metric("weight H2D", format_bytes(load.host_to_device_bytes));
     print_metric("pinned staging peak", format_bytes(load.peak_staging_bytes));
@@ -362,6 +365,8 @@ int main(int argc, char** argv) {
         const bool systemone = !cli.systemone_path.empty();
         std::optional<ninfer::PromptInput> input;
         if (!systemone) {
+            // Only an explicit off rejects media before load; when Vision resolves off at
+            // startup, Engine::prepare rejects it.
             input                           = cli.messages_path.empty()
                                                   ? ninfer::product::prompt_from_text(cli.prompt, cli.enable_thinking)
                                                   : ninfer::product::prompt_from_messages(

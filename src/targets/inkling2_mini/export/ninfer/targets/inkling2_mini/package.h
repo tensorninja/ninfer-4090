@@ -96,6 +96,10 @@ struct Package {
     // Mirrors the Variant's `supports_decisions`, which the family runtime reads.
     static constexpr bool supports_decisions        = true;
     static constexpr bool supports_lora             = true;
+    // An unspecified Vision mode resolves to dynamic when the artifact carries the optional Vision
+    // region, whose presence this object decides.
+    static constexpr bool supports_dynamic_vision   = true;
+    static constexpr std::string_view vision_probe  = "vision/proj_out/weight";
     static constexpr DecisionLimits decision_limits = runtime::decision::kLimits;
 
     using WeightsProfile = detail::WeightsProfile;

@@ -45,7 +45,7 @@ def main() -> None:
         str(SERVER), str(MODEL), "--host", "127.0.0.1", "--port", str(PORT),
         "--max-context", "4096", "--kv-capacity", "8192", "--max-concurrency", "2",
         "--max-pending-requests", "4", "--prefill-chunk", "1024", "--kv-dtype", "rk8v4",
-        "--spec", "mtp", "--draft-tokens", "3", "--lm-head-draft",
+        "--spec", "mtp", "--draft-tokens", "3", "--lm-head-draft", "--vision", "off",
     ]
     with (OUTPUT_DIR / "server.stdout.log").open("w", encoding="utf-8") as stdout_file, (
         OUTPUT_DIR / "server.stderr.log"

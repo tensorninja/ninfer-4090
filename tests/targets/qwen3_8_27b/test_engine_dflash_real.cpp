@@ -37,6 +37,8 @@ ninfer::EngineOptions dflash_engine_options(const char* artifact, ninfer::Propos
     options.speculative.draft_tokens  = 7;
     options.speculative.proposal_head = proposal;
     options.use_cuda_graph            = true;
+    // Unspecified Vision resolves to off because DFlash is text-only.
+    options.vision_mode = ninfer::VisionMode::Auto;
     return options;
 }
 
@@ -101,6 +103,10 @@ int verify_dflash_load(const ninfer::Engine& engine) {
         load.host_to_device_bytes == 0 || load.artifact_bytes_read < load.host_to_device_bytes) {
         std::cerr << "DFlash Engine materialized an invalid artifact payload: target="
                   << load.target << " weights=" << load.weights_id << '\n';
+        return 1;
+    }
+    if (load.vision_mode != ninfer::VisionMode::Off) {
+        std::cerr << "DFlash Engine did not resolve unspecified Vision to off\n";
         return 1;
     }
     const ninfer::MemorySummary memory = engine.memory_summary();

@@ -308,11 +308,10 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
           make_compatibility_key(plan, model_id, weights_id, artifact_fingerprint)),
       decision_state_compatibility_key(
           image::decision_state_compatibility_key(continuation_compatibility_key)),
-      lease_layout(model.pinned_vision, plan.workspace.vision_encode,
-                   schedule::VisionContext::output_transient_bytes(
-                       std::min(plan.capacity, plan.features.vision_max_tokens))),
-      // A small native-profile image and its chat framing can span two 64-token pages.
-      tail(plan.persistent.bytes, plan.persistent.decoder.text_kv.pool, lease_layout.bytes, 2),
+      lease_layout(vision_lease_layout(plan, model.pinned_vision ? model.pinned_vision->size()
+                                                                 : std::size_t{0})),
+      tail(plan.persistent.bytes, plan.persistent.decoder.text_kv.pool, lease_layout.bytes,
+           kVisionLeasePromptPages),
       persistent(tail.persistent_arena(plan.persistent.bytes)),
       workspace_storage(plan.workspace.capacity),
       work(DeviceSpan{workspace_storage.base(), workspace_storage.capacity()}),

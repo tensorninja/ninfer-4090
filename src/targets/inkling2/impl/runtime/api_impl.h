@@ -148,6 +148,14 @@ const runtime::SequenceCapacityCurve& SequencePlanner<Variant>::capacity_curve()
 }
 
 template <class Variant>
+bool SequencePlanner<Variant>::dynamic_vision_fits(std::uint32_t main_page_groups,
+                                                   std::size_t pinned_vision_bytes) const {
+    if (impl_ == nullptr) { throw std::logic_error("Inkling2 sequence planner is empty"); }
+    return detail::dynamic_vision_fits<Variant>(impl_->inputs, main_page_groups,
+                                                pinned_vision_bytes);
+}
+
+template <class Variant>
 SequencePlan<Variant> SequencePlanner<Variant>::finalize(std::uint32_t main_page_groups) && {
     if (impl_ == nullptr) { throw std::logic_error("Inkling2 sequence planner is empty"); }
     const std::size_t expected = impl_->curve.reservation_bytes(main_page_groups);
