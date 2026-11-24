@@ -25,6 +25,7 @@ namespace ninfer::targets::qwen3_8_27b::detail {
 inline constexpr std::size_t kTextLayers          = 64;
 inline constexpr std::size_t kFullAttentionLayers = 16;
 inline constexpr std::size_t kGdnLayers           = 48;
+inline constexpr std::size_t kDFlashLayers        = 5;
 
 struct WeightPlan {
     artifact::ObjectHandle object;
@@ -105,6 +106,35 @@ struct VisionBindingPlan {
     qwen3_8::VisionMergerNormPlan vision_merger_norm;
 };
 
+struct DFlashConvolutionPlan {
+    artifact::ObjectHandle projection;
+    artifact::ObjectHandle base;
+};
+
+struct DFlashLayerPlan {
+    artifact::ObjectHandle input_norm;
+    DFlashConvolutionPlan attention_convolution;
+    artifact::ObjectHandle query_key_value;
+    artifact::ObjectHandle query_norm;
+    artifact::ObjectHandle key_norm;
+    artifact::ObjectHandle attention_output;
+    artifact::ObjectHandle post_attention_norm;
+    DFlashConvolutionPlan mlp_convolution;
+    artifact::ObjectHandle gate_up;
+    artifact::ObjectHandle down;
+};
+
+// The optional DFlash 2 drafter companion (`dflash/...` objects).
+struct DFlashPlan {
+    artifact::ObjectHandle feature_projection;
+    artifact::ObjectHandle context_norm;
+    std::array<DFlashLayerPlan, kDFlashLayers> layers;
+    artifact::ObjectHandle final_norm;
+    artifact::ObjectHandle selector_projection;
+    artifact::ObjectHandle predecessor_codebook;
+    artifact::ObjectHandle successor_codebook;
+};
+
 struct BindingPlan : VisionBindingPlan {
     qwen3_8::FrontendResourcePlan frontend;
     qwen3_8::StartupFeatures features;
@@ -116,6 +146,7 @@ struct BindingPlan : VisionBindingPlan {
     artifact::ObjectHandle draft_head;
     artifact::ObjectHandle draft_head_token_ids;
     MtpPlan mtp;
+    DFlashPlan dflash;
 };
 
 struct ArtifactLoadPlan {
@@ -174,7 +205,7 @@ struct MtpAttentionPayload {
 struct RuntimeModelView
     : qwen3_8::ModelView<FullAttentionProjectionPayload, GdnProjectionPayload,
                          DensePostMixerPayload, MtpAttentionPayload, DensePostMixerPayload,
-                         qwen3_8::DFlashWeights<6>, kFullAttentionLayers, kGdnLayers> {
+                         qwen3_8::DFlashWeights<kDFlashLayers>, kFullAttentionLayers, kGdnLayers> {
     const artifact::MaterializedArtifact* vision_source = nullptr;
     VisionBindingPlan vision_binding;
     qwen3_8::VisionWeights bind_vision(DeviceSpan dst) const;

@@ -114,8 +114,10 @@ artifact contracts remain authoritative, but its NVFP4 A4 execution requires Bla
 cores and throws on this target (`src/ops/nvfp4_sm86_stubs.cpp`); treat it as a contract to keep
 coherent, not an executable route to measure here. The executable Qwen identities run Text,
 image/video Vision, MTP, prefix reuse, tiered continuation reuse, CLI, OpenAI/Anthropic serving,
-and measurement through the same public `.ninfer` Engine route; the 35B-A3B target additionally
-supports text-only DFlash.
+and measurement through the same public `.ninfer` Engine route. Both also support text-only
+DFlash. The 35B-A3B target uses its six-layer companion. The 27B target offers the z-lab DFlash 2
+drafter as an opt-in, carried only by an artifact converted with `--dflash`, and MTP with three
+draft tokens remains its recommended speculative mode.
 
 The Inkling 2 Mini target runs Text, image Vision behind `--vision on` (no video), DSpark speculative
 decoding (`--spec dspark`, `K` in 1..7, 3 recommended), prefix reuse, tiered L1/L2/L3 continuation

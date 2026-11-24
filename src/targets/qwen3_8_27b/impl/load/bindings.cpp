@@ -398,6 +398,55 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
         .format = NumericFormat::W8G32_F16S};
     out.mtp.final_norm = bind_mtp("mtp/final_norm", NumericFormat::BF16, {5120});
 
+    const bool artifact_has_dflash = binder.has_object("dflash/feature_projection");
+    if (features.dflash() && !artifact_has_dflash) {
+        throw artifact::ArtifactError(
+            "DFlash was requested but this artifact has no DFlash 2 drafter companion");
+    }
+    if (artifact_has_dflash) {
+        const artifact::TensorPlacement dflash_placement =
+            features.dflash() ? artifact::TensorPlacement::Device
+                              : artifact::TensorPlacement::ValidateOnly;
+        const auto bind_dflash = [&](std::string_view name, NumericFormat format,
+                                     std::initializer_list<std::uint64_t> shape) {
+            return artifact::bind_tensor(binder, name, format, shape, dflash_placement);
+        };
+        constexpr NumericFormat q4   = NumericFormat::Q4G64_F16S;
+        constexpr NumericFormat bf16 = NumericFormat::BF16;
+        DFlashPlan& dflash           = out.dflash;
+        dflash.feature_projection    = bind_dflash("dflash/feature_projection", q4, {5120, 25600});
+        dflash.context_norm          = bind_dflash("dflash/context_norm", bf16, {5120});
+        for (std::size_t layer = 0; layer < kDFlashLayers; ++layer) {
+            DFlashLayerPlan& target      = dflash.layers[layer];
+            const std::string prefix     = "dflash/layers/" + std::to_string(layer) + "/";
+            target.input_norm            = bind_dflash(prefix + "input_norm", bf16, {5120});
+            target.attention_convolution = DFlashConvolutionPlan{
+                .projection =
+                    bind_dflash(prefix + "attention_convolution/projection", q4, {1280, 5120}),
+                .base = bind_dflash(prefix + "attention_convolution/base", bf16, {2, 2, 5120}),
+            };
+            target.query_key_value =
+                bind_dflash(prefix + "attention/query_key_value", q4, {6144, 5120});
+            target.query_norm          = bind_dflash(prefix + "attention/query_norm", bf16, {128});
+            target.key_norm            = bind_dflash(prefix + "attention/key_norm", bf16, {128});
+            target.attention_output    = bind_dflash(prefix + "attention/output", q4, {5120, 4096});
+            target.post_attention_norm = bind_dflash(prefix + "post_attention_norm", bf16, {5120});
+            target.mlp_convolution     = DFlashConvolutionPlan{
+                    .projection = bind_dflash(prefix + "mlp_convolution/projection", q4, {1280, 5120}),
+                    .base       = bind_dflash(prefix + "mlp_convolution/base", bf16, {2, 2, 5120}),
+            };
+            target.gate_up = bind_dflash(prefix + "mlp/gate_up", q4, {34816, 5120});
+            target.down    = bind_dflash(prefix + "mlp/down", q4, {5120, 17408});
+        }
+        dflash.final_norm = bind_dflash("dflash/final_norm", bf16, {5120});
+        dflash.selector_projection =
+            bind_dflash("dflash/selector/hidden_projection", bf16, {256, 5120});
+        dflash.predecessor_codebook =
+            bind_dflash("dflash/selector/predecessor_codebook", bf16, {248320, 256});
+        dflash.successor_codebook =
+            bind_dflash("dflash/selector/successor_codebook", bf16, {248320, 256});
+    }
+
     const artifact::TensorPlacement vision_placement =
         features.dynamic_vision ? artifact::TensorPlacement::PinnedHost
         : features.vision       ? artifact::TensorPlacement::Device
@@ -536,6 +585,53 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
         } else {
             runtime.vision = materialize_vision(backing, plan);
         }
+    }
+
+    if (plan.features.dflash()) {
+        constexpr NumericFormat q4   = NumericFormat::Q4G64_F16S;
+        constexpr NumericFormat bf16 = NumericFormat::BF16;
+        const auto weight            = [&](artifact::ObjectHandle handle, std::int32_t rows,
+                                std::int32_t columns) {
+            return artifact::materialized_weight(backing, handle, q4, rows, columns);
+        };
+        const auto norm = [&](artifact::ObjectHandle handle, std::int32_t width) {
+            return artifact::materialized_tensor(backing, handle, bf16, {width});
+        };
+        const auto convolution = [&](const DFlashConvolutionPlan& source) {
+            return qwen3_8::DFlashConvolutionWeights{
+                .projection = weight(source.projection, 1280, 5120),
+                .base = artifact::materialized_tensor(backing, source.base, bf16, {5120, 2, 2}),
+            };
+        };
+        auto& target              = runtime.dflash.emplace();
+        target.feature_projection = weight(plan.dflash.feature_projection, 5120, 25600);
+        target.context_norm       = norm(plan.dflash.context_norm, 5120);
+        for (std::size_t layer = 0; layer < kDFlashLayers; ++layer) {
+            const DFlashLayerPlan& source        = plan.dflash.layers[layer];
+            qwen3_8::DFlashLayerWeights& weights = target.layers[layer];
+            weights.input_norm                   = norm(source.input_norm, 5120);
+            weights.attention_convolution        = convolution(source.attention_convolution);
+            weights.query_key_value              = weight(source.query_key_value, 6144, 5120);
+            weights.query                        = row_view(weights.query_key_value, 0, 4096);
+            weights.key                          = row_view(weights.query_key_value, 4096, 1024);
+            weights.value                        = row_view(weights.query_key_value, 5120, 1024);
+            weights.context_key                  = weights.key;
+            weights.context_value                = weights.value;
+            weights.query_norm                   = norm(source.query_norm, 128);
+            weights.key_norm                     = norm(source.key_norm, 128);
+            weights.attention_output             = weight(source.attention_output, 5120, 4096);
+            weights.post_attention_norm          = norm(source.post_attention_norm, 5120);
+            weights.mlp_convolution              = convolution(source.mlp_convolution);
+            weights.gate_up                      = weight(source.gate_up, 34816, 5120);
+            weights.down                         = weight(source.down, 5120, 17408);
+        }
+        target.final_norm          = norm(plan.dflash.final_norm, 5120);
+        target.selector.projection = artifact::materialized_tensor(
+            backing, plan.dflash.selector_projection, bf16, {5120, 256});
+        target.selector.predecessor = artifact::materialized_tensor(
+            backing, plan.dflash.predecessor_codebook, bf16, {256, 248320});
+        target.selector.successor = artifact::materialized_tensor(
+            backing, plan.dflash.successor_codebook, bf16, {256, 248320});
     }
 }
 

@@ -125,6 +125,8 @@ add_library(ninfer_ops STATIC
   ops/launcher/scatter.cu
   ops/launcher/short_conv.cu
   ops/launcher/softcap.cu
+  ops/launcher/block_dynamic_conv.cu
+  ops/launcher/candidate_path.cu
   ops/launcher/sigmoid_gate_mul.cu
   ops/launcher/silu_and_mul.cu
   ops/launcher/spatial_grid.cu
@@ -290,6 +292,8 @@ add_library(ninfer_ops STATIC
   ops/wrapper/scatter.cpp
   ops/wrapper/short_conv.cpp
   ops/wrapper/softcap.cpp
+  ops/wrapper/block_dynamic_conv.cpp
+  ops/wrapper/candidate_path.cpp
   ops/wrapper/sigmoid_mul.cpp
   ops/wrapper/silu_mul.cpp
   ops/wrapper/sparse_moe.cpp

@@ -64,6 +64,20 @@ int q4_a16_conformance() {
     failures += run_shape("Q4_A16", ActivationCompute::A16, make_q4g64_f16s_weight,
                           {34816, 5120, 113U, Comparison::Sampled, false, kN34816K5120});
 
+    // Qwen3.8-27B DFlash 2 drafter: convolution kernel projection, feature projection, attention
+    // output and MLP down projection.
+    constexpr std::array kDrafter{
+        a16(1), a16(2), a16(4), a16(5), a16(8), a16(16), a16(17), a16(24), a16(56), a16(128),
+    };
+    failures += run_shape("Q4_A16", ActivationCompute::A16, make_q4g64_f16s_weight,
+                          {1280, 5120, 141U, Comparison::Full, false, kDrafter});
+    failures += run_shape("Q4_A16", ActivationCompute::A16, make_q4g64_f16s_weight,
+                          {5120, 25600, 143U, Comparison::Sampled, false, kDrafter});
+    failures += run_shape("Q4_A16", ActivationCompute::A16, make_q4g64_f16s_weight,
+                          {5120, 4096, 149U, Comparison::Sampled, false, kDrafter});
+    failures += run_shape("Q4_A16", ActivationCompute::A16, make_q4g64_f16s_weight,
+                          {5120, 17408, 151U, Comparison::Sampled, false, kDrafter});
+
     constexpr std::array kN131072K5120{
         a16(1), a16(2), a16(3), a16(4), a16(5), a16(6), a16(7), a16(8), a16(9), a16(128),
     };

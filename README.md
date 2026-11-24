@@ -73,7 +73,7 @@ size of a gap, not exact ratios. [Speed](#speed-on-one-rtx-4090) and
 | Decode, one stream, no drafter | 50.5 tok/s shallow, 39.6 at 128K | 130.7 tok/s at 4K, 108.2 at 128K |
 | Decode, one stream, drafter, code | 148.6 tok/s, MTP with 3 draft tokens | 190.9 tok/s, DSpark with 3 draft tokens |
 | Decode, three streams together | 299 tok/s with MTP3 | 257 tok/s without a drafter, 336 with DSpark on code |
-| Speculative decoding | MTP head in the artifact, `--spec mtp` | DSpark block drafter from the checkpoint, `--spec dspark`, 1 to 7 draft tokens, 3 recommended |
+| Speculative decoding | MTP head in the artifact, `--spec mtp`; opt-in DFlash 2 drafter, `--spec dflash` | DSpark block drafter from the checkpoint, `--spec dspark`, 1 to 7 draft tokens, 3 recommended |
 | Longest context | 262,144 tokens | 262,144 tokens (the checkpoint advertises 1,048,576) |
 | Media with `--vision on` | images and video | images only |
 | KV modes | `bf16`, `int8`, `rk8v4`, `rk4v4`, `rk2v4-e8` | qualified on `bf16` and `rk4v4` |
@@ -167,6 +167,7 @@ reuse and the continuation cache off, so they count only tokens the GPU actually
 | Decode, mixed prose corpus, MTP3 | 106.5 tok/s at 48.7% acceptance | `int8` |
 | Decode, 3 concurrent streams, MTP3, 8K-token prompts | **299 tok/s** together (94 for one, 200 for two) | not recorded |
 | Decode at 128K depth, prose, MTP3 | 77.5 tok/s at 41.6% acceptance | `rk4v4-e8` |
+| Decode, mixed corpus, stochastic sampling, opt-in DFlash 2 with 7 draft tokens | 137.2 tok/s against 114.1 for MTP3 ([details](docs/performance.md#dflash-2-vs-mtp3)) | `rk4v4` |
 | Decode, no speculation | 50.5 tok/s shallow, 39.6 tok/s at 128K depth | `int8` |
 
 `rk4v4-e8` is the earlier 4-bit KV codec. The current `rk4v4` decodes at the same rate. MTP acceptance, and with it the decode rate, depends on how predictable the output

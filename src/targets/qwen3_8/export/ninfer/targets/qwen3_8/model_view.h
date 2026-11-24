@@ -88,9 +88,21 @@ struct LoraWeights : runtime::lora::BankView {
     std::array<LoraGdnLayerWeights, GdnLayers> gdn_layers;
 };
 
+// A DFlash 2 block convolution: `projection` maps the normalized input to the packed
+// [pre taps, post taps] grouped coefficients; `base` is BF16 [H, 2 taps, pre/post].
+struct DFlashConvolutionWeights {
+    Weight projection;
+    Tensor base;
+};
+
+// `query`, `key` and `value` are row views of `query_key_value`; `context_key` and
+// `context_value` project the target features with the same key/value rows.
 struct DFlashLayerWeights {
     Tensor input_norm;
     Weight query_key_value;
+    Weight query;
+    Weight key;
+    Weight value;
     Weight context_key;
     Weight context_value;
     Tensor query_norm;
@@ -99,6 +111,16 @@ struct DFlashLayerWeights {
     Tensor post_attention_norm;
     Weight gate_up;
     Weight down;
+    DFlashConvolutionWeights attention_convolution;
+    DFlashConvolutionWeights mlp_convolution;
+};
+
+// The DFlash 2 candidate-path selector: projection BF16 [H, rank] (row r contiguous) and the
+// predecessor/successor codebooks BF16 [rank, vocabulary] (one contiguous row per token).
+struct DFlashSelectorWeights {
+    Tensor projection;
+    Tensor predecessor;
+    Tensor successor;
 };
 
 template <std::size_t Layers>
@@ -107,6 +129,7 @@ struct DFlashWeights {
     Tensor context_norm;
     std::array<DFlashLayerWeights, Layers> layers;
     Tensor final_norm;
+    DFlashSelectorWeights selector;
 };
 
 template <class FullProjectionPayload, class GdnProjectionPayload, class MainPostMixerPayload,

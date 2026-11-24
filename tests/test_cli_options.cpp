@@ -31,6 +31,13 @@ int main() {
         (void)parse({"ninfer", "model.ninfer", "--prompt", "hello", "--vision"});
         check(false, "missing Vision mode accepted");
     } catch (const std::invalid_argument&) {}
+    for (const char* mode : {"on", "dynamic"}) {
+        try {
+            (void)parse({"ninfer", "model.ninfer", "--prompt", "hello", "--spec", "dflash",
+                         "--draft-tokens", "7", "--vision", mode});
+            check(false, "DFlash accepted together with Vision");
+        } catch (const std::invalid_argument&) {}
+    }
     check(parse({"ninfer", "model.ninfer", "--prompt", "hello"}).continuation_cache.tiers ==
               ContinuationCacheTiers::Off,
           "native one-shot continuation cache defaults to off");

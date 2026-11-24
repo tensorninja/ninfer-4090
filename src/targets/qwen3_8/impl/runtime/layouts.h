@@ -23,13 +23,14 @@ using TensorLayout = TensorRegion;
 struct DFlashPersistentLayout {
     CyclicKVCacheLayout local;
     CyclicKVCacheLayout turn_checkpoint_local;
-    qwen3_8::PagedKVCacheLayout full;
+    std::optional<qwen3_8::PagedKVCacheLayout> full;
     TensorLayout prefill_features;
     TensorLayout prefill_positions;
     TensorLayout pending_features;
 
     [[nodiscard]] std::size_t kv_payload_bytes() const noexcept {
-        return local.payload_bytes() + turn_checkpoint_local.payload_bytes() + full.payload_bytes();
+        return local.payload_bytes() + turn_checkpoint_local.payload_bytes() +
+               (full ? full->payload_bytes() : 0);
     }
 };
 

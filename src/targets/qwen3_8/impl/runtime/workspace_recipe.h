@@ -259,6 +259,28 @@ DFlashProposalRoots dflash_proposal(Allocator& allocator, std::int32_t tokens) {
     };
 }
 
+// A block-convolution drafter (Config::block_convolution) additionally holds the sublayer's
+// packed pre/post coefficients, its convolved input, and the sublayer output before the post
+// convolution accumulates it into the residual.
+struct DFlashConvolutionRoots {
+    Tensor coefficients;
+    Tensor convolved;
+    Tensor output;
+};
+
+template <class Config, class Allocator>
+DFlashConvolutionRoots dflash_convolution(Allocator& allocator, std::int32_t tokens) {
+    if constexpr (!Config::block_convolution) {
+        return {};
+    } else {
+        return {
+            matrix(allocator, DType::BF16, Config::convolution_rows, tokens),
+            matrix(allocator, DType::BF16, Config::hidden, tokens),
+            matrix(allocator, DType::BF16, Config::hidden, tokens),
+        };
+    }
+}
+
 struct DFlashAttentionRoots {
     Tensor hidden;
     Tensor query_raw;
@@ -267,11 +289,12 @@ struct DFlashAttentionRoots {
     Tensor query;
     Tensor key;
     Tensor attention;
+    DFlashConvolutionRoots convolution;
 };
 
 template <class Config, class Allocator>
 DFlashAttentionRoots dflash_attention(Allocator& allocator, std::int32_t tokens) {
-    return {
+    DFlashAttentionRoots out{
         matrix(allocator, DType::BF16, Config::hidden, tokens),
         matrix(allocator, DType::BF16, Config::query_size, tokens),
         matrix(allocator, DType::BF16, Config::kv_size, tokens),
@@ -279,20 +302,51 @@ DFlashAttentionRoots dflash_attention(Allocator& allocator, std::int32_t tokens)
         matrix(allocator, DType::BF16, Config::query_size, tokens),
         matrix(allocator, DType::BF16, Config::kv_size, tokens),
         matrix(allocator, DType::BF16, Config::query_size, tokens),
+        {},
     };
+    out.convolution = dflash_convolution<Config>(allocator, tokens);
+    return out;
 }
 
 struct DFlashMlpRoots {
     Tensor hidden;
     Tensor intermediate;
+    DFlashConvolutionRoots convolution;
 };
 
 template <class Config, class Allocator>
 DFlashMlpRoots dflash_mlp(Allocator& allocator, std::int32_t tokens) {
-    return {
+    DFlashMlpRoots out{
         matrix(allocator, DType::BF16, Config::hidden, tokens),
         matrix(allocator, DType::BF16, Config::intermediate, tokens),
+        {},
     };
+    out.convolution = dflash_convolution<Config>(allocator, tokens);
+    return out;
+}
+
+// The proposal readout after the final norm: packed hidden, normalized hidden and head logits,
+// and for a candidate-selector drafter the per-position top-16 values (FP32) and ids.
+struct DFlashReadoutRoots {
+    Tensor packed;
+    Tensor hidden;
+    Tensor logits;
+    Tensor candidate_values;
+    Tensor candidate_ids;
+};
+
+template <class Config, class Allocator>
+DFlashReadoutRoots dflash_readout(Allocator& allocator, std::int32_t proposals,
+                                  std::int32_t head_rows) {
+    DFlashReadoutRoots out;
+    out.packed = matrix(allocator, DType::BF16, Config::hidden, proposals);
+    out.hidden = matrix(allocator, DType::BF16, Config::hidden, proposals);
+    out.logits = matrix(allocator, DType::BF16, head_rows, proposals);
+    if constexpr (Config::candidate_selector) {
+        out.candidate_values = matrix(allocator, DType::FP32, Config::selector_top_k, proposals);
+        out.candidate_ids    = matrix(allocator, DType::I32, Config::selector_top_k, proposals);
+    }
+    return out;
 }
 
 } // namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS::workspace_recipe

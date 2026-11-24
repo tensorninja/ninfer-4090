@@ -21,8 +21,9 @@ NVIDIA GeForce RTX 5090. They cover long-context prefill and baseline decode wit
 decoding disabled, plus long-reasoning and cross-scenario decode with MTP and DFlash. The 27B
 results report its `groupwise-int` and `nvfp4` weight profiles separately. The concurrent
 decode-saturation campaign measures the same three artifact profiles at C=1, 2, 4, and 8. The
-[`inkling2_mini`](#inkling2_mini) section and the `sm_89` long-context prefill section at the end
-of this file were measured on an RTX 4090 and are not comparable to the RTX 5090 tables.
+[`inkling2_mini`](#inkling2_mini) section, the 27B [DFlash 2 comparison](#dflash-2-vs-mtp3), and
+the `sm_89` long-context prefill section at the end of this file were measured on an RTX 4090 and
+are not comparable to the RTX 5090 tables.
 
 The single-request corpus requests were submitted serially to a persistent `ninfer-serve` process
 over the loopback OpenAI-compatible HTTP endpoint. Each reported corpus fixture used five fixed
@@ -511,6 +512,55 @@ Each category contains three fixtures and five seeds per fixture, for 15 samples
 
 The baseline and speculative-decode suites intentionally measure different supported workloads.
 No per-scenario baseline/speculative speedup is reported.
+
+### DFlash 2 vs MTP3
+
+Measured on 2026-11-24 on one RTX 4090 (24 GB, `sm_89`, 480 W power limit, driver 615.71.09,
+CUDA 13.4.92, Release), so these figures are not comparable to the RTX 5090 tables above. The
+artifact is the v2 `groupwise-int` conversion with the DFlash 2 drafter appended
+(`qwen3_8_27b.dflash2.ninfer`); MTP3 ran on the same file. Every run used `ninfer-serve` with
+`rk4v4` KV, `--lm-head-draft`, `--max-context 16384`, prefix reuse and the continuation cache off,
+and stochastic sampling (temperature 0.6, top-p 0.95, top-k 20, presence penalty 1.0).
+
+The workload is the three `long_decode_aime26` fixtures, capped at 8,192 completion tokens, and the
+twelve cross-scenario fixtures at their 4,096-token limit. At B=1 each fixture runs once with the
+first seed. At B=3 a wave submits three requests together. A long wave runs one fixture with three
+seeds, and a scenario wave runs the three fixtures of one category with the first seed. Throughput is total completion
+tokens divided by total wave wall time, so it includes the short prefills. Tokens per round
+counts accepted drafts plus the target token. The clock column is the mean SM clock and board power
+over the run; no run throttled, and the hottest reading was 57 °C.
+
+B=1:
+
+| Mode | All tok/s (tokens/round) | Long | Scenarios | vs MTP3 | Clock |
+|---|---:|---:|---:|---:|---|
+| MTP3 | 114.1 (2.92) | 102.9 | 120.3 | | not logged |
+| DFlash K=5 | 133.6 (3.73) | 125.5 | 138.6 | +17.1% | 2716 MHz, 389 W |
+| DFlash K=7 | 137.2 (4.36) | 123.7 | 145.4 | +20.2% | 2716 MHz, 387 W |
+
+B=3, aggregate over the wave:
+
+| Mode | All tok/s (tokens/round) | Long | Scenarios | vs MTP3 | Clock |
+|---|---:|---:|---:|---:|---|
+| MTP3 | 276.5 (2.92) | 270.6 | 286.3 | | 2715 MHz, 396 W |
+| DFlash K=3 | 262.6 (2.92) | 265.3 | 258.2 | -5.0% | 2715 MHz, 403 W |
+| DFlash K=4 | 282.9 (3.30) | 282.8 | 283.1 | +2.3% | 2715 MHz, 411 W |
+| DFlash K=5 | 246.9 (3.67) | 246.0 | 248.3 | -10.7% | 2716 MHz, 373 W |
+| DFlash K=7 | 251.5 (4.17) | 244.8 | 262.8 | -9.0% | not logged |
+
+With one request, DFlash K=7 decodes about 20% faster than MTP3. It is faster on every fixture
+except the two Chinese stories, where it is 12% and 19% slower. With three requests, the target
+verifies `K+1` positions per request in every round, and longer drafts cost more than they gain.
+Only K=4 matches MTP3. Its +2.3% is within noise, since an earlier MTP3 run of the same workload
+measured 279.9 tok/s, 1.2% above the run in the table. K=4 leads on code, structured output and
+long reasoning, and trails on stories and translation. Each cell is a single run, so
+per-category differences carry sampling noise.
+
+At B=1 with `rk4v4`, both modes fit the native 262,144-token context. DFlash plans 22.46 GiB and
+leaves 960 MiB free after startup, against 1.53 GiB for MTP3. The resident weights are 17.38 GiB
+with the drafter and 16.67 GiB with MTP; the drafter's sliding-window KV adds 80 MiB per request.
+MTP3 stays the recommended mode. DFlash is an opt-in for single-stream decode, with K=7 for one
+request and K=4 for several.
 
 ## `inkling2_mini`
 

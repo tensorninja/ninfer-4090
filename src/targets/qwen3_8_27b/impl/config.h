@@ -4,6 +4,9 @@
 #include <ninfer/targets/qwen3_8/hybrid_topology.h>
 #include <ninfer/targets/qwen3_8/vision.h>
 
+#include "core/tensor.h"
+
+#include <array>
 #include <cstdint>
 
 namespace ninfer::targets::qwen3_8_27b::detail {
@@ -70,17 +73,36 @@ struct VisionConfig : qwen3_8::VisionBackboneConfig {
     static constexpr int output_hidden = TextConfig::hidden;
 };
 
+// The z-lab DFlash 2 drafter (docs/maintainer/qwen3.8-27b-model.md): five sliding-window layers
+// with block-local dynamic convolutions around attention and MLP, and a candidate-path selector
+// over the target head's top-16 candidates. It has no full-context layer.
 struct DFlashConfig {
-    static constexpr bool supported     = false;
-    static constexpr int local_layers   = 0;
-    static constexpr int local_capacity = 0;
-    static constexpr int kv_heads       = 0;
-    static constexpr int head_dim       = 0;
-    static constexpr int feature_rows   = 0;
-    static constexpr int hidden         = 0;
-    static constexpr int intermediate   = 0;
-    static constexpr int query_size     = 0;
-    static constexpr int kv_size        = 0;
+    static constexpr bool supported          = true;
+    static constexpr int layers              = 5;
+    static constexpr int local_layers        = 5;
+    static constexpr int full_layers         = layers - local_layers;
+    static constexpr int feature_layers      = 5;
+    static constexpr int feature_rows        = feature_layers * TextConfig::hidden;
+    static constexpr int hidden              = TextConfig::hidden;
+    static constexpr int intermediate        = 17408;
+    static constexpr int query_heads         = 32;
+    static constexpr int kv_heads            = 8;
+    static constexpr int head_dim            = 128;
+    static constexpr int query_size          = query_heads * head_dim;
+    static constexpr int kv_size             = kv_heads * head_dim;
+    static constexpr int local_capacity      = 2048;
+    static constexpr int mask_token          = 248070;
+    static constexpr float rms_epsilon       = 1.0e-6F;
+    static constexpr float rope_theta        = 1.0e7F;
+    static constexpr float attention_scale   = 0.08838834764831845F;
+    static constexpr QType weight_qtype      = QType::Q4G64_F16S;
+    static constexpr bool fused_projections  = false;
+    static constexpr bool block_convolution  = true;
+    static constexpr int convolution_groups  = hidden / 16;
+    static constexpr int convolution_rows    = 2 * 2 * convolution_groups;
+    static constexpr bool candidate_selector = true;
+    static constexpr int selector_top_k      = 16;
+    static constexpr std::array<int, feature_layers> target_feature_layers{5, 19, 33, 47, 61};
 };
 
 // System One decisions (docs/maintainer/qwen3.8-27b-model.md). A decision adapter's pointer head
@@ -96,7 +118,7 @@ inline constexpr float kAttentionScale                   = 0.0625F;
 inline constexpr float kGdnScale                         = 0.08838834764831845F;
 inline constexpr std::uint32_t kPrefillChunkAlignment    = 128;
 inline constexpr std::uint32_t kMaximumMtpDraftTokens    = 5;
-inline constexpr std::uint32_t kMaximumDFlashDraftTokens = 0;
+inline constexpr std::uint32_t kMaximumDFlashDraftTokens = 7;
 inline constexpr std::uint32_t kNativeContext            = 1048576;
 
 } // namespace ninfer::targets::qwen3_8_27b::detail

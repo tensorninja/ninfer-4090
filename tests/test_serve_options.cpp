@@ -153,6 +153,13 @@ int main() {
                      "--vision", "on"});
     } catch (const std::invalid_argument&) { dflash_vision_rejected = true; }
     failures += check(dflash_vision_rejected, "DFlash and Vision were accepted together");
+    bool dflash_dynamic_vision_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens", "7",
+                     "--vision", "dynamic"});
+    } catch (const std::invalid_argument&) { dflash_dynamic_vision_rejected = true; }
+    failures +=
+        check(dflash_dynamic_vision_rejected, "DFlash and dynamic Vision were accepted together");
 
     const ServeOptions dspark =
         parse({"ninfer-serve", "model.ninfer", "--spec", "dspark", "--draft-tokens", "7"});

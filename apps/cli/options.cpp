@@ -151,6 +151,8 @@ std::string usage_text(const char* argv0) {
            "Vision GPU "
            "allocations.\n"
            "--vision-max-tokens sets the Vision scratchpad token capacity (default 8192).\n"
+           "--draft-tokens accepts 1..5 for MTP, 1..7 for DFlash on Qwen3.8-27B, 1..15 for DFlash\n"
+           "on Qwen3.6-35B-A3B, and 1..7 for DSpark.\n"
            "--kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            " MiB of sizing headroom.\n"

@@ -37,8 +37,9 @@ template's default. An artifact whose template does not expose effort rejects th
 GPU residency is frozen when the Engine starts:
 
 - no `--spec` omits every drafter's weights and state and the optimized proposal head;
-- `--spec mtp` loads only MTP, while `--spec dflash` loads only the 35B-A3B text-only DFlash
-  backend, and `--spec dspark` loads only the Inkling 2 Mini DSpark drafter;
+- `--spec mtp` loads only MTP, `--spec dflash` loads only the text-only DFlash drafter (the
+  35B-A3B companion, or DFlash 2 on a 27B artifact converted with `--dflash`), and `--spec dspark`
+  loads only the Inkling 2 Mini DSpark drafter;
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - Vision is disabled by default, omitting its weights, Vision scratch phase, and frozen
   request-transient allocation;
@@ -154,8 +155,8 @@ authority covers the files and sites: [Qwen](maintainer/qwen3.8-27b-lora-adapter
 ## Speculative decoding
 
 Speculative decoding is disabled by default. Select MTP with one to five draft positions, or the
-35B-A3B text-only DFlash backend with one to fifteen. `--lm-head-draft` selects the optimized
-proposal head and requires a selected backend:
+text-only DFlash backend with one to seven on Qwen3.8-27B and one to fifteen on Qwen3.6-35B-A3B.
+`--lm-head-draft` selects the optimized proposal head and requires a selected backend:
 
 ```bash
 ./build/apps/ninfer models/qwen3_6_35b_a3b.ninfer \
@@ -177,8 +178,24 @@ For DFlash:
 
 MTP and DFlash cannot be enabled together. The published [performance results](performance.md)
 use MTP with three draft tokens and DFlash with seven draft tokens (block length eight), both with
-the optimized proposal head. DFlash accepts up to fifteen draft tokens; seven is the current
-measured recommendation rather than a semantic limit.
+the optimized proposal head. On Qwen3.6-35B-A3B, DFlash accepts up to fifteen draft tokens; seven
+is the current measured recommendation rather than a semantic limit.
+
+On Qwen3.8-27B, MTP with three draft tokens is the recommended mode and DFlash is opt-in. DFlash
+needs an artifact that carries the z-lab DFlash 2 drafter, built by passing the drafter checkpoint
+to the converter with `--dflash` ([artifact contract](maintainer/qwen3.8-27b-artifact.md)). The
+drafter's block is eight, so it accepts one to seven draft tokens:
+
+```bash
+./build/apps/ninfer models/qwen3_8_27b.dflash2.ninfer \
+  --prompt "Write a short explanation of speculative decoding." \
+  --max-context 16384 --max-new 512 \
+  --spec dflash --draft-tokens 7 --lm-head-draft
+```
+
+Use seven draft tokens for one request, where DFlash decodes about 20% faster than MTP3. Use four
+when several requests decode together. At three concurrent requests DFlash with four is within
+noise of MTP3, and longer drafts are slower ([results](performance.md#dflash-2-vs-mtp3)).
 
 Inkling 2 Mini drafts with DSpark, a three-layer block drafter that reads the target's hidden
 states. It accepts one to seven draft tokens and has no optimized proposal head:
@@ -206,7 +223,7 @@ without DSpark.
 | `--device N` | CUDA device index | `0` |
 | `--kv-dtype bf16\|int8\|rk8v4\|rk4v4\|rk2v4-e8` | KV-cache storage; the Hadamard-rotated modes trade key/value precision for capacity | `bf16` |
 | `--spec mtp\|dflash\|dspark` | speculative backend | off |
-| `--draft-tokens N` | MTP `1..5`; DFlash `1..15`; DSpark `1..7` | unset |
+| `--draft-tokens N` | MTP `1..5`; DFlash `1..7` on 27B, `1..15` on 35B-A3B; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | off |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |

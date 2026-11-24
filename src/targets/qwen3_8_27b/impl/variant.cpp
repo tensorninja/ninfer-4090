@@ -151,9 +151,36 @@ std::vector<GraphExecutionProfile> Variant::mtp_graph_profiles(std::uint32_t cap
     return graph_profiles_through(capacity - 1, ends);
 }
 
-std::vector<GraphExecutionProfile> Variant::dflash_graph_profiles(std::uint32_t, std::uint32_t,
-                                                                  std::uint32_t) {
-    return {};
+std::vector<GraphExecutionProfile> Variant::dflash_graph_profiles(std::uint32_t capacity,
+                                                                  std::uint32_t draft_window,
+                                                                  std::uint32_t batch_size) {
+    if (draft_window == 0 || capacity == 0) { return {}; }
+    const std::uint32_t block = draft_window + 1;
+    // Drafter SWA: the direct route ends at 96 context rows and the split count saturates at the
+    // 2048 window. Target verify (T=K+1, W=E+K+1) keeps the MTP split-policy transitions and, for
+    // T>6, the chunked small-T boundaries of the GQA Op.
+    std::vector<std::uint32_t> ends{96U, 511U, 1023U, 2047U, 65535U, 131071U, 196607U};
+    const auto add_target_boundary = [&](std::uint32_t visible_end) {
+        if (visible_end >= block) { ends.push_back(visible_end - block); }
+    };
+    for (const std::uint32_t visible_end :
+         {128U, 512U, 1024U, 2048U, 4096U, 8198U, 16390U, 32768U}) {
+        add_target_boundary(visible_end);
+    }
+    std::sort(ends.begin(), ends.end());
+    ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
+    std::vector<GraphExecutionProfile> profiles = graph_profiles_through(capacity - 1, ends);
+    for (GraphExecutionProfile& profile : profiles) {
+        const std::uint32_t target_max = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(capacity, static_cast<std::uint64_t>(profile.max) + block));
+        const bool split_swa = profile.max > 96U;
+        bool chunked_target  = false;
+        if (block > 6) {
+            chunked_target = batch_size > 1 || target_max > (block <= 12 ? 512U : 1024U);
+        }
+        profile.topology_class = (chunked_target ? 2U : 0U) | (split_swa ? 1U : 0U);
+    }
+    return profiles;
 }
 
 void Variant::attention_projection(const Tensor& hidden,

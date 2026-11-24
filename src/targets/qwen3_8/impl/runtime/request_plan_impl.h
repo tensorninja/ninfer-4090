@@ -120,7 +120,7 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
     if (speculative_backend == SpeculativeBackend::Mtp) {
         base->backend_kv_page_entitlement = pages_for_tokens(mtp_extent(reserved_context_tokens));
         base->backend_kv_page_ceiling     = pages_for_tokens(mtp_extent(ceiling_context_tokens));
-    } else if (speculative_backend == SpeculativeBackend::DFlash) {
+    } else if (speculative_backend == SpeculativeBackend::DFlash && kDFlashFullContext) {
         base->backend_kv_page_entitlement = pages_for_tokens(reserved_context_tokens);
         base->backend_kv_page_ceiling     = pages_for_tokens(ceiling_context_tokens);
     }
@@ -317,7 +317,7 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
 
     if (plan->reuse == ReusePath::RestoreTurnCheckpoint &&
         speculative_backend == SpeculativeBackend::DFlash &&
-        (!dflash || !sequence.kv || !sequence.kv->backend ||
+        (!dflash || !sequence.kv || (kDFlashFullContext && !sequence.kv->backend) ||
          sequence.dflash_context_frontier < plan->reuse_base)) {
         plan->reuse      = ReusePath::FullReset;
         plan->reuse_base = 0;

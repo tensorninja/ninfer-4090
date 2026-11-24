@@ -9,7 +9,6 @@ namespace ninfer::ops {
 
 inline constexpr int kKVCacheAppendPrefixHeadDim = 128;
 inline constexpr int kKVCacheAppendPrefixHeads   = 8;
-inline constexpr int kKVCacheAppendPrefixWindow  = 4096;
 inline constexpr int kKVCacheAppendPrefixPage    = 64;
 
 __device__ __forceinline__ void kv_cache_append_prefix_copy_cyclic_unit(
@@ -98,7 +97,7 @@ __global__ void kv_cache_append_prefix_cyclic_kernel(
     if (token >= count) return;
     const int position = positions[token];
     const int slot =
-        capacity == 1032 ? position % 1032 : position & (kKVCacheAppendPrefixWindow - 1);
+        (capacity & (capacity - 1)) == 0 ? position & (capacity - 1) : position % capacity;
     kv_cache_append_prefix_copy_cyclic_unit(k, v, cache_k, cache_v, token, unit_in_token, slot,
                                             padded_capacity);
 }

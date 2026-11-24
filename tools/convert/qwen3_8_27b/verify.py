@@ -33,7 +33,7 @@ from tools.artifact.numeric import QuantFormat, get_format
 from tools.convert.common.quantize import IMPORTANCE_FLOOR, SEARCH_FACTORS
 from tools.convert.common.safetensors import ShardReader
 
-from . import calibrate, draft_head, inventory, recipe
+from . import calibrate, dflash, draft_head, inventory, recipe
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -157,11 +157,20 @@ def validate_structure(artifact: Artifact) -> StructureSummary:
             f"artifact identity is {artifact.identity!r}, expected "
             f"{expected_identity!r}"
         )
-    if len(artifact.objects) != len(inventory.OBJECT_SPECS):
+    # The optional DFlash 2 drafter is appended after the base inventory.
+    with_dflash = inventory.OBJECT_SPECS + dflash.TENSOR_SPECS
+    if len(artifact.objects) == len(with_dflash):
+        specs = with_dflash
+    elif len(artifact.objects) == len(inventory.OBJECT_SPECS):
+        specs = inventory.OBJECT_SPECS
+    else:
         _contract_error(
             f"artifact has {len(artifact.objects)} objects, expected "
-            f"{len(inventory.OBJECT_SPECS)}"
+            f"{len(inventory.OBJECT_SPECS)} or {len(with_dflash)} with DFlash"
         )
+    tensor_specs = [spec for spec in specs if isinstance(spec, inventory.TensorSpec)]
+    expected_formats = dict(Counter(spec.format for spec in tensor_specs))
+    expected_layouts = dict(Counter(spec.layout for spec in tensor_specs))
 
     cursor = 0
     tensor_count = 0
@@ -169,7 +178,7 @@ def validate_structure(artifact: Artifact) -> StructureSummary:
     formats: Counter[str] = Counter()
     layouts: Counter[str] = Counter()
     for position, (actual, expected) in enumerate(
-        zip(artifact.objects, inventory.OBJECT_SPECS)
+        zip(artifact.objects, specs)
     ):
         if actual.name != expected.name:
             _contract_error(
@@ -209,9 +218,9 @@ def validate_structure(artifact: Artifact) -> StructureSummary:
 
         cursor = actual.offset + actual.bytes
 
-    if dict(formats) != inventory.FORMAT_COUNTS:
+    if dict(formats) != expected_formats:
         _contract_error(f"numeric-format counts are {dict(formats)}")
-    if dict(layouts) != inventory.LAYOUT_COUNTS:
+    if dict(layouts) != expected_layouts:
         _contract_error(f"layout counts are {dict(layouts)}")
 
     payload_bytes = artifact.file_bytes - artifact.payload_offset

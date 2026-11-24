@@ -22,13 +22,17 @@ constexpr int kD       = 128;
 constexpr int kQHeads  = 32;
 constexpr int kKVHeads = 8;
 constexpr int kGroup   = 4;
-constexpr int kWindow  = 4096;
+// The cyclic context capacity, which is the attention window: 4096 (Qwen3.6-35B-A3B DFlash) or
+// 2048 (Qwen3.8-27B DFlash 2).
+int g_window           = 4096;
 constexpr float kScale = 0.08838834764831844055f;
 
+// The split route stores BF16 partial accumulators before its BF16 output, so one element can land
+// one BF16 step (2^-7 relative) from the oracle; the gross bound admits one step of the maximum.
 constexpr ReductionCriterion kSwaBf16Criterion{
     .relative_l2                     = 3.95e-3,
     .gross_absolute                  = 3e-4,
-    .gross_relative_to_max_reference = 3.0e-3,
+    .gross_relative_to_max_reference = 7.9e-3,
 };
 
 std::size_t q_index(int d, int q_head, int token) {
@@ -49,7 +53,7 @@ std::size_t context_index(int d, int kv_head, int slot) {
     return static_cast<std::size_t>(d) +
            static_cast<std::size_t>(kD) *
                (static_cast<std::size_t>(slot) +
-                static_cast<std::size_t>(kWindow) * static_cast<std::size_t>(kv_head));
+                static_cast<std::size_t>(g_window) * static_cast<std::size_t>(kv_head));
 }
 
 std::vector<std::uint16_t> bf16_bits(const std::vector<float>& values) {
@@ -64,11 +68,11 @@ void swa_oracle(const std::vector<float>& q, const std::vector<float>& query_k,
                 int context_length, std::vector<double>& out) {
     const int tokens = static_cast<int>(positions.size());
     out.assign(static_cast<std::size_t>(kD) * kQHeads * tokens, 0.0);
-    std::vector<double> scores(static_cast<std::size_t>(kWindow - 1 + tokens));
+    std::vector<double> scores(static_cast<std::size_t>(g_window - 1 + tokens));
 
     for (int token = 0; token < tokens; ++token) {
         const int query_position = positions[static_cast<std::size_t>(token)];
-        const int context_begin  = std::max(0, query_position - (kWindow - 1));
+        const int context_begin  = std::max(0, query_position - (g_window - 1));
         const int context_keys   = context_length - context_begin;
         const int key_count      = context_keys + tokens;
 
@@ -81,7 +85,7 @@ void swa_oracle(const std::vector<float>& q, const std::vector<float>& query_k,
                     const double k_value =
                         key < context_keys
                             ? static_cast<double>(context_k[context_index(
-                                  d, kv_head, (context_begin + key) & (kWindow - 1))])
+                                  d, kv_head, (context_begin + key) & (g_window - 1))])
                             : static_cast<double>(
                                   query_k[query_kv_index(d, kv_head, key - context_keys)]);
                     dot += static_cast<double>(q[q_index(d, q_head, token)]) * k_value;
@@ -103,7 +107,7 @@ void swa_oracle(const std::vector<float>& q, const std::vector<float>& query_k,
                     const double v_value =
                         key < context_keys
                             ? static_cast<double>(context_v[context_index(
-                                  d, kv_head, (context_begin + key) & (kWindow - 1))])
+                                  d, kv_head, (context_begin + key) & (g_window - 1))])
                             : static_cast<double>(
                                   query_v[query_kv_index(d, kv_head, key - context_keys)]);
                     numerator += scores[static_cast<std::size_t>(key)] * v_value;
@@ -116,10 +120,10 @@ void swa_oracle(const std::vector<float>& q, const std::vector<float>& query_k,
 
 CyclicKVCacheLayerView make_context_view(DeviceBuffer& k, DeviceBuffer& v, int lane_capacity = 1) {
     return {
-        .k               = Tensor(k.p, DType::BF16, {kD, kWindow, kKVHeads, lane_capacity}),
-        .v               = Tensor(v.p, DType::BF16, {kD, kWindow, kKVHeads, lane_capacity}),
-        .capacity        = kWindow,
-        .padded_capacity = kWindow,
+        .k               = Tensor(k.p, DType::BF16, {kD, g_window, kKVHeads, lane_capacity}),
+        .v               = Tensor(v.p, DType::BF16, {kD, g_window, kKVHeads, lane_capacity}),
+        .capacity        = static_cast<std::uint32_t>(g_window),
+        .padded_capacity = static_cast<std::uint32_t>(g_window),
         .num_kv_heads    = kKVHeads,
         .head_dim        = kD,
         .lane_capacity   = lane_capacity,
@@ -136,7 +140,7 @@ int run_case(int tokens, int context_length, InputProfile profile = InputProfile
     if (envelope_max < 0) envelope_max = context_length;
     const std::size_t q_count        = static_cast<std::size_t>(kD) * kQHeads * tokens;
     const std::size_t query_kv_count = static_cast<std::size_t>(kD) * kKVHeads * tokens;
-    const std::size_t context_count  = static_cast<std::size_t>(kD) * kWindow * kKVHeads;
+    const std::size_t context_count  = static_cast<std::size_t>(kD) * g_window * kKVHeads;
 
     std::vector<float> q(q_count);
     std::vector<float> query_k(query_kv_count);
@@ -212,7 +216,8 @@ int run_case(int tokens, int context_length, InputProfile profile = InputProfile
              kScale, context, envelope, workspace, out_tensor, nullptr);
     cuda_synchronize();
 
-    std::string label = "swa T=" + std::to_string(tokens) + " L=" + std::to_string(context_length);
+    std::string label = "swa W=" + std::to_string(g_window) + " T=" + std::to_string(tokens) +
+                        " L=" + std::to_string(context_length);
     if (envelope_max != context_length) {
         label += " envelope=[0," + std::to_string(envelope_max) + "]";
     }
@@ -237,7 +242,10 @@ int run_case(int tokens, int context_length, InputProfile profile = InputProfile
     failures +=
         verify_exact((label + " context v unchanged").c_str(),
                      from_device<std::uint16_t>(d_context_v, context_count), context_v_expected);
-    if (workspace.used() != 0 || workspace.peak_used() != workspace_bytes) {
+    // The capacity query covers the widest window; a narrower window may use less.
+    const bool peak_mismatch = g_window == 4096 ? workspace.peak_used() != workspace_bytes
+                                                : workspace.peak_used() > workspace_bytes;
+    if (workspace.used() != 0 || peak_mismatch) {
         std::cerr << label << ": workspace query/execution high-water mismatch\n";
         ++failures;
     }
@@ -249,7 +257,7 @@ int run_batch_case() {
     constexpr int batch                  = 2;
     const std::size_t row_q_count        = static_cast<std::size_t>(kD) * kQHeads * tokens;
     const std::size_t row_kv_count       = static_cast<std::size_t>(kD) * kKVHeads * tokens;
-    const std::size_t lane_context_count = static_cast<std::size_t>(kD) * kWindow * kKVHeads;
+    const std::size_t lane_context_count = static_cast<std::size_t>(kD) * g_window * kKVHeads;
     std::vector<float> q(row_q_count * batch);
     std::vector<float> query_k(row_kv_count * batch);
     std::vector<float> query_v(row_kv_count * batch);
@@ -349,6 +357,14 @@ int main() {
     failures += run_case(16, 4096);
     failures += run_case(2, 4096, InputProfile::WindowBoundary);
     failures += run_case(2, 8194);
+    failures += run_batch_case();
+    g_window = 2048;
+    failures += run_case(1, 0);
+    failures += run_case(8, 96, InputProfile::Random, 4096);
+    failures += run_case(8, 2048);
+    failures += run_case(16, 2048);
+    failures += run_case(2, 2048, InputProfile::WindowBoundary);
+    failures += run_case(8, 5003);
     failures += run_batch_case();
 
     if (failures != 0) {

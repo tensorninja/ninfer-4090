@@ -228,6 +228,8 @@ std::string serve_usage_text(const char* argv0) {
            "       --log-stats-interval-ms defaults to 5000; 0 disables periodic throughput logs\n"
            "       --vision on keeps Vision resident; dynamic borrows KV capacity for media\n"
            "       --vision-max-tokens sets the Vision scratchpad token capacity (default 8192)\n"
+           "       --draft-tokens accepts 1..5 for MTP, 1..7 for DFlash on Qwen3.8-27B, 1..15 for\n"
+           "         DFlash on Qwen3.6-35B-A3B, and 1..7 for DSpark\n"
            "       --lora-dir discovers every .ninfer adapter in DIR; each is served as model\n"
            "         id <model>-<name>, where name strips .ninfer and a trailing .lora from the\n"
            "         filename. --lora-slots sets how many stay device-resident\n"

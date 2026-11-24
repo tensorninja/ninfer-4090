@@ -49,8 +49,9 @@ accepts the same media but pins the weights in host RAM. Image prefill borrows a
 main KV pool; a blocked image waits without preempting live requests. Text can use the whole
 pool again after prefill. Speculative residency is likewise frozen by
 `--spec mtp|dflash|dspark` and `--draft-tokens`; omitting `--spec` loads no drafter.
-`--lm-head-draft` additionally loads the optimized proposal head. DFlash is 35B-A3B text-only and
-cannot be combined with `--vision on` or `--vision dynamic`. DSpark is Inkling 2 Mini's only drafter and has no optimized
+`--lm-head-draft` additionally loads the optimized proposal head. DFlash is text-only and
+cannot be combined with `--vision on` or `--vision dynamic`. On Qwen3.8-27B it is opt-in and needs
+an artifact converted with `--dflash`. DSpark is Inkling 2 Mini's only drafter and has no optimized
 proposal head. A later request cannot enable a capability omitted at startup.
 
 ## Endpoints
@@ -1275,7 +1276,7 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
 | `--kv-dtype bf16\|int8\|rk8v4\|rk4v4\|rk2v4-e8` | KV-cache storage; the Hadamard-rotated modes trade key/value precision for capacity | `bf16` |
 | `--spec mtp\|dflash\|dspark` | speculative backend | off |
-| `--draft-tokens N` | MTP `1..5`; DFlash `1..15`; DSpark `1..7` | unset |
+| `--draft-tokens N` | MTP `1..5`; DFlash `1..7` on 27B, `1..15` on 35B-A3B; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--default-max-tokens N` | output limit when omitted by a request | `8192` |
 | `--lora-dir DIR` | discover the adapter pool: each `NAME.lora.ninfer` is chat model `<model id>-NAME`, or decision model `NAME` on OpenAI Decisions and TypeSafe. Startup fails on an adapter converted for another model, naming both models | unset |
