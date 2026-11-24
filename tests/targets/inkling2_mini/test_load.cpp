@@ -48,7 +48,10 @@ std::size_t bound_bytes(const ninfer::artifact::Reader& reader, StartupFeatures 
     expect(plan.materialization.object_count == reader.objects().size(),
            "binding plan does not account for every artifact object");
     expect(plan.materialization.host_objects.size() == 7, "frontend resources are not all host");
-    expect(plan.bindings.device_objects.size() == plan.materialization.device_objects.size(),
+    const std::size_t resident_vision =
+        features.dynamic_vision ? 0 : plan.bindings.vision_objects.size();
+    expect(plan.bindings.device_objects.size() + resident_vision ==
+               plan.materialization.device_objects.size(),
            "view handles and device placements disagree");
     *device_objects = plan.materialization.device_objects.size();
     return plan.materialization.device_capacity_bytes;

@@ -577,6 +577,10 @@ count; the table shows actual computed tokens. Median SM clocks for samples abov
 | 19,365 | 3,938 | 5,085 | 29.1% |
 | 38,839 | 3,452 | 4,520 | 30.9% |
 
+The same build on the method of the first table (one server, `--max-context 262144 --kv-capacity
+262144`, 2,718 MHz mean SM clock, 399 W, 2026-11-24) prefills 4,096 / 32,768 / 131,072 tokens at
+5,699.3 / 4,630.8 / 2,797.1 tok/s, 27 to 33% above the first table.
+
 ### Context capacity
 
 The largest `--max-context`, in tokens, for which `--kv-capacity auto` sizes the shared KV pool
@@ -838,6 +842,30 @@ End to end, with the server command above and `--targets 16384,65536,102400`:
 
 The staging run held a 2,715 MHz mean SM clock at 467 W. The packed run averaged 2,662 MHz at 474 W,
 throttled against the power limit, so its gain is if anything understated.
+
+#### Current prefill
+
+Two GEMM changes and the packed attention kernel, measured in the order they landed with the server
+command above and `--targets 4096,16384,65536,102400` (v2 artifact, 2026-11-24). The GEMM changes
+are described in [linear-benchmark.md section 10](maintainer/linear-benchmark.md); every row is
+bitwise identical to the one before it.
+
+| Build | 4,795 | 18,969 | 75,621 | 118,242 | Mean SM clock, board power |
+|---|---:|---:|---:|---:|---|
+| Previous A8 GEMMs, staging attention | 3,695.8 | 3,631.9 | 2,960.6 | 2,580.3 | 2,716 MHz, 466 W |
+| A8 GEMMs without `I2FP`, 2 CTAs/SM | 5,484.7 | 5,264.2 | 3,975.7 | 3,316.1 | 2,620 MHz, 474 W |
+| Packed `rk4v4` attention | 5,551.8 | 5,456.9 | 4,452.5 | 3,874.9 | 2,522 MHz, 475 W |
+| Retuned GEMM schedules and quantizer | **5,989** | **5,884** | **4,723** | **4,080** | about 2,520 MHz |
+| Cumulative | 1.62× | 1.62× | 1.60× | 1.58× | |
+
+Figures are prefill tok/s. The last three builds ran against the 480 W limit and lost 100 to 200 MHz
+of SM clock, so their gains are if anything understated. In the first row, prefill time is linear in
+prompt length between 4,795 and 18,969 tokens with an intercept within 30 ms of zero, so prefill has
+no fixed per-request cost at these lengths.
+
+This card has no FP4 tensor-core MMA. The `nvfp4` route's 11,191 tok/s on an RTX 5090
+([`nvfp4`](#nvfp4)) is therefore out of reach here, and the remaining GEMM limiter is the cp.async
+global-to-shared load path, not the Tensor Cores.
 
 ### Activation-compute profile
 
