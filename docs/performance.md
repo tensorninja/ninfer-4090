@@ -564,6 +564,19 @@ The 4,096-token prefill ends within one second, so the power sampler caught only
 its board power does not represent the run. The SM clock held at 2,730 MHz on the longer runs, so
 the lower rate at length is not throttling.
 
+With the larger NVFP4 expert tiles and precomputed relative-attention bias, cold prefill improved
+28–31% in a separate before/after run. Both builds served the same three prompts in order on one
+server per build: `--max-context 140000 --kv-capacity 140000`, `rk4v4`, chunk 2048, continuation
+cache off and no prefix reuse. The probe used `--targets 4096,16384,32768` and its default word
+count; the table shows actual computed tokens. Median SM clocks for samples above 200 W were
+2,715 MHz before and 2,730 MHz after (median board power 389 and 410 W).
+
+| Computed prompt tokens | Before (tok/s) | After (tok/s) | Gain |
+|---:|---:|---:|---:|
+| 4,901 | 4,349 | 5,582 | 28.3% |
+| 19,365 | 3,938 | 5,085 | 29.1% |
+| 38,839 | 3,452 | 4,520 | 30.9% |
+
 ### Context capacity
 
 The largest `--max-context`, in tokens, for which `--kv-capacity auto` sizes the shared KV pool
