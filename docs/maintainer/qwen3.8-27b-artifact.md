@@ -134,6 +134,13 @@ Adding `--dflash /path/to/Qwen3.8-27B-DFlash2` appends the drafter. The converte
 drafter's `config.json` against the pinned block size, convolution geometry, mask token, selector
 rank and top-k, target layer ids, all-sliding layer types and RoPE theta, then preflights its
 source tensors before writing. The verifier accepts the artifact with or without the drafter.
+The published `qwen3_8_27b.dflash2.ninfer` in [tensorninja2/Qwen3.8-27B-NInfer](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer)
+is this conversion of the v2 artifact with the drafter at the revision above. Download it instead
+of converting:
+
+```bash
+hf download tensorninja2/Qwen3.8-27B-NInfer qwen3_8_27b.dflash2.ninfer --local-dir models
+```
 
 It writes the conversion report to `out/qwen3_8_27b.ninfer.conversion.json`. A `--dflash` report
 also records the drafter repository, revision and configuration. The report records

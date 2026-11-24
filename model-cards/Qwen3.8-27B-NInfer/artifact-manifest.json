@@ -4,7 +4,7 @@
   "artifact": {
     "filename": "qwen3_8_27b.ninfer",
     "bytes": 18210531328,
-    "sha256": "eec39564993d6e9c7d5e383382a760f093465c9d163ec9a1bd6b80199514bf3e",
+    "sha256": "b450e1bdea29f8ce5f82fd9995e716d0cbb620dc9ba31ed9fcabca4b7999a75d",
     "container_version": 2,
     "model_id": "qwen3.8-27b",
     "weights_id": "groupwise-int",
@@ -13,24 +13,39 @@
   "source": {
     "base": {
       "repo_id": "Qwen/Qwen3.8-27B",
-      "revision": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
       "download_source": "https://modelscope.cn/models/Qwen/Qwen3.8-27B",
       "license": "Apache-2.0"
     }
   },
   "conversion": {
-    "recipe_id": "qwen3_8_27b-v1",
-    "converter_repository": "https://github.com/Neroued/ninfer",
-    "converter_revision": "52320554b5e71a9da96bff809ddf67ac5773ed63",
+    "recipe_id": "qwen3_8_27b-v2",
+    "converter_repository": "https://github.com/tensorninja/ninfer-4090",
+    "converter_revision": "ad26a68cfd59cbddac8cca319c123acda2f5ccff",
     "ranking_input": {
       "path": "tools/freq_corpus/fixtures/ranking/ranking.train.counts.i64",
       "sha256": "c692dc76388132c910547589b4fb4a0503fbd6ad50aaac6a509bbcb192a8afa5"
+    },
+    "calibration": {
+      "importance": {
+        "sha256": "d67fef13aba1879c3acc576bc22c8a2ba39b82cfe419e17550b58f46834b2c3e",
+        "weighted_objects": 322
+      },
+      "corpus": {
+        "sha256": "8d3eed573cd102c1a243644acc0253e12588bae1f792a052a5d9b2de60535b23"
+      },
+      "calibration_tokens": 524288,
+      "domains": [
+        "agentic",
+        "chat",
+        "code",
+        "reasoning"
+      ]
     }
   },
   "runtime": {
-    "repository": "https://github.com/Neroued/ninfer",
-    "minimum_revision": "52320554b5e71a9da96bff809ddf67ac5773ed63",
-    "cuda_architecture": "sm_120a"
+    "repository": "https://github.com/tensorninja/ninfer-4090",
+    "minimum_revision": "ad26a68cfd59cbddac8cca319c123acda2f5ccff",
+    "cuda_architecture": "sm_89"
   },
   "inventory": {
     "objects": 1124,

@@ -20,13 +20,12 @@ tags:
 This adapter reads a state and typed questions on Qwen3.8-27B. Its pointer head returns a
 probability for each option without generating text. On the 1,855 hard and devtools development
 questions, it answered 11.4 percentage points more accurately than
-[decision-1](../qwen3.8-27b-decision-1/README.md). It still gave high-confidence answers on
+[qwen3.8-27b-decision-1](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-1). It still gave high-confidence answers on
 25.5% of the unknowable records.
 
 ## File
 
-The adapter is available locally. It has no Hugging Face repository. NInfer reads the `.ninfer`
-file directly. PEFT, Transformers, and GGUF loaders cannot use it.
+NInfer reads the `.ninfer` file directly. PEFT, Transformers, and GGUF loaders cannot use it.
 
 | Field | Value |
 |---|---|
@@ -39,10 +38,12 @@ file directly. PEFT, Transformers, and GGUF loaders cannot use it.
 
 ## Use it
 
-Place the file in `lora/` beside any other Qwen3.8-27B adapters. Start NInfer with the
-[Qwen3.8-27B base artifact](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer) and BF16 KV:
+The adapter needs [NInfer-4090](https://github.com/tensorninja/ninfer-4090) and the
+[Qwen3.8-27B NInfer artifact](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer). Download it into the directory that the
+server reads with `--lora-dir`, beside any other Qwen3.8-27B adapters, and start NInfer with BF16 KV:
 
 ```bash
+hf download tensorninja2/qwen3.8-27b-decision-2 qwen3.8-27b-decision-2.lora.ninfer --local-dir lora
 ./build-sm89/apps/ninfer-serve models/qwen3_8_27b.ninfer --kv-dtype bf16 \
   --max-context 32768 --lora-dir lora --lora-slots 2
 ```
@@ -61,12 +62,12 @@ result = client.decisions.create(
 print(result.answers[0].probability)
 ```
 
-[TypeSafe System One](../../docs/serving.md#system-one-decisions) accepts the same pool name
+[TypeSafe System One](https://github.com/tensorninja/ninfer-4090/blob/tensorninja/docs/serving.md#system-one-decisions) accepts the same pool name
 at `POST /typesafe/v1/systemone` with TypeSafe SDK 0.6 or 0.7.
 
 ## Evaluation
 
-On 2026-11-23, kev's decision-2 readout, in the training pipeline, scored
+On 2026-11-23, kev's decision-2 readout scored
 both adapters on an RTX 4090 with BF16 KV. Each adapter used its own temperature, 1.866 for
 decision-2 and 1.481 for decision-1. The fit used 648 held-out questions from eight public sources
 in the transfer-r3 calibration split and the MMLU-Pro rows in transfer-v9 development.
@@ -107,18 +108,18 @@ On the same breadth-v1 test questions, accuracy differed from decision-1 by +0.4
 ## Training
 
 Training continued from the decision-1 LoRA weights and pointer head on the NF4 Qwen3.8-27B base.
-The `decision-2` branch of the training pipeline trained 42,205,184 parameters for one epoch, 3,318 steps
+It trained 42,205,184 parameters for one epoch, 3,318 steps
 at a learning rate of 2e-5 with seed 1. The 26,539 training records combined
 [kev](https://github.com/jaredpalmer/kev)'s round-18 documents-v1, hard-v1 and devtools-v1
 training splits with 10,000 decision-v7 replay records. kev also supplied the round-27 rules.
 
 ## Limits
 
-- Use BF16 KV for the reported scores. In the [decision-1 fidelity check](../../docs/serving.md#system-one-fidelity),
+- Use BF16 KV for the reported scores. In the [decision-1 fidelity check](https://github.com/tensorninja/ninfer-4090/blob/tensorninja/docs/serving.md#system-one-fidelity),
   BF16 and INT8 KV met kev's per-question tolerance. Rotated modes, including `rk4v4`, missed it.
 - High confidence does not establish that the state contains an answer. The adapter missed the
   unknowable-record limit and the short-state Brier limit described above.
-- Training used text. OpenAI Decisions accepts images with `--vision on`, but no evaluation here
+- Training used text. OpenAI Decisions accepts images when Vision is enabled, but no evaluation here
   establishes image accuracy or calibration.
 - The adapter has no refusal detector. Its outputs and calibration do not reproduce OpenAI's or
   TypeSafe's hosted models.

@@ -10,8 +10,8 @@ Inputs are request bodies as clients send them: TypeSafe System One (`POST /v1/s
 or OpenAI `POST /v1/decisions`, one JSON object per file or one per line of a `.jsonl` file.
 OpenAI images must be inline base64 `data:image/...` URLs; `detail` is accepted and ignored.
 The adapter is a PEFT directory (`lora.py`) and the head the trainer's
-`decision_head.safetensors` (the training pipeline's pointer-head hand-off, v1). Nothing here reads
-NInfer engine code, a converted `.lora.ninfer`, or training-pipeline code.
+`decision_head.safetensors` (`systemone-pointer-head` v1). Nothing here reads
+NInfer engine code, a converted `.lora.ninfer`, or training code.
 
 Layout (kev, `kev-v1` escape `<|name|>` -> `<¦name¦>` on all caller text): the state row
 `[STATE, state...]` and per question the branch
@@ -408,7 +408,7 @@ class PointerHead:
 
 
 def load_head(path: Path) -> PointerHead:
-    """Read and validate a training-pipeline `decision_head.safetensors` hand-off file."""
+    """Read and validate a `decision_head.safetensors` hand-off file."""
     with safe_open(str(path), framework="pt", device="cpu") as source:
         meta = dict(source.metadata() or {})
         tensors = {name: source.get_tensor(name) for name in source.keys()}

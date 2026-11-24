@@ -1,0 +1,61 @@
+{
+  "schema": "ninfer.artifact-manifest",
+  "schema_version": 1,
+  "artifact": {
+    "filename": "inkling2_mini.ninfer",
+    "bytes": 20191480320,
+    "sha256": "32c785c7d7f91a4445103d8ca5612ca124b859df9378c20494e9c1696ed3c92a",
+    "container_version": 2,
+    "model_id": "inkling-2-mini",
+    "weights_id": "native",
+    "target_key": "inkling2_mini"
+  },
+  "source": {
+    "base": {
+      "repo_id": "thinkingmachines/Inkling-2-Mini",
+      "revision": "ed40e7da625f594fc9c4990f5f66be24873c22d7",
+      "license": "Apache-2.0"
+    }
+  },
+  "conversion": {
+    "recipe_id": "inkling2_mini-native-v1",
+    "converter_repository": "https://github.com/tensorninja/ninfer-4090",
+    "converter_revision": "6824a97730cc6d70036ef34497b134a3b7034cb7",
+    "regions": [
+      "text",
+      "dspark",
+      "vision"
+    ]
+  },
+  "runtime": {
+    "repository": "https://github.com/tensorninja/ninfer-4090",
+    "minimum_revision": "c22d6779b4aea081eb80172ba1c8fb8a8fa856f8",
+    "cuda_architecture": "sm_89"
+  },
+  "inventory": {
+    "objects": 1305,
+    "tensors": 1298,
+    "resources": 7,
+    "formats": {
+      "BF16": 1048,
+      "E2M1": 40,
+      "E4M3FN": 48,
+      "FP32": 154,
+      "UE8M0": 8
+    },
+    "layouts": {
+      "contiguous-le-v1": 1202,
+      "expert-plane-row-major-v1": 96
+    },
+    "encodings": {
+      "raw-bytes-v1": 7
+    },
+    "bytes": {
+      "tensor": 20161666496,
+      "resource": 29586363,
+      "object": 20191252859,
+      "payload_span": 20191263232,
+      "alignment": 10373
+    }
+  }
+}

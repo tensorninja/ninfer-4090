@@ -31,6 +31,7 @@ case "${1:-}" in
       --continuation-cache-l3-mib 49152 \
       --continuation-cache-filesystem-reserve-mib 4096 \
       --lora-dir "$home/lora" --lora-slots 2 \
+      --systemone-default qwen3.8-27b-decision-2 \
       --web-dir /opt/ninfer/web \
       "$@"
     ;;

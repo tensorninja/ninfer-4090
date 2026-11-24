@@ -17,7 +17,7 @@ tags:
 
 # inkling-2-mini-decision-1
 
-`inkling-2-mini-decision-2` supersedes this adapter.
+[inkling-2-mini-decision-2](https://huggingface.co/tensorninja2/inkling-2-mini-decision-2) supersedes this adapter.
 
 `inkling-2-mini-decision-1` is a decision adapter for
 [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): a LoRA adapter plus a
@@ -45,16 +45,14 @@ It is not a PEFT, Transformers, or GGUF file.
 
 ## Use it
 
-The adapter needs an NInfer-4090 build with Inkling 2 Mini enabled and the Inkling 2 Mini
-`.ninfer` artifact converted from the checkpoint, as the
-[NInfer-4090 README](https://github.com/tensorninja/ninfer-4090#inkling-2-mini) describes. Keep
-it in a directory of Inkling adapters only, because the pool rejects adapters converted for
-another model:
+The adapter needs [NInfer-4090](https://github.com/tensorninja/ninfer-4090) and the
+[Inkling 2 Mini NInfer artifact](https://huggingface.co/tensorninja2/Inkling-2-Mini-NInfer). Keep it in a directory of Inkling
+adapters only, because the pool rejects adapters converted for another model:
 
 ```bash
 hf download tensorninja2/inkling-2-mini-decision-1 inkling-2-mini-decision-1.lora.ninfer \
   --local-dir lora/inkling-2-mini
-./build/apps/ninfer-serve models/inkling2_mini.ninfer --kv-dtype bf16 \
+./build-sm89/apps/ninfer-serve models/inkling2_mini.ninfer --kv-dtype bf16 \
   --max-context 32768 --lora-dir lora/inkling-2-mini --lora-slots 2
 ```
 
@@ -75,7 +73,8 @@ result = client.decisions.create(
 print(result.answers[0].probability)
 ```
 
-TypeSafe System One, where `jev-latest` resolves to the server's only decision adapter:
+TypeSafe System One, where `jev-latest` resolves to `--systemone-default` or to the server's only
+decision adapter:
 
 ```python
 from typesafe_sdk import Noul, TypeSafeClient
@@ -87,8 +86,8 @@ result = client.system_one(
 )
 ```
 
-With `--vision on`, OpenAI Decisions also accepts inline images in the state. They keep their
-native resolution, and `detail` is accepted and ignored.
+When Vision is enabled, which it is by default when it fits, OpenAI Decisions also accepts inline
+images in the state. They keep their native resolution, and `detail` is accepted and ignored.
 
 On an RTX 4090 with a cached 8K-token state, one question takes about 29 ms and six questions
 about 70 ms. A cold 8K-token state adds about 2.1 s of prefill. See
@@ -122,7 +121,7 @@ LoRA and the pointer head on the Inkling 2 Mini base, one epoch on the decision-
 fake-quantized expert activations with the serving NVFP4 and MXFP8 recipes, and the backward pass
 used straight-through gradients. Rank-16 attention beat rank-8 attention and rank-8 attention
 plus expert factors in 200-step pilots. The temperature 1.289 minimizes NLL on the calibration
-split. Training ran in the training pipeline.
+split.
 `tools/convert/inkling2_mini/convert_lora.py --decision-head` converted the PEFT directory and
 head to `.ninfer`.
 

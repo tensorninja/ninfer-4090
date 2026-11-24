@@ -13,9 +13,9 @@ tags:
   - rtx-4090
 ---
 
-# caveman-1
+# qwen3.8-27b-caveman-1
 
-`caveman-1` is a LoRA adapter for [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) that makes
+`qwen3.8-27b-caveman-1` is a LoRA adapter for [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) that makes
 the model answer in terse caveman speech with a pirate accent. It is packaged as a `.ninfer`
 adapter for [NInfer-4090](https://github.com/tensorninja/ninfer-4090) and loads per request
 beside the base weights. It is not a PEFT, Transformers, or GGUF file.
@@ -45,7 +45,7 @@ The adapter needs NInfer-4090 and the
 adapter into the directory that the server reads with `--lora-dir`:
 
 ```bash
-hf download tensorninja2/caveman-1 caveman-1.lora.ninfer --local-dir lora
+hf download tensorninja2/qwen3.8-27b-caveman-1 caveman-1.lora.ninfer --local-dir lora
 ./build-sm89/apps/ninfer-serve models/qwen3_8_27b.ninfer --lora-dir lora --lora-slots 2
 ```
 
@@ -73,7 +73,7 @@ discovers the adapter, and you select it as `ninfer-4090/qwen3.8-27b-caveman-1` 
 
 QLoRA on an NF4-quantized Qwen3.8-27B base: PEFT modules `q_proj`, `k_proj`, `v_proj`, `o_proj`,
 `down_proj`, and `out_proj`, 120 steps, maximum sequence length 1,024, completion-only loss, and
-thinking off. The corpus is the `caveman_pirate` SFT split of the `llm-datasets` repository.
+thinking off. The corpus is a `caveman_pirate` SFT split.
 `tools/convert/qwen3_8_27b/convert_lora.py` converted the PEFT directory to `.ninfer`.
 
 ## Limits

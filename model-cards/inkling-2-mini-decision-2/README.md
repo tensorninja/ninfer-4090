@@ -20,17 +20,16 @@ tags:
 This adapter uses Inkling 2 Mini to answer typed questions about a state. Its pointer head
 returns a probability for each option without generating text. On the 1,855 hard and devtools
 development questions, accuracy rose by 14.1 percentage points over
-[decision-1](../inkling-2-mini-decision-1/README.md). On short states, the adapter made more
+[inkling-2-mini-decision-1](https://huggingface.co/tensorninja2/inkling-2-mini-decision-1). On short states, the adapter made more
 high-confidence errors than its parent.
 
 ## File
 
-The adapter is available locally, not on Hugging Face. NInfer reads the `.ninfer` file directly.
-PEFT, Transformers, and GGUF loaders cannot use it.
+NInfer reads the `.ninfer` file directly. PEFT, Transformers, and GGUF loaders cannot use it.
 
 | Field | Value |
 |---|---|
-| Local path | `lora/inkling-2-mini/inkling-2-mini-decision-2.lora.ninfer` |
+| Filename | `inkling-2-mini-decision-2.lora.ninfer` |
 | Size | 23,764,668 bytes |
 | SHA-256 | `4c76b6b1d14d2c830e277f7bd438484ad1eb0555a91797cadf648c1d65aaf1a5` |
 | LoRA | Rank 16, alpha 32 on query, relative-position query, output gate, attention sink, key, value, and attention output |
@@ -39,11 +38,14 @@ PEFT, Transformers, and GGUF loaders cannot use it.
 
 ## Use it
 
-Use an Inkling-enabled NInfer build and the Inkling 2 Mini base artifact. Keep only Inkling
-adapters in `lora/inkling-2-mini/`. The server rejects adapters for another base model.
+The adapter needs [NInfer-4090](https://github.com/tensorninja/ninfer-4090) and the
+[Inkling 2 Mini NInfer artifact](https://huggingface.co/tensorninja2/Inkling-2-Mini-NInfer). Keep only Inkling adapters in
+`lora/inkling-2-mini/`. The server rejects adapters for another base model.
 
 ```bash
-./build/apps/ninfer-serve models/inkling2_mini.ninfer --kv-dtype bf16 \
+hf download tensorninja2/inkling-2-mini-decision-2 inkling-2-mini-decision-2.lora.ninfer \
+  --local-dir lora/inkling-2-mini
+./build-sm89/apps/ninfer-serve models/inkling2_mini.ninfer --kv-dtype bf16 \
   --max-context 32768 --lora-dir lora/inkling-2-mini --lora-slots 2
 ```
 
@@ -61,19 +63,19 @@ result = client.decisions.create(
 print(result.answers[0].probability)
 ```
 
-[TypeSafe System One](../../docs/serving.md#system-one-decisions) accepts the same pool name
+[TypeSafe System One](https://github.com/tensorninja/ninfer-4090/blob/tensorninja/docs/serving.md#system-one-decisions) accepts the same pool name
 at `POST /typesafe/v1/systemone` with TypeSafe SDK 0.6 or 0.7.
 
 ## Evaluation
 
-On 2026-11-23, kev's decision-2 readout, in the training pipeline, scored
+On 2026-11-23, kev's decision-2 readout scored
 both adapters on an RTX 4090 with BF16 KV. Each adapter used its own temperature, 1.701 for
 decision-2 and 1.481 for decision-1. The fit used 648 held-out questions from eight public sources
 in the transfer-r3 calibration split and the MMLU-Pro rows in transfer-v9 development.
 
 The last two columns compare accuracy on the same questions, in percentage points. Brackets
 show 95% paired bootstrap intervals across 2,000 resamples. The Qwen comparison uses
-[qwen3.8-27b-decision-2](../qwen3.8-27b-decision-2/README.md) at its fitted temperature of 1.866.
+[qwen3.8-27b-decision-2](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-2) at its fitted temperature of 1.866.
 
 | Development panel | Questions | Accuracy | Brier | NLL | ECE | Inkling gain over parent, pp | Inkling minus Qwen, pp |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -118,20 +120,20 @@ training records combined [kev](https://github.com/jaredpalmer/kev)'s round-18 d
 hard-v1 and devtools-v1 training splits with 10,000 decision-v7 replay records. kev also
 supplied the round-27 rules.
 
-The `inkling2_mini` target in the training pipeline kept the base experts frozen and used native A4/A8
+Training kept the base experts frozen and used native A4/A8
 fake quantization. It used the long-pass memory route above 1,024 tokens. One epoch took 3,318
 steps at a learning rate of 2e-5 with seed 1. The run took about 8.5 hours and peaked at
 20.64 GiB on a 24 GB RTX 4090.
 
 ## Limits
 
-- Use the panel scores to judge calibration. In the [decision-1 fidelity check](../../docs/serving.md#inkling-2-mini-fidelity),
+- Use the panel scores to judge calibration. In the [decision-1 fidelity check](https://github.com/tensorninja/ninfer-4090/blob/tensorninja/docs/serving.md#inkling-2-mini-fidelity),
   equivalent evaluations of one question could differ by up to 0.5 in probability. Inkling uses
   4-bit expert activations in 20 layers across 48 layer visits. Do not assume per-question
   agreement with the trainer within kev's 0.03 tolerance.
 - Short-state high-confidence errors exceeded the allowed increase over decision-1.
 - Breadth-v1 test accuracy fell by 1.3 pp from decision-1.
-- Training used text. OpenAI Decisions accepts images with `--vision on`, but no evaluation here
+- Training used text. OpenAI Decisions accepts images when Vision is enabled, but no evaluation here
   establishes image accuracy or calibration.
 - A state holds at most 65,536 tokens. The state and one question together must fit in 73,728.
 - The adapter has no refusal detector. Its outputs and calibration do not reproduce OpenAI's or

@@ -190,8 +190,7 @@ served task quality.
 
 ## Training
 
-The `inkling2_mini` target in the training pipeline (`docs/targets/inkling2_mini.md`) owns training.
-It uses the checkpoint site names, row layout and readout above, and keeps the base experts
+Adapter training is outside this repository. The training pipeline uses the checkpoint site names, row layout and readout above, and keeps the base experts
 frozen and packed. The forward pass fake-quantizes activations with the serving NVFP4/MXFP8
 recipes, and the backward pass uses straight-through gradients. Expert deltas use the same
 BF16 inputs and FP32 outputs as serving.
@@ -207,12 +206,11 @@ Three 200-step pilots chose the sites, scored on the decision-v7 development spl
 Attention only at rank 16 led on both measures, and expert factors would also make every slot
 776 MiB. `inkling-2-mini-decision-1` is therefore LoRA rank 16, alpha 32 on the seven attention
 sites, plus the pointer head. It trained for one epoch on decision-v7 (12,576 records,
-1,572 steps, seed 0) in 1 h 15 min with a 17.17 GiB peak, in the training
-pipeline. The temperature 1.289 minimizes NLL on the calibration split.
+1,572 steps, seed 0) in 1 h 15 min with a 17.17 GiB peak. The temperature 1.289 minimizes NLL on the calibration split.
 The converted file is `lora/inkling-2-mini/inkling-2-mini-decision-1.lora.ninfer`, 23.8 MB. Its
 [model card](../../model-cards/inkling-2-mini-decision-1/README.md) gives its served quality.
 
-The current local adapter, [inkling-2-mini-decision-2](../../model-cards/inkling-2-mini-decision-2/README.md),
+The current adapter, [inkling-2-mini-decision-2](../../model-cards/inkling-2-mini-decision-2/README.md),
 continued training the same seven attention sites and pointer head for one epoch on 26,539 records.
 On 2026-11-23, hard-v1 and devtools-v1 development accuracy rose by 14.1 percentage points over
 decision-1 on an RTX 4090 with BF16 KV. No unknowable record drew an answer at 0.9 confidence or

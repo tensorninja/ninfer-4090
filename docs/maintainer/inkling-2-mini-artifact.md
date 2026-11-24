@@ -7,6 +7,17 @@ The source is `thinkingmachines/Inkling-2-Mini` at `ed40e7da625f594fc9c4990f5f66
 The converter reads the indexed main shards and `mtp.safetensors` on the CPU. It does not
 calibrate, quantize, transpose, fuse or cast tensors. Vision is part of the main shards.
 
+The published artifact in [tensorninja2/Inkling-2-Mini-NInfer](https://huggingface.co/tensorninja2/Inkling-2-Mini-NInfer) is
+the default conversion of this revision, SHA-256
+`32c785c7d7f91a4445103d8ca5612ca124b859df9378c20494e9c1696ed3c92a`. Download it instead of
+converting:
+
+```sh
+hf download tensorninja2/Inkling-2-Mini-NInfer inkling2_mini.ninfer --local-dir models
+```
+
+To convert and verify it yourself:
+
 ```sh
 python -m tools.convert.inkling2_mini.convert --model /volume/models/Inkling-2-Mini \
   --out /volume/models/inkling2_mini.ninfer

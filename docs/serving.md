@@ -1101,7 +1101,7 @@ bars here, but measured 0.031 before the segmented branch Ops, so it sits near t
 well inside it. Choose a rotated codec for chat context capacity (`rk4v4` stores about 3.8 times as
 many tokens per GiB as `bf16`) knowing that decisions served beside chat on it keep task-level
 quality but are not qualified to kev's bar. A trainer on another quantization of the
-base, such as the NF4 QLoRA base the training pipeline trains on, differs from any served codec by more than
+base, such as the NF4 QLoRA base the adapters were trained on, differs from any served codec by more than
 the codec does ([adapter authority](maintainer/qwen3.8-27b-lora-adapters.md#33-revisit-decision-adapters-use-only-these-six-modules)).
 
 ### Inkling 2 Mini fidelity
@@ -1140,7 +1140,7 @@ four options nearly tie. Reordering a request's questions and repeating a cold d
 bit-identical probabilities. Asking a question alone instead of packed with others changes its
 probabilities by up to about 0.05.
 
-Task quality, through the training pipeline's System One probe with four lanes of 8,192 tokens, on
+Task quality, through an engine-agnostic System One probe with four lanes of 8,192 tokens, on
 decision-v7's clean knowable questions. The trainer's row is its own evaluation of the same
 weights:
 

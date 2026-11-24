@@ -17,8 +17,8 @@ NInfer-4090 runs two models on one 24 GB NVIDIA GeForce RTX 4090:
 - **Qwen3.8-27B**, a dense 27B hybrid model with image and video input and MTP drafting. The Docker
   image downloads it and serves it with one command.
 - **Inkling 2 Mini**, a looped mixture-of-experts model that runs its checkpoint's native 4-bit and
-  8-bit experts, with image input and DSpark drafting. It runs from an artifact you convert locally
-  from the checkpoint.
+  8-bit experts, with image input and DSpark drafting. Its artifact is on Hugging Face, and the
+  Docker image runs it from a file you mount.
 
 NInfer is a C++20/CUDA inference engine written from scratch, with no PyTorch, TensorRT, or
 llama.cpp underneath, and every kernel is tuned for these two models on this one card. The default
@@ -52,9 +52,10 @@ the live prefill rate that NInfer streams while it reads the prompt.
   are the current decision adapters. On the hard and devtools panels they are 11.4 and 14.1
   points more accurate than their decision-1 predecessors.
   [Decision-2 adapters](#decision-2-adapters)
-- **Two adapters on Hugging Face.** `caveman-1` (a chat style adapter) and
-  `qwen3.8-27b-decision-1` (the previous Qwen decision adapter) are published, and the Docker
-  image serves both. [Get the adapters](#get-caveman-1-and-qwen38-27b-decision-1)
+- **Six adapters on Hugging Face.** Each model has a caveman chat style adapter and its decision-1
+  and decision-2 adapters. The Docker image serves the three Qwen3.8-27B adapters.
+  [Qwen3.8-27B adapters](#get-the-qwen38-27b-adapters) and
+  [Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions)
 
 ## Which model?
 
@@ -67,7 +68,7 @@ size of a gap, not exact ratios. [Speed](#speed-on-one-rtx-4090) and
 |---|---|---|
 | Architecture | dense hybrid, 64 layers: 48 Gated DeltaNet and 16 full attention | looped mixture of experts: 24 stored layers visited 48 times per token, 8 of 128 experts per layer |
 | Weights on the card | groupwise 4- to 6-bit, 8-bit embedding and output head | the checkpoint's own NVFP4 experts in layers 0 to 19 and MXFP8 in layers 20 to 23 |
-| Artifact | 16.96 GiB, [on Hugging Face](#download-the-base-model) | about 18.8 GiB, converted locally from the checkpoint |
+| Artifact | 16.96 GiB, [on Hugging Face](#download-the-base-model) | 18.80 GiB, [on Hugging Face](#inkling-2-mini) |
 | Build and Docker | default build; the Docker image downloads the artifact | default build; the Docker image runs it from an artifact you mount |
 | Prefill | 5,989 tok/s at 4,795 tokens, 5,884 at 18,969, 4,080 at 118,242 | 5,699 tok/s at 4,096 tokens, 4,631 at 32,768, 2,797 at 131,072 |
 | Decode, one stream, no drafter | 50.5 tok/s shallow, 39.6 at 128K | 130.7 tok/s at 4K, 108.2 at 128K |
@@ -91,7 +92,7 @@ Choose Qwen3.8-27B for:
   points, and the gap is significant on six of them.
 - **Video.** Both models take images, but Inkling 2 Mini takes no video.
 - **The quickest setup.** The Docker image downloads the model and adapters and starts the server.
-  Inkling 2 Mini needs a local conversion to an 18.8 GiB artifact first.
+  For Inkling 2 Mini you download the 18.80 GiB artifact yourself and mount it.
 - **Prefill speed.** Qwen3.8-27B prefills 4,795 tokens at 5,989 tok/s and 118,242 at 4,080.
   Inkling 2 Mini prefills 4,096 tokens at 5,699 tok/s and 131,072 at 2,797.
 - **KV mode choice.** Decisions meet kev's tolerance on `int8` as well as `bf16`, and three more
@@ -110,7 +111,7 @@ Choose Inkling 2 Mini for:
 
 These steps run Qwen3.8-27B in Docker with the full 262,144-token context and connect an agent to
 it. The image also runs Inkling 2 Mini, but it downloads only the Qwen3.8-27B files, so Inkling
-needs an artifact you convert yourself, as [Inkling 2 Mini](#inkling-2-mini) describes. You need an
+needs an artifact you download and mount, as [Inkling 2 Mini](#inkling-2-mini) describes. You need an
 RTX 4090, NVIDIA driver 580 or newer, and Docker with the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
 
@@ -125,8 +126,9 @@ RTX 4090, NVIDIA driver 580 or newer, and Docker with the
 
    On first start the container downloads the 17 GB
    [model](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer) and the
-   [`caveman-1`](https://huggingface.co/tensorninja2/caveman-1) and
-   [`qwen3.8-27b-decision-1`](https://huggingface.co/tensorninja2/decision-1) adapters into the
+   [`qwen3.8-27b-caveman-1`](https://huggingface.co/tensorninja2/qwen3.8-27b-caveman-1),
+   [`qwen3.8-27b-decision-2`](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-2), and
+   [`qwen3.8-27b-decision-1`](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-1) adapters into the
    `ninfer-assets` volume and checks their SHA-256. Later starts reuse them. The server checks GPU
    memory before it listens on port 8080. `docker logs --follow ninfer` shows the download and
    startup.
@@ -379,25 +381,28 @@ to `.ninfer`, and `--decision-head` adds the pointer head of a decision adapter.
 conversion, and the runtime design are in
 [Qwen3.8-27B LoRA adapters](docs/maintainer/qwen3.8-27b-lora-adapters.md).
 
-## Get caveman-1 and qwen3.8-27b-decision-1
+## Get the Qwen3.8-27B adapters
 
-These two Qwen3.8-27B adapters are on Hugging Face, and the Docker image serves both.
-`qwen3.8-27b-decision-1` is the previous decision adapter. Its successor, `qwen3.8-27b-decision-2`,
-is not on Hugging Face yet; see [Decision-2 adapters](#decision-2-adapters).
+These three Qwen3.8-27B adapters are on Hugging Face, and the Docker image serves all three.
+`qwen3.8-27b-decision-2` is the current decision adapter, and `qwen3.8-27b-decision-1` is its
+predecessor. The Inkling 2 Mini adapters are under
+[Inkling 2 Mini adapters and decisions](#inkling-2-mini-adapters-and-decisions).
 
 | Adapter | What it does | File |
 |---|---|---|
-| [`caveman-1`](https://huggingface.co/tensorninja2/caveman-1) | Chat style adapter. The model answers in terse caveman speech with a pirate accent. Rank 16 on seven sites. | `caveman-1.lora.ninfer`, 84 MB |
-| [`qwen3.8-27b-decision-1`](https://huggingface.co/tensorninja2/decision-1) | Decision adapter for both decision APIs. Rank-16 LoRA on six modules plus a pointer head, temperature 1.414. | `qwen3.8-27b-decision-1.lora.ninfer`, 90 MB |
+| [`qwen3.8-27b-caveman-1`](https://huggingface.co/tensorninja2/qwen3.8-27b-caveman-1) | Chat style adapter. The model answers in terse caveman speech with a pirate accent. Rank 16 on seven sites. | `caveman-1.lora.ninfer`, 84 MB |
+| [`qwen3.8-27b-decision-2`](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-2) | Current decision adapter for both decision APIs. Rank-16 LoRA on six modules plus a pointer head, temperature 1.866. | `qwen3.8-27b-decision-2.lora.ninfer`, 90 MB |
+| [`qwen3.8-27b-decision-1`](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-1) | Previous decision adapter. Same sites and head, temperature 1.414. | `qwen3.8-27b-decision-1.lora.ninfer`, 90 MB |
 
-Both adapters run on top of the base model, so first follow
-[Download the base model](#download-the-base-model). The decision adapter's Hub repository and
-download still use the old name. Rename the local file so NInfer serves it as `qwen3.8-27b-decision-1`:
+All three run on top of the base model, so first follow
+[Download the base model](#download-the-base-model). An adapter's name is its file name without
+`.lora.ninfer`. NInfer serves a generative adapter as `qwen3.8-27b-<name>` and a decision adapter
+as `<name>`:
 
 ```bash
-hf download tensorninja2/caveman-1 caveman-1.lora.ninfer --local-dir lora
-hf download tensorninja2/decision-1 decision-1.lora.ninfer --local-dir lora
-mv lora/decision-1.lora.ninfer lora/qwen3.8-27b-decision-1.lora.ninfer
+hf download tensorninja2/qwen3.8-27b-caveman-1 caveman-1.lora.ninfer --local-dir lora
+hf download tensorninja2/qwen3.8-27b-decision-2 qwen3.8-27b-decision-2.lora.ninfer --local-dir lora
+hf download tensorninja2/qwen3.8-27b-decision-1 qwen3.8-27b-decision-1.lora.ninfer --local-dir lora
 ```
 
 Start the server with that directory. This profile uses BF16 KV, the configuration decisions are
@@ -409,7 +414,8 @@ qualified on, so it trades context for decision fidelity:
   --lora-dir lora --lora-slots 2
 ```
 
-The Docker image downloads both adapters and serves them without extra flags. For this BF16
+The Docker image downloads the three adapters and serves them without extra flags. Its System One
+default, `jev-latest`, answers with `qwen3.8-27b-decision-2`. For this BF16
 profile, append `--kv-dtype bf16 --max-context 32768 --kv-capacity 32768` to the `docker run`
 command, as [Docker](#docker) shows.
 
@@ -431,8 +437,8 @@ and no stall wait on old one. It clear most false hazards, matey, and let out-of
 ahead of program order.
 ```
 
-Ask `qwen3.8-27b-decision-1` a question with the OpenAI Python SDK (version 3.26.0 or newer). With
-a decision-2 adapter in the directory, pass its name as `model` instead:
+Ask `qwen3.8-27b-decision-1` a question with the OpenAI Python SDK (version 3.26.0 or newer). Pass
+`qwen3.8-27b-decision-2` as `model` for the current adapter:
 
 ```python
 from openai import OpenAI
@@ -451,7 +457,7 @@ print(result.answers[0].probability)  # 0.939
 
 On the decision-v7 locked test, 1,200 knowable questions scored once, `qwen3.8-27b-decision-1`
 reaches 0.856 accuracy with Brier 0.190 and ECE 0.020. `qwen3.8-27b-decision-2` reaches 0.870 on
-the same split. Training belongs to the separate training pipeline.
+the same split. Adapter training is outside this repository.
 
 ## Decisions: OpenAI and TypeSafe System One
 
@@ -594,21 +600,19 @@ Full schemas, SDK examples, image detail profiles, and errors:
 `qwen3.8-27b-decision-2` and `inkling-2-mini-decision-2` are the current decision adapters. Each
 continues its model's decision-1 adapter for one epoch on the decision-2 mix: the documents-v1,
 hard-v1, and devtools-v1 training sets from kev round 18, plus 10,000 replayed decision-v7 records,
-at learning rate 2e-5. Training belongs to the separate training pipeline.
+at learning rate 2e-5. Adapter training is outside this repository.
 
 | Adapter | Model | File | Size | Temperature | Model card |
 |---|---|---|---:|---:|---|
-| `qwen3.8-27b-decision-2` | Qwen3.8-27B | `lora/qwen3.8-27b-decision-2.lora.ninfer` | 89.7 MB | 1.866 | [card](model-cards/qwen3.8-27b-decision-2/README.md) |
-| `inkling-2-mini-decision-2` | Inkling 2 Mini | `lora/inkling-2-mini/inkling-2-mini-decision-2.lora.ninfer` | 23.8 MB | 1.701 | [card](model-cards/inkling-2-mini-decision-2/README.md) |
+| [`qwen3.8-27b-decision-2`](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-2) | Qwen3.8-27B | `lora/qwen3.8-27b-decision-2.lora.ninfer` | 89.7 MB | 1.866 | [card](model-cards/qwen3.8-27b-decision-2/README.md) |
+| [`inkling-2-mini-decision-2`](https://huggingface.co/tensorninja2/inkling-2-mini-decision-2) | Inkling 2 Mini | `lora/inkling-2-mini/inkling-2-mini-decision-2.lora.ninfer` | 23.8 MB | 1.701 | [card](model-cards/inkling-2-mini-decision-2/README.md) |
 
-Neither adapter is on Hugging Face yet. The Docker image and the Hugging Face links in this README
-still deliver `qwen3.8-27b-decision-1`. Put a decision-2 file in its model's `--lora-dir`, and
-both decision APIs serve it under its name.
+Both adapters are on Hugging Face, and the Docker image serves `qwen3.8-27b-decision-2`. Put a
+decision-2 file in its model's `--lora-dir`, and both decision APIs serve it under its name.
 
 ### Qwen3.8-27B against Inkling 2 Mini
 
-Measured on 2026-11-23 on one RTX 4090 with BF16 KV and kev's decision-2 read-out
-(in the training pipeline). Each adapter runs at its own temperature, fitted on
+Measured on 2026-11-23 on one RTX 4090 with BF16 KV and kev's decision-2 read-out. Each adapter runs at its own temperature, fitted on
 kev's 648-question held-out pool. The last column pairs the two adapters on the same questions and
 gives a 95% bootstrap interval over 2,000 resamples.
 
@@ -678,8 +682,8 @@ The model cards give the full evaluation.
 
 You need an RTX 4090, a recent NVIDIA driver, and Docker with the NVIDIA Container Toolkit for
 the image, or CUDA 12.8 or newer for a native build. The image and the native build both contain
-Qwen3.8-27B and Inkling 2 Mini. This section runs Qwen3.8-27B. Inkling 2 Mini has no published
-artifact, and [Inkling 2 Mini](#inkling-2-mini) covers its conversion and how to run it.
+Qwen3.8-27B and Inkling 2 Mini. This section runs Qwen3.8-27B. [Inkling 2 Mini](#inkling-2-mini)
+covers that model's download and how to run it.
 
 ### Download the base model
 
@@ -690,6 +694,8 @@ encoder, the MTP head, the tokenizer, and the chat template.
 | Model | Repository | File | Size |
 |---|---|---|---:|
 | Qwen3.8-27B | [tensorninja2/Qwen3.8-27B-NInfer](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer) | `qwen3_8_27b.ninfer` | 16.96 GiB |
+| Qwen3.8-27B with the DFlash 2 drafter | [tensorninja2/Qwen3.8-27B-NInfer](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer) | `qwen3_8_27b.dflash2.ninfer` | 18.09 GiB |
+| Inkling 2 Mini | [tensorninja2/Inkling-2-Mini-NInfer](https://huggingface.co/tensorninja2/Inkling-2-Mini-NInfer) | `inkling2_mini.ninfer` | 18.80 GiB |
 
 Download it into `models/`, where every command in this README expects it, and check its SHA-256:
 
@@ -704,10 +710,28 @@ printf '%s  %s\n' \
 downloads the same file with `curl` and resumes an interrupted download when you run it again. You
 do not need this step for Docker, because the container downloads the file on first start.
 
-The file is the artifact that the upstream NInfer project converted, byte for byte. Cached
-continuation state records the SHA-256 of the complete file, so state computed with one artifact
-is never restored into another. The [model card](model-cards/Qwen3.8-27B-NInfer/README.md) lists
-the file's contents and conversion provenance.
+NInfer-4090 converted the file from the BF16 checkpoint with importance-weighted quantization
+(recipe `qwen3_8_27b-v2`). Cached continuation state records the SHA-256 of the complete file, so
+state computed with one artifact is never restored into another. The
+[model card](model-cards/Qwen3.8-27B-NInfer/README.md) lists the file's contents and conversion
+provenance.
+
+`qwen3_8_27b.dflash2.ninfer` is the same model with the z-lab DFlash 2 drafter appended. It runs
+everything the first file runs, and also the opt-in `--spec dflash`. MTP3 stays the recommended
+mode. DFlash 2 with 7 draft tokens decodes about 20% faster for one request, and with 4 draft
+tokens it matches MTP3 for several. It is text only:
+
+```bash
+hf download tensorninja2/Qwen3.8-27B-NInfer qwen3_8_27b.dflash2.ninfer --local-dir models
+printf '%s  %s\n' \
+  9566df55efa072e1087fff1776fd1763eca2dd21fe62d5f08d39f57ea84df759 \
+  models/qwen3_8_27b.dflash2.ninfer | sha256sum --check
+./build-sm89/apps/ninfer-serve models/qwen3_8_27b.dflash2.ninfer \
+  --max-context 262144 --kv-capacity 262144 --kv-dtype rk4v4 \
+  --spec dflash --draft-tokens 7 --lm-head-draft
+```
+
+[DFlash 2 vs MTP3](docs/performance.md#dflash-2-vs-mtp3) has the measurements.
 
 ### Docker
 
@@ -749,7 +773,8 @@ docker run --rm --volume ninfer-assets:/var/lib/ninfer \
 ```
 
 The default profile is the full 262,144-token context on 4-bit KV, MTP with three draft tokens,
-four lanes, a three-tier continuation cache, and both adapters with two device slots. The API is
+four lanes, a three-tier continuation cache, and the three adapters with two device slots, with
+`qwen3.8-27b-decision-2` as the System One default. The API is
 at `http://127.0.0.1:8080/v1` and the [dashboard](docs/dashboard.md) at `http://127.0.0.1:8080/`.
 [`docker/entrypoint.sh`](docker/entrypoint.sh) holds the default command:
 
@@ -769,6 +794,7 @@ ninfer-serve /var/lib/ninfer/models/qwen3_8_27b.ninfer \
   --continuation-cache-l3-mib 49152 \
   --continuation-cache-filesystem-reserve-mib 4096 \
   --lora-dir /var/lib/ninfer/lora --lora-slots 2 \
+  --systemone-default qwen3.8-27b-decision-2 \
   --web-dir /opt/ninfer/web
 ```
 
@@ -906,9 +932,18 @@ has no MTP, and its KV is qualified on `bf16` and `rk4v4`. Its numbers are under
 [Inkling 2 Mini speed](#inkling-2-mini-speed), and [Which model?](#which-model) compares it with
 Qwen3.8-27B.
 
-The default build and the Docker image include it, but no artifact is published. Convert the
-checkpoint once. The converter copies the native weights unchanged and needs Python with `torch`
-and `safetensors`:
+The default build and the Docker image include it. Download the 18.80 GiB artifact from
+[tensorninja2/Inkling-2-Mini-NInfer](https://huggingface.co/tensorninja2/Inkling-2-Mini-NInfer) and check its SHA-256:
+
+```bash
+hf download tensorninja2/Inkling-2-Mini-NInfer inkling2_mini.ninfer --local-dir models
+printf '%s  %s\n' \
+  32c785c7d7f91a4445103d8ca5612ca124b859df9378c20494e9c1696ed3c92a \
+  models/inkling2_mini.ninfer | sha256sum --check
+```
+
+To build the same file yourself, convert the checkpoint. The converter copies the native weights
+unchanged and needs Python with `torch` and `safetensors`:
 
 ```bash
 hf download thinkingmachines/Inkling-2-Mini \
@@ -917,8 +952,7 @@ python3 -m tools.convert.inkling2_mini.convert --model models/Inkling-2-Mini \
   --out models/inkling2_mini.ninfer
 ```
 
-The artifact is about 18.8 GiB. With the [native build](#native-build), run the CLI or the
-server. The server advertises the model as `inkling-2-mini`:
+With the [native build](#native-build), run the CLI or the server. The server advertises the model as `inkling-2-mini`:
 
 ```bash
 ./build-sm89/apps/ninfer models/inkling2_mini.ninfer --vision on \
@@ -930,7 +964,7 @@ server. The server advertises the model as `inkling-2-mini`:
 ```
 
 The Docker image downloads only the Qwen3.8-27B files. To serve Inkling 2 Mini from it, mount the
-artifact and give `ninfer-serve` as the command, which replaces the Qwen3.8-27B default.
+downloaded artifact and give `ninfer-serve` as the command, which replaces the Qwen3.8-27B default.
 `NINFER_FETCH=0` skips the Qwen3.8-27B download:
 
 ```bash
@@ -954,25 +988,35 @@ mathematics, the runtime, and how the port was checked against an FP32 reference
 Inkling 2 Mini serves LoRA adapters and System One decisions the way Qwen3.8-27B does, from its
 own adapter directory. A pool rejects adapters converted for another model, so keep the two apart:
 
+| Adapter | What it does | File |
+|---|---|---|
+| [`inkling-2-mini-caveman-1`](https://huggingface.co/tensorninja2/inkling-2-mini-caveman-1) | Chat style adapter. The model answers in terse caveman speech with a pirate accent. Rank 16 on the seven attention projections. | `caveman-1.lora.ninfer`, 21 MB |
+| [`inkling-2-mini-decision-2`](https://huggingface.co/tensorninja2/inkling-2-mini-decision-2) | Current decision adapter. Rank-16 LoRA on the seven attention projections plus a pointer head, temperature 1.701. | `inkling-2-mini-decision-2.lora.ninfer`, 24 MB |
+| [`inkling-2-mini-decision-1`](https://huggingface.co/tensorninja2/inkling-2-mini-decision-1) | Previous decision adapter. Same sites and head, temperature 1.289. | `inkling-2-mini-decision-1.lora.ninfer`, 24 MB |
+
+```bash
+hf download tensorninja2/inkling-2-mini-caveman-1 caveman-1.lora.ninfer \
+  --local-dir lora/inkling-2-mini
+hf download tensorninja2/inkling-2-mini-decision-2 inkling-2-mini-decision-2.lora.ninfer \
+  --local-dir lora/inkling-2-mini
+./build-sm89/apps/ninfer-serve models/inkling2_mini.ninfer --kv-dtype bf16 \
+  --max-context 32768 --lora-dir lora/inkling-2-mini --lora-slots 2
+```
+
+`tools/convert/inkling2_mini/convert_lora.py` converts your own PEFT adapter:
+
 ```bash
 python3 -m tools.convert.inkling2_mini.convert_lora --adapter "$peft" \
   --out lora/inkling-2-mini/my-adapter.lora.ninfer
-./build-sm89/apps/ninfer-serve models/inkling2_mini.ninfer --kv-dtype bf16 \
-  --max-context 32768 --lora-dir lora/inkling-2-mini --lora-slots 2
 ```
 
 A generative adapter becomes the chat model `inkling-2-mini-<name>`. A decision adapter keeps its
 bare name on `/v1/decisions` and `/typesafe/v1/systemone`. With DSpark, the drafter proposes from
 the base weights and the target verifies with the adapter.
 
-`inkling-2-mini-decision-2` is the current Inkling decision adapter, a rank-16 LoRA on the seven
-attention projections plus a pointer head, 23.8 MB, at
-`lora/inkling-2-mini/inkling-2-mini-decision-2.lora.ninfer`. It is not on Hugging Face yet. Its
-accuracy against `qwen3.8-27b-decision-2` is under [Decision-2 adapters](#decision-2-adapters),
-and its looser per-question probabilities under
-[Decision fidelity](#decision-fidelity-depends-on-the-kv-mode). Its predecessor,
-`inkling-2-mini-decision-1`, has a [model card](model-cards/inkling-2-mini-decision-1/README.md)
-in this repository.
+`inkling-2-mini-decision-2` is the current Inkling decision adapter. Its accuracy against
+`qwen3.8-27b-decision-2` is under [Decision-2 adapters](#decision-2-adapters), and its looser
+per-question probabilities under [Decision fidelity](#decision-fidelity-depends-on-the-kv-mode).
 
 A rank-16 attention adapter costs 7% of decode and 8% of prefill. Expert sites raise the decode
 cost to 9.5% and make every slot 776 MiB instead of 20 MiB. A pool holding the decision adapter
@@ -1053,9 +1097,8 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
   accumulates differently. On Inkling 2 Mini the boundaries move BF16 roundings, router choices, and
   NVFP4 scales, and its 48 layer visits amplify them. A cold prefill is bit-reproducible across
   runs.
-- **Inkling 2 Mini has no video, no MTP, and no published artifact.** It drafts with DSpark, takes
-  images only, and runs from a locally converted artifact, which the Docker image does not
-  download. Its context stops at 262,144 tokens although the checkpoint advertises 1,048,576.
+- **Inkling 2 Mini has no video and no MTP.** It drafts with DSpark and takes images only. The
+  Docker image does not download its artifact, so you download it and mount it. Its context stops at 262,144 tokens although the checkpoint advertises 1,048,576.
 - **Inkling 2 Mini decision probabilities are looser.** Its 4-bit expert activations compound over
   48 layer visits, so one question's probability can move by up to about 0.5 between equivalent
   evaluations. [Decision fidelity](#decision-fidelity-depends-on-the-kv-mode)

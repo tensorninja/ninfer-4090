@@ -191,9 +191,11 @@ the optimized proposal head. On Qwen3.6-35B-A3B, DFlash accepts up to fifteen dr
 is the current measured recommendation rather than a semantic limit.
 
 On Qwen3.8-27B, MTP with three draft tokens is the recommended mode and DFlash is opt-in. DFlash
-needs an artifact that carries the z-lab DFlash 2 drafter, built by passing the drafter checkpoint
-to the converter with `--dflash` ([artifact contract](maintainer/qwen3.8-27b-artifact.md)). The
-drafter's block is eight, so it accepts one to seven draft tokens:
+needs an artifact that carries the z-lab DFlash 2 drafter. Download `qwen3_8_27b.dflash2.ninfer`
+from [tensorninja2/Qwen3.8-27B-NInfer](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer), or
+build it by passing the drafter checkpoint to the converter with `--dflash`
+([artifact contract](maintainer/qwen3.8-27b-artifact.md)). The drafter's block is eight, so it
+accepts one to seven draft tokens:
 
 ```bash
 ./build/apps/ninfer models/qwen3_8_27b.dflash2.ninfer \

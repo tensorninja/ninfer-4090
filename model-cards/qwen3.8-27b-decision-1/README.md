@@ -17,7 +17,7 @@ tags:
 
 # qwen3.8-27b-decision-1
 
-`qwen3.8-27b-decision-2` supersedes this adapter.
+[qwen3.8-27b-decision-2](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-2) supersedes this adapter.
 
 `qwen3.8-27b-decision-1` is a decision adapter for [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B): a
 LoRA adapter plus a pointer head. It reads a state and typed questions and returns a probability
@@ -46,12 +46,10 @@ It is not a PEFT, Transformers, or GGUF file.
 
 The adapter needs NInfer-4090 and the
 [Qwen3.8-27B NInfer artifact](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer). Download it into
-the directory that the server reads with `--lora-dir`. The Hub repository and file still use the
-old name. Rename the download before starting the server. Decisions are qualified on BF16 KV:
+the directory that the server reads with `--lora-dir`. Decisions are qualified on BF16 KV:
 
 ```bash
-hf download tensorninja2/decision-1 decision-1.lora.ninfer --local-dir lora
-mv lora/decision-1.lora.ninfer lora/qwen3.8-27b-decision-1.lora.ninfer
+hf download tensorninja2/qwen3.8-27b-decision-1 qwen3.8-27b-decision-1.lora.ninfer --local-dir lora
 ./build-sm89/apps/ninfer-serve models/qwen3_8_27b.ninfer --kv-dtype bf16 \
   --max-context 32768 --lora-dir lora --lora-slots 2
 ```
@@ -73,7 +71,8 @@ result = client.decisions.create(
 print(result.answers[0].probability)  # 0.939
 ```
 
-TypeSafe System One, where `jev-latest` resolves to the server's only decision adapter:
+TypeSafe System One, where `jev-latest` resolves to `--systemone-default` or to the server's only
+decision adapter:
 
 ```python
 from typesafe_sdk import Noul, TypeSafeClient
@@ -126,7 +125,7 @@ and 0.870 accuracy on the same splits. On the test split, `score` questions are 
 ## Training
 
 QLoRA and the pointer head on an NF4-quantized Qwen3.8-27B base, one epoch on the decision-v7
-training split, with temperature 1.414. Training ran in the training pipeline.
+training split, with temperature 1.414.
 `tools/convert/qwen3_8_27b/convert_lora.py --decision-head` converted the PEFT directory and head
 to `.ninfer`.
 

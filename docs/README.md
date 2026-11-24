@@ -27,9 +27,19 @@ semantics, including zero values.
 | Qwen3.8-27B | `nvfp4` | [Hugging Face](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) | [model card](../model-cards/Qwen3.8-27B-nvfp4-NInfer/README.md) |
 | Qwen3.8-27B | `groupwise-int` | [Hugging Face](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer) | [model card](../model-cards/Qwen3.8-27B-NInfer/README.md) |
 | Qwen3.6-35B-A3B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) | [model card](../model-cards/Qwen3.6-35B-A3B-NInfer/README.md) |
+| Inkling 2 Mini | `native` | [Hugging Face](https://huggingface.co/tensorninja2/Inkling-2-Mini-NInfer) | [model card](../model-cards/Inkling-2-Mini-NInfer/README.md) |
 
-Inkling 2 Mini (`native`) has no published artifact. Convert it from the checkpoint as the
-[project README](../README.md#inkling-2-mini) describes.
+The Qwen3.8-27B `groupwise-int` repository also holds `qwen3_8_27b.dflash2.ninfer`, the same
+artifact with the opt-in DFlash 2 drafter.
+
+| Adapter | Model | Download | Versioned model card source |
+|---|---|---|---|
+| `qwen3.8-27b-caveman-1` | Qwen3.8-27B | [Hugging Face](https://huggingface.co/tensorninja2/qwen3.8-27b-caveman-1) | [model card](../model-cards/qwen3.8-27b-caveman-1/README.md) |
+| `qwen3.8-27b-decision-2` | Qwen3.8-27B | [Hugging Face](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-2) | [model card](../model-cards/qwen3.8-27b-decision-2/README.md) |
+| `qwen3.8-27b-decision-1` | Qwen3.8-27B | [Hugging Face](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-1) | [model card](../model-cards/qwen3.8-27b-decision-1/README.md) |
+| `inkling-2-mini-caveman-1` | Inkling 2 Mini | [Hugging Face](https://huggingface.co/tensorninja2/inkling-2-mini-caveman-1) | [model card](../model-cards/inkling-2-mini-caveman-1/README.md) |
+| `inkling-2-mini-decision-2` | Inkling 2 Mini | [Hugging Face](https://huggingface.co/tensorninja2/inkling-2-mini-decision-2) | [model card](../model-cards/inkling-2-mini-decision-2/README.md) |
+| `inkling-2-mini-decision-1` | Inkling 2 Mini | [Hugging Face](https://huggingface.co/tensorninja2/inkling-2-mini-decision-1) | [model card](../model-cards/inkling-2-mini-decision-1/README.md) |
 
 ## Repository-local guides
 
@@ -57,10 +67,7 @@ Runtime and Op references:
 - [Inkling 2 Mini LoRA adapters and decisions](maintainer/inkling-2-mini-lora-adapters.md) is the
   matching authority for Inkling: adapter format, sites on the native experts, pool and slot
   costs, the decision row and readout, decision qualification, and `inkling-2-mini-decision-1`.
-- Adapter training, target profiles, corpora and training reports are maintained in the separate
-  the training pipeline. Its Qwen3.8-27B contract is `docs/targets/qwen3_8_27b.md`, its
-  Inkling 2 Mini contract is `docs/targets/inkling2_mini.md`, and its unconditional-persona
-  experiment is `docs/persona-adapter.md`.
+- Adapter training, target profiles, corpora and training reports are outside this repository.
 
 Artifact and model references:
 

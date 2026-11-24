@@ -31,8 +31,8 @@ In scope:
 
 Out of scope: adapter training, target profiles, corpora, training reports, adapters for
 `qwen3.6-35b-a3b`, adapter merging into base weights, rescanning the directory after startup, and
-target-module sets outside the registered contract. Training is owned by the separate
-the training pipeline. The pool is enumerated once at load; adding a file later requires a
+target-module sets outside the registered contract. Adapter training is outside this repository.
+The pool is enumerated once at load; adding a file later requires a
 restart.
 
 Pending migration: the adapter inventory belongs in `qwen3.8-27b-artifact.md`, the Op contract in
@@ -70,9 +70,9 @@ changes how the set is named, not what may enter it.
 
 ## 2. PEFT handoff findings
 
-Adapter training, the Qwen3.8-27B target profile and the pinned training environment are maintained
-in the training pipeline's documentation. NInfer's conversion and runtime paths consume the
-resulting standard PEFT adapter directory without importing or invoking that training stack.
+Adapter training, the Qwen3.8-27B target profile and the pinned training environment are outside
+this repository. NInfer's conversion and runtime paths consume the resulting standard PEFT adapter
+directory without importing or invoking that training stack.
 
 ### 2.1 HF module names and their NInfer destinations
 
@@ -117,8 +117,8 @@ kernel families times four codecs. That is a separate project.
 
 The vocabulary endpoints are a different case: `lm_head` is a policy exclusion rather than a
 structural one, and `embed_tokens` needs a new Op rather than a modified epilogue. Training-side
-module roles and experimental modules are owned by the `qwen3_8_27b` target profile in the separate
-the training pipeline; `convert_lora.py` remains authoritative at the handoff and rejects every
+module roles and experimental modules are owned by the training pipeline's Qwen3.8-27B target
+profile, outside this repository; `convert_lora.py` remains authoritative at the handoff and rejects every
 unsupported module by name.
 
 **Registered v1 target-module set:**
@@ -179,11 +179,11 @@ path should not be economized on in three quarters of the layers - not because a
 demonstrated. Do not cite these runs as evidence that a 7-site adapter is better; cite them as the
 reason not to expect a large difference at `r=16` on a short schedule.
 
-The register arm reused the `caveman_pirate` corpus and scorer from the separate
-training pipeline as a convenient paired probe. It is **not** the persona measurement: it omits the two
+The register arm reused the `caveman_pirate` corpus and scorer from the training pipeline as a
+convenient paired probe. It is **not** the persona measurement: it omits the two
 baselines, the per-stratum headline, the competence and JSON gates, and the strength sweep, and it
-runs at a rank and schedule that experiment specifies against. Its authority is
-the training pipeline's documentation; nothing here should be read as a result for it.
+runs at a rank and schedule that experiment specifies against. Nothing here should be read as a
+result for it.
 
 ### 3.3 REVISIT: decision adapters use only these six modules
 
@@ -202,7 +202,7 @@ before blaming the site set.
 
 **Evidence, 2026-09-29.** `qwen3.8-27b-decision-1` was trained at rank 16 on the six modules plus the
 head, for one epoch on the decision-v7 train split, with `T = 1.414`. It was served from the
-groupwise-int artifact with BF16 KV on an RTX 4090, and the training pipeline's System One probe scored the
+groupwise-int artifact with BF16 KV on an RTX 4090, and an engine-agnostic System One probe scored the
 clean knowable questions. The locked test partition was scored once, on the final build:
 
 | | Questions | Accuracy | Brier | NLL | ECE |
@@ -225,7 +225,7 @@ trainer's NF4 rows by max |Δp| 0.166 (mean 0.020, 5 argmax flips). The served e
 that reference by 0.029 (mean 0.0025, no flips). The KV codec does not move these metrics
 measurably ([serving fidelity](../serving.md#system-one-fidelity)).
 
-The current local adapter, [qwen3.8-27b-decision-2](../../model-cards/qwen3.8-27b-decision-2/README.md),
+The current adapter, [qwen3.8-27b-decision-2](../../model-cards/qwen3.8-27b-decision-2/README.md),
 continued training the same LoRA sites and pointer head for one epoch on 26,539 records. On
 2026-11-23, hard-v1 and devtools-v1 development accuracy rose by 11.4 percentage points over
 decision-1 on an RTX 4090 with BF16 KV. Decision-v7 locked-test accuracy reached 0.870. The
@@ -240,8 +240,7 @@ better-known 0.896 / 0.160 figures are the out-of-domain transfer-v4 locked test
 up; LoRA inside `gdn_input_proj` and its conv snapshot/record forms; larger slabs in every slot
 (gate/up alone is about 92 MB per slot at rank 16 and 369 MB at rank 64, GDN inputs about 33 MB per
 slot at rank 16); slower LoRA prefill/decode for chat adapters too; and updates to the converter and
-binder site tables and to the training pipeline's target profile. The same note lives in
-the training pipeline's documentation.
+binder site tables and to the training pipeline's target profile.
 
 ## 4. Adapter artifact contract
 
@@ -982,11 +981,9 @@ The reference-binding defect that once blocked layer 3 is fixed:
 
 NInfer contains no adapter-training driver, dataset mixer, reward probe, or corpus, and its
 conversion/runtime paths have no training dependency. The optional parity evaluator can load an
-external producer's NF4 model to compare behavior, but does not train it. The separate
-the training pipeline owns the training code, the
-Qwen3.8-27B target profile, dataset provenance, and `training_report.json`. Its training contract is
-the training pipeline's documentation; its persona experiment is maintained at
-the training pipeline's documentation.
+external producer's NF4 model to compare behavior, but does not train it. LoRA and GRPO training,
+data mixing, the Qwen3.8-27B target profile, dataset provenance, and `training_report.json` are
+outside this repository.
 
 The handoff consumed here is a standard PEFT adapter directory containing `adapter_config.json` and
 `adapter_model.safetensors`. `tools/convert/qwen3_8_27b/convert_lora.py` owns compatibility

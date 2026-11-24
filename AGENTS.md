@@ -139,7 +139,7 @@ Inkling 2 Mini and Qwen3.8-27B discover externally trained LoRA adapters at star
 Requests select an adapter by name. The pool is unbounded and costs no device memory of its own.
 `--lora-slots` fixes the number of device slabs. Each covers the union of the pool's sites at its
 highest rank; admission swaps the least recently used unpinned occupant when needed. Adapter training,
-target profiles, corpora and training reports belong to the separate training pipeline.
+target profiles, corpora and training reports live outside this repository.
 Merging into base weights, rescanning the directory after startup, and adapters for
 `qwen3.6-35b-a3b` are outside the current product.
 
@@ -167,7 +167,7 @@ computed only for uncached state images, not once per question. Inkling decision
 compares native A4/A8 probabilities against the Inkling FP32 reference on BF16 and `rk4v4` KV.
 Qwen text decisions are qualified to kev's per-question serving tolerance on BF16 KV; other codecs serve them with
 the measured deviation `docs/serving.md` publishes, and nothing enforces a codec. Decision
-training, its corpus and the engine-agnostic System One probe belong to the training pipeline; kev's
+training, its corpus and the engine-agnostic System One probe live outside this repository; kev's
 `/permute` and `/separate` endpoints and decisions on `qwen3.6-35b-a3b` are outside the product.
 
 KV storage is selected at startup from BF16, INT8, and the Hadamard-rotated codecs (`rk8v4`,

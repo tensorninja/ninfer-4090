@@ -1,0 +1,83 @@
+{
+  "schema": "ninfer.artifact-manifest",
+  "schema_version": 1,
+  "artifact": {
+    "filename": "qwen3_8_27b.dflash2.ninfer",
+    "bytes": 19421938176,
+    "sha256": "9566df55efa072e1087fff1776fd1763eca2dd21fe62d5f08d39f57ea84df759",
+    "container_version": 2,
+    "model_id": "qwen3.8-27b",
+    "weights_id": "groupwise-int",
+    "target_key": "qwen3_8_27b"
+  },
+  "source": {
+    "base": {
+      "repo_id": "Qwen/Qwen3.8-27B",
+      "download_source": "https://modelscope.cn/models/Qwen/Qwen3.8-27B",
+      "license": "Apache-2.0"
+    },
+    "drafter": {
+      "repo_id": "z-lab/Qwen3.8-27B-DFlash2",
+      "revision": "50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
+      "license": "Apache-2.0"
+    }
+  },
+  "conversion": {
+    "recipe_id": "qwen3_8_27b-v2",
+    "converter_repository": "https://github.com/tensorninja/ninfer-4090",
+    "converter_revision": "eede486eab2e70e75a9b0e8fdbe2802731958061",
+    "ranking_input": {
+      "path": "tools/freq_corpus/fixtures/ranking/ranking.train.counts.i64",
+      "sha256": "c692dc76388132c910547589b4fb4a0503fbd6ad50aaac6a509bbcb192a8afa5"
+    },
+    "calibration": {
+      "importance": {
+        "sha256": "d67fef13aba1879c3acc576bc22c8a2ba39b82cfe419e17550b58f46834b2c3e",
+        "weighted_objects": 322
+      },
+      "corpus": {
+        "sha256": "8d3eed573cd102c1a243644acc0253e12588bae1f792a052a5d9b2de60535b23"
+      },
+      "calibration_tokens": 524288,
+      "domains": [
+        "agentic",
+        "chat",
+        "code",
+        "reasoning"
+      ]
+    }
+  },
+  "runtime": {
+    "repository": "https://github.com/tensorninja/ninfer-4090",
+    "minimum_revision": "eede486eab2e70e75a9b0e8fdbe2802731958061",
+    "cuda_architecture": "sm_89"
+  },
+  "inventory": {
+    "objects": 1190,
+    "tensors": 1184,
+    "resources": 6,
+    "formats": {
+      "BF16": 617,
+      "FP32": 96,
+      "I32": 1,
+      "Q4G64_F16S": 214,
+      "Q5G64_F16S": 246,
+      "Q6G64_F16S": 1,
+      "W8G32_F16S": 9
+    },
+    "layouts": {
+      "contiguous-le-v1": 714,
+      "row-split-k128-v1": 470
+    },
+    "encodings": {
+      "raw-bytes-v1": 6
+    },
+    "bytes": {
+      "tensor": 19408898464,
+      "resource": 12837177,
+      "object": 19421735641,
+      "payload_span": 19421749760,
+      "alignment": 14119
+    }
+  }
+}

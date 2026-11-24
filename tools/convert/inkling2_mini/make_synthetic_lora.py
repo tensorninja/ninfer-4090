@@ -20,7 +20,7 @@ generator seeded by `(seed, layer, site, side)`, so a site's factors do not depe
 other sites or layers are written. `--zero-b` writes `B = 0`, an adapter that must reproduce
 the base model exactly.
 
-`--decision-head` also writes `decision_head.safetensors` in the training-pipeline hand-off format
+`--decision-head` also writes `decision_head.safetensors` in the pointer-head hand-off format
 (`systemone-pointer-head` v1: FP32 `query.weight [256, 2304]`, `query.bias`, `key.weight`,
 `key.bias`, and string metadata), with `W ~ N(0, head_std^2)` and zero biases. The defaults
 `head_std = 0.9 / sqrt(hidden)` and `temperature = 1.4` give pointer logits `z` resembling a
