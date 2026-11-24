@@ -104,4 +104,17 @@ void dynamic_short_conv_snapshot(std::span<const ShortConvSnapshotStream> stream
                                  const Tensor& valid_columns, const Tensor& initial_state_slots,
                                  const Tensor& snapshot_base_slots, cudaStream_t stream);
 
+// Segmented forms (System One decision branches). x, out (and residual, addend, taps) are [C,N]
+// pass columns; `segments` is a device I32 [2,S] of (c_s,T_s) pairs tiling [0,N) in order, a
+// caller promise the host does not read. `states` is one committed BF16 [C,3] window, read-only:
+// every segment starts from it (u[c,-3..-1] = states), so no column reads another segment and an
+// output is bit-identical to the sequence form over its segment alone. No state is written.
+// Streams follow the snapshot rules (1 to kShortConvSnapshotMaxStreams, shared C and N, all static
+// or all dynamic, all or none with an addend); out overlaps no input, window or other stream.
+void short_conv_segmented(std::span<const ShortConvSnapshotStream> streams, const Tensor& segments,
+                          cudaStream_t stream);
+
+void dynamic_short_conv_segmented(std::span<const ShortConvSnapshotStream> streams,
+                                  const Tensor& segments, cudaStream_t stream);
+
 } // namespace ninfer::ops

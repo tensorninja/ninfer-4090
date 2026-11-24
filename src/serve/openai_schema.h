@@ -98,6 +98,11 @@ struct OpenAIModel {
     std::uint32_t max_state_tokens = 0;
 };
 
+// A decision adapter's model object. The lane context bounds both the target's declared
+// state-plus-branch row (`context_window`) and its state (`max_state_tokens`).
+OpenAIModel decision_model(std::string id, const DecisionLimits& limits, std::uint32_t max_context,
+                           bool vision);
+
 std::string make_models_list(std::span<const OpenAIModel> models, std::int64_t created);
 std::string make_model_object(const OpenAIModel& model, std::int64_t created);
 

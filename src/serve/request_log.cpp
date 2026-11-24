@@ -87,10 +87,15 @@ nlohmann::json adapter_inventory_json(const ninfer::LoadSummary& load,
             {"file_bytes", load.lora_file_bytes}, {"pool", std::move(pool)}};
 }
 
-nlohmann::json systemone_json(const ninfer::LoadSummary& load, const std::string& binding) {
+nlohmann::json systemone_json(const ninfer::LoadSummary& load, const std::string& binding,
+                              ninfer::KvCacheStorage kv_cache) {
     return {{"supported", load.decisions_supported},
             {"alias", std::string(product::systemone::kDefaultModel)},
-            {"binding", binding}};
+            {"binding", binding},
+            {"target", load.target},
+            {"kv_cache", kv_cache_name(kv_cache)},
+            {"max_state_tokens", load.decision_limits.max_state_tokens},
+            {"max_row_tokens", load.decision_limits.max_row_tokens}};
 }
 
 namespace {
@@ -314,7 +319,7 @@ Json decision_request_json(const DecisionLogContext& context) {
                 {"images", summary.images},
                 {"vision_tokens", summary.vision_tokens},
                 {"state_tokens", summary.state_tokens},
-                {"state_truncated", summary.state_truncated},
+                {"state_truncated", summary.state_truncated()},
                 {"branch_tokens", summary.branch_tokens},
                 {"longest_branch", summary.longest_branch},
                 {"input_tokens", summary.input_tokens()}};
@@ -571,7 +576,7 @@ std::string format_decision_start(const DecisionLogContext& context) {
         << context.protocol << " model=" << context.model << " adapter=" << context.adapter
         << " questions=" << summary.questions << " options=" << summary.options
         << " images=" << summary.images << " vision_tokens=" << summary.vision_tokens
-        << " state=" << summary.state_tokens << (summary.state_truncated ? " (truncated)" : "")
+        << " state=" << summary.state_tokens << (summary.state_truncated() ? " (truncated)" : "")
         << " branches=" << summary.branch_tokens << " longest_branch=" << summary.longest_branch
         << " reuse=" << (context.allow_prefix_reuse ? "on" : "off") << " \xE2\x86\x92 submitted";
     return out.str();
@@ -730,7 +735,7 @@ std::string format_server_start_json(
     // The discovered adapter pool, so a replayed log can name and classify every selectable
     // adapter even when no request used one, and the System One surface it serves.
     record["adapters"]  = adapter_inventory_json(load, public_model_id);
-    record["systemone"] = systemone_json(load, systemone_binding);
+    record["systemone"] = systemone_json(load, systemone_binding, options.kv_cache);
     record["engine"]   = Json{
           {"device", options.device},
           {"max_context", options.max_context},

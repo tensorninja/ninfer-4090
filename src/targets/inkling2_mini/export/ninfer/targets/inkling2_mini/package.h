@@ -93,9 +93,10 @@ private:
 struct Package {
     static constexpr std::string_view model_id   = "inkling-2-mini";
     static constexpr std::string_view target_key = "inkling2_mini";
-    static constexpr bool supports_decisions     = false;
-    static constexpr bool supports_lora          = false;
-    static constexpr DecisionLimits decision_limits{};
+    // Mirrors the Variant's `supports_decisions`, which the family runtime reads.
+    static constexpr bool supports_decisions        = true;
+    static constexpr bool supports_lora             = true;
+    static constexpr DecisionLimits decision_limits = runtime::decision::kLimits;
 
     using WeightsProfile = detail::WeightsProfile;
     using LoadPlan       = detail::LoadPlan;
@@ -120,12 +121,15 @@ struct Package {
     [[nodiscard]] static std::unique_ptr<LoadedModel>
     construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&& materialized);
     [[nodiscard]] static detail::LoadInventory inventory(const LoadedModel& model);
+    [[nodiscard]] static runtime::lora::Discovery discover_lora(const EngineOptions& options);
+    [[nodiscard]] static LoraAttachment
+    attach_lora(LoadedModel& model, runtime::lora::Discovery discovery, DeviceContext& device);
     // Inkling2 has no prefix checkpoint policy: its prompt boundaries are template blocks.
     [[nodiscard]] static Frontend make_frontend(const LoadedModel& model,
                                                 PrefixCheckpointPolicy prefix_checkpoint_policy);
-    [[nodiscard]] static SequencePlanner make_sequence_planner(DeviceContext& device,
-                                                               const EngineOptions& options,
-                                                               WeightsProfile weights_profile);
+    [[nodiscard]] static SequencePlanner
+    make_sequence_planner(DeviceContext& device, const EngineOptions& options,
+                          WeightsProfile weights_profile, runtime::lora::StartupSlots lora = {});
     [[nodiscard]] static std::unique_ptr<Program>
     create_program(const LoadedModel& model, SequencePlan&& plan, DeviceContext& device,
                    std::string_view model_id, std::string_view weights_id,

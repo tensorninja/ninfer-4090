@@ -4,7 +4,6 @@
 #include <ninfer/targets/qwen3_8/prepared_prompt.h>
 
 #include "targets/qwen3_8/impl/frontend/chat_template.h"
-#include "targets/qwen3_8/impl/frontend/decision_template.h"
 #include "targets/qwen3_8/impl/frontend/processor.h"
 #include "targets/qwen3_8/impl/frontend/test_access.h"
 #include "targets/qwen3_8/impl/frontend/tokenizer.h"
@@ -701,7 +700,9 @@ public:
         // Every registered family tokenizer carries the decision delimiters; a component test
         // tokenizer may not, and then only decisions are unavailable.
         try {
-            decision_delimiters = fi::resolve_decision_delimiters(*tokenizer);
+            decision_delimiters = runtime::decision::resolve_delimiters(
+                kDecisionDelimiterNames,
+                [&](std::string_view name) { return tokenizer->token_id(name); });
         } catch (const std::out_of_range&) {
             if (registered_checkpoint) { throw; }
         }
@@ -711,7 +712,7 @@ public:
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     fi::ProcessorOptions processor;
     StopPolicy defaults;
-    std::optional<DecisionDelimiters> decision_delimiters;
+    std::optional<runtime::decision::Delimiters> decision_delimiters;
     bool vision_enabled                             = true;
     PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool;
 };
@@ -1050,18 +1051,21 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     }
     fi::ProcessorOptions options = impl_->processor;
     options.max_media_items      = 128;
-    options.max_prompt_tokens    = kDecisionMaxStateTokens;
+    options.max_prompt_tokens    = runtime::decision::kMaxStateTokens;
     fi::ProcessedDecisionState processed;
     try {
         processed = fi::process_decision_state(*impl_->tokenizer, impl_->decision_delimiters->state,
                                                input, options);
     } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
     DecisionPrompt prompt;
-    prompt.summary.state_truncated = processed.truncated;
+    prompt.summary.discarded_state_tokens = processed.discarded_state_tokens;
     prompt.summary.images          = static_cast<std::uint32_t>(processed.input.stats.media_items);
     prompt.summary.vision_tokens = static_cast<std::uint32_t>(processed.input.stats.vision_tokens);
     prompt.state                 = convert_processed(std::move(processed.input));
-    fi::layout_decision_branches(*impl_->tokenizer, *impl_->decision_delimiters, input, prompt);
+    const fi::Tokenizer& tokenizer = *impl_->tokenizer;
+    runtime::decision::layout_decision_branches(
+        [&](std::string_view text) { return tokenizer.encode(text); }, *impl_->decision_delimiters,
+        input, prompt.state.token_ids.size(), prompt);
     prompt.prepare_seconds = std::chrono::duration<double>(Clock::now() - start).count();
     prompt.state.prepare.seconds = prompt.prepare_seconds;
     return prompt;

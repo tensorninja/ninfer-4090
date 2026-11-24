@@ -145,7 +145,8 @@ std::string usage_text(const char* argv0) {
            "printed on its own stdout line, an error as {\"detail\": ...}.\n"
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
            "media sources may be local paths, HTTP(S) URLs, or base64 data URIs.\n"
-           "--vision enables image/video input and loads the fixed Vision GPU allocations.\n"
+           "--vision enables image input (and video on Qwen) and loads the fixed Vision GPU "
+           "allocations.\n"
            "--vision-max-tokens sets the Vision scratchpad token capacity (default 8192).\n"
            "--kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +

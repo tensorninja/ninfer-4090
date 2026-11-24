@@ -30,4 +30,8 @@ void short_conv_snapshot_launch(std::span<const ShortConvSnapshotStream> streams
                                 const Tensor& initial_slots, const Tensor& base_slots, bool dynamic,
                                 cudaStream_t stream);
 
+void short_conv_segmented_launch(std::span<const ShortConvSnapshotStream> streams,
+                                 std::int32_t head_dim, const Tensor& segments, bool dynamic,
+                                 cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

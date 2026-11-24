@@ -180,6 +180,7 @@ std::string serve_usage_text(const char* argv0) {
            "N] "
            "[--default-max-tokens N] "
            "[--lora-dir DIR] [--lora-slots N] [--lora-rank N] [--systemone-default NAME] "
+           "[--systemone-truncate-states] "
            "[--vision] [--vision-max-tokens N] [--no-cuda-graph] [--no-prefix-reuse] "
            "[--prefix-checkpoint-policy stable-turn|rolling-tool] "
            "[--continuation-cache off|l1|l1-l2|l1-l2-l3] "
@@ -228,10 +229,15 @@ std::string serve_usage_text(const char* argv0) {
            "       --lora-dir discovers every .ninfer adapter in DIR; each is served as model\n"
            "         id <model>-<name>, where name strips .ninfer and a trailing .lora from the\n"
            "         filename. --lora-slots sets how many stay device-resident\n"
-           "         (default 2); the engine swaps the rest in on demand. A decision adapter is\n"
-           "         named by its filename on POST /v1/decisions (OpenAI, text only) and\n"
-           "         POST /typesafe/v1/systemone (TypeSafe). Models are listed at\n"
-           "         GET /v1/models and GET /typesafe/v1/models in each protocol's format\n"
+           "         (default 2); the engine swaps the rest in on demand. Every .ninfer file\n"
+           "         in DIR must be an adapter converted for the loaded model, or startup\n"
+           "         fails.\n"
+           "         A decision adapter is named by its filename on POST /v1/decisions\n"
+           "         (OpenAI; images need --vision) and POST /typesafe/v1/systemone\n"
+           "         (TypeSafe, text only). Models are listed at GET /v1/models and\n"
+           "         GET /typesafe/v1/models in each protocol's format\n"
+           "       --systemone-truncate-states reads only the first 65,536 state tokens on "
+           "TypeSafe requests\n"
            "       --systemone-default binds the System One SDK default model jev-latest to a\n"
            "         decision adapter; without it jev-latest answers with the only one\n"
            "       --kv-capacity auto leaves " +
@@ -260,6 +266,9 @@ std::string serve_usage_text(const char* argv0) {
 
 ServeOptions parse_serve_options(int argc, char** argv) {
     ServeOptions options;
+    if (const char* value = std::getenv("KEV_TRUNCATE_STATES")) {
+        options.systemone_truncate_states = std::string_view(value) == "1";
+    }
     options.startup_argv.reserve(static_cast<std::size_t>(argc));
     bool redact_next = false;
     for (int i = 0; i < argc; ++i) {
@@ -400,6 +409,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             if (options.lora.directory.empty()) {
                 throw std::invalid_argument("--lora-dir must name a directory");
             }
+        } else if (arg == "--systemone-truncate-states") {
+            options.systemone_truncate_states = true;
         } else if (arg == "--systemone-default") {
             options.systemone_default = require_value("--systemone-default");
             if (options.systemone_default.empty()) {

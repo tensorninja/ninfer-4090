@@ -29,9 +29,23 @@ export function App() {
   // The slices the playground joins its runs against. Each keeps its identity until a record of
   // its kind arrives, so the 1 Hz telemetry poll does not re-render the editor.
   const { connection, source, decisions, activeDecisions, decisionErrors } = state
+  // The telemetry poll replaces the surface object every second, so the target is rebuilt only
+  // when one of its fields changes.
+  const { target, kv_cache, max_state_tokens } = surface ?? {}
+  const decisionTarget = useMemo(
+    () => ({ target, kv_cache, max_state_tokens }),
+    [target, kv_cache, max_state_tokens],
+  )
   const engineView = useMemo<EngineView>(
-    () => ({ connection, source, decisions, activeDecisions, decisionErrors }),
-    [connection, source, decisions, activeDecisions, decisionErrors],
+    () => ({
+      connection,
+      source,
+      decisions,
+      activeDecisions,
+      decisionErrors,
+      target: decisionTarget,
+    }),
+    [connection, source, decisions, activeDecisions, decisionErrors, decisionTarget],
   )
 
   return (

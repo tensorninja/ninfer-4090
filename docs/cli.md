@@ -2,7 +2,7 @@
 
 `build/apps/ninfer` runs one request against one registered `.ninfer` artifact. Build NInfer and
 download an artifact using the [project README](../README.md) before following this guide.
-The default build contains Qwen3.8-27B. Commands using Qwen3.6-35B-A3B require configuring with
+The default build contains Qwen3.8-27B and Inkling 2 Mini. Commands using Qwen3.6-35B-A3B require configuring with
 `-DNINFER_BUILD_QWEN3_6_35B_A3B=ON`.
 
 ## Text input
@@ -42,7 +42,7 @@ GPU residency is frozen when the Engine starts:
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - Vision is disabled by default, omitting its weights, Vision scratch phase, and frozen
   request-transient allocation;
-- `--vision` loads those allocations and enables image/video input.
+- `--vision` loads those allocations and enables image input, and video on Qwen.
 
 The complete `.ninfer` inventory is still validated. These choices are not lazy loading: a
 text-only Engine rejects media and cannot enable Vision later. DFlash and Vision are mutually
@@ -127,6 +127,27 @@ every state from zero without restoring or retaining one. For parity tooling,
 probabilities and the engine's accounting, and `--systemone-dump-prepared FILE` writes each
 decision's token layout.
 
+The CLI rejects a rendered state over 65,536 tokens, including its delimiter. To serve TypeSafe
+requests that may truncate, start `ninfer-serve` with `--systemone-truncate-states`. See
+[System One decisions](serving.md#system-one-decisions) for the response fields.
+
+Inkling 2 Mini answers the same bodies with its own decision adapter:
+
+```bash
+./build/apps/ninfer models/inkling2_mini.ninfer \
+  --lora-dir lora/inkling-2-mini --systemone requests.jsonl --systemone-jsonl --max-context 16384
+```
+
+## LoRA adapters
+
+`--lora-dir DIR` loads an adapter pool on Qwen3.8-27B and Inkling 2 Mini, and `--adapter NAME`
+generates with the pool's generative adapter `NAME` instead of the base weights.
+`--lora-slots N` sets the device slots, as on the [server](serving.md#server-options). With
+DSpark on Inkling, the drafter proposes from the base weights and the target verifies with the
+adapter. Only the target commits tokens, so speculation stays exact. Each target's adapter
+authority covers the files and sites: [Qwen](maintainer/qwen3.8-27b-lora-adapters.md) and
+[Inkling](maintainer/inkling-2-mini-lora-adapters.md).
+
 ## Speculative decoding
 
 Speculative decoding is disabled by default. Select MTP with one to five draft positions, or the
@@ -184,7 +205,7 @@ without DSpark.
 | `--spec mtp\|dflash\|dspark` | speculative backend | off |
 | `--draft-tokens N` | MTP `1..5`; DFlash `1..15`; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
-| `--vision` | enable image/video input and load Vision GPU allocations | off |
+| `--vision` | enable image input (and video on Qwen) and load Vision GPU allocations | off |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-repetition-guard` | let a generation that has locked into a repeating cycle run to its output limit | guard on |
 | `--repetition-guard-window N` | how far back a repeat may reach, which also bounds the detectable period | `512` |

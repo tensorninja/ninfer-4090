@@ -13,7 +13,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNINFER_BUILD_BENCHMARKS=ON
 cmake --build build --parallel --target ninfer_bench
 ```
 
-The default benchmark build contains the Qwen3.8-27B product benchmarks. Configure with
+The default benchmark build contains the Qwen3.8-27B and Inkling 2 Mini product benchmarks. Configure with
 `-DNINFER_BUILD_QWEN3_6_35B_A3B=ON` before building the 35B DFlash round benchmark. Disabled
 packages do not contribute target-specific benchmark executables.
 

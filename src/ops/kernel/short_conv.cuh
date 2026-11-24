@@ -9,6 +9,7 @@
 // same bits for the same token.
 
 #include "ops/common/memory.cuh"
+#include "ops/common/segment_table.cuh"
 
 #include <cuda_bf16.h>
 
@@ -47,6 +48,9 @@ struct ShortConvArgs {
     const std::int32_t* valid_columns; // nullable
     const std::int32_t* initial_slots;
     const std::int32_t* base_slots;
+    // Segmented forms: (c_s,T_s) pairs; stream states hold the read-only [C,3] window.
+    const std::int32_t* segments;
+    std::int32_t segment_count;
 };
 
 __device__ __forceinline__ float2 sconv_load2(const __nv_bfloat16* p) {
@@ -223,6 +227,45 @@ __global__ __launch_bounds__(kShortConvThreads) void short_conv_snapshot_kernel(
         __nv_bfloat16* snap = base + col * slot;
 #pragma unroll
         for (int j = 0; j < 3; ++j) { sconv_store2(snap + j * C + c, u[j].x, u[j].y); }
+    }
+}
+
+// Grid (channel-pair blocks, token runs, streams). A run crossing into the next segment restarts
+// the window from the committed state, so every output sees only its own segment.
+template <bool Dynamic, bool Epilogue>
+__global__ __launch_bounds__(kShortConvThreads) void short_conv_segmented_kernel(
+    const __grid_constant__ ShortConvArgs args) {
+    const int c = 2 * static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= args.C) { return; }
+    const ShortConvStreamArgs& a = args.stream[blockIdx.z];
+    const std::int32_t t0        = static_cast<std::int32_t>(blockIdx.y) * kShortConvRun;
+    const std::int32_t t1        = min(t0 + kShortConvRun, args.T);
+    const std::int64_t C         = args.C;
+    std::int32_t s               = segment_containing(args.segments, args.segment_count, t0);
+    std::int32_t begin           = __ldg(args.segments + 2 * s);
+    std::int32_t end             = begin + __ldg(args.segments + 2 * s + 1);
+
+    float2 u[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const std::int32_t src = t0 - 3 + j;
+        u[j]                   = src >= begin ? sconv_load2(a.x + src * a.x_stride + c)
+                                              : sconv_load2(a.states + (3 + src - begin) * C + c);
+    }
+    const SconvPairWeights w = sconv_weights<Dynamic>(a, C, c);
+    for (std::int32_t t = t0; t < t1; ++t) {
+        if (t == end) {
+            ++s;
+            end += __ldg(args.segments + 2 * s + 1);
+#pragma unroll
+            for (int j = 0; j < 3; ++j) { u[j] = sconv_load2(a.states + j * C + c); }
+        }
+        const float2 xv = sconv_load2(a.x + t * a.x_stride + c);
+        const float2 y  = sconv_output<Dynamic>(a, args.head_dim, w, c, t, u[0], u[1], u[2], xv);
+        sconv_write<Epilogue>(a, t * C + c, y);
+        u[0] = u[1];
+        u[1] = u[2];
+        u[2] = xv;
     }
 }
 

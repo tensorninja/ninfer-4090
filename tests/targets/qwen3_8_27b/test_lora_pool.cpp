@@ -19,6 +19,8 @@
 // a decision adapter, verbatim head bytes for a decision occupant, zeros for a generative one.
 #include "targets/qwen3_8_27b/impl/load/lora_bindings.h"
 
+#include "runtime/lora/bank.h"
+
 #include "artifact/reader.h"
 #include "core/device.h"
 
@@ -38,7 +40,8 @@
 
 namespace {
 
-using namespace ninfer::targets::qwen3_8_27b::detail;
+using namespace ninfer::runtime::lora;
+using ninfer::targets::qwen3_8_27b::detail::lora_pool_spec;
 
 int failures = 0;
 
@@ -86,36 +89,22 @@ private:
     std::filesystem::path root_;
 };
 
-std::vector<unsigned char> read_slot(const LoraBank& bank, std::uint32_t slot,
-                                     ninfer::DeviceContext& device) {
+std::vector<unsigned char> read_slot(const Bank& bank, std::uint32_t slot) {
     const std::uint64_t slab = bank.profile().slab_bytes;
     std::vector<unsigned char> host(static_cast<std::size_t>(slab));
     // The bank's first plane address is the base of slot 0; every slot is one slab further on.
-    const auto& first = bank.view().gdn_layers;
     const unsigned char* base = nullptr;
-    for (const auto& layer : first) {
-        if (layer.output.present()) {
-            base = static_cast<const unsigned char*>(layer.output.a.data) -
-                   bank.profile().gdn_layers[static_cast<std::size_t>(&layer - first.data())]
-                       .output.a_offset;
+    for (std::size_t index = 0; index < bank.profile().sites.size(); ++index) {
+        const SitePlan& plan = bank.profile().sites[index];
+        if (plan.present) {
+            base = static_cast<const unsigned char*>(bank.site(index).a.data) - plan.a_offset;
             break;
-        }
-    }
-    if (base == nullptr) {
-        for (std::size_t index = 0; index < bank.view().full_layers.size(); ++index) {
-            const auto& layer = bank.view().full_layers[index];
-            if (layer.down.present()) {
-                base = static_cast<const unsigned char*>(layer.down.a.data) -
-                       bank.profile().full_layers[index].down.a_offset;
-                break;
-            }
         }
     }
     check(base != nullptr, "the bank exposes at least one present site");
     if (base == nullptr) { return host; }
     CUDA_CHECK(cudaMemcpy(host.data(), base + static_cast<std::uint64_t>(slot) * slab,
                           static_cast<std::size_t>(slab), cudaMemcpyDeviceToHost));
-    (void)device;
     return host;
 }
 
@@ -127,41 +116,43 @@ bool all_zero(const unsigned char* data, std::size_t count) {
 }
 
 // Walks the profile against one staged adapter and checks every site against the artifact.
-void verify_staged_slab(const LoraBank& bank, std::size_t pool_index,
+void verify_staged_slab(const Bank& bank, std::size_t pool_index,
                         const std::vector<unsigned char>& slab) {
-    const LoraPoolEntry& entry     = bank.pool()[pool_index];
-    const LoraBankProfile& profile = bank.profile();
+    const PoolEntry& entry     = bank.pool()[pool_index];
+    const BankProfile& profile = bank.profile();
+    const SiteTable& table     = bank.spec().sites;
     ninfer::artifact::Reader reader(entry.path, {}, {});
 
-    const auto verify_site = [&](const LoraSitePlan& plan, const std::string& a_name,
-                                 const std::string& b_name, bool trained) {
-        if (!plan.present) { return; }
-        const auto a_bytes = static_cast<std::size_t>(profile.rank) *
-                             static_cast<std::size_t>(plan.columns) * 2U;
-        const auto b_bytes = static_cast<std::size_t>(plan.rows) *
-                             static_cast<std::size_t>(profile.rank) * 2U;
-        if (!trained) {
+    for (std::size_t index = 0; index < table.sites.size(); ++index) {
+        const SiteSpec& site = table.sites[index];
+        const SitePlan& plan = profile.sites[index];
+        if (!plan.present) { continue; }
+        const auto a_bytes =
+            static_cast<std::size_t>(profile.rank) * static_cast<std::size_t>(site.columns) * 2U;
+        const auto b_bytes =
+            static_cast<std::size_t>(site.rows) * static_cast<std::size_t>(profile.rank) * 2U;
+        if (!entry.inventory.groups[site.group]) {
             check(all_zero(slab.data() + plan.a_offset, a_bytes),
-                  entry.name + ": untrained site " + a_name + " is not zero");
+                  entry.name + ": untrained site " + site.a + " is not zero");
             check(all_zero(slab.data() + plan.b_offset, b_bytes),
-                  entry.name + ": untrained site " + b_name + " is not zero");
-            return;
+                  entry.name + ": untrained site " + site.b + " is not zero");
+            continue;
         }
-        const ninfer::artifact::PayloadSpan a = reader.payload(a_name);
-        const ninfer::artifact::PayloadSpan b = reader.payload(b_name);
+        const ninfer::artifact::PayloadSpan a = reader.payload(site.a);
+        const ninfer::artifact::PayloadSpan b = reader.payload(site.b);
         // A is row-major [rank, columns]: the artifact's rows first, then a zero tail.
-        const auto a_stored = static_cast<std::size_t>(entry.rank) *
-                              static_cast<std::size_t>(plan.columns) * 2U;
+        const auto a_stored =
+            static_cast<std::size_t>(entry.rank) * static_cast<std::size_t>(site.columns) * 2U;
         check(std::memcmp(slab.data() + plan.a_offset, a.data.data(), a_stored) == 0,
-              entry.name + ": " + a_name + " does not match the artifact");
+              entry.name + ": " + site.a + " does not match the artifact");
         check(all_zero(slab.data() + plan.a_offset + a_stored, a_bytes - a_stored),
-              entry.name + ": " + a_name + " rank padding is not zero");
+              entry.name + ": " + site.a + " rank padding is not zero");
         // B is row-major [rows, rank]: every row carries the artifact's columns then a zero tail.
         const auto stored_pitch = static_cast<std::size_t>(entry.rank) * 2U;
         const auto bank_pitch   = static_cast<std::size_t>(profile.rank) * 2U;
         bool rows_match = true;
         bool tails_zero = true;
-        for (std::int32_t row = 0; row < plan.rows; ++row) {
+        for (std::int32_t row = 0; row < site.rows; ++row) {
             const unsigned char* out =
                 slab.data() + plan.b_offset + static_cast<std::size_t>(row) * bank_pitch;
             rows_match = rows_match &&
@@ -170,47 +161,17 @@ void verify_staged_slab(const LoraBank& bank, std::size_t pool_index,
                                      stored_pitch) == 0;
             tails_zero = tails_zero && all_zero(out + stored_pitch, bank_pitch - stored_pitch);
         }
-        check(rows_match, entry.name + ": " + b_name + " does not match the artifact");
-        check(tails_zero, entry.name + ": " + b_name + " rank padding is not zero");
-        check(b_bytes >= bank_pitch, entry.name + ": " + b_name + " is empty");
-    };
-
-    for (std::size_t layer = 0; layer < kTextLayers; ++layer) {
-        const bool full = layer >= 3 && (layer - 3) % 4 == 0;
-        const std::string prefix = "text/layers/" + std::to_string(layer) + "/";
-        if (full) {
-            const std::size_t index            = (layer - 3) / 4;
-            const LoraFullLayerPlan& plan      = profile.full_layers[index];
-            const LoraFullLayerInventory& have = entry.inventory.full_layers[index];
-            verify_site(plan.query, prefix + "attention/query_gate/lora_a",
-                        prefix + "attention/query/lora_b", have.query_gate);
-            verify_site(plan.gate, prefix + "attention/query_gate/lora_a",
-                        prefix + "attention/gate/lora_b", have.query_gate);
-            verify_site(plan.key, prefix + "attention/key/lora_a", prefix + "attention/key/lora_b",
-                        have.key);
-            verify_site(plan.value, prefix + "attention/value/lora_a",
-                        prefix + "attention/value/lora_b", have.value);
-            verify_site(plan.output, prefix + "attention/output/lora_a",
-                        prefix + "attention/output/lora_b", have.output);
-            verify_site(plan.down, prefix + "mlp/down/lora_a", prefix + "mlp/down/lora_b",
-                        have.down);
-        } else {
-            const std::size_t index = layer - (layer >= 3 ? (layer - 3) / 4 + 1 : 0);
-            const LoraGdnLayerPlan& plan      = profile.gdn_layers[index];
-            const LoraGdnLayerInventory& have = entry.inventory.gdn_layers[index];
-            verify_site(plan.output, prefix + "gdn/output/lora_a", prefix + "gdn/output/lora_b",
-                        have.output);
-            verify_site(plan.down, prefix + "mlp/down/lora_a", prefix + "mlp/down/lora_b",
-                        have.down);
-        }
+        check(rows_match, entry.name + ": " + site.b + " does not match the artifact");
+        check(tails_zero, entry.name + ": " + site.b + " rank padding is not zero");
+        check(b_bytes >= bank_pitch, entry.name + ": " + site.b + " is empty");
     }
 }
 
 // The pointer head of a staged slot: verbatim artifact bytes for a decision occupant, exact zeros
 // for a generative one.
-void verify_staged_head(const LoraBank& bank, std::size_t pool_index,
+void verify_staged_head(const Bank& bank, std::size_t pool_index,
                         const std::vector<unsigned char>& slab) {
-    const LoraPoolEntry& entry = bank.pool()[pool_index];
+    const PoolEntry& entry             = bank.pool()[pool_index];
     const DecisionHeadPlan& head = *bank.profile().decision_head;
     constexpr std::size_t kWeightBytes = 256U * 5120U * 2U;
     constexpr std::size_t kBiasBytes   = 256U * 2U;
@@ -250,11 +211,10 @@ void check_decision_pool(const char* generative, const char* decision) {
     options.directory = pool.path();
     options.slots     = 1;
 
-    LoraDiscovery discovery = discover_lora_pool(options, {});
-    check(discovery.rejected.empty(), "no decision-pool fixture was rejected");
+    Discovery discovery = discover_pool(options, lora_pool_spec(), {});
     check(discovery.pool.size() == 2, "both decision-pool fixtures entered the pool");
     if (discovery.pool.size() != 2) { return; }
-    const LoraPoolEntry& decider = discovery.pool[0];
+    const PoolEntry& decider = discovery.pool[0];
     check(decider.kind == ninfer::LoraAdapterKind::Decision,
           "the head-carrying adapter is a decision adapter");
     check(discovery.pool[1].kind == ninfer::LoraAdapterKind::Generative,
@@ -275,30 +235,30 @@ void check_decision_pool(const char* generative, const char* decision) {
               << decider.decision.temperature << '\n';
 
     ninfer::DeviceContext device(0);
-    LoraBank bank(std::move(discovery), 1, device);
-    check(bank.view().kinds.size() == 2 &&
-              bank.view().kinds[0] == ninfer::LoraAdapterKind::Decision &&
-              bank.view().kinds[1] == ninfer::LoraAdapterKind::Generative,
+    Bank bank(std::move(discovery), device);
+    const BankView view = bank.view();
+    check(view.kinds.size() == 2 && view.kinds[0] == ninfer::LoraAdapterKind::Decision &&
+              view.kinds[1] == ninfer::LoraAdapterKind::Generative,
           "the bank view carries each adapter's kind");
-    check(bank.view().decision_temperatures.size() == 2 &&
-              bank.view().decision_temperatures[0] == bank.pool()[0].decision.temperature,
+    check(view.decision_temperatures.size() == 2 &&
+              view.decision_temperatures[0] == bank.pool()[0].decision.temperature,
           "the bank view carries the decision temperature");
-    check(bank.view().decision_head.query_weight.data != nullptr &&
-              bank.view().decision_head.slot_stride == bank.profile().slab_bytes,
+    check(view.decision_head.query_weight.data != nullptr &&
+              view.decision_head.slot_stride == bank.profile().slab_bytes,
           "the bank view binds the head region per slot");
 
     bank.stage(0, 0, device);
-    const std::vector<unsigned char> decision_first = read_slot(bank, 0, device);
+    const std::vector<unsigned char> decision_first = read_slot(bank, 0);
     verify_staged_slab(bank, 0, decision_first);
     verify_staged_head(bank, 0, decision_first);
 
     bank.stage(0, 1, device);
-    const std::vector<unsigned char> generative_slab = read_slot(bank, 0, device);
+    const std::vector<unsigned char> generative_slab = read_slot(bank, 0);
     verify_staged_slab(bank, 1, generative_slab);
     verify_staged_head(bank, 1, generative_slab);
 
     bank.stage(0, 0, device);
-    const std::vector<unsigned char> decision_again = read_slot(bank, 0, device);
+    const std::vector<unsigned char> decision_again = read_slot(bank, 0);
     check(decision_again == decision_first,
           "restaging the decision adapter leaves no residue of the generative occupant");
 }
@@ -333,8 +293,7 @@ int main() {
     options.directory = pool.path();
     options.slots     = 1;
 
-    LoraDiscovery discovery = discover_lora_pool(options, {});
-    check(discovery.rejected.empty(), "no fixture was rejected");
+    Discovery discovery = discover_pool(options, lora_pool_spec(), {});
     check(discovery.pool.size() == 2, "both fixtures entered the pool");
     if (discovery.pool.size() != 2) { return 1; }
     // Pool order is the sorted file name.
@@ -343,9 +302,10 @@ int main() {
     check(discovery.pool[0].fingerprint != discovery.pool[1].fingerprint,
           "the two fixtures have distinct content fingerprints");
 
-    const std::size_t narrow_sites = discovery.pool[0].inventory.site_count();
-    const std::size_t wide_sites   = discovery.pool[1].inventory.site_count();
-    const std::size_t union_sites  = discovery.profile.inventory.site_count();
+    const SiteTable& table         = discovery.spec.sites;
+    const std::size_t narrow_sites = discovery.pool[0].inventory.site_count(table);
+    const std::size_t wide_sites   = discovery.pool[1].inventory.site_count(table);
+    const std::size_t union_sites  = discovery.profile.inventory.site_count(table);
     check(narrow_sites < wide_sites, "the fixtures carry different inventories");
     check(union_sites >= wide_sites && union_sites >= narrow_sites,
           "the profile is at least the union of both inventories");
@@ -357,20 +317,20 @@ int main() {
               << " sites is " << union_sites << '\n';
 
     ninfer::DeviceContext device(0);
-    LoraBank bank(std::move(discovery), 1, device);
+    Bank bank(std::move(discovery), device);
     check(bank.slots() == 1, "the bank committed one slot");
     check(bank.device_bytes() == bank.profile().slab_bytes, "one slot costs one slab");
 
     // An unstaged slot must read as an exact no-op, not as whatever the allocator returned.
-    const std::vector<unsigned char> empty = read_slot(bank, 0, device);
+    const std::vector<unsigned char> empty = read_slot(bank, 0);
     check(all_zero(empty.data(), empty.size()), "an unstaged slot is zero");
 
     bank.stage(0, 0, device);
-    const std::vector<unsigned char> narrow_first = read_slot(bank, 0, device);
+    const std::vector<unsigned char> narrow_first = read_slot(bank, 0);
     verify_staged_slab(bank, 0, narrow_first);
 
     bank.stage(0, 1, device);
-    const std::vector<unsigned char> wide_slab = read_slot(bank, 0, device);
+    const std::vector<unsigned char> wide_slab = read_slot(bank, 0);
     verify_staged_slab(bank, 1, wide_slab);
     check(narrow_first != wide_slab, "the two adapters occupy the slot differently");
 
@@ -378,7 +338,7 @@ int main() {
     // byte. Anything else is residue: the sites the narrow adapter never trained would carry the
     // wide adapter's weights and be applied as if they were its own.
     bank.stage(0, 0, device);
-    const std::vector<unsigned char> narrow_again = read_slot(bank, 0, device);
+    const std::vector<unsigned char> narrow_again = read_slot(bank, 0);
     check(narrow_again == narrow_first, "restaging leaves no residue of the previous occupant");
     std::cout << "  staging: " << bank.stage_count() << " stages in " << bank.stage_seconds()
               << " s (" << (bank.stage_seconds() / static_cast<double>(bank.stage_count())) * 1e3

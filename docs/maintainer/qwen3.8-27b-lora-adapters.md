@@ -32,7 +32,7 @@ In scope:
 Out of scope: adapter training, target profiles, corpora, training reports, adapters for
 `qwen3.6-35b-a3b`, adapter merging into base weights, rescanning the directory after startup, and
 target-module sets outside the registered contract. Training is owned by the separate
-`llm-datasets` repository. The pool is enumerated once at load; adding a file later requires a
+the training pipeline. The pool is enumerated once at load; adding a file later requires a
 restart.
 
 Pending migration: the adapter inventory belongs in `qwen3.8-27b-artifact.md`, the Op contract in
@@ -71,7 +71,7 @@ changes how the set is named, not what may enter it.
 ## 2. PEFT handoff findings
 
 Adapter training, the Qwen3.8-27B target profile and the pinned training environment are maintained
-in `llm-datasets/docs/targets/qwen3_8_27b.md`. NInfer's conversion and runtime paths consume the
+in the training pipeline's documentation. NInfer's conversion and runtime paths consume the
 resulting standard PEFT adapter directory without importing or invoking that training stack.
 
 ### 2.1 HF module names and their NInfer destinations
@@ -118,7 +118,7 @@ kernel families times four codecs. That is a separate project.
 The vocabulary endpoints are a different case: `lm_head` is a policy exclusion rather than a
 structural one, and `embed_tokens` needs a new Op rather than a modified epilogue. Training-side
 module roles and experimental modules are owned by the `qwen3_8_27b` target profile in the separate
-`llm-datasets` repository; `convert_lora.py` remains authoritative at the handoff and rejects every
+the training pipeline; `convert_lora.py` remains authoritative at the handoff and rejects every
 unsupported module by name.
 
 **Registered v1 target-module set:**
@@ -179,11 +179,11 @@ path should not be economized on in three quarters of the layers - not because a
 demonstrated. Do not cite these runs as evidence that a 7-site adapter is better; cite them as the
 reason not to expect a large difference at `r=16` on a short schedule.
 
-The register arm reused the `caveman_pirate` corpus and scorer from the separate `llm-datasets`
-repository as a convenient paired probe. It is **not** the persona measurement: it omits the two
+The register arm reused the `caveman_pirate` corpus and scorer from the separate
+training pipeline as a convenient paired probe. It is **not** the persona measurement: it omits the two
 baselines, the per-stratum headline, the competence and JSON gates, and the strength sweep, and it
 runs at a rank and schedule that experiment specifies against. Its authority is
-`llm-datasets/docs/persona-adapter.md`; nothing here should be read as a result for it.
+the training pipeline's documentation; nothing here should be read as a result for it.
 
 ### 3.3 REVISIT: decision adapters use only these six modules
 
@@ -200,9 +200,9 @@ unchanged; rank remains the capacity lever.
 also comes from NF4 QLoRA training and quantized serving, so the two causes have to be separated
 before blaming the site set.
 
-**Evidence, 2026-09-29.** `decision-1` was trained at rank 16 on the six modules plus the
+**Evidence, 2026-09-29.** `qwen3.8-27b-decision-1` was trained at rank 16 on the six modules plus the
 head, for one epoch on the decision-v7 train split, with `T = 1.414`. It was served from the
-groupwise-int artifact with BF16 KV on an RTX 4090, and `llmdata.probes.systemone` scored the
+groupwise-int artifact with BF16 KV on an RTX 4090, and the training pipeline's System One probe scored the
 clean knowable questions. The locked test partition was scored once, on the final build:
 
 | | Questions | Accuracy | Brier | NLL | ECE |
@@ -225,6 +225,13 @@ trainer's NF4 rows by max |Δp| 0.166 (mean 0.020, 5 argmax flips). The served e
 that reference by 0.029 (mean 0.0025, no flips). The KV codec does not move these metrics
 measurably ([serving fidelity](../serving.md#system-one-fidelity)).
 
+The current local adapter, [qwen3.8-27b-decision-2](../../model-cards/qwen3.8-27b-decision-2/README.md),
+continued training the same LoRA sites and pointer head for one epoch on 26,539 records. On
+2026-11-23, hard-v1 and devtools-v1 development accuracy rose by 11.4 percentage points over
+decision-1 on an RTX 4090 with BF16 KV. Decision-v7 locked-test accuracy reached 0.870. The
+short-state Brier increase had an upper bound of 0.024 against a limit of 0.020. Both adapters
+answered 25.5% of unknowable records at 0.9 confidence or higher, above the 5% limit.
+
 **Evidence still to collect.** Optionally, a PyTorch-only control trained with all-linear targets on
 the same data and recipe and evaluated in the trainer. It would isolate the site effect. Kev-27B's
 better-known 0.896 / 0.160 figures are the out-of-domain transfer-v4 locked test, not decision-v7.
@@ -233,8 +240,8 @@ better-known 0.896 / 0.160 figures are the out-of-domain transfer-v4 locked test
 up; LoRA inside `gdn_input_proj` and its conv snapshot/record forms; larger slabs in every slot
 (gate/up alone is about 92 MB per slot at rank 16 and 369 MB at rank 64, GDN inputs about 33 MB per
 slot at rank 16); slower LoRA prefill/decode for chat adapters too; and updates to the converter and
-binder site tables and to the `llm-datasets` target profile. The same note lives in
-`llm-datasets/docs/targets/qwen3_8_27b.md`.
+binder site tables and to the training pipeline's target profile. The same note lives in
+the training pipeline's documentation.
 
 ## 4. Adapter artifact contract
 
@@ -394,63 +401,25 @@ and never reuses the previous adapter's cached states.
 
 ## 5. Op contract — `ops::lora_delta_add`
 
-New family `src/ops/lora/`, contract at `include/ninfer/ops/lora.h`.
+The [Op contract](../../include/ninfer/ops/lora.h) defines both overloads. A call updates one
+BF16 destination `[N_s,T]` per site, in place. A group has one to six sites and one bank rank
+(8, 16, 32 or 64). Each site reads either the shared BF16 input or its own `[K_s,T]` input.
+Sites may share an input or an A plane. The Op computes each site's projection separately.
 
-```cpp
-namespace ninfer::ops {
-
-struct LoraSite {                       // one (A,B) pair, banked over adapters
-    const void* a = nullptr;            // BF16 [rank, k], adapter-strided; nullptr => inactive
-    const void* b = nullptr;            // BF16 [n, rank],  adapter-strided
-    std::int32_t n = 0, k = 0;
-    std::size_t a_adapter_stride = 0;   // bytes between consecutive adapters
-    std::size_t b_adapter_stride = 0;
-};
-
-struct LoraGroup {                      // one launch; all sites share the same input x
-    std::int32_t rank = 0;              // padded bank rank, one of {8,16,32,64}
-    std::int32_t adapter_count = 0;
-    std::int32_t site_count = 0;        // 1 or 4
-    std::array<LoraSite, 4> sites{};
-};
-
-[[nodiscard]] std::size_t lora_delta_add_workspace_capacity_bytes(std::int32_t rank,
-                                                                  std::int32_t site_count,
-                                                                  std::int32_t min_tokens,
-                                                                  std::int32_t max_tokens);
-
-void lora_delta_add(const Tensor& x, const LoraGroup& group, const Tensor& adapter_index,
-                    std::span<Tensor* const> destinations,
-                    WorkspaceArena& workspace, cudaStream_t stream);
-
-} // namespace ninfer::ops
-```
-
-Semantics, for every site `s` and every token column `t`:
+For token `t`, the slot is `adapter_index[t / (T / selector_count)]`. The I32 selector count
+must divide `T`. One selector covers a prefill, `T` selectors route individual columns, and
+one selector per sequence covers consecutive columns in a verify tile. A negative selector
+leaves the destination unchanged. For all other selectors the Op computes:
 
 ```
-a = adapter_index[t]
-if a >= 0:  destination_s[:, t] += B_s[a] @ (A_s[a] @ x[:, t])
+destination_s[:, t] += B_s[slot] @ (A_s[slot] @ input_s[:, t])
 ```
 
-- `x` is contiguous BF16 `[K,T]`; every `destination_s` is contiguous BF16 `[N_s,T]` and is updated
-  **in place**. `a < 0` contributes nothing to that column.
-- `adapter_index` is I32 with `ne[0] == T` (per-column, decode/verify) or `ne[0] == 1` (uniform,
-  prefill).
-- Mixed adapter ranks are handled by **zero-padding `B` to the bank rank**; padded `A` rows then
-  contribute exactly nothing. One compile-time bank rank, no per-adapter rank table.
-- **`A16Only`.** BF16 operands, FP32 accumulation, BF16 store. INT8 activation profiles are not
-  admitted: `Verify` is the phase CUDA Graphs capture and it must stay bit-identical to the A16
-  catalog (`src/targets/qwen3_8_27b/impl/variant.cpp:65-80`).
-- Oracle per `op-development.md`: one independent naive FP32 evaluation of
-  `destination_in + B·(A·x)` from the represented BF16 inputs. Accumulator order, staging, and
-  kernel decomposition are private.
-- No persistent state. Workspace is caller-owned, graph-stable transient storage holding the
-  `[rank, T]` intermediate per site.
-
-The `attention/query` and `attention/gate` sites point at the **same** `A` object; the kernel
-computes four independent `A`-projections rather than deduplicating. At `r=16`, `K=5120`, `T=8`
-that redundancy is 655 K MACs — negligible against the `B` work, and it keeps the kernel uniform.
+A and B are row-major BF16 planes with separate byte strides between slots. A missing plane
+makes the site inactive. Lower-rank adapters have zero trailing rows in A and zero trailing
+columns in B. The shrink kernel writes FP32 products to caller-owned workspace. The expand
+kernel adds each correction to its destination and rounds to BF16. The test checks the full
+expression against an independent FP64 oracle on the represented inputs.
 
 ### 5.1 Precedent
 
@@ -474,42 +443,30 @@ Three existing mechanisms carry the whole design:
    bank lives in the persistent arena, which is one `cudaMalloc` with deterministic offsets
    (`src/core/arena.cu:189-214`).
 
-Swapping an adapter into a slot does not disturb any of this, and the reason is worth stating
-precisely. Capture freezes four things: the bank base pointer, the slab stride, the site geometry,
-and the rank — the last because it is a host-side template switch at
-`src/ops/launcher/lora_delta.cu:82-89`. A swap changes none of them; it overwrites the *bytes* at a
-fixed device address between rounds, which a captured graph cannot observe. The one thing that does
-vary per replay, `adapters[B]`, is a device-resident runtime value already re-uploaded every replay
-by mechanism 2 above.
-
-That is also why the pool is unbounded while the slots are not. The frozen quantities all scale with
-the *slot* count; nothing in the captured graph scales with how many adapters exist on disk.
+Capture fixes the bank address, slab stride, site geometry and rank. Staging an adapter between
+rounds changes the weights at that address. Replay reads those weights and the slot selectors
+uploaded for that round. Neither the graph nor the device slabs grow with the pool on disk.
 
 **Maximal batched decode is preserved.** Mixed-adapter batches execute in one round; there is no
 cohorting by adapter, so the §2.1 invariant in `concurrent-inference-architecture.md:60-63` is not
 weakened.
 
-**Zero cost when unused.** With no `--lora-dir`, `StartupFeatures::lora_slots == 0`, the LoRA leaves
-are not emitted, and the captured graph is topologically identical to today. Base-model throughput
-is provably unchanged.
-
-`startup_features()` reads the **requested** slot count, not the count the bank ended up with. A
-pool smaller than `--lora-slots` clamps the allocation, but the frozen feature set must depend only
-on `EngineOptions`, or the features computed before load would not match the features after it.
+Without `--lora-dir`, the graph contains no LoRA kernels. Otherwise, discovery sets the slot
+count to the smaller of `--lora-slots` and the pool size. The sequence planner uses the pool's
+highest rank for scratch and reserves decision keys and workspace only if it found a pointer head.
 
 ### 6.2 Family runtime — `src/targets/qwen3_8/`
 
 | File:line | Change |
 |---|---|
-| `export/ninfer/targets/qwen3_8/startup_features.h:7-26` | `+ std::uint32_t lora_slots = 0;` and `bool lora() const noexcept`; populate in `startup_features(options)` at `:28-35` |
 | `export/ninfer/targets/qwen3_8/round_state.h:31-38` | `+ std::array<std::int32_t, kMaximumConcurrency> adapters{};` in `OrdinaryDecodeIngress`; same in `MtpDecodeIngress` (`:46`) and `DFlashDecodeIngress` (`:72`) |
 | `impl/state/round_state.cpp:81-110` | `+ adapters = ingress_tensor(offsetof(OrdinaryDecodeIngress, adapters), DType::I32);` |
 | `impl/runtime/text_context.h:75-97` | `+ LoraSiteViews` on `FullLayerW`, `GdnLayerW`, `MlpW`; bind at `text_context_impl.h:262-318` |
-| `impl/runtime/text_context_impl.h:811`, `:850`, `:955`, `:964` | insert `Variant::lora_*` calls guarded by `features.lora()` |
-| `impl/runtime/layouts_impl.h` `attention_stage`/`gdn_stage`/`post_mixer_stage` | `+ scratch(layout, ...)` for the LoRA groups. The layout is frozen before any adapter artifact is read, so it is sized for `StartupFeatures::lora_sizing_rank`, which is `kMaximumLoraRank` whenever adapters are registered. The bank's executed rank lives on the model view. The difference is well under a MiB of transient scratch. The bank itself is not a `PersistentLayout` region: it is its own `DeviceArena` owned by `LoadedModelData`, committed before KV capacity is resolved so the authoritative resolver already excludes it |
+| `impl/runtime/text_context_impl.h` | Applies the selected adapter at the group's projection sites. |
+| `impl/runtime/layouts_impl.h` | Sizes scratch for attention, GDN and post-mixer groups. The loaded model owns the bank in a separate device arena. KV capacity uses free memory after bank allocation. |
 | `impl/runtime/workspace_recipe.h` | `+ lora_intermediate<Config>(alloc, rank, site_count, T)`, mirrored into `layouts_impl.h` `attention_stage` / `gdn_stage` / `post_mixer_stage` (`:258-308`) so `WorkspaceLayoutBuilder` sizes it |
-| `impl/runtime/program_impl.h:2640-2667` | fill `ordinary_host_ingress->adapters[row]` beside `lanes[row]`, translating the lane's pool index through `lora_slot()`; the same translation at the MTP and DFlash ingress and at `PrefillContext::adapter` |
-| `impl/runtime/program_impl.h` residency policy | `lora_slot`, `lora_slot_pinned`, `ensure_adapter_resident`, `adapter_scope`, and the slot table (§6.8) |
+| `impl/runtime/program_impl.h:2640-2667` | fill `ordinary_host_ingress->adapters[row]` beside `lanes[row]`, translating the lane's pool index through `SlotResidency::slot_of`; the same translation at the MTP and DFlash ingress and at `PrefillContext::adapter` |
+| `impl/runtime/program_impl.h` residency policy | `ensure_adapter_resident` and `adapter_scope` over the shared `runtime::lora::SlotResidency` slot table (§6.8) |
 
 No new graph profiles. `ordinary_graph_profiles` (`variant.cpp:108-146`) and `topology_class` are
 untouched.
@@ -542,15 +499,18 @@ runtime branch. Because `Variant` is a concrete typedef inside each instantiatio
 template parameter, the family routes the call through a `post_mixer_with_lora<V>` helper so the
 discarded branch is genuinely dependent and never name-looked-up.
 
-Adapter binding, pool discovery and slot residency live in `impl/load/lora_bindings.{h,cpp}`.
-`discover_lora_pool` enumerates the directory, opens each artifact once, validates its identity and
+Pool discovery, the bank and slot residency are target-independent and live in `src/runtime/lora`
+(`bank.{h,cpp}`, `slot_residency.{h,cpp}`, `bank_view.h`). The package's `impl/load/lora_bindings.{h,cpp}`
+contributes only data and binding: `lora_pool_spec()` describes the registered site table and decision
+head geometry as a `runtime::lora::PoolSpec`, and `bind_lora_view` maps the bank's sites onto the
+per-layer model view. `runtime::lora::discover_pool` enumerates the directory, opens each artifact once, validates its identity and
 records its inventory, rank, and SHA-256 content fingerprint. Discovery also rejects every object
 outside the registered site table rather than accepting a partially understood adapter.
 
-`LoraBank` then derives one **union profile** over the pool — the union of every adapter's sites at
+`runtime::lora::Bank` then derives one **union profile** over the pool — the union of every adapter's sites at
 the maximum of every adapter's rank — and allocates `slots` identical slabs of it in a single
 `DeviceArena`. Every site's slot stride is the same constant, and every plane address is
-deterministic and fixed for the process. `LoraBank::stage(slot, index)` assembles one slab in pinned
+deterministic and fixed for the process. `Bank::stage(slot, index)` assembles one slab in pinned
 host memory and uploads it in one contiguous transfer. It reopens the artifact and verifies its
 fingerprint before every stage: a long-lived read-only mmap is not an immutable snapshot because a
 same-inode write can change the pages underneath it. The reader uses the configured fingerprint
@@ -623,7 +583,7 @@ correctness requirement, not an optimization. Three mechanisms enforce it:
   and slot index are distinct and must not be confused: the pool index is the adapter's semantic
   identity and is what appears in sequence state, snapshots and cache keys, while the slot index is
   pure device residency and appears only in the three `adapters[row]` ingress writes and
-  `PrefillContext::adapter`. `lora_slot()` is the only translation between them.
+  `PrefillContext::adapter`. `SlotResidency::slot_of` is the only translation between them.
   `plan_request_for_lane` refuses resident-prefix reuse unless it matches the request, so a lane
   holding another adapter's state simply reports zero reusable tokens and is treated as a full
   reset. `find_admission_lane` needs no adapter-specific rule because it already ranks lanes by
@@ -688,7 +648,8 @@ serving.
 ### 6.8 Slot residency
 
 The pool lives on disk and in host mappings; the bank holds `slots` device slabs. The policy that
-connects them is in `ProgramImplCore` and is deliberately small.
+connects them is `runtime::lora::SlotResidency` (`src/runtime/lora/slot_residency.h`), driven by
+`ProgramImplCore`, which supplies the lane facts through two callbacks, and is deliberately small.
 
 `ensure_adapter_resident(adapter, release_retained)` returns true if the adapter is already in a
 slot, refreshing its use clock. Otherwise it takes an empty slot, or failing that the least recently
@@ -1022,10 +983,10 @@ The reference-binding defect that once blocked layer 3 is fixed:
 NInfer contains no adapter-training driver, dataset mixer, reward probe, or corpus, and its
 conversion/runtime paths have no training dependency. The optional parity evaluator can load an
 external producer's NF4 model to compare behavior, but does not train it. The separate
-`llm-datasets` repository owns `llmdata.train_lora`, `llmdata.train_grpo`, `llmdata.data_mix`, the
+the training pipeline owns the training code, the
 Qwen3.8-27B target profile, dataset provenance, and `training_report.json`. Its training contract is
-`llm-datasets/docs/targets/qwen3_8_27b.md`; its persona experiment is maintained at
-`llm-datasets/docs/persona-adapter.md`.
+the training pipeline's documentation; its persona experiment is maintained at
+the training pipeline's documentation.
 
 The handoff consumed here is a standard PEFT adapter directory containing `adapter_config.json` and
 `adapter_model.safetensors`. `tools/convert/qwen3_8_27b/convert_lora.py` owns compatibility
@@ -1212,8 +1173,7 @@ behaviour transfers, not that downstream task quality is unaffected by the base 
    with differing site sets and ranks are normalized into the union of the pool's sites at the
    pool's maximum rank, zero-padded, rather than rejected — the rank and every slot stride stay
    kernel constants either way, and rejection would have made a directory of independently trained
-   adapters unusable. The cost is that every adapter pays for the widest one (§8). The workspace is
-   still sized for `kMaximumLoraRank` because the layout is frozen before any adapter is read.
+   adapters unusable. Both the slabs and the workspace use the widest rank in the pool (§8).
    `--lora-rank` caps the ceiling for anyone who would rather reject an outlier than pay for it.
 4. **MTP acceptance-rate degradation (§6.7)** is accepted and documented rather than fixed.
 5. **Anthropic endpoint (§7)** resolves registered adapter names and otherwise falls through to

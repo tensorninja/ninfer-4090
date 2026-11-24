@@ -2,6 +2,7 @@
 
 #include "ninfer/types.h"
 #include "artifact/sha256.h"
+#include <ninfer/targets/inkling2/decision.h>
 #include <ninfer/targets/inkling2/image.h>
 #include <ninfer/targets/inkling2/startup_features.h>
 #include "targets/inkling2/impl/frontend/output_session.h"
@@ -46,14 +47,16 @@ struct PreparedPrompt {
     std::vector<PromptBoundary> boundaries;
     std::vector<ImageIdentity> media;
     std::vector<PatchImage> images; // parallel to media; never retained in a prefix ledger
+    artifact::Sha256Digest preprocessing_digest{}; // prepared decision-state identity
     bool reusable           = true;
     double prepare_seconds_ = 0.0;
 
     [[nodiscard]] PromptSummary summary() const noexcept {
         return PromptSummary{.prompt_tokens = static_cast<std::uint32_t>(token_ids.size()),
-                             .has_media     = !media.empty()};
+                             .has_media     = has_media()};
     }
 
+    [[nodiscard]] bool has_media() const noexcept { return !media.empty(); }
     [[nodiscard]] double prepare_seconds() const noexcept { return prepare_seconds_; }
 };
 
@@ -62,6 +65,7 @@ struct PreparedPrompt {
 class Frontend {
 public:
     [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
+    [[nodiscard]] DecisionPrompt prepare_decision(const DecisionInput& input) const;
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input) const;
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;

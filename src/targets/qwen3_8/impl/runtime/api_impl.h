@@ -176,7 +176,7 @@ double Program<Variant>::lora_stage_seconds() const noexcept {
 }
 
 template <>
-std::vector<LoraSlotState> Program<Variant>::lora_slot_states() const {
+std::vector<runtime::lora::SlotState> Program<Variant>::lora_slot_states() const {
     return impl_->lora_slot_states();
 }
 
@@ -477,9 +477,10 @@ void Program<Variant>::reset_memory_peaks() noexcept {
 template <>
 SequencePlanner<Variant> make_sequence_planner<Variant>(DeviceContext& device,
                                                         const EngineOptions& options,
-                                                        Variant::WeightsProfile weights_profile) {
+                                                        Variant::WeightsProfile weights_profile,
+                                                        runtime::lora::StartupSlots lora) {
     return SequencePlanner<Variant>(detail::NINFER_QWEN38_RUNTIME_NS::make_sequence_planner_impl(
-        device, options, weights_profile));
+        device, options, weights_profile, lora));
 }
 
 template <>

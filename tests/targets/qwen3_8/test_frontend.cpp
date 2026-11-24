@@ -1463,9 +1463,9 @@ int test_decision_layout() {
     failures += check(image.summary.state_tokens == 7 && image.summary.branch_tokens == 13 &&
                           image.summary.longest_branch == 7 && image.summary.questions == 2 &&
                           image.summary.options == 3 && image.summary.images == 1 &&
-                          image.summary.vision_tokens == 4 && !image.summary.state_truncated &&
+                          image.summary.vision_tokens == 4 && !image.summary.state_truncated() &&
                           image.summary.input_tokens() == 20 &&
-                          ninfer::targets::qwen3_8::decision_context_tokens(image) == 14 &&
+                          ninfer::runtime::decision::decision_context_tokens(image) == 14 &&
                           state.prepare.raw_patches == 16 && state.prepare.attention_pairs == 256 &&
                           state.prepare.patch_bytes == 16 * 1536 * sizeof(float) &&
                           state.identity.reusable && !state.starts_in_reasoning,
@@ -1696,18 +1696,21 @@ int test_decision_budgets() {
     failures += check(prompt_budget, "decision prompt-token limit was not enforced");
 
     auto text            = decision_input({{.text = std::string(65536, 'x')}});
+    failures += check(throws_invalid_argument([&] { (void)frontend.prepare_decision(text); }),
+                      "default policy must reject an oversized state");
+    text.overflow        = ninfer::DecisionStateOverflow::TruncateText;
     const auto truncated = frontend.prepare_decision(text);
     failures += check(
-        truncated.summary.state_truncated && truncated.summary.state_tokens == 65536 &&
+        truncated.summary.discarded_state_tokens == 1 && truncated.summary.state_tokens == 65536 &&
             truncated.state.token_ids.front() == 248060 &&
             std::all_of(truncated.state.token_ids.begin() + 1, truncated.state.token_ids.end(),
                         [](auto id) { return id == kByteToken + 'x'; }),
-        "default text truncation must retain the exact TypeSafe head");
+        "opt-in text truncation must retain the exact TypeSafe head");
     text.overflow = ninfer::DecisionStateOverflow::Reject;
     failures += check(throws_invalid_argument([&] { (void)frontend.prepare_decision(text); }),
                       "explicit Reject must not truncate text states");
     text.state[0].text.resize(65535);
-    failures += check(!frontend.prepare_decision(text).summary.state_truncated,
+    failures += check(!frontend.prepare_decision(text).summary.state_truncated(),
                       "state limit includes exactly one delimiter token");
     text.overflow = ninfer::DecisionStateOverflow::TruncateText;
     text.state.push_back(small);
@@ -1717,9 +1720,9 @@ int test_decision_budgets() {
     failures += check(frontend.prepare_decision(text).summary.state_tokens == 65536,
                       "multimodal state at the exact token limit must fit");
     text.questions = {{.instructions = std::string(8188, 'x'), .options = {""}}};
-    failures += check(
-        ninfer::targets::qwen3_8::decision_context_tokens(frontend.prepare_decision(text)) == 73728,
-        "decision row limit must count state and longest branch, not total branches");
+    failures += check(ninfer::runtime::decision::decision_context_tokens(
+                          frontend.prepare_decision(text)) == 73728,
+                      "decision row limit must count state and longest branch, not total branches");
     text.questions[0].instructions.push_back('x');
     failures += check(throws_invalid_argument([&] { (void)frontend.prepare_decision(text); }),
                       "multimodal decision must reject an overbudget branch");

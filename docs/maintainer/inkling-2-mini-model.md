@@ -351,6 +351,14 @@ moe  = bf16(sum_e y_e)                        # FP32 sum
 `T:760-771`). `Q` is NVFP4 in layers 0-19 and MXFP8 in layers 20-23 under the quantized (A4/A8)
 profile. Under the A16 profile it is the identity on BF16.
 
+For a routed expert adapter, the expert Op adds `B13_e (A13_e x)` to `W13_e x~`
+and `B2_e (A2_e a)` to `W2_e Q(a)`, each before the projection's BF16 rounding.
+Neither adapter reads quantized activations. The factors are BF16 with `alpha/r`
+folded into B; the Op accumulates both adapter products in FP32. The device slot
+is selected per token, not per expert group. Slot -1 uses the base formula.
+This is NInfer’s definition for block-scaled experts; vLLM defines expert LoRA
+only for BF16 experts.
+
 **gamma placement.** vLLM multiplies `gamma` inside the SiTU before the BF16 rounding and before
 the down-projection input is quantized. That is the case on both Blackwell and Hopper routes
 (`V:nvidia/ops/activation.py:62-78,209-223`, `V:nvidia/ops/moe_sm90.py:121-128`). transformers
@@ -447,6 +455,46 @@ output. Padded rows 200058..201023 are never candidates.
 The embedding is `x0 = bf16(rms(embed.weight[id]) * embed_norm.weight)`
 (`V:nvidia/model.py:262-264,303-304`, `T:1240-1246`). Vision embeddings replace the
 placeholder rows after this norm and are not normalized again (`V:nvidia/model.py:723-735`).
+
+### 9.1 LoRA and decision readout
+
+For a targeted site `s`, write `Δ_s(v) = B_s @ (A_s @ v)` with `α/r` already in `B_s`.
+An absent site contributes zero. Factors belong to a stored layer, so core layers 6 through 17
+use the same factors on each of their three visits. In section 5, add the following deltas to
+the input projection outputs before short convolution, clipping or cache writes:
+
+```text
+(q, r, gate, sink) += (Δ_wq_du(xq), Δ_wr_du(xq), Δ_gate_attn(xq), Δ_attn_sink_proj(xq))
+k_lin += Δ_wk_dv(xk)
+v_lin += Δ_wv_dv(xv)
+```
+
+For `wo_ud`, add `Δ_wo_ud(bf16(out))` to the output projection before `static_conv_attn`.
+For each selected expert `e`, index both factors by `e` and use section 8.2 with these updates:
+
+```text
+gu  = bf16((W13_e @ Q(x)) + Δ_w13,e(x))     # FP32 sum, even rows gate, odd rows up
+a   = bf16(SiTU(gu[0::2], gu[1::2]) * gamma)
+y_e = bf16((W2_e @ Q(a)) + Δ_w2,e(a))       # FP32 sum before expert reduction
+```
+
+`SiTU(g,u) = softcap_4(g) * sigmoid(g) * softcap_25(u)`. Only the base products read
+quantized activations. Both deltas read the BF16 rows before quantization.
+
+A decision prefills the state once. For a state of `F` tokens, branch token `j` has position
+`F+j` starting at `j=0`; it sees the state and its own causal prefix, never another question.
+The head reads section 9's BF16 `hidden` at `decide` and each `option_close`, before unembedding:
+
+```text
+q   = Wq @ hidden[decide] + bq                # Wq, Wk: [256,2304]
+k_i = Wk @ hidden[option_close_i] + bk
+z_i = dot(k_i, q) / (sqrt(256) * T)          # calibrated temperature T
+p_i = softmax(z)[i]                           # options of this question only
+```
+
+Decisions use native A4/A8 expert activations, with no A16 path, unembed, sampling or DSpark.
+The [adapter contract](inkling-2-mini-lora-adapters.md) specifies the files, token layout and
+decision qualification criterion.
 
 ## 10. Prefill and decode
 
@@ -605,7 +653,7 @@ realizes these rules with no recomputation after a rejection:
   that position. Expert projection uses the per-slot route through 24 tokens per call and the
   grouped route above that. Both routes accumulate in the same order.
 
-DSpark is an Engine-level mode. Every request speculates with the startup `K`, at every batch
+DSpark is an Engine-level mode. Every generation request speculates with the startup `K`, at every batch
 size.
 
 ## 13. Vision
@@ -770,6 +818,10 @@ positions a DSpark round writes past the frontier, and grows on demand up to its
 The embedding table stays resident on the device. The planner's capacity curve starts from the
 fixed state of `max_concurrency` lanes, the workspace and a 192 MiB graph allowance, and each
 further page group adds the codec pages of the 8 global visits plus the draft planes with DSpark.
+An adapter pool adds its slots and doubles the graph allowance to 384 MiB, because base and
+adapted rows capture separate graph families. A pool with a decision adapter adds a 161.8 MiB
+long-branch save region per lane
+([adapter costs](inkling-2-mini-lora-adapters.md#pool-residency-and-reuse)).
 The context limit is 262,144 positions, the relative-attention Op's largest visible-key envelope
 (`kRelativeAttentionMaxContext`). The planner rejects a larger `--max-context` at startup.
 

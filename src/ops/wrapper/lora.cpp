@@ -38,7 +38,7 @@ void validate_group(const LoraGroup& group) {
         throw std::invalid_argument("lora_delta_add: adapter_count must be positive");
     }
     if (group.site_count <= 0 || group.site_count > kMaximumLoraSites) {
-        throw std::invalid_argument("lora_delta_add: site_count must be within 1..4");
+        throw std::invalid_argument("lora_delta_add: site_count must be within 1..6");
     }
 }
 
@@ -53,31 +53,38 @@ std::size_t lora_delta_add_workspace_capacity_bytes(std::int32_t rank, std::int3
     }
     if (site_count <= 0 || site_count > kMaximumLoraSites) {
         throw std::invalid_argument(
-            "lora_delta_add_workspace_capacity_bytes: site_count must be within 1..4");
+            "lora_delta_add_workspace_capacity_bytes: site_count must be within 1..6");
     }
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument(
             "lora_delta_add_workspace_capacity_bytes: token interval must be positive and ordered");
     }
 
-    // The split policy is not monotone in T, so the high-water capacity is the
-    // maximum over the interval rather than its endpoint.
-    std::size_t capacity = 0;
-    for (std::int32_t tokens = min_tokens; tokens <= max_tokens; ++tokens) {
-        const std::size_t required = detail::lora_partial_bytes(rank, site_count, tokens);
-        capacity = required > capacity ? required : capacity;
-        if (tokens - min_tokens > 4096) { break; }
-    }
-    return capacity;
+    return sizeof(float) * rank * site_count * max_tokens;
 }
 
 void lora_delta_add(const Tensor& x, const LoraGroup& group, const Tensor& adapter_index,
                     std::span<Tensor* const> destinations, WorkspaceArena& workspace,
                     cudaStream_t stream) {
-    validate_group(group);
-    require_matrix(x, "x");
+    lora_delta_add({&x, 1}, group, adapter_index, destinations, workspace, stream);
+}
 
-    const std::int32_t tokens = x.ne[1];
+void lora_delta_add(std::span<const Tensor> inputs, const LoraGroup& group,
+                    const Tensor& adapter_index, std::span<Tensor* const> destinations,
+                    WorkspaceArena& workspace, cudaStream_t stream) {
+    validate_group(group);
+    if (inputs.size() != 1 && inputs.size() != static_cast<std::size_t>(group.site_count)) {
+        throw std::invalid_argument(
+            "lora_delta_add: supply one shared input or one input per site");
+    }
+    const std::int32_t tokens = inputs.front().ne[1];
+    for (const Tensor& input : inputs) {
+        require_matrix(input, "x");
+        if (input.ne[1] != tokens) {
+            throw std::invalid_argument("lora_delta_add: inputs must have the same column count");
+        }
+    }
+
     if (tokens <= 0) { throw std::invalid_argument("lora_delta_add: x must carry a positive T"); }
 
     if (destinations.size() != static_cast<std::size_t>(group.site_count)) {
@@ -109,7 +116,7 @@ void lora_delta_add(const Tensor& x, const LoraGroup& group, const Tensor& adapt
         if (site.a == nullptr || site.b == nullptr) { continue; }
         any_active = true;
 
-        if (site.k != x.ne[0]) {
+        if (site.k != inputs[inputs.size() == 1 ? 0 : index].ne[0]) {
             throw std::invalid_argument("lora_delta_add: site K must match the activation rows");
         }
         if (site.n <= 0) {
@@ -131,7 +138,11 @@ void lora_delta_add(const Tensor& x, const LoraGroup& group, const Tensor& adapt
     }
     if (!any_active) { return; }
 
-    detail::lora_delta_add_launch(x, group, adapter_index, destinations, workspace, stream);
+    auto scope         = workspace.scope();
+    const auto storage = workspace.alloc_bytes(
+        lora_delta_add_workspace_capacity_bytes(group.rank, group.site_count, tokens, tokens), 256);
+    detail::lora_delta_add_launch(inputs, group, adapter_index, destinations,
+                                  static_cast<float*>(storage.data), stream);
 }
 
 } // namespace ninfer::ops

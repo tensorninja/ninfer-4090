@@ -246,10 +246,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     out.turn_checkpoint_hidden = add_tensor(
         builder, DType::BF16, {TextConfig::hidden, static_cast<std::int32_t>(plan.max_concurrency)},
         "turn checkpoint hidden");
-    // Decisions need a decision adapter, so the LoRA pool is their precondition. Whether the pool
-    // holds one is decided later at discovery; these keys cost 255 KiB per lane either way.
     if constexpr (Variant::supports_decisions) {
-        if (plan.features.lora()) {
+        if (plan.lora.has_decision_head) {
             out.decision_keys = add_tensor(
                 builder, DType::FP32,
                 {Variant::DecisionConfig::pointer_dim,
@@ -287,9 +285,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     // Zero unless a bank is resident, which keeps the workspace identical to a build without
     // adapter support.
     const auto lora_scratch = [&](std::int32_t sites, std::int32_t first, std::int32_t last) {
-        if (!plan.features.lora()) { return std::size_t{0}; }
+        if (plan.lora.slots == 0) { return std::size_t{0}; }
         return ops::lora_delta_add_workspace_capacity_bytes(
-            static_cast<std::int32_t>(plan.features.lora_sizing_rank), sites, first, last);
+            static_cast<std::int32_t>(plan.lora.sizing_rank), sites, first, last);
     };
 
     const auto text_common_root = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens) {
@@ -298,7 +296,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         // order. It is a single int32, but the arena aligns to 256 bytes and the capacity is
         // fitted exactly to this plan, so an unreserved selector shifts every later allocation
         // and overflows the peak stage.
-        if (plan.features.lora()) { (void)layout.alloc(DType::I32, {1}); }
+        if (plan.lora.slots != 0) { (void)layout.alloc(DType::I32, {1}); }
         (void)workspace_recipe::text_prefill_roots<TextConfig>(
             layout, tokens, plan.features.vision ? 3 : 0, plan.features.vision ? tokens : 0);
     };
@@ -354,11 +352,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         auto stage = layout.scope();
         (void)workspace_recipe::post_mixer_hidden<TextConfig>(layout, last);
         if constexpr (Variant::supports_lora) {
-            if (plan.features.lora()) {
+            if (plan.lora.slots != 0) {
                 scratch(layout, post_mixer_lora_workspace<Variant>(
                                     plan.weights_profile, phase,
-                                    static_cast<std::int32_t>(plan.features.lora_sizing_rank),
-                                    first, last));
+                                    static_cast<std::int32_t>(plan.lora.sizing_rank), first, last));
                 return;
             }
         }
@@ -601,7 +598,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     }
 
     if constexpr (Variant::supports_decisions) {
-        if (plan.features.lora()) {
+        if (plan.lora.has_decision_head) {
             // State chunks and long-branch chunks are Decision-phase prefill chunks. A branch pass
             // holds its segment table after the roots and takes the segmented mixers.
             WorkspaceLayoutBuilder chunked;
@@ -732,6 +729,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->speculative_backend = inputs.speculative_backend;
     impl->proposal_head       = inputs.proposal_head;
     impl->features            = inputs.features;
+    impl->lora                = inputs.lora;
     impl->use_cuda_graph      = inputs.use_cuda_graph;
     impl->device              = inputs.device;
     impl->kv_dtype            = inputs.kv_dtype;
@@ -819,20 +817,20 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
 
 std::unique_ptr<qwen3_8::detail::SequencePlannerImpl<Variant>>
 make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
-                           WeightsProfile weights_profile) {
+                           WeightsProfile weights_profile, runtime::lora::StartupSlots lora) {
     validate_target_options(device, options);
 
     SequencePlanningInputs inputs{
-        .weights_profile     = weights_profile,
-        .capacity            = options.max_context,
-        .max_concurrency     = options.max_concurrency,
-        .prefill_chunk       = std::min(options.prefill_chunk, options.max_context),
-        .draft_window        = options.speculative.draft_tokens,
+        .weights_profile      = weights_profile,
+        .capacity             = options.max_context,
+        .max_concurrency      = options.max_concurrency,
+        .prefill_chunk        = std::min(options.prefill_chunk, options.max_context),
+        .draft_window         = options.speculative.draft_tokens,
         .turn_checkpoint_ring = options.turn_checkpoint_ring,
-        .speculative_backend = options.speculative.backend,
+        .speculative_backend  = options.speculative.backend,
         .kv_dtype       = options.kv_cache == KvCacheStorage::BFloat16 ? DType::BF16 : DType::I8,
         .kv_quant_group = options.kv_cache == KvCacheStorage::BFloat16 ? 0 : qwen3_8::kKvQuantGroup,
-        .kv_packed_v = options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
+        .kv_packed_v    = options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
                        options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
                        options.kv_cache == KvCacheStorage::RK2V4E8,
         .kv_rotate_k = options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
@@ -841,10 +839,11 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .kv_rotate_v = options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
                        options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
                        options.kv_cache == KvCacheStorage::RK2V4E8,
-        .kv_packed_k = options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64,
-        .kv_e8_root  = options.kv_cache == KvCacheStorage::RK2V4E8,
+        .kv_packed_k    = options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64,
+        .kv_e8_root     = options.kv_cache == KvCacheStorage::RK2V4E8,
         .proposal_head  = options.speculative.proposal_head,
         .features       = qwen3_8::startup_features(options),
+        .lora           = lora,
         .use_cuda_graph = options.use_cuda_graph,
         .device         = options.device,
     };

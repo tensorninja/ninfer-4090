@@ -8,7 +8,9 @@
 // verifies K DSpark proposals and publishes up to K + 1 tokens; the report gives each request's
 // decode rate (its tokens over the summed duration of the rounds it took part in, the aggregate is
 // their sum), the mean tokens per round and the decode time per round. Continuation cache and
-// prefix reuse are off.
+// prefix reuse are off. `--lora-dir` attaches an adapter pool and `--adapter` selects one pool
+// adapter for every request; `--kv-auto` sizes KV from free memory, so the reported capacity shows
+// what the bank costs.
 
 #include "ninfer/engine.h"
 
@@ -20,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -43,6 +46,11 @@ struct Options {
     std::uint32_t dspark      = 0;
     std::string prompt        = "docs";
     std::filesystem::path dump;
+    std::filesystem::path lora_dir;
+    std::uint32_t lora_slots = 1;
+    std::string adapter;
+    std::optional<std::uint32_t> adapter_rows;
+    bool kv_auto = false;
 };
 
 ninfer::KvCacheStorage parse_kv(const std::string& name) {
@@ -86,13 +94,24 @@ Options parse(int argc, char** argv) {
             options.prompt = value();
         } else if (arg == "--dump") {
             options.dump = value();
+        } else if (arg == "--lora-dir") {
+            options.lora_dir = value();
+        } else if (arg == "--lora-slots") {
+            options.lora_slots = static_cast<std::uint32_t>(std::stoul(value()));
+        } else if (arg == "--adapter") {
+            options.adapter = value();
+        } else if (arg == "--adapter-rows") {
+            options.adapter_rows = static_cast<std::uint32_t>(std::stoul(value()));
+        } else if (arg == "--kv-auto") {
+            options.kv_auto = true;
         } else {
             throw std::invalid_argument(
                 "usage: " + std::string(argv[0]) +
                 " --weights <inkling2_mini.ninfer> [-b B] [-p prompt_tokens] [-n gen_tokens]"
                 " [--prefill-chunk N] [--kv-dtype bf16|int8|rk8v4|rk4v4|rk2v4-e8]"
                 " [--no-cuda-graph] [--greedy] [--prefix-reuse] [--dspark K]"
-                " [--prompt docs|code|chat] [--dump token_file]");
+                " [--prompt docs|code|chat] [--dump token_file] [--lora-dir DIR]"
+                " [--lora-slots N] [--adapter NAME [--adapter-rows N]] [--kv-auto]");
         }
     }
     if (options.prompt != "docs" && options.prompt != "code" && options.prompt != "chat") {
@@ -101,6 +120,11 @@ Options parse(int argc, char** argv) {
     if (options.weights.empty() || options.batch == 0 || options.gen < 2) {
         throw std::invalid_argument(
             "--weights, a nonzero batch and at least 2 tokens are required");
+    }
+    if (options.adapter_rows &&
+        (options.adapter.empty() || *options.adapter_rows > options.batch)) {
+        throw std::invalid_argument(
+            "--adapter-rows requires --adapter and cannot exceed the batch size");
     }
     return options;
 }
@@ -184,8 +208,10 @@ int main(int argc, char** argv) {
         engine_options.artifact_path   = options.weights;
         engine_options.max_concurrency = options.batch;
         engine_options.max_context     = options.context + options.gen + 64;
-        engine_options.kv_capacity =
-            ninfer::KvCapacityPolicy::explicit_capacity(engine_options.max_context * options.batch);
+        engine_options.kv_capacity              = options.kv_auto
+                                                      ? ninfer::KvCapacityPolicy::automatic()
+                                                      : ninfer::KvCapacityPolicy::explicit_capacity(
+                                               engine_options.max_context * options.batch);
         engine_options.prefill_chunk            = options.chunk;
         engine_options.kv_cache                 = options.kv;
         engine_options.use_cuda_graph           = options.graph;
@@ -197,6 +223,10 @@ int main(int argc, char** argv) {
         if (options.dspark != 0) {
             engine_options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
             engine_options.speculative.draft_tokens = options.dspark;
+        }
+        if (!options.lora_dir.empty()) {
+            engine_options.lora.directory = options.lora_dir;
+            engine_options.lora.slots     = options.lora_slots;
         }
         ninfer::Engine engine(engine_options);
 
@@ -213,6 +243,9 @@ int main(int argc, char** argv) {
             request.execution.allow_prefix_reuse      = options.prefix_reuse;
             request.stop.include_model_defaults       = false;
             if (options.greedy) { request.execution.sampling.temperature = 0.0F; }
+            if (!options.adapter.empty() && row < options.adapter_rows.value_or(options.batch)) {
+                request.execution.adapter = options.adapter;
+            }
             handles.push_back(engine.submit(std::move(prompt), std::move(request),
                                             Clock::now() + std::chrono::minutes(10), {}));
         }
@@ -300,6 +333,15 @@ int main(int argc, char** argv) {
         std::printf("cuda graph observed %.1f MiB of %.1f MiB allowance\n",
                     memory.cuda_graph_observed_bytes / 1048576.0,
                     memory.cuda_graph_allowance_bytes / 1048576.0);
+        const ninfer::LoadSummary& load = engine.load_summary();
+        std::printf(
+            "lora: %u slots at rank %d, %.1f MiB bank (%.1f MiB per slot); kv capacity %u "
+            "tokens in %u of at most %u page groups (%.2f MiB each), workspace %.1f MiB\n",
+            load.lora_slots, load.lora_rank, memory.lora_bank_bytes / 1048576.0,
+            load.lora_slots == 0 ? 0.0 : memory.lora_bank_bytes / 1048576.0 / load.lora_slots,
+            memory.kv_capacity, memory.kv_capacity_page_groups, memory.kv_capacity_max_page_groups,
+            memory.kv_capacity_increment_bytes / 1048576.0,
+            memory.workspace.capacity_bytes / 1048576.0);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

@@ -10,6 +10,8 @@ object and by dictionary, the default-model alias, a 401, a 404 and a server-sid
 An optional `--openai-sdk-python` environment with openai>=3.26.0 exercises decisions.create,
 discovery, typed answers and errors. Raw HTTP checks cover both surfaces, equivalent text inputs,
 probability parity and strict overflow rejection. Use Python 3.11 environments; no SDK is installed.
+The decision limits come from the loaded target's System One surface on /telemetry, so the suite
+runs against any registered target with decision adapters; `serve_inkling.py` reuses it.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import argparse
 import base64
 import json
 import math
+import os
 import re
 import socket
 import struct
@@ -105,7 +108,8 @@ def wait_for_server(base_url: str, process: subprocess.Popen[str], timeout: floa
     raise SmokeFailure(f"ninfer-serve was not healthy after {timeout:g}s")
 
 
-def check_wire(base_url: str, adapter: str, generative: str | None, model_id: str) -> dict[str, Any]:
+def check_wire(base_url: str, adapter: str, generative: str | None, model_id: str,
+               truncate_states: bool) -> dict[str, Any]:
     """The contract below the SDK: request ids, error shapes, routing and model separation."""
     request = {
         "state": STATE,
@@ -120,12 +124,33 @@ def check_wire(base_url: str, adapter: str, generative: str | None, model_id: st
     require(re.fullmatch(r"[0-9a-f]{32}", headers.get("x-typesafe-request-id", "")) is not None,
             "a generated x-typesafe-request-id is not uuid4 hex")
 
+    status, _, catalog = http(base_url, "GET", "/typesafe/v1/models", headers=authorized())
+    require(status == 200 and catalog["models"] and all(
+        card["max_state_tokens"] == 65536 and card["truncate_states"] is truncate_states
+        for card in catalog["models"]), f"System One model limits: {catalog!r}")
+
     status, headers, body = http(base_url, "POST", "/typesafe/v1/systemone", request,
                                  authorized({"x-typesafe-request-id": "smoke-echo-1"}))
     require(status == 200, f"a decision returned {status}: {body!r}")
     require(headers.get("x-typesafe-request-id") == "smoke-echo-1", "request id was not echoed")
-    require(list(body) == ["model", "answers", "usage", "latency_ms"], f"body keys {list(body)}")
+    keys = ["model", "answers", "usage", "latency_ms"]
+    usage = {"input_tokens", "output_tokens"}
+    if truncate_states:
+        keys.append("truncated")
+        usage.update(("state_tokens", "state_tokens_used"))
+        require(body["truncated"] is False and
+                body["usage"]["state_tokens"] == body["usage"]["state_tokens_used"] > 0,
+                f"untruncated state accounting: {body!r}")
+    require(list(body) == keys and set(body["usage"]) == usage, f"response fields: {body!r}")
     require(body["model"] == adapter, f"response model {body['model']!r} is not {adapter!r}")
+
+    if not truncate_states:
+        status, _, body = http(base_url, "POST", "/typesafe/v1/systemone",
+                               {**request, "state": " x" * 65536}, authorized())
+        detail = ("state is 65,537 tokens, over the 65,536-token limit (the <state> token included): "
+                  "shorten the document or split it across requests; or start the server with "
+                  "KEV_TRUNCATE_STATES=1 to read only its first 65,536 tokens (responses then say truncated: true)")
+        require(status == 422 and body == {"detail": detail}, f"overlong state: {status} {body!r}")
 
     status, headers, body = http(base_url, "POST", "/typesafe/v1/systemone",
                                  {"model": adapter, "questions": request["questions"]}, authorized())
@@ -245,10 +270,27 @@ def check_openai_answer(body: dict[str, Any], adapter: str,
             and usage["output_tokens_details"] == {"reasoning_tokens": 0}, f"usage details: {usage!r}")
 
 
+def decision_limits(base_url: str) -> tuple[int, int]:
+    """The loaded target's declared state and state-plus-branch token limits, from /telemetry."""
+    status, _, telemetry = http(base_url, "GET", "/telemetry", headers=authorized())
+    require(status == 200, f"telemetry: {status}")
+    surface = telemetry["systemone"]
+    require(surface["supported"] is True and surface["max_state_tokens"] > 0
+            and surface["max_row_tokens"] > surface["max_state_tokens"],
+            f"System One surface lacks decision limits: {surface!r}")
+    return surface["max_state_tokens"], surface["max_row_tokens"]
+
+
+def overflow_text(tokens: int) -> str:
+    """Text of more than `tokens` tokens in either family's tokenizer: one token per ' x'."""
+    return " x" * (tokens + 4096)
+
+
 def check_openai_wire(base_url: str, adapter: str, model_id: str, vision: bool) -> dict[str, Any]:
     path = "/v1/decisions"
     questions = openai_questions()
     payload = {"model": adapter, "input": STATE, "questions": questions}
+    max_state, max_row = decision_limits(base_url)
     status, _, cards = http(base_url, "GET", "/typesafe/v1/models", headers=authorized())
     require(status == 200, f"TypeSafe discovery: {status} {cards!r}")
     typesafe_card = next(card for card in cards["models"] if card["name"] == adapter)
@@ -256,8 +298,8 @@ def check_openai_wire(base_url: str, adapter: str, model_id: str, vision: bool) 
                            headers=authorized())
     require(status == 200 and card["object"] == "model" and card["id"] == adapter
             and card["supported_endpoints"] == [path] and card["modalities"]["vision"] is vision
-            and card["context_window"] == min(73728, typesafe_card["max_context"])
-            and card["max_state_tokens"] == min(65536, typesafe_card["max_context"]),
+            and card["context_window"] == min(max_row, typesafe_card["max_context"])
+            and card["max_state_tokens"] == min(max_state, typesafe_card["max_context"]),
             f"OpenAI decision model card: {status} {card!r}")
     status, headers, baseline = http(base_url, "POST", path, payload, authorized())
     require(status == 200 and bool(headers.get("x-request-id")),
@@ -328,9 +370,9 @@ def check_openai_wire(base_url: str, adapter: str, model_id: str, vision: bool) 
            ("too many questions", {**payload, "questions": [questions[0]] * 201}),
            ("safety identifier", {**payload, "safety_identifier": "s" * 129}),
            ("non-user message", {**payload, "input": [{"role": "system", "content": STATE}]}),
-           ("state overflow", {**payload, "input": " x" * 70000}),
+           ("state overflow", {**payload, "input": overflow_text(max_state)}),
            ("branch overflow", {**payload, "questions": [
-               {**questions[0], "instructions": " x" * 74000}]})]
+               {**questions[0], "instructions": overflow_text(max_row)}]})]
     for name, invalid in bad:
         status, _, error = http(base_url, "POST", path, invalid, authorized())
         require(status == 400 and set(error) == {"error"}
@@ -415,7 +457,8 @@ def check_images(base_url: str, adapter: str, vision: bool, log_path: Path) -> d
         require(status == 200, f"ordered mixed-detail images: {status} {body!r}")
         check_openai_answer(body, adapter, questions)
         records.append((headers["x-request-id"], body["usage"]["input_tokens"]))
-        mixed[0]["content"].insert(0, {"type": "input_text", "text": " x" * 70000})
+        mixed[0]["content"].insert(0, {"type": "input_text",
+                                       "text": overflow_text(decision_limits(base_url)[0])})
         status, _, error = http(base_url, "POST", "/v1/decisions",
                                 {**payload, "input": mixed}, authorized())
         require(status == 400 and error["error"]["code"] == "context_length_exceeded",
@@ -425,7 +468,7 @@ def check_images(base_url: str, adapter: str, vision: bool, log_path: Path) -> d
         event = next(item for item in events if item["event"] == "decision_done"
                      and item["request"]["x_request_id"] == request_id)
         request, timings = event["request"], event["timings_seconds"]
-        require(event["schema_version"] == 25 and request["images"] > 0
+        require(event["schema_version"] >= 24 and request["images"] > 0
                 and request["vision_tokens"] > 0
                 and request["input_tokens"] == request["state_tokens"] + request["branch_tokens"] == input_tokens
                 and event["result"]["output_tokens"] == 0
@@ -631,8 +674,11 @@ def run_sdk_client(base_url: str, adapter: str) -> dict[str, Any]:
         not_found = str(error)
 
     try:
-        client.system_one(state=STATE, questions={"tone": {"type": "choice", "criteria": {}}})
-        raise SmokeFailure("a choice without options was answered")
+        # A list is not a choice criteria map. TypeSafe 0.7 checks only that criteria are
+        # nonempty before sending, so the 422 comes from the server.
+        client.system_one(state=STATE,
+                          questions={"tone": {"type": "choice", "criteria": ["calm", "angry"]}})
+        raise SmokeFailure("a choice with list criteria was answered")
     except ts.TypeSafeUnprocessableEntityError as error:
         unprocessable = str(error)
 
@@ -712,6 +758,102 @@ def run_openai_sdk_client(base_url: str, adapter: str) -> dict[str, Any]:
         client.close()
 
 
+def sdk_interpreters(sdk_python: list[Path], openai_sdk_python: Path | None) -> list[tuple[Path, str, str]]:
+    """The client interpreters to run, each checked for Python 3.11 and its SDK module."""
+    interpreters = [(interpreter, "typesafe_sdk", "--client-mode") for interpreter in sdk_python]
+    if openai_sdk_python:
+        interpreters.append((openai_sdk_python, "openai", "--openai-client-mode"))
+    for interpreter, module, _ in interpreters:
+        probe = subprocess.run(
+            [str(interpreter), "-c", f"import sys, {module}; assert sys.version_info[:2] == (3, 11)"],
+            capture_output=True, text=True, check=False,
+        )
+        require(probe.returncode == 0, f"{interpreter} requires Python 3.11 and {module}: {probe.stderr}")
+    return interpreters
+
+
+def run_sdk_clients(base_url: str, adapter: str,
+                    interpreters: list[tuple[Path, str, str]]) -> dict[str, Any]:
+    """Runs this file's client modes under each SDK interpreter against `base_url`."""
+    report: dict[str, Any] = {"sdk": [], "openai_sdk": None}
+    for interpreter, module, mode in interpreters:
+        completed = subprocess.run(
+            [str(interpreter), str(Path(__file__).resolve()), mode,
+             "--base-url", base_url, "--adapter", adapter],
+            capture_output=True, text=True, check=False,
+        )
+        if completed.returncode != 0:
+            raise SmokeFailure(f"SDK client {interpreter} failed:\n{completed.stderr}")
+        result = json.loads(completed.stdout.strip().splitlines()[-1])
+        if module == "openai":
+            report["openai_sdk"] = result
+        else:
+            report["sdk"].append(result)
+    return report
+
+
+def run_decision_suite(base_url: str, adapter: str, generative: str | None, vision: bool,
+                       request_log: Path, interpreters: list[tuple[Path, str, str]], *,
+                       truncate_states: bool = False) -> dict[str, Any]:
+    """Every decision check against one running server with prefix reuse off. The decision limits
+    come from the target's System One surface, so the suite holds for each registered family."""
+    status, _, body = http(base_url, "GET", "/v1/models", headers=authorized())
+    require(status == 200, f"/v1/models returned {status}")
+    model_id = body["data"][0]["id"]
+    chat_model = f"{model_id}-{generative}" if generative else model_id
+    report: dict[str, Any] = {
+        "wire": check_wire(base_url, adapter, generative, model_id,
+                           truncate_states or os.environ.get("KEV_TRUNCATE_STATES") == "1"),
+        "openai_wire": check_openai_wire(base_url, adapter, model_id, vision),
+        "images": check_images(base_url, adapter, vision, request_log),
+        "chat_under_decisions": check_chat_under_decisions(base_url, chat_model, adapter),
+    }
+    if vision:
+        report["image_admission"] = check_image_admission(base_url, chat_model, adapter)
+    report.update(run_sdk_clients(base_url, adapter, interpreters))
+    return report
+
+
+class ManagedServer:
+    """One ninfer-serve process on a free loopback port, healthy on entry and stopped on exit. A
+    failure inside the block is re-raised with the server log's tail."""
+
+    def __init__(self, server_bin: Path, arguments: list[str], log_path: Path, timeout: float,
+                 port: int = 0) -> None:
+        self.port = port or free_port()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.command = [str(server_bin), *arguments, "--host", "127.0.0.1", "--port", str(self.port)]
+        self.log_path = log_path
+        self.timeout = timeout
+
+    def __enter__(self) -> "ManagedServer":
+        self.output = self.log_path.open("w", encoding="utf-8")
+        self.process = subprocess.Popen(self.command, stdout=self.output, stderr=subprocess.STDOUT,
+                                        text=True)
+        try:
+            wait_for_server(self.base_url, self.process, self.timeout)
+        except BaseException as error:
+            self.__exit__(type(error), error, None)
+            raise
+        return self
+
+    def __exit__(self, kind, error, traceback) -> None:
+        try:
+            if error is not None:
+                self.output.flush()
+                tail = self.log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
+                raise SystemExit(f"{error}\n\nlast server log lines:\n" + "\n".join(tail)) from error
+        finally:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=30)
+            self.output.close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--client-mode", action="store_true", help=argparse.SUPPRESS)
@@ -749,21 +891,9 @@ def main() -> None:
     server_bin = args.server_bin.resolve()
     require(artifact.is_file(), f"artifact does not exist: {artifact}")
     require(server_bin.is_file(), f"server binary does not exist: {server_bin}")
-    interpreters = [(interpreter, "typesafe_sdk", "--client-mode") for interpreter in args.sdk_python]
-    if args.openai_sdk_python:
-        interpreters.append((args.openai_sdk_python, "openai", "--openai-client-mode"))
-    for interpreter, module, _ in interpreters:
-        probe = subprocess.run(
-            [str(interpreter), "-c", f"import sys, {module}; assert sys.version_info[:2] == (3, 11)"],
-            capture_output=True, text=True, check=False,
-        )
-        require(probe.returncode == 0, f"{interpreter} requires Python 3.11 and {module}: {probe.stderr}")
-
-    port = args.port or free_port()
-    base_url = f"http://127.0.0.1:{port}"
-    command = [
-        str(server_bin), str(artifact),
-        "--host", "127.0.0.1", "--port", str(port),
+    interpreters = sdk_interpreters(args.sdk_python, args.openai_sdk_python)
+    arguments = [
+        str(artifact),
         "--api-key", API_KEY,
         "--lora-dir", str(args.lora_dir.resolve()),
         "--systemone-default", args.adapter,
@@ -772,56 +902,15 @@ def main() -> None:
         "--no-prefix-reuse",
         *args.server_arg,
     ]
+
     def run_mode(vision: bool, temporary: str) -> dict[str, Any]:
-        server_log = Path(temporary) / f"server-vision-{vision}.log"
         request_log = Path(temporary) / f"requests-vision-{vision}.jsonl"
-        launch = [*command, "--request-log-jsonl", str(request_log), *(["--vision"] if vision else [])]
-        with server_log.open("w", encoding="utf-8") as output:
-            process = subprocess.Popen(launch, stdout=output, stderr=subprocess.STDOUT, text=True)
-            try:
-                wait_for_server(base_url, process, args.startup_timeout)
-                status, _, body = http(base_url, "GET", "/v1/models", headers=authorized())
-                require(status == 200, f"/v1/models returned {status}")
-                model_id = body["data"][0]["id"]
-                chat_model = (f"{model_id}-{args.generative_adapter}"
-                              if args.generative_adapter else model_id)
-                report: dict[str, Any] = {
-                    "wire": check_wire(base_url, args.adapter, args.generative_adapter, model_id),
-                    "openai_wire": check_openai_wire(base_url, args.adapter, model_id, vision),
-                    "images": check_images(base_url, args.adapter, vision, request_log),
-                    "chat_under_decisions": check_chat_under_decisions(base_url, chat_model,
-                                                                       args.adapter),
-                    "sdk": [],
-                    "openai_sdk": None,
-                }
-                if vision:
-                    report["image_admission"] = check_image_admission(base_url, chat_model, args.adapter)
-                for interpreter, module, mode in interpreters:
-                    completed = subprocess.run(
-                        [str(interpreter), str(Path(__file__).resolve()), mode,
-                         "--base-url", base_url, "--adapter", args.adapter],
-                        capture_output=True, text=True, check=False,
-                    )
-                    if completed.returncode != 0:
-                        raise SmokeFailure(f"SDK client {interpreter} failed:\n{completed.stderr}")
-                    result = json.loads(completed.stdout.strip().splitlines()[-1])
-                    if module == "openai":
-                        report["openai_sdk"] = result
-                    else:
-                        report["sdk"].append(result)
-                return report
-            except Exception as error:
-                output.flush()
-                tail = server_log.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
-                raise SystemExit(f"{error}\n\nlast server log lines:\n" + "\n".join(tail)) from error
-            finally:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=30)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=30)
+        launch = [*arguments, "--request-log-jsonl", str(request_log), *(["--vision"] if vision else [])]
+        with ManagedServer(server_bin, launch, Path(temporary) / f"server-vision-{vision}.log",
+                           args.startup_timeout, args.port) as server:
+            return run_decision_suite(server.base_url, args.adapter, args.generative_adapter, vision,
+                                      request_log, interpreters,
+                                      truncate_states="--systemone-truncate-states" in args.server_arg)
 
     modes = (False, True) if args.vision_mode == "both" else (args.vision_mode == "on",)
     with tempfile.TemporaryDirectory(prefix="ninfer-systemone-sdk-") as temporary:

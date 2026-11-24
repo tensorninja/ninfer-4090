@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ninfer/targets/inkling2/decision.h>
 #include <ninfer/targets/inkling2/lane_state.h>
 #include <ninfer/targets/inkling2/schedule.h>
 
@@ -104,6 +105,14 @@ struct DSparkConfig {
     static constexpr std::array<int, 2> local_layer_ids{0, 2};
     // Visits whose input hidden state the drafter reads, plus the final output (48).
     static constexpr std::array<int, 4> target_visits{5, 23, 41, 48};
+};
+
+// System One decisions (docs/maintainer/inkling-2-mini-lora-adapters.md): the decision adapter's
+// pointer head projects final-norm readouts of width `hidden` to `pointer_dim`. It rides in the
+// adapter's LoRA slot, so decisions need the LoRA pool.
+struct DecisionConfig {
+    static constexpr int pointer_dim = inkling2::kDecisionPointerDim;
+    static constexpr int hidden      = TextConfig::hidden;
 };
 
 // config.json `vision_config`.

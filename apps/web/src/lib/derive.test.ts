@@ -970,7 +970,7 @@ test('schema-24 image decision timing splits vision out of state without double 
   )
   expect(summary.stateTokensPerSecond).toBe(1000)
   const facts = renderToStaticMarkup(
-    createElement(EngineFacts, { facts: { kind: 'done', record }, onGoLive: () => {} }),
+    createElement(EngineFacts, { facts: { kind: 'done', record }, target: {}, onGoLive: () => {} }),
   )
   expect(facts).toContain('2 images')
   expect(facts).toContain('512')

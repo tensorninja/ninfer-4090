@@ -83,6 +83,26 @@ def post(url, api_key, payload, timeout):
         return error.code, json.loads(error.read() or b"{}")
 
 
+def served_target(url, api_key):
+    """The loaded target, its KV codec and its state cap, from the server's /telemetry.
+
+    The cap is the target's declared state limit, or the lane context when that is smaller.
+    A point above the cap cannot be measured: the server either rejects it or reads fewer tokens.
+    """
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    request = urllib.request.Request(url.rstrip("/") + "/telemetry", headers=headers)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        telemetry = json.loads(response.read())
+    surface = telemetry["systemone"]
+    if not surface.get("supported"):
+        raise RuntimeError("the server has no System One decision adapter")
+    max_context = telemetry["memory"]["max_context"]
+    return {"target": surface["target"], "kv_cache": surface["kv_cache"],
+            "binding": surface["binding"], "max_state_tokens": surface["max_state_tokens"],
+            "max_row_tokens": surface["max_row_tokens"], "max_context": max_context,
+            "state_cap": min(surface["max_state_tokens"], max_context)}
+
+
 class RequestLog:
     """Reads decision_done records appended to the server's JSONL request log."""
 
@@ -264,7 +284,9 @@ def main():
     parser.add_argument("--mode", choices=("cached", "cold"), required=True,
                         help="must match the server's prefix-reuse and continuation settings")
     parser.add_argument("--states", default="300,8192,65000",
-                        help="target state sizes in tokens (kev truncates states above 65,535)")
+                        help="target state sizes in tokens, each at most the served state cap "
+                             "(the target's declared state limit or the lane context, whichever "
+                             "is smaller)")
     parser.add_argument("--questions", default="1,6,16")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--words-per-token", type=float, default=0.75)
@@ -274,10 +296,20 @@ def main():
     args = parser.parse_args()
     args.endpoint = args.url.rstrip("/") + "/typesafe/v1/systemone"
 
+    served = served_target(args.url, args.api_key)
+    states = [int(value) for value in args.states.split(",")]
+    over = [value for value in states if value > served["state_cap"]]
+    if over:
+        print(f"state sizes {over} exceed the {served['state_cap']}-token state cap of "
+              f"{served['target']} (declared {served['max_state_tokens']}, lane context "
+              f"{served['max_context']})", file=sys.stderr)
+        return 2
+    print(json.dumps({"served": served}), file=sys.stderr, flush=True)
+
     log = RequestLog(args.log)
     words = corpus()
     rows, summaries = [], []
-    for state_index, target in enumerate(int(value) for value in args.states.split(",")):
+    for state_index, target in enumerate(states):
         # Each state size gets its own text, so a cached point never restores another's state.
         state = calibrate(args, log, words, target, args.seed + state_index)
         for question_count in (int(value) for value in args.questions.split(",")):
@@ -291,10 +323,13 @@ def main():
                 continue
             summaries.append(summary)
             print(json.dumps(summary), file=sys.stderr, flush=True)
+    print(f"{served['target']} · {served['binding']} · KV {served['kv_cache']} · state cap "
+          f"{served['state_cap']}\n")
     print_table(summaries)
     if args.json:
         with open(args.json, "w") as f:
-            json.dump({"mode": args.mode, "rows": rows, "summaries": summaries}, f, indent=1)
+            json.dump({"mode": args.mode, "served": served, "rows": rows, "summaries": summaries},
+                      f, indent=1)
     return 0 if summaries else 1
 
 

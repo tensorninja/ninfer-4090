@@ -2,6 +2,7 @@
 
 #include "artifact/reader.h"
 #include "targets/inkling2_mini/impl/load/bindings.h"
+#include "targets/inkling2_mini/impl/load/lora_bindings.h"
 #include "targets/inkling2_mini/impl/variant.h"
 
 #include <stdexcept>
@@ -9,6 +10,8 @@
 #include <utility>
 
 namespace ninfer::targets::inkling2_mini::detail {
+
+static_assert(Package::supports_decisions == Variant::supports_decisions);
 
 class LoadPlan::Impl {
 public:
@@ -93,6 +96,41 @@ detail::LoadInventory Package::inventory(const LoadedModel& model) {
     };
 }
 
+runtime::lora::Discovery Package::discover_lora(const EngineOptions& options) {
+    return runtime::lora::discover_pool(
+        options.lora, detail::lora_pool_spec(),
+        artifact::FingerprintCacheOptions{.directory = options.continuation_cache.directory,
+                                          .cache_namespace =
+                                              options.continuation_cache.cache_namespace});
+}
+
+LoraAttachment Package::attach_lora(LoadedModel& model, runtime::lora::Discovery discovery,
+                                    DeviceContext& device) {
+    if (discovery.pool.empty()) { return {}; }
+    detail::LoadedModelData& data = model.impl_->data;
+    data.lora_bank            = std::make_unique<runtime::lora::Bank>(std::move(discovery), device);
+    runtime::lora::Bank& bank = *data.lora_bank;
+    data.runtime.lora         = detail::bind_lora_view(bank);
+
+    LoraAttachment attachment;
+    attachment.adapters.reserve(bank.pool().size());
+    for (const runtime::lora::PoolEntry& entry : bank.pool()) {
+        LoraAdapterInfo info{.name = entry.name, .kind = entry.kind, .rank = entry.rank};
+        if (entry.kind == LoraAdapterKind::Decision) {
+            info.temperature  = entry.decision.temperature;
+            info.pointer_dim  = static_cast<std::uint32_t>(detail::DecisionConfig::pointer_dim);
+            info.description  = entry.decision.description;
+            info.release_date = entry.decision.release_date;
+        }
+        attachment.adapters.push_back(std::move(info));
+    }
+    attachment.rank         = bank.profile().rank;
+    attachment.slots        = bank.slots();
+    attachment.device_bytes = bank.device_bytes();
+    attachment.file_bytes   = bank.pool_file_bytes();
+    return attachment;
+}
+
 Package::Frontend Package::make_frontend(const LoadedModel& model, PrefixCheckpointPolicy) {
     const detail::LoadedModelData& data = model.impl().data;
     return inkling2::make_frontend(data.frontend, data.tokenizer, data.runtime.features);
@@ -100,8 +138,9 @@ Package::Frontend Package::make_frontend(const LoadedModel& model, PrefixCheckpo
 
 Package::SequencePlanner Package::make_sequence_planner(DeviceContext& device,
                                                         const EngineOptions& options,
-                                                        WeightsProfile) {
-    return inkling2::make_sequence_planner<detail::Variant>(device, options);
+                                                        WeightsProfile,
+                                                        runtime::lora::StartupSlots lora) {
+    return inkling2::make_sequence_planner<detail::Variant>(device, options, lora);
 }
 
 std::unique_ptr<Package::Program>

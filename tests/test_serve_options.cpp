@@ -30,6 +30,9 @@ int main() {
     int failures = 0;
 
     const ServeOptions defaults = parse({"ninfer-serve", "model.ninfer"});
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--systemone-truncate-states"})
+                          .systemone_truncate_states,
+                      "System One truncation flag not applied");
     failures += check(defaults.allow_prefix_reuse, "prefix reuse is not enabled by default");
     failures +=
         check(defaults.prefix_checkpoint_policy == ninfer::PrefixCheckpointPolicy::RollingTool,

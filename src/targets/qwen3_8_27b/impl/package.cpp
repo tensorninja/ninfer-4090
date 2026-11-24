@@ -94,36 +94,26 @@ Package::construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&
     return std::unique_ptr<LoadedModel>(new LoadedModel(std::move(impl)));
 }
 
-LoraAttachment Package::attach_lora(LoadedModel& model, const EngineOptions& options,
+runtime::lora::Discovery Package::discover_lora(const EngineOptions& options) {
+    return runtime::lora::discover_pool(
+        options.lora, detail::lora_pool_spec(),
+        artifact::FingerprintCacheOptions{.directory = options.continuation_cache.directory,
+                                          .cache_namespace =
+                                              options.continuation_cache.cache_namespace});
+}
+
+LoraAttachment Package::attach_lora(LoadedModel& model, runtime::lora::Discovery discovery,
                                     DeviceContext& device) {
-    if (model.impl_ == nullptr) { throw std::invalid_argument("loaded model is empty"); }
-    if (options.lora.directory.empty()) { return {}; }
-    if (options.lora.slots == 0) {
-        throw std::invalid_argument("a LoRA adapter directory needs at least one resident slot");
-    }
-
-    // Adapter fingerprints share the base artifact's fingerprint cache, so the pool's SHA-256
-    // identities are computed once per file rather than once per process.
-    detail::LoraDiscovery discovery = detail::discover_lora_pool(
-        options.lora, artifact::FingerprintCacheOptions{
-                          .directory       = options.continuation_cache.directory,
-                          .cache_namespace = options.continuation_cache.cache_namespace});
-
+    if (discovery.pool.empty()) { return {}; }
     detail::LoadedModelData& data = model.impl_->data;
-    data.lora_bank =
-        std::make_unique<detail::LoraBank>(std::move(discovery), options.lora.slots, device);
-    const detail::LoraBank& bank = *data.lora_bank;
+    data.lora_bank            = std::make_unique<runtime::lora::Bank>(std::move(discovery), device);
+    runtime::lora::Bank& bank = *data.lora_bank;
 
-    // `StartupFeatures` froze the workspace layout and the schedule before the pool was scanned
-    // and must not be rewritten here: the plan the Program is constructed against carries the
-    // requested slot count, and rewriting it would fail the frozen-features check. A pool smaller
-    // than the request commits fewer slabs, and the bank's executed slot count and rank live on
-    // the model view, which is what bounds every selection.
-    data.runtime.lora = bank.view();
+    data.runtime.lora = detail::bind_lora_view(bank);
 
     LoraAttachment attachment;
     attachment.adapters.reserve(bank.pool().size());
-    for (const detail::LoraPoolEntry& entry : bank.pool()) {
+    for (const runtime::lora::PoolEntry& entry : bank.pool()) {
         LoraAdapterInfo info{.name = entry.name, .kind = entry.kind, .rank = entry.rank};
         if (entry.kind == LoraAdapterKind::Decision) {
             info.temperature  = entry.decision.temperature;
@@ -151,8 +141,9 @@ Package::Frontend Package::make_frontend(const LoadedModel& model,
 
 Package::SequencePlanner Package::make_sequence_planner(DeviceContext& device,
                                                         const EngineOptions& options,
-                                                        WeightsProfile weights_profile) {
-    return qwen3_8::make_sequence_planner<detail::Variant>(device, options, weights_profile);
+                                                        WeightsProfile weights_profile,
+                                                        runtime::lora::StartupSlots lora) {
+    return qwen3_8::make_sequence_planner<detail::Variant>(device, options, weights_profile, lora);
 }
 
 std::unique_ptr<Package::Program>

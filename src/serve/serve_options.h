@@ -69,6 +69,7 @@ struct ServeOptions {
     // Empty binds the pool's only decision adapter, or leaves the alias unbound when there are
     // several.
     std::string systemone_default;
+    bool systemone_truncate_states = false;
     bool allow_prefix_reuse = true;
     bool enable_thinking =
         true; // default thinking mode for the generation prompt (--no-thinking opts out)

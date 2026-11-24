@@ -162,6 +162,10 @@ if(NINFER_BUILD_INKLING2_MINI)
     NEEDS_SOURCE_DIR
     LIBRARIES ninfer_inkling2_frontend ninfer_inkling_tool_call_parser)
   set_tests_properties(ninfer_inkling2_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_inkling2_decision_layout_real_test
+    SOURCES targets/inkling2/test_decision_layout_real.cpp
+    LIBRARIES ninfer_inkling2_frontend)
+  set_tests_properties(ninfer_inkling2_decision_layout_real_test PROPERTIES SKIP_RETURN_CODE 77)
   ninfer_add_test(ninfer_inkling_tool_call_parser_test
     SOURCES test_inkling_tool_call_parser.cpp
     LIBRARIES ninfer_inkling_tool_call_parser)
@@ -203,6 +207,29 @@ if(NINFER_BUILD_INKLING2_MINI)
     SOURCES targets/inkling2_mini/test_vision_real.cpp
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_inkling2_mini_vision_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # LoRA through the public Engine, opt-in through NINFER_INKLING2_MINI_WEIGHTS and
+  # NINFER_INKLING2_MINI_LORA_{ZERO,ATTN,MOE,ALL}.
+  ninfer_add_test(ninfer_inkling2_mini_lora_real_test
+    SOURCES targets/inkling2_mini/test_engine_lora_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_inkling2_mini_lora_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # System One decisions through the public Engine, opt-in through NINFER_INKLING2_MINI_WEIGHTS
+  # and NINFER_INKLING2_MINI_LORA_DECISION.
+  ninfer_add_test(ninfer_inkling2_mini_decision_real_test
+    SOURCES targets/inkling2_mini/test_engine_decision_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_inkling2_mini_decision_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Pool identity and slot staging, opt-in through NINFER_INKLING2_MINI_LORA_{ATTN,EXPERTS}.
+  ninfer_add_test(ninfer_inkling2_mini_lora_pool_test
+    SOURCES targets/inkling2_mini/test_lora_pool.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_inkling2_mini_lora_pool_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export)
+  target_link_libraries(ninfer_inkling2_mini_lora_pool_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_inkling2_mini_lora_pool_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 if(NINFER_BUILD_QWEN3_8_27B)
   ninfer_add_test(ninfer_qwen3_8_27b_prefix_real_test
@@ -260,6 +287,24 @@ endif()
 ninfer_add_test(ninfer_openai_schema_test
   SOURCES test_openai_schema.cpp
   LIBRARIES ninfer_serve)
+# Model discovery is checked against each registered package's declared identity and limits.
+if(NINFER_BUILD_QWEN3_8_FAMILY)
+  target_include_directories(ninfer_openai_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export)
+endif()
+if(NINFER_BUILD_QWEN3_8_27B)
+  target_include_directories(ninfer_openai_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export)
+endif()
+if(NINFER_BUILD_QWEN3_6_35B_A3B)
+  target_include_directories(ninfer_openai_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6_35b_a3b/export)
+endif()
+if(NINFER_BUILD_INKLING2_MINI)
+  target_include_directories(ninfer_openai_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+endif()
 ninfer_add_test(ninfer_responses_schema_test
   SOURCES test_responses_schema.cpp
   LIBRARIES ninfer_serve)
@@ -337,6 +382,7 @@ set(ninfer_op_tests
   scatter
   pointer_head
   relative_attention
+  relative_attention_segmented
   position
   block_attention_residual
   short_conv

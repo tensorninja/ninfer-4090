@@ -90,6 +90,8 @@ private:
     std::string binding_;
     KvCacheStorage kv_cache_   = KvCacheStorage::BFloat16;
     std::uint32_t max_context_ = 0;
+    std::uint32_t max_state_tokens_ = 0;
+    bool truncate_states_           = false;
     bool prefix_reuse_         = true;
 };
 

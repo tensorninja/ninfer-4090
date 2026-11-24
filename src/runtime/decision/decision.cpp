@@ -1,14 +1,11 @@
-#include "targets/qwen3_8/impl/frontend/decision_template.h"
+#include "runtime/decision/decision.h"
 
 #include <algorithm>
-#include <cstddef>
-#include <cstdint>
 #include <limits>
 #include <stdexcept>
-#include <string>
-#include <vector>
+#include <utility>
 
-namespace ninfer::targets::qwen3_8::frontend_internal {
+namespace ninfer::runtime::decision {
 namespace {
 
 constexpr std::string_view kBrokenBar = "\xC2\xA6";
@@ -17,8 +14,8 @@ bool is_word_byte(char c) noexcept {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
 }
 
-void append_text(std::vector<TokenId>& tokens, const Tokenizer& tokenizer, std::string_view text) {
-    const std::vector<int> ids = tokenizer.encode(escape_decision_text(text));
+void append_text(std::vector<TokenId>& tokens, const TextEncoder& encode, std::string_view text) {
+    const std::vector<TokenId> ids = encode(escape_decision_text(text));
     tokens.insert(tokens.end(), ids.begin(), ids.end());
 }
 
@@ -31,6 +28,25 @@ std::uint32_t checked_u32(std::size_t value) {
 
 } // namespace
 
+std::size_t admit_state(std::vector<TokenId>& tokens, DecisionStateOverflow overflow,
+                        bool has_images) {
+    if (tokens.size() <= kMaxStateTokens) { return 0; }
+    if (has_images || overflow == DecisionStateOverflow::Reject) {
+        throw DecisionStateTooLong(tokens.size(), kMaxStateTokens);
+    }
+    const auto discarded = tokens.size() - kMaxStateTokens;
+    tokens.resize(kMaxStateTokens);
+    return discarded;
+}
+
+std::uint64_t decision_context_tokens(const DecisionLayout& layout) noexcept {
+    std::uint32_t longest = 0;
+    for (const DecisionBranch& branch : layout.branches) {
+        longest = std::max(longest, branch.length);
+    }
+    return static_cast<std::uint64_t>(layout.state_tokens()) + longest;
+}
+
 std::string escape_decision_text(std::string_view text) {
     std::string escaped;
     escaped.reserve(text.size());
@@ -41,7 +57,8 @@ std::string escape_decision_text(std::string_view text) {
         if (text[pos] == '<' && pos + 1 < text.size() && text[pos + 1] == '|') {
             std::size_t end = pos + 2;
             while (end < text.size() && is_word_byte(text[end])) { ++end; }
-            if (end > pos + 2 && end + 1 < text.size() && text[end] == '|' && text[end + 1] == '>') {
+            if (end > pos + 2 && end + 1 < text.size() && text[end] == '|' &&
+                text[end + 1] == '>') {
                 escaped.push_back('<');
                 escaped.append(kBrokenBar);
                 escaped.append(text.substr(pos + 2, end - pos - 2));
@@ -57,28 +74,29 @@ std::string escape_decision_text(std::string_view text) {
     return escaped;
 }
 
-DecisionDelimiters resolve_decision_delimiters(const Tokenizer& tokenizer) {
-    return DecisionDelimiters{.state        = tokenizer.token_id(kDecisionDelimiterNames[0]),
-                              .question     = tokenizer.token_id(kDecisionDelimiterNames[1]),
-                              .option_open  = tokenizer.token_id(kDecisionDelimiterNames[2]),
-                              .option_close = tokenizer.token_id(kDecisionDelimiterNames[3]),
-                              .decide       = tokenizer.token_id(kDecisionDelimiterNames[4])};
+Delimiters resolve_delimiters(const DelimiterNames& names, const TokenLookup& token_id) {
+    return Delimiters{.state        = token_id(names[0]),
+                      .question     = token_id(names[1]),
+                      .option_open  = token_id(names[2]),
+                      .option_close = token_id(names[3]),
+                      .decide       = token_id(names[4])};
 }
 
-void layout_decision_branches(const Tokenizer& tokenizer, const DecisionDelimiters& delimiters,
-                              const DecisionInput& input, DecisionPrompt& prompt) {
+void layout_decision_branches(const TextEncoder& encode, const Delimiters& delimiters,
+                              const DecisionInput& input, std::size_t state_tokens,
+                              DecisionLayout& layout) {
     if (input.questions.empty()) {
         throw std::invalid_argument("a decision needs at least one question");
     }
-    std::vector<TokenId>& tokens = prompt.branch_tokens;
-    const auto state_tokens      = checked_u32(prompt.state.token_ids.size());
+    std::vector<TokenId>& tokens = layout.branch_tokens;
+    const auto state             = checked_u32(state_tokens);
 
-    DecisionSummary& summary = prompt.summary;
-    summary.state_tokens     = state_tokens;
+    DecisionSummary& summary = layout.summary;
+    summary.state_tokens     = state;
     summary.questions        = checked_u32(input.questions.size());
-    prompt.branches.reserve(input.questions.size());
+    layout.branches.reserve(input.questions.size());
 
-    const std::uint32_t row_budget = kDecisionMaxRowTokens - state_tokens;
+    const std::uint32_t row_budget = kMaxRowTokens - state;
     for (const DecisionQuestion& question : input.questions) {
         if (question.options.empty() || question.options.size() > kMaximumDecisionOptions) {
             throw std::invalid_argument("a decision question needs 1 to 255 options");
@@ -87,11 +105,11 @@ void layout_decision_branches(const Tokenizer& tokenizer, const DecisionDelimite
         const std::size_t begin = tokens.size();
         branch.begin            = checked_u32(begin);
         tokens.push_back(delimiters.question);
-        append_text(tokens, tokenizer, question.instructions);
+        append_text(tokens, encode, question.instructions);
         branch.option_readouts.reserve(question.options.size());
         for (const std::string& option : question.options) {
             tokens.push_back(delimiters.option_open);
-            append_text(tokens, tokenizer, option);
+            append_text(tokens, encode, option);
             tokens.push_back(delimiters.option_close);
             branch.option_readouts.push_back(checked_u32(tokens.size() - 1 - begin));
         }
@@ -99,16 +117,16 @@ void layout_decision_branches(const Tokenizer& tokenizer, const DecisionDelimite
         const std::size_t length = tokens.size() - begin;
         if (length > row_budget) {
             throw DecisionInputError("branch too long: " + std::to_string(length) +
-                                     " tokens with a " + std::to_string(state_tokens) +
-                                     "-token state (row limit " +
-                                     std::to_string(kDecisionMaxRowTokens) + ")");
+                                     " tokens with a " + std::to_string(state) +
+                                     "-token state (row limit " + std::to_string(kMaxRowTokens) +
+                                     ")");
         }
         branch.length = static_cast<std::uint32_t>(length);
         summary.options += static_cast<std::uint32_t>(question.options.size());
         summary.longest_branch = std::max(summary.longest_branch, branch.length);
-        prompt.branches.push_back(std::move(branch));
+        layout.branches.push_back(std::move(branch));
     }
     summary.branch_tokens = checked_u32(tokens.size());
 }
 
-} // namespace ninfer::targets::qwen3_8::frontend_internal
+} // namespace ninfer::runtime::decision

@@ -1,6 +1,8 @@
 #include "block_scaled_oracle.h"
 #include "ninfer/ops/block_scaled_experts.h"
 #include "core/device.h"
+#include "core/decode_graph.h"
+#include <optional>
 #include <fstream>
 #include <cstring>
 #include <iostream>
@@ -126,7 +128,43 @@ Inputs inputs(int prototypes) {
     return p;
 }
 
-std::vector<double> oracle(const Bank& up, const Bank& down, const Inputs& p, int proto) {
+struct Factors {
+    int rank, k;
+    size_t as, bs;
+    std::vector<uint16_t> a, b;
+    DeviceBuffer da, db;
+
+    Factors(int rank, int k)
+        : rank(rank), k(k), as(E * rank * k + 8), bs(E * H * rank + 16), a(2 * as), b(2 * bs),
+          da(a.size() * 2), db(b.size() * 2) {
+        std::mt19937 gen(k + rank);
+        for (auto* plane : {&a, &b})
+            for (auto& v : *plane) v = bf((int(gen() % 257) - 128) / 1024.f);
+        da.copy_from_host(a.data(), da.bytes);
+        db.copy_from_host(b.data(), db.bytes);
+    }
+
+    ops::ExpertLoraSite view() const { return {da.p, db.p, 2 * as, 2 * bs}; }
+
+    void add(std::vector<double>& base, const std::vector<float>& x, int e, int slot) const {
+        if (slot < 0) return;
+        std::vector<double> low(rank), out(H);
+        for (int r = 0; r < rank; r++)
+            for (int j = 0; j < k; j++)
+                low[r] += double(x[j]) * from_bf(a[slot * as + (e * rank + r) * k + j]);
+        for (int n = 0; n < H; n++) {
+            out[n] = base[n % base.size()];
+            for (int r = 0; r < rank; r++)
+                out[n] += low[r] * from_bf(b[slot * bs + (e * H + n) * rank + r]);
+        }
+        base.swap(out);
+    }
+};
+
+int adapter_slot(int proto) { return (proto + 1) % 3 - 1; }
+
+std::vector<double> oracle(const Bank& up, const Bank& down, const Inputs& p, int proto,
+                           const std::optional<Factors>& u, const std::optional<Factors>& d) {
     std::vector<float> x(H);
     for (int j = 0; j < H; j++) x[j] = from_bf(p.x[proto * H + j]);
     auto ax = quant(x, up.nv);
@@ -134,6 +172,7 @@ std::vector<double> oracle(const Bank& up, const Bank& down, const Inputs& p, in
     for (int rank = 0; rank < 8; rank++) {
         int e   = p.ids[8 * proto + rank];
         auto gu = up.project(e, ax);
+        if (u) u->add(gu, x, e, adapter_slot(proto));
         std::vector<float> y(I);
         for (int i = 0; i < I; i++) {
             double g = from_bf(bf(gu[2 * i % gu.size()])),
@@ -143,15 +182,23 @@ std::vector<double> oracle(const Bank& up, const Bank& down, const Inputs& p, in
             y[i] = from_bf(bf(a));
         }
         auto z = down.project(e, quant(y, up.nv));
+        if (d) d->add(z, y, e, adapter_slot(proto));
         for (int j = 0; j < H; j++) out[j] += from_bf(bf(z[j % z.size()]));
     }
     return out;
 }
 
-void run(bool nv, bool bench, const std::string& fixture) {
+void run(bool nv, bool bench, const std::string& fixture, int rank) {
     auto f = nv ? ops::ExpertBlockFormat::Nvfp4 : ops::ExpertBlockFormat::Mxfp8;
     Bank up(nv, H), down(nv, I);
+    std::optional<Factors> u, d;
+    if (rank) {
+        u.emplace(rank, H);
+        d.emplace(rank, I);
+    }
     auto p    = inputs(16);
+    if (rank && !bench)
+        for (int i = 1; i < 4; i++) std::copy_n(p.ids.data(), 8, p.ids.data() + i * 8);
     bool real = !fixture.empty();
     if (real) {
         up.load_checkpoint(fixture);
@@ -162,10 +209,11 @@ void run(bool nv, bool bench, const std::string& fixture) {
     std::vector<std::vector<double>> ref;
     std::vector<std::vector<float>> first(16);
     if (!bench)
-        for (int i = 0; i < (real ? 1 : 16); i++) ref.push_back(oracle(up, down, p, i));
+        for (int i = 0; i < (real ? 1 : 16); i++) ref.push_back(oracle(up, down, p, i, u, d));
     double peak = 0, norm = 0;
     for (int t : (real    ? std::vector<int>{1}
                   : bench ? std::vector<int>{1, 8, 4096}
+                  : rank  ? std::vector<int>{1, 8, 64, 129, 1025}
                           : std::vector<int>{1, 2, 3, 7, 8, 9, 17, 24, 25, 64, 127, 128, 129, 257,
                                              1024, 1025})) {
         std::vector<uint16_t> x(t * H);
@@ -184,7 +232,7 @@ void run(bool nv, bool bench, const std::string& fixture) {
         dg.copy_from_host(gammas.data(), dg.bytes);
         Tensor xt(dx.p, DType::BF16, {H, t}), it(di.p, DType::I32, {8, t}),
             gt(dg.p, DType::FP32, {8, t}), ot(out.p, DType::FP32, {H, t});
-        size_t bytes = ops::block_scaled_experts_workspace_capacity_bytes(f, 1, t);
+        size_t bytes = ops::block_scaled_experts_workspace_capacity_bytes(f, 1, t, rank);
         WorkspaceArena arena(bytes);
         WorkspaceArena planes(size_t(t) * 2400 + 3 * 256);
         auto act = ops::alloc_expert_activation(planes, f, t);
@@ -192,33 +240,78 @@ void run(bool nv, bool bench, const std::string& fixture) {
             ops::nvfp4_activation_quant(xt, act.codes, act.scales, act.amax, ctx.stream);
         else
             ops::mxfp8_activation_quant(xt, act.codes, act.scales, ctx.stream);
-        auto launch = [&] {
-            ops::block_scaled_experts(act, it, gt, f, up.view, down.view, ot, arena, ctx.stream);
+        DeviceBuffer ds(t * 4);
+        std::vector<int> slots(t);
+        for (int i = 0; i < t; i++) slots[i] = bench ? 0 : adapter_slot(proto(i));
+        ds.copy_from_host(slots.data(), ds.bytes);
+        ops::ExpertLora lora{xt, Tensor(ds.p, DType::I32, {t}),
+                             u ? u->view() : ops::ExpertLoraSite{},
+                             d ? d->view() : ops::ExpertLoraSite{}, rank};
+        auto launch = [&](bool adapt) {
+            ops::block_scaled_experts(act, it, gt, f, up.view, down.view, ot, arena, ctx.stream,
+                                      adapt ? &lora : nullptr);
         };
-        launch();
+        launch(rank);
         ctx.synchronize();
         if (bench) {
-            int loops = t <= 8 ? 64 : 4;
             // Sweep all 128 experts, not the same cached eight from the warm-up.
             // At T=8 alternate disjoint sets of 64; at T=4096 every bank is read.
             DeviceBuffer routes(p.ids.size() * sizeof(int));
             routes.copy_from_host(p.ids.data(), routes.bytes);
-            CudaEventTimer timer(ctx);
-            timer.start();
-            for (int i = 0; i < loops; i++) {
-                if (t <= 8) it.data = static_cast<int*>(routes.p) + ((i * t) % 16) * 8;
-                launch();
+            int visits = t <= 8 ? 16 / t : 1, loops = t <= 8 ? 48 : 2;
+            for (int mode : {0, 1, 2, 2, 1, 0}) {
+                // Two opposite-order sweeps: no bank, resident bank with base indices, active r16.
+                ds.fill(mode == 1 ? 255 : 0);
+                DecodeGraphDefinition def;
+                DecodeGraphExecutable exec;
+                def.capture(ctx.stream, [&] {
+                    for (int i = 0; i < visits; i++) {
+                        if (t <= 8) it.data = static_cast<int*>(routes.p) + i * t * 8;
+                        launch(mode != 0);
+                    }
+                });
+                exec.instantiate(def);
+                exec.launch(ctx.stream);
+                CudaEventTimer timer(ctx);
+                timer.start();
+                for (int i = 0; i < loops; i++) exec.launch(ctx.stream);
+                double ms      = timer.stop_ms() / (visits * loops);
+                size_t unique  = std::min(t * 8, E);
+                double traffic = double(unique) * H * (H + I) * (1. / up.pack + 1. / up.group);
+                std::cout << (nv ? "NV" : "MX") << " T=" << t << " mode=" << mode << " ws=" << bytes
+                          << " ms=" << ms << " unique-bank GB/s=" << traffic / ms / 1e6
+                          << " useful TF/s=" << (2. * t * 8 * H * (H + I)) / ms / 1e9 << '\n';
             }
-            double ms      = timer.stop_ms() / loops;
-            size_t unique  = std::min(t * 8, E);
-            double traffic = double(unique) * H * (H + I) * (1. / up.pack + 1. / up.group);
-            std::cout << (nv ? "NV" : "MX") << " T=" << t << " ws=" << bytes << " ms=" << ms
-                      << " unique-bank GB/s=" << traffic / ms / 1e6
-                      << " useful TF/s=" << (2. * t * 8 * H * (H + I)) / ms / 1e9 << '\n';
             continue;
         }
         std::vector<float> y(t * H);
         out.copy_to_host(y.data(), out.bytes);
+        if (rank) {
+            std::vector<float> base(y.size()), replay(y.size());
+            launch(false);
+            ctx.synchronize();
+            out.copy_to_host(base.data(), out.bytes);
+            for (int i = 0; i < t; i++)
+                if (slots[i] < 0 && std::memcmp(y.data() + i * H, base.data() + i * H, H * 4))
+                    throw std::runtime_error("mixed base row changed");
+            if (t == 8) {
+                DecodeGraphDefinition def;
+                DecodeGraphExecutable exec;
+                def.capture(ctx.stream, [&] { launch(true); });
+                exec.instantiate(def);
+                for (bool mixed : {false, true}) {
+                    if (mixed)
+                        ds.copy_from_host(slots.data(), ds.bytes);
+                    else
+                        ds.fill(255);
+                    exec.launch(ctx.stream);
+                    ctx.synchronize();
+                    out.copy_to_host(replay.data(), out.bytes);
+                    if (std::memcmp(replay.data(), mixed ? y.data() : base.data(), out.bytes))
+                        throw std::runtime_error("expert slot replay mismatch");
+                }
+            }
+        }
         for (int i = 0; i < t; i++) {
             int n = proto(i);
             if (first[n].empty())
@@ -247,9 +340,9 @@ void run(bool nv, bool bench, const std::string& fixture) {
                 throw std::runtime_error("expert oracle mismatch");
             }
         }
-        if (t == 17) {
+        if (t == 17 || (rank && t == 8)) {
             ot = Tensor(out.p, DType::BF16, {H, t});
-            launch();
+            launch(rank);
             ctx.synchronize();
             std::vector<uint16_t> h(t * H);
             out.copy_to_host(h.data(), h.size() * 2);
@@ -258,13 +351,17 @@ void run(bool nv, bool bench, const std::string& fixture) {
         }
     }
     if (!bench)
-        std::cout << (nv ? "NV" : "MX") << " expert max abs=" << peak << " max relative L2=" << norm
-                  << '\n';
+        std::cout << (nv ? "NV" : "MX") << " rank=" << rank << " expert max abs=" << peak
+                  << " max relative L2=" << norm << '\n';
 }
 } // namespace
 
 int main(int argc, char** argv) {
     bool bench          = argc == 2 && std::string(argv[1]) == "--bench";
     std::string fixture = argc == 3 && std::string(argv[1]) == "--fixture" ? argv[2] : "";
-    for (bool nv : {true, false}) run(nv, bench, fixture);
+    for (bool nv : {true, false})
+        for (int rank : bench              ? std::vector<int>{16}
+                        : !fixture.empty() ? std::vector<int>{0}
+                                           : std::vector<int>{0, 8, 16})
+            run(nv, bench, fixture, rank);
 }

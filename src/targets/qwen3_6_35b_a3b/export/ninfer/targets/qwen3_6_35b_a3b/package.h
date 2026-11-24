@@ -110,9 +110,9 @@ struct Package {
     [[nodiscard]] static Frontend make_frontend(
         const LoadedModel& model,
         PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool);
-    [[nodiscard]] static SequencePlanner make_sequence_planner(DeviceContext& device,
-                                                               const EngineOptions& options,
-                                                               WeightsProfile weights_profile);
+    [[nodiscard]] static SequencePlanner
+    make_sequence_planner(DeviceContext& device, const EngineOptions& options,
+                          WeightsProfile weights_profile, runtime::lora::StartupSlots lora = {});
     [[nodiscard]] static std::unique_ptr<Program>
     create_program(const LoadedModel& model, SequencePlan&& plan, DeviceContext& device,
                    std::string_view model_id, std::string_view weights_id,

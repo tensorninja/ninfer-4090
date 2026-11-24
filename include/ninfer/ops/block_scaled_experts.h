@@ -49,6 +49,21 @@ struct ExpertBank {
     Tensor codes, scales, amax, denominator;
 };
 
+// Slot-zero device pointers to contiguous BF16 A[128,r,K] and B[128,2304,r].
+// Strides between slots are in bytes; pointers and strides are 16-byte aligned.
+// Both pointers null omits the site. B includes alpha/r and any rank padding is zero.
+struct ExpertLoraSite {
+    const void *a = nullptr, *b = nullptr;
+    size_t a_stride = 0, b_stride = 0;
+};
+
+struct ExpertLora {
+    Tensor input; // Original BF16[T,2304], 16-byte aligned, before activation quantization.
+    Tensor slots; // Device I32[T]: -1 for base, otherwise a resident slot.
+    ExpertLoraSite gate_up, down;
+    int rank; // 8, 16, 32 or 64, common to the bank.
+};
+
 // Block-scaled top-8 SwiGLU. Encoded x[T,2304], I32 ids and FP32 gammas[T,8];
 // each row has eight distinct ids in [0,128). BF16 or FP32 destination[T,2304].
 // gate_up has (N,K)=(2304,2304) with gate/up in even/odd rows; down=(2304,1152).
@@ -61,11 +76,13 @@ struct ExpertBank {
 // g,u to BF16; compute BF16((4*tanh(g/4)*sigmoid(g))*(25*tanh(u/25))*gamma), quantize this row with
 // the same codec, then project down. Sum BF16 expert rows in rank order in FP32; cast once to the
 // destination dtype. Finite inference domain. No aliasing. Enqueued on stream. Caller-owned
-// workspace from a 256-byte aligned arena cursor.
+// workspace from a 256-byte aligned arena cursor. Optional LoRA adds B(A input) to each
+// FP32 projection before its BF16 rounding, reading original x for gate_up and the BF16
+// weighted SwiGLU (before re-quantization) for down. The rank intermediate is FP32.
 size_t block_scaled_experts_workspace_capacity_bytes(ExpertBlockFormat format, int min_tokens,
-                                                     int max_tokens);
+                                                     int max_tokens, int lora_rank = 0);
 void block_scaled_experts(const BlockScaledActivation& x, const Tensor& ids, const Tensor& gammas,
                           ExpertBlockFormat format, const ExpertBank& gate_up,
                           const ExpertBank& down, Tensor& destination, WorkspaceArena& workspace,
-                          cudaStream_t stream);
+                          cudaStream_t stream, const ExpertLora* lora = nullptr);
 } // namespace ninfer::ops

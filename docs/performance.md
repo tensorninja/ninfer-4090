@@ -435,14 +435,14 @@ Served behavior, v1 and v2 on the same build:
 | MTP3 acceptance, 30 requests | 56.2% | 57.6% |
 | MTP3 tokens per round | 2.68 | 2.73 |
 | Decode tok/s per request at concurrency 3 | 96.5 | 99.5 |
-| `decision-1` development accuracy, 1,264 questions | 87.10% | 87.18% |
-| `decision-1` development Brier score | 0.1841 | 0.1825 |
+| `qwen3.8-27b-decision-1` development accuracy, 1,264 questions | 87.10% | 87.18% |
+| `qwen3.8-27b-decision-1` development Brier score | 0.1841 | 0.1825 |
 
 The MTP workload is the three `long_decode_aime26` fixtures and the twelve cross-scenario fixtures,
 seeds 42 and 43, `rk4v4` KV, thinking replies capped at 16,384 tokens and other replies at 4,096.
-The decision check serves `decision-1` with BF16 KV. Its v1 accuracy matches the development row
+The decision check serves `qwen3.8-27b-decision-1` with BF16 KV. Its v1 accuracy matches the development row
 in [`qwen3.8-27b-lora-adapters.md`](maintainer/qwen3.8-27b-lora-adapters.md). The
-`decision-1` and `caveman-1` adapters predate v2 and were not retrained for it. `caveman-1` passes
+`qwen3.8-27b-decision-1` and `caveman-1` adapters predate v2 and were not retrained for it. `caveman-1` passes
 the real-artifact LoRA test on v2.
 
 ### `groupwise-int`
@@ -639,6 +639,76 @@ K=3 is the recommended setting at both batch sizes. K=2 leads by 4% on docs at B
 elsewhere. K=7 loses to plain decoding at B=3. The expert route that makes small verifies cheap is
 the per-slot projection, which the Op uses through 24 tokens per call. The grouped route,
 previously used above 8 tokens, cost 28.4 ms per B=3, K=2 round against 22.3 ms.
+
+### LoRA adapters
+
+Measured on 2026-11-22 on the same card (driver 615.71.09, CUDA 13.4, SM clock 2,615-2,730 MHz)
+with `rk4v4` KV and greedy decoding after a 4,096-token prompt. Each adapter is rank 16 on all
+24 layers, alone in a one-slot pool. Decode generates 256 tokens. Prefill is a 4,096-token
+prompt in 2,048-token chunks, three runs each, with the decision adapter's trained factors
+converted as a generative adapter.
+
+```bash
+build/bench/ninfer_inkling2_decode_bench --weights inkling2_mini.ninfer --kv-dtype rk4v4 \
+  --greedy -p 4096 -n 256 -b B [--lora-dir DIR --lora-slots 1 --adapter NAME]
+```
+
+| Adapter | B=1 decode | B=3 decode, aggregate | Prefill | Slot |
+|---|---:|---:|---:|---:|
+| none | 131.0 tok/s | 263.3 tok/s | 4,258 tok/s | |
+| attention sites | 121.6 (−7.2%) | 246.5 (−6.4%) | 3,920 (−7.9%) | 20.4 MiB |
+| attention and expert sites | 118.5 (−9.5%) | 244.7 (−7.1%) | | 776.4 MiB |
+
+Decode misses the 5% cost target. Rows without an adapter skip the LoRA kernels. The six
+pre-attention sites share one grouped shrink and expand call, and most of the remaining cost is
+graph serialization, not kernel time. The adapted decode graph adds about 240 nodes that run in
+series, and `sm_89` has no programmatic dependent launch to overlap them.
+
+An adapter pool also costs KV capacity. `--kv-capacity auto` with `rk4v4`, four lanes and
+`--max-context 262144` resolves the shared pool to:
+
+| Pool | KV capacity | Change |
+|---|---:|---:|
+| none | 420,480 tokens | |
+| one attention chat adapter | 390,336 | −30,144 |
+| one attention and expert chat adapter | 299,200 | −121,280 |
+| `inkling-2-mini-decision-1` | 291,136 | −129,344 |
+| `inkling-2-mini-decision-1` and an attention chat adapter, two slots | 288,512 | −131,968 |
+
+Any pool doubles the CUDA Graph allowance from 192 to 384 MiB, because base and adapted rows
+capture separate graph families. A pool with a decision adapter also reserves a 161.8 MiB
+long-branch save region per lane, 0.63 GiB across four lanes, and 209 MiB more workspace. These
+costs, not the 23 MiB slot, account for most of the decision adapter's loss.
+
+### System One decisions
+
+Measured with the same card and toolchain on 2026-11-22. One lane, a 73,728-token context and
+KV capacity, `inkling-2-mini-decision-1`, and the probe of the
+[Qwen decision measurement](#system-one-decision-latency). Its 8,205- and 65,000-token targets
+prepare 8,219 and 62,611 Inkling tokens. Q = 1, 6 and 16 give 2, 18 and 47 options over 17, 124
+and 327 branch tokens, each in one pass. The probe measures points at 301 and 8,219 tokens five
+times, and points at 62,611 tokens three times. The table gives medians in ms, BF16 / `rk4v4`.
+Cached states stay in L1 with `--continuation-cache-l1-mib 4096`. Cold states use
+`--continuation-cache off --no-prefix-reuse`.
+
+```bash
+build/apps/ninfer-serve inkling2_mini.ninfer --lora-dir lora/inkling-2-mini --kv-dtype bf16 \
+  --max-context 73728 --kv-capacity 73728 --max-concurrency 1 \
+  --continuation-cache-l1-mib 4096 --request-log-jsonl decisions.jsonl
+python3 scripts/decision_probe.py --url http://127.0.0.1:8080 --model inkling-2-mini-decision-1 \
+  --log decisions.jsonl --mode cached --states 301,8205 --questions 1,6,16 --repeats 5
+```
+
+| State tokens | Cached, Q = 1 | Q = 6 | Q = 16 | Cold, Q = 1 | Q = 6 | Q = 16 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 301 | 27.1 / 27.1 | 60.1 / 60.1 | 82.1 / 82.4 | 105.3 / 105.3 | 138.7 / 138.6 | 160.7 / 160.7 |
+| 8,219 | 28.5 / 28.6 | 70.0 / 70.3 | 107.6 / 109.0 | 2,086 / 2,090 | 2,128 / 2,132 | 2,166 / 2,173 |
+| 62,611 | 31.3 / 31.1 | 90.8 / 89.0 | 160.5 / 156.5 | 21,926 / 21,179 | 21,986 / 21,252 | 22,061 / 21,311 |
+
+Cold state prefill runs at 3,870 tok/s for 301 tokens, 4,000 / 3,990 for 8,219, and
+2,860 / 2,960 for 62,611. Inkling decisions run the same native A4/A8 expert routes as chat
+prefill, so unlike Qwen's decisions they keep chat's prefill rate. The KV codec moves cached
+latency by at most 3%.
 
 ## RTX 4090 (`sm_89`) long-context prefill
 
@@ -877,22 +947,19 @@ every configuration tried, and two-way split-K on the K = 5120 projections was s
 single full wave (39 vs 33 µs at T=2). The remaining growth from T=8 to T=16 is tensor-pipe
 overlap, not bandwidth.
 
-Two related settings were measured on the same protocol and left as they are. MTP K=4 loses to
+On the same protocol, MTP K=4 loses to
 K=3 at every batch (B=1/2/3: 88/130/163 tok/s against 98/151/172): the extra verify position adds
 more to the round (26.5 vs 24.0 ms at B=1) than its acceptance gain returns (2.43 vs 2.36 tokens
-per round). And a rank-16 LoRA adapter over seven sites (`cyberstrike-1.5-6500`) costs 1.8 ms
-per round - 7.5% at B=1, 4% at B=3 - which `nsys` attributes to 144 `lora_down`/`lora_up` pairs
-per forward rather than to bandwidth (the adapter is 84 MB). The down kernel ran on at most 16
-split-K blocks and took 8.5 µs median; raising the split cap to 64 blocks
-(`src/ops/launcher/lora_delta.h`) brings the pair from 15.2 µs to 11.1 µs, about 0.6 ms per
-round. The remaining cost is the two launches' latency chains, which a fused single-plane
-reduction could roughly halve again; that is the next LoRA step if adapter decode matters more
-than the batched-decode route above.
+per round).
+
+The grouped LoRA Op launches one shrink and one expand kernel for up to six sites. The sites
+share adapter selectors but can read different BF16 inputs. A negative selector skips both
+projections for that token. See the [grouped Op contract](../include/ninfer/ops/lora.h).
 
 ### System One decision latency
 
 Decisions were measured on the same card and toolchain with the decision adapter
-`decision-1` (rank 16 on the six registered modules, plus its pointer head). The KV
+`qwen3.8-27b-decision-1` (rank 16 on the six registered modules, plus its pointer head). The KV
 cache was BF16, the configuration decisions are qualified on
 ([System One fidelity](serving.md#system-one-fidelity)), with one lane and a 73,728-token context.
 `scripts/decision_probe.py` drives `/typesafe/v1/systemone` and reads every decision's
@@ -957,7 +1024,7 @@ stay within kev's per-question tolerance.
 One `ninfer-serve` process served chat and decisions at once on the same card and toolchain,
 2026-09-30: BF16 KV, MTP with three draft tokens, four lanes, a 32,768-token context, prefix reuse
 and the continuation cache at their defaults, and a two-slot adapter bank. The pool held
-`decision-1` and one generative adapter, a rank-16 style adapter on the same seven sites,
+`qwen3.8-27b-decision-1` and one generative adapter, a rank-16 style adapter on the same seven sites,
 so both stayed resident and no measured phase swapped. `scripts/dual_load_probe.py` ran three 90 s
 phases. Decisions alone is a closed loop: each decision is submitted as soon as the previous one
 returns, with six questions over one 8,162-token state that stays retained. Chat alone is two greedy

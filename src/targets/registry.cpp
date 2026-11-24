@@ -5,6 +5,7 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "runtime/engine/kv_capacity.h"
+#include "runtime/lora/bank.h"
 
 #include <chrono>
 #include <cstdint>
@@ -103,7 +104,10 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
 
     artifact::Binder binder(reader);
     auto load_plan        = Target::plan_load(binder, options, weights_profile);
-    auto sequence_planner = Target::make_sequence_planner(device, options, weights_profile);
+    runtime::lora::Discovery discovery;
+    if constexpr (Target::supports_lora) { discovery = Target::discover_lora(options); }
+    auto sequence_planner =
+        Target::make_sequence_planner(device, options, weights_profile, discovery.startup_slots());
     const runtime::SequenceCapacityCurve curve = sequence_planner.capacity_curve();
     const std::size_t preflight_runtime_bytes =
         runtime_bytes_after_planned_weights(load_plan.materialization().device_capacity_bytes);
@@ -120,7 +124,7 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
     // reads free memory that already excludes it.
     LoraAttachment lora;
     if constexpr (Target::supports_lora) {
-        lora = Target::attach_lora(*model, options, device);
+        lora = Target::attach_lora(*model, std::move(discovery), device);
         device.synchronize();
     }
     runtime::KvCapacityResolution capacity_resolution =

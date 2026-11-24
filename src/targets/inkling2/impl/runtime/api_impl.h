@@ -8,6 +8,7 @@
 #include "core/device.h"
 #include "targets/inkling2/impl/runtime/layout.h"
 #include "targets/inkling2/impl/runtime/program.h"
+#include "targets/inkling2/impl/runtime/decision_impl.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -21,7 +22,8 @@ namespace ninfer::targets::inkling2 {
 namespace detail {
 
 template <class Variant>
-[[nodiscard]] PlanInputs plan_inputs(const EngineOptions& options) {
+[[nodiscard]] PlanInputs plan_inputs(const EngineOptions& options,
+                                     runtime::lora::StartupSlots lora) {
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("Inkling2 max_concurrency must be in [1,8]");
     }
@@ -46,14 +48,15 @@ template <class Variant>
         .prefill_chunk   = std::min(options.prefill_chunk, options.max_context),
         .codec           = kv_codec(options.kv_cache),
         .features        = startup_features(options),
+        .lora            = lora,
         .use_cuda_graph  = options.use_cuda_graph,
     };
 }
 
 template <class Variant>
 [[nodiscard]] std::unique_ptr<SequencePlannerImpl<Variant>>
-make_sequence_planner_impl(const EngineOptions& options) {
-    const PlanInputs inputs           = plan_inputs<Variant>(options);
+make_sequence_planner_impl(const EngineOptions& options, runtime::lora::StartupSlots lora) {
+    const PlanInputs inputs           = plan_inputs<Variant>(options, lora);
     const std::uint32_t logical_pages = pages_for_tokens(inputs.capacity);
     const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);
     const std::uint64_t maximum_pages64 =
@@ -223,6 +226,37 @@ runtime::AdmissionResources Program<Variant>::admission_capacity() const noexcep
 }
 
 template <class Variant>
+bool Program<Variant>::ensure_adapter_resident(
+    std::int32_t adapter, const std::function<void(std::uint32_t)>& release_retained) {
+    return impl_->ensure_adapter_resident(adapter, release_retained);
+}
+
+template <class Variant>
+std::string Program<Variant>::adapter_scope(std::int32_t adapter) const {
+    return impl_->adapter_scope(adapter);
+}
+
+template <class Variant>
+std::uint64_t Program<Variant>::lora_stage_count() const noexcept {
+    return impl_->lora_residency.stage_count();
+}
+
+template <class Variant>
+double Program<Variant>::lora_stage_seconds() const noexcept {
+    return impl_->lora_residency.stage_seconds();
+}
+
+template <class Variant>
+std::vector<runtime::lora::SlotState> Program<Variant>::lora_slot_states() const {
+    return impl_->lora_slot_states();
+}
+
+template <class Variant>
+std::int32_t Program<Variant>::retained_lane_adapter(std::uint32_t lane) const noexcept {
+    return impl_->retained_lane_adapter(lane);
+}
+
+template <class Variant>
 runtime::PrefillStepResult
 Program<Variant>::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt,
                                      RequestPlan<Variant>&& plan,
@@ -233,6 +267,86 @@ Program<Variant>::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt
 template <class Variant>
 runtime::PrefillStepResult Program<Variant>::advance_prefill_lane(std::uint32_t lane) {
     return impl_->advance_prefill_lane(lane);
+}
+
+template <class Variant>
+RequestBasePlan<Variant>
+Program<Variant>::plan_decision_base(const DecisionPrompt& prompt,
+                                     const runtime::ResolvedDecisionOptions& options) {
+    return impl_->plan_decision_base(prompt, options);
+}
+
+template <class Variant>
+RequestPlan<Variant>
+Program<Variant>::plan_decision_for_lane(std::uint32_t lane, const DecisionPrompt& prompt,
+                                         const RequestBasePlan<Variant>& base) {
+    return impl_->plan_decision_for_lane(lane, prompt, base);
+}
+
+template <class Variant>
+runtime::PrefillStepResult
+Program<Variant>::start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt,
+                                      RequestPlan<Variant>&& plan,
+                                      runtime::TransientRegion transient) {
+    return impl_->start_decision_lane(lane, std::move(prompt), std::move(plan), transient);
+}
+
+template <class Variant>
+DecisionOutcome Program<Variant>::take_decision_lane(std::uint32_t lane) {
+    return impl_->take_decision_lane(lane);
+}
+
+template <class Variant>
+bool Program<Variant>::retained_lane_holds_decision(std::uint32_t lane) const noexcept {
+    return impl_->retained_lane_holds_decision(lane);
+}
+
+template <class Variant>
+std::optional<std::string>
+Program<Variant>::decision_state_alias(const DecisionPrompt& prompt) const {
+    return impl_->decision_state_alias(prompt);
+}
+
+template <class Variant>
+cache::ContinuationImage
+Program<Variant>::export_decision_state_background(std::uint32_t lane) const {
+    return impl_->export_decision_state_background(lane);
+}
+
+template <class Variant>
+std::uint32_t Program<Variant>::preflight_decision_state_metadata(
+    const cache::SessionCandidateDescriptor& candidate,
+    const DecisionPrompt& prompt) const noexcept {
+    try {
+        return impl_->preflight_decision_state_metadata(candidate, prompt);
+    } catch (...) { return 0; }
+}
+
+template <class Variant>
+std::uint32_t
+Program<Variant>::preflight_decision_state(const cache::ContinuationImage& image,
+                                           const DecisionPrompt& prompt, std::int32_t adapter,
+                                           std::uint32_t* divergence_tokens) const noexcept {
+    try {
+        return impl_->preflight_decision_state(image, prompt, adapter, divergence_tokens);
+    } catch (...) { return 0; }
+}
+
+template <class Variant>
+std::shared_ptr<DecodedContinuation>
+Program<Variant>::decode_decision_state(const cache::ContinuationImage& image) const {
+    return impl_->decode_decision_state(image);
+}
+
+template <class Variant>
+ContinuationRestoreFailure Program<Variant>::import_decision_state_lane(
+    std::uint32_t lane, const cache::ContinuationImage& image, const DecodedContinuation& decoded,
+    const DecisionPrompt& prompt, std::int32_t adapter,
+    runtime::KvPageFootprint entitlement) noexcept {
+    try {
+        return impl_->import_decision_state_lane(lane, image, decoded, prompt, adapter,
+                                                 entitlement);
+    } catch (...) { return ContinuationRestoreFailure::DecodeFailed; }
 }
 
 template <class Variant>
@@ -421,8 +535,9 @@ void Program<Variant>::reset_memory_peaks() noexcept {
 }
 
 template <class Variant>
-SequencePlanner<Variant> make_sequence_planner(DeviceContext&, const EngineOptions& options) {
-    return SequencePlanner<Variant>(detail::make_sequence_planner_impl<Variant>(options));
+SequencePlanner<Variant> make_sequence_planner(DeviceContext&, const EngineOptions& options,
+                                               runtime::lora::StartupSlots lora) {
+    return SequencePlanner<Variant>(detail::make_sequence_planner_impl<Variant>(options, lora));
 }
 
 template <class Variant>
@@ -434,6 +549,11 @@ create_program(const typename Variant::ModelView& model, SequencePlan<Variant>&&
     if (!(plan.impl_->inputs.features == model.features)) {
         throw std::invalid_argument(
             "Inkling2 loaded model features do not match the sequence plan");
+    }
+    if (model.lora &&
+        (plan.impl_->inputs.lora.slots == 0 ||
+         model.lora->rank > static_cast<std::int32_t>(plan.impl_->inputs.lora.sizing_rank))) {
+        throw std::invalid_argument("Inkling2 LoRA bank does not fit the sequence plan");
     }
     auto impl = std::make_unique<detail::ProgramImpl<Variant>>(model, *plan.impl_, device, model_id,
                                                                weights_id, artifact_fingerprint);

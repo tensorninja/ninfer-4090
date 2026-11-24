@@ -98,6 +98,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/block_attention_residual.cu
   ops/launcher/swa.cu
   ops/launcher/relative_attention.cu
+  ops/launcher/relative_attention_segmented.cu
   ops/launcher/recurrent_readout.cu
   ops/launcher/block_context.cu
   ops/launcher/gqa_attention_decode.cu
@@ -407,12 +408,17 @@ if(NINFER_BUILD_APPS OR BUILD_TESTING)
   endif()
 endif()
 
+add_library(ninfer_runtime_decision STATIC runtime/decision/decision.cpp runtime/decision/plan.cpp)
+ninfer_internal_includes(ninfer_runtime_decision)
+
 # One cold closed registry plus the opaque public product Engine. Family and exact-target
 # directories contribute their sources directly to this single compile owner below.
 add_library(ninfer_engine STATIC
   targets/registry.cpp
   runtime/contract/sampling.cpp
-  runtime/engine/engine.cpp)
+  runtime/engine/engine.cpp
+  runtime/lora/bank.cpp
+  runtime/lora/slot_residency.cpp)
 ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
@@ -437,6 +443,7 @@ endif()
 
 target_link_libraries(ninfer_engine
   PRIVATE
+    ninfer_runtime_decision
     ninfer_artifact
     ninfer_continuation_cache
     ninfer_core

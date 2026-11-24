@@ -256,21 +256,27 @@ int run_canary_case(const char* label, const SiteShape& shape, std::int32_t rank
     return failures;
 }
 
-// Four sites sharing one activation, mirroring the attention projection group.
 int run_group_routing_case(std::int32_t rank, std::int32_t tokens, std::int32_t adapter_count,
-                           const std::vector<std::int32_t>& adapters) {
-    const std::array<SiteShape, 4> shapes{SiteShape{"query", 384, 512},
-                                          SiteShape{"gate", 384, 512},
-                                          SiteShape{"key", 128, 512},
-                                          SiteShape{"value", 128, 512}};
-    constexpr std::int32_t kColumns = 512;
+                           const std::vector<std::int32_t>& adapters, bool inkling = false) {
+    const std::vector<SiteShape> shapes =
+        inkling
+            ? std::vector<SiteShape>{{"query", 3072, 2304}, {"relative", 384, 2304},
+                                     {"gate", 3072, 2304},  {"sink", 24, 2304},
+                                     {"key", 1024, 2304},   {"value", 1024, 2304}}
+            : std::vector<SiteShape>{
+                  {"query", 384, 512}, {"gate", 384, 512}, {"key", 128, 512}, {"value", 128, 512}};
+    const int kColumns = shapes.front().k;
+    // Distinct input views for K and V; the remaining sites share Q.
+    const auto input_offset = [&](std::size_t i) -> std::size_t {
+        return inkling && i >= 4 ? (i - 3) * kColumns * tokens : 0;
+    };
 
     const std::size_t x_count = static_cast<std::size_t>(kColumns) * tokens;
-    std::vector<float> host_x(x_count);
+    std::vector<float> host_x(x_count * (inkling ? 3 : 1));
     fill_uniform(host_x, 909, -4.0f, 4.0f);
     round_to_bf16(host_x);
     const auto x_bits = encode_bf16(host_x);
-    GuardedDeviceBuffer device_x(x_count * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_x(host_x.size() * sizeof(std::uint16_t));
     device_x.copy_from_host(x_bits.data(), device_x.bytes());
 
     GuardedDeviceBuffer device_index(adapters.size() * sizeof(std::int32_t));
@@ -327,7 +333,11 @@ int run_group_routing_case(std::int32_t rank, std::int32_t tokens, std::int32_t 
     destinations.reserve(dest_tensors.size());
     for (auto& tensor : dest_tensors) { destinations.push_back(&tensor); }
 
-    Tensor x_tensor(device_x.data(), DType::BF16, {kColumns, tokens});
+    std::vector<Tensor> inputs;
+    for (std::size_t i = 0; i < shapes.size(); ++i) {
+        inputs.emplace_back(static_cast<std::uint16_t*>(device_x.data()) + input_offset(i),
+                            DType::BF16, std::initializer_list<int>{kColumns, tokens});
+    }
     Tensor index_tensor(device_index.data(), DType::I32,
                         {static_cast<std::int32_t>(adapters.size())});
 
@@ -335,20 +345,40 @@ int run_group_routing_case(std::int32_t rank, std::int32_t tokens, std::int32_t 
         ops::lora_delta_add_workspace_capacity_bytes(
             rank, static_cast<std::int32_t>(shapes.size()), tokens, tokens) +
         4096);
-    ops::lora_delta_add(x_tensor, group, index_tensor, destinations, workspace, nullptr);
+    ops::lora_delta_add(inputs, group, index_tensor, destinations, workspace, nullptr);
     cuda_synchronize();
 
     int failures = 0;
     for (std::size_t index = 0; index < shapes.size(); ++index) {
         SiteBuffers& site            = *buffers[index];
         const std::size_t dest_count = static_cast<std::size_t>(site.n) * tokens;
-        const auto expected = lora_oracle(site.host_dest, host_x, site.host_a, site.host_b,
-                                          adapters, site.n, site.k, rank, tokens);
+        const auto begin             = host_x.begin() + input_offset(index);
+        const auto expected = lora_oracle(site.host_dest, {begin, begin + x_count}, site.host_a,
+                                          site.host_b, adapters, site.n, site.k, rank, tokens);
         const std::string label =
             std::string("lora_delta_add group site ") + shapes[index].name;
         failures += verify_pointwise(label.c_str(), from_device_bf16(site.dest.data(), dest_count),
                                      expected, lora_bf16_criterion());
         failures += site.dest.verify_guards(label.c_str());
+        if (inkling) {
+            // Replay the same tokens as singleton calls; check every output bit,
+            // independently of the FP64 check of the grouped result above.
+            const auto grouped = from_device<std::uint16_t>(site.dest.data(), dest_count);
+            site.dest.copy_from_host(encode_bf16(site.host_dest).data(), site.dest.bytes());
+            ops::LoraGroup one = group;
+            one.site_count     = 1;
+            one.sites[0]       = group.sites[index];
+            for (int t = 0; t < tokens; ++t) {
+                auto x    = inputs[index].slice(1, t, 1);
+                auto y    = dest_tensors[index].slice(1, t, 1);
+                auto slot = index_tensor.slice(0, t / (tokens / index_tensor.ne[0]), 1);
+                std::array<Tensor*, 1> out{&y};
+                ops::lora_delta_add(x, one, slot, out, workspace, nullptr);
+            }
+            failures +=
+                verify_exact("grouped/singleton",
+                             from_device<std::uint16_t>(site.dest.data(), dest_count), grouped);
+        }
     }
     return failures;
 }
@@ -472,7 +502,7 @@ int run_rejection_cases() {
     });
     expect_throw("site count above bound", [&] {
         ops::LoraGroup group = valid;
-        group.site_count     = 5;
+        group.site_count     = ops::kMaximumLoraSites + 1;
         ops::lora_delta_add(x, group, index, destinations, workspace, nullptr);
     });
     expect_throw("adapter index dtype", [&] {
@@ -532,8 +562,8 @@ int main() {
         const SiteShape shape{"rank sweep", 512, 1024};
         const std::string label =
             std::string("lora_delta_add rank ") + std::to_string(rank);
-        failures += run_dense_case(label.c_str(), shape, rank, 5, 1,
-                                   std::vector<std::int32_t>{0}, 31 + rank);
+        failures += run_dense_case(label.c_str(), shape, rank, 17, 1, std::vector<std::int32_t>{0},
+                                   31 + rank);
     }
 
     // Canary: orientation, indexing, and isolation.
@@ -554,6 +584,10 @@ int main() {
                                        std::vector<std::int32_t>{7, 6, 5, 4, 3, 2});
     failures += run_group_routing_case(16, 5, 2, std::vector<std::int32_t>{1, -1, 0, -1, 1});
     failures += run_base_column_is_untouched_case();
+    failures += run_group_routing_case(16, 12, 2, {1, -1, 0}, true);
+    failures += run_group_routing_case(16, 21, 2, {1, -1, 0}, true);
+    failures += run_dense_case("Inkling output", {"output", 2304, 3072}, 16, 3, 1, {0}, 303);
+    failures += run_dense_case("BF16-aligned tails", {"tail", 39, 257}, 16, 21, 2, {1, -1, 0}, 305);
 
     // A [width, batch] verify tile routes per sequence: one index entry covers `width` columns.
     // T=12 with 3 entries is width 4; T=12 with 6 entries is width 2.

@@ -1,5 +1,6 @@
 #include "serve/openai_schema.h"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <chrono>
@@ -933,6 +934,15 @@ static Json model_object(const OpenAIModel& model, std::int64_t created) {
                         : Json::array({"/v1/chat/completions", "/v1/responses", "/v1/messages"});
     if (model.decisions) { payload["max_state_tokens"] = model.max_state_tokens; }
     return payload;
+}
+
+OpenAIModel decision_model(std::string id, const DecisionLimits& limits, std::uint32_t max_context,
+                           bool vision) {
+    return {.id               = std::move(id),
+            .context_window   = std::min(max_context, limits.max_row_tokens),
+            .vision           = vision,
+            .decisions        = true,
+            .max_state_tokens = std::min(max_context, limits.max_state_tokens)};
 }
 
 std::string make_models_list(std::span<const OpenAIModel> models, std::int64_t created) {

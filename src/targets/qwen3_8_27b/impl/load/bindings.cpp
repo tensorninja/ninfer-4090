@@ -1,7 +1,7 @@
 #include "targets/qwen3_8_27b/impl/load/bindings.h"
 
 #include "artifact/typed_binding.h"
-#include "targets/qwen3_8_27b/impl/load/lora_bindings.h" // complete LoraBank for ~LoadedModelData
+#include "runtime/lora/bank.h" // complete Bank for ~LoadedModelData
 
 #include <algorithm>
 #include <array>

@@ -27,6 +27,15 @@ ops::ExpertBlockFormat format(ExpertCodec codec) {
                                        : ops::ExpertBlockFormat::Mxfp8;
 }
 
+// A banked per-expert site as the Op's slot-zero planes; an absent site omits its correction.
+ops::ExpertLoraSite expert_site(const runtime::lora::SiteWeights& site) {
+    if (!site.present()) { return {}; }
+    return ops::ExpertLoraSite{.a        = site.a.data,
+                               .b        = site.b.data,
+                               .a_stride = site.a_adapter_stride,
+                               .b_stride = site.b_adapter_stride};
+}
+
 constexpr float kEps = TextConfig::rms_epsilon;
 
 L2PrefetchRange dense_range(const Weight& weight) {
@@ -117,19 +126,20 @@ void Variant::blend(const LoopControllerPayload& weights,
         sync, stream);
 }
 
-std::size_t Variant::post_mixer_workspace_bytes(int max_tokens) {
+std::size_t Variant::post_mixer_workspace_bytes(int max_tokens, int lora_rank) {
     // Two route planes and at most three activation planes. MX has the largest payload.
     const std::size_t planes =
         5U * 256U + static_cast<std::size_t>(max_tokens) * (8U * 8U + 2304 + 72);
     return planes + std::max({ops::sigmoid_top8_quant_workspace_capacity_bytes(1, max_tokens),
                               ops::block_scaled_experts_workspace_capacity_bytes(
-                                  ops::ExpertBlockFormat::Nvfp4, 1, max_tokens),
+                                  ops::ExpertBlockFormat::Nvfp4, 1, max_tokens, lora_rank),
                               ops::block_scaled_experts_workspace_capacity_bytes(
-                                  ops::ExpertBlockFormat::Mxfp8, 1, max_tokens)});
+                                  ops::ExpertBlockFormat::Mxfp8, 1, max_tokens, lora_rank)});
 }
 
 void Variant::post_mixer(const PostMixerPayload& weights, const Tensor& x, Tensor& out,
-                         WorkspaceArena& workspace, cudaStream_t stream) {
+                         const inkling2::ExpertLoraCall* lora, WorkspaceArena& workspace,
+                         cudaStream_t stream) {
     const std::int32_t tokens = x.ne[1];
     auto scope                = workspace.scope();
     Tensor ids    = workspace.alloc(DType::I32, {TextConfig::experts_per_token, tokens});
@@ -138,8 +148,18 @@ void Variant::post_mixer(const PostMixerPayload& weights, const Tensor& x, Tenso
     auto activation           = ops::alloc_expert_activation(workspace, f, tokens);
     ops::sigmoid_top8_quant(x, weights.router_weight, weights.router_bias, ids, gammas, f,
                             activation, workspace, stream);
+    if (lora == nullptr) {
+        ops::block_scaled_experts(activation, ids, gammas, f, bank(weights.gate_up),
+                                  bank(weights.down), out, workspace, stream);
+        return;
+    }
+    const ops::ExpertLora expert{.input   = x,
+                                 .slots   = lora->slots,
+                                 .gate_up = expert_site(*lora->gate_up),
+                                 .down    = expert_site(*lora->down),
+                                 .rank    = lora->rank};
     ops::block_scaled_experts(activation, ids, gammas, f, bank(weights.gate_up), bank(weights.down),
-                              out, workspace, stream);
+                              out, workspace, stream, &expert);
 }
 
 } // namespace ninfer::targets::inkling2_mini::detail

@@ -4,6 +4,7 @@
 // alias bound to one of them. The pool is fixed when the server starts, so the catalog is read
 // once per page load.
 
+import { GLOSSARY, type Definition } from '../lib/glossary'
 import type { Protocol } from './request'
 
 export interface ModelCard {
@@ -19,6 +20,7 @@ export interface ModelCard {
   max_context: number
   prefix_reuse?: boolean
   max_state_tokens?: number
+  truncate_states?: boolean
   vision?: boolean
 }
 
@@ -74,6 +76,9 @@ export function parseCatalog(data: unknown, protocol: Protocol = 'typesafe'): Mo
             kv_cache: typeof m.kv_cache === 'string' ? m.kv_cache : '',
             max_context: typeof m.max_context === 'number' ? m.max_context : 0,
             prefix_reuse: m.prefix_reuse === true,
+            max_state_tokens:
+              typeof m.max_state_tokens === 'number' ? m.max_state_tokens : undefined,
+            truncate_states: typeof m.truncate_states === 'boolean' ? m.truncate_states : undefined,
           },
         ]
       : [],
@@ -146,5 +151,20 @@ export function modelOptions(
   return options
 }
 
-/** Whether decisions on this KV codec are qualified to kev's serving tolerance; only BF16 is. */
-export const rotatedCodec = (kv: string) => /^rk/i.test(kv)
+/**
+ * The caution a decision on KV codec `kv` carries under the fidelity docs/serving.md publishes for
+ * the loaded `target`, or null on a codec that target qualifies. Each target has its own bar:
+ * Qwen3.8-27B meets kev's on bf16 and int8, and Inkling 2 Mini qualifies bf16 and rk4v4 against
+ * its FP32 reference. An unreported target is cautioned on every codec but bf16.
+ */
+export function codecCaution(target: string | undefined, kv: string): Definition | null {
+  if (!kv) return null
+  switch (target) {
+    case 'qwen3_8_27b':
+      return /^rk/i.test(kv) ? GLOSSARY.kvCodecCautionQwen : null
+    case 'inkling2_mini':
+      return kv === 'bf16' || kv === 'rk4v4' ? null : GLOSSARY.kvCodecCautionInkling
+    default:
+      return kv === 'bf16' ? null : GLOSSARY.kvCodecCaution
+  }
+}

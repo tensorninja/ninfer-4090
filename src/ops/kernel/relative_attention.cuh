@@ -103,6 +103,136 @@ __device__ inline unsigned pair(const T* p) {
     return *reinterpret_cast<const unsigned*>(p);
 }
 
+// QK, online softmax and PV of one staged 16-key tile at absolute position `tile` for a thread's
+// two query rows. Key j is visible to row i when j <= last[i] and, on rings, pos[i]-j < 1024. A
+// fully masked tile leaves the row's state unchanged, so the result of a row never depends on the
+// tiles staged for other rows of its CTA.
+template <Codec C, bool Compensated>
+__device__ __forceinline__ void
+relative_tile(const Stage<C> (*sk)[136], const Stage<C> (*sv)[136], const BF (*kr)[136],
+              const unsigned (&qa)[8][4], const float (&rel)[2][16], const int (&pos)[2],
+              const int (&last)[2], int tile, const BF* proj, float (&acc)[16][4], float (&mx)[2],
+              float (&sum)[2]) {
+    const int l = threadIdx.x % 32, gr = l / 4, sub = l % 4;
+    float sc[2][4] = {};
+    unsigned weights[4];
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            relative_mma<C>(sc[n][0], sc[n][1], sc[n][2], sc[n][3], qa[k][0], qa[k][1], qa[k][2],
+                            qa[k][3], pair(sk[8 * n + gr] + 16 * k + 2 * sub),
+                            pair(sk[8 * n + gr] + 16 * k + 8 + 2 * sub));
+        if constexpr (Compensated) {
+            float corr[4] = {};
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                mma_bf16(corr[0], corr[1], corr[2], corr[3], qa[k][0], qa[k][1], qa[k][2], qa[k][3],
+                         pair(kr[8 * n + gr] + 16 * k + 2 * sub),
+                         pair(kr[8 * n + gr] + 16 * k + 8 + 2 * sub));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sc[n][j] += corr[j];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        float ma = mx[i];
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int key    = tile + 8 * n + 2 * sub + j;
+                int dist   = pos[i] - key;
+                float bias = 0;
+                if (static_cast<unsigned>(dist) < 1024u) {
+#pragma unroll
+                    for (int f = 0; f < 16; ++f)
+                        bias = fmaf(rel[i][f], float(proj[1024 * f + dist]), bias);
+                }
+                auto& s = sc[n][2 * i + j];
+                s       = key <= last[i] && (C != Codec::Ring || dist < 1024)
+                              ? fmaf(s, 0.08838834764831844f, bias)
+                              : -CUDART_INF_F;
+                ma      = fmaxf(ma, s);
+            }
+        }
+        ma          = fmaxf(ma, __shfl_xor_sync(0xffffffff, ma, 1));
+        ma          = fmaxf(ma, __shfl_xor_sync(0xffffffff, ma, 2));
+        float alpha = ma == mx[i] ? 1.f : expf(mx[i] - ma);
+        mx[i]       = ma;
+        float den   = 0;
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            float v0 = sc[n][2 * i] == -CUDART_INF_F ? 0 : expf(sc[n][2 * i] - ma);
+            float v1 = sc[n][2 * i + 1] == -CUDART_INF_F ? 0 : expf(sc[n][2 * i + 1] - ma);
+            weights[2 * n + i] = probability_pair<C>(v0, v1);
+            den += v0 + v1;
+        }
+        den += __shfl_xor_sync(0xffffffff, den, 1);
+        den += __shfl_xor_sync(0xffffffff, den, 2);
+        sum[i] = fmaf(alpha, sum[i], den);
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            acc[n][2 * i] *= alpha;
+            acc[n][2 * i + 1] *= alpha;
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < 16; ++n) {
+        unsigned v0, v1;
+        ldmatrix_x2_t(v0, v1, smem_addr(&sv[l % 16][8 * n]));
+        relative_mma<C>(acc[n][0], acc[n][1], acc[n][2], acc[n][3], weights[0], weights[1],
+                        weights[2], weights[3], v0, v1);
+    }
+}
+
+// Fixed-order merge of a query row's n split partials at ptr (stride 130) with its sink, then the
+// sigmoid output gate. One 128-thread CTA per row; factors holds n floats of shared memory.
+__device__ __forceinline__ void relative_merge_row(const float* ptr, int n, float sink,
+                                                   const BF* gate, BF* out, bool rotated,
+                                                   float* factors) {
+    __shared__ float tmp[128];
+    const int d = threadIdx.x;
+    float m     = sink;
+    for (int s = d; s < n; s += 128) m = fmaxf(m, ptr[s * 130 + 128]);
+    tmp[d] = m;
+    __syncthreads();
+    for (int off = 64; off; off >>= 1) {
+        if (d < off) tmp[d] = fmaxf(tmp[d], tmp[d + off]);
+        __syncthreads();
+    }
+    m = tmp[0];
+    __syncthreads();
+    float den = d == 0 ? expf(sink - m) : 0;
+    for (int s = d; s < n; s += 128) {
+        float a    = expf(ptr[s * 130 + 128] - m);
+        factors[s] = a;
+        den        = fmaf(a, ptr[s * 130 + 129], den);
+    }
+    tmp[d] = den;
+    __syncthreads();
+    for (int off = 64; off; off >>= 1) {
+        if (d < off) tmp[d] += tmp[d + off];
+        __syncthreads();
+    }
+    den = tmp[0];
+    if (rotated) __syncthreads();
+    float num = 0;
+    for (int s = 0; s < n; ++s) num = fmaf(factors[s], ptr[s * 130 + d], num);
+    if (rotated) {
+        tmp[d] = num / den;
+        __syncthreads();
+        if (d < 64) {
+            int i   = (d / 32) * 64 + d % 32;
+            float x = tmp[i], y = tmp[i + 32];
+            gqa_kv_hadamard64(x, y);
+            out[i]      = __float2bfloat16(x * sigmoid(float(gate[i])));
+            out[i + 32] = __float2bfloat16(y * sigmoid(float(gate[i + 32])));
+        }
+    } else
+        out[d] = __float2bfloat16(num / den * sigmoid(float(gate[d])));
+}
+
 // Four warps share a 16-key K/V tile. Each warp packs five query columns times three GQA
 // heads into the M axis. This very same MMA arithmetic also handles a single live query.
 template <Codec C>
@@ -205,77 +335,7 @@ __global__ void relative_partial_kernel(const BF* q, const BF* r, const BF* proj
                 }
             }
         __syncthreads();
-        float sc[2][4] = {};
-        unsigned weights[4];
-#pragma unroll
-        for (int n = 0; n < 2; ++n) {
-            {
-#pragma unroll
-                for (int k = 0; k < 8; ++k)
-                    relative_mma<C>(sc[n][0], sc[n][1], sc[n][2], sc[n][3], qa[k][0], qa[k][1],
-                                    qa[k][2], qa[k][3], pair(sk[8 * n + gr] + 16 * k + 2 * sub),
-                                    pair(sk[8 * n + gr] + 16 * k + 8 + 2 * sub));
-                if constexpr (compensated) {
-                    float corr[4] = {};
-#pragma unroll
-                    for (int k = 0; k < 8; ++k)
-                        mma_bf16(corr[0], corr[1], corr[2], corr[3], qa[k][0], qa[k][1], qa[k][2],
-                                 qa[k][3], pair(kr[8 * n + gr] + 16 * k + 2 * sub),
-                                 pair(kr[8 * n + gr] + 16 * k + 8 + 2 * sub));
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) sc[n][j] += corr[j];
-                }
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            float ma = mx[i];
-#pragma unroll
-            for (int n = 0; n < 2; ++n) {
-#pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    int dist   = pos[i] - (tile + 8 * n + 2 * sub + j);
-                    float bias = 0;
-                    if (static_cast<unsigned>(dist) < 1024u) {
-#pragma unroll
-                        for (int f = 0; f < 16; ++f)
-                            bias = fmaf(rel[i][f], float(proj[1024 * f + dist]), bias);
-                    }
-                    auto& s = sc[n][2 * i + j];
-                    s       = dist >= 0 && (C != Codec::Ring || dist < 1024)
-                                  ? fmaf(s, 0.08838834764831844f, bias)
-                                  : -CUDART_INF_F;
-                    ma      = fmaxf(ma, s);
-                }
-            }
-            ma          = fmaxf(ma, __shfl_xor_sync(0xffffffff, ma, 1));
-            ma          = fmaxf(ma, __shfl_xor_sync(0xffffffff, ma, 2));
-            float alpha = ma == mx[i] ? 1.f : expf(mx[i] - ma);
-            mx[i]       = ma;
-            float den   = 0;
-#pragma unroll
-            for (int n = 0; n < 2; ++n) {
-                float v0 = sc[n][2 * i] == -CUDART_INF_F ? 0 : expf(sc[n][2 * i] - ma);
-                float v1 = sc[n][2 * i + 1] == -CUDART_INF_F ? 0 : expf(sc[n][2 * i + 1] - ma);
-                weights[2 * n + i] = probability_pair<C>(v0, v1);
-                den += v0 + v1;
-            }
-            den += __shfl_xor_sync(0xffffffff, den, 1);
-            den += __shfl_xor_sync(0xffffffff, den, 2);
-            sum[i] = fmaf(alpha, sum[i], den);
-#pragma unroll
-            for (int n = 0; n < 16; ++n) {
-                acc[n][2 * i] *= alpha;
-                acc[n][2 * i + 1] *= alpha;
-            }
-        }
-#pragma unroll
-        for (int n = 0; n < 16; ++n) {
-            unsigned v0, v1;
-            ldmatrix_x2_t(v0, v1, smem_addr(&sv[l % 16][8 * n]));
-            relative_mma<C>(acc[n][0], acc[n][1], acc[n][2], acc[n][3], weights[0], weights[1],
-                            weights[2], weights[3], v0, v1);
-        }
+        relative_tile<C, compensated>(sk, sv, kr, qa, rel, pos, pos, tile, proj, acc, mx, sum);
         __syncthreads();
     }
 #pragma unroll
@@ -294,8 +354,9 @@ __global__ void relative_partial_kernel(const BF* q, const BF* r, const BF* proj
         }
 }
 
-__global__ void relative_merge_kernel(const BF* sinks, const BF* gate, RelativeParams p,
-                                      RelativePlan plan, int begin, const float* scratch, BF* out) {
+static __global__ void relative_merge_kernel(const BF* sinks, const BF* gate, RelativeParams p,
+                                             RelativePlan plan, int begin, const float* scratch,
+                                             BF* out) {
     int h = blockIdx.y, b = blockIdx.z, c = blockIdx.x, t = b * p.width + begin + c,
         d         = threadIdx.x;
     long long row = static_cast<long long>(t) * 24 + h;
@@ -310,45 +371,7 @@ __global__ void relative_merge_kernel(const BF* sinks, const BF* gate, RelativeP
     const float* ptr =
         scratch + ((((b * plan.columns + c) * 24 + h) * plan.splits) + first - group_first) * 130;
     extern __shared__ float factors[];
-    __shared__ float tmp[128];
-    float m = sinks[row];
-    for (int s = d; s < n; s += 128) m = fmaxf(m, ptr[s * 130 + 128]);
-    tmp[d] = m;
-    __syncthreads();
-    for (int off = 64; off; off >>= 1) {
-        if (d < off) tmp[d] = fmaxf(tmp[d], tmp[d + off]);
-        __syncthreads();
-    }
-    m = tmp[0];
-    __syncthreads();
-    float den = d == 0 ? expf(float(sinks[row]) - m) : 0;
-    for (int s = d; s < n; s += 128) {
-        float a    = expf(ptr[s * 130 + 128] - m);
-        factors[s] = a;
-        den        = fmaf(a, ptr[s * 130 + 129], den);
-    }
-    tmp[d] = den;
-    __syncthreads();
-    for (int off = 64; off; off >>= 1) {
-        if (d < off) tmp[d] += tmp[d + off];
-        __syncthreads();
-    }
-    den = tmp[0];
-    if (p.codec == Codec::R4) __syncthreads();
-    float num = 0;
-    for (int s = 0; s < n; ++s) num = fmaf(factors[s], ptr[s * 130 + d], num);
-    if (p.codec == Codec::R4) {
-        tmp[d] = num / den;
-        __syncthreads();
-        if (d < 64) {
-            int i   = (d / 32) * 64 + d % 32;
-            float x = tmp[i], y = tmp[i + 32];
-            gqa_kv_hadamard64(x, y);
-            out[row * 128 + i] = __float2bfloat16(x * sigmoid(float(gate[row * 128 + i])));
-            out[row * 128 + i + 32] =
-                __float2bfloat16(y * sigmoid(float(gate[row * 128 + i + 32])));
-        }
-    } else
-        out[row * 128 + d] = __float2bfloat16(num / den * sigmoid(float(gate[row * 128 + d])));
+    relative_merge_row(ptr, n, sinks[row], gate + row * 128, out + row * 128, p.codec == Codec::R4,
+                       factors);
 }
 } // namespace ninfer::ops::detail

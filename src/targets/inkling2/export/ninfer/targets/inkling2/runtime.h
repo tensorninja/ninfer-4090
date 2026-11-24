@@ -4,10 +4,12 @@
 #include "runtime/cache/continuation_cache.h"
 #include "runtime/contract/transient_region.h"
 #include "runtime/contract/types.h"
+#include "runtime/lora/slot_residency.h"
 #include <ninfer/targets/inkling2/frontend.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -40,6 +42,8 @@ struct CapturedContinuation {
 };
 
 struct FamilyTypes {
+    using DecisionPrompt      = inkling2::DecisionPrompt;
+    using DecisionOutcome     = inkling2::DecisionOutcome;
     using PreparedPrompt      = inkling2::PreparedPrompt;
     using OutputSession       = inkling2::OutputSession;
     using PublishedOutput     = inkling2::PublishedOutput;
@@ -118,7 +122,8 @@ public:
 
 // The engine-internal fixed-lane execution surface of the Inkling2 family. The call contract is
 // the Qwen3.8 family Program's (src/targets/qwen3_8/export/ninfer/targets/qwen3_8/runtime.h),
-// without the decision and LoRA calls the package does not declare.
+// including its LoRA residency and System One decision calls. Decisions need the LoRA pool, whose
+// adapter slots carry the pointer heads.
 template <class Variant>
 class Program {
 public:
@@ -143,11 +148,53 @@ public:
     can_admit_lane_after_retained_eviction(std::uint32_t lane,
                                            const RequestPlan<Variant>& plan) const noexcept;
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
+    [[nodiscard]] bool
+    ensure_adapter_resident(std::int32_t adapter,
+                            const std::function<void(std::uint32_t)>& release_retained);
+    [[nodiscard]] std::string adapter_scope(std::int32_t adapter) const;
+    [[nodiscard]] std::uint64_t lora_stage_count() const noexcept;
+    [[nodiscard]] double lora_stage_seconds() const noexcept;
+    [[nodiscard]] std::vector<runtime::lora::SlotState> lora_slot_states() const;
+    [[nodiscard]] std::int32_t retained_lane_adapter(std::uint32_t lane) const noexcept;
     [[nodiscard]] runtime::PrefillStepResult start_prefill_lane(std::uint32_t lane,
                                                                 PreparedPrompt&& prompt,
                                                                 RequestPlan<Variant>&& plan,
                                                                 runtime::TransientRegion transient);
+    // Advances a staged generation prefill or a decision by one unit.
     [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane);
+    // System One decisions: a prefill-only lane whose units are its state chunks, branch passes
+    // and long-branch chunks. take_decision_lane returns the probabilities and, when the plan
+    // allows reuse, leaves the state [0, state_tokens) retained for a later decision of the same
+    // adapter. A decision-state image (`@decision/inkling2/v1/` aliases) serves only a decision of
+    // exactly that state, adapter and preprocessing.
+    [[nodiscard]] RequestBasePlan<Variant>
+    plan_decision_base(const DecisionPrompt& prompt,
+                       const runtime::ResolvedDecisionOptions& options);
+    [[nodiscard]] RequestPlan<Variant> plan_decision_for_lane(std::uint32_t lane,
+                                                              const DecisionPrompt& prompt,
+                                                              const RequestBasePlan<Variant>& base);
+    [[nodiscard]] runtime::PrefillStepResult
+    start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt, RequestPlan<Variant>&& plan,
+                        runtime::TransientRegion transient);
+    [[nodiscard]] DecisionOutcome take_decision_lane(std::uint32_t lane);
+    [[nodiscard]] bool retained_lane_holds_decision(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::optional<std::string>
+    decision_state_alias(const DecisionPrompt& prompt) const;
+    [[nodiscard]] cache::ContinuationImage
+    export_decision_state_background(std::uint32_t lane) const;
+    [[nodiscard]] std::uint32_t
+    preflight_decision_state_metadata(const cache::SessionCandidateDescriptor& candidate,
+                                      const DecisionPrompt& prompt) const noexcept;
+    [[nodiscard]] std::uint32_t
+    preflight_decision_state(const cache::ContinuationImage& image, const DecisionPrompt& prompt,
+                             std::int32_t adapter,
+                             std::uint32_t* divergence_tokens = nullptr) const noexcept;
+    [[nodiscard]] std::shared_ptr<DecodedContinuation>
+    decode_decision_state(const cache::ContinuationImage& image) const;
+    [[nodiscard]] ContinuationRestoreFailure
+    import_decision_state_lane(std::uint32_t lane, const cache::ContinuationImage& image,
+                               const DecodedContinuation& decoded, const DecisionPrompt& prompt,
+                               std::int32_t adapter, runtime::KvPageFootprint entitlement) noexcept;
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
                  std::span<const runtime::RoundBudget> budgets);
@@ -209,7 +256,8 @@ private:
 
 template <class Variant>
 [[nodiscard]] SequencePlanner<Variant> make_sequence_planner(DeviceContext& device,
-                                                             const EngineOptions& options);
+                                                             const EngineOptions& options,
+                                                             runtime::lora::StartupSlots lora);
 
 template <class Variant>
 [[nodiscard]] std::unique_ptr<Program<Variant>>
