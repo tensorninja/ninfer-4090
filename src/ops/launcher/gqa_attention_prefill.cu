@@ -5,6 +5,7 @@
 #include "ops/common/math.h"
 #include "ops/kernel/gqa_attention_prefill_bf16.cuh"
 #include "ops/kernel/gqa_attention_prefill_i8.cuh"
+#include "ops/kernel/gqa_attention_prefill_mr4.cuh"
 #include "core/device.h" // CUDA_CHECK
 
 #include <cstdint>
@@ -30,29 +31,45 @@ void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& po
                                   static_cast<unsigned>(Geometry::QHeads), 1u);
         const Tensor& cache_k_scale = cache.k_scale_pages;
         const Tensor& cache_v_scale = cache.v_scale_pages;
-        const auto launch_i8 = [&]<bool PackedV, bool RotateK, bool RotateV, bool PackedK, bool E8Root>() {
+        const auto launch_i8        = [&]<bool PackedV, bool RotateK, bool RotateV, bool E8Root>() {
             static const cudaError_t attr_i8 = cudaFuncSetAttribute(
-                gqa_attention_prefill_i8_kernel<Geometry, PackedV, RotateK, RotateV, PackedK, E8Root, Metadata>,
+                gqa_attention_prefill_i8_kernel<Geometry, PackedV, RotateK, RotateV, E8Root,
+                                                       Metadata>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, kGqaPrefillI8SmemBytes);
             CUDA_CHECK(attr_i8);
-            gqa_attention_prefill_i8_kernel<Geometry, PackedV, RotateK, RotateV, PackedK, E8Root, Metadata>
+            gqa_attention_prefill_i8_kernel<Geometry, PackedV, RotateK, RotateV, E8Root, Metadata>
                 <<<attention_grid, kGqaPrefillI8Threads, kGqaPrefillI8SmemBytes, stream>>>(
-                static_cast<const __nv_bfloat16*>(q.data),
-                static_cast<const std::int8_t*>(cache_k.data),
-                static_cast<const std::uint8_t*>(cache_v.data),
-                static_cast<const __half*>(cache_k_scale.data),
-                static_cast<const __half*>(cache_v_scale.data), metadata,
-                static_cast<const std::int32_t*>(positions.data), scale,
-                static_cast<__nv_bfloat16*>(out.data), tokens);
+                    static_cast<const __nv_bfloat16*>(q.data),
+                    static_cast<const std::int8_t*>(cache_k.data),
+                    static_cast<const std::uint8_t*>(cache_v.data),
+                    static_cast<const __half*>(cache_k_scale.data),
+                    static_cast<const __half*>(cache_v_scale.data), metadata,
+                    static_cast<const std::int32_t*>(positions.data), scale,
+                    static_cast<__nv_bfloat16*>(out.data), tokens);
         };
         if (cache.e8_root) {
-            launch_i8.template operator()<true, true, true, false, true>();
+            launch_i8.template operator()<true, true, true, true>();
         } else if (cache.packed_k) {
-            launch_i8.template operator()<true, true, true, true, false>();
+            // rk4v4: both planes stay packed nibbles up to the Tensor Core operands.
+            static const cudaError_t attr_mr4 = cudaFuncSetAttribute(
+                gqa_attention_prefill_mr4_kernel<Geometry, Metadata>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, kGqaPrefillMr4SmemBytes);
+            CUDA_CHECK(attr_mr4);
+            const dim3 mr4_grid(static_cast<unsigned>(div_up(tokens, kGqaPrefillMr4Br)),
+                                static_cast<unsigned>(Geometry::QHeads), 1u);
+            gqa_attention_prefill_mr4_kernel<Geometry, Metadata>
+                <<<mr4_grid, kGqaPrefillMr4Threads, kGqaPrefillMr4SmemBytes, stream>>>(
+                    static_cast<const __nv_bfloat16*>(q.data),
+                    static_cast<const std::uint8_t*>(cache_k.data),
+                    static_cast<const std::uint8_t*>(cache_v.data),
+                    static_cast<const __half*>(cache_k_scale.data),
+                    static_cast<const __half*>(cache_v_scale.data), metadata,
+                    static_cast<const std::int32_t*>(positions.data), scale,
+                    static_cast<__nv_bfloat16*>(out.data), tokens);
         } else if (cache.packed_v) {
-            launch_i8.template operator()<true, true, true, false, false>();
+            launch_i8.template operator()<true, true, true, false>();
         } else {
-            launch_i8.template operator()<false, false, false, false, false>();
+            launch_i8.template operator()<false, false, false, false>();
         }
     } else {
         const dim3 attention_grid(static_cast<unsigned>(div_up(tokens, kGqaPrefillBr)),

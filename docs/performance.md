@@ -775,6 +775,43 @@ The ladder used the E8-lattice `rk4v4-e8` KV mode, which the midrise `rk4v4` cod
 (2,714-2,715 MHz mean SM clock, 461-465 W), the last `rk4v4-e8` build prefills at 2,520.6 tok/s and
 the `rk4v4` build at **2,577.9 tok/s** (+2.3%).
 
+#### Packed `rk4v4` attention
+
+The prompt attention Op's cost grows with cached context while the projections' cost does not, so
+it takes a growing share of long prompts. Its `rk4v4` route used to
+unpack both 4-bit planes into staged INT8 and FP16 tiles in shared memory before the Tensor Cores
+ran. The dedicated kernel `gqa_attention_prefill_mr4.cuh` now copies the packed planes with a
+three-stage `cp.async` pipeline and decodes them in registers: QK runs on
+`mma.m16n8k32.s8.u8` straight from the masked even and odd nibbles, and PV decodes `LDSM.trans`
+words to the FP16 operand. Eight score warps compute block *i* + 1 while eight value warps
+accumulate block *i*, with one CTA barrier per key block. Its output is bitwise identical to the
+staging route's on every tested shape, including both Qwen head geometries, fragmented block
+tables and ragged tiles.
+
+The attention kernel alone, at `W=1024` (24 query heads, `d=256`), 2,730 MHz:
+
+| Cached context | Staging route | Packed kernel | Speedup |
+|---:|---:|---:|---:|
+| 16,384 | 2.55 ms (167 TFLOP/s) | 1.64 ms (260 TFLOP/s) | 1.56× |
+| 65,536 | 9.87 ms (169 TFLOP/s) | 6.16 ms (270 TFLOP/s) | 1.60× |
+| 117,248 | 17.40 ms (170 TFLOP/s) | 11.14 ms (266 TFLOP/s) | 1.56× |
+
+At 65,536, 270 TFLOP/s is 79% of the card's 342.9 TFLOP/s FP16-accumulate HMMA peak, though half
+of those FLOPs run on the 686.1 TFLOP/s IMMA pipe. Removing either phase from the kernel leaves
+about 62% (QK only) or 69% (PV only) of its time, so neither phase dominates. Each is bound by
+instruction issue and latency, not by the Tensor Cores.
+
+End to end, with the server command above and `--targets 16384,65536,102400`:
+
+| Prompt tokens | Staging route | Packed kernel | Change |
+|---:|---:|---:|---:|
+| 18,969 | 3,615.6 tok/s | 3,737.1 tok/s | +3.4% |
+| 75,621 | 2,956.5 tok/s | 3,252.6 tok/s | +10.0% |
+| 118,242 | 2,578.8 tok/s | **2,931.9 tok/s** | +13.7% |
+
+The staging run held a 2,715 MHz mean SM clock at 467 W. The packed run averaged 2,662 MHz at 474 W,
+throttled against the power limit, so its gain is if anything understated.
+
 ### Activation-compute profile
 
 The INT8 routes quantize the activation to group-64 symmetric INT8, which is a declared semantic
