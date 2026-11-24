@@ -114,10 +114,12 @@ artifact contracts remain authoritative, but its NVFP4 A4 execution requires Bla
 cores and throws on this target (`src/ops/nvfp4_sm86_stubs.cpp`); treat it as a contract to keep
 coherent, not an executable route to measure here. The executable Qwen identities run Text,
 image/video Vision, MTP, prefix reuse, tiered continuation reuse, CLI, OpenAI/Anthropic serving,
-and measurement through the same public `.ninfer` Engine route; the 35B-A3B target additionally
-supports text-only DFlash.
+and measurement through the same public `.ninfer` Engine route. Both also support text-only
+DFlash. The 35B-A3B target uses its six-layer companion. The 27B target offers the z-lab DFlash 2
+drafter as an opt-in, carried only by an artifact converted with `--dflash`, and MTP with three
+draft tokens remains its recommended speculative mode.
 
-The Inkling 2 Mini target runs Text, image Vision behind `--vision` (no video), DSpark speculative
+The Inkling 2 Mini target runs Text, image Vision (no video), DSpark speculative
 decoding (`--spec dspark`, `K` in 1..7, 3 recommended), prefix reuse, tiered L1/L2/L3 continuation
 reuse, CLI, OpenAI/Anthropic serving with Inkling's own tool-call and reasoning formats, and
 measurement through the same public Engine route. It executes the checkpoint's native expert
@@ -172,6 +174,17 @@ KV storage is selected at startup from BF16, INT8, and the Hadamard-rotated code
 `rk4v4`, and `rk2v4-e8` with E8-root keys); every packed 4-bit plane uses one midrise codec.
 `rk4v4` is the shipping default and serves Qwen3.8-27B's full native 262,144-token context on
 24 GB.
+
+Vision is selected at startup with `--vision off|on|dynamic`. An unspecified mode
+(`VisionMode::Auto`) resolves once at Engine startup. It is `off` with DFlash, for a package
+without `supports_dynamic_vision` (Qwen3.6-35B-A3B), or for an artifact without Vision weights. It
+is `dynamic` when the lease and an image prompt fit the planned KV pool, and `on` otherwise. An
+explicit mode is honored exactly. `LoadSummary` and the startup log report the mode and the
+reason. `on` keeps the encoder weights and workspace on the GPU. `dynamic`, on Qwen3.8-27B and
+Inkling 2 Mini only, pins the encoder weights in host RAM and, while an uncached image is
+encoded, leases the KV pool's tail pages through a second fixed VMM mapping. No captured graph
+address or block-table entry moves, and text can reclaim the whole pool between leases
+(`docs/maintainer/paged-kv-cache.md`).
 
 The current workload is one GPU and one resident model instance with a startup-fixed one to eight
 active requests. The Engine forms one compact decode batch at every round boundary and uses bounded

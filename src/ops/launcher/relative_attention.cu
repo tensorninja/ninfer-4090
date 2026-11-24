@@ -31,11 +31,31 @@ void relative_attention_launch(const Tensor& q, const Tensor& r, const Tensor& p
                 relative_column_kernel<C><<<dim3(8, plan.splits, p.batch), 128, 0, stream>>>(
                     static_cast<const BF*>(q.data), static_cast<const BF*>(r.data),
                     static_cast<const BF*>(proj.data), p, plan, scratch);
-            else
-                relative_partial_kernel<C>
-                    <<<dim3(plan.splits, 8 * p.batch, (n + 19) / 20), 128, 0, stream>>>(
-                        static_cast<const BF*>(q.data), static_cast<const BF*>(r.data),
-                        static_cast<const BF*>(proj.data), p, plan, i, n, scratch);
+            else {
+                auto partial = [&]<bool Prepared>() {
+                    const int rows = p.batch * plan.columns * 24;
+                    float* bias = Prepared ? scratch + size_t(rows) * plan.splits * 130 : nullptr;
+                    __half* qr = Prepared ? reinterpret_cast<__half*>(bias + rows * 1024) : nullptr;
+                    if constexpr (Prepared)
+                        relative_prepare_kernel<C == Codec::R4>
+                            <<<dim3(8, (n * 24 + 15) / 16, p.batch), 128, 0, stream>>>(
+                                static_cast<const BF*>(q.data), static_cast<const BF*>(r.data),
+                                static_cast<const BF*>(proj.data), p, plan, i, n, bias, qr);
+                    relative_partial_kernel<C, Prepared>
+                        <<<dim3(plan.splits, 8 * p.batch, (n + 19) / 20), 128, 0, stream>>>(
+                            static_cast<const BF*>(q.data), static_cast<const BF*>(r.data),
+                            static_cast<const BF*>(proj.data), p, plan, i, n, scratch, bias, qr);
+                };
+                if constexpr (C == Codec::R4 || C == Codec::Ring) {
+                    // The public BF16 projection may be an offset view. Only the
+                    // prepared route uses 8-byte vector loads from it.
+                    if (p.width >= relative_prepare_width && uintptr_t(proj.data) % 8 == 0)
+                        partial.template operator()<true>();
+                    else
+                        partial.template operator()<false>();
+                } else
+                    partial.template operator()<false>();
+            }
             relative_merge_kernel<<<dim3(n, 24, p.batch), 128, plan.splits * sizeof(float),
                                     stream>>>(static_cast<const BF*>(sinks.data),
                                               static_cast<const BF*>(gate.data), p, plan, i,

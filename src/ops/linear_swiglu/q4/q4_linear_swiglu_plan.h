@@ -18,7 +18,7 @@ enum class Q4LinearSwiGluScheduleId {
     MmaSplitHalfPairR32C48,
     Materialized,
     MmaSplitHalfPairR32C128,
-    Int8FoldedR64C256,
+    Int8FoldedT128R64,
 };
 
 struct Q4LinearSwiGluProblem {

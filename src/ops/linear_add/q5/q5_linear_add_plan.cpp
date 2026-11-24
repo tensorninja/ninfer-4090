@@ -73,7 +73,7 @@ constexpr std::array<RouteSpec, 5> kK6144A8Routes{{
     {{2, 32}, Q5LinearAddScheduleId::SmallTMmaResidual},
     {{33, 48}, Q5LinearAddScheduleId::MmaResidualR64C24},
     {{49, 128}, Q5LinearAddScheduleId::MmaResidualR64C64},
-    {{129, kAnyCols}, Q5LinearAddScheduleId::Int8ResidualR64C128},
+    {{129, kAnyCols}, Q5LinearAddScheduleId::Int8ResidualT128R128},
 }};
 
 constexpr std::array<RouteSpec, 5> kK17408A8Routes{{
@@ -81,7 +81,7 @@ constexpr std::array<RouteSpec, 5> kK17408A8Routes{{
     {{2, 32}, Q5LinearAddScheduleId::SmallTMmaResidual},
     {{33, 48}, Q5LinearAddScheduleId::MmaResidualR64C24},
     {{49, 128}, Q5LinearAddScheduleId::MmaResidualR64C64},
-    {{129, kAnyCols}, Q5LinearAddScheduleId::Int8ResidualR64C128},
+    {{129, kAnyCols}, Q5LinearAddScheduleId::Int8ResidualT128R160},
 }};
 
 template <std::size_t N>
@@ -109,13 +109,12 @@ auto visit_routes(std::int32_t k, LinearPolicy policy, Visit&& visit) {
     return k == 6144 ? visit(kK6144Routes) : visit(kK17408Routes);
 }
 
-// Group-64 quantized activation codes plus their FP32 group scales. The GEMM
-// contracts whole 256-element weight super-groups, so K is padded to that
-// boundary and the tail groups are zero-filled by the quantizer.
+// Group-64 quantized activation codes plus their FP32 group scales, over the
+// weight's K_pad; the tail groups are zero-filled by the quantizer.
 template <class Allocator>
 Q5LinearAddInt8Workspace allocate_int8_workspace(Allocator& allocator, std::int32_t k,
                                                  std::int32_t cols) {
-    const std::int32_t padded_k = q5_linear_add_int8_padded_k(k);
+    const std::int32_t padded_k = int8_act_padded_k(k);
     const std::int32_t groups   = padded_k / 64;
     const std::int32_t tile     = q5_linear_add_int8_token_tile(cols);
     Tensor codes                = allocator.alloc(DType::I8, {padded_k, tile});
@@ -167,8 +166,10 @@ const char* q5_linear_add_schedule_name(Q5LinearAddScheduleId schedule) noexcept
         return "linear_add.q5.mma.r64.c64.cta_collective_residual";
     case Q5LinearAddScheduleId::MmaResidualR64C128:
         return "linear_add.q5.mma.r64.c128.cta_collective_residual";
-    case Q5LinearAddScheduleId::Int8ResidualR64C128:
-        return "linear_add.q5.int8.r64.c128.residual";
+    case Q5LinearAddScheduleId::Int8ResidualT128R128:
+        return "linear_add.q5.int8.t128.r128.residual";
+    case Q5LinearAddScheduleId::Int8ResidualT128R160:
+        return "linear_add.q5.int8.t128.r160.residual";
     }
     return "linear_add.q5.unknown";
 }
@@ -185,7 +186,8 @@ Q5LinearAddPlan q5_linear_add_resolve_plan(const Q5LinearAddProblem& problem, Li
     return visit_routes(problem.k, policy, [&](const auto& routes) -> Q5LinearAddPlan {
         for (const RouteSpec& route : routes) {
             if (!route.cols.contains(problem.cols)) { continue; }
-            if (route.schedule == Q5LinearAddScheduleId::Int8ResidualR64C128) {
+            if (route.schedule == Q5LinearAddScheduleId::Int8ResidualT128R128 ||
+                route.schedule == Q5LinearAddScheduleId::Int8ResidualT128R160) {
                 return {route.schedule, int8_workspace_bytes(problem.k, problem.cols)};
             }
             if (route.schedule == Q5LinearAddScheduleId::SmallTMmaResidual) {
@@ -234,11 +236,18 @@ void q5_linear_add_execute_plan(const Q5LinearAddPlan& plan, const Tensor& x, co
     }
 
     switch (plan.schedule) {
-    case Q5LinearAddScheduleId::Int8ResidualR64C128: {
+    case Q5LinearAddScheduleId::Int8ResidualT128R128: {
         auto scratch_scope                     = ws.scope();
         const Q5LinearAddInt8Workspace scratch = allocate_int8_workspace(ws, problem.k,
                                                                         problem.cols);
-        q5_linear_add_int8_residual_launch(x, w, residual_out, scratch, stream);
+        q5_linear_add_int8_t128_r128_launch(x, w, residual_out, scratch, stream);
+        return;
+    }
+    case Q5LinearAddScheduleId::Int8ResidualT128R160: {
+        auto scratch_scope = ws.scope();
+        const Q5LinearAddInt8Workspace scratch =
+            allocate_int8_workspace(ws, problem.k, problem.cols);
+        q5_linear_add_int8_t128_r160_launch(x, w, residual_out, scratch, stream);
         return;
     }
     case Q5LinearAddScheduleId::GemvResidual:

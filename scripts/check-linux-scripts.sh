@@ -26,8 +26,8 @@ touch "$tmp/qwen3_8_27b.ninfer" "$tmp/qwen3_6_35b_a3b.ninfer"
 launchers=(
   'run-qwen38-c1.sh:qwen3_8_27b.ninfer:--max-context:65536'
   'run-qwen38-c8.sh:qwen3_8_27b.ninfer:--max-concurrency:8'
-  'run-qwen38-vision.sh:qwen3_8_27b.ninfer:--vision:--spec'
-  'run-qwen36-35b-vision.sh:qwen3_6_35b_a3b.ninfer:--vision:--no-thinking'
+  'run-qwen38-vision.sh:qwen3_8_27b.ninfer:--vision:on'
+  'run-qwen36-35b-vision.sh:qwen3_6_35b_a3b.ninfer:--vision:on'
 )
 for entry in "${launchers[@]}"; do
   IFS=: read -r script model expected value <<< "$entry"

@@ -23,6 +23,32 @@ ninfer::cli::Options parse(std::vector<const char*> arguments) {
 
 int main() {
     using ninfer::ContinuationCacheTiers;
+    check(
+        parse({"ninfer", "model.ninfer", "--prompt", "hello", "--vision", "dynamic"}).vision_mode ==
+            ninfer::VisionMode::Dynamic,
+        "dynamic encoder placement");
+    try {
+        (void)parse({"ninfer", "model.ninfer", "--prompt", "hello", "--vision"});
+        check(false, "missing Vision mode accepted");
+    } catch (const std::invalid_argument&) {}
+    check(parse({"ninfer", "model.ninfer", "--prompt", "hello"}).vision_mode ==
+              ninfer::VisionMode::Auto,
+          "Vision mode is left to the Engine by default");
+    try {
+        (void)parse({"ninfer", "model.ninfer", "--prompt", "hello", "--vision", "auto"});
+        check(false, "--vision auto accepted");
+    } catch (const std::invalid_argument&) {}
+    check(parse({"ninfer", "model.ninfer", "--prompt", "hello", "--spec", "dflash",
+                 "--draft-tokens", "7"})
+                  .vision_mode == ninfer::VisionMode::Auto,
+          "DFlash without --vision is accepted and left to the Engine");
+    for (const char* mode : {"on", "dynamic"}) {
+        try {
+            (void)parse({"ninfer", "model.ninfer", "--prompt", "hello", "--spec", "dflash",
+                         "--draft-tokens", "7", "--vision", mode});
+            check(false, "DFlash accepted together with Vision");
+        } catch (const std::invalid_argument&) {}
+    }
     check(parse({"ninfer", "model.ninfer", "--prompt", "hello"}).continuation_cache.tiers ==
               ContinuationCacheTiers::Off,
           "native one-shot continuation cache defaults to off");

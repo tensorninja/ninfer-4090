@@ -14,6 +14,7 @@
 // slice of a larger packed output.
 
 #include "core/tensor.h"
+#include "ops/common/act_quant_g64.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -38,11 +39,6 @@ struct Int8ProjWorkspace {
     std::int8_t* codes = nullptr;
     float* scales      = nullptr;
 };
-
-// The INT8 GEMM contracts whole 256-element weight super-groups.
-constexpr std::int32_t int8_proj_padded_k(std::int32_t k) noexcept {
-    return ((k + 255) / 256) * 256;
-}
 
 // The quantized activation staging is O(T), so the projections process tokens in
 // bounded tiles and their workspace never scales with the context length.

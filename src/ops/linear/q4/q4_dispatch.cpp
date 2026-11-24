@@ -4,12 +4,27 @@
 
 namespace ninfer::ops::detail {
 
+// The Qwen3.8-27B DFlash 2 drafter's projections: one schedule family over every positive T.
+Q4Launch select_q4_drafter_launch(std::int32_t t) {
+    if (t == 1) { return launch_q4_gemv_r4_w1_direct; }
+    if (t <= 4) { return launch_q4_simt_r8_c4; }
+    if (t <= 16) { return launch_q4_simt_r8_c8; }
+    return launch_q4_mma_r64_c128;
+}
+
 Q4Launch select_q4_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     if (t <= 0) { throw std::invalid_argument("q4 linear: unsupported shape or T"); }
 
     switch (k) {
+    case 25600:
+    case 17408:
+    case 4096:
+        if (n == 5120) { return select_q4_drafter_launch(t); }
+        break;
     case 5120:
         switch (n) {
+        case 1280:
+            return select_q4_drafter_launch(t);
         case 1024:
             if (t == 1) { return launch_q4_gemv_r1_w8_direct; }
             if (t <= 15) { return launch_q4_simt_r8_c4; }

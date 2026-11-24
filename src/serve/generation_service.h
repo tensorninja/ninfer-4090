@@ -123,7 +123,7 @@ public:
     }
 
     [[nodiscard]] bool media_enabled() const noexcept {
-        return options_.enable_vision && prompt_capabilities_.media_input;
+        return (vision_mode_ != ninfer::VisionMode::Off) && prompt_capabilities_.media_input;
     }
 
     [[nodiscard]] ninfer::LoadSummary load_summary() const { return engine_->load_summary(); }
@@ -200,6 +200,8 @@ private:
     std::unique_ptr<ninfer::Engine> engine_;
     ninfer::PromptCapabilities prompt_capabilities_;
     bool decision_images_supported_ = false;
+    // The Engine's startup-resolved mode; options_.vision_mode may still be Auto.
+    ninfer::VisionMode vision_mode_ = ninfer::VisionMode::Off;
     std::shared_ptr<RequestCapacity> request_capacity_;
     std::shared_ptr<MediaInputCapacity> media_input_capacity_;
 };

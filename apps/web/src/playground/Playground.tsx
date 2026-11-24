@@ -75,7 +75,11 @@ function CardTip({ card }: { card: ModelCard }) {
     ],
     [
       'vision',
-      card.vision === undefined ? '' : card.vision ? 'enabled' : 'disabled (--vision required)',
+      card.vision === undefined
+        ? ''
+        : card.vision
+          ? 'enabled'
+          : 'disabled (use --vision on or --vision dynamic)',
     ],
     ['prefix reuse', card.prefix_reuse === undefined ? '' : card.prefix_reuse ? 'on' : 'off'],
   ]

@@ -451,7 +451,7 @@ ninfer::EngineOptions engine_options(const char* weights, const PoolDirectory* p
     options.kv_cache                 = ninfer::KvCacheStorage::BFloat16;
     options.prefill_chunk            = kPrefillChunk;
     options.max_concurrency          = kConcurrency;
-    options.enable_vision            = true;
+    options.vision_mode              = ninfer::VisionMode::On;
     options.vision_max_tokens        = 512;
     options.use_cuda_graph           = true;
     options.continuation_cache.tiers = ninfer::ContinuationCacheTiers::L1L2;
@@ -472,7 +472,7 @@ std::string decision_image_after_chat(const char* weights, const PoolDirectory& 
     options.max_concurrency     = 1;
     options.max_context         = 1024;
     options.kv_capacity         = ninfer::KvCapacityPolicy::explicit_capacity(options.max_context);
-    options.enable_vision       = false;
+    options.vision_mode         = ninfer::VisionMode::Off;
     options.use_cuda_graph      = false;
     options.speculative.backend = ninfer::SpeculativeBackend::DSpark;
     options.speculative.draft_tokens              = 3;

@@ -254,9 +254,13 @@ int run(Profile profile, int visible, int w, int b) {
                 k[h * 128 + d] = f32_to_bf16(d < 64 ? 1.f : 0.f);
                 v[h * 128 + d] = f32_to_bf16(1.f);
             }
+    // Exercise a naturally aligned BF16 projection subview at a prompt width.
+    const int proj_offset = w == 512 ? 1 : 0;
+    auto proj_storage     = proj;
+    proj_storage.insert(proj_storage.begin(), proj_offset, 0);
     auto dq = to_device(q), dk = to_device(k), dv = to_device(v), dr = to_device(r),
-         dg = to_device(gate), ds = to_device(sinks), dp = to_device(proj), dqs = to_device(qs),
-         drs = to_device(rs);
+         dg = to_device(gate), ds = to_device(sinks), dp = to_device(proj_storage),
+         dqs = to_device(qs), drs = to_device(rs);
     GuardedDeviceBuffer output(q.size() * 2);
     std::vector<int> pos(t), select(b), valid(b);
     for (int lane = 0; lane < b; ++lane) {
@@ -272,7 +276,7 @@ int run(Profile profile, int visible, int w, int b) {
     auto view = [&](void* p, int n) { return Tensor(p, DType::BF16, {n, w, b}); };
     auto tq = view(dq.p, 3072), tr = view(dr.p, 384), tg = view(dg.p, 3072), ts = view(ds.p, 24),
          out = view(output.data(), 3072);
-    Tensor tp(dp.p, DType::BF16, {1024, 16});
+    Tensor tp(static_cast<Bits*>(dp.p) + proj_offset, DType::BF16, {1024, 16});
     relative_attention_prologue(tq, view(dk.p, 1024), view(dv.p, 1024), tr,
                                 Tensor(dqs.p, DType::BF16, {128, 24}),
                                 Tensor(drs.p, DType::BF16, {16, 24}), batch, cache.view, nullptr);

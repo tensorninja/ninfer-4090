@@ -28,9 +28,9 @@ prefix cache, LoRA adapter serving, and decision APIs. [Which model?](#which-mod
 The clip above is [Caudra](https://caudra.ai) running Qwen3.8-27B on it. The bar above the input is
 the live prefill rate that NInfer streams while it reads the prompt.
 
-- **Fast prefill and fast decode.** Qwen3.8-27B prefills at 3,600 tok/s on a 9K-token prompt and
-  still 2,578 tok/s at 118K tokens, and MTP decoding reaches 148.6 tok/s on one code stream.
-  Inkling 2 Mini prefills at 4,496 tok/s on a 4K-token prompt and decodes at 130.7 tok/s without a
+- **Fast prefill and fast decode.** Qwen3.8-27B prefills at 5,989 tok/s on a 5K-token prompt and
+  still 4,080 tok/s at 118K tokens, and MTP decoding reaches 148.6 tok/s on one code stream.
+  Inkling 2 Mini prefills at 5,699 tok/s on a 4K-token prompt and decodes at 130.7 tok/s without a
   drafter and 190.9 tok/s with DSpark. Both models hold their full 262,144-token context on the
   card. [Speed](#speed-on-one-rtx-4090)
 - **Works with any coding agent.** NInfer serves OpenAI Chat Completions, OpenAI Responses, and
@@ -69,13 +69,13 @@ size of a gap, not exact ratios. [Speed](#speed-on-one-rtx-4090) and
 | Weights on the card | groupwise 4- to 6-bit, 8-bit embedding and output head | the checkpoint's own NVFP4 experts in layers 0 to 19 and MXFP8 in layers 20 to 23 |
 | Artifact | 16.96 GiB, [on Hugging Face](#download-the-base-model) | about 18.8 GiB, converted locally from the checkpoint |
 | Build and Docker | default build; the Docker image downloads the artifact | default build; the Docker image runs it from an artifact you mount |
-| Prefill | 3,600 tok/s at 9,411 tokens, 3,250 at 37,798, 2,578 at 118,242 | 4,496 tok/s at 4,096 tokens, 3,631 at 32,768, 2,107 at 131,072 |
+| Prefill | 5,989 tok/s at 4,795 tokens, 5,884 at 18,969, 4,080 at 118,242 | 5,699 tok/s at 4,096 tokens, 4,631 at 32,768, 2,797 at 131,072 |
 | Decode, one stream, no drafter | 50.5 tok/s shallow, 39.6 at 128K | 130.7 tok/s at 4K, 108.2 at 128K |
 | Decode, one stream, drafter, code | 148.6 tok/s, MTP with 3 draft tokens | 190.9 tok/s, DSpark with 3 draft tokens |
 | Decode, three streams together | 299 tok/s with MTP3 | 257 tok/s without a drafter, 336 with DSpark on code |
-| Speculative decoding | MTP head in the artifact, `--spec mtp` | DSpark block drafter from the checkpoint, `--spec dspark`, 1 to 7 draft tokens, 3 recommended |
+| Speculative decoding | MTP head in the artifact, `--spec mtp`; opt-in DFlash 2 drafter, `--spec dflash` | DSpark block drafter from the checkpoint, `--spec dspark`, 1 to 7 draft tokens, 3 recommended |
 | Longest context | 262,144 tokens | 262,144 tokens (the checkpoint advertises 1,048,576) |
-| Media with `--vision` | images and video | images only |
+| Media, unless `--vision off` | images and video | images only |
 | KV modes | `bf16`, `int8`, `rk8v4`, `rk4v4`, `rk2v4-e8` | qualified on `bf16` and `rk4v4` |
 | LoRA adapters | yes, 80.5 MiB per rank-16 slot | yes, 20.4 MiB per rank-16 attention slot, 776 MiB with expert sites |
 | Decision adapter | `qwen3.8-27b-decision-2`, 0.881 accuracy on decision-v7 dev | `inkling-2-mini-decision-2`, 0.854 accuracy on decision-v7 dev |
@@ -92,8 +92,8 @@ Choose Qwen3.8-27B for:
 - **Video.** Both models take images, but Inkling 2 Mini takes no video.
 - **The quickest setup.** The Docker image downloads the model and adapters and starts the server.
   Inkling 2 Mini needs a local conversion to an 18.8 GiB artifact first.
-- **Very long prompts.** Qwen3.8-27B prefills 118,242 tokens at 2,578 tok/s. Inkling 2 Mini
-  prefills 131,072 tokens at 2,107 tok/s.
+- **Prefill speed.** Qwen3.8-27B prefills 4,795 tokens at 5,989 tok/s and 118,242 at 4,080.
+  Inkling 2 Mini prefills 4,096 tokens at 5,699 tok/s and 131,072 at 2,797.
 - **KV mode choice.** Decisions meet kev's tolerance on `int8` as well as `bf16`, and three more
   codecs trade precision for context.
 
@@ -101,8 +101,6 @@ Choose Inkling 2 Mini for:
 
 - **Decode speed without a drafter.** 130.7 tok/s against 50.5. At 128K depth it decodes at 108.2
   tok/s without a drafter, faster than Qwen3.8-27B's 77.5 with MTP on prose.
-- **Short and medium prompts.** It prefills 4,096 tokens at 4,496 tok/s and 32,768 at 3,631,
-  against Qwen3.8-27B's 3,600 at 9,411 and 3,250 at 37,798.
 - **Decision latency.** 70 ms against 101 ms for six questions on a cached 8K state, and 2.09 s
   against 3.78 s for one question on a cold one.
 - **Abstention.** `inkling-2-mini-decision-2` answered none of 110 unknowable questions at 0.9
@@ -161,32 +159,36 @@ reuse and the continuation cache off, so they count only tokens the GPU actually
 
 | Workload | Result | KV mode |
 |---|---:|---|
-| Prefill, 9,411-token prompt | **3,600 tok/s** | `rk4v4-e8` |
-| Prefill, 37,798-token prompt | **3,250 tok/s** | `rk4v4-e8` |
-| Prefill, 118,242-token prompt | **2,578 tok/s** | `rk4v4` |
+| Prefill, 4,795-token prompt | **5,989 tok/s** | `rk4v4` |
+| Prefill, 18,969-token prompt | **5,884 tok/s** | `rk4v4` |
+| Prefill, 75,621-token prompt | **4,723 tok/s** | `rk4v4` |
+| Prefill, 118,242-token prompt | **4,080 tok/s** | `rk4v4` |
 | Decode, code generation, MTP with 3 draft tokens | **148.6 tok/s** at 81.0% draft acceptance | `int8` |
 | Decode, mixed prose corpus, MTP3 | 106.5 tok/s at 48.7% acceptance | `int8` |
 | Decode, 3 concurrent streams, MTP3, 8K-token prompts | **299 tok/s** together (94 for one, 200 for two) | not recorded |
 | Decode at 128K depth, prose, MTP3 | 77.5 tok/s at 41.6% acceptance | `rk4v4-e8` |
+| Decode, mixed corpus, stochastic sampling, opt-in DFlash 2 with 7 draft tokens | 137.2 tok/s against 114.1 for MTP3 ([details](docs/performance.md#dflash-2-vs-mtp3)) | `rk4v4` |
 | Decode, no speculation | 50.5 tok/s shallow, 39.6 tok/s at 128K depth | `int8` |
 
-`rk4v4-e8` is the earlier 4-bit KV codec. The current `rk4v4` prefills 2.3% faster and decodes at
-the same rate. MTP acceptance, and with it the decode rate, depends on how predictable the output
+`rk4v4-e8` is the earlier 4-bit KV codec. The current `rk4v4` decodes at the same rate. MTP acceptance, and with it the decode rate, depends on how predictable the output
 is: structured code accepts about 81% of draft tokens and mixed prose about 49%.
 
 Three pieces of work carry these numbers:
 
 - **INT8 tensor-core prefill.** All six dense GEMMs in the model body run on
-  `mma.m16n8k32.s32.s8.s8.s32` during prefill, with group-64 INT8 activations. Prefill at 115K
-  tokens went from 1,739 to 2,496 tok/s (1.435x). Decode keeps the BF16 routes, so its output is
-  unchanged.
+  `mma.m16n8k32.s32.s8.s8.s32` during prefill, with group-64 INT8 activations. The kernel seeds
+  each accumulator so the int32 result converts to float without the quarter-rate `I2FP`
+  instruction, and runs two CTAs per SM. Decode keeps the BF16 routes, so its output is unchanged.
 - **Tensor-core batched decode.** With MTP every round verifies four positions per stream, so
   three streams run the projections at 12 tokens. A shared small-batch MMA route keeps that round
   at 1.17x the single-stream round instead of 1.83x, which took three-stream decode from 172 to
   299 tok/s.
-- **Ada-tuned attention prefill.** The INT8 attention prefill schedule is retuned for `sm_89`
-  register limits and skips masking work on key blocks wholly below the causal diagonal. The kernel
-  gained 30% at 64K tokens.
+- **Packed `rk4v4` attention prefill.** The prompt attention kernel decodes the packed 4-bit K/V
+  planes in registers instead of staging them in shared memory, and runs QK and PV in separate
+  warps. It is 1.56 to 1.60x faster on its own.
+
+Together the INT8 GEMMs and the packed attention kernel took prefill from 3,696 to 5,989 tok/s at
+4,795 tokens and from 2,580 to 4,080 at 118,242, with identical output.
 
 For scale, llama.cpp on the same card decodes the `UD-Q4_K_XL` GGUF of the same model at 118.8 tok/s
 on shallow code with its own MTP drafting, against 142.9 tok/s here, and 42.3 against 77.5 tok/s
@@ -206,7 +208,7 @@ and the continuation cache off. Decode generates 256 tokens after a code prompt.
 
 | Workload | Result |
 |---|---:|
-| Prefill, 4,096 / 32,768 / 131,072 tokens | 4,496 / 3,631 / 2,107 tok/s |
+| Prefill, 4,096 / 32,768 / 131,072 tokens | 5,699 / 4,631 / 2,797 tok/s |
 | Decode, 4K context, no drafter | **130.7 tok/s** (257 tok/s for 3 streams together) |
 | Decode, 128K context, no drafter | 108.2 tok/s |
 | Decode, code, greedy, DSpark with 3 draft tokens | **190.9 tok/s** (336 tok/s for 3 streams) |
@@ -481,7 +483,7 @@ Two wire protocols reach the same decision adapter:
 | Client | OpenAI Python SDK 3.26.0 or newer | TypeSafe SDK 0.6 and 0.7, unchanged, with `base_url="http://127.0.0.1:8080/typesafe"` |
 | Question types | `predicate`, `choice`, `score` | `noul`, `choice`, `score` |
 | `model` | the adapter's pool name, such as `qwen3.8-27b-decision-1` | the pool name, or `jev-latest`, which resolves to `--systemone-default` or the only decision adapter |
-| Images | inline base64 images in the state with `--vision` | text only |
+| Images | inline base64 images in the state, unless Vision is off | text only |
 | State over 65,536 tokens | rejected | HTTP 422 unless the server enables `--systemone-truncate-states` |
 
 The TypeSafe surface reproduces the request rendering, token layout, and answer arithmetic of kev,
@@ -830,18 +832,20 @@ before it listens, so a profile that does not fit fails at startup.
 | Text, MTP3 (Docker default) | `rk4v4` | 262,144 | 5.08 GiB | 1.37 GiB |
 | Text, MTP3 | `rk2v4-e8` | 262,144 | 4.01 GiB | 2.43 GiB |
 | Text, MTP3 | `int8` | 172,032 | 6.31 GiB | 136 MiB |
-| With `--vision`, MTP3 | `rk4v4` | 262,144 | 5.41 GiB | 780 MiB |
+| With `--vision on`, MTP3 | `rk4v4` | 262,144 | 5.41 GiB | 780 MiB |
 
 `rk4v4` stores Hadamard-rotated keys and values in one midrise 4-bit codec. It returns all five
 codes of a 5-needle retrieval probe at 248K tokens. `int8` is the most precise mode that still
 holds a long context, and `bf16` is the qualified mode for decisions at shorter context.
-`--vision` adds image and video input and fits beside the full context on `rk4v4`. Its
+`--vision on` adds image and video input and fits beside the full context on `rk4v4`. Its
 8,192-token scratchpad (`--vision-max-tokens`) bounds the image tokens per request, about seven
 1024x1024 images, and each further 1,024 tokens costs about 62 MiB. A request over the limit fails
 with `media_budget_exceeded` before it reaches the encoder.
 
 A native `ninfer-serve` without these flags starts with `bf16` KV, an 8,192-token context, one
-lane, and no speculation. The Docker image sets the profile above.
+lane, no speculation, and dynamic Vision. Dynamic Vision keeps the encoder weights in host RAM
+(about 282 MiB) and borrows KV pages only while it encodes an image. `--vision off` drops it.
+The Docker image sets the profile above.
 
 These profiles are for Qwen3.8-27B. Inkling 2 Mini is qualified on `bf16` and `rk4v4`. With
 `rk4v4` and one lane it fits the full 262,144-token context with Vision, or 190,208 tokens with
@@ -895,7 +899,7 @@ add `--web-dir apps/web/dist` to the server command.
 Inkling 2 Mini is a looped mixture-of-experts model. Its 24 stored layers make 48 layer visits per
 token, and every layer routes to 8 of 128 experts. NInfer runs the checkpoint's own expert
 formats: 4-bit NVFP4 weights and activations in layers 0 to 19 and 8-bit MXFP8 in layers 20 to 23,
-on the 4090's INT8 and FP16 tensor cores. It supports text, images with `--vision` (no video),
+on the 4090's INT8 and FP16 tensor cores. It supports text, images (no video),
 DSpark speculative decoding, prefix reuse, the tiered continuation cache, OpenAI and Anthropic
 serving with its own tool-call and reasoning formats, LoRA adapters, and both decision APIs. It
 has no MTP, and its KV is qualified on `bf16` and `rk4v4`. Its numbers are under
@@ -917,12 +921,12 @@ The artifact is about 18.8 GiB. With the [native build](#native-build), run the 
 server. The server advertises the model as `inkling-2-mini`:
 
 ```bash
-./build-sm89/apps/ninfer models/inkling2_mini.ninfer --vision \
+./build-sm89/apps/ninfer models/inkling2_mini.ninfer --vision on \
   --messages examples/cli/messages/image_chart.json \
   --max-context 16384 --max-new 512 --spec dspark --draft-tokens 3
 
 ./build-sm89/apps/ninfer-serve models/inkling2_mini.ninfer \
-  --max-context 131072 --kv-dtype rk4v4 --vision --spec dspark --draft-tokens 3
+  --max-context 131072 --kv-dtype rk4v4 --vision on --spec dspark --draft-tokens 3
 ```
 
 The Docker image downloads only the Qwen3.8-27B files. To serve Inkling 2 Mini from it, mount the
@@ -935,7 +939,7 @@ docker run --detach --name ninfer-inkling --gpus all --publish 8080:8080 \
   --volume "$PWD/models/inkling2_mini.ninfer:/models/inkling2_mini.ninfer:ro" \
   ghcr.io/tensorninja/ninfer-4090:latest \
   ninfer-serve /models/inkling2_mini.ninfer --host 0.0.0.0 --port 8080 \
-  --max-context 131072 --kv-dtype rk4v4 --vision --spec dspark --draft-tokens 3 \
+  --max-context 131072 --kv-dtype rk4v4 --vision on --spec dspark --draft-tokens 3 \
   --web-dir /opt/ninfer/web
 ```
 

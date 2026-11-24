@@ -29,9 +29,10 @@ constexpr std::size_t kFlushBytes  = 256ULL << 20;
 
 struct Options {
     std::vector<std::int32_t> tokens{1, 2, 4, 8, 16, 24, 32, 48};
-    int warmup   = 5;
-    int repeat   = 30;
-    bool profile = false;
+    ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
+    int warmup               = 5;
+    int repeat               = 30;
+    bool profile             = false;
 };
 
 std::vector<std::int32_t> parse_tokens(std::string_view raw) {
@@ -67,10 +68,20 @@ Options parse_options(int argc, char** argv) {
             options.warmup = std::stoi(std::string(next("--warmup value")));
         } else if (argument == "--repeat") {
             options.repeat = std::stoi(std::string(next("--repeat value")));
+        } else if (argument == "--policy") {
+            const std::string_view value = next("--policy value");
+            if (value == "a16") {
+                options.policy = ops::LinearPolicy::A16Only;
+            } else if (value == "a8") {
+                options.policy = ops::LinearPolicy::AllowA8;
+            } else {
+                throw std::invalid_argument("--policy must be a16 or a8");
+            }
         } else if (argument == "--profile") {
             options.profile = true;
         } else if (argument == "--help" || argument == "-h") {
-            std::printf("Usage: %s [--t-sweep 1,2,...] [--warmup N] [--repeat N] [--profile]\n",
+            std::printf("Usage: %s [--t-sweep 1,2,...] [--policy a16|a8] [--warmup N] "
+                        "[--repeat N] [--profile]\n",
                         argv[0]);
             std::exit(0);
         } else {
@@ -104,13 +115,13 @@ int main(int argc, char** argv) {
         bench::PackedQuantizedWeight packed = bench::make_row_split_weight(
             QType::Q4G64_F16S, kGateUpRows, kHidden, kHidden, {0x31, 0xa5, 0x3c00});
         const std::size_t workspace_capacity = ops::linear_swiglu_workspace_capacity_bytes(
-            QType::Q4G64_F16S, kGateUpRows, kHidden, min_t, max_t);
+            QType::Q4G64_F16S, kGateUpRows, kHidden, options.policy, min_t, max_t);
         WorkspaceArena workspace(std::max<std::size_t>(workspace_capacity, 256));
 
         const auto launch = [&](std::int32_t tokens, cudaStream_t launch_stream) {
             Tensor x(input.p, DType::BF16, {kHidden, tokens});
             Tensor out(output.p, DType::BF16, {kOutputRows, tokens});
-            ops::linear_swiglu(x, packed.weight, out, workspace, launch_stream);
+            ops::linear_swiglu(x, packed.weight, out, options.policy, workspace, launch_stream);
         };
 
         if (options.profile) {

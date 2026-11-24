@@ -20,7 +20,7 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     options.speculative.backend       = ninfer::SpeculativeBackend::Mtp;
     options.speculative.draft_tokens  = 3;
     options.speculative.proposal_head = ninfer::ProposalHead::Optimized;
-    options.enable_vision             = true;
+    options.vision_mode               = ninfer::VisionMode::On;
     return options;
 }
 
@@ -358,7 +358,7 @@ int exercise_vision(ninfer::Engine& engine) {
 // re-prefilling from zero - with greedy output identical to a cold run of the same prompt.
 int exercise_turn_checkpoint_ring(const char* artifact) {
     ninfer::EngineOptions ring_options = engine_options(artifact);
-    ring_options.enable_vision         = false;
+    ring_options.vision_mode           = ninfer::VisionMode::Off;
     ring_options.turn_checkpoint_ring  = 4;
     ninfer::Engine engine(ring_options);
 
@@ -462,7 +462,7 @@ int exercise_turn_checkpoint_ring(const char* artifact) {
 // file ends up holding the session's latest frontier, not the explicitly saved one.
 int exercise_auto_save_evicted(const char* artifact) {
     ninfer::EngineOptions options = engine_options(artifact);
-    options.enable_vision         = false;
+    options.vision_mode           = ninfer::VisionMode::Off;
     options.turn_checkpoint_ring  = 4;
     options.auto_save_evicted     = true;
     ninfer::Engine engine(options);
@@ -572,6 +572,20 @@ int exercise_artifact(const char* artifact) {
             return result;
         }
         if (const int result = exercise_prefix(engine); result != 0) { return result; }
+        if (const int result = exercise_vision(engine); result != 0) { return result; }
+    }
+    {
+        auto options        = engine_options(artifact);
+        options.max_context = 24576;
+        options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(options.max_context);
+        // Unspecified Vision with MTP resolves to dynamic.
+        options.vision_mode       = ninfer::VisionMode::Auto;
+        options.vision_max_tokens = 256;
+        ninfer::Engine engine(options);
+        if (engine.load_summary().vision_mode != ninfer::VisionMode::Dynamic) {
+            std::cerr << "unspecified Vision with MTP did not resolve to dynamic\n";
+            return 1;
+        }
         if (const int result = exercise_vision(engine); result != 0) { return result; }
     }
     // Own Engine (and scope) per exercise: both features are startup options.

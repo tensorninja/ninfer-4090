@@ -43,6 +43,10 @@ struct RelativePlan {
     int splits, columns;
 };
 
+// Amortize prompt-only query preparation over the absolute key partitions.
+inline constexpr int relative_prepare_width  = 64;
+inline constexpr int relative_prepare_floats = 1024 + 128 / 2; // bias and rotated half query
+
 // Segmented pass. `state` addresses the committed lane (select[0]) and the codec; `own` holds the
 // private planes of the pass columns (row c*8+h on rings, page-major c/64 pages otherwise).
 // Partitions are the absolute splits of relative_split, cut once at the frontier when it is not

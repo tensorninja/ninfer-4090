@@ -216,6 +216,7 @@ int main(int argc, char** argv) {
         engine_options.kv_cache                 = options.kv;
         engine_options.use_cuda_graph           = options.graph;
         engine_options.repetition_guard.enabled = false;
+        engine_options.vision_mode              = ninfer::VisionMode::Off; // text-only
         engine_options.continuation_cache.tiers = options.prefix_reuse
                                                       ? ninfer::ContinuationCacheTiers::L1
                                                       : ninfer::ContinuationCacheTiers::Off;

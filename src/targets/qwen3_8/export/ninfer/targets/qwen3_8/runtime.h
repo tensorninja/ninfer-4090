@@ -119,6 +119,10 @@ public:
     SequencePlanner& operator=(const SequencePlanner&) = delete;
 
     [[nodiscard]] const runtime::SequenceCapacityCurve& capacity_curve() const noexcept;
+    // Whether `main_page_groups` of KV leave room for a dynamic Vision lease of
+    // `pinned_vision_bytes` encoder weights and an image prompt.
+    [[nodiscard]] bool dynamic_vision_fits(std::uint32_t main_page_groups,
+                                           std::size_t pinned_vision_bytes) const;
     [[nodiscard]] SequencePlan<Variant> finalize(std::uint32_t main_page_groups) &&;
 
 public:
@@ -188,11 +192,11 @@ public:
     plan_request_for_lane(std::uint32_t lane, const PreparedPrompt& prompt,
                           const RequestBasePlan<Variant>& base,
                           std::span<const std::uint32_t> capture_depths);
-    [[nodiscard]] bool can_admit_lane(std::uint32_t lane,
-                                      const RequestPlan<Variant>& plan) const noexcept;
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const RequestPlan<Variant>& plan,
+                                      bool include_encoder = true) const noexcept;
     [[nodiscard]] bool
-    can_admit_lane_after_retained_eviction(std::uint32_t lane,
-                                           const RequestPlan<Variant>& plan) const noexcept;
+    can_admit_lane_after_retained_eviction(std::uint32_t lane, const RequestPlan<Variant>& plan,
+                                           bool include_encoder = true) const noexcept;
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
     // Make a pool adapter device-resident, staging it over the least recently used slot that no
     // generating lane depends on. Retained lanes holding the displaced adapter are handed to

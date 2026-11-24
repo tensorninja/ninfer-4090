@@ -118,7 +118,7 @@ training splits with 10,000 decision-v7 replay records. kev also supplied the ro
   BF16 and INT8 KV met kev's per-question tolerance. Rotated modes, including `rk4v4`, missed it.
 - High confidence does not establish that the state contains an answer. The adapter missed the
   unknowable-record limit and the short-state Brier limit described above.
-- Training used text. OpenAI Decisions accepts images with `--vision`, but no evaluation here
+- Training used text. OpenAI Decisions accepts images with `--vision on`, but no evaluation here
   establishes image accuracy or calibration.
 - The adapter has no refusal detector. Its outputs and calibration do not reproduce OpenAI's or
   TypeSafe's hosted models.

@@ -78,11 +78,16 @@ make_sequence_planner_impl(const EngineOptions& options, runtime::lora::StartupS
     };
     if (minimum_pages < maximum_pages) {
         const auto adjacent = build_sequence_plan<Variant>(inputs, minimum_pages + 1U);
-        if (adjacent->device_reservation_bytes <= minimum->device_reservation_bytes) {
+        if (adjacent->persistent_bytes <= minimum->persistent_bytes) {
             throw std::logic_error("Inkling2 sequence layout has a nonpositive KV capacity stride");
         }
         planner->curve.bytes_per_additional_main_page_group =
-            adjacent->device_reservation_bytes - minimum->device_reservation_bytes;
+            adjacent->persistent_bytes - minimum->persistent_bytes;
+    }
+    if (inputs.features.dynamic_vision) {
+        planner->curve.allocation_granularity = PagedKVTailBacking::allocation_granularity();
+        planner->curve.minimum_padding_bytes  = PagedKVTailBacking::padding(
+            minimum->persistent_bytes, planner->curve.allocation_granularity);
     }
     return planner;
 }
@@ -140,6 +145,14 @@ template <class Variant>
 const runtime::SequenceCapacityCurve& SequencePlanner<Variant>::capacity_curve() const noexcept {
     static const runtime::SequenceCapacityCurve empty;
     return impl_ != nullptr ? impl_->curve : empty;
+}
+
+template <class Variant>
+bool SequencePlanner<Variant>::dynamic_vision_fits(std::uint32_t main_page_groups,
+                                                   std::size_t pinned_vision_bytes) const {
+    if (impl_ == nullptr) { throw std::logic_error("Inkling2 sequence planner is empty"); }
+    return detail::dynamic_vision_fits<Variant>(impl_->inputs, main_page_groups,
+                                                pinned_vision_bytes);
 }
 
 template <class Variant>
@@ -209,15 +222,16 @@ Program<Variant>::plan_request_for_lane(std::uint32_t lane, const PreparedPrompt
 }
 
 template <class Variant>
-bool Program<Variant>::can_admit_lane(std::uint32_t lane,
-                                      const RequestPlan<Variant>& plan) const noexcept {
-    return impl_->can_admit_lane(lane, plan);
+bool Program<Variant>::can_admit_lane(std::uint32_t lane, const RequestPlan<Variant>& plan,
+                                      bool include_encoder) const noexcept {
+    return impl_->can_admit_lane(lane, plan, include_encoder);
 }
 
 template <class Variant>
-bool Program<Variant>::can_admit_lane_after_retained_eviction(
-    std::uint32_t lane, const RequestPlan<Variant>& plan) const noexcept {
-    return impl_->can_admit_lane_after_retained_eviction(lane, plan);
+bool Program<Variant>::can_admit_lane_after_retained_eviction(std::uint32_t lane,
+                                                              const RequestPlan<Variant>& plan,
+                                                              bool include_encoder) const noexcept {
+    return impl_->can_admit_lane_after_retained_eviction(lane, plan, include_encoder);
 }
 
 template <class Variant>

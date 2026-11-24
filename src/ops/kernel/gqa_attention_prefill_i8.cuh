@@ -8,6 +8,9 @@
 // sm_89 runs a retuned schedule: eight paired producer warps (Bc column halves, one
 // named-barrier max exchange per tile), byte-permute V dequant, fp16-accumulated PV
 // tiles merged into fp32, and the full 128-register budget. See the ColSplit constant.
+//
+// It serves INT8, rk8v4 and rk2v4-e8 caches. rk4v4, whose keys are packed nibbles too, runs
+// gqa_attention_prefill_mr4.cuh, which never stages unpacked codes.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -183,8 +186,8 @@ __launch_bounds__(256) __global__ void gqa_attention_prefill_fill_i8_page_kernel
 #define NINFER_GQA_PREFILL_I8_MAXNREG 120
 #endif
 
-template <typename Geometry, bool PackedV, bool RotateK, bool RotateV, bool PackedK,
-          bool E8Root = false, typename Metadata>
+template <typename Geometry, bool PackedV, bool RotateK, bool RotateV, bool E8Root,
+          typename Metadata>
 __global__ __maxnreg__(NINFER_GQA_PREFILL_I8_MAXNREG) void gqa_attention_prefill_i8_kernel(
     const __nv_bfloat16* __restrict__ q, const std::int8_t* __restrict__ cache_k,
     const std::uint8_t* __restrict__ cache_v, const __half* __restrict__ cache_k_scale,
@@ -327,13 +330,6 @@ __global__ __maxnreg__(NINFER_GQA_PREFILL_I8_MAXNREG) void gqa_attention_prefill
                     e8_root_decode_8d_int8(c1_1, c2_1, dec8_1);
                     *reinterpret_cast<uint64_t*>(&kd[0]) = *reinterpret_cast<const uint64_t*>(dec8_0);
                     *reinterpret_cast<uint64_t*>(&kd[8]) = *reinterpret_cast<const uint64_t*>(dec8_1);
-                    const std::int64_t voff =
-                        gqa_kv_i4_code_index<Geometry>(physical_page, kv_head, d / 2, key_l);
-                    gqa_kv_unpack_mr4x16(&cache_v[voff], vd);
-                } else if constexpr (PackedK) {
-                    const std::int64_t koff =
-                        gqa_kv_i4_code_index<Geometry>(physical_page, kv_head, d / 2, key_l);
-                    gqa_kv_unpack_mr4x16(&reinterpret_cast<const std::uint8_t*>(cache_k)[koff], kd);
                     const std::int64_t voff =
                         gqa_kv_i4_code_index<Geometry>(physical_page, kv_head, d / 2, key_l);
                     gqa_kv_unpack_mr4x16(&cache_v[voff], vd);

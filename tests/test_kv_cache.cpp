@@ -2,6 +2,8 @@
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
 #include "core/pinned_transfer.h"
+#include "core/paged_kv_tail.h"
+#include "runtime/engine/admission_policy.h"
 
 #include <cuda_runtime.h>
 
@@ -571,5 +573,67 @@ int main() {
     failures += expect_size(bundle[1].mapped_page_count(), 2, "failed resize backend mapping");
     failures += expect_size(bundle[1].page_entitlement(), 2, "failed resize backend entitlement");
 
+    for (auto order :
+         {ninfer::PagedKVPlaneOrder::PageMajor, ninfer::PagedKVPlaneOrder::HeadMajor}) {
+        auto planned = plan_paged_cache(
+            256, 256, 2, {{ninfer::DType::BF16, 128, 4}, {ninfer::DType::BF16, 128, 4}}, order);
+        ninfer::PagedKVTailBacking vmm(planned.bytes, planned.layout, 6U << 20);
+        // The encoder fits by itself, but would leave one fewer page than the prompt needs.
+        try {
+            ninfer::PagedKVTailBacking impossible(planned.bytes, planned.layout, 6U << 20,
+                                                  257 - vmm.tail_pages());
+            return fail("KV tail accepted a lease without enough space for an image prompt");
+        } catch (const std::invalid_argument&) {}
+        auto storage = vmm.persistent_arena(planned.bytes);
+        ninfer::PagedKVPool pool(storage.alloc_bytes(planned.bytes), planned.layout);
+        pool.configure_tail(vmm.tail_pages());
+        auto low = pool.reserve(256 - pool.tail_pages());
+        low.materialize_pages(low.page_entitlement());
+        pool.zero_pages(low.page_ids());
+        if (pool.acquire_tail() || pool.can_reserve(1)) { return fail("tail was not exclusive"); }
+        CUDA_CHECK(cudaMemset(vmm.alias().data, 0x5c, vmm.alias().bytes));
+        auto image = ninfer::export_paged_kv_logical(low, low.mapped_token_capacity());
+        for (auto& plane : image.payloads) {
+            if (!std::all_of(plane.begin(), plane.end(), [](auto v) { return v == 0; })) {
+                return fail("alias overwrote live pages");
+            }
+        }
+        pool.release_tail(true);
+        if (!pool.acquire_tail()) { return fail("unused tail lost its cached upload"); }
+        // A live decoder at the end of its window can't grow into a multi-chunk lease.
+        // With no idle lane to spill, the scheduler retries the same allocation at release.
+        const auto grow = [&] {
+            const auto n = low.page_entitlement();
+            if (!pool.can_replace_entitlement(n, n + 1)) { return false; }
+            const ninfer::PagedKVResize change{&low, low.mapped_page_count(), n + 1};
+            ninfer::resize_paged_kv_bundle(std::span(&change, 1));
+            return true;
+        };
+        auto growth = [&] {
+            return ninfer::runtime::resolve_decode_growth(
+                grow, [] { return false; }, [&] { return pool.tail_busy(); });
+        };
+        if (growth() != ninfer::runtime::DecodeGrowth::WaitForLease) {
+            return fail("curtailed live decode");
+        }
+        pool.release_tail(true);
+        if (growth() != ninfer::runtime::DecodeGrowth::Ready) {
+            return fail("decode did not resume");
+        }
+        const ninfer::PagedKVResize shrink{&low, low.mapped_page_count(), low.mapped_page_count()};
+        ninfer::resize_paged_kv_bundle(std::span(&shrink, 1));
+        auto high = pool.reserve(pool.tail_pages());
+        high.materialize_pages(high.page_entitlement());
+        pool.zero_pages(high.page_ids());
+        std::vector<unsigned char> alias(vmm.alias().bytes);
+        CUDA_CHECK(
+            cudaMemcpy(alias.data(), vmm.alias().data, alias.size(), cudaMemcpyDeviceToHost));
+        if (!std::all_of(alias.begin(), alias.end(), [](auto v) { return v == 0; })) {
+            return fail("alias not backed by KV tail");
+        }
+        high.release();
+        if (pool.acquire_tail()) { return fail("KV pressure did not invalidate cached weights"); }
+        pool.release_tail(false);
+    }
     return failures == 0 ? 0 : fail("kv cache test failed");
 }

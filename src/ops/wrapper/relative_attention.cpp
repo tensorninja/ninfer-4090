@@ -103,7 +103,10 @@ detail::RelativePlan plan(bool sliding, int visible, int w, int b) {
     // A group spans at most 1024+19 sliding keys and may straddle two partial splits.
     const int splits =
         std::min(1 + detail::relative_split(visible - 1, sliding), sliding ? 34 : INT32_MAX);
-    const int per_column = b * 24 * 130 * 4 * splits;
+    const int per_column =
+        b * 24 * 4 *
+        (130 * splits +
+         (w >= detail::relative_prepare_width ? detail::relative_prepare_floats : 0));
     return {splits, std::min(w, std::max(1, (64 << 20) / per_column))};
 }
 } // namespace
@@ -125,8 +128,12 @@ void relative_attention_prologue(Tensor& q, const Tensor& k, const Tensor& v, Te
 }
 
 std::size_t relative_attention_workspace_bytes(bool sliding, int visible, int w, int b) {
-    auto a              = plan(sliding, visible, w, b);
-    const size_t column = size_t(b) * a.splits * 24 * 130 * sizeof(float);
+    auto a = plan(sliding, visible, w, b);
+    const size_t column =
+        size_t(b) * 24 *
+        (a.splits * 130 +
+         (w >= detail::relative_prepare_width ? detail::relative_prepare_floats : 0)) *
+        sizeof(float);
     return std::min(column * w, std::max(column, size_t(64) << 20));
 }
 

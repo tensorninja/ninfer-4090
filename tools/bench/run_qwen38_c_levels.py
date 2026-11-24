@@ -77,7 +77,7 @@ def run_level(concurrency: int) -> dict:
         "--max-context", str(MAX_CONTEXT), "--kv-capacity", str(KV_CAPACITY),
         "--max-concurrency", str(concurrency), "--prefill-chunk", "1024",
         "--kv-dtype", "int8", "--spec", "mtp", "--draft-tokens", "3",
-        "--lm-head-draft", "--greedy", "--no-prefix-reuse",
+        "--lm-head-draft", "--greedy", "--no-prefix-reuse", "--vision", "off",
         "--request-log-jsonl", str(request_log),
     ]
     (out / "command.json").write_text(json.dumps(command, indent=2), encoding="utf-8")

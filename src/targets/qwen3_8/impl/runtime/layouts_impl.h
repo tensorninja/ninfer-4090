@@ -5,6 +5,7 @@
 #include "targets/qwen3_8/impl/runtime/workspace_recipe.h"
 
 #include "core/device.h"
+#include "core/paged_kv_tail.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
@@ -15,6 +16,7 @@
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/gqa_attention.h"
 #include "ninfer/ops/bidirectional_gqa_attention.h"
+#include "ninfer/ops/candidate_path.h"
 #include "ninfer/ops/swa.h"
 
 #include <algorithm>
@@ -185,26 +187,28 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 builder, DFlashConfig::local_layers, DFlashConfig::local_capacity,
                 DFlashConfig::kv_heads, DFlashConfig::head_dim,
                 static_cast<std::int32_t>(plan.max_concurrency));
-            PagedKVPoolSpec full_pool{
-                .page_group_count      = physical_pages,
-                .logical_page_capacity = logical_pages,
-                .table_rows            = static_cast<std::int32_t>(plan.max_concurrency),
-                .plane_order           = PagedKVPlaneOrder::HeadMajor,
-                .planes =
-                    {
-                        {DType::BF16, DFlashConfig::head_dim, DFlashConfig::kv_heads, 256},
-                        {DType::BF16, DFlashConfig::head_dim, DFlashConfig::kv_heads, 256},
-                    },
-            };
-            dflash.full = qwen3_8::PagedKVCacheLayout{
-                .pool        = plan_paged_kv_pool(builder, full_pool),
-                .layers      = 1,
-                .max_context = plan.capacity,
-                .kv_heads    = DFlashConfig::kv_heads,
-                .head_dim    = DFlashConfig::head_dim,
-                .dtype       = DType::BF16,
-                .quant_group = 0,
-            };
+            if constexpr (kDFlashFullContext) {
+                PagedKVPoolSpec full_pool{
+                    .page_group_count      = physical_pages,
+                    .logical_page_capacity = logical_pages,
+                    .table_rows            = static_cast<std::int32_t>(plan.max_concurrency),
+                    .plane_order           = PagedKVPlaneOrder::HeadMajor,
+                    .planes =
+                        {
+                            {DType::BF16, DFlashConfig::head_dim, DFlashConfig::kv_heads, 256},
+                            {DType::BF16, DFlashConfig::head_dim, DFlashConfig::kv_heads, 256},
+                        },
+                };
+                dflash.full = qwen3_8::PagedKVCacheLayout{
+                    .pool        = plan_paged_kv_pool(builder, full_pool),
+                    .layers      = DFlashConfig::full_layers,
+                    .max_context = plan.capacity,
+                    .kv_heads    = DFlashConfig::kv_heads,
+                    .head_dim    = DFlashConfig::head_dim,
+                    .dtype       = DType::BF16,
+                    .quant_group = 0,
+                };
+            }
             dflash.prefill_features = add_tensor(
                 builder, DType::BF16, {DFlashConfig::feature_rows, effective_prefill_chunk},
                 "DFlash prefill target features");
@@ -541,31 +545,42 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 {
                     auto attention = layout.scope();
                     (void)workspace_recipe::dflash_attention<DFlashConfig>(layout, tokens);
-                    scratch(layout,
-                            std::max(ops::swa_workspace_capacity_bytes({0, plan.capacity}, width,
-                                                                       width, batch),
+                    std::size_t attention_scratch =
+                        ops::swa_workspace_capacity_bytes({0, plan.capacity}, width, width, batch);
+                    if constexpr (kDFlashFullContext) {
+                        attention_scratch =
+                            std::max(attention_scratch,
                                      ops::bidirectional_gqa_attention_workspace_capacity_bytes(
-                                         {0, plan.capacity}, width, width, batch)));
-                    scratch(layout, ops::linear_add_workspace_capacity_bytes(
-                                        QType::W8G32_F16S, DFlashConfig::hidden,
-                                        DFlashConfig::query_size, tokens, tokens));
+                                         {0, plan.capacity}, width, width, batch));
+                    }
+                    scratch(layout, attention_scratch);
+                    if constexpr (!DFlashConfig::block_convolution) {
+                        scratch(layout, ops::linear_add_workspace_capacity_bytes(
+                                            DFlashConfig::weight_qtype, DFlashConfig::hidden,
+                                            DFlashConfig::query_size, tokens, tokens));
+                    }
                 }
                 {
                     auto mlp = layout.scope();
                     (void)workspace_recipe::dflash_mlp<DFlashConfig>(layout, tokens);
                     scratch(layout, ops::linear_swiglu_workspace_capacity_bytes(
-                                        QType::W8G32_F16S, 2 * DFlashConfig::intermediate,
+                                        DFlashConfig::weight_qtype, 2 * DFlashConfig::intermediate,
                                         DFlashConfig::hidden, tokens, tokens));
-                    scratch(layout, ops::linear_add_workspace_capacity_bytes(
-                                        QType::W8G32_F16S, DFlashConfig::hidden,
-                                        DFlashConfig::intermediate, tokens, tokens));
+                    if constexpr (!DFlashConfig::block_convolution) {
+                        scratch(layout, ops::linear_add_workspace_capacity_bytes(
+                                            DFlashConfig::weight_qtype, DFlashConfig::hidden,
+                                            DFlashConfig::intermediate, tokens, tokens));
+                    }
                 }
-                matrix(layout, DType::BF16, DFlashConfig::hidden, drafts * batch);
-                matrix(layout, DType::BF16, DFlashConfig::hidden, drafts * batch);
-                if (plan.proposal_head == ProposalHead::Optimized) {
-                    matrix(layout, DType::BF16, Variant::draft_head_rows, drafts * batch);
-                } else {
-                    matrix(layout, DType::BF16, TextConfig::output_rows, drafts * batch);
+                const std::int32_t proposals = drafts * batch;
+                (void)workspace_recipe::dflash_readout<DFlashConfig>(
+                    layout, proposals,
+                    plan.proposal_head == ProposalHead::Optimized ? Variant::draft_head_rows
+                                                                  : TextConfig::output_rows);
+                if constexpr (DFlashConfig::candidate_selector) {
+                    scratch(layout, std::max(ops::top_k_logits_workspace_capacity_bytes(proposals),
+                                             ops::candidate_path_select_workspace_capacity_bytes(
+                                                 proposals)));
                 }
                 return finish(layout);
             };
@@ -634,7 +649,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     }
 
     out.capacity = std::max({out.text_prefill, out.ordinary_round, out.mtp_prefill, out.mtp_round,
-                             out.dflash_context, out.dflash_round, out.vision_encode,
+                             out.dflash_context, out.dflash_round,
+                             plan.features.dynamic_vision ? std::size_t{0} : out.vision_encode,
                              out.decision_pass, out.decision_head});
     return out;
 }
@@ -693,9 +709,11 @@ void validate_target_options(DeviceContext& device, const EngineOptions& options
         }
         if (options.speculative.draft_tokens == 0 ||
             options.speculative.draft_tokens > kMaximumDFlashDraftTokens) {
-            throw std::invalid_argument("DFlash draft window must be in [1,15]");
+            throw std::invalid_argument("DFlash draft window must be in [1," +
+                                        std::to_string(kMaximumDFlashDraftTokens) +
+                                        "] for this target");
         }
-        if (options.enable_vision) {
+        if ((options.vision_mode != ninfer::VisionMode::Off)) {
             throw std::invalid_argument("DFlash and Vision cannot be enabled together");
         }
         break;
@@ -741,7 +759,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->kv_e8_root          = inputs.kv_e8_root;
     impl->persistent          = persistent_layout(*impl);
     impl->workspace           = build_workspace_plan(*impl);
-    if (impl->features.vision) {
+    if (impl->features.vision && !impl->features.dynamic_vision) {
         const std::uint32_t frontend_limit =
             impl->features.vision_max_tokens > 0 ? impl->features.vision_max_tokens : 8192;
         const std::uint32_t merged = std::min(impl->capacity, frontend_limit);
@@ -810,6 +828,10 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             checked_add(impl->persistent.bytes, impl->workspace.capacity, "sequence memory plan"),
             impl->request_transient_capacity_bytes, "request transient reservation"),
         impl->graph_allowance_bytes, "sequence graph allowance");
+    if (impl->features.dynamic_vision) {
+        impl->device_reservation_bytes += PagedKVTailBacking::padding(
+            impl->persistent.bytes, PagedKVTailBacking::allocation_granularity());
+    }
     return impl;
 }
 
@@ -868,11 +890,16 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
     };
     if (minimum_pages < maximum_pages) {
         auto adjacent = build_sequence_candidate(inputs, minimum_pages + 1U);
-        if (adjacent->device_reservation_bytes <= planner->minimum->device_reservation_bytes) {
+        if (adjacent->persistent.bytes <= planner->minimum->persistent.bytes) {
             throw std::logic_error("Qwen3.8 sequence layout has a nonpositive KV capacity stride");
         }
         planner->curve.bytes_per_additional_main_page_group =
-            adjacent->device_reservation_bytes - planner->minimum->device_reservation_bytes;
+            adjacent->persistent.bytes - planner->minimum->persistent.bytes;
+    }
+    if (inputs.features.dynamic_vision) {
+        planner->curve.allocation_granularity = PagedKVTailBacking::allocation_granularity();
+        planner->curve.minimum_padding_bytes  = PagedKVTailBacking::padding(
+            planner->minimum->persistent.bytes, planner->curve.allocation_granularity);
     }
     return planner;
 }
@@ -895,6 +922,22 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen3_8::detail::SequencePlannerImpl
             "Qwen3.8 physical sequence layout is not affine in Main KV page capacity");
     }
     return plan;
+}
+
+runtime::VisionLeaseLayout vision_lease_layout(const SequencePlanImpl& plan,
+                                               std::size_t pinned_vision_bytes) {
+    return runtime::VisionLeaseLayout(pinned_vision_bytes, plan.workspace.vision_encode,
+                                      schedule::VisionContext::output_transient_bytes(std::min(
+                                          plan.capacity, plan.features.vision_max_tokens)));
+}
+
+bool dynamic_vision_fits_impl(const qwen3_8::detail::SequencePlannerImpl<Variant>& planner,
+                              std::uint32_t main_page_groups, std::size_t pinned_vision_bytes) {
+    const std::unique_ptr<SequencePlanImpl> candidate =
+        build_sequence_candidate(planner.inputs, main_page_groups);
+    return PagedKVTailBacking::fits(candidate->persistent.decoder.text_kv.pool,
+                                    vision_lease_layout(*candidate, pinned_vision_bytes).bytes,
+                                    kVisionLeasePromptPages);
 }
 
 } // namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS

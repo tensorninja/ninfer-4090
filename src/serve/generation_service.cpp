@@ -328,7 +328,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.kv_cache             = options_.kv_cache;
     engine_options.prefix_checkpoint_policy = options_.prefix_checkpoint_policy;
     engine_options.continuation_cache   = options_.continuation_cache;
-    engine_options.enable_vision        = options_.enable_vision;
+    engine_options.vision_mode              = options_.vision_mode;
     engine_options.vision_max_tokens    = options_.vision_max_tokens;
     engine_options.use_cuda_graph       = options_.use_cuda_graph;
     engine_options.lora                 = options_.lora;
@@ -337,7 +337,9 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.load_progress        = std::move(load_progress);
     engine_              = std::make_unique<ninfer::Engine>(std::move(engine_options));
     prompt_capabilities_ = engine_->prompt_capabilities();
-    decision_images_supported_ = engine_->load_summary().decision_images_supported;
+    const ninfer::LoadSummary load = engine_->load_summary();
+    decision_images_supported_     = load.decision_images_supported;
+    vision_mode_                   = load.vision_mode;
     request_capacity_    = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.max_concurrency) + options_.max_pending_requests);
     media_input_capacity_ = std::make_shared<MediaInputCapacity>();

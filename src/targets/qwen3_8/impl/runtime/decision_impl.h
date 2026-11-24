@@ -179,7 +179,7 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
         prompt.state.has_media() != !prompt.state.patches.empty()) {
         throw std::invalid_argument("decision state metadata or media payload is incomplete");
     }
-    if (prompt.state.has_media() && (!vision_enabled || !model.vision)) {
+    if (prompt.state.has_media() && (!vision_enabled || (!model.vision && !leased_weights))) {
         throw std::invalid_argument("Vision is disabled for this Engine");
     }
     if (std::any_of(
@@ -222,7 +222,8 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
                 static_cast<std::uint32_t>(item.scatter_indices.back()) >= state) {
                 throw std::invalid_argument("decision image consumer spans are invalid");
             }
-            if (schedule::VisionContext::workspace_bytes(item) > work.capacity()) {
+            if (schedule::VisionContext::workspace_bytes(item) >
+                (encoder_work ? encoder_work->capacity() : work.capacity())) {
                 throw std::invalid_argument(
                     "decision image exceeds the Program workspace envelope");
             }
@@ -233,7 +234,7 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
         }
         base->vision_control              = std::move(control);
         base->summary.transient_alignment = 256;
-        base->summary.transient_bytes     = base->vision_transient_bytes;
+        base->summary.transient_bytes     = encoder_work ? 0 : base->vision_transient_bytes;
     }
     base->text_kv_page_entitlement       = pages_for_tokens(state + plan->scratch_extent);
     base->text_kv_page_ceiling           = base->text_kv_page_entitlement;
@@ -287,6 +288,15 @@ RequestPlan ProgramImplCore::plan_decision_for_lane(std::uint32_t lane, const De
         plan->reuse      = ReusePath::AppendAtFrontier;
         plan->reuse_base = sequence.execution_frontier;
     }
+    if (sequence.kv && sequence.kv->text.tail_page_count() && base.vision_control &&
+        std::any_of(base.vision_control->items.begin(), base.vision_control->items.end(),
+                    [&](const auto& item) {
+                        return static_cast<std::uint32_t>(item.scatter_indices.back()) >=
+                               plan->reuse_base;
+                    })) {
+        plan->reuse      = ReusePath::FullReset;
+        plan->reuse_base = 0;
+    }
     plan->summary.reusable_prompt_tokens = plan->reuse_base;
     plan->summary.transient_alignment    = 1;
     plan->summary.transient_bytes        = 0;
@@ -304,6 +314,7 @@ RequestPlan ProgramImplCore::plan_decision_for_lane(std::uint32_t lane, const De
                          schedule::VisionContext::output_transient_bytes(item.merged_count));
         }
         if (!vision.uses.empty()) {
+            if (encoder_work) { plan->summary.transient_bytes = 0; }
             plan->summary.transient_alignment = 256;
             plan->vision                      = std::move(vision);
         }
@@ -312,6 +323,9 @@ RequestPlan ProgramImplCore::plan_decision_for_lane(std::uint32_t lane, const De
         decision_state_units(decision.state_tokens, plan->reuse_base, decision.pass_columns,
                              base.vision_control.get()) +
         decision.branch_units;
+    plan->summary.kv_tail_pages = plan->vision.has_value() ? tail.tail_pages() : 0;
+    plan->summary.admission.main_kv_pages =
+        plan->text_kv_page_entitlement + plan->summary.kv_tail_pages;
     return RequestPlan(std::move(plan));
 }
 
@@ -366,6 +380,13 @@ ProgramImplCore::start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt
         }
         sequence.text_kv_valid = base;
         bind_sequence_kv(sequence);
+        if (request_plan.vision && encoder_work) {
+            request.vision_lease = std::make_unique<runtime::VisionLease>(
+                decoder->text_kv.pool(), *model.pinned_vision,
+                lease_layout.weights.bind(tail.alias()), device.stream);
+            auto out  = lease_layout.output.bind(tail.alias());
+            transient = {static_cast<std::byte*>(out.data), out.bytes, 256};
+        }
         materialize_sequence_kv(sequence, state + decision_plan->scratch_extent, 0);
         sequence.rope_delta = prompt.state.rope_delta;
 
@@ -398,7 +419,9 @@ ProgramImplCore::start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt
         auto& staged = *request.decision;
         if (staged.vision_plan) {
             staged.vision = std::make_unique<schedule::VisionPrefillSession>(
-                device, model, work, staged.prompt.state, *staged.vision_plan, transient);
+                device, leased_weights ? *leased_weights : *model.vision,
+                encoder_work ? *encoder_work : work, staged.prompt.state, *staged.vision_plan,
+                transient);
         }
         request.decision->outcome.probabilities.resize(questions);
         request.decision->outcome.reused_state_tokens = base;
@@ -441,7 +464,9 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
             mark_workspace_usage(workspace_plan.decision_pass);
             schedule::PrefillChunkResult result;
             if (decision.prompt.state.has_media()) {
-                if (decision.vision) { mark_workspace_usage(workspace_plan.vision_encode); }
+                if (decision.vision && !encoder_work) {
+                    mark_workspace_usage(workspace_plan.vision_encode);
+                }
                 result = schedule::prefill_multimodal_chunk(context, decision.prompt.state,
                                                             decision.vision.get(), nominal,
                                                             std::nullopt, false);
@@ -457,6 +482,10 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
             }
             processed = result.processed_tokens;
             decision.state_cursor += processed;
+            if (request.vision_lease &&
+                decision.state_cursor >= decision.vision_plan->uses.back().end) {
+                request.vision_lease.reset();
+            }
             sequence.text_kv_valid = decision.state_cursor;
             if (decision.state_cursor == plan.state_tokens && decision.vision) {
                 decision.outcome.vision_seconds = decision.vision->elapsed_seconds();
@@ -485,7 +514,8 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
         return runtime::PrefillStepResult{.summary                 = summary,
                                           .processed_prompt_tokens = processed,
                                           .complete                = decision.complete,
-                                          .host_input_consumed     = host_input_consumed};
+                                          .host_input_consumed     = host_input_consumed,
+                                          .holding_kv_tail         = bool(request.vision_lease)};
     } catch (...) {
         try {
             device.synchronize();

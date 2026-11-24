@@ -87,7 +87,9 @@ cache::Bytes make_compatibility_key(const SequencePlanImpl& plan, std::string_vi
         };
         write_cyclic(plan.persistent.dflash->local);
         write_cyclic(plan.persistent.dflash->turn_checkpoint_local);
-        write_paged_layout(out, plan.persistent.dflash->full);
+        if (plan.persistent.dflash->full) {
+            write_paged_layout(out, *plan.persistent.dflash->full);
+        }
     }
     out.u64(plan.persistent.tail_hidden.region.bytes);
     out.u64(plan.persistent.turn_checkpoint_hidden.region.bytes);
@@ -282,33 +284,36 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
 } // namespace
 
 ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const SequencePlanImpl& plan,
-                                   DeviceContext& device_in, std::string_view model_id,
-                                   std::string_view weights_id,
-                                   std::span<const std::uint8_t> artifact_fingerprint)
+                                 DeviceContext& device_in, std::string_view model_id,
+                                 std::string_view weights_id,
+                                 std::span<const std::uint8_t> artifact_fingerprint)
     : model(model_in), device(device_in), capacity(plan.capacity), kv_capacity(plan.kv_capacity),
       max_concurrency(plan.max_concurrency), prefill_chunk(plan.prefill_chunk),
       draft_window(plan.draft_window), speculative_backend(plan.speculative_backend),
-      kv_dtype(plan.kv_dtype), kv_quant_group(plan.kv_quant_group),
-      kv_packed_v(plan.kv_packed_v), kv_rotate_k(plan.kv_rotate_k), kv_rotate_v(plan.kv_rotate_v),
-      kv_packed_k(plan.kv_packed_k), kv_e8_root(plan.kv_e8_root),
-      proposal_head(plan.proposal_head),
-      vision_enabled(plan.features.vision),
-      use_cuda_graph(plan.use_cuda_graph), checkpoint_ring_capacity(plan.turn_checkpoint_ring),
+      kv_dtype(plan.kv_dtype), kv_quant_group(plan.kv_quant_group), kv_packed_v(plan.kv_packed_v),
+      kv_rotate_k(plan.kv_rotate_k), kv_rotate_v(plan.kv_rotate_v), kv_packed_k(plan.kv_packed_k),
+      kv_e8_root(plan.kv_e8_root), proposal_head(plan.proposal_head),
+      vision_enabled(plan.features.vision), use_cuda_graph(plan.use_cuda_graph),
+      checkpoint_ring_capacity(plan.turn_checkpoint_ring),
       kv_payload_bytes(plan.persistent.kv_payload_bytes),
       text_kv_bytes(plan.persistent.decoder.text_kv.payload_bytes()),
       mtp_kv_bytes(plan.persistent.decoder.mtp_kv ? plan.persistent.decoder.mtp_kv->payload_bytes()
                                                   : 0),
       gdn_state_bytes(plan.persistent.decoder.linear_attention.payload_bytes()),
       dflash_kv_bytes(plan.persistent.dflash ? plan.persistent.dflash->kv_payload_bytes() : 0),
-      replay_records_bytes(plan.persistent.replay_records
-                               ? plan.persistent.replay_records->payload_bytes()
-                               : 0),
+      replay_records_bytes(
+          plan.persistent.replay_records ? plan.persistent.replay_records->payload_bytes() : 0),
       graph_allowance_bytes(plan.graph_allowance_bytes), workspace_plan(plan.workspace),
       continuation_compatibility_key(
           make_compatibility_key(plan, model_id, weights_id, artifact_fingerprint)),
       decision_state_compatibility_key(
           image::decision_state_compatibility_key(continuation_compatibility_key)),
-      persistent(plan.persistent.bytes), workspace_storage(plan.workspace.capacity),
+      lease_layout(vision_lease_layout(plan, model.pinned_vision ? model.pinned_vision->size()
+                                                                 : std::size_t{0})),
+      tail(plan.persistent.bytes, plan.persistent.decoder.text_kv.pool, lease_layout.bytes,
+           kVisionLeasePromptPages),
+      persistent(tail.persistent_arena(plan.persistent.bytes)),
+      workspace_storage(plan.workspace.capacity),
       work(DeviceSpan{workspace_storage.base(), workspace_storage.capacity()}),
       round_host(sizeof(TokenId)), continuation_transfer(16U * 1024U * 1024U),
       export_transfer(16U * 1024U * 1024U),
@@ -331,7 +336,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
     if (model.features != plan.features || model.mtp.has_value() != plan.features.mtp() ||
         model.dflash.has_value() != plan.features.dflash() ||
         model.optimized_proposal.has_value() != plan.features.optimized_proposal() ||
-        model.vision.has_value() != plan.features.vision) {
+        (model.vision.has_value() || model.pinned_vision != nullptr) != plan.features.vision) {
         throw std::invalid_argument(
             "Qwen3.8 loaded weights do not match the frozen startup features");
     }
@@ -343,6 +348,11 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
     }
     const DeviceSpan backing = persistent.alloc_bytes(plan.persistent.bytes, 256);
     decoder = std::make_unique<qwen3_8::DecoderState>(backing, plan.persistent.decoder);
+    if (model.pinned_vision) {
+        decoder->text_kv.pool().configure_tail(tail.tail_pages());
+        leased_weights = model.bind_vision(lease_layout.weights.bind(tail.alias()));
+        encoder_work.emplace(lease_layout.scratch.bind(tail.alias()));
+    }
     if (plan.persistent.replay_records) {
         replay_records.emplace(backing, *plan.persistent.replay_records);
     }
@@ -520,13 +530,34 @@ std::string ProgramImplCore::adapter_scope(std::int32_t adapter) const {
     return runtime::lora::adapter_scope(model.lora->fingerprints, adapter);
 }
 
-bool ProgramImplCore::can_admit_lane(std::uint32_t lane, const RequestPlan& plan) const noexcept {
+bool ProgramImplCore::lease_fits(std::uint32_t lane, const RequestPlan& plan,
+                                 bool evict) const noexcept {
+    const auto& main = decoder->text_kv.pool();
+    if (!plan.impl_->summary.kv_tail_pages) { return true; }
+    if (main.tail_busy()) { return false; }
+    std::uint32_t credit = 0, tail_credit = 0;
+    for (std::uint32_t n = 0; n < max_concurrency; ++n) {
+        if (!sequences[n].kv || (n != lane && !(evict && sequences[n].retained))) { continue; }
+        const auto& allocation = sequences[n].kv->text;
+        credit += allocation.page_entitlement();
+        if (n != lane || plan.impl_->reuse == ReusePath::FullReset) {
+            tail_credit += allocation.tail_page_count();
+        }
+    }
+    return main.mapped_tail_pages() == tail_credit &&
+           plan.impl_->summary.admission.main_kv_pages <=
+               main.page_group_count() - (main.entitled_pages() - credit);
+}
+
+bool ProgramImplCore::can_admit_lane(std::uint32_t lane, const RequestPlan& plan,
+                                     bool include_encoder) const noexcept {
     if (lane >= max_concurrency || plan.impl_ == nullptr) { return false; }
     const RequestControl& request = requests[lane];
     if (request.lifecycle == Lifecycle::Prefilling || request.lifecycle == Lifecycle::Active ||
         request.lifecycle == Lifecycle::Pending) {
         return false;
     }
+    if (include_encoder && !lease_fits(lane, plan, false)) { return false; }
     const SequenceState& sequence = sequences[lane];
     const auto can_replace        = [](const PagedKVPool& pool, std::uint32_t old_pages,
                                 std::uint32_t new_pages) {
@@ -544,8 +575,9 @@ bool ProgramImplCore::can_admit_lane(std::uint32_t lane, const RequestPlan& plan
     return can_replace(backend->pool(), old_backend, plan.impl_->backend_kv_page_entitlement);
 }
 
-bool ProgramImplCore::can_admit_lane_after_retained_eviction(
-    std::uint32_t lane, const RequestPlan& plan) const noexcept {
+bool ProgramImplCore::can_admit_lane_after_retained_eviction(std::uint32_t lane,
+                                                             const RequestPlan& plan,
+                                                             bool include_encoder) const noexcept {
     if (lane >= max_concurrency || plan.impl_ == nullptr) { return false; }
     const RequestControl& request = requests[lane];
     if (request.lifecycle == Lifecycle::Prefilling || request.lifecycle == Lifecycle::Active ||
@@ -553,6 +585,7 @@ bool ProgramImplCore::can_admit_lane_after_retained_eviction(
         return false;
     }
 
+    if (include_encoder && !lease_fits(lane, plan, true)) { return false; }
     std::uint32_t reclaimable_text    = 0;
     std::uint32_t reclaimable_backend = 0;
     for (std::uint32_t other = 0; other < max_concurrency; ++other) {
@@ -747,7 +780,8 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
                 }
                 sequence.mtp_kv_valid = mtp_base;
             } else if (speculative_backend == SpeculativeBackend::DFlash) {
-                if (!dflash || !sequence.kv->backend || sequence.dflash_context_frontier < base) {
+                if (!dflash || (kDFlashFullContext && !sequence.kv->backend) ||
+                    sequence.dflash_context_frontier < base) {
                     throw std::logic_error("planned DFlash turn checkpoint is unavailable");
                 }
                 dflash->restore_turn_checkpoint(static_cast<std::int32_t>(sequence.lane),
@@ -782,8 +816,16 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
             speculative_backend == SpeculativeBackend::Mtp
                 ? std::min(capacity,
                            prompt_tokens + (initial_mtp_extent == 0 ? 0U : initial_mtp_extent - 1U))
-            : speculative_backend == SpeculativeBackend::DFlash ? prompt_tokens
-                                                                : 0U;
+            : speculative_backend == SpeculativeBackend::DFlash && kDFlashFullContext
+                ? prompt_tokens
+                : 0U;
+        if (request_plan.vision && encoder_work) {
+            request.vision_lease = std::make_unique<runtime::VisionLease>(
+                decoder->text_kv.pool(), *model.pinned_vision,
+                lease_layout.weights.bind(tail.alias()), device.stream);
+            auto out  = lease_layout.output.bind(tail.alias());
+            transient = {static_cast<std::byte*>(out.data), out.bytes, 256};
+        }
         materialize_sequence_kv(sequence, prompt_tokens, backend_materialized);
         install_sampling(sequence, request, request_plan.sampling);
         sequence.rope_delta = prompt.rope_delta;
@@ -803,12 +845,13 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         sequence.prefix_identity.assign(prompt);
 
         if (speculative_backend == SpeculativeBackend::DFlash) {
-            if (!dflash || !io.dflash_decode || !sequence.kv->backend) {
+            if (!dflash || !io.dflash_decode || (kDFlashFullContext && !sequence.kv->backend)) {
                 throw std::logic_error("DFlash prefill state is incomplete");
             }
-            *dflash_host_ingress                         = {};
-            dflash_host_ingress->lanes[0]                = static_cast<std::int32_t>(sequence.lane);
-            dflash_host_ingress->dflash_kv_table_rows[0] = sequence.kv->backend->bound_row();
+            *dflash_host_ingress          = {};
+            dflash_host_ingress->lanes[0] = static_cast<std::int32_t>(sequence.lane);
+            dflash_host_ingress->dflash_kv_table_rows[0] =
+                sequence.kv->backend ? sequence.kv->backend->bound_row() : 0;
             CUDA_CHECK(cudaMemcpyAsync(io.dflash_decode->ingress.data, dflash_host_ingress,
                                        sizeof(qwen3_8::DFlashDecodeIngress), cudaMemcpyHostToDevice,
                                        device.stream));
@@ -839,7 +882,9 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         auto& staged = *request.prefill;
         if (staged.vision_plan) {
             staged.vision = std::make_unique<schedule::VisionPrefillSession>(
-                device, model, work, staged.prompt, *staged.vision_plan, staged.transient);
+                device, leased_weights ? *leased_weights : *model.vision,
+                encoder_work ? *encoder_work : work, staged.prompt, *staged.vision_plan,
+                staged.transient);
         }
         staged.elapsed_seconds = std::chrono::duration<double>(Clock::now() - started).count();
         request.lifecycle      = Lifecycle::Prefilling;
@@ -1466,12 +1511,14 @@ cache::ContinuationImage ProgramImplCore::export_stable_continuation(
                                                   continuation_transfer, device.stream));
     }
     if (dflash_backend) {
-        if (!dflash || !sequence.kv->backend) {
+        if (!dflash || (kDFlashFullContext && !sequence.kv->backend)) {
             throw std::logic_error("stable DFlash state is incomplete");
         }
-        image::emit_paged(out.segments, "dflash.full_kv",
-                          export_paged_kv_logical(*sequence.kv->backend, frontier,
-                                                  continuation_transfer, device.stream));
+        if constexpr (kDFlashFullContext) {
+            image::emit_paged(out.segments, "dflash.full_kv",
+                              export_paged_kv_logical(*sequence.kv->backend, frontier,
+                                                      continuation_transfer, device.stream));
+        }
         out.segments.emplace(
             "dflash.local",
             image::encode_cyclic(export_cyclic_kv_lane(
@@ -1524,9 +1571,11 @@ cache::ContinuationImage ProgramImplCore::export_lane_image(std::uint32_t lane,
     const bool mtp_backend    = speculative_backend == SpeculativeBackend::Mtp;
     const bool dflash_backend = speculative_backend == SpeculativeBackend::DFlash;
     const std::uint32_t backend_valid = backend_kv_valid(sequence);
-    if ((!mtp_backend && !dflash_backend && (sequence.kv->backend || backend_valid != 0)) ||
-        ((mtp_backend || dflash_backend) &&
+    const bool paged_backend          = mtp_backend || (dflash_backend && kDFlashFullContext);
+    if ((!paged_backend && (sequence.kv->backend || backend_valid != 0)) ||
+        (paged_backend &&
          (!sequence.kv->backend || backend_valid != sequence.execution_frontier)) ||
+        (dflash_backend && sequence.dflash_context_frontier != sequence.execution_frontier) ||
         (!mtp_backend && sequence.mtp_draft_count != 0) ||
         sequence.mtp_draft_count > sequence.mtp_drafts.size()) {
         throw std::logic_error("continuation backend state has inconsistent valid extents");
@@ -1548,12 +1597,12 @@ cache::ContinuationImage ProgramImplCore::export_lane_image(std::uint32_t lane,
     }
     out.frontier_metadata = image::encode_frontier(image::FrontierMetadata{
         .execution_frontier = sequence.execution_frontier,
-        .ledger_frontier = sequence.ledger_frontier,
-        .rope_delta = sequence.rope_delta,
-        .text_kv_valid = sequence.text_kv_valid,
-        .backend_kv_valid = backend_valid,
-        .mtp_drafts = std::vector<TokenId>(sequence.mtp_drafts.begin(),
-                                           sequence.mtp_drafts.begin() + sequence.mtp_draft_count),
+        .ledger_frontier    = sequence.ledger_frontier,
+        .rope_delta         = sequence.rope_delta,
+        .text_kv_valid      = sequence.text_kv_valid,
+        .backend_kv_valid   = dflash_backend ? sequence.dflash_context_frontier : backend_valid,
+        .mtp_drafts         = std::vector<TokenId>(sequence.mtp_drafts.begin(),
+                                                   sequence.mtp_drafts.begin() + sequence.mtp_draft_count),
     });
     out.boundary_metadata = image::encode_boundary(image::BoundaryMetadata{
         .valid = sequence.turn_checkpoint.valid,
@@ -1591,10 +1640,12 @@ cache::ContinuationImage ProgramImplCore::export_lane_image(std::uint32_t lane,
     }
     if (dflash_backend) {
         if (!dflash) { throw std::logic_error("DFlash continuation has no persistent state"); }
-        image::emit_paged(out.segments, "dflash.full_kv",
-                          export_paged_kv_logical(*sequence.kv->backend,
-                                                  sequence.dflash_context_frontier, transfer,
-                                                  stream));
+        if constexpr (kDFlashFullContext) {
+            image::emit_paged(out.segments, "dflash.full_kv",
+                              export_paged_kv_logical(*sequence.kv->backend,
+                                                      sequence.dflash_context_frontier, transfer,
+                                                      stream));
+        }
         out.segments.emplace(
             "dflash.local",
             image::encode_cyclic(export_cyclic_kv_lane(
@@ -1661,8 +1712,10 @@ std::set<std::string> ProgramImplCore::continuation_segment_inventory(bool bound
         image::paged_segment_names("mtp.kv", backend_kv_cache()->pool().plane_count(), names);
     }
     if (dflash_backend) {
-        image::paged_segment_names("dflash.full_kv", backend_kv_cache()->pool().plane_count(),
-                                   names);
+        if constexpr (kDFlashFullContext) {
+            image::paged_segment_names("dflash.full_kv", backend_kv_cache()->pool().plane_count(),
+                                       names);
+        }
         names.emplace("dflash.local");
         if (boundary_valid) { names.emplace("dflash.checkpoint_local"); }
     }
@@ -1789,9 +1842,11 @@ ProgramImplCore::decode_continuation(const cache::ContinuationImage& candidate) 
                                                     metadata.backend_kv_valid));
     } else if (dflash_backend) {
         if (!dflash) { throw std::invalid_argument("DFlash continuation state is unavailable"); }
-        out->backend_kv.emplace(image::decode_paged(candidate.segments, "dflash.full_kv",
-                                                    backend_kv_cache()->pool(),
-                                                    metadata.backend_kv_valid));
+        if constexpr (kDFlashFullContext) {
+            out->backend_kv.emplace(image::decode_paged(candidate.segments, "dflash.full_kv",
+                                                        backend_kv_cache()->pool(),
+                                                        metadata.backend_kv_valid));
+        }
         out->dflash_local.emplace(
             image::decode_cyclic(candidate.segments.at("dflash.local"), dflash->local));
         if (boundary.valid) {
@@ -1902,8 +1957,9 @@ ContinuationRestoreFailure ProgramImplCore::import_continuation_lane(
         const std::uint32_t frontier_pages =
             metadata.text_kv_valid == 0 ? 0U : pages_for_tokens(metadata.text_kv_valid);
         const std::uint32_t text_pages = std::max(frontier_pages, entitlement.text_pages);
+        const bool paged_backend       = mtp_backend || (dflash_backend && kDFlashFullContext);
         const std::uint32_t backend_pages =
-            metadata.backend_kv_valid == 0
+            metadata.backend_kv_valid == 0 || !paged_backend
                 ? 0U
                 : std::max(pages_for_tokens(metadata.backend_kv_valid), entitlement.backend_pages);
         if (!kv_reservation_fits(text_pages, backend_pages)) {
@@ -1927,11 +1983,11 @@ ContinuationRestoreFailure ProgramImplCore::import_continuation_lane(
         const std::optional<CyclicKVCacheImage>& dflash_local = decoded.dflash_local;
         const std::optional<CyclicKVCacheImage>& dflash_checkpoint_local =
             decoded.dflash_checkpoint_local;
-        if (text_kv.valid_tokens != frontier || tail_hidden.size() != sequence.tail_hidden.bytes() ||
+        if (text_kv.valid_tokens != frontier ||
+            tail_hidden.size() != sequence.tail_hidden.bytes() ||
             checkpoint_gdn.has_value() != boundary.valid ||
             checkpoint_hidden.has_value() != boundary.valid ||
-            backend_kv.has_value() != (mtp_backend || dflash_backend) ||
-            dflash_local.has_value() != dflash_backend ||
+            backend_kv.has_value() != paged_backend || dflash_local.has_value() != dflash_backend ||
             dflash_checkpoint_local.has_value() != (dflash_backend && boundary.valid) ||
             (checkpoint_hidden &&
              checkpoint_hidden->size() != sequence.turn_checkpoint_hidden.bytes())) {
@@ -2016,6 +2072,7 @@ SpeculativeStats ProgramImplCore::speculative_stats_lane(std::uint32_t lane) con
 }
 
 void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& request) noexcept {
+    request.vision_lease.reset();
     request.prefill.reset();
     request.decision.reset();
     sequence.decision_state = false;
@@ -2187,19 +2244,23 @@ bool ProgramImplCore::upload_ring_checkpoint(SequenceState& sequence, std::uint3
 
 qwen3_8::PagedKVCache* ProgramImplCore::backend_kv_cache() noexcept {
     if (speculative_backend == SpeculativeBackend::Mtp) { return decoder->mtp_cache(); }
-    if (speculative_backend == SpeculativeBackend::DFlash && dflash) { return &dflash->full; }
+    if (speculative_backend == SpeculativeBackend::DFlash && dflash && dflash->full) {
+        return &*dflash->full;
+    }
     return nullptr;
 }
 
 const qwen3_8::PagedKVCache* ProgramImplCore::backend_kv_cache() const noexcept {
     if (speculative_backend == SpeculativeBackend::Mtp) { return decoder->mtp_cache(); }
-    if (speculative_backend == SpeculativeBackend::DFlash && dflash) { return &dflash->full; }
+    if (speculative_backend == SpeculativeBackend::DFlash && dflash && dflash->full) {
+        return &*dflash->full;
+    }
     return nullptr;
 }
 
 std::uint32_t ProgramImplCore::backend_kv_valid(const SequenceState& sequence) const noexcept {
     if (speculative_backend == SpeculativeBackend::Mtp) { return sequence.mtp_kv_valid; }
-    if (speculative_backend == SpeculativeBackend::DFlash) {
+    if (speculative_backend == SpeculativeBackend::DFlash && kDFlashFullContext) {
         return sequence.dflash_context_frontier;
     }
     return 0;
@@ -2295,11 +2356,13 @@ void ProgramImplCore::select_prefill_kv_rows(const SequenceState& sequence) {
     set_device_i32(io.text_kv_table_row, sequence.kv->text.bound_row());
     set_device_i32(io.backend_kv_table_row,
                    sequence.kv->backend ? sequence.kv->backend->bound_row() : 0);
-    if (speculative_backend == SpeculativeBackend::DFlash && sequence.kv->backend) {
+    if (speculative_backend == SpeculativeBackend::DFlash &&
+        (sequence.kv->backend || !kDFlashFullContext)) {
         if (!io.dflash_decode) { throw std::logic_error("DFlash prefill controls are unavailable"); }
-        *dflash_host_ingress                         = {};
-        dflash_host_ingress->lanes[0]                = static_cast<std::int32_t>(sequence.lane);
-        dflash_host_ingress->dflash_kv_table_rows[0] = sequence.kv->backend->bound_row();
+        *dflash_host_ingress          = {};
+        dflash_host_ingress->lanes[0] = static_cast<std::int32_t>(sequence.lane);
+        dflash_host_ingress->dflash_kv_table_rows[0] =
+            sequence.kv->backend ? sequence.kv->backend->bound_row() : 0;
         CUDA_CHECK(cudaMemcpyAsync(io.dflash_decode->ingress.data, dflash_host_ingress,
                                    sizeof(qwen3_8::DFlashDecodeIngress), cudaMemcpyHostToDevice,
                                    device.stream));
@@ -2407,7 +2470,9 @@ void ProgramImplCore::prepare_graphs() {
     if (speculative_backend == SpeculativeBackend::Mtp) {
         reserve_capture_rows(*decoder->mtp_cache(), mtp_capture_allocations, "MTP KV cache");
     } else if (speculative_backend == SpeculativeBackend::DFlash) {
-        reserve_capture_rows(dflash->full, dflash_capture_allocations, "DFlash Full KV cache");
+        if (dflash->full) {
+            reserve_capture_rows(*dflash->full, dflash_capture_allocations, "DFlash Full KV cache");
+        }
     }
     device.synchronize();
 
@@ -2463,7 +2528,9 @@ void ProgramImplCore::prepare_graphs() {
         if (decoder->mtp_cache() != nullptr) {
             zero_capture_pages(*decoder->mtp_cache(), mtp_capture_allocations, batch_size);
         }
-        if (dflash) { zero_capture_pages(dflash->full, dflash_capture_allocations, batch_size); }
+        if (dflash && dflash->full) {
+            zero_capture_pages(*dflash->full, dflash_capture_allocations, batch_size);
+        }
         for (std::uint32_t row = 0; row < batch_size; ++row) {
             decoder->linear_attention.zero_slot(
                 LinearStateSlots::current_state_slot(row, max_concurrency), device.stream);
@@ -2782,17 +2849,20 @@ void ProgramImplCore::enqueue_dflash_context_append(std::span<const std::uint32_
         const std::uint32_t start = starts[row];
         const std::uint64_t end64 = static_cast<std::uint64_t>(start) + counts[row];
         const std::uint32_t end   = static_cast<std::uint32_t>(end64);
-        if (!sequence.kv || !sequence.kv->backend || sequence.kv->text.bound_row() < 0 ||
-            sequence.kv->backend->bound_row() < 0 || end64 > capacity) {
+        if (!sequence.kv || (kDFlashFullContext && !sequence.kv->backend) ||
+            sequence.kv->text.bound_row() < 0 ||
+            (sequence.kv->backend && sequence.kv->backend->bound_row() < 0) || end64 > capacity) {
             throw std::logic_error("DFlash context append is outside retained target storage");
         }
         dflash_host_ingress->context_frontiers[row] =
             checked_i32(start, "DFlash append context frontier");
         dflash_host_ingress->execution_frontiers[row] =
             checked_i32(end, "DFlash append target frontier");
-        dflash_host_ingress->dflash_kv_table_rows[row] = sequence.kv->backend->bound_row();
-        dflash_host_ingress->lanes[row]                = static_cast<std::int32_t>(lane);
-        materialize_sequence_kv(sequence, std::max(sequence.text_kv_valid, end), end);
+        dflash_host_ingress->dflash_kv_table_rows[row] =
+            sequence.kv->backend ? sequence.kv->backend->bound_row() : 0;
+        dflash_host_ingress->lanes[row] = static_cast<std::int32_t>(lane);
+        materialize_sequence_kv(sequence, std::max(sequence.text_kv_valid, end),
+                                kDFlashFullContext ? end : 0U);
         minimum_count = std::min(minimum_count, counts[row]);
         maximum_count = std::max(maximum_count, counts[row]);
     }
@@ -2916,7 +2986,9 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                                                staged.turn_checkpoint_capture_frontier,
                                                staged.user_turn_capture_frontier);
             if (staged.prompt.has_media()) {
-                if (staged.vision) { mark_workspace_usage(workspace_plan.vision_encode); }
+                if (staged.vision && !encoder_work) {
+                    mark_workspace_usage(workspace_plan.vision_encode);
+                }
                 result = schedule::prefill_multimodal_chunk(schedule_state, staged.prompt,
                                                             staged.vision.get(), nominal,
                                                             capture_frontier, final_candidate);
@@ -2933,6 +3005,9 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                 host_input_consumed = true;
             }
             staged.cursor += result.processed_tokens;
+            if (request.vision_lease && staged.cursor >= staged.vision_plan->uses.back().end) {
+                request.vision_lease.reset();
+            }
             sequence.text_kv_valid = staged.cursor;
             if (staged.prepare_mtp) { sequence.mtp_kv_valid = staged.cursor; }
             if (speculative_backend == SpeculativeBackend::DFlash) {
@@ -2971,7 +3046,8 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                 return runtime::PrefillStepResult{.summary = summary,
                                                   .processed_prompt_tokens =
                                                       processed_prompt_tokens,
-                                                  .host_input_consumed = host_input_consumed};
+                                                  .host_input_consumed = host_input_consumed,
+                                                  .holding_kv_tail = bool(request.vision_lease)};
             }
             if (staged.cursor != staged.prompt_tokens) {
                 throw std::logic_error("staged prefill sampled before the prompt frontier");
@@ -3049,7 +3125,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                 throw std::logic_error("turn checkpoint has no complete MTP prefix");
             }
             if (speculative_backend == SpeculativeBackend::DFlash &&
-                (!dflash || !sequence.kv || !sequence.kv->backend ||
+                (!dflash || !sequence.kv || (kDFlashFullContext && !sequence.kv->backend) ||
                  sequence.dflash_context_frontier < frontier)) {
                 throw std::logic_error("turn checkpoint has no complete DFlash prefix");
             }
@@ -3064,6 +3140,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             host_input_consumed = true;
         }
 
+        request.vision_lease.reset();
         request.prefill.reset();
         request.pending   = PendingCandidate{.kind          = PendingKind::Begin,
                                              .base_E        = 0,
@@ -3378,8 +3455,9 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         const SequenceState& sequence = sequences[lane];
         const RequestControl& request = requests[lane];
         if (request.lifecycle != Lifecycle::Active ||
-            budgets[row].generated_tokens_remaining == 0 || !sequence.kv || !sequence.kv->backend ||
-            sequence.kv->text.bound_row() < 0 || sequence.kv->backend->bound_row() < 0 ||
+            budgets[row].generated_tokens_remaining == 0 || !sequence.kv ||
+            (kDFlashFullContext && !sequence.kv->backend) || sequence.kv->text.bound_row() < 0 ||
+            (sequence.kv->backend && sequence.kv->backend->bound_row() < 0) ||
             sequence.execution_frontier >= capacity ||
             sequence.text_kv_valid != sequence.execution_frontier ||
             sequence.dflash_context_frontier > sequence.execution_frontier ||
@@ -3434,11 +3512,13 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             dflash_host_ingress->proposal_extents[row]     = static_cast<std::int32_t>(extent);
             dflash_host_ingress->target_valid_columns[row] = static_cast<std::int32_t>(extent + 1U);
             dflash_host_ingress->text_kv_table_rows[row]   = sequence.kv->text.bound_row();
-            dflash_host_ingress->dflash_kv_table_rows[row] = sequence.kv->backend->bound_row();
+            dflash_host_ingress->dflash_kv_table_rows[row] =
+                sequence.kv->backend ? sequence.kv->backend->bound_row() : 0;
             dflash_host_ingress->lanes[row]    = static_cast<std::int32_t>(sequence.lane);
             dflash_host_ingress->adapters[row] = lora_residency_.slot_of(sequence.adapter);
             dflash_host_ingress->sampling[row] = request.sampling_host;
-            materialize_sequence_kv(sequence, frontier + extent + 1U, frontier);
+            materialize_sequence_kv(sequence, frontier + extent + 1U,
+                                    kDFlashFullContext ? frontier : 0U);
         }
 
         schedule::DFlashBatchContext schedule_state{{device, model, work, decoder->linear_attention,

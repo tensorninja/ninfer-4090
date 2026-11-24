@@ -1,62 +1,54 @@
 #pragma once
 
-// Row-split groupwise-int x INT8-activation Tensor Core GEMM for prefill token
-// counts, over the Q4G64 and Q5G64 codecs and the store / residual-add
-// epilogues.
+// Row-split groupwise-int x INT8-activation Tensor Core GEMM for prefill token counts, over the
+// Q4G64 and Q5G64 codecs, reading the artifact's row-split-k128-v1 planes as stored.
 //
-//   Store:       out[Rows, Cols]  = W[Rows, K] * x[K, Cols]
-//   AddResidual: out[Rows, Cols] += W[Rows, K] * x[K, Cols]
+//   Store:       out[t, n]  = sum_g round(dot_g(W[n], x[t]) * ws[n, g]) * xs[g, t]
+//   AddResidual: out[t, n] += (same sum, rounded once to BF16 after the add)
+//   SwiGlu:      out[t, i]  = SiLU(gate[t, i]) * up[t, i], gate row i, up row I + i
 //
-// `rows` is the job's row count and bounds the computation; `out_row_stride` is
-// the leading dimension of the destination tensor. They differ when a job writes
-// a row slice of a larger output, as the fused projection pairs do: the caller
-// passes `out` already advanced to the slice's first row.
+// where dot_g is the exact INT32 dot product of the weight codes and the INT8 activation codes over
+// quant group g, and the FP32 accumulation runs over g in K order with one FMA per group:
+// acc = fma(round(dot * ws), xs, acc). Every route that reaches this kernel produces this value
+// bit for bit; the reduction order inside a group is free because the group dot is exact.
 //
-// The weight codes are consumed as INT8 without any floating-point decode: a
-// Q4G64 code is an exact integer in [-8, 7] and a Q5G64 code an exact integer in
-// [-16, 15]. Each 64-value quant group contracts in INT32 through
-// mma.m16n8k32.s32.s8.s8.s32, then rescales once into FP32 by the product of the
-// stored weight group scale and the activation group scale. Cross-group
-// accumulation stays FP32, matching the BF16 routes.
+// MMA roles. Tokens are the M axis (A operand) and weight rows the N axis (B operand), so one
+// m16n8k32 accumulator holds two adjacent output channels of two tokens and the epilogue writes
+// BF16 pairs. A warp tile is (16 * MT tokens) x (8 * NT weight rows); a CTA is WarpsM x WarpsN
+// warps.
 //
-// Activations arrive pre-quantized as INT8 codes plus one FP32 scale per
-// (64-channel group, token) from act_quant_g64. The group extent matches the
-// weight codecs exactly, so one activation scale spans one weight group and the
-// rescale is a single product.
+// Inner loop per quant group, per warp:
+//   - activations: one ldmatrix.x4 per 16-token tile and k32 step gives its four A registers (the
+//     quantizer stores K in the lane order of int8_mma.cuh);
+//   - weights: one 8-byte shared load per 8-row tile gives 16 codes per lane, lifted to INT8 in
+//     registers (Q4: 16q, Q5: 8q plus a 16-bit high-plane load);
+//   - two IMMAs per (token tile, row tile), the first seeded with kInt8MagicSeed, then per
+//     accumulator r = fma(f, w', -1.5 * 2^23 * w') and acc = fma(r, xs, acc), where
+//     w' = ws / 16 (Q4) or ws / 8 (Q5) undoes the exact code lift.
 //
-// Weight and activation K-tiling are deliberately decoupled.
+// Pipeline. Each stage is one quant group: the activation tile, the weight code tile and the
+// activation scales, all cp.async. The FP16 weight scales and the Q5 high plane are staged per
+// pair of groups (4 and 16 bytes per row), because a pair is the smallest aligned cp.async unit of
+// both planes; row-split-k128-v1 pads K to 128, so every row has an even group count. A stage-S
+// pipeline keeps S - 1 groups in flight and needs one barrier per group: the prefetch issued after
+// iteration g's barrier targets the slot iteration g - 1 read.
 //
-// Both codecs store codes as codes[row][group][32]. For a fixed group,
-// consecutive rows are 32 * n_groups bytes apart, so a warp staging one group
-// touches 32 scattered 16-byte spans and issues 16 memory requests. Staging a
-// whole 256-element **super-group** instead makes each row's 128 code bytes
-// contiguous: eight threads cover one row, a warp covers four rows, and the warp
-// issues four requests. That is a 4x reduction in request count and is worth
-// 1.2-2.5x depending on BN (see docs/maintainer/linear-benchmark.md section 10).
-// It also cuts barrier count 4x, because one staged weight tile
-// now feeds four consecutive quant groups.
-//
-// Activations stay tiled at one quant group. They are re-read by every row
-// block, so they are L2-resident and latency-tolerant, and a 256-wide activation
-// tile would not fit in shared memory alongside the weight tile.
-//
-// Q5 additionally carries a high-bit plane of 8 bytes per group. Section 4.6d
-// measured that widening its staging window to a full line per row changes
-// nothing, so it is staged per super-group at 32 bytes per row; what mattered
-// was folding its four fragment bytes into one aligned 32-bit load.
-//
-// Shared-memory layouts:
-//   Cr[row][8][16]     - 128 code bytes per row per super-group, 16-byte chunks
-//                        XOR-swizzled by (row & 7) so the eight A rows of a warp
-//                        land in eight distinct bank groups at zero padding cost
-//   Hr[row][48]        - Q5 only: 32 high bytes per row per super-group, padded
-//                        to 48 so eight rows land in eight distinct banks
-//   Sw[row][4]         - the four FP16 weight group scales of the super-group
-//   Bq[k16][col][16]   - lane L of an n-tile reads word (base + L)
-//   Sx[col]            - one FP32 activation group scale per token
+// Shared-memory layouts per stage:
+//   X[BM][64]     INT8 activation codes, lane order; 16-byte chunk c of token row r is stored at
+//                 chunk c ^ ((r >> 1) & 3), so each 8-row ldmatrix phase hits 8 bank groups
+//   W[BN][32]     packed weight codes of the group; the 8-byte loads of a half warp read one
+//                 contiguous 128-byte span
+//   Xs[BM]        FP32 activation group scales, permuted per warp by xs_slot
+// per group pair:
+//   Ws[BN][2]     FP16 weight scales
+//   Wh[BN][16]    Q5 high-plane bytes
 
+#include "core/device.h"
 #include "ops/common/int8_mma.cuh"
+#include "ops/common/math.cuh"
+#include "ops/common/math.h"
 #include "ops/common/memory.cuh"
+#include "ops/common/mma.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -66,10 +58,12 @@
 namespace ninfer::ops::detail {
 
 enum class Int8GemmCodec { Q4, Q5 };
-enum class Int8GemmEpilogue { Store, AddResidual };
+enum class Int8GemmEpilogue { Store, AddResidual, SwiGlu };
+// How a lane reads the FP16 weight scales of its two channels: two 2-byte loads, or one 8-byte load
+// of both channels' group pairs. Bitwise identical; the choice only moves register allocation, and
+// is measured per schedule (the paired load removes the 10-row-tile spill and spills 4-row tiles).
+enum class Int8ScaleLoad { Single, Paired };
 
-// Both codecs share the group extent, code plane width, and scale width; they
-// differ only in whether a high-bit plane exists.
 struct Int8RowSplitStorage {
     static constexpr int kGroupK             = 64;
     static constexpr int kCodeBytesPerGroup  = 32;
@@ -77,133 +71,232 @@ struct Int8RowSplitStorage {
     static constexpr int kScaleBytesPerGroup = 2;
 };
 
-template <Int8GemmCodec Codec_, int BlockRows_, int BlockCols_, int WarpRows_, int WarpCols_,
-          int ActStages_, int LaunchBoundsMinBlocks_>
+template <Int8GemmCodec Codec_, int WarpsM_, int WarpsN_, int MmaM_, int MmaN_, int Stages_,
+          int MinBlocks_, Int8ScaleLoad ScaleLoad_>
 struct Int8RowSplitGemmSchedule {
     static constexpr Int8GemmCodec kCodec = Codec_;
-    static constexpr bool kHasHighPlane   = Codec_ == Int8GemmCodec::Q5;
+    static constexpr bool kQ5             = Codec_ == Int8GemmCodec::Q5;
 
-    static constexpr int kBlockRows = BlockRows_;
-    static constexpr int kBlockCols = BlockCols_;
-    static constexpr int kWarpRows  = WarpRows_;
-    static constexpr int kWarpCols  = WarpCols_;
-    static constexpr int kMinBlocks = LaunchBoundsMinBlocks_;
+    static constexpr int kWarpsM    = WarpsM_;
+    static constexpr int kWarpsN    = WarpsN_;
+    static constexpr int kMmaM      = MmaM_; // 16-token tiles per warp
+    static constexpr int kMmaN      = MmaN_; // 8-row tiles per warp
+    static constexpr int kStages    = Stages_;
+    static constexpr int kMinBlocks = MinBlocks_;
+    static constexpr bool kPairedScaleLoad = ScaleLoad_ == Int8ScaleLoad::Paired;
 
-    // Weight tile: one 128-byte code line per row = four quant groups.
-    static constexpr int kGroupsPerSuper = 4;
-    static constexpr int kSuperK         = kGroupsPerSuper * Int8RowSplitStorage::kGroupK; // 256
-    static constexpr int kCodeRowStride = kGroupsPerSuper * Int8RowSplitStorage::kCodeBytesPerGroup;
-    static constexpr int kChunksPerRow  = kCodeRowStride / 16; // 8
+    static constexpr int kWarps     = kWarpsM * kWarpsN;
+    static constexpr int kThreads   = kWarps * 32;
+    static constexpr int kBlockCols = kWarpsM * kMmaM * 16; // tokens
+    static constexpr int kBlockRows = kWarpsN * kMmaN * 8;  // weight rows
+    // Group pairs whose scales/high bytes may be resident at once; see the pipeline note.
+    static constexpr int kPairSlots = (kStages + 2) / 2;
 
-    static constexpr int kHighBytes =
-        kHasHighPlane ? kGroupsPerSuper * Int8RowSplitStorage::kHighBytesPerGroup : 0;
-    static constexpr int kHighRowStride = kHasHighPlane ? 48 : 0;
-    static constexpr int kHighChunks    = kHighBytes / 16;
+    static constexpr int kXBytes     = kBlockCols * 64;
+    static constexpr int kWBytes     = kBlockRows * Int8RowSplitStorage::kCodeBytesPerGroup;
+    static constexpr int kXsBytes    = kBlockCols * 4;
+    static constexpr int kStageBytes = kXBytes + kWBytes + kXsBytes;
+    static constexpr int kWsBytes    = kBlockRows * 4;
+    static constexpr int kWhBytes    = kQ5 ? kBlockRows * 16 : 0;
+    static constexpr int kPairBytes  = kWsBytes + kWhBytes;
 
-    // Activation tile: one quant group.
-    static constexpr int kBlockK  = Int8RowSplitStorage::kGroupK; // 64
-    static constexpr int kKBlocks = kBlockK / 32;                 // m16n8k32 steps per group
+    static constexpr int kPairOffset  = kStages * kStageBytes;
+    static constexpr int kSharedBytes = kPairOffset + kPairSlots * kPairBytes;
 
-    // Pipeline depth. Weights are double-buffered at super-group granularity,
-    // which is four group-times of lookahead on the DRAM-critical stream.
-    //
-    // Three or more activation buffers allow one barrier per group instead of
-    // two: the prefetch for group g + AST - 1 targets slot (g - 1) % AST, which
-    // the previous iteration read and which this iteration's single barrier has
-    // already retired. A trailing "everyone finished reading" barrier is then
-    // unnecessary.
-    static constexpr int kWeightStages = 2;
-    static constexpr int kActStages    = ActStages_;
+    // Undoes the exact 16q (Q4) / 8q (Q5) code lift inside the weight scale.
+    static constexpr float kScaleLift = kQ5 ? 0.125f : 0.0625f;
 
-    static constexpr int kWarpGridRows = kBlockRows / kWarpRows;
-    static constexpr int kWarpGridCols = kBlockCols / kWarpCols;
-    static constexpr int kWarps        = kWarpGridRows * kWarpGridCols;
-    static constexpr int kThreads      = kWarps * 32;
-    static constexpr int kMmaRows      = kWarpRows / 16;
-    static constexpr int kMmaCols      = kWarpCols / 8;
+    // Xs slot of CTA token r. Inside a warp's 16 * MT tokens, token mi * 16 + h * 8 + j sits at
+    // j * 2 * MT + 2 * mi + h, so a lane's 2 * MT scales are contiguous and load as float4s.
+    __host__ __device__ static constexpr int xs_slot(int r) {
+        const int span = kMmaM * 16;
+        const int rr   = r % span;
+        return (r - rr) + (rr & 7) * 2 * kMmaM + (rr >> 4) * 2 + ((rr >> 3) & 1);
+    }
 
-    static constexpr int kCrBytes = kWeightStages * kBlockRows * kCodeRowStride;
-    static constexpr int kHrBytes = kWeightStages * kBlockRows * kHighRowStride;
-    static constexpr int kSwBytes = kWeightStages * kBlockRows * kGroupsPerSuper * 2;
-    static constexpr int kBqBytes = kActStages * kBlockCols * kBlockK;
-    static constexpr int kSxBytes = kActStages * kBlockCols * 4;
-
-    static constexpr int kCrOffset    = 0;
-    static constexpr int kHrOffset    = kCrOffset + kCrBytes;
-    static constexpr int kBqOffset    = kHrOffset + kHrBytes;
-    static constexpr int kSxOffset    = kBqOffset + kBqBytes;
-    static constexpr int kSwOffset    = kSxOffset + kSxBytes;
-    static constexpr int kSharedBytes = kSwOffset + kSwBytes;
-
-    static_assert(kBlockRows % kWarpRows == 0 && kBlockCols % kWarpCols == 0);
-    static_assert(kWarpRows % 16 == 0 && kWarpCols % 8 == 0);
-    static_assert(kActStages >= 3, "single-barrier pipeline needs at least three activation slots");
-    static_assert(kThreads <= 1024 && kWarps >= 1);
-    static_assert(kBlockCols % 16 == 0, "activation staging copies 16 columns worth of k at once");
+    static_assert(kMmaM % 2 == 0, "the activation scales of two token tiles load as one float4");
+    static_assert(kMmaN % 2 == 0, "the SwiGLU fold splits a warp's row tiles into gate and up");
+    static_assert(kStages >= 3, "the single-barrier pipeline needs at least three stages");
+    static_assert(kStageBytes % 16 == 0 && kPairBytes % 16 == 0);
     // Ada allows 100 KiB of dynamic shared memory per block; the driver reserves 1 KiB.
     static_assert(kSharedBytes <= 99 * 1024, "INT8 GEMM exceeds the dynamic shared budget");
 };
 
+// One contiguous weight-row range with its destination. The pointers are already advanced to the
+// range's first weight row and first output channel. `tile_end` is the exclusive end of the range's
+// row tiles in the launch's blockIdx.y space.
+struct Int8GemmJob {
+    const std::uint8_t* codes   = nullptr;
+    const std::uint8_t* high    = nullptr; // Q5 only
+    const std::uint8_t* scales  = nullptr;
+    __nv_bfloat16* out          = nullptr;
+    std::int32_t rows           = 0; // SwiGlu: the intermediate width (gate rows)
+    std::int32_t out_row_stride = 0;
+    std::int32_t tile_end       = 0;
+};
+
+inline constexpr int kInt8GemmMaxJobs = 4;
+
+struct Int8GemmArgs {
+    const std::int8_t* xq  = nullptr; // [cols][padded_k], lane order
+    const float* xs        = nullptr; // [padded_k / 64][cols]
+    std::int32_t cols      = 0;       // tokens
+    std::int32_t padded_k  = 0;       // the weight's K_pad
+    std::int32_t job_count = 0;
+    Int8GemmJob jobs[kInt8GemmMaxJobs];
+};
+
 // clang-format off
-template <class Schedule_, bool Full, Int8GemmEpilogue Epilogue>
+template <class Schedule_, Int8GemmEpilogue Epilogue, bool Full>
 __global__ __launch_bounds__(Schedule_::kThreads, Schedule_::kMinBlocks)
-void int8_rowsplit_gemm_kernel(
-    const std::int8_t* __restrict__ xq,
-    const float* __restrict__ xs,
-    const std::uint8_t* __restrict__ codes,
-    const std::uint8_t* __restrict__ high,
-    const std::uint8_t* __restrict__ scales,
-    __nv_bfloat16* __restrict__ out,
-    std::int32_t rows,
-    std::int32_t cols,
-    std::int32_t padded_k,
-    std::int32_t out_row_stride) {
+void int8_rowsplit_gemm_kernel(const __grid_constant__ Int8GemmArgs args) {
     // clang-format on
-    using S                 = Schedule_;
-    constexpr int BM        = S::kBlockRows;
-    constexpr int BN        = S::kBlockCols;
-    constexpr int BK        = S::kBlockK;
-    constexpr int WM        = S::kWarpRows;
-    constexpr int WN        = S::kWarpCols;
-    constexpr int MT        = S::kMmaRows;
-    constexpr int NT        = S::kMmaCols;
-    constexpr int KB        = S::kKBlocks;
-    constexpr int GPS       = S::kGroupsPerSuper;
-    constexpr int CRS       = S::kCodeRowStride;
-    constexpr int CPR       = S::kChunksPerRow;
-    constexpr int HRS       = S::kHighRowStride;
-    constexpr int HCH       = S::kHighChunks;
-    constexpr int WST       = S::kWeightStages;
-    constexpr int AST       = S::kActStages;
-    constexpr bool kHigh    = S::kHasHighPlane;
-    constexpr int kGroupK   = Int8RowSplitStorage::kGroupK;
+    using S             = Schedule_;
+    constexpr int BM    = S::kBlockCols;
+    constexpr int BN    = S::kBlockRows;
+    constexpr int MT    = S::kMmaM;
+    constexpr int NT    = S::kMmaN;
+    constexpr int ST    = S::kStages;
+    constexpr int PS    = S::kPairSlots;
+    constexpr int NTH   = S::kThreads;
+    constexpr bool kQ5  = S::kQ5;
+    constexpr bool kGlu = Epilogue == Int8GemmEpilogue::SwiGlu;
 
-    extern __shared__ __align__(16) std::uint8_t smem_raw[];
-    auto* Cr = reinterpret_cast<std::uint8_t*>(smem_raw + S::kCrOffset);
-    auto* Hr = reinterpret_cast<std::uint8_t*>(smem_raw + S::kHrOffset);
-    auto* Bq = reinterpret_cast<std::int8_t*>(smem_raw + S::kBqOffset);
-    auto* Sx = reinterpret_cast<float*>(smem_raw + S::kSxOffset);
-    auto* Sw = reinterpret_cast<std::uint16_t*>(smem_raw + S::kSwOffset);
+    extern __shared__ __align__(16) std::uint8_t smem[];
 
-    const int tid       = static_cast<int>(threadIdx.x);
-    const int warp      = tid >> 5;
-    const int lane      = tid & 31;
-    const int warp_row  = warp / S::kWarpGridCols;
-    const int warp_col  = warp % S::kWarpGridCols;
-    const int group_row = lane >> 2;
-    const int group_col = lane & 3;
-    // Q5 only: combined byte-select and bit-offset into the packed high word.
-    // See the fragment loop; `+16` selects the byte for code c0 + 16.
-    const int shift_lo = group_col * 4;
-    const int shift_hi = shift_lo + 16;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wm   = warp / S::kWarpsN;
+    const int wn   = warp % S::kWarpsN;
+    const int gr   = lane >> 2;
+    const int gc   = lane & 3;
 
-    const int row0     = static_cast<int>(blockIdx.x) * BM;
-    const int col0     = static_cast<int>(blockIdx.y) * BN;
-    const int n_groups = padded_k / kGroupK;
-    const int n_supers = n_groups / GPS;
+    // Job of this row tile. The select chain keeps the parameter reads compile-time indexed.
+    const int tile  = static_cast<int>(blockIdx.y);
+    Int8GemmJob job = args.jobs[0];
+    int tile_begin  = 0;
+#pragma unroll
+    for (int j = 1; j < kInt8GemmMaxJobs; ++j) {
+        if (j < args.job_count && tile >= args.jobs[j - 1].tile_end) {
+            tile_begin = args.jobs[j - 1].tile_end;
+            job        = args.jobs[j];
+        }
+    }
 
-    auto cr_at = [&](int st, int local_row, int chunk) {
-        return &Cr[(st * BM + local_row) * CRS + (chunk ^ (local_row & 7)) * 16];
+    const int t0       = static_cast<int>(blockIdx.x) * BM;
+    const int cols     = args.cols;
+    const int padded_k = args.padded_k;
+    const int n_groups = padded_k / Int8RowSplitStorage::kGroupK;
+    // Store/AddResidual: staged row r is weight row n0 + r. SwiGlu: the first BN / 2 staged rows
+    // are gate rows m0 + r and the rest the matching up rows I + m0 + r - BN / 2.
+    const int n0 = (tile - tile_begin) * (kGlu ? BN / 2 : BN);
+
+    auto weight_row = [&](int r) -> int {
+        if constexpr (kGlu) {
+            return r < BN / 2 ? n0 + r : job.rows + n0 + (r - BN / 2);
+        } else {
+            return n0 + r;
+        }
+    };
+    auto row_valid = [&](int r) -> bool {
+        if constexpr (kGlu) {
+            return n0 + (r % (BN / 2)) < job.rows;
+        } else {
+            return n0 + r < job.rows;
+        }
+    };
+    // Staged row of this warp's 8-row tile ni. SwiGlu: tiles [0, NT/2) are gate, the rest up.
+    auto tile_row = [&](int ni) -> int {
+        if constexpr (kGlu) {
+            return ni < NT / 2 ? wn * (NT / 2) * 8 + ni * 8
+                               : BN / 2 + wn * (NT / 2) * 8 + (ni - NT / 2) * 8;
+        } else {
+            return wn * NT * 8 + ni * 8;
+        }
+    };
+
+    const std::int8_t* xq   = args.xq;
+    const float* xs         = args.xs;
+    const std::uint8_t* wc  = job.codes;
+    const std::uint8_t* wh  = job.high;
+    const std::uint8_t* wsc = job.scales;
+
+    auto load_stage = [&](int slot, int g) {
+        std::uint8_t* base = smem + slot * S::kStageBytes;
+        // Activation codes: BM rows x 4 chunks.
+#pragma unroll
+        for (int i = 0; i < (BM * 4 + NTH - 1) / NTH; ++i) {
+            const int item = tid + i * NTH;
+            if ((BM * 4) % NTH == 0 || item < BM * 4) {
+                const int r       = item >> 2;
+                const int c       = item & 3;
+                std::uint8_t* dst = base + r * 64 + ((c ^ ((r >> 1) & 3)) * 16);
+                const std::int8_t* src =
+                    xq + static_cast<std::int64_t>(t0 + r) * padded_k + g * 64 + c * 16;
+                if (Full || t0 + r < cols) {
+                    cp_async<16, Cache::cg>(dst, src);
+                } else {
+                    cp_async_zfill<16, Cache::cg>(dst, xq, 0);
+                }
+            }
+        }
+        // Weight codes: BN rows x 2 chunks.
+        std::uint8_t* wdst = base + S::kXBytes;
+#pragma unroll
+        for (int i = 0; i < (BN * 2 + NTH - 1) / NTH; ++i) {
+            const int item = tid + i * NTH;
+            if ((BN * 2) % NTH == 0 || item < BN * 2) {
+                const int r       = item >> 1;
+                const int c       = item & 1;
+                std::uint8_t* dst = wdst + r * 32 + c * 16;
+                if (Full || row_valid(r)) {
+                    const std::int64_t gi = static_cast<std::int64_t>(weight_row(r)) * n_groups + g;
+                    cp_async<16, Cache::cg>(dst, wc + gi * 32 + c * 16);
+                } else {
+                    cp_async_zfill<16, Cache::cg>(dst, wc, 0);
+                }
+            }
+        }
+        // Activation group scales.
+        float* xsdst = reinterpret_cast<float*>(base + S::kXBytes + S::kWBytes);
+#pragma unroll
+        for (int i = 0; i < (BM + NTH - 1) / NTH; ++i) {
+            const int r = tid + i * NTH;
+            if (BM % NTH == 0 || r < BM) {
+                const float* src = xs + static_cast<std::int64_t>(g) * cols + t0 + r;
+                if (Full || t0 + r < cols) {
+                    cp_async<4>(xsdst + S::xs_slot(r), src);
+                } else {
+                    cp_async_zfill<4>(xsdst + S::xs_slot(r), xs, 0);
+                }
+            }
+        }
+        // Weight scales and Q5 high bytes of the group pair (g, g + 1).
+        if ((g & 1) == 0) {
+            std::uint8_t* pbase = smem + S::kPairOffset + ((g >> 1) % PS) * S::kPairBytes;
+#pragma unroll
+            for (int i = 0; i < (BN + NTH - 1) / NTH; ++i) {
+                const int r = tid + i * NTH;
+                if (BN % NTH == 0 || r < BN) {
+                    const bool valid      = Full || row_valid(r);
+                    const std::int64_t gi = static_cast<std::int64_t>(weight_row(r)) * n_groups + g;
+                    if (valid) {
+                        cp_async<4>(pbase + r * 4, wsc + gi * 2);
+                    } else {
+                        cp_async_zfill<4>(pbase + r * 4, wsc, 0);
+                    }
+                    if constexpr (kQ5) {
+                        std::uint8_t* hdst = pbase + S::kWsBytes + r * 16;
+                        if (valid) {
+                            cp_async<16, Cache::cg>(hdst, wh + gi * 8);
+                        } else {
+                            cp_async_zfill<16, Cache::cg>(hdst, wh, 0);
+                        }
+                    }
+                }
+            }
+        }
     };
 
     float acc[MT][NT][4];
@@ -216,264 +309,188 @@ void int8_rowsplit_gemm_kernel(
         }
     }
 
-    auto stage_weights = [&](int st, int super) {
-        const int g0 = super * GPS;
-#pragma unroll 1
-        for (int item = tid; item < BM * CPR; item += S::kThreads) {
-            const int local_row = item / CPR;
-            const int chunk     = item - local_row * CPR;
-            const int row       = row0 + local_row;
-            std::uint8_t* dst   = cr_at(st, local_row, chunk);
-            if (Full || row < rows) {
-                const std::int64_t gi = static_cast<std::int64_t>(row) * n_groups + g0;
-                cp_async<16>(dst, &codes[gi * Int8RowSplitStorage::kCodeBytesPerGroup + chunk * 16]);
-            } else {
-                store_vec(dst, make_int4(0, 0, 0, 0));
-            }
-        }
-        if constexpr (kHigh) {
-#pragma unroll 1
-            for (int item = tid; item < BM * HCH; item += S::kThreads) {
-                const int local_row = item / HCH;
-                const int chunk     = item - local_row * HCH;
-                const int row       = row0 + local_row;
-                std::uint8_t* dst   = &Hr[(st * BM + local_row) * HRS + chunk * 16];
-                if (Full || row < rows) {
-                    const std::int64_t gi = static_cast<std::int64_t>(row) * n_groups + g0;
-                    cp_async<16>(dst,
-                                 &high[gi * Int8RowSplitStorage::kHighBytesPerGroup + chunk * 16]);
-                } else {
-                    store_vec(dst, make_int4(0, 0, 0, 0));
-                }
-            }
-        }
-#pragma unroll 1
-        for (int local_row = tid; local_row < BM; local_row += S::kThreads) {
-            const int row = row0 + local_row;
-            std::uint16_t v[GPS];
-            if (Full || row < rows) {
-                const std::uint16_t* src = reinterpret_cast<const std::uint16_t*>(
-                    &scales[(static_cast<std::int64_t>(row) * n_groups + g0) *
-                            Int8RowSplitStorage::kScaleBytesPerGroup]);
 #pragma unroll
-                for (int j = 0; j < GPS; ++j) { v[j] = src[j]; }
-            } else {
-#pragma unroll
-                for (int j = 0; j < GPS; ++j) { v[j] = 0; }
-            }
-#pragma unroll
-            for (int j = 0; j < GPS; ++j) { Sw[(st * BM + local_row) * GPS + j] = v[j]; }
-        }
-    };
-
-    auto stage_activations = [&](int st, int g) {
-        const std::int64_t k0 = static_cast<std::int64_t>(g) * kGroupK;
-#pragma unroll 1
-        for (int item = tid; item < BN * (BK / 16); item += S::kThreads) {
-            const int local_col = item / (BK / 16);
-            const int k16       = item - local_col * (BK / 16);
-            const int col       = col0 + local_col;
-            std::int8_t* dst    = &Bq[((st * (BK / 16) + k16) * BN + local_col) * 16];
-            if (Full || col < cols) {
-                cp_async<16>(dst, &xq[static_cast<std::int64_t>(col) * padded_k + k0 + k16 * 16]);
-            } else {
-                store_vec(dst, make_int4(0, 0, 0, 0));
-            }
-        }
-#pragma unroll 1
-        for (int local_col = tid; local_col < BN; local_col += S::kThreads) {
-            const int col = col0 + local_col;
-            Sx[st * BN + local_col] =
-                (Full || col < cols) ? xs[static_cast<std::int64_t>(g) * cols + col] : 0.0f;
-        }
-    };
-
-    // Prologue: one commit per group, the first also carrying super-group 0.
-#pragma unroll
-    for (int s = 0; s < AST - 1; ++s) {
-        if (s == 0) { stage_weights(0, 0); }
-        if (s < n_groups) { stage_activations(s, s); }
+    for (int s = 0; s < ST - 1; ++s) {
+        if (s < n_groups) { load_stage(s, s); }
         cp_commit();
     }
 
-    // Iterating super-groups with the four member groups unrolled turns every
-    // shared-memory index into a compile-time constant.
-    for (int super = 0; super < n_supers; ++super) {
-        const int wst = super % WST;
-#pragma unroll
-        for (int j = 0; j < GPS; ++j) {
-            const int g   = super * GPS + j;
-            const int ast = (AST == GPS) ? j : (g % AST);
-
-            // Commit index j carries activation group j: the prologue issues
-            // AST - 1 commits for groups 0..AST-2, and each iteration adds the
-            // one for g + AST - 1. Entering iteration g, AST - 1 + g commits
-            // exist and groups 0..g must have landed, so at most AST - 2 may
-            // still be pending. Waiting on AST - 1 would leave group g's own
-            // copy in flight. With AST slots the prefetch distance is capped at
-            // AST - 1, so AST - 2 is also the deepest legal overlap; the group
-            // retired here was issued a full iteration ago.
-            cp_wait<AST - 2>();
-            __syncthreads();
-
-            // Past the barrier every warp has finished reading both the previous
-            // group's activation slot and the previous super-group's weight
-            // tile, so both are free to overwrite. Issuing the prefetches here -
-            // before the MMAs rather than after them - is what removes the
-            // second barrier.
-            if (j == 0 && super + 1 < n_supers) { stage_weights((super + 1) % WST, super + 1); }
-            const int prefetch = g + AST - 1;
-            if (prefetch < n_groups) {
-                stage_activations((AST == GPS) ? ((j + AST - 1) % AST) : (prefetch % AST),
-                                  prefetch);
-            }
+#pragma unroll 1
+    for (int g = 0; g < n_groups; ++g) {
+        // Commit j carries group j: entering iteration g, ST - 1 + g commits exist and groups
+        // 0..g must have landed, so at most ST - 2 may still be pending.
+        cp_wait<ST - 2>();
+        __syncthreads();
+        {
+            const int next = g + ST - 1;
+            if (next < n_groups) { load_stage(next % ST, next); }
             cp_commit();
+        }
 
-            // Per-group rescale factors: outer product of the weight group scale
-            // over the lane's two rows and the activation group scale over its
-            // two columns. Computed once per group and reused by every
-            // accumulator.
-            float ws[MT][2];
+        const std::uint8_t* base  = smem + (g % ST) * S::kStageBytes;
+        const std::uint8_t* xbase = base + (wm * MT * 16) * 64;
+        const std::uint8_t* wbase = base + S::kXBytes;
+        const float* xsbase       = reinterpret_cast<const float*>(base + S::kXBytes + S::kWBytes);
+        const std::uint8_t* pbase = smem + S::kPairOffset + ((g >> 1) % PS) * S::kPairBytes;
+        const int parity          = g & 1;
+
+        // A registers of k32 step h: matrices (tokens 0-7, chunk 2h), (8-15, 2h), (0-7, 2h + 1),
+        // (8-15, 2h + 1); lane L addresses row L & 7 of matrix L >> 3.
+        unsigned af[MT][2][4];
+        float xr[MT][2];
+#pragma unroll
+        for (int mi = 0; mi < MT; ++mi) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int m   = lane >> 3;
+                const int row = (m & 1) * 8 + (lane & 7);
+                const int c   = 2 * h + (m >> 1);
+                ldmatrix_x4(
+                    af[mi][h][0], af[mi][h][1], af[mi][h][2], af[mi][h][3],
+                    smem_addr(xbase + (mi * 16 + row) * 64 + ((c ^ ((row >> 1) & 3)) * 16)));
+            }
+        }
+#pragma unroll
+        for (int v = 0; v < MT / 2; ++v) {
+            const float4 q =
+                *reinterpret_cast<const float4*>(xsbase + wm * MT * 16 + gr * 2 * MT + 4 * v);
+            xr[2 * v][0]     = q.x;
+            xr[2 * v][1]     = q.y;
+            xr[2 * v + 1][0] = q.z;
+            xr[2 * v + 1][1] = q.w;
+        }
+
+#pragma unroll
+        for (int ni = 0; ni < NT; ++ni) {
+            const int r8  = tile_row(ni);
+            const uint2 w = *reinterpret_cast<const uint2*>(wbase + (r8 + gr) * 32 + gc * 8);
+            unsigned b[4];
+            if constexpr (kQ5) {
+                const std::uint32_t h = *reinterpret_cast<const std::uint16_t*>(
+                    pbase + S::kWsBytes + (r8 + gr) * 16 + parity * 8 + gc * 2);
+                b[0] = q5_lift_even(w.x, h);
+                b[1] = q5_lift_odd(w.x, h);
+                b[2] = q5_lift_even(w.y, h >> 8);
+                b[3] = q5_lift_odd(w.y, h >> 8);
+            } else {
+                b[0] = q4_lift_even(w.x);
+                b[1] = q4_lift_odd(w.x);
+                b[2] = q4_lift_even(w.y);
+                b[3] = q4_lift_odd(w.y);
+            }
+            // Weight scales of the accumulator's two channels 2gc and 2gc + 1.
+            std::uint16_t s0;
+            std::uint16_t s1;
+            if constexpr (S::kPairedScaleLoad) {
+                const uint2 sc = *reinterpret_cast<const uint2*>(pbase + (r8 + 2 * gc) * 4);
+                s0             = static_cast<std::uint16_t>(parity ? sc.x >> 16 : sc.x);
+                s1             = static_cast<std::uint16_t>(parity ? sc.y >> 16 : sc.y);
+            } else {
+                const std::uint16_t* ws16 = reinterpret_cast<const std::uint16_t*>(pbase);
+                s0                        = ws16[(r8 + 2 * gc) * 2 + parity];
+                s1                        = ws16[(r8 + 2 * gc + 1) * 2 + parity];
+            }
+            const float w0  = __half2float(__ushort_as_half(s0)) * S::kScaleLift;
+            const float w1  = __half2float(__ushort_as_half(s1)) * S::kScaleLift;
+            const float nb0 = w0 * -kInt8MagicBias;
+            const float nb1 = w1 * -kInt8MagicBias;
+
 #pragma unroll
             for (int mi = 0; mi < MT; ++mi) {
-                const int r0 = warp_row * WM + mi * 16 + group_row;
-                ws[mi][0]    = __half2float(__ushort_as_half(Sw[(wst * BM + r0) * GPS + j]));
-                ws[mi][1]    = __half2float(__ushort_as_half(Sw[(wst * BM + r0 + 8) * GPS + j]));
+                int d[4];
+                mma_s8_seeded(d, af[mi][0], b[0], b[1], kInt8MagicSeed);
+                mma_s8_accumulate(d, af[mi][1], b[2], b[3]);
+                const float r0 = __fmaf_rn(__int_as_float(d[0]), w0, nb0);
+                const float r1 = __fmaf_rn(__int_as_float(d[1]), w1, nb1);
+                const float r2 = __fmaf_rn(__int_as_float(d[2]), w0, nb0);
+                const float r3 = __fmaf_rn(__int_as_float(d[3]), w1, nb1);
+                acc[mi][ni][0] = __fmaf_rn(r0, xr[mi][0], acc[mi][ni][0]);
+                acc[mi][ni][1] = __fmaf_rn(r1, xr[mi][0], acc[mi][ni][1]);
+                acc[mi][ni][2] = __fmaf_rn(r2, xr[mi][1], acc[mi][ni][2]);
+                acc[mi][ni][3] = __fmaf_rn(r3, xr[mi][1], acc[mi][ni][3]);
             }
-            float xsv[NT][2];
-#pragma unroll
-            for (int ni = 0; ni < NT; ++ni) {
-                const int c0 = warp_col * WN + ni * 8 + 2 * group_col;
-                xsv[ni][0]   = Sx[ast * BN + c0];
-                xsv[ni][1]   = Sx[ast * BN + c0 + 1];
-            }
+        }
+    }
+    cp_wait<0>();
 
-            // All fragments of the group are loaded first, then each (mi, ni)
-            // tile contracts over both k-steps and is rescaled immediately.
-            // Keeping the INT32 accumulator scoped to one tile holds four s32
-            // registers live instead of MT * NT * 4, which is what lets the warp
-            // tile grow without spilling.
-            unsigned af[MT][KB][4];
-            unsigned bf[NT][KB][2];
+    // ---- epilogue ------------------------------------------------------------------------------
+    // Accumulator (mi, ni) holds tokens gr and gr + 8 of its token tile and channels 2gc, 2gc + 1
+    // of its row tile, so every store is one BF16 pair.
+    __nv_bfloat16* out   = job.out;
+    const int out_stride = job.out_row_stride;
 #pragma unroll
-            for (int kb = 0; kb < KB; ++kb) {
-                // Byte offset j * 32 + kb * 16 inside the row is exactly chunk
-                // (j * 2 + kb) of the staged 128-byte line.
-                const int chunk = j * (Int8RowSplitStorage::kCodeBytesPerGroup / 16) + kb;
-                // Q5: the four A-fragment registers of this (mi, kb) need codes
-                // c0 and c0 + 16 for two rows, where
-                // c0 = j*64 + kb*32 + group_col*4. The high plane is a
-                // lane-major bitstream, so their high bits live at bytes
-                // base + group_col/2 and base + group_col/2 + 2 for
-                // base = j*8 + kb*4. Those four bytes are one aligned 32-bit
-                // word, so a single LDS.u32 replaces four byte loads and the
-                // byte select folds into the shift: 8*(group_col/2) +
-                // 4*(group_col&1) is exactly 4*group_col.
-                const int high_word = j * 8 + kb * 4;
+    for (int mi = 0; mi < MT; ++mi) {
 #pragma unroll
-                for (int mi = 0; mi < MT; ++mi) {
-                    const int r0           = warp_row * WM + mi * 16 + group_row;
-                    const std::uint8_t* p0 = cr_at(wst, r0, chunk) + group_col * 2;
-                    const std::uint8_t* p1 = cr_at(wst, r0 + 8, chunk) + group_col * 2;
-                    if constexpr (kHigh) {
-                        const std::uint32_t h0 = *reinterpret_cast<const std::uint32_t*>(
-                            &Hr[(wst * BM + r0) * HRS + high_word]);
-                        const std::uint32_t h1 = *reinterpret_cast<const std::uint32_t*>(
-                            &Hr[(wst * BM + r0 + 8) * HRS + high_word]);
-                        af[mi][kb][0] = q5_codes_to_s8x4(
-                            *reinterpret_cast<const std::uint16_t*>(p0), h0, shift_lo);
-                        af[mi][kb][1] = q5_codes_to_s8x4(
-                            *reinterpret_cast<const std::uint16_t*>(p1), h1, shift_lo);
-                        af[mi][kb][2] = q5_codes_to_s8x4(
-                            *reinterpret_cast<const std::uint16_t*>(p0 + 8), h0, shift_hi);
-                        af[mi][kb][3] = q5_codes_to_s8x4(
-                            *reinterpret_cast<const std::uint16_t*>(p1 + 8), h1, shift_hi);
+        for (int half = 0; half < 2; ++half) {
+            const int t = t0 + wm * MT * 16 + mi * 16 + gr + half * 8;
+            if (!Full && t >= cols) { continue; }
+            __nv_bfloat16* orow = out + static_cast<std::int64_t>(t) * out_stride;
+            if constexpr (kGlu) {
+#pragma unroll
+                for (int ni = 0; ni < NT / 2; ++ni) {
+                    const int n = n0 + wn * (NT / 2) * 8 + ni * 8 + 2 * gc;
+                    if (!Full && n >= job.rows) { continue; }
+                    const float* gv = &acc[mi][ni][2 * half];
+                    const float* uv = &acc[mi][ni + NT / 2][2 * half];
+                    *reinterpret_cast<__nv_bfloat162*>(orow + n) =
+                        __halves2bfloat162(__float2bfloat16_rn(silu(gv[0]) * uv[0]),
+                                           __float2bfloat16_rn(silu(gv[1]) * uv[1]));
+                }
+            } else {
+#pragma unroll
+                for (int ni = 0; ni < NT; ++ni) {
+                    const int n = n0 + wn * NT * 8 + ni * 8 + 2 * gc;
+                    if (!Full && n >= job.rows) { continue; }
+                    const float* v = &acc[mi][ni][2 * half];
+                    auto* dst      = reinterpret_cast<__nv_bfloat162*>(orow + n);
+                    if constexpr (Epilogue == Int8GemmEpilogue::AddResidual) {
+                        const __nv_bfloat162 old = *dst;
+                        *dst =
+                            __halves2bfloat162(__float2bfloat16_rn(__bfloat162float(old.x) + v[0]),
+                                               __float2bfloat16_rn(__bfloat162float(old.y) + v[1]));
                     } else {
-                        af[mi][kb][0] =
-                            q4_codes_to_s8x4(*reinterpret_cast<const std::uint16_t*>(p0));
-                        af[mi][kb][1] =
-                            q4_codes_to_s8x4(*reinterpret_cast<const std::uint16_t*>(p1));
-                        af[mi][kb][2] =
-                            q4_codes_to_s8x4(*reinterpret_cast<const std::uint16_t*>(p0 + 8));
-                        af[mi][kb][3] =
-                            q4_codes_to_s8x4(*reinterpret_cast<const std::uint16_t*>(p1 + 8));
+                        *dst = __halves2bfloat162(__float2bfloat16_rn(v[0]),
+                                                  __float2bfloat16_rn(v[1]));
                     }
-                }
-#pragma unroll
-                for (int ni = 0; ni < NT; ++ni) {
-                    const int col   = warp_col * WN + ni * 8 + group_row;
-                    const int k16   = kb * 2;
-                    const int inner = group_col * 4;
-                    bf[ni][kb][0]   = *reinterpret_cast<const unsigned*>(
-                        &Bq[((ast * (BK / 16) + k16) * BN + col) * 16 + inner]);
-                    bf[ni][kb][1] = *reinterpret_cast<const unsigned*>(
-                        &Bq[((ast * (BK / 16) + k16 + 1) * BN + col) * 16 + inner]);
-                }
-            }
-
-#pragma unroll
-            for (int mi = 0; mi < MT; ++mi) {
-#pragma unroll
-                for (int ni = 0; ni < NT; ++ni) {
-                    int s0, s1, s2, s3;
-                    mma_s8_zero(s0, s1, s2, s3, af[mi][0][0], af[mi][0][1], af[mi][0][2],
-                                af[mi][0][3], bf[ni][0][0], bf[ni][0][1]);
-#pragma unroll
-                    for (int kb = 1; kb < KB; ++kb) {
-                        mma_s8(s0, s1, s2, s3, af[mi][kb][0], af[mi][kb][1], af[mi][kb][2],
-                               af[mi][kb][3], bf[ni][kb][0], bf[ni][kb][1]);
-                    }
-                    acc[mi][ni][0] =
-                        __fmaf_rn(static_cast<float>(s0) * ws[mi][0], xsv[ni][0], acc[mi][ni][0]);
-                    acc[mi][ni][1] =
-                        __fmaf_rn(static_cast<float>(s1) * ws[mi][0], xsv[ni][1], acc[mi][ni][1]);
-                    acc[mi][ni][2] =
-                        __fmaf_rn(static_cast<float>(s2) * ws[mi][1], xsv[ni][0], acc[mi][ni][2]);
-                    acc[mi][ni][3] =
-                        __fmaf_rn(static_cast<float>(s3) * ws[mi][1], xsv[ni][1], acc[mi][ni][3]);
                 }
             }
         }
     }
+}
 
-    // ---- epilogue ----------------------------------------------------------
-    // AddResidual reads and writes `out` in place. The projection stays in FP32
-    // until it is added, so it carries one fewer rounding than a route that
-    // stages the projection through BF16 first.
-    auto emit = [&](int col, int row, float value) {
-        const std::int64_t index = static_cast<std::int64_t>(col) * out_row_stride + row;
-        if constexpr (Epilogue == Int8GemmEpilogue::AddResidual) {
-            out[index] = __float2bfloat16_rn(__bfloat162float(out[index]) + value);
-        } else {
-            out[index] = __float2bfloat16_rn(value);
-        }
-    };
+template <class Schedule, Int8GemmEpilogue Epilogue, bool Full>
+void launch_int8_rowsplit_gemm_grid(const Int8GemmArgs& args, dim3 grid, cudaStream_t stream) {
+    static const bool configured = [] {
+        CUDA_CHECK(cudaFuncSetAttribute(int8_rowsplit_gemm_kernel<Schedule, Epilogue, Full>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        Schedule::kSharedBytes));
+        return true;
+    }();
+    (void)configured;
+    int8_rowsplit_gemm_kernel<Schedule, Epilogue, Full>
+        <<<grid, Schedule::kThreads, Schedule::kSharedBytes, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
 
-#pragma unroll
-    for (int mi = 0; mi < MT; ++mi) {
-        const int r0 = row0 + warp_row * WM + mi * 16 + group_row;
-        const int r1 = r0 + 8;
-#pragma unroll
-        for (int ni = 0; ni < NT; ++ni) {
-            const int c0   = col0 + warp_col * WN + ni * 8 + 2 * group_col;
-            const int c1   = c0 + 1;
-            const float* v = acc[mi][ni];
-            if constexpr (Full) {
-                emit(c0, r0, v[0]);
-                emit(c1, r0, v[1]);
-                emit(c0, r1, v[2]);
-                emit(c1, r1, v[3]);
-            } else {
-                if (r0 < rows) {
-                    if (c0 < cols) { emit(c0, r0, v[0]); }
-                    if (c1 < cols) { emit(c1, r0, v[1]); }
-                }
-                if (r1 < rows) {
-                    if (c0 < cols) { emit(c0, r1, v[2]); }
-                    if (c1 < cols) { emit(c1, r1, v[3]); }
-                }
-            }
-        }
+// Fills each job's tile_end and launches one grid over every job's row tiles, token tiles fastest
+// so the CTAs that share a weight tile run together and the weights stream from DRAM once.
+template <class Schedule, Int8GemmEpilogue Epilogue>
+void launch_int8_rowsplit_gemm(Int8GemmArgs args, cudaStream_t stream) {
+    constexpr int kTileRows =
+        Epilogue == Int8GemmEpilogue::SwiGlu ? Schedule::kBlockRows / 2 : Schedule::kBlockRows;
+    bool full = args.cols % Schedule::kBlockCols == 0;
+    int tiles = 0;
+    for (int j = 0; j < args.job_count; ++j) {
+        tiles += div_up(args.jobs[j].rows, kTileRows);
+        args.jobs[j].tile_end = tiles;
+        full                  = full && args.jobs[j].rows % kTileRows == 0;
+    }
+    const dim3 grid(static_cast<unsigned>(div_up(args.cols, Schedule::kBlockCols)),
+                    static_cast<unsigned>(tiles));
+    if (full) {
+        launch_int8_rowsplit_gemm_grid<Schedule, Epilogue, true>(args, grid, stream);
+    } else {
+        launch_int8_rowsplit_gemm_grid<Schedule, Epilogue, false>(args, grid, stream);
     }
 }
 

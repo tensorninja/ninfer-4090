@@ -38,6 +38,7 @@ add_library(ninfer_core STATIC
   core/dtype.cpp
   core/gdn_replay_records.cpp
   core/cyclic_kv_cache.cpp
+  core/paged_kv_tail.cpp
   core/paged_kv_cache.cpp
   core/linear_attention_state.cpp
   core/layout.cpp
@@ -53,7 +54,7 @@ ninfer_cuda_archive(ninfer_core)
 # NVML is part of the driver this engine already requires. It is linked here rather than in the
 # serving layer because board power is a device primitive: the executor integrates it across
 # execution units to attribute energy to prefill and decode, and the CLI brackets a request with it.
-target_link_libraries(ninfer_core PUBLIC ${NINFER_CUDART_TARGET} CUDA::nvtx3 CUDA::nvml)
+target_link_libraries(ninfer_core PUBLIC ${NINFER_CUDART_TARGET} CUDA::nvtx3 CUDA::nvml CUDA::cuda_driver)
 
 # Generic .ninfer framing, binding, and direct final materialization.
 add_library(ninfer_artifact STATIC
@@ -124,6 +125,8 @@ add_library(ninfer_ops STATIC
   ops/launcher/scatter.cu
   ops/launcher/short_conv.cu
   ops/launcher/softcap.cu
+  ops/launcher/block_dynamic_conv.cu
+  ops/launcher/candidate_path.cu
   ops/launcher/sigmoid_gate_mul.cu
   ops/launcher/silu_and_mul.cu
   ops/launcher/spatial_grid.cu
@@ -289,6 +292,8 @@ add_library(ninfer_ops STATIC
   ops/wrapper/scatter.cpp
   ops/wrapper/short_conv.cpp
   ops/wrapper/softcap.cpp
+  ops/wrapper/block_dynamic_conv.cpp
+  ops/wrapper/candidate_path.cpp
   ops/wrapper/sigmoid_mul.cpp
   ops/wrapper/silu_mul.cpp
   ops/wrapper/sparse_moe.cpp

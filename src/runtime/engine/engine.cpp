@@ -330,6 +330,7 @@ public:
         active            = std::move(constructed.active);
         load              = std::move(constructed.load);
         sampling_defaults = constructed.sampling_defaults;
+        options.vision_mode = load.vision_mode;
         executor          = visit_target<Executor>(active, [&](auto& instance) -> Executor {
             using Instance       = std::remove_cvref_t<decltype(instance)>;
             using TargetExecutor = runtime::ConcurrentExecutor<Instance>;

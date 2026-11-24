@@ -271,7 +271,7 @@ __device__ float corrected(float base, Factors site, int slot, int expert, int o
 
 template <class D>
 __global__ void combine(const __nv_bfloat16* rows, D* dst) {
-    int t = blockIdx.x;
+    int t   = blockIdx.x;
     int n   = blockIdx.y * blockDim.x + threadIdx.x;
     float v = 0;
     for (int j = 0; j < 8; j++) v += float(rows[(t * 8 + j) * 2304 + n]);
@@ -281,7 +281,7 @@ __global__ void combine(const __nv_bfloat16* rows, D* dst) {
 template <bool Nv, bool Grouped, bool Large, bool Up, bool Adapt>
 void projection(Codes x, const int* ids, const float* gammas, Matrix w, ExpertScratch p, Adapter a,
                 int t, cudaStream_t stream) {
-    constexpr int cols = Large ? 36 : Nv && !Grouped ? 288 : 144;
+    constexpr int cols = Large ? 2304 / ExpertStage<Nv>::rows : Nv && !Grouped ? 288 : 144;
     int tiles          = Large ? t / 4 + 128 : Grouped ? tile_capacity(t) : 8 * t;
     int extra          = Adapt && !Large ? (2 * t * a.rank + tiles - 1) / tiles : 0;
     dim3 grid(cols + extra, tiles);

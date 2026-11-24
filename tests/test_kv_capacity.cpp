@@ -33,6 +33,15 @@ int main() {
 
     const auto capped =
         ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::automatic(50), curve, 10000);
+    auto rounded                   = curve;
+    rounded.allocation_granularity = 256;
+    rounded.minimum_padding_bytes  = 128;
+    failures +=
+        check(rounded.reservation_bytes(3) == 1000 && rounded.reservation_bytes(4) == 1256 &&
+                  ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::automatic(0),
+                                                       rounded, 1255)
+                          .main_page_groups == 3,
+              "auto KV used a partial physical granule");
     failures += check(capped.main_page_groups == 6 && capped.resolved_tokens == 384,
                       "automatic KV capacity exceeded or missed the target maximum");
 

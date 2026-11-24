@@ -153,7 +153,7 @@ Run the serving contract manually after starting a resident server in another te
 
 ```bash
 ./build/apps/ninfer-serve out/qwen3_8_27b.ninfer \
-  --host 127.0.0.1 --port 18080 --vision
+  --host 127.0.0.1 --port 18080 --vision on
 ```
 
 ```bash
@@ -164,7 +164,7 @@ python3 -m tools.smoke.serve_contract \
 This smoke check is intentionally not a CTest: it needs the real artifact, a supported GPU, and a
 server process that remains alive while the client exercises OpenAI Responses/Chat, Anthropic,
 state, streaming, and multimodal requests.
-When the server is intentionally launched without `--vision`, pass `--vision-disabled` to verify
+When the server is intentionally launched without `--vision on`, pass `--vision-disabled` to verify
 the explicit `vision_disabled` capability response instead.
 
 The AI SDK harness has deterministic no-server wire fixtures and opt-in live checks. Install its

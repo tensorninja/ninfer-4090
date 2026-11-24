@@ -148,6 +148,18 @@ public:
                                                std::uint32_t new_pages) const noexcept;
     [[nodiscard]] PagedKVAllocation reserve(std::uint32_t page_entitlement);
 
+    // A fixed physical tail has two mutually exclusive consumers. Acquiring it withdraws both
+    // ids and entitlement; a cached upload is invalidated by the next KV mapping in the tail.
+    void configure_tail(std::uint32_t pages);
+
+    std::uint32_t tail_pages() const noexcept { return tail_pages_; }
+
+    bool tail_busy() const noexcept { return tail_busy_; }
+
+    std::uint32_t mapped_tail_pages() const noexcept;
+    bool acquire_tail(); // returns true if the upload is still valid
+    void release_tail(bool contents_valid) noexcept;
+
     // Zeros only the named physical page groups across every storage plane.
     void zero_pages(std::span<const std::int32_t> page_ids, cudaStream_t stream = nullptr);
 
@@ -189,6 +201,8 @@ private:
     void acquire_row(std::int32_t row);
     void release_row(std::int32_t row) noexcept;
 
+    std::uint32_t tail_pages_ = 0;
+    bool tail_busy_ = false, tail_valid_ = false;
     PagedKVPoolSpec spec_;
     std::vector<Tensor> planes_;
     Tensor block_tables_;
@@ -216,6 +230,7 @@ public:
     [[nodiscard]] std::span<const std::int32_t> page_ids() const noexcept;
     [[nodiscard]] bool belongs_to(const PagedKVPool& pool) const noexcept;
 
+    std::uint32_t tail_page_count() const noexcept;
     void set_page_entitlement(std::uint32_t pages);
     void cancel_unmapped_entitlement() noexcept;
     void materialize_pages(std::uint32_t pages, cudaStream_t stream = nullptr);

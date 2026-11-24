@@ -31,6 +31,7 @@ SPECULATIVE_MODES = {
     "mtp0": ("none", 0),
     "mtp2": ("mtp", 2),
     "mtp3": ("mtp", 3),
+    "dflash4": ("dflash", 4),
     "dflash7": ("dflash", 7),
 }
 DEFAULT_MODES = ("mtp0", "mtp3")
@@ -382,8 +383,6 @@ def build_specs(
     for target, artifact in artifacts:
         for mode_name in mode_names:
             backend, draft_tokens = SPECULATIVE_MODES[mode_name]
-            if backend == "dflash" and target != "qwen3_6_35b_a3b":
-                raise CampaignError("DFlash corpus measurements require the 35B-A3B target")
             for fixture_name in block_fixture_names(backend):
                 for seed in SEEDS:
                     specs.append(
@@ -707,6 +706,9 @@ def server_command(
         "--kv-dtype",
         "int8",
         "--no-prefix-reuse",
+        # Text corpus: measure without the default dynamic Vision reservation.
+        "--vision",
+        "off",
     ]
     if spec.speculative_backend != "none":
         command.extend(
@@ -1020,6 +1022,8 @@ def mode_display_name(mode_name: str) -> str:
         return "MTP0"
     if mode_name == "mtp3":
         return "MTP3"
+    if mode_name == "dflash4":
+        return "DFlash k=4"
     if mode_name == "dflash7":
         return "DFlash block=8 (k=7)"
     raise CampaignError(f"unsupported summary mode: {mode_name}")

@@ -190,7 +190,7 @@ export function StateEditor({
               Inline files only; bytes are preserved. JSON controls message and part order. The
               server’s request and media budgets still apply.{' '}
               {!store.imageControlsEnabled() && !store.getSnapshot().pending
-                ? 'Image controls require a model with vision enabled (--vision).'
+                ? 'Image controls require a model with vision enabled (--vision on or --vision dynamic).'
                 : ''}
             </p>
             {images.length ? (

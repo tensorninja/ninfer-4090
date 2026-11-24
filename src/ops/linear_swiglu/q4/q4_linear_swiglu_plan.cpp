@@ -62,7 +62,7 @@ constexpr std::array<RouteSpec, 7> kA8Routes{{
     {{41, 48}, Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C48},
     {{49, 128}, Q4LinearSwiGluScheduleId::Materialized},
     {{129, 256}, Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128},
-    {{257, kAnyCols}, Q4LinearSwiGluScheduleId::Int8FoldedR64C256},
+    {{257, kAnyCols}, Q4LinearSwiGluScheduleId::Int8FoldedT128R64},
 }};
 
 template <std::size_t N>
@@ -106,13 +106,12 @@ std::size_t materialized_workspace_bytes(std::int32_t rows, std::int32_t cols) {
     return layout.peak_bytes(1);
 }
 
-// Group-64 quantized activation codes plus their FP32 group scales. The GEMM
-// contracts whole 256-element weight super-groups, so K is padded to that
-// boundary and the tail groups are zero-filled by the quantizer.
+// Group-64 quantized activation codes plus their FP32 group scales, over the
+// weight's K_pad; the tail groups are zero-filled by the quantizer.
 template <class Allocator>
 Q4LinearSwiGluInt8Workspace allocate_int8_workspace(Allocator& allocator, std::int32_t k,
                                                     std::int32_t cols) {
-    const std::int32_t padded_k = q4_linear_swiglu_int8_padded_k(k);
+    const std::int32_t padded_k = int8_act_padded_k(k);
     const std::int32_t groups   = padded_k / 64;
     const std::int32_t tile     = q4_linear_swiglu_int8_token_tile(cols);
     Tensor codes                = allocator.alloc(DType::I8, {padded_k, tile});
@@ -157,8 +156,8 @@ const char* q4_linear_swiglu_schedule_name(Q4LinearSwiGluScheduleId schedule) no
         return "linear_swiglu.q4.materialized";
     case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128:
         return "linear_swiglu.q4.mma.split_half_pair.r32.c128";
-    case Q4LinearSwiGluScheduleId::Int8FoldedR64C256:
-        return "linear_swiglu.q4.int8.folded.r64.c256";
+    case Q4LinearSwiGluScheduleId::Int8FoldedT128R64:
+        return "linear_swiglu.q4.int8.folded.t128.r64";
     }
     return "linear_swiglu.q4.unknown";
 }
@@ -196,7 +195,7 @@ Q4LinearSwiGluPlan q4_linear_swiglu_resolve_plan(const Q4LinearSwiGluProblem& pr
                 return plan;
             case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128:
                 return plan;
-            case Q4LinearSwiGluScheduleId::Int8FoldedR64C256:
+            case Q4LinearSwiGluScheduleId::Int8FoldedT128R64:
                 plan.workspace_bytes = int8_workspace_bytes(problem.k, problem.cols);
                 return plan;
             }
@@ -267,7 +266,7 @@ void q4_linear_swiglu_execute_plan(const Q4LinearSwiGluPlan& plan, const Tensor&
     case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128:
         q4_linear_swiglu_mma_split_half_pair_r32_c128_launch(x, w, out, stream);
         return;
-    case Q4LinearSwiGluScheduleId::Int8FoldedR64C256: {
+    case Q4LinearSwiGluScheduleId::Int8FoldedT128R64: {
         auto scratch_scope = ws.scope();
         const Q4LinearSwiGluInt8Workspace scratch =
             allocate_int8_workspace(ws, problem.k, problem.cols);

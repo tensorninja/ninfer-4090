@@ -537,7 +537,8 @@ def check_image_admission(base_url: str, chat_model: str, adapter: str) -> dict[
     return {"capacity": count, "overload_before_decode": True, "recovery": "ok"}
 
 
-def check_chat_under_decisions(base_url: str, chat_model: str, adapter: str) -> dict[str, Any]:
+def check_chat_under_decisions(base_url: str, chat_model: str, adapter: str,
+                               vision: bool) -> dict[str, Any]:
     """A greedy chat reply is bit-identical with and without decisions running beside it. The
     server runs with prefix reuse off, so both replies come from a cold prefill."""
     chat = {"model": chat_model, "max_tokens": 96, "temperature": 0,
@@ -564,9 +565,18 @@ def check_chat_under_decisions(base_url: str, chat_model: str, adapter: str) -> 
                                                        "criteria": ["Can wait", "This week", "Today"]}}}
                 else:
                     path = "/v1/decisions"
-                    body = {"input": state, "model": adapter, "questions": openai_questions()}
+                    body = {"input": image_input() if vision else state,
+                            "model": adapter, "questions": openai_questions()}
                 started = time.monotonic()
-                code, _, _ = http(base_url, "POST", path, body, authorized())
+                code, _, response = http(base_url, "POST", path, body, authorized())
+                # Bounded ingress can fill while the other worker and chat are being admitted.
+                # Overload is not an execution; only successful decisions may establish overlap.
+                if code == 429:
+                    require((protocol == "systemone" and isinstance(response.get("detail"), str))
+                            or response.get("error", {}).get("code") == "server_overloaded",
+                            f"unexpected decision rejection: {response!r}")
+                    stop.wait(0.05)
+                    continue
                 decisions.append((protocol, started, time.monotonic(), code))
                 ready.set()
                 index += 1
@@ -806,7 +816,7 @@ def run_decision_suite(base_url: str, adapter: str, generative: str | None, visi
                            truncate_states or os.environ.get("KEV_TRUNCATE_STATES") == "1"),
         "openai_wire": check_openai_wire(base_url, adapter, model_id, vision),
         "images": check_images(base_url, adapter, vision, request_log),
-        "chat_under_decisions": check_chat_under_decisions(base_url, chat_model, adapter),
+        "chat_under_decisions": check_chat_under_decisions(base_url, chat_model, adapter, vision),
     }
     if vision:
         report["image_admission"] = check_image_admission(base_url, chat_model, adapter)
@@ -905,7 +915,7 @@ def main() -> None:
 
     def run_mode(vision: bool, temporary: str) -> dict[str, Any]:
         request_log = Path(temporary) / f"requests-vision-{vision}.jsonl"
-        launch = [*arguments, "--request-log-jsonl", str(request_log), *(["--vision"] if vision else [])]
+        launch = [*arguments, "--request-log-jsonl", str(request_log), "--vision", "on" if vision else "off"]
         with ManagedServer(server_bin, launch, Path(temporary) / f"server-vision-{vision}.log",
                            args.startup_timeout, args.port) as server:
             return run_decision_suite(server.base_url, args.adapter, args.generative_adapter, vision,

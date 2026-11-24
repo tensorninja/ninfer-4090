@@ -1,7 +1,7 @@
 # Qwen3.8-27B Model Reference
 
-This reference records the exact Text, MTP, Vision, multimodal-position, numeric, and persistent-state
-semantics used by the registered target. Fixed dimensions are encoded in the target's
+This reference records the exact Text, MTP, DFlash 2, Vision, multimodal-position, numeric, and
+persistent-state semantics used by the registered target. Fixed dimensions are encoded in the target's
 `impl/config.h`; artifact assignment and binding are defined in
 [`qwen3.8-27b-artifact.md`](qwen3.8-27b-artifact.md).
 
@@ -14,6 +14,9 @@ with three runtime components:
 - a 64-layer hybrid Text decoder;
 - a one-layer MTP draft model;
 - a 27-layer Vision transformer and patch merger.
+
+An artifact may also carry the optional DFlash 2 drafter (Section 8), a separately trained
+five-layer block drafter. It is an opt-in alternative to MTP, not part of the checkpoint.
 
 The implementation is fixed to this checkpoint shape. A different layer count, hidden size, head
 layout, or Vision tower is a different model implementation rather than a runtime configuration.
@@ -359,7 +362,119 @@ MTP embedding/head pair. At proposal sites the runtime may instead use the optio
 `[131072,5120]` Q4 shortlisted head and remap its row index to a real vocabulary id. Target
 verification always uses the full `lm_head`.
 
-## 8. Speculative round semantics
+## 8. DFlash 2 draft model
+
+`z-lab/Qwen3.8-27B-DFlash2` is an optional, separately trained drafter for this target. It
+proposes a whole block in one forward from target residual features, like the
+[Qwen3.6-35B-A3B companion](qwen3.6-35b-a3b-model.md) Section 9, but its architecture differs.
+It has five sliding-window layers and no full-context layer. Block-local dynamic convolutions
+wrap each attention and MLP sublayer, and a candidate-path selector chooses the drafts. It is
+text-only, and `--spec dflash` cannot be combined with Vision, LoRA adapters, or slot session
+persistence. The exact source revision and stored formats are in
+[`qwen3.8-27b-artifact.md`](qwen3.8-27b-artifact.md) Section 2.1. The independent FP32 oracle is
+`tools/reference/qwen3_8_27b/dflash2.py`.
+
+| Field | Value |
+|---|---:|
+| layers | 5, all sliding-window |
+| hidden size / intermediate size | 5120 / 17408 |
+| Q heads / KV heads / head dimension | 32 / 8 / 128 |
+| sliding window | 2048 |
+| block length | 8 (anchor plus 7 masks) |
+| mask token | 248070 |
+| convolution taps / channel group | 2 / 16 (320 groups) |
+| selector top-k / rank | 16 / 256 |
+| target taps (zero-based Text blocks) | 5, 19, 33, 47, 61 |
+
+All drafter norms are multiplicative `plain_rmsnorm` with `eps=1e-6`, not the target's unit-offset
+norm. Q and K head norms apply per 128-wide head. RoPE is one-dimensional split-half over all 128
+dimensions with `theta=1e7`, not the target's partial MRoPE.
+
+### Target conditioning
+
+Let `r_t^l` be the residual-stream output of zero-based target Text block `l` at position `t`. An
+API that counts the embedding as hidden state 0 exposes these at indices 6, 20, 34, 48, and 62.
+
+```text
+s_t = concat(r_t^5, r_t^19, r_t^33, r_t^47, r_t^61)     # [25600]
+c_t = plain_rmsnorm(W_fc s_t, context_norm)             # [5120]
+K_ctx^l(t) = rope_1d(plain_head_rmsnorm(W_k^l c_t, k_norm^l), position=t)
+V_ctx^l(t) = W_v^l c_t
+```
+
+`c_t` is not added to the drafter residual stream; each layer projects it into its own K/V. Every
+layer reads at most the 2047 context positions behind the block, so the runtime keeps one
+2048-position cyclic K/V ring per layer and lane. A prefill call wider than the window projects
+only its last 2048 positions, and decode appends the features of newly committed target tokens.
+
+### Block and layer
+
+For `K` draft tokens, the block has `B=K+1` rows. Row 0 is the anchor, the next token the target
+will process, and the other `K` rows are masks. They sit at positions `L..L+B-1` after a committed
+context of length `L`. `K` is 1 to 7. The initial residual rows are the target embeddings of the anchor and
+mask tokens. A mask row predicts the token at its own position, and changing `B` changes every
+proposal because attention inside the block is non-causal.
+
+A two-tap block convolution with grouped dynamic coefficients is defined over the block rows only.
+Row 0 has no predecessor, and context rows never enter it:
+
+```text
+conv(h, d, b)[i, c] = sum_(o=0..1) (b[o, c] + d[i, o, c / 16]) * h[i-o, c],   h[-1, c] = 0
+```
+
+For layer input `u`:
+
+```text
+n      = plain_rmsnorm(u, input_norm)
+d_a    = W_attention_convolution n             # [B, 2, 2, 320]: input and output coefficients
+x      = conv(n, d_a[:, 0], attention_base[0])
+Q      = rope_1d(plain_head_rmsnorm(W_q x, q_norm), block positions)
+K_blk  = rope_1d(plain_head_rmsnorm(W_k x, k_norm), block positions)
+V_blk  = W_v x
+A      = attention(Q, [K_ctx; K_blk], [V_ctx; V_blk], scale=1/sqrt(128), allowed)
+v      = u + conv(W_o A, d_a[:, 1], attention_base[1])
+
+m      = plain_rmsnorm(v, post_attention_norm)
+d_m    = W_mlp_convolution m
+y      = conv(m, d_m[:, 0], mlp_base[0])
+u_next = v + conv(W_down(SiLU(W_gate y) * W_up y), d_m[:, 1], mlp_base[1])
+
+allowed(p_i, p_j) = abs(p_j - p_i) < 2048
+```
+
+Four Q heads share each K/V head. The window is symmetric, so block rows attend one another in
+both directions and row `i` sees context positions `L+i-2047..L-1`. No layer attends the full
+context. After the fifth layer, `h = plain_rmsnorm(u, final_norm)` on the `K` mask rows, and the
+target head produces their logits. That head is the full `lm_head`, or the shortlisted
+`text/draft_head` with `--lm-head-draft`.
+
+### Candidate selector
+
+The selector walks one greedy path through each row's top-16 head candidates. A bilinear
+predecessor/successor term rescores each candidate:
+
+```text
+(u_j, c_j) = top16(logits_j over token ids 0..248076)
+g_j        = W_selector h_j                                   # [256]
+score_j(k) = u_j[k] + sum_r P[prev_j, r] * g_j[r] * S[c_j[k], r]
+draft_j    = c_j[argmax_k score_j(k)],   prev_0 = anchor,   prev_(j+1) = draft_j
+```
+
+`P` and `S` are the `[248320,256]` predecessor and successor codebooks. Candidates are restricted
+to the 248,077 real token ids, so a padded head row can never become a draft. With the shortlisted
+head, the top-16 is taken over its 131,072 rows and remapped to token ids before scoring. The
+result is one deterministic path per round, not a tree. The speculative round (Section 9) verifies
+it like any other proposal, so the selector changes acceptance, not output.
+
+### Drafter state
+
+The drafter state is the five per-layer rings, for the current lane and its turn checkpoint. After
+verification, the features of newly committed target tokens extend the ring and rejected rows are
+discarded. The family's paged drafter KV exists only for a drafter with a full-context layer, so
+this target allocates none. The continuation image carries both rings and omits `dflash.full_kv`;
+its `backend_kv_valid` field records the drafter's context frontier.
+
+## 9. Speculative round semantics
 
 For `k` configured draft tokens, the runtime prepares a candidate window, runs target verification,
 and accepts only the prefix licensed by the target distribution.
@@ -377,7 +492,7 @@ commits continuation hidden/MTP state, and only then advances the authoritative 
 publishes output. Near context capacity, the Engine falls back to the one-token target path when a
 complete safe round does not fit.
 
-## 9. Vision preprocessing
+## 10. Vision preprocessing
 
 The native processor accepts structured text/image/video message parts. For each media item it:
 
@@ -393,7 +508,7 @@ The native processor accepts structured text/image/video message parts. For each
 Images repeat a frame to form the temporal pair. Videos are sampled at the configured rate and
 packed in temporal pairs. Media and compute budgets reject oversized work before Vision execution.
 
-## 10. Vision tower
+## 11. Vision tower
 
 Patch rows are converted to BF16 and projected into `[1152,P]`. The runtime adds a bilinearly
 interpolated learned 48×48 position table.
@@ -424,7 +539,7 @@ visual = fc2(GELU_exact(fc1(merged) + bias)) + bias    # [5120,V]
 The result replaces the matching placeholder embedding columns before Text prefill. Vision state is
 not retained for autoregressive decode.
 
-## 11. Multimodal positions
+## 12. Multimodal positions
 
 The family prepared prompt's `positions` value is axis-major `[3,T]` in temporal, height, width
 order.
@@ -439,7 +554,7 @@ The Text RoPE kernel consumes these positions during multimodal prefill and uses
 `rope_delta` during decode. This is why Vision can disappear after prefill while Text positions
 remain consistent.
 
-## 12. Precision and oracle boundaries
+## 13. Precision and oracle boundaries
 
 - activations are BF16 at public model/operator boundaries;
 - ordinary and Q/K norm oracles evaluate their reductions in FP32/FP64 and compare the declared
@@ -454,7 +569,11 @@ remain consistent.
   this native compute profile does not replace BF16 Q in the common ideal oracle, and its delta is
   accepted through the separate named INT8-cache compute-profile criterion;
 - the full target `lm_head` is used for prefill, verification, and ordinary decode regardless of
-  draft-head mode.
+  draft-head mode;
+- DFlash 2 drafter projections are Q4G64 and its norms, convolution base kernels, selector
+  projection and codebooks are BF16. Activations are BF16 at Op boundaries, and the oracle evaluates
+  the drafter in FP32 from the source BF16 tensors. Drafts are proposals, so their numerics are
+  qualified by Op oracles and greedy target-output equality, not by draft-token parity.
 
 These points define public representations and mathematical oracles, not a mandatory kernel
 operation order. Private accumulator precision, Tensor Core operand staging, intermediate
@@ -468,7 +587,7 @@ suite; they are not claimed as pointwise bounds for every arbitrary or adversari
 append-and-attend and A3 cached-only attention are each checked directly against the common ideal
 oracle. Equality between those different numerical paths is not a contract or acceptance test.
 
-## 13. State inventory
+## 14. State inventory
 
 Let `C=max_concurrency`.
 
@@ -478,11 +597,13 @@ Let `C=max_concurrency`.
 | MTP KV | 1 layer × context × 4 heads × 256 | active sequence when MTP enabled |
 | GDN convolution history | 48 layers × 10240 × 3 × `2C` BF16 | Program lifetime; current and turn-checkpoint slots |
 | GDN recurrent matrices | 48 layers × 48 heads × 128 × 128 × `2C` FP32 | Program lifetime; current and turn-checkpoint slots |
-| ReplaySSM records | 48 layers × `C` rows × `draft_window+1` convolution/key/value/gate columns | Program lifetime when MTP enabled; one pending round |
+| DFlash 2 local K/V rings | 2 copies × 5 layers × 2048 positions × 8 heads × 128 × 2 planes BF16 × `C`, 80 MiB per lane | Program lifetime when DFlash enabled |
+| ReplaySSM records | 48 layers × `C` rows × `draft_window+1` convolution/key/value/gate columns | Program lifetime when MTP or DFlash enabled; one pending round |
 | Continuation hidden | current and turn-checkpoint `[5120,C]` BF16 stores | Program lifetime |
 | Text step buffers | token, positions, logits, verify/draft/sampling tensors | Program lifetime |
-| Program scratch | Text/MTP/Vision phase temporaries | one phase in the shared workspace arena |
-| Vision request transient | encoded Vision output `[8192,V]` | active prefix during request begin |
+| Program scratch | Text/MTP phase temporaries; Vision in resident mode only | shared workspace arena |
+| Vision output | BF16 `[5120,V]` | resident-mode transient or dynamic KV lease, through the consuming prefill chunks |
+| Dynamic Vision | pinned encoder weights; weights + tower scratch + output on device | borrowed main KV tail; no additional resident device storage |
 
 KV memory grows with configured context. The fixed GDN state pool depends only on `C` and always has
 the two current/turn-checkpoint planes; it is independent of the speculative window. Enabling MTP
@@ -502,12 +623,15 @@ Vision weight view, Vision scratch phase, or request-transient allocation; media
 matching Frontend. CUDA Graph driver allowance is budgeted separately from both arenas. The
 complete artifact inventory is still validated before these resident views are published.
 
-## 14. Implementation map
+## 15. Implementation map
 
 | Model concern | Source |
 |---|---|
 | exact dimensions/layer counts and family hybrid-layer mapping | `src/targets/qwen3_8_27b/impl/config.h`, `src/targets/qwen3_8/export/ninfer/targets/qwen3_8/hybrid_topology.h` |
-| immutable Text/MTP/Vision bindings | `src/targets/qwen3_8_27b/impl/load/` |
+| immutable Text/MTP/DFlash/Vision bindings | `src/targets/qwen3_8_27b/impl/load/` |
+| DFlash 2 drafter constants (`DFlashConfig`) | `src/targets/qwen3_8_27b/impl/config.h` |
+| DFlash schedule, context rings, and candidate selection | `src/targets/qwen3_8/impl/runtime/dflash_impl.h`, `dflash_context_impl.h` |
+| block convolution, top-k and candidate-path Ops | `include/ninfer/ops/block_dynamic_conv.h`, `include/ninfer/ops/candidate_path.h` |
 | split attention projection, staged GDN projection/control, dense post-mixer leaves, leaf workspace, and graph frontier ranges | `src/targets/qwen3_8_27b/impl/variant.h`, `impl/variant.cpp` |
 | Text/MTP/Vision execution, planning, Program lifecycle, workspace composition, prefix/state transactions, and graph mechanics | `src/targets/qwen3_8/impl/runtime/` |
 | tokenizer, template, multimodal processing, output decoder | `src/targets/qwen3_8/impl/frontend/` |
@@ -518,7 +642,7 @@ complete artifact inventory is still validated before these resident views are p
 | generated-round buffer schema, MTP alignment, and Vision control | `src/targets/qwen3_8/export/ninfer/targets/qwen3_8/`, `src/targets/qwen3_8/impl/state/round_state.cpp`, `src/targets/qwen3_8/impl/vision/control.cpp` |
 | `.ninfer` tensor assignment and binding | [`qwen3.8-27b-artifact.md`](qwen3.8-27b-artifact.md), `tools/reference/qwen3_8_27b/bindings.py` |
 | native `.ninfer` converter and verifier | `tools/convert/qwen3_8_27b` |
-| artifact-native Python Text/Vision/MTP reference | `tools/reference/qwen3_8_27b` |
+| artifact-native Python Text/Vision/MTP reference and FP32 DFlash 2 oracle | `tools/reference/qwen3_8_27b` |
 
 The Python reference is an independent executable implementation for model/artifact inspection and
 diagnosis; it is not the per-Op mathematical oracle, does not prescribe private C++ kernel

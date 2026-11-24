@@ -18,7 +18,7 @@ The packaging guide itself is tracked.
 
 Model artifacts are not included. Download either the 16.29 GiB `qwen3_8_27b.ninfer` or 20.84 GiB
 `qwen3_6_35b_a3b.ninfer` artifact from the repositories linked in the project README and verify its
-published SHA-256 separately. The compact 35B artifact is text-only; leave `--vision` disabled.
+published SHA-256 separately. The compact 35B artifact is text-only; leave `--vision on` disabled.
 
 The Windows bundle includes its FFmpeg/curl/zlib DLLs and requires the NVIDIA driver and Microsoft
 Visual C++ 2022 runtime.

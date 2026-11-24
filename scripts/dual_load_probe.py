@@ -33,7 +33,7 @@ example:
 
   ninfer-serve models/qwen3_8_27b.ninfer --kv-dtype bf16 --spec mtp --draft-tokens 3 \\
       --lm-head-draft --max-concurrency 4 --max-context 32768 --lora-dir DIR --lora-slots 2 \\
-      --request-log-jsonl /tmp/dual.jsonl
+      --vision off --request-log-jsonl /tmp/dual.jsonl
 """
 import argparse
 import json

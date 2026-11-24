@@ -42,7 +42,7 @@ struct VisionScheduleConfig {
 
 class VisionContext {
 public:
-    VisionContext(DeviceContext& device, const LoadedModelData& model);
+    VisionContext(DeviceContext& device, const qwen3_8::VisionWeights& vision);
 
     [[nodiscard]] static std::size_t output_transient_bytes(std::size_t merged_tokens);
     [[nodiscard]] static std::size_t workspace_bytes(const qwen3_8::VisionItemControl& item);
@@ -91,7 +91,7 @@ struct VisionChunk {
 
 class VisionPrefillSession {
 public:
-    VisionPrefillSession(DeviceContext& device, const LoadedModelData& model,
+    VisionPrefillSession(DeviceContext& device, const qwen3_8::VisionWeights& vision,
                          WorkspaceArena& workspace, qwen3_8::PreparedPromptData& prompt,
                          const VisionPrefillPlan& plan, runtime::TransientRegion transient);
 

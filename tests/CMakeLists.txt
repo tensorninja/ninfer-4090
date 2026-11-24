@@ -78,6 +78,7 @@ ninfer_add_test(ninfer_stable_prefix_flights_test
   SOURCES test_stable_prefix_flights.cpp
   LIBRARIES Threads::Threads)
 ninfer_add_test(ninfer_kv_capacity_test SOURCES test_kv_capacity.cpp)
+ninfer_add_test(ninfer_vision_mode_test SOURCES test_vision_mode.cpp)
 ninfer_add_test(ninfer_continuation_cache_test
   SOURCES test_continuation_cache.cpp
   LIBRARIES ninfer_continuation_cache Threads::Threads)
@@ -244,6 +245,10 @@ ninfer_add_test(ninfer_qwen3_8_27b_decision_real_test
   SOURCES targets/qwen3_8_27b/test_engine_decision_real.cpp
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_qwen3_8_27b_decision_real_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_add_test(ninfer_qwen3_8_27b_dflash_real_test
+  SOURCES targets/qwen3_8_27b/test_engine_dflash_real.cpp
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_qwen3_8_27b_dflash_real_test PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_add_test(ninfer_qwen3_8_27b_load_plan_test
   SOURCES targets/qwen3_8_27b/test_load_plan.cpp
   NEEDS_SOURCE_DIR
@@ -388,6 +393,8 @@ set(ninfer_op_tests
   short_conv
   embedding_rmsnorm
   softcap
+  block_dynamic_conv
+  candidate_path
   loop_message_blend)
 foreach(op IN LISTS ninfer_op_tests)
   ninfer_add_op_test(ninfer_${op}_test
@@ -533,4 +540,26 @@ if(NINFER_BUILD_QWEN3_8_27B)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/impl
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export)
+endif()
+if(NINFER_BUILD_QWEN3_8_27B OR NINFER_BUILD_INKLING2_MINI)
+  add_executable(ninfer_vision_lease_real test_vision_lease_real.cpp)
+  target_compile_definitions(ninfer_vision_lease_real PRIVATE
+    VISION_TEST_QWEN=$<BOOL:${NINFER_BUILD_QWEN3_8_27B}>
+    VISION_TEST_INKLING=$<BOOL:${NINFER_BUILD_INKLING2_MINI}>)
+  target_include_directories(ninfer_vision_lease_real PRIVATE ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/third_party ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+  target_link_libraries(ninfer_vision_lease_real PRIVATE ninfer_engine ninfer_core)
+  set(vision_families)
+  if(NINFER_BUILD_QWEN3_8_27B)
+    list(APPEND vision_families qwen)
+  endif()
+  if(NINFER_BUILD_INKLING2_MINI)
+    list(APPEND vision_families inkling)
+  endif()
+  foreach(family IN LISTS vision_families)
+    add_test(NAME ninfer_${family}_vision_lease_embeddings COMMAND ninfer_vision_lease_real ${family})
+    set_tests_properties(ninfer_${family}_vision_lease_embeddings PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
 endif()

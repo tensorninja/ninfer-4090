@@ -17,7 +17,8 @@ enum class Q5LinearAddScheduleId {
     MmaResidualR64C24,
     MmaResidualR64C64,
     MmaResidualR64C128,
-    Int8ResidualR64C128,
+    Int8ResidualT128R128,
+    Int8ResidualT128R160,
 };
 
 struct Q5LinearAddProblem {
