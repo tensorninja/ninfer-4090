@@ -500,45 +500,78 @@ Linear conformance suite 和统一 CPU FP64 GEMM oracle 负责。
 
 ## 10. W4A8 / W5A8 INT8 route: measured ceiling on `sm_89`
 
-RTX 4090, CUDA 13.2, `qwen3.8-27b/groupwise-int`. Instruction peaks measured on this card:
+RTX 4090, CUDA 13.4, `qwen3.8-27b/groupwise-int`. Instruction peaks measured on this card:
 `mma.m16n8k16.f32.bf16` 171.7 TFLOP/s, `mma.m16n8k16.f16.f16` 342.9, and
-`mma.m16n8k32.s32.s8.s8.s32` **686.1** — a 4.00× instruction advantage for INT8 over BF16.
+`mma.m16n8k32.s32.s8.s8.s32` **686.1**, a 4.00× instruction advantage for INT8 over BF16.
 
-The tuned INT8 routes realize **230.0 TFLOP/s** at `[34816,5120] × T=1024`, which is 1.76× the BF16
-route but only **33.5%** of the INT8 instruction peak. The reason is structural rather than a
-tuning deficit, and disassembly locates it exactly.
+### 10.1 What limited the previous kernels
 
-Taking the densest 64-IMMA window of the shipped Q4 SwiGLU kernel
-(`Q4Int8SwiGluSchedule<64,256,16,128,3,1>`, `Full=true`) — its steady-state inner loop — gives
-**6.55 non-MMA instructions per IMMA**:
+The previous INT8 routes reached 230 to 240 TFLOP/s at `[34816,5120] × T=1024`, about 34% of the
+INT8 peak. Their steady-state loop ran 6.55 non-IMMA instructions per IMMA, and 1.75 of them were
+`I2FP` (int32 accumulator to float). `I2FP` executes at 16 lanes/clk/SM on `sm_89`, so 1.75 of them per
+IMMA occupy the conversion pipe for 14 of the 16 cycles that one IMMA takes. The ceiling was this
+pipe, not the issue-slot count. The per-group rescale also does not need the conversion, and
+section 10.2 removes it without changing any output bit.
 
-| Instruction | Per IMMA | Role |
-|---|---:|---|
-| `I2FP` | 1.75 | int32 accumulator to float |
-| `FMUL` | 1.75 | multiply by the weight group scale |
-| `FFMA` | 1.75 | multiply by the activation group scale and accumulate |
-| `LDS` | 0.91 | fragment loads |
-| `LOP3` | 0.17 | Q4 nibble decode |
+### 10.2 Current kernel
 
-Weight decode costs 0.17 instructions per IMMA and is not a factor. The per-group rescale costs
-5.25 of the 6.55, and it is algebraically irreducible under the current numeric contract: the inner
-statement `acc += (float)s · ws[h] · xsv[j]` runs once per accumulator element per weight group, and
-with `MT=1, NT=16` the 64 required scale products cannot be hoisted or shared — precomputing
-`ws·xsv` costs exactly the `FMUL` count it saves. Accumulating across groups in int32 is unavailable
-because the artifact's Q4G64 weight scale changes every 64 k-elements.
+All Q4/Q5 A8 users (`attn_input_proj`, `gdn_input_proj`, `linear_swiglu` Q4 and `linear_add` Q5)
+run one kernel, `int8_rowsplit_gemm_kernel` in `src/ops/common/int8_rowsplit_gemm.cuh`, with a
+Store, AddResidual or SwiGLU epilogue. Tokens are the MMA M axis, weight rows the N axis, and the
+weights are read as stored in `row-split-k128-v1`.
 
-The only remaining lever is the activation scale granularity, which the engine chooses rather than
-the artifact. A per-token activation scale removes the `xsv` multiply from the inner loop and cuts
-non-MMA work by 27%; an activation super-group of 256 with an FP32 temporary folds four groups'
-multiplies into one and cuts it by about 14%. Both trade activation fidelity on a model with known
-outlier channels, so neither is taken without a task-level accuracy gate.
+- **In-register code lift.** A Q4 nibble becomes the INT8 value `16q` with one `LOP3`, and Q5
+  merges its high plane into `8q`. The weight scale absorbs the lift exactly:
+  `w' = fp16_scale / 16` for Q4 and `/ 8` for Q5.
+- **Magic-seed conversion.** The first IMMA of each 64-wide group starts from `0x4B400000`
+  (`1.5·2^23`), so the int32 result is the bit pattern of the float `1.5·2^23 + d`, where `d` is the
+  dot product with the lifted codes. This is exact because `|d| ≤ 64·128·128 < 2^22`.
+  `fma(f, w', −1.5·2^23·w')` then equals the previous kernel's `(float)(unlifted d) · fp16_scale`
+  bit for bit, and `acc = fma(r, xs, acc)` follows unchanged. No `I2FP` remains in the loop.
+- **Activation layout.** `act_quant_g64` writes INT8 codes permuted within each 64-channel group
+  and pads K to 128, the weight `K_pad`. Each warp loads its A operand with one `ldmatrix.x4` per
+  k32 step from an XOR-swizzled tile.
+- **Pipeline.** One cp.async stage per quant group, three stages, one barrier per group, and
+  `cp_wait<Stages-2>`. FP16 scales and the Q5 high plane are staged per pair of groups. Every
+  schedule targets 2 CTAs/SM.
 
-Two implementation facts worth retaining for any future INT8 route here:
+| Users | Schedule `<codec,warpsM,warpsN,mmaM,mmaN,stages,CTAs/SM>` | CTA tile tok×rows | Warps | Regs / stack |
+|---|---|---|---:|---|
+| proj Q4, SwiGLU Q4 | `<Q4,2,2,4,8,3,2>` | 128×128 (SwiGLU: 64 gate + 64 up) | 4 | 255 / 8 to 16 B |
+| proj Q5, `linear_add` K=6144 | `<Q5,4,2,2,8,3,2>` | 128×128 | 8 | 128 / 0 |
+| `linear_add` K=17408 | `<Q5,2,2,4,10,3,2>` | 128×160 | 4 | 255 / 64 to 112 B |
 
-- **Super-group staging.** `codes[row][group][32]` places consecutive rows 2560 B apart, so staging
-  one quant group issues 16 scattered requests. Staging a 256-element super-group instead gives one
-  128 B line per row and cuts barriers 4×. No artifact change is required.
-- **Pipeline depth.** With `AST` activation stages, commit index `j` carries activation group `j`.
-  Entering iteration `g` there are `AST-1+g` commits outstanding and groups `0..g` must have landed,
-  so at most `AST-2` may be pending: the correct wait is `cp_wait<AST-2>()`. `cp_wait<AST-1>()` is a
-  steady-state race, not merely a prologue one, and `compute-sanitizer --tool racecheck` reports it.
+Q5 at `<Q5,2,2,4,8,3,2>` spills enough to lose to the 8-warp tile, which runs 16.7 to 17.4
+non-IMMA instructions per IMMA against 8.3 to 8.9 for the 4-warp Q4 tile. The K=17408 down projection has
+`N=5120`; 160-row tiles give 32 row tiles, so `T=1024` launches exactly 256 CTAs (one full wave at
+2 CTAs/SM on 128 SMs) instead of the 320 CTAs (1.25 waves) of 128-row tiles. That outweighs its
+spill and is about 18% faster at `T=1024`.
+
+Every output is bitwise identical to the previous kernels. An out-of-tree harness compared the old
+and new kernels on the same inputs: proj Q4/Q5 with two jobs, SwiGLU, and residual at K=17408 and
+K=6144, at T = 17, 300, 1024 and 2048. All 45 comparisons were equal. The in-tree A8 conformance
+tests check the same route against the FP64 oracle.
+
+### 10.3 Measured per-Op results
+
+Each figure is the whole Op, including `act_quant_g64`. A8 policy, cold cache, 10 warmups and 100
+samples, median. Both kernels were measured in one locked session, with the SM clock at 2730 MHz
+throughout and the board drawing 230 to 250 W.
+
+| Op | Shape `[N,K]` | T | Before µs | After µs | Before TFLOP/s | After TFLOP/s | Speedup |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `linear_swiglu` Q4 | `[34816,5120]` | 1024 | 1537.0 | 899.1 | 237.5 | 406.1 | 1.71× |
+| | | 2048 | 2921.5 | 1766.4 | 249.9 | 413.4 | 1.65× |
+| `attn_input_proj` Q4+Q5 | `[14336,5120]` | 1024 | 694.3 | 489.3 | 216.5 | 307.2 | 1.42× |
+| | | 2048 | 1350.7 | 856.1 | 222.6 | 351.2 | 1.58× |
+| `gdn_input_proj` Q4+Q5 | `[16384,5120]` | 1024 | 777.2 | 522.2 | 221.0 | 329.0 | 1.49× |
+| | | 2048 | 1523.7 | 1004.5 | 225.5 | 342.1 | 1.52× |
+| `linear_add` Q5 | `[5120,17408]` | 1024 | 1039.2 | 602.1 | 175.7 | 303.2 | 1.73× |
+| | | 2048 | 2033.6 | 1175.6 | 179.5 | 310.6 | 1.73× |
+| `linear_add` Q5 | `[5120,6144]` | 1024 | 417.6 | 266.2 | 154.3 | 242.0 | 1.57× |
+| | | 2048 | 810.0 | 436.0 | 159.1 | 295.6 | 1.86× |
+
+The best route now reaches 60% of the INT8 instruction peak. With the conversion pipe gone, issue
+slots are the remaining limit. The per-group rescale costs two `FFMA` per accumulator element (four
+per IMMA), and fragment loads and the code lift add to it. The 8-warp Q5 tile, with the fewest
+accumulators per warp, shows the limit most.

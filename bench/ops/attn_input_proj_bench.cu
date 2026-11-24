@@ -39,6 +39,7 @@ enum class CacheState : std::uint8_t { Cold, Warm };
 struct Options {
     Format format                  = Format::All;
     ops::LinearPolicy nvfp4_policy = ops::LinearPolicy::AllowA4;
+    ops::LinearPolicy q4q5_policy  = ops::LinearPolicy::A16Only;
     CacheMode cache                = CacheMode::Cold;
     std::vector<std::int32_t> tokens{1, 2, 4, 8, 12, 16, 32, 64, 128, 256, 512, 1024};
     int warmup   = 5;
@@ -59,13 +60,14 @@ struct Result {
 };
 
 [[noreturn]] void usage(const char* message) {
-    std::fprintf(stderr,
-                 "error: %s\n"
-                 "usage: ninfer_attn_input_proj_bench "
-                 "[--format q4q5|w8-qgkv|w8-qkv|bf16|nvfp4|all] "
-                 "[--nvfp4-policy a16|a4] [--tokens T,...] [--cache cold|warm|both] "
-                 "[--warmup N] [--repeat N] [--profile] [--csv-out PATH]\n",
-                 message);
+    std::fprintf(
+        stderr,
+        "error: %s\n"
+        "usage: ninfer_attn_input_proj_bench "
+        "[--format q4q5|w8-qgkv|w8-qkv|bf16|nvfp4|all] "
+        "[--nvfp4-policy a16|a4] [--q4q5-policy a16|a8] [--tokens T,...] [--cache cold|warm|both] "
+        "[--warmup N] [--repeat N] [--profile] [--csv-out PATH]\n",
+        message);
     std::exit(2);
 }
 
@@ -129,6 +131,14 @@ Options parse_options(int argc, char** argv) {
                 options.nvfp4_policy = ops::LinearPolicy::AllowA4;
             else
                 usage("--nvfp4-policy expects a16 or a4");
+        } else if (argument == "--q4q5-policy") {
+            const std::string_view value(next("--q4q5-policy requires a value"));
+            if (value == "a16")
+                options.q4q5_policy = ops::LinearPolicy::A16Only;
+            else if (value == "a8")
+                options.q4q5_policy = ops::LinearPolicy::AllowA8;
+            else
+                usage("--q4q5-policy expects a16 or a8");
         } else if (argument == "--tokens") {
             options.tokens = parse_list(next("--tokens requires a value"), "--tokens");
         } else if (argument == "--cache") {
@@ -165,7 +175,8 @@ Options parse_options(int argc, char** argv) {
 const char* cache_name(CacheState cache) { return cache == CacheState::Cold ? "cold" : "warm"; }
 
 const char* policy_name(ops::LinearPolicy policy) {
-    return policy == ops::LinearPolicy::AllowA4 ? "a4" : "a16";
+    if (policy == ops::LinearPolicy::AllowA4) { return "a4"; }
+    return policy == ops::LinearPolicy::AllowA8 ? "a8" : "a16";
 }
 
 template <class Launch>
@@ -237,19 +248,26 @@ void run_q4q5(const Options& options, DeviceBuffer& flush, cudaStream_t stream,
     DeviceBuffer gate(static_cast<std::size_t>(q_rows) * max_tokens * 2);
     DeviceBuffer k(static_cast<std::size_t>(kv_rows) * max_tokens * 2);
     DeviceBuffer v(static_cast<std::size_t>(kv_rows) * max_tokens * 2);
+    const ops::LinearPolicy policy = options.q4q5_policy;
+    const char* policy_label       = policy_name(policy);
     for (const std::int32_t tokens : options.tokens) {
         Tensor x(input.p, DType::BF16, {hidden, tokens});
         Tensor tq(q.p, DType::BF16, {q_rows, tokens});
         Tensor tg(gate.p, DType::BF16, {q_rows, tokens});
         Tensor tk(k.p, DType::BF16, {kv_rows, tokens});
         Tensor tv(v.p, DType::BF16, {kv_rows, tokens});
+        const std::size_t workspace_bytes =
+            ops::attn_input_proj_workspace_capacity_bytes(hidden, policy, tokens, tokens);
+        WorkspaceArena workspace(std::max<std::size_t>(workspace_bytes, 256));
         const auto launch = [&](cudaStream_t launch_stream) {
-            ops::attn_input_proj(x, qk.weight, gv.weight, tq, tg, tk, tv, launch_stream);
+            ops::attn_input_proj(x, qk.weight, gv.weight, tq, tg, tk, tv, policy, workspace,
+                                 launch_stream);
         };
         const CacheState profile_cache =
             options.cache == CacheMode::Cold ? CacheState::Cold : CacheState::Warm;
         if (options.profile) {
-            profile_public(launch, "q4q5", "a16", profile_cache, flush, stream, options.warmup);
+            profile_public(launch, "q4q5", policy_label, profile_cache, flush, stream,
+                           options.warmup);
             continue;
         }
         const std::uint64_t logical = qk.model_weight_bytes() + gv.model_weight_bytes() +
@@ -261,7 +279,7 @@ void run_q4q5(const Options& options, DeviceBuffer& flush, cudaStream_t stream,
                 (options.cache == CacheMode::Warm && cache != CacheState::Warm))
                 continue;
             append_result(
-                results, "q4q5", "a16", tokens, cache, 0, logical, flops,
+                results, "q4q5", policy_label, tokens, cache, workspace_bytes, logical, flops,
                 measure_public(launch, cache, flush, stream, options.warmup, options.repeat));
         }
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "ops/common/act_quant_g64.h"
 #include "ops/common/small_t_rowsplit_mma.h"
 
 #include <cuda_runtime.h>
@@ -26,12 +27,6 @@ struct Q5LinearAddInt8Workspace {
     float* scales      = nullptr;
 };
 
-// The INT8 GEMM contracts whole 256-element weight super-groups, so K is padded
-// to that boundary rather than to the 128 the BF16 routes use.
-constexpr std::int32_t q5_linear_add_int8_padded_k(std::int32_t k) noexcept {
-    return ((k + 255) / 256) * 256;
-}
-
 // The quantized activation staging is O(T), so the route processes tokens in
 // bounded tiles and its workspace never scales with the context length. The cap
 // sits at the flat top of the measured efficiency curve, so bounding it costs no
@@ -43,9 +38,14 @@ constexpr std::int32_t q5_linear_add_int8_token_tile(std::int32_t cols) noexcept
     return cols < kQ5LinearAddInt8MaxTokenTile ? cols : kQ5LinearAddInt8MaxTokenTile;
 }
 
-void q5_linear_add_int8_residual_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
-                                        const Q5LinearAddInt8Workspace& scratch,
-                                        cudaStream_t stream);
+// INT8 prefill residual routes: 128-token x 128-row tiles (k = 6144) and 128-token x 160-row
+// tiles (k = 17408, where 5120 / 160 row tiles fill whole waves).
+void q5_linear_add_int8_t128_r128_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
+                                         const Q5LinearAddInt8Workspace& scratch,
+                                         cudaStream_t stream);
+void q5_linear_add_int8_t128_r160_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
+                                         const Q5LinearAddInt8Workspace& scratch,
+                                         cudaStream_t stream);
 
 void q5_linear_add_gemv_residual_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                         cudaStream_t stream);
