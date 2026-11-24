@@ -39,11 +39,35 @@ constexpr double kRtx5090DramGBs    = 1792.0;
 
 enum class Entry : std::uint8_t { Append, Cached, Both };
 enum class GeometryChoice : std::uint8_t { H24Kv4, H16Kv2, All };
-enum class KvChoice : std::uint8_t { Bf16, Int8, All };
+enum class KvChoice : std::uint8_t { Bf16, Int8, Rk4v4, All };
 enum class Execution : std::uint8_t { Eager, Graph, Both };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
 enum class CacheState : std::uint8_t { Cold, Warm };
 enum class PageMapping : std::uint8_t { Identity, Fragmented };
+
+// One registered KV storage codec: its scalar dtype, which planes hold packed midrise nibbles,
+// and whether both planes are Hadamard-rotated.
+struct KvCodec {
+    const char* name;
+    DType dtype;
+    bool packed_k;
+    bool packed_v;
+    bool rotated;
+
+    [[nodiscard]] bool quantized() const { return dtype == DType::I8; }
+
+    [[nodiscard]] std::int32_t k_row_bytes() const {
+        return quantized() ? (packed_k ? kHeadDim / 2 : kHeadDim) : kHeadDim * 2;
+    }
+
+    [[nodiscard]] std::int32_t v_row_bytes() const {
+        return quantized() ? (packed_v ? kHeadDim / 2 : kHeadDim) : kHeadDim * 2;
+    }
+};
+
+constexpr KvCodec kBf16Codec{"bf16", DType::BF16, false, false, false};
+constexpr KvCodec kInt8Codec{"int8", DType::I8, false, false, false};
+constexpr KvCodec kRk4v4Codec{"rk4v4", DType::I8, true, true, true};
 
 struct Geometry {
     const char* name;
@@ -76,7 +100,7 @@ struct Options {
 struct Result {
     Entry entry;
     Geometry geometry;
-    DType kv_dtype;
+    KvCodec kv_codec;
     Execution execution;
     CacheState cache;
     PageMapping mapping;
@@ -97,7 +121,7 @@ struct Result {
                  "usage: ninfer_causal_softmax_attention_bench "
                  "[--entry append|cached|both] "
                  "[--geometry d256-h24-kv4|d256-h16-kv2|all] "
-                 "[--kv-dtype bf16|int8|all] [--batch B,...] [--tokens W,...] "
+                 "[--kv-dtype bf16|int8|rk4v4|all] [--batch B,...] [--tokens W,...] "
                  "[--context L,...] [--row-contexts L0,...] [--valid-columns V0,...] "
                  "[--table-rows R0,...] "
                  "[--execution eager|graph|both] [--cache cold|warm|both] "
@@ -170,10 +194,12 @@ Options parse_options(int argc, char** argv) {
                 options.kv = KvChoice::Bf16;
             else if (value == "int8")
                 options.kv = KvChoice::Int8;
+            else if (value == "rk4v4")
+                options.kv = KvChoice::Rk4v4;
             else if (value == "all")
                 options.kv = KvChoice::All;
             else
-                usage("--kv-dtype expects bf16, int8, or all");
+                usage("--kv-dtype expects bf16, int8, rk4v4, or all");
         } else if (argument == "--tokens") {
             options.tokens = parse_list(next("--tokens requires a value"), 1, 262144, "--tokens");
         } else if (argument == "--batch") {
@@ -291,9 +317,35 @@ Options parse_options(int argc, char** argv) {
 
 std::int32_t align_context(std::int32_t visible) { return ((visible + 127) / 128) * 128; }
 
-std::size_t cache_plane_bytes(const Geometry& geometry, DType dtype, std::int32_t physical_pages) {
-    return static_cast<std::size_t>(kHeadDim) * geometry.kv_heads * kPagedKVPageSize *
-           physical_pages * dtype_size(dtype);
+std::size_t cache_plane_bytes(const Geometry& geometry, std::int32_t row_bytes,
+                              std::int32_t physical_pages) {
+    return static_cast<std::size_t>(row_bytes) * geometry.kv_heads * kPagedKVPageSize *
+           physical_pages;
+}
+
+// Quantized planes hold uniformly random codes and one moderate FP16 scale, so the timed
+// kernels run on representative bit patterns rather than all-zero tiles.
+DeviceBuffer make_cache_plane(std::size_t bytes, bool quantized) {
+    if (!quantized) { return bench::make_zeros(bytes); }
+    std::vector<std::uint8_t> host(bytes);
+    std::uint32_t state = 0x9e3779b9u;
+    for (std::uint8_t& value : host) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        value = static_cast<std::uint8_t>(state >> 24);
+    }
+    DeviceBuffer device(bytes);
+    CUDA_CHECK(cudaMemcpy(device.p, host.data(), bytes, cudaMemcpyHostToDevice));
+    return device;
+}
+
+DeviceBuffer make_scale_plane(std::size_t bytes, bool quantized) {
+    if (!quantized) { return bench::make_zeros(bytes); }
+    const std::vector<std::uint16_t> host(bytes / sizeof(std::uint16_t), 0x2a00u); // FP16 0.046875
+    DeviceBuffer device(bytes);
+    CUDA_CHECK(cudaMemcpy(device.p, host.data(), bytes, cudaMemcpyHostToDevice));
+    return device;
 }
 
 std::size_t scale_plane_bytes(const Geometry& geometry, std::int32_t physical_pages) {
@@ -303,17 +355,21 @@ std::size_t scale_plane_bytes(const Geometry& geometry, std::int32_t physical_pa
 
 PagedKVLayerView make_cache_view(DeviceBuffer& k, DeviceBuffer& v, DeviceBuffer& k_scale,
                                  DeviceBuffer& v_scale, DeviceBuffer& block_table,
-                                 const Geometry& geometry, DType dtype, std::int32_t padded) {
-    const bool quantized              = dtype == DType::I8;
+                                 const Geometry& geometry, const KvCodec& codec,
+                                 std::int32_t padded) {
+    const bool quantized              = codec.quantized();
     const std::int32_t logical_pages  = padded / kPagedKVPageSize;
-    const std::int32_t physical_pages = static_cast<std::int32_t>(
-        k.bytes / (static_cast<std::size_t>(kHeadDim) * geometry.kv_heads * kPagedKVPageSize *
-                   dtype_size(dtype)));
+    const std::int32_t physical_pages =
+        static_cast<std::int32_t>(k.bytes / cache_plane_bytes(geometry, codec.k_row_bytes(), 1));
+    const DType k_dtype           = codec.packed_k ? DType::U8 : codec.dtype;
+    const DType v_dtype           = codec.packed_v ? DType::U8 : codec.dtype;
+    const std::int32_t k_elements = quantized ? codec.k_row_bytes() : kHeadDim;
+    const std::int32_t v_elements = quantized ? codec.v_row_bytes() : kHeadDim;
     return {
         .k_pages =
-            Tensor(k.p, dtype, {kHeadDim, kPagedKVPageSize, geometry.kv_heads, physical_pages}),
+            Tensor(k.p, k_dtype, {k_elements, kPagedKVPageSize, geometry.kv_heads, physical_pages}),
         .v_pages =
-            Tensor(v.p, dtype, {kHeadDim, kPagedKVPageSize, geometry.kv_heads, physical_pages}),
+            Tensor(v.p, v_dtype, {v_elements, kPagedKVPageSize, geometry.kv_heads, physical_pages}),
         .k_scale_pages = quantized ? Tensor(k_scale.p, DType::FP16,
                                             {kHeadDim / kKvGroup, kPagedKVPageSize,
                                              geometry.kv_heads, physical_pages})
@@ -325,8 +381,12 @@ PagedKVLayerView make_cache_view(DeviceBuffer& k, DeviceBuffer& v, DeviceBuffer&
         .block_table   = Tensor(block_table.p, DType::I32, {logical_pages}),
         .head_dim      = kHeadDim,
         .num_kv_heads  = geometry.kv_heads,
-        .dtype         = dtype,
+        .dtype         = codec.dtype,
         .quant_group   = quantized ? kKvGroup : 0,
+        .packed_v      = codec.packed_v,
+        .rotate_k      = codec.rotated,
+        .rotate_v      = codec.rotated,
+        .packed_k      = codec.packed_k,
     };
 }
 
@@ -341,15 +401,19 @@ PagedKVBatchLayerView make_batch_cache_view(const PagedKVLayerView& cache) {
         .num_kv_heads  = cache.num_kv_heads,
         .dtype         = cache.dtype,
         .quant_group   = cache.quant_group,
+        .packed_v      = cache.packed_v,
+        .rotate_k      = cache.rotate_k,
+        .rotate_v      = cache.rotate_v,
+        .packed_k      = cache.packed_k,
     };
 }
 
 PagedKVBatchLayerView make_batch_cache_view(DeviceBuffer& k, DeviceBuffer& v, DeviceBuffer& k_scale,
                                             DeviceBuffer& v_scale, DeviceBuffer& block_tables,
-                                            const Geometry& geometry, DType dtype,
+                                            const Geometry& geometry, const KvCodec& codec,
                                             std::int32_t padded, std::int32_t table_rows) {
     const PagedKVLayerView direct =
-        make_cache_view(k, v, k_scale, v_scale, block_tables, geometry, dtype, padded);
+        make_cache_view(k, v, k_scale, v_scale, block_tables, geometry, codec, padded);
     PagedKVBatchLayerView result = make_batch_cache_view(direct);
     result.block_tables =
         Tensor(block_tables.p, DType::I32, {padded / kPagedKVPageSize, table_rows});
@@ -375,7 +439,7 @@ std::int32_t profile_visible(std::span<const std::int32_t> contexts,
 
 class Case {
 public:
-    Case(Geometry geometry, DType dtype, std::int32_t tokens,
+    Case(Geometry geometry, const KvCodec& codec, std::int32_t tokens,
          std::span<const std::int32_t> contexts, std::span<const std::int32_t> valid_columns,
          std::span<const std::int32_t> table_rows, PageMapping mapping)
         : batch_(static_cast<std::int32_t>(contexts.size())),
@@ -394,16 +458,22 @@ public:
           positions_(static_cast<std::size_t>(tokens) * batch_ * sizeof(std::int32_t)),
           valid_columns_(static_cast<std::size_t>(batch_) * sizeof(std::int32_t)),
           table_rows_(static_cast<std::size_t>(batch_) * sizeof(std::int32_t)),
-          cache_k_(bench::make_zeros(cache_plane_bytes(geometry, dtype, physical_pages_))),
-          cache_v_(bench::make_zeros(cache_plane_bytes(geometry, dtype, physical_pages_))),
-          cache_k_scale_(bench::make_zeros(
-              dtype == DType::I8 ? scale_plane_bytes(geometry, physical_pages_) : std::size_t{1})),
-          cache_v_scale_(bench::make_zeros(
-              dtype == DType::I8 ? scale_plane_bytes(geometry, physical_pages_) : std::size_t{1})),
+          cache_k_(
+              make_cache_plane(cache_plane_bytes(geometry, codec.k_row_bytes(), physical_pages_),
+                               codec.quantized())),
+          cache_v_(
+              make_cache_plane(cache_plane_bytes(geometry, codec.v_row_bytes(), physical_pages_),
+                               codec.quantized())),
+          cache_k_scale_(make_scale_plane(
+              codec.quantized() ? scale_plane_bytes(geometry, physical_pages_) : std::size_t{2},
+              codec.quantized())),
+          cache_v_scale_(make_scale_plane(
+              codec.quantized() ? scale_plane_bytes(geometry, physical_pages_) : std::size_t{2},
+              codec.quantized())),
           block_table_(static_cast<std::size_t>(logical_pages_) * batch_ * sizeof(std::int32_t)),
           output_(bench::make_zeros(static_cast<std::size_t>(kHeadDim) * geometry.query_heads *
                                     tokens * batch_ * 2)),
-          workspace_bytes_(workspace_capacity(geometry, dtype, tokens, batch_, visible_)),
+          workspace_bytes_(workspace_capacity(geometry, codec.dtype, tokens, batch_, visible_)),
           workspace_(std::max<std::size_t>(workspace_bytes_, 1)),
           q_tensor_(q_.p, DType::BF16, {kHeadDim, geometry.query_heads, tokens, batch_}),
           k_tensor_(k_.p, DType::BF16, {kHeadDim, geometry.kv_heads, tokens, batch_}),
@@ -413,9 +483,9 @@ public:
           table_rows_tensor_(table_rows_.p, DType::I32, {batch_}),
           output_tensor_(output_.p, DType::BF16, {kHeadDim, geometry.query_heads, tokens, batch_}),
           cache_view_(make_cache_view(cache_k_, cache_v_, cache_k_scale_, cache_v_scale_,
-                                      block_table_, geometry, dtype, padded_)),
+                                      block_table_, geometry, codec, padded_)),
           batch_cache_view_(make_batch_cache_view(cache_k_, cache_v_, cache_k_scale_,
-                                                  cache_v_scale_, block_table_, geometry, dtype,
+                                                  cache_v_scale_, block_table_, geometry, codec,
                                                   padded_, batch_)),
           envelope_{static_cast<std::uint32_t>(visible_), static_cast<std::uint32_t>(visible_)} {
         std::vector<std::int32_t> host_positions(static_cast<std::size_t>(tokens) * batch_, 0);
@@ -499,7 +569,6 @@ private:
 
 const char* entry_name(Entry entry) { return entry == Entry::Append ? "append" : "cached"; }
 
-const char* dtype_name(DType dtype) { return dtype == DType::BF16 ? "bf16" : "int8"; }
 
 const char* execution_name(Execution execution) {
     return execution == Execution::Eager ? "eager" : "graph";
@@ -520,11 +589,12 @@ std::string profile_name(std::span<const std::int32_t> values) {
     return result;
 }
 
-double cache_vector_bytes(DType dtype) {
-    return dtype == DType::BF16
-               ? static_cast<double>(kHeadDim * dtype_size(DType::BF16))
-               : static_cast<double>(kHeadDim * dtype_size(DType::I8) +
-                                     (kHeadDim / kKvGroup) * dtype_size(DType::FP16));
+// Bytes of one cached K and V vector pair, averaged over the two planes.
+double cache_vector_bytes(const KvCodec& codec) {
+    const double scales = codec.quantized()
+                              ? static_cast<double>((kHeadDim / kKvGroup) * dtype_size(DType::FP16))
+                              : 0.0;
+    return 0.5 * static_cast<double>(codec.k_row_bytes() + codec.v_row_bytes()) + scales;
 }
 
 double causal_key_sum(std::int32_t tokens, std::int32_t context) {
@@ -541,7 +611,7 @@ double causal_key_sum(std::span<const std::int32_t> contexts,
     return total;
 }
 
-double logical_bytes(Entry entry, const Geometry& geometry, DType dtype,
+double logical_bytes(Entry entry, const Geometry& geometry, const KvCodec& codec,
                      std::span<const std::int32_t> contexts,
                      std::span<const std::int32_t> valid_columns) {
     std::int64_t valid_token_count = 0;
@@ -549,10 +619,10 @@ double logical_bytes(Entry entry, const Geometry& geometry, DType dtype,
     const double valid_tokens = static_cast<double>(valid_token_count);
     const double q_and_output = 2.0 * kHeadDim * geometry.query_heads * valid_tokens * 2.0;
     const double cache_reads  = causal_key_sum(contexts, valid_columns) * geometry.kv_heads * 2.0 *
-                               cache_vector_bytes(dtype);
+                               cache_vector_bytes(codec);
     if (entry == Entry::Cached) { return q_and_output + cache_reads; }
     const double input_kv     = 2.0 * kHeadDim * geometry.kv_heads * valid_tokens * 2.0;
-    const double cache_writes = 2.0 * geometry.kv_heads * valid_tokens * cache_vector_bytes(dtype);
+    const double cache_writes = 2.0 * geometry.kv_heads * valid_tokens * cache_vector_bytes(codec);
     return q_and_output + cache_reads + input_kv + cache_writes;
 }
 
@@ -583,7 +653,7 @@ void report(const Result& result) {
                 "B=%d W=%d contexts=%s valid=%s rows=%s "
                 "workspace=%9zu median=%10.3f us min=%10.3f us p95=%10.3f us "
                 "logical=%8.1f GB/s (%5.1f%% of %.0f) math=%7.2f TFLOP/s (%5.1f%% of %.1f)\n",
-                entry_name(result.entry), result.geometry.name, dtype_name(result.kv_dtype),
+                entry_name(result.entry), result.geometry.name, result.kv_codec.name,
                 mapping_name(result.mapping), execution_name(result.execution),
                 cache_name(result.cache), result.batch, result.tokens, result.row_contexts.c_str(),
                 result.valid_columns.c_str(), result.table_rows.c_str(), result.workspace_bytes,
@@ -603,7 +673,7 @@ void write_csv(const Options& options, const std::vector<Result>& results) {
               "useful_flops,median_us,min_us,p95_us\n";
     for (const Result& result : results) {
         output << entry_name(result.entry) << ',' << result.geometry.name << ','
-               << dtype_name(result.kv_dtype) << ',' << mapping_name(result.mapping) << ','
+               << result.kv_codec.name << ',' << mapping_name(result.mapping) << ','
                << execution_name(result.execution) << ',' << cache_name(result.cache) << ','
                << result.batch << ',' << result.tokens << ',' << result.row_contexts << ','
                << result.valid_columns << ',' << result.table_rows << ',' << result.workspace_bytes
@@ -613,10 +683,10 @@ void write_csv(const Options& options, const std::vector<Result>& results) {
     }
 }
 
-void profile(Case& data, Entry entry, const Geometry& geometry, DType dtype, const Options& options,
-             std::int32_t batch, std::int32_t width, std::string_view contexts,
-             std::string_view valid_columns, std::string_view table_rows, DeviceBuffer& flush,
-             cudaStream_t stream) {
+void profile(Case& data, Entry entry, const Geometry& geometry, const KvCodec& codec,
+             const Options& options, std::int32_t batch, std::int32_t width,
+             std::string_view contexts, std::string_view valid_columns, std::string_view table_rows,
+             DeviceBuffer& flush, cudaStream_t stream) {
     const Execution execution = options.execution;
     const CacheState cache = options.cache == CacheMode::Cold ? CacheState::Cold : CacheState::Warm;
     bench::TimedGraph graph;
@@ -637,7 +707,7 @@ void profile(Case& data, Entry entry, const Geometry& geometry, DType dtype, con
     std::printf(
         "PROFILE entry=%s geometry=%s kv=%s mapping=%s dispatch=public execution=%s cache=%s "
         "B=%d W=%d contexts=%.*s valid=%.*s rows=%.*s\n",
-        entry_name(entry), geometry.name, dtype_name(dtype), mapping_name(options.mapping),
+        entry_name(entry), geometry.name, codec.name, mapping_name(options.mapping),
         execution_name(execution), cache_name(cache), batch, width,
         static_cast<int>(contexts.size()), contexts.data(), static_cast<int>(valid_columns.size()),
         valid_columns.data(), static_cast<int>(table_rows.size()), table_rows.data());
@@ -657,10 +727,11 @@ std::vector<Geometry> selected_geometries(GeometryChoice choice) {
     return {kH24Kv4, kH16Kv2};
 }
 
-std::vector<DType> selected_dtypes(KvChoice choice) {
-    if (choice == KvChoice::Bf16) { return {DType::BF16}; }
-    if (choice == KvChoice::Int8) { return {DType::I8}; }
-    return {DType::BF16, DType::I8};
+std::vector<KvCodec> selected_codecs(KvChoice choice) {
+    if (choice == KvChoice::Bf16) { return {kBf16Codec}; }
+    if (choice == KvChoice::Int8) { return {kInt8Codec}; }
+    if (choice == KvChoice::Rk4v4) { return {kRk4v4Codec}; }
+    return {kBf16Codec, kInt8Codec, kRk4v4Codec};
 }
 
 struct RowProfile {
@@ -712,23 +783,23 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         DeviceBuffer flush(kFlushBytes);
         const std::vector<Geometry> geometries = selected_geometries(options.geometry);
-        const std::vector<DType> dtypes        = selected_dtypes(options.kv);
+        const std::vector<KvCodec> codecs      = selected_codecs(options.kv);
 
         if (options.profile) {
             const Entry entry        = options.entry;
             const Geometry geometry  = geometries.front();
-            const DType dtype        = dtypes.front();
+            const KvCodec codec      = codecs.front();
             const std::int32_t batch = options.batches.front();
             const std::int32_t width = options.tokens.front();
             const std::int32_t context =
                 options.row_contexts.empty() ? options.contexts.front() : 0;
             const RowProfile rows = make_row_profile(options, batch, width, context);
-            Case data(geometry, dtype, width, rows.contexts, rows.valid_columns, rows.table_rows,
+            Case data(geometry, codec, width, rows.contexts, rows.valid_columns, rows.table_rows,
                       options.mapping);
             const std::string context_name = profile_name(rows.contexts);
             const std::string valid_name   = profile_name(rows.valid_columns);
             const std::string table_name   = profile_name(rows.table_rows);
-            profile(data, entry, geometry, dtype, options, batch, width, context_name, valid_name,
+            profile(data, entry, geometry, codec, options, batch, width, context_name, valid_name,
                     table_name, flush, stream);
             CUDA_CHECK(cudaStreamDestroy(stream));
             return 0;
@@ -738,13 +809,13 @@ int main(int argc, char** argv) {
         const std::vector<std::int32_t> context_profiles =
             options.row_contexts.empty() ? options.contexts : std::vector<std::int32_t>{0};
         for (const Geometry& geometry : geometries) {
-            for (const DType dtype : dtypes) {
+            for (const KvCodec& codec : codecs) {
                 for (const std::int32_t batch : options.batches) {
                     for (const std::int32_t context : context_profiles) {
                         for (const std::int32_t tokens : options.tokens) {
                             const RowProfile rows =
                                 make_row_profile(options, batch, tokens, context);
-                            Case data(geometry, dtype, tokens, rows.contexts, rows.valid_columns,
+                            Case data(geometry, codec, tokens, rows.contexts, rows.valid_columns,
                                       rows.table_rows, options.mapping);
                             for (const Entry entry : {Entry::Append, Entry::Cached}) {
                                 if ((options.entry == Entry::Append && entry != Entry::Append) ||
@@ -779,7 +850,7 @@ int main(int argc, char** argv) {
                                         Result result{
                                             entry,
                                             geometry,
-                                            dtype,
+                                            codec,
                                             execution,
                                             cache,
                                             options.mapping,
@@ -789,7 +860,7 @@ int main(int argc, char** argv) {
                                             profile_name(rows.valid_columns),
                                             profile_name(rows.table_rows),
                                             data.workspace_bytes(),
-                                            logical_bytes(entry, geometry, dtype, rows.contexts,
+                                            logical_bytes(entry, geometry, codec, rows.contexts,
                                                           rows.valid_columns),
                                             useful_flops(geometry, rows.contexts,
                                                          rows.valid_columns),
