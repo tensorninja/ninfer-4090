@@ -1,5 +1,10 @@
 import { Stat, type Tone } from '../components/ui'
-import { summarizeEnergy, type DecisionSummary, type RequestSummary } from '../lib/derive'
+import {
+  summarizeEnergy,
+  type DecisionCounts,
+  type DecisionSummary,
+  type RequestSummary,
+} from '../lib/derive'
 import { count, joulesPerToken, percent, rate, seconds } from '../lib/format'
 import type { ServerStartRecord, ThroughputRecord } from '../lib/records'
 import { latest } from '../lib/series'
@@ -16,13 +21,16 @@ export function Headline({
   records,
   summary,
   decisions,
+  decisionCounts,
   systemOne,
   engine,
 }: {
   telemetry: Telemetry | null
   records: ThroughputRecord[]
   summary: RequestSummary
+  /** Latency over the retained decision window. */
   decisions: DecisionSummary
+  decisionCounts: DecisionCounts
   /** Whether this server answers System One, so its stats earn a place in the row. */
   systemOne: boolean
   engine: ServerStartRecord['engine'] | undefined
@@ -85,7 +93,7 @@ export function Headline({
       <Stat value={seconds(summary.ttft.p50)} label="ttft p50" hint="ttft" />
       {systemOne ? (
         <>
-          <Stat value={count(decisions.count)} label="decisions" hint="systemOne" />
+          <Stat value={count(decisionCounts.count)} label="decisions" hint="systemOne" />
           <Stat
             value={decisions.count > 0 ? seconds(decisions.latency.p50) : '—'}
             label="decision p50"

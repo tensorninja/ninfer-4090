@@ -6,6 +6,7 @@ import { SystemOnePanel } from '../panels/SystemOnePanel'
 
 import {
   adapterPool,
+  decisionCounts,
   decisionPhases,
   percentile,
   summarizeByAdapter,
@@ -26,6 +27,7 @@ import {
   type RequestDoneRecord,
   type ThroughputRecord,
 } from './records'
+import type { DecisionTotalsTelemetry } from './telemetry'
 
 // Fixture shaped like real schema-19 records: a mix of tier sources, one cold miss, one restore
 // failure. Expected values below were produced by the reference implementation
@@ -813,6 +815,71 @@ test('decisions group by the resolved adapter, not the requested model or protoc
   expect(usage.reduce((total, entry) => total + entry.summary.count, 0)).toBe(DECISIONS.length)
 })
 
+function failed(record: DecisionDoneRecord): DecisionErrorRecord {
+  return {
+    schema_version: record.schema_version,
+    server_instance_id: record.server_instance_id,
+    timestamp_unix_ms: record.timestamp_unix_ms + 1,
+    artifact_type: record.artifact_type,
+    event: 'decision_error',
+    request: record.request,
+    error: { status: 499, message: 'client disconnected' },
+  }
+}
+
+test('live decision counts come from the server totals, not the full retained ring', () => {
+  const totals: DecisionTotalsTelemetry = {
+    total: 5982,
+    questions: 30_000,
+    images: 4,
+    vision_tokens: 2048,
+    errors: 2,
+    state_tokens: 1000,
+    reused_state_tokens: 120,
+    by_adapter: [
+      { adapter: 'decision-v7', decisions: 5000, questions: 26_000, errors: 2 },
+      { adapter: 'pilot', decisions: 982, questions: 4000, errors: 0 },
+    ],
+  }
+  const counts = decisionCounts(totals, DECISIONS, [])
+  expect(counts.count).toBe(5982)
+  expect(counts.questions).toBe(30_000)
+  expect(counts.images).toBe(4)
+  expect(counts.visionTokens).toBe(2048)
+  expect(counts.errors).toBe(2)
+  expect(counts.stateReuse).toBeCloseTo(0.12, 12)
+  expect(counts.byAdapter.get('pilot')).toEqual({ decisions: 982, questions: 4000, errors: 0 })
+  expect(counts.window).toBe(DECISIONS.length)
+
+  // The panel labels latency with the window it was computed over once the totals outgrow it.
+  const panel = renderToStaticMarkup(
+    createElement(SystemOnePanel, {
+      decisions: DECISIONS,
+      summary: summarizeDecisions(DECISIONS),
+      counts,
+      active: [],
+      errors: [],
+      pool: [],
+      surface: undefined,
+      replay: false,
+    }),
+  )
+  expect(panel).toContain('5,982')
+  expect(panel).toContain('latency p50 · last 3')
+})
+
+test('without server totals, decision counts sum the records', () => {
+  const counts = decisionCounts(undefined, DECISIONS, [failed(DECISIONS[2]!)])
+  const summary = summarizeDecisions(DECISIONS)
+  expect(counts.count).toBe(3)
+  expect(counts.questions).toBe(summary.questions)
+  expect(counts.stateReuse).toBeCloseTo(summary.stateReuse, 12)
+  expect(counts.errors).toBe(1)
+  expect(counts.byAdapter.get('decision-v7')).toEqual({ decisions: 2, questions: 12, errors: 0 })
+  expect(counts.byAdapter.get('pilot')).toEqual({ decisions: 1, questions: 2, errors: 1 })
+  expect(counts.window).toBe(3)
+})
+
 test('the adapter pool reads schema-22 kinds and older name lists alike', () => {
   const bank = { count: 2, rank: 16, slots: 2, device_bytes: 168_800_000, file_bytes: 80_000_000 }
   const current: AdapterInventory = {
@@ -980,6 +1047,7 @@ test('schema-24 image decision timing splits vision out of state without double 
     createElement(SystemOnePanel, {
       decisions: [record],
       summary,
+      counts: decisionCounts(undefined, [record], []),
       active: [],
       errors: [],
       pool: [],

@@ -13,9 +13,11 @@ import type {
   AdapterKind,
   ContinuationSource,
   DecisionDoneRecord,
+  DecisionErrorRecord,
   RequestDoneRecord,
   ThroughputRecord,
 } from './records'
+import type { DecisionTotalsTelemetry } from './telemetry'
 
 /**
  * Nearest-rank percentile with truncating index selection. Deliberately identical to the
@@ -438,6 +440,83 @@ export function summarizeDecisions(records: readonly DecisionDoneRecord[]): Deci
     stateTokensPerSecond: pooledRate(computedStateTokens, state + vision),
     branchTokensPerSecond: pooledRate(branchTokens, branch),
     truncatedStates,
+  }
+}
+
+/** Lifetime decision counts for one adapter. */
+export interface AdapterDecisionCounts {
+  decisions: number
+  questions: number
+  errors: number
+}
+
+/**
+ * Decision counts since the server started.
+ *
+ * The browser retains only the most recent decision records, and a page opened mid-run starts
+ * from the server's bounded replay ring, so counting records would plateau at the ring size. A live
+ * engine reports lifetime totals on `/telemetry`, and those win. A replayed log holds every record
+ * of its instance, and an engine not yet polled has no totals, so both count the records instead.
+ * `window` is the number of retained decisions that latency and phase figures are computed over.
+ */
+export interface DecisionCounts {
+  count: number
+  questions: number
+  images: number
+  visionTokens: number
+  stateReuse: number
+  errors: number
+  byAdapter: Map<string, AdapterDecisionCounts>
+  window: number
+}
+
+export function decisionCounts(
+  totals: DecisionTotalsTelemetry | undefined,
+  records: readonly DecisionDoneRecord[],
+  errors: readonly DecisionErrorRecord[],
+): DecisionCounts {
+  if (totals !== undefined) {
+    return {
+      count: totals.total,
+      questions: totals.questions,
+      images: totals.images,
+      visionTokens: totals.vision_tokens,
+      stateReuse: totals.state_tokens === 0 ? 0 : totals.reused_state_tokens / totals.state_tokens,
+      errors: totals.errors,
+      byAdapter: new Map(
+        totals.by_adapter.map((entry) => [
+          entry.adapter,
+          { decisions: entry.decisions, questions: entry.questions, errors: entry.errors },
+        ]),
+      ),
+      window: records.length,
+    }
+  }
+  const summary = summarizeDecisions(records)
+  const byAdapter = new Map<string, AdapterDecisionCounts>()
+  const adapter = (name: string) => {
+    let entry = byAdapter.get(name)
+    if (entry === undefined) {
+      entry = { decisions: 0, questions: 0, errors: 0 }
+      byAdapter.set(name, entry)
+    }
+    return entry
+  }
+  for (const record of records) {
+    const entry = adapter(record.request.adapter)
+    entry.decisions += 1
+    entry.questions += record.request.questions
+  }
+  for (const record of errors) adapter(record.request.adapter).errors += 1
+  return {
+    count: summary.count,
+    questions: summary.questions,
+    images: summary.images,
+    visionTokens: summary.visionTokens,
+    stateReuse: summary.stateReuse,
+    errors: errors.length,
+    byAdapter,
+    window: records.length,
   }
 }
 

@@ -5,6 +5,7 @@ import {
   KIND_LABEL,
   summarizeByAdapter,
   summarizeDecisionsByAdapter,
+  type DecisionCounts,
   type PoolEntry,
 } from '../lib/derive'
 import { bytes, count, percent, seconds } from '../lib/format'
@@ -82,6 +83,7 @@ export function AdaptersPanel({
   binding,
   requests,
   decisions,
+  decisionCounts,
   records,
 }: {
   inventory: AdapterInventory | undefined
@@ -92,6 +94,8 @@ export function AdaptersPanel({
   binding: string | undefined
   requests: RequestDoneRecord[]
   decisions: DecisionDoneRecord[]
+  /** Lifetime decision and question counts per adapter; latency and reuse stay windowed. */
+  decisionCounts: DecisionCounts
   records: ThroughputRecord[]
 }) {
   const chatUsage = summarizeByAdapter(requests)
@@ -109,7 +113,7 @@ export function AdaptersPanel({
   )
   const decisionRows = union(
     pool.filter((entry) => entry.kind === 'decision').map((entry) => entry.name),
-    decisionUsage.map((entry) => entry.name),
+    [...decisionCounts.byAdapter.keys(), ...decisionUsage.map((entry) => entry.name)],
   )
 
   if (pool.length === 0 && chatRows.length === 1 && decisionRows.length === 0) {
@@ -261,6 +265,7 @@ export function AdaptersPanel({
             <tbody>
               {decisionRows.map((name) => {
                 const entry = decisionUsed.get(name)
+                const lifetime = decisionCounts.byAdapter.get(name)
                 const pooledEntry = pooled.get(name)
                 return (
                   <tr key={name}>
@@ -271,8 +276,8 @@ export function AdaptersPanel({
                           pooledEntry
                             ? `System One model "${name}": a LoRA adapter plus a pointer head, in the same pool and slots as the chat adapters.`
                             : known
-                              ? 'Answered decisions in this window but is not in the pool of the engine now reporting.'
-                              : 'Answered decisions in this window. This source reports no adapter inventory, so pool membership is unknown.'
+                              ? 'Answered decisions but is not in the pool of the engine now reporting.'
+                              : 'Answered decisions. This source reports no adapter inventory, so pool membership is unknown.'
                         }
                         className="tip--term"
                       >
@@ -285,8 +290,10 @@ export function AdaptersPanel({
                       ) : null}
                       {known && !pooledEntry ? <NotInPool /> : null}
                     </td>
-                    <td className="numeric emphasis">{entry ? count(entry.summary.count) : '—'}</td>
-                    <td className="numeric">{entry ? count(entry.summary.questions) : '—'}</td>
+                    <td className="numeric emphasis">
+                      {lifetime ? count(lifetime.decisions) : '—'}
+                    </td>
+                    <td className="numeric">{lifetime ? count(lifetime.questions) : '—'}</td>
                     <td className="numeric">{entry ? seconds(entry.summary.latency.p50) : '—'}</td>
                     <td className="numeric">{entry ? percent(entry.summary.stateReuse) : '—'}</td>
                     <td className="numeric">

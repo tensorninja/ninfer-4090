@@ -230,6 +230,45 @@ int main() {
     failures += check(residue.prompt_tokens == 10 && residue.cached_tokens == 10,
                       "last completed cache clamped to prompt");
 
+    // Decision totals are lifetime counts split by the adapter each record names.
+    {
+        ServeMetrics decisions;
+        ninfer::DecisionResult text;
+        text.summary.questions       = 3;
+        text.summary.state_tokens    = 400;
+        text.reused_state_tokens     = 300;
+        ninfer::DecisionResult image = text;
+        image.summary.images         = 2;
+        image.summary.vision_tokens  = 512;
+        image.reused_state_tokens    = 0;
+        decisions.record_decision("decision-a", text);
+        decisions.record_decision("decision-a", image);
+        decisions.record_decision("decision-b", text);
+        decisions.record_decision_error("decision-b");
+        decisions.record_decision_error("decision-c");
+
+        const ninfer::serve::DecisionTotals totals = decisions.decision_totals();
+        failures += check(totals.decisions == 3 && totals.questions == 9 && totals.images == 2 &&
+                              totals.vision_tokens == 512 && totals.errors == 2 &&
+                              totals.state_tokens == 1200 && totals.reused_state_tokens == 600,
+                          "decision totals");
+        const auto& a = totals.by_adapter.at("decision-a");
+        const auto& b = totals.by_adapter.at("decision-b");
+        const auto& c = totals.by_adapter.at("decision-c");
+        failures += check(totals.by_adapter.size() == 3 && a.decisions == 2 && a.questions == 6 &&
+                              a.errors == 0 && b.decisions == 1 && b.questions == 3 &&
+                              b.errors == 1 && c.decisions == 0 && c.errors == 1,
+                          "decision totals by adapter");
+
+        const auto rendered = parse(decisions.render(1, ninfer::RuntimeStats{}));
+        failures += check(rendered.at("ninfer:decisions_total") == 3.0 &&
+                              rendered.at("ninfer:decision_errors_total") == 2.0 &&
+                              rendered.at("ninfer:decision_images_total") == 2.0 &&
+                              rendered.at("ninfer:decision_vision_tokens_total") == 512.0 &&
+                              rendered.at("ninfer:decision_questions_total") == 9.0,
+                          "decision Prometheus series");
+    }
+
     std::printf("%s serve metrics\n", failures == 0 ? "OK" : "FAIL");
     return failures == 0 ? 0 : 1;
 }

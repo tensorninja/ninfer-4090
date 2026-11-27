@@ -34,6 +34,26 @@ struct ServerEnergyTotals {
     double idle_watts          = 0.0;
 };
 
+// Decisions one adapter has answered or failed since this server started.
+struct DecisionAdapterTotals {
+    std::uint64_t decisions = 0;
+    std::uint64_t questions = 0;
+    std::uint64_t errors    = 0;
+};
+
+// Lifetime decision counts across both decision surfaces, for /telemetry. Errors are decisions
+// that started and then failed, the ones a `decision_error` record reports.
+struct DecisionTotals {
+    std::uint64_t decisions           = 0;
+    std::uint64_t questions           = 0;
+    std::uint64_t images              = 0;
+    std::uint64_t vision_tokens       = 0;
+    std::uint64_t errors              = 0;
+    std::uint64_t state_tokens        = 0;
+    std::uint64_t reused_state_tokens = 0;
+    std::map<std::string, DecisionAdapterTotals> by_adapter;
+};
+
 class ServeMetrics {
 public:
     // In-flight bookkeeping, hooked on the request start/done/error log
@@ -53,8 +73,13 @@ public:
     // request-done log line, so every protocol and both streaming modes count.
     void record(const GenerationOutcome& outcome);
 
-    // Accumulates one answered System One decision.
-    void record_decision(const ninfer::DecisionResult& result);
+    // Accumulates one answered decision against the adapter its records name.
+    void record_decision(const std::string& adapter, const ninfer::DecisionResult& result);
+
+    // Counts one decision that failed after it started.
+    void record_decision_error(const std::string& adapter);
+
+    [[nodiscard]] DecisionTotals decision_totals() const;
 
     // Prompt/cache sizes of the most recent completed request, retained for
     // /slots. llama.cpp keeps the last request's counts on an idle slot and
@@ -86,10 +111,7 @@ private:
     std::uint64_t prefix_cache_hit_tokens_total_     = 0;
     std::uint64_t speculative_draft_tokens_total_    = 0;
     std::uint64_t speculative_accepted_tokens_total_ = 0;
-    std::uint64_t decisions_total_                   = 0;
-    std::uint64_t decision_questions_total_          = 0;
-    std::uint64_t decision_state_tokens_total_       = 0;
-    std::uint64_t decision_reused_state_tokens_total_ = 0;
+    DecisionTotals decisions_;
     std::uint64_t decision_branch_tokens_total_      = 0;
     double decision_execution_seconds_total_         = 0.0;
     LastCompleted last_completed_;

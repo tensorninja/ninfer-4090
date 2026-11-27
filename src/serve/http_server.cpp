@@ -531,7 +531,7 @@ void HttpServer::log_decision_done(const DecisionLogContext& context,
     log_line(format_decision_done(context, result, output_tokens));
     events_.emit_decision_done(context, result, output_tokens);
     metrics_.end_request(context.id);
-    metrics_.record_decision(result);
+    metrics_.record_decision(context.adapter, result);
 }
 
 void HttpServer::log_decision_error(const DecisionLogContext& context, int status,
@@ -539,6 +539,7 @@ void HttpServer::log_decision_error(const DecisionLogContext& context, int statu
     log_line(format_decision_error(context, status, message));
     events_.emit_decision_error(context, status, message);
     metrics_.end_request(context.id);
+    metrics_.record_decision_error(context.adapter);
 }
 
 void HttpServer::log_throughput(const ThroughputReport& report) {
@@ -1055,6 +1056,25 @@ void HttpServer::handle_telemetry(const httplib::Request&, httplib::Response& re
         adapters["slot_waits"]    = stats.lora_slot_waits;
     }
 
+    // Lifetime decision counts. The /events stream replays only a bounded ring, so these are the
+    // only totals a dashboard opened mid-run can show.
+    const DecisionTotals totals = metrics_.decision_totals();
+    nlohmann::json by_adapter   = nlohmann::json::array();
+    for (const auto& [name, adapter] : totals.by_adapter) {
+        by_adapter.push_back({{"adapter", name},
+                              {"decisions", adapter.decisions},
+                              {"questions", adapter.questions},
+                              {"errors", adapter.errors}});
+    }
+    nlohmann::json decisions = {{"total", totals.decisions},
+                                {"questions", totals.questions},
+                                {"images", totals.images},
+                                {"vision_tokens", totals.vision_tokens},
+                                {"errors", totals.errors},
+                                {"state_tokens", totals.state_tokens},
+                                {"reused_state_tokens", totals.reused_state_tokens},
+                                {"by_adapter", std::move(by_adapter)}};
+
     const nlohmann::json payload = {
         {"timestamp_unix_ms", unix_time_ms()},
         {"server_instance_id", events_.server_instance_id()},
@@ -1068,6 +1088,7 @@ void HttpServer::handle_telemetry(const httplib::Request&, httplib::Response& re
         {"slots", std::move(slots)},
         {"adapters", std::move(adapters)},
         {"systemone", systemone_json(load, systemone_alias_binding(), options_.kv_cache)},
+        {"decisions", std::move(decisions)},
         {"memory",
          {{"device", memory.device},
           {"max_context", memory.max_context},

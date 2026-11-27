@@ -81,7 +81,7 @@ proposal head. A later request cannot enable a capability omitted at startup.
 | `GET /slots` | per-slot occupancy from the Engine lane table: processing/retained, depths, `session_digest` |
 | `POST /slots/{id}?action=save\|restore\|erase` | session persistence; requires `--slot-save-path` |
 | `GET /metrics` | Prometheus text exposition; see [Metrics](#metrics) |
-| `GET /telemetry` | one live JSON snapshot: board sensors, scheduler occupancy, lane work, VRAM, cache fill, adapter pool and bank residency, System One surface |
+| `GET /telemetry` | one live JSON snapshot: board sensors, scheduler occupancy, lane work, VRAM, cache fill, adapter pool and bank residency, System One surface, decision totals |
 | `GET /events` | SSE stream of the schema-24 records `--request-log-jsonl` writes |
 
 `/metrics`, `/telemetry`, and `/events` are always registered and cannot be disabled. Like every
@@ -96,11 +96,12 @@ clock-throttle reasons), the scheduler's own `running`/`prefilling`/`decode_read
 occupancy, the execution thread's wall-clock split with its admission decomposition, the
 `MemorySummary` VRAM budget, continuation-cache occupancy paired with the configured tier
 capacities it is measured against, the per-lane table (`slots`), the LoRA pool and bank
-(`adapters`), and the [System One](#system-one-decisions) surface (`systemone`). NVML failure is
-reported as `gpu.available = false` with an `error` string rather than failing the request. The
-engine's readings (scheduler occupancy, lanes, bank residency and `MemorySummary`) are the ones the
-execution thread published at its last unit boundary, so the endpoint never waits for the unit in
-flight and stays responsive while chat and decisions keep the GPU busy.
+(`adapters`), the [System One](#system-one-decisions) surface (`systemone`), and lifetime decision
+counts (`decisions`). NVML failure is reported as `gpu.available = false` with an `error` string
+rather than failing the request. The engine's readings (scheduler occupancy, lanes, bank residency
+and `MemorySummary`) are the ones the execution thread published at its last unit boundary, so the
+endpoint never waits for the unit in flight and stays responsive while chat and decisions keep the
+GPU busy.
 
 Each `slots[]` entry adds to the `/slots` occupancy what the lane is doing for which system:
 `work` is `generation` or `decision` for the request a lane runs, or the kind of state it retains
@@ -132,6 +133,14 @@ decision adapter the alias resolves to, empty when it is unbound), `target` (the
 such as `qwen3_8_27b` or `inkling2_mini`), `kv_cache` (the startup KV codec), and the target's
 declared decision limits `max_state_tokens` and `max_row_tokens`, before the lane context caps
 them. The playground reads its codec caution and truncation note from these fields.
+
+`decisions` counts decisions from both decision surfaces since the server started: `total`
+answered, their `questions`, `images` and `vision_tokens`, `state_tokens` and
+`reused_state_tokens`, and `errors`, the decisions that ended in a `decision_error` record. A
+request rejected before its `decision_start` (malformed body, unknown model) is not an error here.
+`by_adapter[]` splits `decisions`, `questions` and `errors` by the adapter the records name. These
+are the only totals a reader that connects mid-run can get, because `/events` replays only a
+bounded ring of recent records.
 
 `cache.l2` and `cache.l3` additionally carry `evictions` and `evicted_bytes`, counting only
 entries pushed out because the live working set exceeded that tier's byte budget. A TTL expiry is
@@ -1014,9 +1023,13 @@ moves them further ([Inkling 2 Mini fidelity](#inkling-2-mini-fidelity)). kev's 
 The request log records each submitted decision as `decision_start` and `decision_done` or
 `decision_error` (see [Structured request log](#structured-request-log)). `/metrics` counts answered
 decisions from both surfaces in `ninfer:decisions_total`, `ninfer:decision_questions_total`,
+`ninfer:decision_images_total`, `ninfer:decision_vision_tokens_total`,
 `ninfer:decision_state_tokens_total`, `ninfer:decision_reused_state_tokens_total`,
-`ninfer:decision_branch_tokens_total`, and `ninfer:decision_execution_seconds_total`; in-flight
-decisions count toward `llamacpp:requests_processing` and `llamacpp:requests_deferred`.
+`ninfer:decision_branch_tokens_total`, and `ninfer:decision_execution_seconds_total`.
+`ninfer:decision_errors_total` counts the decisions that ended in a `decision_error` record.
+In-flight decisions count toward `llamacpp:requests_processing` and `llamacpp:requests_deferred`.
+`/telemetry` reports the same lifetime counts in its `decisions` object
+([Telemetry and events](#telemetry-and-events)).
 
 With `--web-dir`, the [playground](dashboard.md#playground) at `/playground` switches between
 TypeSafe System One and OpenAI Decisions, with separate native request drafts, protocol-specific

@@ -177,6 +177,29 @@ export interface AdapterTelemetry extends AdapterInventory {
   slot_waits: number
 }
 
+/** Decisions one adapter answered, and those that failed after starting, since server start. */
+export interface DecisionAdapterTotals {
+  adapter: string
+  decisions: number
+  questions: number
+  errors: number
+}
+
+/**
+ * Lifetime decision counts across both decision surfaces. The record stream replays only a bounded
+ * ring, so these are the only totals a dashboard opened mid-run can show.
+ */
+export interface DecisionTotalsTelemetry {
+  total: number
+  questions: number
+  images: number
+  vision_tokens: number
+  errors: number
+  state_tokens: number
+  reused_state_tokens: number
+  by_adapter: DecisionAdapterTotals[]
+}
+
 export interface Telemetry {
   timestamp_unix_ms: number
   server_instance_id: string
@@ -191,6 +214,8 @@ export interface Telemetry {
   events: { jsonl_enabled: boolean; subscribers: number }
   adapters: AdapterTelemetry
   systemone: SystemOneSurface
+  /** Absent from an engine built before the field existed. */
+  decisions?: DecisionTotalsTelemetry
 }
 
 /**

@@ -63,14 +63,31 @@ void ServeMetrics::record(const GenerationOutcome& outcome) {
     last_completed_.cached_tokens = static_cast<int>(std::min(cached, prompt));
 }
 
-void ServeMetrics::record_decision(const ninfer::DecisionResult& result) {
+void ServeMetrics::record_decision(const std::string& adapter_name,
+                                   const ninfer::DecisionResult& result) {
     const std::lock_guard<std::mutex> lock(mutex_);
-    decisions_total_ += 1;
-    decision_questions_total_ += result.summary.questions;
-    decision_state_tokens_total_ += result.summary.state_tokens;
-    decision_reused_state_tokens_total_ += result.reused_state_tokens;
+    decisions_.decisions += 1;
+    decisions_.questions += result.summary.questions;
+    decisions_.images += result.summary.images;
+    decisions_.vision_tokens += result.summary.vision_tokens;
+    decisions_.state_tokens += result.summary.state_tokens;
+    decisions_.reused_state_tokens += result.reused_state_tokens;
+    DecisionAdapterTotals& adapter = decisions_.by_adapter[adapter_name];
+    adapter.decisions += 1;
+    adapter.questions += result.summary.questions;
     decision_branch_tokens_total_ += result.summary.branch_tokens;
     decision_execution_seconds_total_ += result.timings.execution_seconds;
+}
+
+void ServeMetrics::record_decision_error(const std::string& adapter) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    decisions_.errors += 1;
+    decisions_.by_adapter[adapter].errors += 1;
+}
+
+DecisionTotals ServeMetrics::decision_totals() const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return decisions_;
 }
 
 ServeMetrics::LastCompleted ServeMetrics::last_completed() const {
@@ -96,13 +113,16 @@ std::string ServeMetrics::render(std::uint32_t max_concurrency, const ninfer::Ru
     append_counter(out, "ninfer:prefix_cache_hit_tokens_total", prefix_cache_hit_tokens_total_);
     append_counter(out, "ninfer:draft_tokens_total", speculative_draft_tokens_total_);
     append_counter(out, "ninfer:draft_accepted_tokens_total", speculative_accepted_tokens_total_);
-    // Answered System One decisions. State tokens include the reused ones; execution excludes the
-    // queue wait, as the response's latency_ms does.
-    append_counter(out, "ninfer:decisions_total", decisions_total_);
-    append_counter(out, "ninfer:decision_questions_total", decision_questions_total_);
-    append_counter(out, "ninfer:decision_state_tokens_total", decision_state_tokens_total_);
+    // Decisions from both surfaces: answered, and failed after they started. State tokens include
+    // the reused ones; execution excludes the queue wait, as the response's latency_ms does.
+    append_counter(out, "ninfer:decisions_total", decisions_.decisions);
+    append_counter(out, "ninfer:decision_errors_total", decisions_.errors);
+    append_counter(out, "ninfer:decision_questions_total", decisions_.questions);
+    append_counter(out, "ninfer:decision_images_total", decisions_.images);
+    append_counter(out, "ninfer:decision_vision_tokens_total", decisions_.vision_tokens);
+    append_counter(out, "ninfer:decision_state_tokens_total", decisions_.state_tokens);
     append_counter(out, "ninfer:decision_reused_state_tokens_total",
-                   decision_reused_state_tokens_total_);
+                   decisions_.reused_state_tokens);
     append_counter(out, "ninfer:decision_branch_tokens_total", decision_branch_tokens_total_);
     append_counter(out, "ninfer:decision_execution_seconds_total",
                    decision_execution_seconds_total_);

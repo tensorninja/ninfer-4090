@@ -92,6 +92,14 @@ branch tokens with a per-decision phase bar; hovering a timestamp shows the full
 state distinguishes a pool with no decision adapter from one that has answered no decision yet, and
 a target that cannot answer decisions at all says so.
 
+The counts (decisions, questions, images, vision tokens, state reused, errors) run from server
+start and come from `/telemetry`. Latency, the phase split and the table come from the decision
+records the page holds: the last 500, or fewer after a reload, because `/events` replays only a
+bounded ring of recent records. Once the counts exceed that window, the latency labels and the
+phase heading say how many decisions they cover. A replayed log holds every record, so there the
+counts are summed from it. The Adapter bank's System One table uses the same lifetime counts for
+its decisions and questions columns.
+
 Schema 24 adds decision image counts, merged visual-token counts and Vision time. Vision time is
 a subset of state time, not another charge to add to execution. Exact-state reuse reports zero
 Vision time even when the prepared input contains images. The input counts describe the request,
@@ -140,7 +148,7 @@ The dashboard reads two channels because they answer different questions.
 
 | Channel | Kind | Carries |
 |---|---|---|
-| `GET /telemetry` | polled at 1 Hz | levels: board sensors, scheduler occupancy, lane work, VRAM, cache fill, adapter pool and slot residency, System One binding |
+| `GET /telemetry` | polled at 1 Hz | levels: board sensors, scheduler occupancy, lane work, VRAM, cache fill, adapter pool and slot residency, System One binding, decision totals |
 | `GET /events` | SSE | history: throughput samples, board energy, completed requests, and System One decisions |
 
 Levels cannot be reconstructed by replaying deltas, and the event stream is bounded and lossy

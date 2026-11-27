@@ -2,7 +2,13 @@ import { Legend, StackedBar } from '../components/charts'
 import { DECISION_PHASES as PHASES, DecisionWaterfall } from '../components/decision'
 import { Term, Tooltip } from '../components/tooltip'
 import { Empty, Panel, Pill, Stat } from '../components/ui'
-import { decisionLatency, SOURCE_COLOR, type DecisionSummary, type PoolEntry } from '../lib/derive'
+import {
+  decisionLatency,
+  SOURCE_COLOR,
+  type DecisionCounts,
+  type DecisionSummary,
+  type PoolEntry,
+} from '../lib/derive'
 import { clock, count, percent, rate, seconds, stateCutNote } from '../lib/format'
 import type {
   DecisionDoneRecord,
@@ -46,13 +52,15 @@ function detail(record: DecisionDoneRecord, stateLimit: number | undefined): str
 /**
  * System One: decisions answered by the same process, weights and lanes that serve chat.
  *
- * Everything here comes from `decision_*` records, so it survives replay. What the panel adds over
- * the chat panels is the phase split of a prefill-only request - lane wait, state restore, state
+ * Counts are lifetime totals: from `/telemetry` when live, from the records in a replay. Latency,
+ * phases and the table come from the retained `decision_*` records. What the panel adds over the
+ * chat panels is the phase split of a prefill-only request - lane wait, state restore, state
  * prefill, branch passes - and the state reuse that makes a repeated state cost only its branches.
  */
 export function SystemOnePanel({
   decisions,
   summary,
+  counts,
   active,
   errors,
   pool,
@@ -60,7 +68,9 @@ export function SystemOnePanel({
   replay,
 }: {
   decisions: DecisionDoneRecord[]
+  /** Latency, phases and rates over the retained decisions. */
   summary: DecisionSummary
+  counts: DecisionCounts
   active: DecisionStartRecord[]
   errors: DecisionErrorRecord[]
   pool: PoolEntry[]
@@ -82,7 +92,7 @@ export function SystemOnePanel({
       </>
     )
 
-  if (surface?.supported === false || (models.length === 0 && decisions.length === 0)) {
+  if (surface?.supported === false || (models.length === 0 && counts.count === 0)) {
     return (
       <Panel title="System One" hint="systemOne" className="panel--wide" note={note}>
         <Empty>
@@ -96,6 +106,9 @@ export function SystemOnePanel({
 
   const recent = [...decisions].reverse().slice(0, 12)
   const share = summary.phaseShare
+  // Latency and phases cover only the retained decisions; say so once the totals outgrow them.
+  const windowed = summary.count < counts.count
+  const last = windowed ? ` · last ${count(summary.count)}` : ''
 
   return (
     <Panel
@@ -109,22 +122,26 @@ export function SystemOnePanel({
       }
     >
       <div className="stat-row">
-        <Stat value={count(summary.count)} label="decisions" hint="systemOne" />
-        <Stat value={count(summary.questions)} label="questions" />
-        <Stat value={count(summary.images)} label="images" />
-        <Stat value={count(summary.visionTokens)} label="vision tokens" />
+        <Stat value={count(counts.count)} label="decisions" hint="systemOne" />
+        <Stat value={count(counts.questions)} label="questions" />
+        <Stat value={count(counts.images)} label="images" />
+        <Stat value={count(counts.visionTokens)} label="vision tokens" />
         <Stat
-          value={seconds(summary.latency.p50)}
-          label="latency p50"
+          value={summary.count > 0 ? seconds(summary.latency.p50) : '—'}
+          label={`latency p50${last}`}
           hint="decisionLatency"
           tone="accent"
         />
-        <Stat value={seconds(summary.latency.p90)} label="latency p90" hint="decisionLatency" />
         <Stat
-          value={percent(summary.stateReuse)}
+          value={summary.count > 0 ? seconds(summary.latency.p90) : '—'}
+          label={`latency p90${last}`}
+          hint="decisionLatency"
+        />
+        <Stat
+          value={percent(counts.stateReuse)}
           label="state reused"
           hint="stateReuse"
-          tone={summary.stateReuse > 0.5 ? 'accent' : 'neutral'}
+          tone={counts.stateReuse > 0.5 ? 'accent' : 'neutral'}
         />
         <Stat
           value={replay ? '—' : count(active.length)}
@@ -133,19 +150,24 @@ export function SystemOnePanel({
           tone={active.length > 0 ? 'accent' : 'neutral'}
         />
         <Stat
-          value={count(errors.length)}
+          value={count(counts.errors)}
           label="errors"
-          tone={errors.length > 0 ? 'danger' : 'neutral'}
+          tone={counts.errors > 0 ? 'danger' : 'neutral'}
         />
       </div>
 
       {summary.count === 0 ? (
-        <Empty>no decisions yet — POST /typesafe/v1/systemone or /v1/decisions</Empty>
+        <Empty>
+          {counts.count === 0
+            ? 'no decisions yet — POST /typesafe/v1/systemone or /v1/decisions'
+            : 'no recent decision on this page yet. Latency and phases appear with the next one.'}
+        </Empty>
       ) : (
         <>
           <div className="latency__split">
             <div className="eyebrow">
               <Term k="decisionPhases">engine time, decomposed</Term>
+              {last}
             </div>
             <StackedBar
               height={10}
@@ -256,6 +278,11 @@ export function SystemOnePanel({
         Latency is System One&apos;s own <code>latency_ms</code>: restore plus execution, without
         the wait for a lane. Decisions share the weights, lanes, KV pool and adapter bank with chat
         and never decode. Hover a timestamp for the full decision.
+        {windowed
+          ? ` Counts run from server start; latency, phases and the table cover the last ${count(
+              summary.count,
+            )} decisions this page holds.`
+          : null}
         {lastError ? (
           <>
             {' '}

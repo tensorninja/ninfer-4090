@@ -1,6 +1,11 @@
 import { useMemo } from 'react'
 
-import { summarizeDecisions, summarizeRequests, type PoolEntry } from '../lib/derive'
+import {
+  decisionCounts,
+  summarizeDecisions,
+  summarizeRequests,
+  type PoolEntry,
+} from '../lib/derive'
 import type { EngineState } from '../lib/engine-client'
 import type { AdapterInventory, SystemOneSurface } from '../lib/records'
 import { latest } from '../lib/series'
@@ -39,6 +44,11 @@ export function Dashboard({
 
   const engine = state.serverStart?.engine
   const replay = state.source === 'file'
+  const decisionTotals = replay ? undefined : state.telemetry?.decisions
+  const counts = useMemo(
+    () => decisionCounts(decisionTotals, state.decisions, state.decisionErrors),
+    [decisionTotals, state.decisions, state.decisionErrors],
+  )
   const lanes = state.telemetry?.scheduler.max_concurrency ?? engine?.max_concurrency
 
   // Live telemetry wins; a replayed log reconstructs the same cache view from its own records.
@@ -54,6 +64,7 @@ export function Dashboard({
         records={state.throughput}
         summary={summary}
         decisions={decisionSummary}
+        decisionCounts={counts}
         systemOne={systemOne}
         engine={engine}
       />
@@ -76,6 +87,7 @@ export function Dashboard({
         <SystemOnePanel
           decisions={state.decisions}
           summary={decisionSummary}
+          counts={counts}
           active={state.activeDecisions}
           errors={state.decisionErrors}
           pool={pool}
@@ -89,6 +101,7 @@ export function Dashboard({
           binding={surface?.binding}
           requests={state.requests}
           decisions={state.decisions}
+          decisionCounts={counts}
           records={state.throughput}
         />
       </main>
