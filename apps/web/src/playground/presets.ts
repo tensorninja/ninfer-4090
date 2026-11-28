@@ -14,6 +14,7 @@ export interface Preset {
   label: string
   state: unknown
   questions: unknown
+  extra?: Record<string, unknown>
 }
 
 export const PRESETS: readonly Preset[] = [
@@ -862,6 +863,35 @@ const PRODUCT_CONDITION_QUESTIONS = [
   },
 ]
 
+const REFUND_POLICY = `Housewares returns handbook, version 1
+
+1. Finding the sale
+Start with the receipt or the order confirmation. Either is sufficient if it identifies the seller, the item and the amount paid. For a gift, the purchaser may give the recipient the order number instead of sharing a receipt with payment details. Match each item in the request to a line on the order. If the order contains two mugs and only one broke, open the case for one mug. Leave the other unit and any unrelated items on the order alone. This handbook covers orders placed directly with our shop. For a purchase from another seller, give the customer that seller's contact details rather than opening a return against a similar item in our catalog.
+
+2. Counting days
+Count from the day after delivery, not the day the order was placed or the day the carrier printed the label. A package delivered on June 1 is on day one on June 2. Use calendar days, including weekends. For an order delivered in several parcels, use the delivery date for the affected item. The date of the customer's first message about the problem determines whether the report was on time. If we ask for a missing photo on day seven and it arrives on day eight, keep the original report date. Do not shorten a window because a support desk was closed when a message came in.
+
+3. Damage on arrival
+A customer who reports a broken item within seven days of delivery may choose a refund or a replacement. Ask for the order number and a photo showing the damage to the item itself. A clear picture of a cracked cup or a plate in pieces is sufficient. Do not ask the customer to handle broken pieces for a second angle, send shards through the mail, or wait for a carrier inspection. Once the order and the photo have been verified, honor the customer's choice. If no preference is recorded, ask which remedy they want. A dent in the outer carton alone does not establish that an item arrived broken. If the item is intact, use the ordinary return rules instead.
+
+4. Change of mind
+An undamaged stock item can be returned within thirty days of delivery if it has not been used. Opening the outer shipping carton to inspect the contents does not count as use. Ask the customer to pack the item so that it will not move around in transit; the original outer carton is not required. Send the return address and the case number together. Explain that the customer pays return postage and that the refund follows the warehouse check. Do not offer an immediate refund under the arrival damage rule for an intact item that the customer simply dislikes. An engraved or made-to-order item cannot be returned for a change of mind, but it has the same arrival damage coverage as a stock item.
+
+5. Choosing the amount
+Use the price actually paid for the affected unit, including its sales tax. Use the order's allocation of any discount rather than pricing the unit at today's catalog price. For a refund of one item from a larger order, leave the outbound delivery fee unchanged if the other items were delivered as ordered. If every item in the parcel was broken on arrival and all are being refunded, include the standard outbound delivery fee. Show the item amount and any delivery adjustment separately in the reply. Never issue a refund greater than the amount collected for the order. A pending authorization on the card is not a second payment.
+
+6. Sending the money back
+Refund to the original means of payment. If the order was paid partly with a gift card, use the split recorded against the returned line rather than asking for new card details. A replacement is a shipment at no charge, not a refund followed by a new sale. Check the case history before issuing either remedy. A message asking when a promised refund will arrive does not authorize a second refund. Give the customer the date, amount and transaction reference from the ledger. When a refund has been approved but not yet submitted, say that plainly; do not describe it as money already sent to the bank.
+
+7. Out-of-stock replacements
+Check the specific size, color and finish the customer ordered. A similar mug in a different glaze does not count as available stock. If the requested replacement is on hand, confirm the shipping address before creating the shipment. If it is unavailable, offer the customer a refund or the option to wait for a stated restock date. Do not substitute without permission or hold an agreed refund while the buying team investigates supply. If the customer has already chosen a refund, inventory is irrelevant. There is no need to ask whether a different product might work before paying them back.
+
+8. Parcels that did not arrive
+A tracking number by itself is not proof of delivery. If the carrier still has the parcel, give the customer the latest scan and the promised delivery date. If that date has passed, open a trace and record the carrier's case number. For an order marked delivered but not received, verify the delivery address against the order and ask the carrier for its delivery record. Do not ask for a photo of a missing item. A customer who received a parcel with an empty compartment should identify the missing line so the warehouse can check its packing record. These checks are for non-delivery cases, not prerequisites for a refund on a verified broken item.
+
+9. Closing the case
+Record which item was affected, when the customer first reported it, which evidence was checked and what remedy the customer chose. Include the refund reference or the replacement shipment number in the case notes, not a full payment card number. If two agents receive messages about the same damaged item, link the later message to the existing case before either agent sends money or stock. Close a refund case when the payment processor accepts the transaction; close a replacement case when the carrier accepts the parcel. A later question about bank posting time or tracking belongs in the same case so the next agent can see exactly what was done.`
+
 export const OPENAI_PRESETS: readonly Preset[] = [
   {
     name: 'example',
@@ -1036,8 +1066,13 @@ export const OPENAI_PRESETS: readonly Preset[] = [
       {
         type: 'predicate',
         name: 'new_damage',
-        instructions:
-          'Does the after image show a crack, chip, or break in the product that is not visible in the before image? Ignore the box and shadows.',
+        instructions: [
+          {
+            type: 'input_text',
+            text: 'Does the after image show a crack, chip, or break in the product that is not visible in the before image?',
+          },
+          { type: 'input_text', text: ' Ignore the box and shadows.' },
+        ],
       },
       {
         type: 'choice',
@@ -1096,6 +1131,171 @@ export const OPENAI_PRESETS: readonly Preset[] = [
           { label: 'Cosmetic', description: 'Appearance only; no lost functionality.' },
           { label: 'Workaround available', description: 'A task fails, but another way works.' },
           { label: 'Fully blocked', description: 'A task fails with no workaround shown.' },
+        ],
+      },
+    ],
+  },
+  {
+    name: 'image-match-reference',
+    label: 'Image: match a reference photo',
+    state: [
+      {
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'Reference photo A. Compare each candidate to this photo.' },
+          { type: 'input_image', image_url: presetImages.productDamage, detail: 'high' },
+        ],
+      },
+    ],
+    questions: [
+      {
+        type: 'predicate',
+        name: 'candidate_b_matches',
+        instructions: [
+          { type: 'input_text', text: 'Is candidate B the same photo as reference A?' },
+          { type: 'input_image', image_url: presetImages.productDamage, detail: 'high' },
+        ],
+      },
+      {
+        type: 'predicate',
+        name: 'candidate_c_matches',
+        instructions: [
+          { type: 'input_text', text: 'Is candidate C the same photo as reference A?' },
+          { type: 'input_image', image_url: presetImages.packagingOnly, detail: 'high' },
+        ],
+      },
+    ],
+  },
+  {
+    name: 'json-duplicate-charge',
+    label: 'JSON: verify a duplicate charge',
+    state: [
+      {
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'Compare the support ticket with the settled charges.' },
+          {
+            type: 'input_json',
+            data: {
+              ticket: {
+                order_id: 'HW-4411',
+                message: 'I paid twice for one mug. Please refund the extra $28.',
+              },
+              order: {
+                id: 'HW-4411',
+                total_usd: 28,
+                charges: [
+                  { id: 'ch_101', amount_usd: 28, status: 'settled' },
+                  { id: 'ch_102', amount_usd: 28, status: 'settled' },
+                ],
+                refunds: [],
+              },
+            },
+          },
+        ],
+      },
+    ],
+    questions: [
+      {
+        type: 'predicate',
+        name: 'duplicate_charge',
+        instructions: 'Does the order record support the duplicate charge claimed in the ticket?',
+      },
+      {
+        type: 'choice',
+        name: 'refund_action',
+        instructions: 'Which action leaves the customer having paid exactly the order total?',
+        choices: [
+          { value: 'keep_both', description: 'Keep both settled charges.' },
+          { value: 'refund_one', description: 'Refund one $28 charge.' },
+          { value: 'refund_both', description: 'Refund both $28 charges.' },
+        ],
+      },
+    ],
+  },
+  {
+    name: 'conversation-shipment',
+    label: 'Conversation: look up a shipment',
+    state: [
+      { role: 'developer', content: 'Use the shipping ledger to answer questions about dispatch.' },
+      { role: 'user', content: 'Has order HW-792 shipped yet?' },
+      { role: 'assistant', content: 'I will check the shipping ledger.' },
+      {
+        type: 'function_call',
+        call_id: 'call_1',
+        name: 'lookup_shipment',
+        arguments: '{"order_id":"HW-792"}',
+      },
+      {
+        type: 'function_call_output',
+        call_id: 'call_1',
+        output: '{"order_id":"HW-792","status":"shipped","tracking_number":"PKG-7341"}',
+      },
+      { role: 'user', content: 'Please send me the tracking number.' },
+    ],
+    questions: [
+      {
+        type: 'predicate',
+        name: 'shipped',
+        instructions: 'Did the tool result confirm the order shipped?',
+      },
+      {
+        type: 'predicate',
+        name: 'cancel_requested',
+        instructions: 'Did the user ask to cancel the order?',
+      },
+      {
+        type: 'choice',
+        name: 'next_action',
+        instructions: 'What should the assistant do in response to the last user message?',
+        choices: [
+          {
+            value: 'share_tracking',
+            description: 'Give the user the tracking number from the ledger.',
+          },
+          { value: 'cancel_order', description: 'Request a cancellation.' },
+          { value: 'ask_order_id', description: 'Ask which order to look up.' },
+        ],
+      },
+    ],
+  },
+  {
+    name: 'prompt-cache-refund-policy',
+    label: 'Prompt caching: run twice and check usage.input_tokens_details.cached_tokens',
+    extra: { prompt_cache_key: 'refund-policy-v1', prompt_cache_options: { mode: 'explicit' } },
+    state: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'input_text',
+            text: REFUND_POLICY,
+            prompt_cache_breakpoint: { mode: 'explicit' },
+          },
+          {
+            type: 'input_text',
+            text: '\n\nCase HW-613: Verified shop order and photo. Customer: "My mug arrived cracked yesterday. I would like a refund, not a replacement."',
+          },
+        ],
+      },
+    ],
+    questions: [
+      {
+        type: 'predicate',
+        name: 'return_required',
+        instructions: 'Must the customer mail the cracked mug back before receiving a refund?',
+      },
+      {
+        type: 'choice',
+        name: 'remedy',
+        instructions: 'What should the agent do under the handbook for this case?',
+        choices: [
+          {
+            value: 'refund',
+            description: 'Refund the affected item to the original means of payment.',
+          },
+          { value: 'replace', description: 'Ship another mug at no charge.' },
+          { value: 'deny', description: 'Deny the claim because the reporting window has closed.' },
         ],
       },
     ],

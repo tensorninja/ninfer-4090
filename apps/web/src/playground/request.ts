@@ -465,15 +465,24 @@ export function snapFromNodes(
 }
 
 export function snapFromValue(
-  request: { state: unknown; questions: unknown; model?: unknown },
+  request: { state: unknown; questions: unknown; model?: unknown; extra?: Record<string, unknown> },
   modes: { stateMode: StateMode; qMode: QuestionsMode },
   protocol: Protocol = 'typesafe',
 ): Snap {
-  return snapFromNodes(
+  const snap = snapFromNodes(
     fromValue(request.state),
     fromValue(request.questions),
     typeof request.model === 'string' ? request.model : '',
     modes,
     protocol,
   )
+  if (protocol === 'openai' && request.extra) {
+    snap.requestText = JSON.stringify({
+      ...request.extra,
+      input: request.state,
+      questions: request.questions,
+      model: snap.model,
+    })
+  }
+  return snap
 }

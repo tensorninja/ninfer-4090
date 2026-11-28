@@ -15,6 +15,7 @@ import {
   type EditorState,
   type Snap,
 } from './request'
+import { readShareHash, shareUrl } from './share'
 import { curlSnippet, pythonSnippet } from './snippets'
 import { analyze, locate } from './validate'
 
@@ -49,6 +50,7 @@ test.each([...OPENAI_PRESETS])(
       const analysis = analyze(e, ['decision-v7'])
       expect(analysis.errors).toBe(0)
       expect(analysis.body?.value).toEqual({
+        ...preset.extra,
         input: preset.state,
         questions: preset.questions,
         model: 'decision-v7',
@@ -56,6 +58,24 @@ test.each([...OPENAI_PRESETS])(
     }
   },
 )
+
+test('editing the customer case preserves the cache policy in the share link and SDK snippet', () => {
+  const preset = OPENAI_PRESETS.find((p) => p.name === 'prompt-cache-refund-policy')!
+  const e = editorFromSnap(
+    snapFromValue({ ...preset, model: 'MODEL' }, { stateMode: 'json', qMode: 'json' }, 'openai'),
+  )
+  e.stateText = e.stateText.replace('HW-613', 'HW-614')
+  const body = analyze(e, null).body!
+  const link = shareUrl('http://localhost/playground', body.text)
+  const shared = JSON.parse(readShareHash(new URL(link).hash)!.text)
+  expect(shared.input[0].content[1].text).toContain('HW-614')
+  expect(shared.input[0].content[0].prompt_cache_breakpoint).toEqual({ mode: 'explicit' })
+  expect(shared.prompt_cache_key).toBe('refund-policy-v1')
+  expect(shared.prompt_cache_options).toEqual({ mode: 'explicit' })
+  const python = pythonSnippet('http://localhost', body)
+  expect(python).toContain('prompt_cache_key="refund-policy-v1"')
+  expect(python).toContain('prompt_cache_options=')
+})
 
 test.each([...PRESETS])(
   '$name loads and restores without changing the request structure',
