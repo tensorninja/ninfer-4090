@@ -531,8 +531,14 @@ void test_decision_state_identity() {
     for (std::size_t axis = 0; axis < 3; ++axis) {
         rejects_change([&](auto& value) { ++value.positions[axis * value.token_ids.size() + 1]; });
     }
-    rejects_change([](auto& value) { ++value.rope_delta; });
     rejects_change([](auto& value) { append_text_token(value, 99, 4); });
+    // The alias derives the prefix's RoPE offset from its positions (covered above); the descriptor
+    // digest carries the stored offset of the whole state.
+    auto offset_changed = state;
+    ++offset_changed.rope_delta;
+    expect(image::decision_state_digest(image::decision_state_prefix(offset_changed),
+                                        offset_changed.rope_delta) != digest,
+           "decision descriptor digest rejects a changed RoPE offset");
     auto payload_changed    = state;
     payload_changed.patches = {1.0F, 2.0F};
     expect(image::decision_state_prefix(payload_changed) == prefix,

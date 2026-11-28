@@ -140,6 +140,28 @@ bool has_branch_images(const DecisionLayout& layout) noexcept {
                                [](const DecisionBranch& branch) { return !branch.images.empty(); });
 }
 
+std::uint32_t append_branches(DecisionLayout& into, const DecisionLayout& from) {
+    if (has_branch_images(into) || has_branch_images(from) ||
+        into.summary.state_tokens != from.summary.state_tokens) {
+        throw std::logic_error("only text branches after the same state can be appended");
+    }
+    const auto first  = static_cast<std::uint32_t>(into.branches.size());
+    const auto offset = static_cast<std::uint32_t>(into.branch_tokens.size());
+    into.branch_tokens.insert(into.branch_tokens.end(), from.branch_tokens.begin(),
+                              from.branch_tokens.end());
+    into.branches.reserve(into.branches.size() + from.branches.size());
+    for (const DecisionBranch& branch : from.branches) {
+        into.branches.push_back(branch);
+        into.branches.back().begin += offset;
+    }
+    DecisionSummary& summary = into.summary;
+    summary.branch_tokens += from.summary.branch_tokens;
+    summary.longest_branch = std::max(summary.longest_branch, from.summary.longest_branch);
+    summary.questions += from.summary.questions;
+    summary.options += from.summary.options;
+    return first;
+}
+
 void layout_decision_branches(const TextEncoder& encode, const ImageEncoder& image,
                               const Delimiters& delimiters, const DecisionInput& input,
                               std::size_t state_tokens, std::size_t state_images,

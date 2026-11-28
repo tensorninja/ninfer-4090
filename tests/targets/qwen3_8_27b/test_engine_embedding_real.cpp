@@ -41,6 +41,8 @@ constexpr std::uint32_t kChatTokens   = 16;
 // synthetic adapter the engine sits at cosine 0.994 to 0.998 from the reference
 // (tools/reference/qwen3_8_27b/embedding.py), and packings stay inside that.
 constexpr double kPackingBar = 0.99;
+// Kev's served-vs-reference bar for decisions, max |dp| of any option.
+constexpr float kDecisionBar = 0.03F;
 constexpr const char* kInstruction =
     "Given a customer support ticket, retrieve tickets about the same problem";
 
@@ -326,15 +328,168 @@ int verify_alone_vs_packed(ninfer::Engine& engine, ninfer::EmbeddingResult& batc
 }
 
 // At 1024 columns the long item packs into one pass beside the short ones.
-int verify_long_vs_packed(ninfer::EngineOptions options, const ninfer::EmbeddingResult& batch) {
-    options.prefill_chunk = 1024;
-    ninfer::Engine wider(options);
+int verify_long_vs_packed(ninfer::Engine& wider, const ninfer::EmbeddingResult& batch) {
     const ninfer::EmbeddingResult packed = embed(wider, tickets());
     const double worst                   = worst_cosine(packed, batch);
     std::cout << "long vs packed worst cosine " << worst << '\n';
     if (packed.long_item_chunks != 0 || worst < kPackingBar) {
         return fail("the long item packed into one pass moved beyond the bar");
     }
+    return 0;
+}
+
+struct MergeCase {
+    ninfer::EmbeddingInput input;
+    std::uint32_t dimensions = 0;
+};
+
+// Four requests under one instruction, of different sizes and widths.
+std::vector<MergeCase> merge_cases() {
+    const std::vector<ninfer::EmbeddingItem> items = ticket_items();
+    const auto pick = [&](std::initializer_list<std::size_t> indices) {
+        ninfer::EmbeddingInput input{.instruction = kInstruction};
+        for (const std::size_t index : indices) { input.items.push_back(items[index]); }
+        return input;
+    };
+    return {{pick({0, 1}), 0}, {pick({2, 3}), 256}, {pick({4, 5}), 0}, {pick({0}), 64}};
+}
+
+// Concurrent requests with one adapter and instruction merge into one lane. Each gets its own
+// items at its own width, within the packing bar of the same request alone, with its own usage; a
+// request under another instruction stays separate; a cancelled member leaves the others intact.
+int verify_merging(ninfer::Engine& engine) {
+    const std::vector<MergeCase> cases = merge_cases();
+    std::vector<ninfer::EmbeddingResult> alone;
+    for (const MergeCase& entry : cases) {
+        alone.push_back(embed(engine, entry.input, entry.dimensions));
+    }
+    const ninfer::EmbeddingResult other_alone = embed(engine, tickets(""));
+
+    const auto submit = [&](const ninfer::EmbeddingInput& input, std::uint32_t dimensions) {
+        return engine.submit_embedding(engine.prepare_embedding(input), embedder(dimensions));
+    };
+    const ninfer::RuntimeStats before = engine.runtime_stats();
+    std::vector<ninfer::EmbeddingHandle> handles;
+    for (const MergeCase& entry : cases) {
+        handles.push_back(submit(entry.input, entry.dimensions));
+    }
+    ninfer::EmbeddingHandle other = submit(tickets(""), 0);
+    double worst                  = 1.0;
+    for (std::size_t index = 0; index < cases.size(); ++index) {
+        const ninfer::EmbeddingResult merged = handles[index].wait();
+        const std::uint32_t width =
+            cases[index].dimensions != 0 ? cases[index].dimensions : alone[index].dimensions;
+        if (!well_formed(merged, cases[index].input.items.size(), width) ||
+            merged.summary.input_tokens() != alone[index].summary.input_tokens() ||
+            merged.summary.items != alone[index].summary.items) {
+            return fail("merged request " + std::to_string(index) +
+                        " lost its own items, width or usage");
+        }
+        worst = std::min(worst, worst_cosine(merged, alone[index]));
+    }
+    const ninfer::EmbeddingResult other_merged = other.wait();
+    const ninfer::RuntimeStats after           = engine.runtime_stats();
+    std::cout << "merged vs alone worst cosine " << worst << '\n';
+    if (worst < kPackingBar) { return fail("a merged request moved beyond the packing bar"); }
+    if (after.merged_requests - before.merged_requests != cases.size() - 1 ||
+        after.merge_batches - before.merge_batches != 1) {
+        return fail("the concurrent requests did not merge into one");
+    }
+    if (other_merged.embeddings != other_alone.embeddings) {
+        return fail("a request under another instruction was merged");
+    }
+
+    // Cancel a member, then the lane's own request, once the merged lane is computing. Each
+    // request spans a few passes, so the merged one has boundaries to cancel at.
+    std::vector<ninfer::EmbeddingInput> long_inputs(cases.size());
+    std::vector<ninfer::EmbeddingResult> long_alone;
+    for (std::size_t index = 0; index < long_inputs.size(); ++index) {
+        long_inputs[index].instruction = kInstruction;
+        for (std::uint32_t item = 0; item < 12; ++item) {
+            long_inputs[index].items.push_back(
+                text_item(ticket_text(12, static_cast<std::uint32_t>(100 * index + item))));
+        }
+        long_alone.push_back(embed(engine, long_inputs[index]));
+    }
+    for (const std::size_t victim : {std::size_t{2}, std::size_t{0}}) {
+        const auto processed = engine.runtime_stats().embedding_prefill_tokens;
+        const auto merged    = engine.runtime_stats().merged_requests;
+        handles.clear();
+        for (const ninfer::EmbeddingInput& input : long_inputs) {
+            handles.push_back(submit(input, 0));
+        }
+        try {
+            static_cast<void>(handles[victim].wait(ninfer::CancellationView(
+                [&] { return engine.runtime_stats().embedding_prefill_tokens > processed; })));
+            return fail("a cancelled merged request completed");
+        } catch (const ninfer::RequestError& error) {
+            if (error.kind() != ninfer::RequestErrorKind::Cancelled) {
+                return fail(std::string("a cancelled merged request failed with: ") + error.what());
+            }
+        }
+        for (std::size_t index = 0; index < long_inputs.size(); ++index) {
+            if (index == victim) { continue; }
+            if (worst_cosine(handles[index].wait(), long_alone[index]) < kPackingBar) {
+                return fail("a merged request moved after another member was cancelled");
+            }
+        }
+        if (engine.runtime_stats().merged_requests - merged != long_inputs.size() - 1) {
+            return fail("the cancellation case did not merge");
+        }
+    }
+    return 0;
+}
+
+// Decisions on one state merge; each keeps its own questions within kev's bar of running alone.
+int verify_decision_merging(ninfer::Engine& engine) {
+    ninfer::DecisionInput first  = ticket_decision();
+    ninfer::DecisionInput second = ticket_decision();
+    second.questions = {{.instructions = {{.text = "Did the customer ask for a refund?"}},
+                         .options      = {"no", "yes"}}};
+    const ninfer::DecisionOptions options{.adapter = kDeciderName, .allow_prefix_reuse = false};
+    const ninfer::DecisionResult first_alone =
+        engine.decide(engine.prepare_decision(first), options);
+    const ninfer::DecisionResult second_alone =
+        engine.decide(engine.prepare_decision(second), options);
+    const ninfer::RuntimeStats before = engine.runtime_stats();
+    ninfer::DecisionHandle a = engine.submit_decision(engine.prepare_decision(first), options);
+    ninfer::DecisionHandle b = engine.submit_decision(engine.prepare_decision(second), options);
+    const ninfer::DecisionResult first_merged  = a.wait();
+    const ninfer::DecisionResult second_merged = b.wait();
+    if (engine.runtime_stats().merged_requests - before.merged_requests != 1) {
+        return fail("two decisions on one state did not merge");
+    }
+    float worst = 0.0F;
+    for (const auto& [merged, single] :
+         {std::pair{&first_merged, &first_alone}, std::pair{&second_merged, &second_alone}}) {
+        if (merged->probabilities.size() != single->probabilities.size() ||
+            merged->summary.input_tokens() != single->summary.input_tokens()) {
+            return fail("a merged decision lost its own questions or usage");
+        }
+        for (std::size_t question = 0; question < single->probabilities.size(); ++question) {
+            for (std::size_t option = 0; option < single->probabilities[question].size();
+                 ++option) {
+                worst = std::max(worst, std::fabs(merged->probabilities[question][option] -
+                                                  single->probabilities[question][option]));
+            }
+        }
+    }
+    std::cout << "merged vs alone decision max |dp| " << worst << '\n';
+    if (worst > kDecisionBar) { return fail("a merged decision moved beyond kev's bar"); }
+    return 0;
+}
+
+// A second engine: 1024-column passes and admission merging with a window wide enough that
+// concurrent submissions always meet.
+int verify_wider_engine(ninfer::EngineOptions options, const ninfer::EmbeddingResult& batch,
+                        bool with_decider) {
+    options.prefill_chunk      = 1024;
+    options.merging.max_tokens = 16384;
+    options.merging.window_us  = 200000;
+    ninfer::Engine wider(options);
+    if (const int result = verify_long_vs_packed(wider, batch); result != 0) { return result; }
+    if (const int result = verify_merging(wider); result != 0) { return result; }
+    if (with_decider) { return verify_decision_merging(wider); }
     return 0;
 }
 
@@ -519,6 +674,8 @@ int exercise(const char* artifact, const char* embedding_path, const char* decis
     options.lora.slots        = 2;
     options.vision_mode       = ninfer::VisionMode::On;
     options.vision_max_tokens = 512;
+    // Packing comparisons below are bitwise; merging is exercised by verify_wider_engine.
+    options.merging.max_tokens = 0;
 
     ninfer::EmbeddingResult batch;
     {
@@ -545,7 +702,7 @@ int exercise(const char* artifact, const char* embedding_path, const char* decis
             }
         }
     }
-    return verify_long_vs_packed(options, batch);
+    return verify_wider_engine(options, batch, decision_path != nullptr);
 }
 
 } // namespace

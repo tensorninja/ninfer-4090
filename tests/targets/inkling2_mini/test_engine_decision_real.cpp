@@ -687,6 +687,9 @@ ninfer::EngineOptions engine_options(const char* weights, const PoolDirectory* p
     options.kv_cache                 = ninfer::KvCacheStorage::BFloat16;
     options.prefill_chunk            = kPrefillChunk;
     options.max_concurrency          = kConcurrency;
+    // Concurrent identical decisions below compare bitwise with each alone; merging would
+    // pack them together (the Qwen embedding test covers it).
+    options.merging.max_tokens                 = 0;
     options.vision_mode              = ninfer::VisionMode::On;
     options.vision_max_tokens        = 512;
     options.use_cuda_graph           = true;

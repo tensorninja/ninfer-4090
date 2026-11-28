@@ -206,6 +206,15 @@ struct SlotAutoSaveEvent {
     std::string error; // empty on success
 };
 
+struct RequestMergeOptions {
+    // Upper bound on the branch tokens of one merged request (its items or questions, excluding
+    // the shared state). Zero disables merging.
+    std::uint32_t max_tokens = 16384;
+    // How long a mergeable request at the head of the queue waits, counted from its submission,
+    // for others to join it while a lane is free. Zero admits it at once with whatever is queued.
+    std::uint32_t window_us = 2000;
+};
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     int device                         = 0;
@@ -222,6 +231,11 @@ struct EngineOptions {
     // the thread evenly. Raising it speeds up already-generating requests at the cost of the
     // latency of the request being prefilled.
     double prefill_decode_balance      = 0.0;
+    // Admission merging. A queued embedding joins an earlier queued embedding with the same adapter
+    // and instruction, and a queued decision joins an earlier one with the same adapter, state and
+    // prompt-cache fields, so their items or questions share one state prefill and packed passes.
+    // Requests with question or item images are not merged.
+    RequestMergeOptions merging;
     // Retained host-side turn checkpoints per lane (0 disables the ring). Each entry snapshots
     // the linear-attention state at a past turn boundary so a prompt that diverges mid-history
     // re-prefills from the nearest checkpoint instead of from zero. Host memory cost per entry
@@ -1218,6 +1232,10 @@ struct RuntimeStats {
     std::uint64_t lora_stages                        = 0;
     double lora_stage_seconds                        = 0.0;
     std::uint64_t lora_slot_waits                    = 0;
+    // Admission merging: requests that joined an earlier queued request, and the requests that
+    // took at least one in.
+    std::uint64_t merged_requests                    = 0;
+    std::uint64_t merge_batches                      = 0;
     std::uint32_t running_requests                   = 0;
     std::uint32_t prefilling_requests                = 0;
     std::uint32_t decode_ready_requests              = 0;

@@ -898,6 +898,9 @@ int exercise(const char* artifact, const char* decision_path) {
     options.kv_cache                 = ninfer::KvCacheStorage::BFloat16;
     options.prefill_chunk            = kPrefillChunk;
     options.max_concurrency          = kConcurrency;
+    // Concurrent identical decisions below compare bitwise with each alone; merging would
+    // pack them together (the Qwen embedding test covers it).
+    options.merging.max_tokens       = 0;
     options.lora.directory           = pool.path();
     options.lora.slots               = 1;
     options.vision_mode              = ninfer::VisionMode::On;

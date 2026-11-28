@@ -523,6 +523,9 @@ int exercise(const char* artifact, const char* embedding_path, const char* decis
     options.lora.slots        = 2;
     options.vision_mode       = ninfer::VisionMode::On;
     options.vision_max_tokens = 512;
+    // Packing comparisons below are bitwise; the Qwen embedding test exercises merging, which
+    // the executor runs the same way for every family.
+    options.merging.max_tokens = 0;
 
     ninfer::EmbeddingResult batch;
     {

@@ -124,6 +124,11 @@ user_state_parts(std::span<const DecisionItem> state);
 // Whether any branch of a laid-out decision shows a question image.
 [[nodiscard]] bool has_branch_images(const DecisionLayout& layout) noexcept;
 
+// Appends the branches of `from`, laid out after the same state as `into`, to `into` and returns
+// the index of the first appended branch. Neither layout may show a branch image: an image names
+// its prompt's own branch media. The summary keeps `into`'s state and media facts.
+std::uint32_t append_branches(DecisionLayout& into, const DecisionLayout& from);
+
 // One question image as the family renders it: `tokens` in the branch, of which
 // [first, first + count) take the Vision rows of the family's distinct question image `item`.
 struct BranchImage {

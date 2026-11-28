@@ -424,9 +424,9 @@ CPU preparation 产生 owning、immutable prompt representation。Prepared reque
 Queue timeout 从请求首次取得 request lifetime capacity 时开始，因而包含 media acquisition、prompt
 preparation 和 Engine admission waiting。
 
-该顺序是公平基线，不是绝对的 head-of-line barrier。只有 §5.3–§5.6 定义的 protected-head backfill 可以
-让 later request 先 admission；CPU preparation completion、prefix reuse 或请求内容本身不产生其他隐式
-priority。
+该顺序是公平基线，不是绝对的 head-of-line barrier。只有 §5.3–§5.6 定义的 protected-head backfill 与
+§5.8 的 admission merging 可以让 later request 先执行；CPU preparation completion、prefix reuse 或请求内容
+本身不产生其他隐式 priority。
 
 ### 5.2 Authoritative admission feasibility
 
@@ -683,6 +683,49 @@ timeout 或 Engine shutdown/failure 中最先发生的事件。
 在 sustained ingress 下，有限 queue 填满后立即拒绝后续请求。Later arrival 可以在 open protection epoch
 内通过同一 persistent-safe/temporal qualification backfill，但不能改变 protected identity、增加 temporal
 credit、成为当前 frontier donor，或增加任何 admitted request 的 workload/resource commitment。
+
+### 5.8 Admission merging（FIFO 修订）
+
+Embedding 与 decision 是 prefill-only request：一个 state 后接若干 branch（item 或 question），branch 按
+§4.5 打包进 packed passes。互相独立的并发小请求若各占一个 lane，每个都要单独付一次 state prefill
+和至少一次完整权重读取。Admission merging 让共享同一 state 的排队请求作为一个 request 执行：
+
+- **Merge key。** 同一 readout（embedding 或 decision）、同一 adapter、同一 `allow_prefix_reuse`，以及
+  family 的 exact-state alias（`decision_state_alias`，覆盖 state tokens、图片内容、preprocessing 与
+  MRoPE 位置）。Decision 还要求 prompt-cache 字段（`cache_key`、`cache_mode`、breakpoints）完全相同，
+  使所有成员命名同一组 cache boundaries。Embedding 的 state 就是 instruction，因此同一 adapter 与
+  instruction（包括都用 adapter 的 `default_instruction`）的请求可以合并；embedding 的不同
+  `dimensions` 可以合并，执行按最宽者计算，每个成员在 host 上截取自己的宽度再归一化。
+- **不合并。** 带 question image 或 image item 的请求（其 rows 引用自身的 branch media，且 image item
+  本来就各自成行），以及单独就超过 token cap 的请求。
+- **选择。** 每个 admission turn，若 FIFO head 有 merge key，Scheduler 按队列顺序挑选同 key 的
+  later requests，直到 branch tokens 之和达到 `EngineOptions::merging.max_tokens` 或 branch 数达到
+  `kMaximumEmbeddingItems`；第一个放不下的请求终止挑选，同 key 请求之间保持相对顺序。选择是
+  provisional：成员仍留在队列中，head 的 prompt 追加成员 branches 的副本并重新规划；只有选择集合变化时
+  才重新规划。Head 的 entitlement 由合并后的 plan 给出（state 加最长 branch 或一个 pass 宽度），
+  所以 lane/KV accounting 不变。Backfill 扫描跳过 head 的 provisional 成员。
+- **提交。** Head admission 的同一 boundary transaction 中，仍在队列中的成员离开队列成为 merged
+  members：不占 lane，但保留各自的 ingress place 直到 head 的 lane 完成。期间已离开队列的成员
+  （cancelled、expired）其 rows 照常计算后丢弃。
+- **Collection window。** `merging.window_us` 非零时，有 merge key 的 head 在存在 free lane 且 batch
+  未满时最多等到“自身提交时间 + window”再 admission，使几乎同时到达的请求能够汇合。等待期间 decode
+  rounds 与已 admitted 的 prefill 照常推进；空闲 worker 在 window 结束时被唤醒。Window 从提交时间计，
+  已排队超过 window 的 head 不再额外等待。
+- **结果与 usage。** Program 的 outcome 按 branch 顺序排列，head 取前段，每个成员取自己的
+  `[first_branch, first_branch + branches)`。每个成员的 summary（usage）、宽度、prepare/queue/total
+  timings 都是它自己的；execution、pass 数与 state reuse 是共享的。Decision 成员的
+  `cache_write_tokens` 为 0，state 的 retention 与 publication 只由 head 进行，与单独执行相同。
+- **Cancellation。** 部分成员被 cancel 时，lane 继续执行：被 cancel 的成员（包括 head 本身）在下一个
+  boundary 以 cancelled 结束，结果丢弃；只有全部成员都被 cancel 时 lane 才按 §7.5 中止。Lane 失败时
+  所有成员以同一错误结束。
+- **数值。** 合并改变的是 branch 打包，而不是语义：每个 branch 仍只看到 state 与自身。合并结果与单独
+  执行在 packed-vs-alone tolerance 内一致（embedding cosine ≥ 0.99，decision max |dp| ≤ 0.03，见
+  `tests/targets/qwen3_8_27b/test_engine_embedding_real.cpp`），不保证 bitwise。需要 bitwise 对比的
+  测试把 `merging.max_tokens` 设为 0。
+
+这是对 §5.1 公平基线的明确修订：除 protected-head backfill 外，merging 是另一条让 later request 先于
+其队列位置执行的路径。它只把与 head 同 key 的请求拉到 head 的位置；不同 key 的请求之间的顺序不变，
+最多因 collection window 被延迟 `window_us`。
 
 ---
 

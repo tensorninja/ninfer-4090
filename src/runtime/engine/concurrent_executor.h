@@ -141,6 +141,8 @@ public:
           admission_capacity_(instance.program->admission_capacity()),
           adapter_names_(adapter_names(adapters)),
           prefill_decode_balance_(options.prefill_decode_balance),
+          merge_max_tokens_(options.merging.max_tokens),
+          merge_window_(std::chrono::microseconds(options.merging.window_us)),
           continuation_cache_(make_continuation_cache(options.continuation_cache)),
           l1_policy_active_(options.continuation_cache.tiers != ContinuationCacheTiers::Off),
           l1_byte_budget_(
@@ -351,6 +353,7 @@ public:
                     boundaries.push_back(std::move(entry));
                 }
             }
+            std::optional<std::string> merge = merge_key(prompt, options);
             request =
                 std::make_shared<Request>(request_id,
                                           DecisionWork{.summary       = prompt.summary,
@@ -358,7 +361,8 @@ public:
                                                        .options       = options,
                                                        .adapter       = std::move(adapter_name),
                                                        .state_alias   = std::move(state_alias),
-                                                       .publish_state = publish_state},
+                                                       .publish_state = publish_state,
+                                                       .merge_key     = std::move(merge)},
                                           pending_deadline, submitted, std::move(host_input),
                                           std::move(state_continuation), std::move(boundaries));
             acquire_stable_flights(request, false);
@@ -383,11 +387,14 @@ public:
         const std::uint64_t request_id    = claim_outstanding();
         std::shared_ptr<Request> request;
         try {
+            std::optional<std::string> merge = merge_key(prompt, options);
             DecisionWork work{.summary   = prompt.summary,
                               .prompt    = std::move(prompt),
                               .options   = options,
                               .adapter   = std::move(adapter_name),
-                              .embedding = EmbeddingWork{.summary = summary}};
+                              .merge_key = std::move(merge),
+                              .embedding = EmbeddingWork{
+                                  .summary = summary, .dimensions = options.embedding_dimensions}};
             request = std::make_shared<Request>(
                 request_id, std::move(work), pending_deadline, submitted, std::move(host_input),
                 CachedContinuation{}, std::vector<StableBoundary>{});
@@ -1781,7 +1788,16 @@ private:
     // An embedding's accounting and result, which replace the decision's.
     struct EmbeddingWork {
         EmbeddingSummary summary;
+        // The width this request asked for; a merged request computes the widest of its members.
+        std::uint32_t dimensions = 0;
         EmbeddingResult result;
+    };
+
+    struct MergeBase {
+        std::size_t branch_tokens = 0;
+        std::size_t branches      = 0;
+        DecisionSummary summary;
+        std::uint32_t embedding_dimensions = 0;
     };
 
     // What a request on the decision route carries through the queue instead of a prompt, an
@@ -1796,9 +1812,23 @@ private:
         // retained state is published under it at completion when submission found it unused.
         std::string state_alias;
         bool publish_state = false;
+        // Requests with equal keys share their state and may merge at admission (merge_key()).
+        std::optional<std::string> merge_key;
+        // This request's own prompt extent while provisional members' branches follow it.
+        std::optional<MergeBase> merge_base;
         DecisionResult result;
         // Set for an embedding.
         std::optional<EmbeddingWork> embedding;
+    };
+
+    struct Request;
+
+    // A request merged into another, and its branches [first_branch, first_branch + branches) of
+    // the merged prompt.
+    struct MergedMember {
+        std::shared_ptr<Request> request;
+        std::uint32_t first_branch = 0;
+        std::uint32_t branches     = 0;
     };
 
     struct Request {
@@ -1935,6 +1965,12 @@ private:
         ContinuationDiagnostics continuation;
         // Set for a System One decision, whose prompt/output/budget fields stay empty.
         std::optional<DecisionWork> decision;
+        // Requests merged into this one at admission. Their branches follow this request's own in
+        // the merged prompt; they hold no lane and complete when this request's lane does.
+        std::vector<MergedMember> merged;
+        // While queued at the head: the still-queued requests whose branches the prompt carries,
+        // committed to `merged` at admission.
+        std::vector<MergedMember> merge_candidates;
         // Set the first time admission found every LoRA bank slot pinned by another adapter.
         bool adapter_slot_waited = false;
 
@@ -2164,7 +2200,14 @@ private:
         });
     }
 
+    // Fails the request and every request merged into it.
     void complete_error(const std::shared_ptr<Request>& request, std::exception_ptr error) {
+        finish_error(request, error);
+        for (const MergedMember& member : request->merged) { finish_error(member.request, error); }
+    }
+
+    void finish_error(const std::shared_ptr<Request>& request, std::exception_ptr error) {
+        request->merge_candidates.clear();
         release_stable_builders(request);
         release_planning_state(request);
         request->prompt = {};
@@ -2330,13 +2373,16 @@ private:
             request.continuation_l3_restore_microseconds;
     }
 
+    [[nodiscard]] static std::exception_ptr route_cancelled_error(const Request& request) {
+        return std::make_exception_ptr(RequestError(
+            RequestErrorKind::Cancelled, request.decision->embedding
+                                             ? "embedding was cancelled before it completed"
+                                             : "decision was cancelled before it completed"));
+    }
+
     void complete_cancelled(const std::shared_ptr<Request>& request) {
         if (request->decision) {
-            complete_error(request, std::make_exception_ptr(RequestError(
-                                        RequestErrorKind::Cancelled,
-                                        request->decision->embedding
-                                            ? "embedding was cancelled before it completed"
-                                            : "decision was cancelled before it completed")));
+            complete_error(request, route_cancelled_error(*request));
             return;
         }
         (void)request->output.preview_terminal(FinishReason::Cancelled);
@@ -2669,11 +2715,37 @@ private:
     [[nodiscard]] std::array<bool, kMaximumConcurrency> snapshot_cancellations() const noexcept {
         std::array<bool, kMaximumConcurrency> cancelled{};
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (slots_[lane] != nullptr) {
-                cancelled[lane] = slots_[lane]->cancelled.load(std::memory_order_acquire);
-            }
+            if (slots_[lane] != nullptr) { cancelled[lane] = lane_cancelled(*slots_[lane]); }
         }
         return cancelled;
+    }
+
+    // A lane is cancelled once its request and every request merged into it are.
+    [[nodiscard]] static bool lane_cancelled(const Request& request) noexcept {
+        return request.cancelled.load(std::memory_order_acquire) &&
+               std::ranges::all_of(request.merged, [](const MergedMember& member) {
+                   return member.request->cancelled.load(std::memory_order_acquire);
+               });
+    }
+
+    // Completes the cancelled requests of a merged lane that keeps running for the others: their
+    // results are discarded when the lane finishes. A lane whose requests are all cancelled is
+    // left to the lane cancellation paths.
+    void settle_merged_cancellations(const std::shared_ptr<Request>& request) {
+        if (request->merged.empty() || lane_cancelled(*request)) { return; }
+        const auto settle = [&](const std::shared_ptr<Request>& member) {
+            if (member->cancelled.load(std::memory_order_acquire)) {
+                finish_error(member, route_cancelled_error(*member));
+            }
+        };
+        settle(request);
+        for (const MergedMember& member : request->merged) { settle(member.request); }
+    }
+
+    void settle_merged_lanes() {
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (slots_[lane] != nullptr) { settle_merged_cancellations(slots_[lane]); }
+        }
     }
 
     void
@@ -2821,6 +2893,72 @@ private:
         return active;
     }
 
+    // What every request of a finished decision-route lane shares.
+    struct RouteCompletion {
+        Clock::time_point admitted;
+        Clock::time_point completed;
+        std::uint32_t lane              = 0;
+        ContinuationSource state_source = ContinuationSource::None;
+    };
+
+    // Fills one request's result from its branches [first, first + count) of the lane's outcome.
+    // A request that already completed, cancelled while merged, is skipped.
+    void fill_route_result(Request& request, DecisionOutcome& outcome, std::uint32_t first,
+                           std::uint32_t count, const RouteCompletion& completion)
+        requires kDecisions
+    {
+        {
+            std::lock_guard lock(request.mutex);
+            if (request.done) { return; }
+        }
+        DecisionWork& work = *request.decision;
+        const DecisionTimings timings{
+            .prepare_seconds = request.prepare_seconds,
+            .queue_seconds =
+                std::chrono::duration<double>(completion.admitted - request.submitted).count(),
+            .restore_seconds = static_cast<double>(request.continuation.restore_microseconds) / 1e6,
+            .state_seconds   = outcome.state_seconds,
+            .vision_seconds  = outcome.vision_seconds,
+            .branch_seconds  = outcome.branch_seconds,
+            .execution_seconds =
+                std::chrono::duration<double>(completion.completed - completion.admitted).count(),
+            .total_seconds =
+                request.prepare_seconds +
+                std::chrono::duration<double>(completion.completed - request.submitted).count(),
+        };
+        const auto rows = [&](std::vector<std::vector<float>>& all) {
+            if (static_cast<std::size_t>(first) + count > all.size()) {
+                throw std::logic_error("decision outcome lacks a merged request's rows");
+            }
+            const auto begin = all.begin() + first;
+            return std::vector<std::vector<float>>(std::make_move_iterator(begin),
+                                                   std::make_move_iterator(begin + count));
+        };
+        if (work.embedding) {
+            // wait_for_route normalizes the head rows on the consumer's thread.
+            EmbeddingResult& result = work.embedding->result;
+            result.embeddings       = rows(outcome.embeddings);
+            result.dimensions       = work.embedding->dimensions;
+            result.summary          = work.embedding->summary;
+            result.item_passes      = outcome.branch_passes;
+            result.long_item_chunks = outcome.long_branch_chunks;
+            result.timings          = timings;
+            result.adapter          = work.adapter;
+            result.slot             = static_cast<std::int32_t>(completion.lane);
+            return;
+        }
+        DecisionResult& result     = work.result;
+        result.probabilities       = rows(outcome.probabilities);
+        result.summary             = work.summary;
+        result.reused_state_tokens = outcome.reused_state_tokens;
+        result.state_source        = completion.state_source;
+        result.branch_passes       = outcome.branch_passes;
+        result.long_branch_chunks  = outcome.long_branch_chunks;
+        result.adapter             = work.adapter;
+        result.slot                = static_cast<std::int32_t>(completion.lane);
+        result.timings             = timings;
+    }
+
     // One decision unit ran. A decision ends in its own completion rather than a licensed token:
     // the lane hands back the probabilities and keeps the state [0, Ls) as a retained decision
     // state for the next decision of the same adapter.
@@ -2830,6 +2968,7 @@ private:
     {
         if (!request->lane) { throw std::logic_error("decision step has no request lane"); }
         if (step.host_input_consumed || step.complete) { request->host_input.reset(); }
+        settle_merged_cancellations(request);
         const std::uint32_t lane = *request->lane;
         cumulative_stats_.computed_prefill_tokens += step.processed_prompt_tokens;
         (request->decision->embedding ? cumulative_stats_.embedding_prefill_tokens
@@ -2854,33 +2993,30 @@ private:
 
         leave_prefill(lane);
         request->begin = step.summary;
-        DecisionOutcome outcome                   = instance_.program->take_decision_lane(lane);
-        const Clock::time_point completed         = Clock::now();
-        DecisionWork& work                        = *request->decision;
-        const Clock::time_point admitted          = request->admitted.value_or(request->submitted);
-        const DecisionTimings timings{
-            .prepare_seconds = request->prepare_seconds,
-            .queue_seconds   = std::chrono::duration<double>(admitted - request->submitted).count(),
-            .restore_seconds =
-                static_cast<double>(request->continuation.restore_microseconds) / 1e6,
-            .state_seconds     = outcome.state_seconds,
-            .vision_seconds    = outcome.vision_seconds,
-            .branch_seconds    = outcome.branch_seconds,
-            .execution_seconds = std::chrono::duration<double>(completed - admitted).count(),
-            .total_seconds     = request->prepare_seconds +
-                             std::chrono::duration<double>(completed - request->submitted).count(),
+        DecisionOutcome outcome           = instance_.program->take_decision_lane(lane);
+        const Clock::time_point completed = Clock::now();
+        DecisionWork& work                = *request->decision;
+        const RouteCompletion completion{
+            .admitted  = request->admitted.value_or(request->submitted),
+            .completed = completed,
+            .lane      = lane,
+            // Admission classified a resident state as L1 unless a restore had already named the
+            // tier it imported the state from.
+            .state_source = outcome.reused_state_tokens == 0 ? ContinuationSource::None
+                            : request->continuation.source != ContinuationSource::None
+                                ? request->continuation.source
+                                : ContinuationSource::L1,
         };
+        // Each merged request takes its own rows of the outcome; this request keeps the leading
+        // ones.
+        for (const MergedMember& member : request->merged) {
+            fill_route_result(*member.request, outcome, member.first_branch, member.branches,
+                              completion);
+            member.request->host_input.reset();
+            complete_decision(member.request);
+        }
+        fill_route_result(*request, outcome, 0, work.summary.questions, completion);
         if (work.embedding) {
-            // wait_for_route normalizes the head rows on the consumer's thread.
-            EmbeddingResult& result = work.embedding->result;
-            result.embeddings       = std::move(outcome.embeddings);
-            result.dimensions       = work.options.embedding_dimensions;
-            result.summary          = work.embedding->summary;
-            result.item_passes      = outcome.branch_passes;
-            result.long_item_chunks = outcome.long_branch_chunks;
-            result.timings          = timings;
-            result.adapter          = work.adapter;
-            result.slot             = static_cast<std::int32_t>(lane);
             lane_sessions_[lane].reset();
             retained_digest_cache_[lane].clear();
             retained_checkpoints_cache_[lane].clear();
@@ -2889,21 +3025,7 @@ private:
             complete_decision(request);
             return;
         }
-        DecisionResult& result     = work.result;
-        result.probabilities       = std::move(outcome.probabilities);
-        result.summary             = work.summary;
-        result.reused_state_tokens = outcome.reused_state_tokens;
-        // Admission classified a resident state as L1 unless a restore had already named the tier
-        // it imported the state from.
-        result.state_source = outcome.reused_state_tokens == 0 ? ContinuationSource::None
-                              : request->continuation.source != ContinuationSource::None
-                                  ? request->continuation.source
-                                  : ContinuationSource::L1;
-        result.branch_passes      = outcome.branch_passes;
-        result.long_branch_chunks = outcome.long_branch_chunks;
-        result.adapter            = work.adapter;
-        result.slot               = static_cast<std::int32_t>(lane);
-        result.timings            = timings;
+        DecisionResult& result = work.result;
         lane_sessions_[lane].reset();
         if (instance_.program->has_retained_lane(lane)) {
             retained_last_used_[lane]     = completed;
@@ -3002,6 +3124,7 @@ private:
     }
 
     void complete_decision(const std::shared_ptr<Request>& request) {
+        request->merge_candidates.clear();
         release_stable_builders(request);
         release_planning_state(request);
         {
@@ -3173,7 +3296,7 @@ private:
         const PrefillStepResult step  = instance_.program->advance_prefill_lane(lane);
         cumulative_stats_.prefill_seconds_total +=
             std::chrono::duration<double>(Clock::now() - unit_started).count();
-        const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);
+        const bool cancel_at_boundary = lane_cancelled(*request);
         resolve_prefill_step(request, step, cancel_at_boundary);
         publish_runtime_stats();
     }
@@ -3204,6 +3327,149 @@ private:
             }
         }
         return depths;
+    }
+
+    // The identity under which queued requests on the decision route merge: the readout, adapter
+    // and reuse option, a decision's prompt-cache fields (so every member names the same cache
+    // boundaries), and the family's alias of the exact state, which covers its tokens, images and
+    // positions. Nullopt when merging is off, for a request showing a question or item image (its
+    // rows name its own branch media), and for one that alone exceeds the token cap.
+    [[nodiscard]] std::optional<std::string> merge_key(const DecisionPrompt& prompt,
+                                                       const ResolvedDecisionOptions& options) const
+        requires kDecisions
+    {
+        if (merge_max_tokens_ == 0 || prompt.summary.branch_tokens > merge_max_tokens_ ||
+            runtime::decision::has_branch_images(prompt) || prompt.branch_media.has_media()) {
+            return std::nullopt;
+        }
+        std::optional<std::string> state =
+            instance_.program->decision_state_alias(prompt, prompt.state_tokens());
+        if (!state) { return std::nullopt; }
+        std::string key = options.readout == BranchReadout::Embedding ? "embedding/" : "decision/";
+        key += std::to_string(options.adapter);
+        key += options.allow_prefix_reuse ? "/reuse/" : "/fresh/";
+        if (options.readout == BranchReadout::Decision) {
+            key += std::to_string(static_cast<int>(prompt.cache_mode));
+            for (const std::uint32_t depth : prompt.cache_breakpoints) {
+                key += ',' + std::to_string(depth);
+            }
+            key += '/' + std::to_string(prompt.cache_key.size()) + ':' + prompt.cache_key + '/';
+        }
+        key += *state;
+        return key;
+    }
+
+    // Chooses the queued requests that share the head's merge key, in queue order, while the
+    // merged branches stay within the token cap and kMaximumEmbeddingItems, and appends copies of
+    // their branches to the head's prompt. The choice is provisional: the chosen requests stay
+    // queued until the head is admitted (commit_merge_members), and the head is re-planned only
+    // when the chosen set changes.
+    void absorb_merge_members(const std::shared_ptr<Request>& head)
+        requires kDecisions
+    {
+        if (!head->decision || !head->decision->merge_key) { return; }
+        DecisionWork& work  = *head->decision;
+        const MergeBase own = work.merge_base.value_or(
+            MergeBase{.branch_tokens        = work.prompt.branch_tokens.size(),
+                      .branches             = work.prompt.branches.size(),
+                      .summary              = work.prompt.summary,
+                      .embedding_dimensions = work.options.embedding_dimensions});
+        std::uint64_t tokens = own.summary.branch_tokens;
+        std::size_t branches = own.branches;
+        const auto now       = Clock::now();
+        std::vector<std::shared_ptr<Request>> chosen;
+        for (const std::shared_ptr<Request>& candidate : pending_snapshot()) {
+            if (candidate == head || !candidate->decision ||
+                candidate->decision->merge_key != work.merge_key ||
+                candidate->cancelled.load(std::memory_order_acquire) ||
+                now >= candidate->deadline) {
+                continue;
+            }
+            const DecisionPrompt& extra = candidate->decision->prompt;
+            if (tokens + extra.summary.branch_tokens > merge_max_tokens_ ||
+                branches + extra.branches.size() > kMaximumEmbeddingItems) {
+                break;
+            }
+            tokens += extra.summary.branch_tokens;
+            branches += extra.branches.size();
+            chosen.push_back(candidate);
+        }
+        if (std::ranges::equal(chosen, head->merge_candidates, {}, {}, &MergedMember::request)) {
+            return;
+        }
+        revert_merge(*head);
+        if (chosen.empty()) {
+            release_planning_state(head);
+            return;
+        }
+        work.merge_base = own;
+        for (const std::shared_ptr<Request>& candidate : chosen) {
+            const DecisionWork& extra = *candidate->decision;
+            const std::uint32_t first =
+                runtime::decision::append_branches(work.prompt, extra.prompt);
+            work.options.embedding_dimensions =
+                std::max(work.options.embedding_dimensions, extra.options.embedding_dimensions);
+            head->merge_candidates.push_back(
+                MergedMember{.request      = candidate,
+                             .first_branch = first,
+                             .branches = static_cast<std::uint32_t>(extra.prompt.branches.size())});
+        }
+        release_planning_state(head);
+    }
+
+    // Restores the head's own prompt and forgets its provisional merge.
+    static void revert_merge(Request& head) noexcept {
+        head.merge_candidates.clear();
+        DecisionWork& work = *head.decision;
+        if (!work.merge_base) { return; }
+        work.prompt.branch_tokens.resize(work.merge_base->branch_tokens);
+        work.prompt.branches.resize(work.merge_base->branches);
+        work.prompt.summary               = work.merge_base->summary;
+        work.options.embedding_dimensions = work.merge_base->embedding_dimensions;
+        work.merge_base.reset();
+    }
+
+    // At the head's admission: its provisional members that are still queued leave the queue and
+    // join it, holding their ingress places until its lane completes them. The rows of one that
+    // left the queue meanwhile (cancelled or expired) are computed and discarded.
+    void commit_merge_members(const std::shared_ptr<Request>& head, Clock::time_point admitted) {
+        for (MergedMember& member : head->merge_candidates) {
+            const std::shared_ptr<Request>& request = member.request;
+            if (!erase_pending(request)) { continue; }
+            clear_protection_if_head(request);
+            // The head builds or follows the cache boundaries every member names.
+            release_stable_builders(request);
+            release_planning_state(request);
+            request->decision->prompt = {};
+            request->admitted         = admitted;
+            cumulative_stats_.queue_seconds_total +=
+                std::chrono::duration<double>(admitted - request->submitted).count();
+            ++cumulative_stats_.admitted_requests;
+            ++cumulative_stats_.merged_requests;
+            head->merged.push_back(std::move(member));
+        }
+        head->merge_candidates.clear();
+        if (!head->merged.empty()) { ++cumulative_stats_.merge_batches; }
+    }
+
+    // Holds a mergeable head at the front of the queue until its window, counted from its
+    // submission, closes, so concurrent requests can join it. Only while a lane is free: a head
+    // without one waits anyway, and only while its batch has room left.
+    [[nodiscard]] bool hold_for_merging(const Request& head) {
+        if (merge_window_ == Clock::duration::zero() || !head.decision ||
+            !head.decision->merge_key ||
+            head.decision->prompt.summary.branch_tokens >= merge_max_tokens_) {
+            return false;
+        }
+        const Clock::time_point until = head.submitted + merge_window_;
+        if (Clock::now() >= until) { return false; }
+        bool lane_free = false;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            lane_free = lane_free || slots_[lane] == nullptr;
+        }
+        if (!lane_free) { return false; }
+        merge_hold_until_ = until;
+        return true;
     }
 
     void ensure_base_plan(const std::shared_ptr<Request>& request) {
@@ -3824,6 +4090,7 @@ private:
         request->lane_plans[lane].reset();
         if (!erase_pending(request)) { return AdmissionProgress::None; }
         release_planning_state(request);
+        commit_merge_members(request, Clock::now());
 
         const RequestPlanSummary summary = selected_plan.summary();
         if (backfill_class == BackfillClass::Temporal) {
@@ -3914,7 +4181,7 @@ private:
             if (!first.complete && !lane_is_prefilling(lane)) {
                 throw std::logic_error("partial prefill did not retain its execution owner");
             }
-            const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);
+            const bool cancel_at_boundary = lane_cancelled(*request);
             resolve_prefill_step(request, first, cancel_at_boundary);
             publish_runtime_stats();
         } catch (...) {
@@ -3947,6 +4214,7 @@ private:
 
     AdmissionProgress try_admit_one() {
         ++cumulative_stats_.worker_admission_calls;
+        merge_hold_until_.reset();
         bool control_progress = false;
         for (;;) {
             std::vector<std::shared_ptr<Request>> queued = pending_snapshot();
@@ -3978,6 +4246,20 @@ private:
                               "inference request expired while waiting for admission")));
                 control_progress = true;
                 continue;
+            }
+
+            if constexpr (kDecisions) {
+                try {
+                    absorb_merge_members(head);
+                } catch (...) {
+                    (void)remove_pending_error(head, std::current_exception());
+                    control_progress = true;
+                    continue;
+                }
+                if (hold_for_merging(*head)) {
+                    return control_progress ? AdmissionProgress::ControlProgress
+                                            : AdmissionProgress::None;
+                }
             }
 
             try {
@@ -4097,6 +4379,11 @@ private:
                 protection_frontier_distance(*protection_, active.span());
             for (std::size_t i = 1; i < queued.size(); ++i) {
                 const std::shared_ptr<Request>& candidate = queued[i];
+                // The head's provisional members are admitted with it.
+                if (std::ranges::find(head->merge_candidates, candidate, &MergedMember::request) !=
+                    head->merge_candidates.end()) {
+                    continue;
+                }
                 if (candidate->cancelled.load(std::memory_order_acquire)) {
                     if (erase_pending(candidate)) {
                         complete_cancelled(candidate);
@@ -4406,7 +4693,8 @@ private:
                 std::unique_lock execution_lock(execution_mutex_);
                 const auto upkeep_started = Clock::now();
                 if (enforce_l1_retention()) { publish_runtime_stats(); }
-                const bool have_pending          = expire_pending_requests();
+                const bool have_pending = expire_pending_requests();
+                settle_merged_lanes();
                 const auto cancelled_at_boundary = snapshot_cancellations();
                 cancel_active_requests(cancelled_at_boundary);
                 const RoundMembership membership = build_round_membership();
@@ -4490,7 +4778,9 @@ private:
                 }
                 execution_lock.unlock();
                 std::unique_lock queue_lock(queue_mutex_);
-                queue_cv_.wait_for(queue_lock, std::chrono::milliseconds(10));
+                Clock::time_point wake = Clock::now() + std::chrono::milliseconds(10);
+                if (merge_hold_until_) { wake = std::min(wake, *merge_hold_until_); }
+                queue_cv_.wait_until(queue_lock, wake);
             } catch (const RoundFault&) { fail_round(std::current_exception()); } catch (...) {
                 fail_all(std::current_exception());
                 return;
@@ -4567,6 +4857,12 @@ private:
     // Thread-time balance between decode rounds and prefill chunks while a prefill is in flight.
     // 1.0 splits the execution thread evenly between the two.
     const double prefill_decode_balance_ = 0.0;
+    // Admission merging (EngineOptions::merging): zero tokens disables it.
+    const std::uint32_t merge_max_tokens_ = 0;
+    const Clock::duration merge_window_;
+    // Set while try_admit_one holds a mergeable head for its window, so an idle worker wakes when
+    // the window closes rather than at its polling interval.
+    std::optional<Clock::time_point> merge_hold_until_;
     double prefill_step_seconds_        = 0.0;
     double decode_seconds_since_prefill_ = 0.0;
     std::deque<Publication> publications_;
