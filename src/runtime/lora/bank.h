@@ -23,11 +23,14 @@
 // That is exact rather than approximate - a zero factor contributes nothing - and it is the
 // padding contract `ninfer/ops/lora.h` already states.
 //
-// An adapter is of one of two kinds. A generative adapter carries only factors. A decision adapter
-// additionally carries the pointer head - the four `decision/head/*` BF16 objects - and the
-// `decision/metadata` JSON resource, all five together. When the pool holds any decision adapter
-// every slab gains the head region after its sites; a generative occupant stages zeros there,
-// which no decision ever reads because decisions select only decision adapters.
+// An adapter is of one of three kinds. A generative adapter carries only factors. A decision
+// adapter additionally carries the pointer head - the four `decision/head/*` BF16 objects - and the
+// `decision/metadata` JSON resource, all five together. An embedding adapter instead carries the
+// embedding head - `embedding/head/weight` [D, hidden] and `embedding/head/bias` [D], both BF16 -
+// and the `embedding/metadata` resource. When the pool holds any decision adapter every slab gains
+// the pointer-head region after its sites, and when it holds any embedding adapter every slab
+// gains an embedding-head region of the pool's largest D. Any other occupant stages zeros there,
+// which nothing reads because decisions and embeddings select only adapters of their own kind.
 
 #include "artifact/reader.h"
 #include "core/arena.h"
@@ -81,11 +84,21 @@ struct DecisionHeadSpec {
     decision::DelimiterNames delimiters{};
 };
 
+// The embedding head geometry and the pooling token an embedding adapter's metadata must declare.
+// An adapter's D lies in [1, max_dim].
+struct EmbeddingHeadSpec {
+    std::int32_t hidden  = 0;
+    std::int32_t max_dim = 0;
+    std::string_view pooling_token;
+};
+
 struct PoolSpec {
     std::string model_id;
     SiteTable sites;
     // Absent for a package that serves no decisions: decision objects are then unregistered.
     std::optional<DecisionHeadSpec> decision;
+    // Absent for a package that serves no embeddings: embedding objects are then unregistered.
+    std::optional<EmbeddingHeadSpec> embedding;
 };
 
 // Which inventory groups one artifact carries, or the union over the pool.
@@ -116,6 +129,14 @@ struct DecisionHeadPlan {
     std::uint64_t key_bias     = 0;
 };
 
+// Byte offsets of the embedding head inside one slab: BF16 [dim, hidden] weights and [dim] biases,
+// where `dim` is the pool's largest embedding D. An adapter of smaller D fills the leading rows.
+struct EmbeddingHeadPlan {
+    std::int32_t dim     = 0;
+    std::uint64_t weight = 0;
+    std::uint64_t bias   = 0;
+};
+
 // The frozen bank geometry. Built once, before the first slot is staged.
 struct BankProfile {
     std::int32_t rank        = 0;
@@ -125,11 +146,25 @@ struct BankProfile {
     std::vector<SitePlan> sites;
     // Present when the pool holds a decision adapter.
     std::optional<DecisionHeadPlan> decision_head;
+    // Present when the pool holds an embedding adapter.
+    std::optional<EmbeddingHeadPlan> embedding_head;
 };
 
 // Host metadata of a decision adapter, read from its `decision/metadata` resource.
 struct DecisionAdapterMetadata {
     float temperature = 1.0F;
+    std::string description;
+    std::string release_date;
+};
+
+// Host metadata of an embedding adapter, read from its `embedding/metadata` resource.
+struct EmbeddingAdapterMetadata {
+    std::int32_t dim = 0;
+    // Ascending; the last is `dim`.
+    std::vector<std::uint32_t> matryoshka_dims;
+    std::string default_instruction;
+    // The longest item, in tokens of its branch, the adapter was trained for.
+    std::uint32_t max_item_tokens = 0;
     std::string description;
     std::string release_date;
 };
@@ -147,13 +182,16 @@ struct PoolEntry {
     Inventory inventory;
     LoraAdapterKind kind = LoraAdapterKind::Generative;
     DecisionAdapterMetadata decision;
+    EmbeddingAdapterMetadata embedding;
 };
 
 struct Discovery {
     std::uint32_t slots = 0;
 
     [[nodiscard]] StartupSlots startup_slots() const noexcept {
-        return {slots, static_cast<std::uint32_t>(profile.rank), profile.decision_head.has_value()};
+        return {slots, static_cast<std::uint32_t>(profile.rank), profile.decision_head.has_value(),
+                profile.embedding_head ? static_cast<std::uint32_t>(profile.embedding_head->dim)
+                                       : 0U};
     }
     PoolSpec spec;
     std::vector<PoolEntry> pool;
@@ -164,8 +202,9 @@ struct Discovery {
 // Scans `options.directory` for regular `*.ninfer` files, orders the pool by file name, names
 // each adapter by its file name without `.ninfer` and then `.lora`, and builds the union profile.
 // Rejects a foreign identity, an unregistered rank, a rank above `options.rank_ceiling`, an
-// artifact carrying no registered site, an object outside the site table, and a malformed factor
-// or decision head; any rejected file fails the whole discovery.
+// artifact carrying no registered site, an object outside the site table, a malformed factor,
+// decision head or embedding head, and an artifact carrying both heads; any rejected file fails
+// the whole discovery.
 [[nodiscard]] Discovery discover_pool(const LoraOptions& options, PoolSpec spec,
                                       const artifact::FingerprintCacheOptions& fingerprint_cache);
 
@@ -222,10 +261,14 @@ private:
     std::optional<PinnedHostBuffer> staging_;
     std::vector<SiteWeights> sites_;
     DecisionHeadWeights decision_head_;
+    EmbeddingHeadWeights embedding_head_;
     std::optional<std::size_t> prepared_index_;
     std::chrono::steady_clock::time_point prepare_started_{};
     std::uint64_t stage_count_ = 0;
     double stage_seconds_      = 0.0;
 };
+
+// The public description of every pool adapter, in pool order.
+[[nodiscard]] std::vector<LoraAdapterInfo> adapter_infos(const Bank& bank);
 
 } // namespace ninfer::runtime::lora

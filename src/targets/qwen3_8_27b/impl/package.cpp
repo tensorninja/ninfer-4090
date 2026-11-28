@@ -112,17 +112,7 @@ LoraAttachment Package::attach_lora(LoadedModel& model, runtime::lora::Discovery
     data.runtime.lora = detail::bind_lora_view(bank);
 
     LoraAttachment attachment;
-    attachment.adapters.reserve(bank.pool().size());
-    for (const runtime::lora::PoolEntry& entry : bank.pool()) {
-        LoraAdapterInfo info{.name = entry.name, .kind = entry.kind, .rank = entry.rank};
-        if (entry.kind == LoraAdapterKind::Decision) {
-            info.temperature  = entry.decision.temperature;
-            info.pointer_dim  = static_cast<std::uint32_t>(detail::DecisionConfig::pointer_dim);
-            info.description  = entry.decision.description;
-            info.release_date = entry.decision.release_date;
-        }
-        attachment.adapters.push_back(std::move(info));
-    }
+    attachment.adapters     = runtime::lora::adapter_infos(bank);
     attachment.rank         = bank.profile().rank;
     attachment.slots        = bank.slots();
     attachment.device_bytes = bank.device_bytes();

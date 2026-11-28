@@ -72,6 +72,33 @@ struct DecisionHeadWeights {
     [[nodiscard]] DecisionHeadPlanes slot(std::int32_t slot, std::uint32_t slots) const;
 };
 
+// The embedding head planes of one slot at its occupant's D: BF16 [hidden, dim] weight (dim rows of
+// hidden) and [dim] bias.
+struct EmbeddingHeadPlanes {
+    Tensor weight;
+    Tensor bias;
+};
+
+// The embedding head of every resident slot at the pool's largest D: BF16 [hidden, max_dim]
+// weights and [max_dim] biases, slot 0's, with slot s `slot_stride` bytes further. Absent unless
+// the pool holds an embedding adapter. An adapter of smaller D fills the leading rows.
+struct EmbeddingHeadWeights {
+    Tensor weight;
+    Tensor bias;
+    std::size_t slot_stride = 0;
+
+    [[nodiscard]] bool present() const noexcept { return weight.data != nullptr; }
+
+    [[nodiscard]] std::int32_t max_dim() const noexcept {
+        return present() ? static_cast<std::int32_t>(weight.ne[1]) : 0;
+    }
+
+    // Throws std::logic_error when the head is absent, `slot` is outside `slots` or `dim` is
+    // outside [1, max_dim()].
+    [[nodiscard]] EmbeddingHeadPlanes slot(std::int32_t slot, std::uint32_t slots,
+                                           std::int32_t dim) const;
+};
+
 // A startup-fixed bank of resident slots drawn from an unbounded adapter pool. The rank, the
 // site geometry and the per-site slot stride are frozen here and enter the captured graph as
 // constants; which slot a row selects is a device-resident value the graph re-reads on every
@@ -96,11 +123,14 @@ struct BankView {
     // temperature its pointer logits are divided by (1 for a generative adapter).
     std::vector<LoraAdapterKind> kinds;
     std::vector<float> decision_temperatures;
+    // For an embedding adapter its head's D, else zero; in pool order.
+    std::vector<std::int32_t> embedding_dims;
     // Device bytes committed for the whole bank. The bank is its own arena outside the weights
     // arena, so this is the only route by which the family's memory summary can account for it
     // instead of leaving it as unexplained missing free memory.
     std::uint64_t device_bytes = 0;
     DecisionHeadWeights decision_head;
+    EmbeddingHeadWeights embedding_head;
 };
 
 // Stable cache scope for a pool adapter: "base" for -1, else the adapter's content fingerprint as

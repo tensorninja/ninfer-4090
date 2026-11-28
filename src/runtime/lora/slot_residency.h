@@ -25,6 +25,8 @@ struct StartupSlots {
     std::uint32_t slots       = 0;
     std::uint32_t sizing_rank = 0;
     bool has_decision_head    = false;
+    // The embedding head region's D, zero when the pool holds no embedding adapter.
+    std::uint32_t embedding_head_dim = 0;
 };
 
 // One device slot of the bank: the pool index staged into it (-1 when never staged), and whether

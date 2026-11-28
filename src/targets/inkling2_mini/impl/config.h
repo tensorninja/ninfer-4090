@@ -115,6 +115,13 @@ struct DecisionConfig {
     static constexpr int hidden      = TextConfig::hidden;
 };
 
+// Embeddings: an embedding adapter's head projects the pooling token's final-norm readout of width
+// `hidden` to its D, at most `max_dim`. It rides in the adapter's LoRA slot.
+struct EmbeddingConfig {
+    static constexpr int hidden  = TextConfig::hidden;
+    static constexpr int max_dim = TextConfig::hidden;
+};
+
 // config.json `vision_config`.
 struct VisionConfig {
     static constexpr int layers         = 23;

@@ -329,7 +329,8 @@ Writes a `<out>.conversion.json` report mirroring `tools/convert/qwen3_8/common/
 
 ### 4.6 Decision adapters
 
-An adapter has one of two kinds under the same `qwen3.8-27b/lora-bf16` identity. A **generative**
+An adapter has one of three kinds under the same `qwen3.8-27b/lora-bf16` identity; §4.7 covers
+the third, embedding adapters. A **generative**
 adapter carries only the factors above and serves chat. A **decision** adapter additionally carries
 the System One pointer head and serves OpenAI Decisions at `/v1/decisions` and TypeSafe
 decisions under `/typesafe`; each kind is rejected on the other's route. The kind is the presence
@@ -397,6 +398,51 @@ decision adapter has no head region, so chat-only deployments pay nothing.
 **Identity.** The adapter's content fingerprint is the complete-artifact SHA-256, so it covers the
 head and its metadata: a head-only retrain or a recalibrated temperature is a different adapter scope
 and never reuses the previous adapter's cached states.
+
+### 4.7 Embedding adapters
+
+An **embedding** adapter is the third kind under the same identity. It carries the factors plus a
+linear embedding head and serves only `/v1/embeddings`; generation and decisions reject it, and
+embeddings reject every other kind. The kind is the presence of all three objects below. Discovery
+rejects an artifact that carries both a decision head and an embedding head.
+
+```
+embedding/head/weight         BF16 [D,5120]
+embedding/head/bias           BF16 [D]
+embedding/metadata            raw-bytes-v1 UTF-8 JSON
+```
+
+The head reads the final-RMSNorm hidden state `h` at the item's pooling token `<|endoftext|>`:
+`v = W h + b` in FP32, truncated to the requested width `d` and L2-normalized. `D` lies in
+`[1, 5120]`.
+
+`embedding/metadata` holds exactly these keys. The converter validates them and discovery
+validates them again:
+
+| Key | Value |
+|---|---|
+| `format`, `format_version` | `ninfer-embedding-head`, `1` |
+| `embedding_dim`, `hidden_size` | `D`, `5120` |
+| `matryoshka_dims` | 1 to 16 strictly ascending widths ending at `D`; a request's `dimensions` lies in [first, `D`] |
+| `readout`, `pooling_token`, `escape` | `final_norm`, `<\|endoftext\|>`, `kev-v1` |
+| `default_instruction` | the instruction an embedding request that names none is laid out under |
+| `max_item_tokens` | the longest item branch, in tokens, the adapter accepts (at least 2) |
+| `description`, `release_date`, `base_model` | as for decision adapters |
+
+```
+python3 -m tools.convert.qwen3_8_27b.convert_lora --adapter <peft_dir> \
+  --embedding-head <peft_dir>/embedding_head.safetensors --out <name>.lora.ninfer
+```
+
+`embedding_head.safetensors` holds FP32 or BF16 `weight` `[D,5120]` and `bias` `[D]` with
+safetensors metadata `format=embedding-head`, `format_version=1` and the members above as strings
+(`matryoshka_dims` as JSON). `tools/convert/common/embedding_head.py` validates the file for both
+packages and rounds the head to BF16.
+
+**Slab.** When the pool holds any embedding adapter, every slot gains an embedding-head region of
+the pool's largest `D`: (D × 5120 + D) × 2 B, 40 MiB at D = 4096. An adapter of smaller `D` fills
+the leading rows and stages zeros in the rest; any other occupant stages zeros. A pool without an
+embedding adapter has no region.
 
 ## 5. Op contract — `ops::lora_delta_add`
 

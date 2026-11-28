@@ -150,10 +150,12 @@ struct LoraOptions {
 };
 
 // What an adapter serves. A generative adapter is a chat model of the OpenAI/Anthropic surface;
-// a decision adapter carries a System One pointer head and is served only through decisions.
+// a decision adapter carries a System One pointer head and is served only through decisions; an
+// embedding adapter carries an embedding head and is served only through embeddings.
 enum class LoraAdapterKind : std::uint8_t {
     Generative,
     Decision,
+    Embedding,
 };
 
 // Host metadata of one discovered adapter.
@@ -162,10 +164,18 @@ struct LoraAdapterInfo {
     LoraAdapterKind kind = LoraAdapterKind::Generative;
     // The adapter's own rank before bank padding.
     std::int32_t rank = 0;
-    // Decision adapters only: the calibrated temperature the pointer logits are divided by, the
-    // pointer dimension, and the model-card description and release date (YYYY-MM-DD).
+    // Decision adapters only: the calibrated temperature the pointer logits are divided by and the
+    // pointer dimension.
     float temperature         = 1.0F;
     std::uint32_t pointer_dim = 0;
+    // Embedding adapters only: the head's output width, the Matryoshka widths it was trained at
+    // (ascending, the last is embedding_dim), the instruction an embedding that names none is laid
+    // out under, and the longest item branch in tokens it accepts.
+    std::uint32_t embedding_dim = 0;
+    std::vector<std::uint32_t> matryoshka_dims;
+    std::string default_instruction;
+    std::uint32_t max_item_tokens = 0;
+    // Decision and embedding adapters: the model-card description and release date (YYYY-MM-DD).
     std::string description;
     std::string release_date;
 };
@@ -929,6 +939,65 @@ struct DecisionResult {
     std::int32_t slot = -1;
 };
 
+// Embeddings. An embedding is a prefill-only request of an embedding adapter. Its state is the
+// family's system turn holding the instruction, then the user-turn opener; each item is a branch
+// [parts..., end-of-turn, pooling token] that continues the state alone. The final-norm hidden
+// state at the pooling token feeds the adapter's embedding head. It never samples, decodes or
+// drafts, and its lane retains nothing afterwards.
+inline constexpr std::uint32_t kMaximumEmbeddingItems = 2048;
+
+struct EmbeddingItem {
+    std::vector<ContentPart> parts;
+};
+
+struct EmbeddingInput {
+    // The system-turn instruction. Empty selects the adapter's default_instruction.
+    std::string instruction;
+    // 1 to kMaximumEmbeddingItems items, each with at least one part. Images are indexed (as in
+    // DecisionMediaError) in item order.
+    std::vector<EmbeddingItem> items;
+};
+
+// Token accounting of one prepared embedding request.
+struct EmbeddingSummary {
+    // The state including its delimiter.
+    std::uint32_t state_tokens = 0;
+    // Every item branch, and the longest one.
+    std::uint32_t item_tokens  = 0;
+    std::uint32_t longest_item = 0;
+    std::uint32_t items        = 0;
+    // Image parts and their Vision tokens, counting every occurrence; the encoded ones count each
+    // distinct image once.
+    std::uint32_t images                = 0;
+    std::uint32_t vision_tokens         = 0;
+    std::uint32_t encoded_images        = 0;
+    std::uint32_t encoded_vision_tokens = 0;
+
+    [[nodiscard]] std::uint32_t input_tokens() const noexcept { return state_tokens + item_tokens; }
+};
+
+struct EmbeddingOptions {
+    // The embedding adapter to embed with. Required.
+    std::string adapter;
+    // Output width: zero is the adapter's embedding_dim; otherwise it lies in [the adapter's
+    // smallest Matryoshka width, embedding_dim].
+    std::uint32_t dimensions = 0;
+};
+
+struct EmbeddingResult {
+    // Per item in request order: the head output's first `dimensions` components divided by their
+    // Euclidean norm, evaluated in FP64 and rounded to FP32. A zero vector stays zero.
+    std::vector<std::vector<float>> embeddings;
+    std::uint32_t dimensions = 0;
+    EmbeddingSummary summary;
+    std::uint32_t item_passes      = 0;
+    std::uint32_t long_item_chunks = 0;
+    // branch_seconds covers the item passes, long-item chunks, item images and the head.
+    DecisionTimings timings;
+    std::string adapter;
+    std::int32_t slot = -1;
+};
+
 struct ArenaMemorySummary {
     std::size_t capacity_bytes  = 0;
     std::size_t used_bytes      = 0;
@@ -975,8 +1044,11 @@ struct RuntimeStats {
     // Actual prompt tokens evaluated by prefill; resident prefix hits are excluded.
     std::uint64_t computed_prefill_tokens = 0;
     // The part of computed_prefill_tokens that System One decisions evaluated, their state chunks
-    // and branch passes. The rest is chat prefill.
+    // and branch passes. The rest is chat and embedding prefill.
     std::uint64_t decision_prefill_tokens = 0;
+    // The part of computed_prefill_tokens that embeddings evaluated, their state chunks and item
+    // passes.
+    std::uint64_t embedding_prefill_tokens = 0;
     // Tokens committed by decode rounds; the first token emitted by prefill is excluded.
     std::uint64_t committed_decode_tokens = 0;
     // Cumulative wall time of prefill and decode execution units. Advances with every unit,
@@ -1174,13 +1246,14 @@ struct SlotCheckpoint {
     std::string session_digest;
 };
 
-// Which of the two request kinds an Engine lane runs, or produced the state it retains: a chat
-// generation, or a System One decision, whose retained state only a later decision of the same
-// adapter continues.
+// Which request kind an Engine lane runs, or produced the state it retains: a chat generation, a
+// decision or an embedding. A retained decision state is continued only by a later decision of the
+// same adapter; an embedding lane retains nothing.
 enum class SlotWork : std::uint8_t {
     None,
     Generation,
     Decision,
+    Embedding,
 };
 
 // One Engine lane's occupancy for /slots-style reporting: an active request's prompt size, or
@@ -1237,6 +1310,9 @@ struct LoadSummary {
     // The loaded target serves System One decisions (a compile-time trait of its package).
     bool decisions_supported = false;
     bool decision_images_supported = false;
+    // The loaded target serves embeddings, and image items in them (Vision enabled at startup).
+    bool embeddings_supported       = false;
+    bool embedding_images_supported = false;
     // The Vision mode the Engine resolved at startup (never Auto) and why it chose that mode.
     VisionMode vision_mode = VisionMode::Off;
     std::string vision_mode_reason;

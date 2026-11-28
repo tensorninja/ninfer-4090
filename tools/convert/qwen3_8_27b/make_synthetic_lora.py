@@ -47,6 +47,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
+from tools.convert.common import embedding_head as embedding
 from tools.convert.qwen3_8_27b import lora_inventory as inventory
 
 
@@ -343,9 +344,18 @@ def main() -> None:
         action="store_true",
         help="also write a seeded System One pointer head (decision_head.safetensors)",
     )
-    parser.add_argument("--head-sigma", type=float, default=0.01, help="pointer head stddev")
+    parser.add_argument(
+        "--embedding-head",
+        type=int,
+        default=None,
+        metavar="D",
+        help="also write a seeded embedding head of width D (embedding_head.safetensors)",
+    )
+    parser.add_argument("--head-sigma", type=float, default=0.01, help="head stddev")
     parser.add_argument("--temperature", type=float, default=1.0, help="pointer head temperature")
     args = parser.parse_args()
+    if args.decision_head and args.embedding_head is not None:
+        parser.error("--decision-head and --embedding-head are mutually exclusive")
 
     site_keys = frozenset(args.sites) if args.sites else inventory.ALL_SITE_KEYS
     manifest = write_adapter(
@@ -361,6 +371,15 @@ def main() -> None:
     )
     if args.decision_head:
         write_decision_head(args.out, args.seed, args.head_sigma, args.temperature)
+    if args.embedding_head is not None:
+        embedding.write_synthetic_head(
+            args.out / embedding.HEAD_FILE,
+            hidden=inventory.HIDDEN,
+            dim=args.embedding_head,
+            pooling_token=inventory.EMBEDDING_POOLING_TOKEN,
+            seed=args.seed,
+            sigma=args.head_sigma,
+        )
     print(f"wrote {args.out}")
     print(f"  kind {manifest['kind']}  rank {manifest['rank']}  scale {manifest['folded_scale']}")
     print(f"  {manifest['tensors']} tensors, {manifest['parameters']} parameters")

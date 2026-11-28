@@ -114,6 +114,13 @@ struct DecisionConfig {
     static constexpr int hidden        = TextConfig::hidden;
 };
 
+// Embeddings: an embedding adapter's head projects the pooling token's final-norm readout of width
+// `hidden` to its D, at most `max_dim`. It rides in the adapter's LoRA slot.
+struct EmbeddingConfig {
+    static constexpr int hidden  = TextConfig::hidden;
+    static constexpr int max_dim = TextConfig::hidden;
+};
+
 inline constexpr float kAttentionScale                   = 0.0625F;
 inline constexpr float kGdnScale                         = 0.08838834764831845F;
 inline constexpr std::uint32_t kPrefillChunkAlignment    = 128;

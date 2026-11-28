@@ -21,6 +21,7 @@ from tools.artifact.container import (
     TensorSpec,
 )
 from tools.artifact.layouts import encode_direct
+from tools.convert.common import embedding_head as embedding
 from tools.convert.inkling2_mini import lora_inventory as inv
 
 
@@ -175,7 +176,14 @@ def load_decision_head(
     )
 
 
-def convert(adapter_dir: Path, out_path: Path, decision_head: DecisionHead | None = None) -> dict:
+def convert(
+    adapter_dir: Path,
+    out_path: Path,
+    decision_head: DecisionHead | None = None,
+    embedding_head: embedding.EmbeddingHead | None = None,
+) -> dict:
+    if decision_head is not None and embedding_head is not None:
+        raise ValueError("an adapter carries a decision head or an embedding head, not both")
     config = load_adapter_config(adapter_dir)
     with safe_open(adapter_dir / "adapter_model.safetensors", framework="pt") as handle:
         # Resolve only the pinned module paths, optionally wrapped by PEFT. Never match a leaf
@@ -210,6 +218,8 @@ def convert(adapter_dir: Path, out_path: Path, decision_head: DecisionHead | Non
             ).encode("utf-8")
             specs.extend(inv.HEAD_TENSORS.values())
             specs.append(ResourceSpec(inv.METADATA_OBJECT, RAW_BYTES_V1, len(metadata)))
+        if embedding_head is not None:
+            specs.extend(embedding_head.specs())
         out_path.parent.mkdir(parents=True, exist_ok=True)
         # A rejected adapter must not leave a discoverable partial file in the pool directory.
         with TemporaryDirectory(dir=out_path.parent) as tmp:
@@ -229,11 +239,15 @@ def convert(adapter_dir: Path, out_path: Path, decision_head: DecisionHead | Non
                             spec.name, encode_direct(decision_head.tensors[spec.name], "BF16")
                         )
                     writer.write(inv.METADATA_OBJECT, metadata)
+                if embedding_head is not None:
+                    for name, tensor in embedding_head.tensors.items():
+                        writer.write(name, encode_direct(tensor, "BF16"))
+                    writer.write(embedding.METADATA_OBJECT, embedding_head.metadata_bytes())
             temp.replace(out_path)
     report = {
         "identity": {"model_id": inv.IDENTITY.model_id, "weights_id": inv.IDENTITY.weights_id},
         "source": str(adapter_dir),
-        "kind": "decision" if decision_head else "generative",
+        "kind": "decision" if decision_head else "embedding" if embedding_head else "generative",
         "adapter": {
             "rank": config.rank,
             "lora_alpha": config.alpha,
@@ -242,6 +256,7 @@ def convert(adapter_dir: Path, out_path: Path, decision_head: DecisionHead | Non
             "sites": [s.module for s in config.sites],
         },
         "decision": decision_head.metadata if decision_head else None,
+        "embedding": embedding_head.metadata if embedding_head else None,
         "artifact": {"path": str(out_path), "bytes": out_path.stat().st_size},
     }
     out_path.with_suffix(out_path.suffix + ".conversion.json").write_text(
@@ -255,19 +270,41 @@ def main() -> None:
     parser.add_argument("--adapter", required=True, type=Path, help="PEFT adapter directory")
     parser.add_argument("--out", required=True, type=Path, help="output .lora.ninfer file")
     parser.add_argument("--decision-head", type=Path, help="trainer's decision_head.safetensors")
-    parser.add_argument("--description", help="override the decision head's model-card description")
     parser.add_argument(
-        "--release-date", help="override the decision head's release date (YYYY-MM-DD)"
+        "--embedding-head", type=Path, help=f"trainer's {embedding.HEAD_FILE}; makes an embedding adapter"
     )
+    parser.add_argument("--description", help="override the head's model-card description")
+    parser.add_argument("--release-date", help="override the head's release date (YYYY-MM-DD)")
     parser.add_argument(
         "--temperature", type=float, help="override the calibrated decision temperature"
     )
     args = parser.parse_args()
-    overrides = (args.description, args.release_date, args.temperature)
-    if args.decision_head is None and any(x is not None for x in overrides):
-        parser.error("--description, --release-date and --temperature require --decision-head")
-    head = load_decision_head(args.decision_head, *overrides) if args.decision_head else None
-    report = convert(args.adapter, args.out, head)
+    if args.decision_head is not None and args.embedding_head is not None:
+        parser.error("--decision-head and --embedding-head are mutually exclusive")
+    if args.decision_head is None and args.temperature is not None:
+        parser.error("--temperature requires --decision-head")
+    if args.decision_head is None and args.embedding_head is None and (
+        args.description is not None or args.release_date is not None
+    ):
+        parser.error("--description and --release-date need --decision-head or --embedding-head")
+    head = (
+        load_decision_head(args.decision_head, args.description, args.release_date, args.temperature)
+        if args.decision_head
+        else None
+    )
+    embedding_head = (
+        embedding.load_embedding_head(
+            args.embedding_head,
+            hidden=inv.HIDDEN,
+            max_dim=inv.HIDDEN,
+            pooling_token=inv.EMBEDDING_POOLING_TOKEN,
+            description=args.description,
+            release_date=args.release_date,
+        )
+        if args.embedding_head
+        else None
+    )
+    report = convert(args.adapter, args.out, head, embedding_head)
     print(f"wrote {report['kind']} adapter {args.out} ({report['artifact']['bytes']} bytes)")
 
 

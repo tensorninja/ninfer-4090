@@ -17,6 +17,7 @@ import torch
 from tools.artifact import Artifact
 from tools.artifact.layouts import decode_direct
 from tools.convert.qwen3_8_27b import convert_lora, lora_inventory as inventory
+from tools.convert.common import embedding_head as embedding
 from tools.convert.qwen3_8_27b import make_synthetic_lora as synthetic
 
 
@@ -381,6 +382,108 @@ def test_decision_head_with_a_foreign_tensor_is_rejected(tmp_path: Path) -> None
     save_file(tensors, str(path), metadata=metadata)
     with pytest.raises(convert_lora.LoraConversionError, match="shape"):
         convert_lora.load_decision_head(path)
+
+
+# --------------------------------------------------------------------------
+# embedding adapters
+# --------------------------------------------------------------------------
+
+
+def _embedding_source(tmp_path: Path, dim: int = 512, **head) -> Path:
+    source = tmp_path / "embedding_src"
+    synthetic.write_adapter(
+        out_dir=source, kind="random", rank=RANK, alpha=ALPHA, variant="a",
+        seed=9, site_keys=frozenset({"attention/query", "mlp/down"}), sigma=0.02,
+        use_rslora=False,
+    )
+    embedding.write_synthetic_head(
+        source / embedding.HEAD_FILE, hidden=inventory.HIDDEN, dim=dim,
+        pooling_token=inventory.EMBEDDING_POOLING_TOKEN, seed=9, sigma=0.01, **head,
+    )
+    return source
+
+
+def _load_embedding_head(path: Path, **overrides) -> embedding.EmbeddingHead:
+    return embedding.load_embedding_head(
+        path, hidden=inventory.HIDDEN, max_dim=inventory.HIDDEN,
+        pooling_token=inventory.EMBEDDING_POOLING_TOKEN, **overrides,
+    )
+
+
+def test_embedding_head_round_trips_as_bf16_with_its_metadata(tmp_path: Path) -> None:
+    from safetensors.torch import load_file
+
+    source = _embedding_source(tmp_path, matryoshka_dims=[64, 128, 512])
+    head = _load_embedding_head(source / embedding.HEAD_FILE, description="probe")
+    out = tmp_path / "embedder.lora.ninfer"
+    report = convert_lora.convert(source, out, embedding_head=head)
+    artifact = Artifact.open(out)
+
+    names = [obj.name for obj in artifact.objects]
+    assert names[-3:] == [embedding.WEIGHT_OBJECT, embedding.BIAS_OBJECT, embedding.METADATA_OBJECT]
+    assert report["kind"] == "embedding"
+    stored = load_file(str(source / embedding.HEAD_FILE))
+    for key, name in (("weight", embedding.WEIGHT_OBJECT), ("bias", embedding.BIAS_OBJECT)):
+        expected = stored[key].to(torch.bfloat16)
+        assert torch.equal(_decoded(artifact, name).view(torch.int16), expected.view(torch.int16))
+
+    metadata = json.loads(bytes(artifact.payload(artifact.find(embedding.METADATA_OBJECT))))
+    assert metadata == {
+        "format": "ninfer-embedding-head",
+        "format_version": 1,
+        "embedding_dim": 512,
+        "hidden_size": 5120,
+        "matryoshka_dims": [64, 128, 512],
+        "readout": "final_norm",
+        "pooling_token": "<|endoftext|>",
+        "escape": "kev-v1",
+        "default_instruction": "Represent this text for retrieval.",
+        "max_item_tokens": 8192,
+        "description": "probe",
+        "release_date": "2026-11-28",
+        "base_model": "",
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("embedding_dim", "6000", "embedding_dim"),
+        ("hidden_size", "4096", "hidden_size"),
+        ("matryoshka_dims", "[64, 256]", "matryoshka_dims"),
+        ("matryoshka_dims", "[256, 64, 512]", "matryoshka_dims"),
+        ("pooling_token", "<|im_end|>", "pooling_token"),
+        ("readout", "mean", "readout"),
+        ("max_item_tokens", "1", "max_item_tokens"),
+        ("release_date", "2026-02-30", "release date"),
+    ],
+)
+def test_embedding_head_contract_violations_are_rejected(
+    tmp_path: Path, field: str, value: str, message: str
+) -> None:
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    path = _embedding_source(tmp_path) / embedding.HEAD_FILE
+    with safe_open(str(path), framework="pt") as handle:
+        metadata = dict(handle.metadata())
+        tensors = {key: handle.get_tensor(key) for key in handle.keys()}
+    metadata[field] = value
+    save_file(tensors, str(path), metadata=metadata)
+    with pytest.raises(ValueError, match=message):
+        _load_embedding_head(path)
+
+
+def test_an_adapter_carries_one_head(tmp_path: Path) -> None:
+    source = _embedding_source(tmp_path)
+    synthetic.write_decision_head(source, seed=9, sigma=0.01, temperature=1.0)
+    with pytest.raises(convert_lora.LoraConversionError, match="not both"):
+        convert_lora.convert(
+            source,
+            tmp_path / "both.lora.ninfer",
+            decision_head=convert_lora.load_decision_head(source / "decision_head.safetensors"),
+            embedding_head=_load_embedding_head(source / embedding.HEAD_FILE),
+        )
 
 
 # --------------------------------------------------------------------------

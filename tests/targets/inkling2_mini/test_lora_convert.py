@@ -9,6 +9,7 @@ from safetensors.torch import save_file
 
 from tools.artifact import Artifact, ArtifactIdentity
 from tools.artifact.layouts import decode_direct
+from tools.convert.common import embedding_head as embedding
 from tools.convert.inkling2_mini.convert_lora import (
     convert,
     load_adapter_config,
@@ -209,3 +210,25 @@ def test_rejected_factors_leave_pool_untouched(tmp_path, defect, error):
     with pytest.raises(ValueError, match=error):
         convert(tmp_path, out)
     assert not out.exists()
+
+
+def test_embedding_head_round_trip(tmp_path):
+    write_adapter(tmp_path, {"attn.wr_du": (384, 2304)})
+    path = tmp_path / embedding.HEAD_FILE
+    embedding.write_synthetic_head(
+        path, hidden=2304, dim=2304, pooling_token="<|content_model_end_sampling|>", seed=4,
+        sigma=0.02,
+    )
+    head = embedding.load_embedding_head(
+        path, hidden=2304, max_dim=2304, pooling_token="<|content_model_end_sampling|>"
+    )
+    out = tmp_path / "embedding.lora.ninfer"
+    report = convert(tmp_path, out, embedding_head=head)
+    assert report["kind"] == "embedding"
+    with Artifact.open(out) as artifact:
+        assert len(artifact.objects) == 5
+        for name, tensor in head.tensors.items():
+            assert torch.equal(decoded(artifact, name), tensor)
+        metadata = json.loads(bytes(artifact.payload(artifact.find(embedding.METADATA_OBJECT))))
+        assert metadata["pooling_token"] == "<|content_model_end_sampling|>"
+        assert metadata["matryoshka_dims"] == [64, 256, 2304]

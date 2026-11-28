@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <set>
 #include <span>
@@ -41,6 +42,22 @@ constexpr std::array<std::string_view, 5> kDelimiterKeys = {"state", "question",
 constexpr std::array<std::string_view, 12> kDecisionMetadataKeys = {
     "format",  "format_version", "pointer_dim", "hidden_size", "logit_scale",  "temperature",
     "readout", "escape",         "delimiters",  "description", "release_date", "base_model"};
+
+// The embedding objects: the head's two BF16 tensors and its metadata resource, all three
+// together.
+constexpr std::string_view kEmbeddingWeight                 = "embedding/head/weight";
+constexpr std::string_view kEmbeddingBias                   = "embedding/head/bias";
+constexpr std::string_view kEmbeddingMetadata               = "embedding/metadata";
+constexpr std::array<std::string_view, 3> kEmbeddingObjects = {kEmbeddingWeight, kEmbeddingBias,
+                                                               kEmbeddingMetadata};
+
+constexpr std::string_view kEmbeddingFormat                       = "ninfer-embedding-head";
+constexpr std::int64_t kEmbeddingFormatVersion                    = 1;
+constexpr std::size_t kMaximumMatryoshkaDims                      = 16;
+constexpr std::array<std::string_view, 13> kEmbeddingMetadataKeys = {
+    "format",      "format_version", "embedding_dim", "hidden_size",         "matryoshka_dims",
+    "readout",     "pooling_token",  "escape",        "default_instruction", "max_item_tokens",
+    "description", "release_date",   "base_model"};
 
 bool registered_rank(std::int32_t rank) {
     return rank == 8 || rank == 16 || rank == 32 || rank == 64;
@@ -159,6 +176,7 @@ void read_inventory(const artifact::Reader& reader, const PoolSpec& spec,
         registered.insert(site.b);
     }
     if (spec.decision) { registered.insert(kDecisionObjects.begin(), kDecisionObjects.end()); }
+    if (spec.embedding) { registered.insert(kEmbeddingObjects.begin(), kEmbeddingObjects.end()); }
     for (const artifact::ObjectDescriptor& object : reader.objects()) {
         const std::string_view name = artifact::object_name(object);
         if (!registered.contains(name)) {
@@ -171,31 +189,33 @@ void read_inventory(const artifact::Reader& reader, const PoolSpec& spec,
     }
 }
 
-std::vector<std::uint64_t> head_shape(const DecisionHeadSpec& head, std::string_view name) {
+void require_head_tensor(const artifact::Reader& reader, std::string_view name,
+                         const std::vector<std::uint64_t>& shape) {
+    const auto* tensor = std::get_if<artifact::TensorDescriptor>(reader.find(name));
+    if (tensor == nullptr) {
+        throw artifact::ArtifactError(std::string(name) + ": a head object is a tensor");
+    }
+    if (tensor->format != NumericFormat::BF16 ||
+        tensor->layout != artifact::StorageLayout::ContiguousLeV1) {
+        throw artifact::ArtifactError(std::string(name) +
+                                      ": a head tensor must be BF16 contiguous-le-v1");
+    }
+    if (tensor->shape != shape) {
+        std::string extents;
+        for (const std::uint64_t extent : shape) {
+            extents += (extents.empty() ? "" : ", ") + std::to_string(extent);
+        }
+        throw artifact::ArtifactError(std::string(name) + ": head shape is not [" + extents + "]");
+    }
+}
+
+std::vector<std::uint64_t> decision_head_shape(const DecisionHeadSpec& head,
+                                               std::string_view name) {
     if (name == kHeadQueryWeight || name == kHeadKeyWeight) {
         return {static_cast<std::uint64_t>(head.pointer_dim),
                 static_cast<std::uint64_t>(head.hidden)};
     }
     return {static_cast<std::uint64_t>(head.pointer_dim)};
-}
-
-void require_head_tensor(const artifact::Reader& reader, const DecisionHeadSpec& head,
-                         std::string_view name) {
-    const auto* tensor = std::get_if<artifact::TensorDescriptor>(reader.find(name));
-    if (tensor == nullptr) {
-        throw artifact::ArtifactError(std::string(name) + ": a decision head object is a tensor");
-    }
-    if (tensor->format != NumericFormat::BF16 ||
-        tensor->layout != artifact::StorageLayout::ContiguousLeV1) {
-        throw artifact::ArtifactError(std::string(name) +
-                                      ": a decision head tensor must be BF16 contiguous-le-v1");
-    }
-    if (tensor->shape != head_shape(head, name)) {
-        throw artifact::ArtifactError(
-            std::string(name) + ": decision head shape is not [" +
-            std::to_string(head.pointer_dim) +
-            (name.ends_with("/weight") ? ", " + std::to_string(head.hidden) : std::string()) + "]");
-    }
 }
 
 // YYYY-MM-DD with a month and day in range. The converter checks the calendar.
@@ -209,87 +229,100 @@ bool valid_release_date(std::string_view date) {
     return month >= 1 && month <= 12 && day >= 1 && day <= 31;
 }
 
-const nlohmann::json& metadata_member(const nlohmann::json& metadata, std::string_view key) {
-    const auto found = metadata.find(key);
-    if (found == metadata.end()) {
-        throw artifact::ArtifactError("decision/metadata lacks '" + std::string(key) + "'");
-    }
-    return *found;
-}
+// One metadata resource parsed as a JSON object holding only registered members. `label` is the
+// resource name, used in every diagnostic.
+struct Metadata {
+    std::string_view label;
+    nlohmann::json json;
 
-std::string metadata_string(const nlohmann::json& metadata, std::string_view key) {
-    const nlohmann::json& value = metadata_member(metadata, key);
-    if (!value.is_string()) {
-        throw artifact::ArtifactError("decision/metadata '" + std::string(key) +
-                                      "' is not a string");
+    Metadata(std::string_view resource, std::span<const std::byte> bytes,
+             std::span<const std::string_view> keys)
+        : label(resource) {
+        const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        try {
+            json = nlohmann::json::parse(text);
+        } catch (const nlohmann::json::exception& error) {
+            throw artifact::ArtifactError(std::string(label) + " is not JSON: " + error.what());
+        }
+        if (!json.is_object()) {
+            throw artifact::ArtifactError(std::string(label) + " is not a JSON object");
+        }
+        for (const auto& [key, value] : json.items()) {
+            (void)value;
+            if (std::find(keys.begin(), keys.end(), key) == keys.end()) {
+                throw artifact::ArtifactError(std::string(label) + " has unregistered member '" +
+                                              key + "'");
+            }
+        }
     }
-    return value.get<std::string>();
-}
 
-std::int64_t metadata_integer(const nlohmann::json& metadata, std::string_view key) {
-    const nlohmann::json& value = metadata_member(metadata, key);
-    if (!value.is_number_integer()) {
-        throw artifact::ArtifactError("decision/metadata '" + std::string(key) +
-                                      "' is not an integer");
+    [[nodiscard]] std::string fail(std::string_view key, std::string_view what) const {
+        return std::string(label) + " '" + std::string(key) + "' " + std::string(what);
     }
-    return value.get<std::int64_t>();
-}
 
-double metadata_number(const nlohmann::json& metadata, std::string_view key) {
-    const nlohmann::json& value = metadata_member(metadata, key);
-    if (!value.is_number()) {
-        throw artifact::ArtifactError("decision/metadata '" + std::string(key) +
-                                      "' is not a number");
+    [[nodiscard]] const nlohmann::json& member(std::string_view key) const {
+        const auto found = json.find(key);
+        if (found == json.end()) {
+            throw artifact::ArtifactError(std::string(label) + " lacks '" + std::string(key) + "'");
+        }
+        return *found;
     }
-    return value.get<double>();
-}
+
+    [[nodiscard]] std::string string(std::string_view key) const {
+        const nlohmann::json& value = member(key);
+        if (!value.is_string()) { throw artifact::ArtifactError(fail(key, "is not a string")); }
+        return value.get<std::string>();
+    }
+
+    [[nodiscard]] std::int64_t integer(std::string_view key) const {
+        const nlohmann::json& value = member(key);
+        if (!value.is_number_integer()) {
+            throw artifact::ArtifactError(fail(key, "is not an integer"));
+        }
+        return value.get<std::int64_t>();
+    }
+
+    [[nodiscard]] double number(std::string_view key) const {
+        const nlohmann::json& value = member(key);
+        if (!value.is_number()) { throw artifact::ArtifactError(fail(key, "is not a number")); }
+        return value.get<double>();
+    }
+
+    [[nodiscard]] std::string release_date() const {
+        std::string date = string("release_date");
+        if (!valid_release_date(date)) {
+            throw artifact::ArtifactError(fail("release_date", "is not YYYY-MM-DD"));
+        }
+        return date;
+    }
+};
 
 // Validates the registered metadata contract: the head geometry and scale the package executes,
 // kev's readout, escape rule and the package's delimiters, and the host metadata the product
 // layer publishes.
 DecisionAdapterMetadata parse_decision_metadata(std::span<const std::byte> bytes,
                                                 const DecisionHeadSpec& head) {
-    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    nlohmann::json metadata;
-    try {
-        metadata = nlohmann::json::parse(text);
-    } catch (const nlohmann::json::exception& error) {
-        throw artifact::ArtifactError(std::string("decision/metadata is not JSON: ") +
-                                      error.what());
-    }
-    if (!metadata.is_object()) {
-        throw artifact::ArtifactError("decision/metadata is not a JSON object");
-    }
-    for (const auto& [key, value] : metadata.items()) {
-        (void)value;
-        if (std::find(kDecisionMetadataKeys.begin(), kDecisionMetadataKeys.end(), key) ==
-            kDecisionMetadataKeys.end()) {
-            throw artifact::ArtifactError("decision/metadata has unregistered member '" + key +
-                                          "'");
-        }
-    }
-    if (metadata_string(metadata, "format") != kDecisionFormat ||
-        metadata_integer(metadata, "format_version") != kDecisionFormatVersion) {
+    const Metadata metadata(kDecisionMetadata, bytes, kDecisionMetadataKeys);
+    if (metadata.string("format") != kDecisionFormat ||
+        metadata.integer("format_version") != kDecisionFormatVersion) {
         throw artifact::ArtifactError("decision/metadata is not " + std::string(kDecisionFormat) +
                                       " version " + std::to_string(kDecisionFormatVersion));
     }
-    if (metadata_integer(metadata, "pointer_dim") != head.pointer_dim ||
-        metadata_integer(metadata, "hidden_size") != head.hidden) {
+    if (metadata.integer("pointer_dim") != head.pointer_dim ||
+        metadata.integer("hidden_size") != head.hidden) {
         throw artifact::ArtifactError("decision/metadata head geometry is not [" +
                                       std::to_string(head.pointer_dim) + ", " +
                                       std::to_string(head.hidden) + "]");
     }
     // The pointer logit is (k . q) / sqrt(pointer_dim) / T; the scale is fixed by the geometry.
-    if (metadata_number(metadata, "logit_scale") !=
-        1.0 / std::sqrt(static_cast<double>(head.pointer_dim))) {
+    if (metadata.number("logit_scale") != 1.0 / std::sqrt(static_cast<double>(head.pointer_dim))) {
         throw artifact::ArtifactError("decision/metadata logit_scale is not 1/sqrt(pointer_dim)");
     }
-    if (metadata_string(metadata, "readout") != "final_norm" ||
-        metadata_string(metadata, "escape") != "kev-v1") {
+    if (metadata.string("readout") != "final_norm" || metadata.string("escape") != "kev-v1") {
         throw artifact::ArtifactError(
             "decision/metadata readout/escape is not the registered final_norm/kev-v1");
     }
-    const nlohmann::json& delimiters = metadata_member(metadata, "delimiters");
+    const nlohmann::json& delimiters = metadata.member("delimiters");
     if (!delimiters.is_object() || delimiters.size() != kDelimiterKeys.size()) {
         throw artifact::ArtifactError("decision/metadata delimiters is not the five-member object");
     }
@@ -304,7 +337,7 @@ DecisionAdapterMetadata parse_decision_metadata(std::span<const std::byte> bytes
     }
 
     DecisionAdapterMetadata parsed;
-    const double temperature = metadata_number(metadata, "temperature");
+    const double temperature = metadata.number("temperature");
     parsed.temperature       = static_cast<float>(temperature);
     if (!std::isfinite(parsed.temperature) || parsed.temperature <= 0.0F ||
         static_cast<double>(parsed.temperature) != temperature) {
@@ -315,12 +348,71 @@ DecisionAdapterMetadata parse_decision_metadata(std::span<const std::byte> bytes
         throw artifact::ArtifactError(
             "decision/metadata temperature overflows the FP32 pointer logit scale");
     }
-    parsed.description  = metadata_string(metadata, "description");
-    parsed.release_date = metadata_string(metadata, "release_date");
-    if (!valid_release_date(parsed.release_date)) {
-        throw artifact::ArtifactError("decision/metadata release_date is not YYYY-MM-DD");
+    parsed.description  = metadata.string("description");
+    parsed.release_date = metadata.release_date();
+    (void)metadata.string("base_model");
+    return parsed;
+}
+
+// Validates an embedding head's metadata: its D inside the package's envelope, the Matryoshka
+// widths, the readout, pooling token and escape rule the package lays items out with, and the
+// host metadata the product layer publishes.
+EmbeddingAdapterMetadata parse_embedding_metadata(std::span<const std::byte> bytes,
+                                                  const EmbeddingHeadSpec& head) {
+    const Metadata metadata(kEmbeddingMetadata, bytes, kEmbeddingMetadataKeys);
+    if (metadata.string("format") != kEmbeddingFormat ||
+        metadata.integer("format_version") != kEmbeddingFormatVersion) {
+        throw artifact::ArtifactError("embedding/metadata is not " + std::string(kEmbeddingFormat) +
+                                      " version " + std::to_string(kEmbeddingFormatVersion));
     }
-    (void)metadata_string(metadata, "base_model");
+    EmbeddingAdapterMetadata parsed;
+    const std::int64_t dim = metadata.integer("embedding_dim");
+    if (dim < 1 || dim > head.max_dim) {
+        throw artifact::ArtifactError("embedding/metadata embedding_dim is outside [1, " +
+                                      std::to_string(head.max_dim) + "]");
+    }
+    parsed.dim = static_cast<std::int32_t>(dim);
+    if (metadata.integer("hidden_size") != head.hidden) {
+        throw artifact::ArtifactError("embedding/metadata hidden_size is not " +
+                                      std::to_string(head.hidden));
+    }
+    const nlohmann::json& widths = metadata.member("matryoshka_dims");
+    if (!widths.is_array() || widths.empty() || widths.size() > kMaximumMatryoshkaDims) {
+        throw artifact::ArtifactError(
+            "embedding/metadata matryoshka_dims is not an array of 1 to " +
+            std::to_string(kMaximumMatryoshkaDims) + " widths");
+    }
+    for (const nlohmann::json& width : widths) {
+        if (!width.is_number_unsigned() || width.get<std::uint64_t>() < 1 ||
+            width.get<std::uint64_t>() > static_cast<std::uint64_t>(parsed.dim) ||
+            (!parsed.matryoshka_dims.empty() &&
+             width.get<std::uint64_t>() <= parsed.matryoshka_dims.back())) {
+            throw artifact::ArtifactError("embedding/metadata matryoshka_dims must ascend strictly "
+                                          "inside [1, embedding_dim]");
+        }
+        parsed.matryoshka_dims.push_back(width.get<std::uint32_t>());
+    }
+    if (parsed.matryoshka_dims.back() != static_cast<std::uint32_t>(parsed.dim)) {
+        throw artifact::ArtifactError(
+            "embedding/metadata matryoshka_dims must end at embedding_dim");
+    }
+    if (metadata.string("readout") != "final_norm" || metadata.string("escape") != "kev-v1" ||
+        metadata.string("pooling_token") != head.pooling_token) {
+        throw artifact::ArtifactError(
+            "embedding/metadata readout/escape/pooling_token is not the registered final_norm/"
+            "kev-v1/" +
+            std::string(head.pooling_token));
+    }
+    const std::int64_t max_item_tokens = metadata.integer("max_item_tokens");
+    if (max_item_tokens < 2 || max_item_tokens > std::numeric_limits<std::int32_t>::max()) {
+        throw artifact::ArtifactError(
+            "embedding/metadata max_item_tokens is not an int32 of at least 2");
+    }
+    parsed.max_item_tokens     = static_cast<std::uint32_t>(max_item_tokens);
+    parsed.default_instruction = metadata.string("default_instruction");
+    parsed.description         = metadata.string("description");
+    parsed.release_date        = metadata.release_date();
+    (void)metadata.string("base_model");
     return parsed;
 }
 
@@ -340,13 +432,41 @@ LoraAdapterKind read_decision(const artifact::Reader& reader, const PoolSpec& sp
             "decision/metadata are required together");
     }
     for (const std::string_view name : kDecisionObjects) {
-        if (name != kDecisionMetadata) { require_head_tensor(reader, *spec.decision, name); }
+        if (name != kDecisionMetadata) {
+            require_head_tensor(reader, name, decision_head_shape(*spec.decision, name));
+        }
     }
     if (std::get_if<artifact::ResourceDescriptor>(reader.find(kDecisionMetadata)) == nullptr) {
         throw artifact::ArtifactError("decision/metadata is not a resource");
     }
     metadata = parse_decision_metadata(reader.payload(kDecisionMetadata).data, *spec.decision);
     return LoraAdapterKind::Decision;
+}
+
+// Reads the embedding objects, which a decision adapter must not carry. Returns whether they are
+// present; a partial set is malformed.
+bool read_embedding(const artifact::Reader& reader, const PoolSpec& spec,
+                    EmbeddingAdapterMetadata& metadata) {
+    if (!spec.embedding) { return false; }
+    std::size_t present = 0;
+    for (const std::string_view name : kEmbeddingObjects) {
+        present += reader.find(name) != nullptr ? 1U : 0U;
+    }
+    if (present == 0) { return false; }
+    if (present != kEmbeddingObjects.size()) {
+        throw artifact::ArtifactError(
+            "embedding adapter is incomplete: embedding/head/weight, embedding/head/bias and "
+            "embedding/metadata are required together");
+    }
+    if (std::get_if<artifact::ResourceDescriptor>(reader.find(kEmbeddingMetadata)) == nullptr) {
+        throw artifact::ArtifactError("embedding/metadata is not a resource");
+    }
+    metadata = parse_embedding_metadata(reader.payload(kEmbeddingMetadata).data, *spec.embedding);
+    const auto dim = static_cast<std::uint64_t>(metadata.dim);
+    require_head_tensor(reader, kEmbeddingWeight,
+                        {dim, static_cast<std::uint64_t>(spec.embedding->hidden)});
+    require_head_tensor(reader, kEmbeddingBias, {dim});
+    return true;
 }
 
 // Assigns slab offsets. A factor named by two sites - a shared down-projection - is placed
@@ -370,7 +490,7 @@ private:
 };
 
 BankProfile build_bank_profile(const PoolSpec& spec, const Inventory& inventory, std::int32_t rank,
-                               bool decision_head) {
+                               bool decision_head, std::int32_t embedding_dim) {
     BankProfile profile;
     profile.rank      = rank;
     profile.inventory = inventory;
@@ -398,6 +518,15 @@ BankProfile build_bank_profile(const PoolSpec& spec, const Inventory& inventory,
             .query_bias   = slab.place(std::string(kHeadQueryBias), pointer * 2U),
             .key_weight   = slab.place(std::string(kHeadKeyWeight), weight),
             .key_bias     = slab.place(std::string(kHeadKeyBias), pointer * 2U),
+        };
+    }
+    if (embedding_dim > 0) {
+        const auto dim         = static_cast<std::uint64_t>(embedding_dim);
+        const auto weight      = dim * static_cast<std::uint64_t>(spec.embedding->hidden) * 2U;
+        profile.embedding_head = EmbeddingHeadPlan{
+            .dim    = embedding_dim,
+            .weight = slab.place(std::string(kEmbeddingWeight), weight),
+            .bias   = slab.place(std::string(kEmbeddingBias), dim * 2U),
         };
     }
     profile.slab_bytes = align_up(slab.bytes(), kSlabAlignment);
@@ -501,6 +630,21 @@ DecisionHeadPlanes DecisionHeadWeights::slot(std::int32_t slot, std::uint32_t sl
     return DecisionHeadPlanes{at(query_weight), at(query_bias), at(key_weight), at(key_bias)};
 }
 
+EmbeddingHeadPlanes EmbeddingHeadWeights::slot(std::int32_t slot, std::uint32_t slots,
+                                               std::int32_t dim) const {
+    if (!present() || slot < 0 || static_cast<std::uint32_t>(slot) >= slots || dim < 1 ||
+        dim > max_dim()) {
+        throw std::logic_error("embedding adapter slot holds no embedding head of that width");
+    }
+    const std::size_t offset  = slot_stride * static_cast<std::size_t>(slot);
+    const std::int32_t hidden = weight.ne[0];
+    return EmbeddingHeadPlanes{
+        .weight =
+            Tensor(static_cast<std::uint8_t*>(weight.data) + offset, DType::BF16, {hidden, dim}),
+        .bias = Tensor(static_cast<std::uint8_t*>(bias.data) + offset, DType::BF16, {dim}),
+    };
+}
+
 std::string adapter_scope(std::span<const Fingerprint> fingerprints, std::int32_t adapter) {
     if (adapter < 0) { return "base"; }
     if (static_cast<std::size_t>(adapter) >= fingerprints.size()) {
@@ -554,6 +698,7 @@ Discovery discover_pool(const LoraOptions& options, PoolSpec spec,
     std::set<std::string> seen;
     std::int32_t bank_rank = 0;
     bool any_decision      = false;
+    std::int32_t embedding_dim = 0;
     Inventory united;
     united.groups.assign(groups.size(), false);
     for (const std::filesystem::path& path : candidates) {
@@ -582,6 +727,14 @@ Discovery discover_pool(const LoraOptions& options, PoolSpec spec,
                 throw artifact::ArtifactError("carries no registered site, so it corrects nothing");
             }
             entry.kind = read_decision(reader, pool_spec, entry.decision);
+            if (read_embedding(reader, pool_spec, entry.embedding)) {
+                if (entry.kind == LoraAdapterKind::Decision) {
+                    throw artifact::ArtifactError(
+                        "carries both a decision head and an embedding head; an adapter is of one "
+                        "kind");
+                }
+                entry.kind = LoraAdapterKind::Embedding;
+            }
             if (!registered_rank(entry.rank)) {
                 throw artifact::ArtifactError("rank " + std::to_string(entry.rank) +
                                               " is not registered; supported ranks are 8, 16, 32,"
@@ -600,6 +753,7 @@ Discovery discover_pool(const LoraOptions& options, PoolSpec spec,
             entry.fingerprint = reader.content_fingerprint();
             bank_rank         = std::max(bank_rank, entry.rank);
             any_decision      = any_decision || entry.kind == LoraAdapterKind::Decision;
+            embedding_dim     = std::max(embedding_dim, entry.embedding.dim);
             united.merge(entry.inventory);
             discovery.pool.push_back(std::move(entry));
         } catch (const std::exception& failure) {
@@ -624,7 +778,8 @@ Discovery discover_pool(const LoraOptions& options, PoolSpec spec,
 
     discovery.slots =
         static_cast<std::uint32_t>(std::min<std::size_t>(options.slots, discovery.pool.size()));
-    discovery.profile = build_bank_profile(pool_spec, united, bank_rank, any_decision);
+    discovery.profile =
+        build_bank_profile(pool_spec, united, bank_rank, any_decision, embedding_dim);
     return discovery;
 }
 
@@ -671,6 +826,13 @@ Bank::Bank(Discovery discovery, DeviceContext& device)
         decision_head_.key_bias   = Tensor(base_ + head.key_bias, DType::BF16, {pointer});
         decision_head_.slot_stride = static_cast<std::size_t>(slab);
     }
+    if (profile_.embedding_head) {
+        const EmbeddingHeadPlan& head = *profile_.embedding_head;
+        embedding_head_.weight =
+            Tensor(base_ + head.weight, DType::BF16, {spec_.embedding->hidden, head.dim});
+        embedding_head_.bias        = Tensor(base_ + head.bias, DType::BF16, {head.dim});
+        embedding_head_.slot_stride = static_cast<std::size_t>(slab);
+    }
     device.synchronize();
 }
 
@@ -684,13 +846,16 @@ BankView Bank::view() noexcept {
     view.fingerprints.reserve(pool_.size());
     view.kinds.reserve(pool_.size());
     view.decision_temperatures.reserve(pool_.size());
+    view.embedding_dims.reserve(pool_.size());
     for (const PoolEntry& entry : pool_) {
         view.fingerprints.push_back(entry.fingerprint);
         view.kinds.push_back(entry.kind);
         view.decision_temperatures.push_back(
             entry.kind == LoraAdapterKind::Decision ? entry.decision.temperature : 1.0F);
+        view.embedding_dims.push_back(entry.embedding.dim);
     }
-    view.decision_head = decision_head_;
+    view.decision_head  = decision_head_;
+    view.embedding_head = embedding_head_;
     return view;
 }
 
@@ -736,6 +901,15 @@ void Bank::assemble(const PoolEntry& entry, const artifact::Reader& reader) {
         copy_head(kHeadKeyWeight, head.key_weight);
         copy_head(kHeadKeyBias, head.key_bias);
     }
+    // An embedding head of smaller D fills the leading rows of the region; the rest stays zero.
+    if (profile_.embedding_head && entry.kind == LoraAdapterKind::Embedding) {
+        const EmbeddingHeadPlan& head = *profile_.embedding_head;
+        for (const auto& [name, offset] :
+             {std::pair{kEmbeddingWeight, head.weight}, std::pair{kEmbeddingBias, head.bias}}) {
+            const artifact::PayloadSpan payload = reader.payload(name);
+            std::memcpy(slab + offset, payload.data.data(), payload.data.size());
+        }
+    }
 }
 
 void Bank::prepare(std::size_t index) {
@@ -768,6 +942,30 @@ void Bank::commit(std::uint32_t slot, DeviceContext& device) {
     ++stage_count_;
     stage_seconds_ +=
         std::chrono::duration<double>(std::chrono::steady_clock::now() - prepare_started_).count();
+}
+
+std::vector<LoraAdapterInfo> adapter_infos(const Bank& bank) {
+    std::vector<LoraAdapterInfo> infos;
+    infos.reserve(bank.pool().size());
+    for (const PoolEntry& entry : bank.pool()) {
+        LoraAdapterInfo info{.name = entry.name, .kind = entry.kind, .rank = entry.rank};
+        if (entry.kind == LoraAdapterKind::Decision) {
+            info.temperature  = entry.decision.temperature;
+            info.pointer_dim  = static_cast<std::uint32_t>(bank.spec().decision->pointer_dim);
+            info.description  = entry.decision.description;
+            info.release_date = entry.decision.release_date;
+        }
+        if (entry.kind == LoraAdapterKind::Embedding) {
+            info.embedding_dim       = static_cast<std::uint32_t>(entry.embedding.dim);
+            info.matryoshka_dims     = entry.embedding.matryoshka_dims;
+            info.default_instruction = entry.embedding.default_instruction;
+            info.max_item_tokens     = entry.embedding.max_item_tokens;
+            info.description         = entry.embedding.description;
+            info.release_date        = entry.embedding.release_date;
+        }
+        infos.push_back(std::move(info));
+    }
+    return infos;
 }
 
 void Bank::stage(std::uint32_t slot, std::size_t index, DeviceContext& device) {

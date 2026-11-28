@@ -40,6 +40,9 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
+from tools.convert.common import embedding_head as embedding
+from tools.convert.inkling2_mini.lora_inventory import EMBEDDING_POOLING_TOKEN
+
 HIDDEN = 2304
 LAYERS = 24
 EXPERTS = 128
@@ -184,9 +187,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--rslora", action="store_true", help="scale by alpha/sqrt(r)")
     parser.add_argument("--zero-b", action="store_true", help="B = 0: reproduces the base model exactly")
     parser.add_argument("--decision-head", action="store_true", help="also write decision_head.safetensors")
+    parser.add_argument(
+        "--embedding-head", type=int, metavar="D", help="also write an embedding head of width D"
+    )
     parser.add_argument("--head-std", type=float, default=0.9 / math.sqrt(HIDDEN))
     parser.add_argument("--temperature", type=float, default=1.4)
     args = parser.parse_args(argv)
+    if args.decision_head and args.embedding_head is not None:
+        parser.error("--decision-head and --embedding-head are mutually exclusive")
     if args.rank <= 0 or not math.isfinite(args.alpha) or args.alpha == 0:
         parser.error("--rank must be positive and --alpha finite and nonzero")
     try:
@@ -202,6 +210,15 @@ def main(argv: list[str] | None = None) -> None:
     (args.out / "adapter_config.json").write_text(json.dumps(config, indent=2) + "\n")
     if args.decision_head:
         write_decision_head(args.out / "decision_head.safetensors", args.seed, args.head_std, args.temperature)
+    if args.embedding_head is not None:
+        embedding.write_synthetic_head(
+            args.out / embedding.HEAD_FILE,
+            hidden=HIDDEN,
+            dim=args.embedding_head,
+            pooling_token=EMBEDDING_POOLING_TOKEN,
+            seed=args.seed,
+            sigma=args.head_std,
+        )
     size = sum(t.numel() * t.element_size() for t in tensors.values())
     print(f"{args.out}: {len(tensors)} tensors, {size / 2**20:.1f} MiB, sites {','.join(sites)}, {len(layers)} layers")
 

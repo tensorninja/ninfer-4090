@@ -32,6 +32,11 @@ weights and biases) is rounded to BF16, and its safetensors metadata is
 validated against the registered decision contract and stored as the
 ``decision/metadata`` resource.  ``--description`` and ``--release-date``
 override the model-card fields the head file carries.
+
+``--embedding-head <dir>/embedding_head.safetensors`` instead makes an embedding
+adapter: the trainer's linear head is rounded to BF16 and stored with its
+validated ``embedding/metadata`` (:mod:`tools.convert.common.embedding_head`).
+An adapter carries at most one head.
 """
 
 from __future__ import annotations
@@ -55,6 +60,7 @@ from tools.artifact.container import RAW_BYTES_V1
 from tools.artifact.container import ResourceSpec as ArtifactResourceSpec
 from tools.artifact.container import TensorSpec as ArtifactTensorSpec
 from tools.artifact.layouts import encode_direct
+from tools.convert.common import embedding_head as embedding
 from tools.convert.qwen3_8.common import conversion as family_conversion
 from tools.convert.qwen3_8_27b import lora_inventory as inventory
 
@@ -437,7 +443,10 @@ def convert(
     out_path: Path,
     zero_sites: frozenset[str] = frozenset(),
     decision_head: DecisionHead | None = None,
+    embedding_head: embedding.EmbeddingHead | None = None,
 ) -> dict[str, object]:
+    if decision_head is not None and embedding_head is not None:
+        _reject("an adapter carries a decision head or an embedding head, not both")
     started = time.perf_counter()
     config = load_adapter_config(adapter_dir)
     state = load_adapter_tensors(adapter_dir)
@@ -469,6 +478,8 @@ def convert(
                 inventory.DECISION_METADATA_OBJECT, RAW_BYTES_V1, len(metadata_bytes)
             ),
         )
+    if embedding_head is not None:
+        container_specs += embedding_head.specs()
     identity = ArtifactIdentity(inventory.MODEL_ID, inventory.WEIGHTS_ID)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     writer = ArtifactWriter(out_path, identity, container_specs)
@@ -490,6 +501,10 @@ def convert(
         for name, _shape in inventory.DECISION_HEAD_TENSORS:
             writer.write(name, encode_direct(decision_head.tensors[name], "BF16"))
         writer.write(inventory.DECISION_METADATA_OBJECT, metadata_bytes)
+    if embedding_head is not None:
+        for name, tensor in embedding_head.tensors.items():
+            writer.write(name, encode_direct(tensor, "BF16"))
+        writer.write(embedding.METADATA_OBJECT, embedding_head.metadata_bytes())
     writer.finish()  # raises unless every planned payload was written
 
     statistics = family_conversion.object_statistics(writer.objects)
@@ -517,7 +532,11 @@ def convert(
                 inventory.parameter_count(config.rank, live_sites) if live_sites else 0
             ),
         },
-        "kind": "decision" if decision_head is not None else "generative",
+        "kind": (
+            "decision"
+            if decision_head is not None
+            else "embedding" if embedding_head is not None else "generative"
+        ),
         "decision": (
             {
                 **decision_head.metadata,
@@ -525,6 +544,11 @@ def convert(
                 "head_source_dtype": decision_head.source_dtype,
             }
             if decision_head is not None
+            else None
+        ),
+        "embedding": (
+            {**embedding_head.metadata, "head_source": str(embedding_head.source)}
+            if embedding_head is not None
             else None
         ),
         "converter": {
@@ -560,25 +584,48 @@ def main() -> None:
         help=f"the trainer's {_DECISION_HEAD_FILE}; makes a System One decision adapter",
     )
     parser.add_argument(
-        "--description", default=None, help="decision model-card description (overrides the head)"
+        "--embedding-head",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=f"the trainer's {embedding.HEAD_FILE}; makes an embedding adapter",
+    )
+    parser.add_argument(
+        "--description", default=None, help="model-card description (overrides the head)"
     )
     parser.add_argument(
         "--release-date",
         default=None,
         metavar="YYYY-MM-DD",
-        help="decision model-card release date (overrides the head; default: the head's, "
+        help="model-card release date (overrides the head; default: the head's, "
              "else today in UTC)",
     )
     args = parser.parse_args()
-    if args.decision_head is None and (args.description is not None or args.release_date):
-        parser.error("--description and --release-date apply only with --decision-head")
+    if args.decision_head is not None and args.embedding_head is not None:
+        parser.error("--decision-head and --embedding-head are mutually exclusive")
+    has_head = args.decision_head is not None or args.embedding_head is not None
+    if not has_head and (args.description is not None or args.release_date):
+        parser.error("--description and --release-date need --decision-head or --embedding-head")
 
     head = (
         load_decision_head(args.decision_head, args.description, args.release_date)
         if args.decision_head is not None
         else None
     )
-    report = convert(args.adapter, args.out, frozenset(args.zero_sites), head)
+    embedding_head = None
+    if args.embedding_head is not None:
+        try:
+            embedding_head = embedding.load_embedding_head(
+                args.embedding_head,
+                hidden=inventory.HIDDEN,
+                max_dim=inventory.HIDDEN,
+                pooling_token=inventory.EMBEDDING_POOLING_TOKEN,
+                description=args.description,
+                release_date=args.release_date,
+            )
+        except ValueError as error:
+            _reject(str(error))
+    report = convert(args.adapter, args.out, frozenset(args.zero_sites), head, embedding_head)
     adapter = report["adapter"]
     objects = report["objects"]
     print(f"wrote {report['artifact']['path']}")
@@ -586,6 +633,11 @@ def main() -> None:
         decision = report["decision"]
         print(f"  decision adapter  temperature {decision['temperature']}  "
               f"release {decision['release_date']}")
+    if embedding_head is not None:
+        head_metadata = report["embedding"]
+        print(f"  embedding adapter  D {head_metadata['embedding_dim']}  "
+              f"matryoshka {head_metadata['matryoshka_dims']}  "
+              f"release {head_metadata['release_date']}")
     print(f"  rank {adapter['rank']}  alpha {adapter['lora_alpha']}  scale {adapter['folded_scale']}")
     print(f"  sites {', '.join(adapter['sites'])}")
     if adapter["zeroed_sites"]:

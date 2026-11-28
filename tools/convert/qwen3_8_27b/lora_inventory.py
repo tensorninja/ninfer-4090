@@ -309,6 +309,8 @@ ALL_SITE_KEYS: frozenset[str] = frozenset(SITE_KEYS)
 # model (temperature, description, release date) and the framing it must
 # reproduce (readout, escape rule, delimiters) is one JSON resource.  All five
 # objects are present together or not at all.
+# The token whose final-norm hidden state an embedding head reads (src/targets/qwen3_8 embedding.h).
+EMBEDDING_POOLING_TOKEN = "<|endoftext|>"
 DECISION_POINTER_DIM = 256
 DECISION_LOGIT_SCALE = 0.0625
 DECISION_FORMAT = "ninfer-decision-head"
@@ -375,9 +377,11 @@ __all__ = [
     "DECISION_METADATA_OBJECT",
     "DECISION_POINTER_DIM",
     "DECISION_READOUT",
+    "EMBEDDING_POOLING_TOKEN",
     "FULL_ATTENTION_LAYERS",
     "GDN_LAYERS",
     "LAYERS",
+    "LoraSiteSpec",
     "MAXIMUM_RANK",
     "MODEL_ID",
     "RECIPE_ID",
@@ -388,7 +392,6 @@ __all__ = [
     "SUPPORTED_HF_MODULES",
     "SUPPORTED_RANKS",
     "WEIGHTS_ID",
-    "LoraSiteSpec",
     "a_object_name",
     "b_object_name",
     "build_tensor_specs",

@@ -29,7 +29,15 @@ namespace ninfer {
 namespace {
 
 const char* adapter_kind_name(LoraAdapterKind kind) noexcept {
-    return kind == LoraAdapterKind::Decision ? "decision" : "generative";
+    switch (kind) {
+    case LoraAdapterKind::Decision:
+        return "decision";
+    case LoraAdapterKind::Embedding:
+        return "embedding";
+    case LoraAdapterKind::Generative:
+        break;
+    }
+    return "generative";
 }
 
 // Resolves a requested adapter name to its pool index. Residency is not consulted: every

@@ -17,7 +17,11 @@
 //
 // With a decision adapter it also gates the pointer-head region: planned only for a pool holding
 // a decision adapter, verbatim head bytes for a decision occupant, zeros for a generative one.
+// With two embedding adapters (NINFER_QWEN3_8_27B_LORA_EMBEDDING and _EMBEDDING_NARROW) it gates
+// the embedding-head region the same way (tests/targets/lora_embedding_pool.h).
 #include "targets/qwen3_8_27b/impl/load/lora_bindings.h"
+
+#include "targets/lora_embedding_pool.h"
 
 #include "runtime/lora/bank.h"
 
@@ -269,12 +273,20 @@ int main() {
     const char* wide     = env_or_null("NINFER_QWEN3_8_27B_LORA_ZERO");
     const char* narrow   = env_or_null("NINFER_QWEN3_8_27B_LORA_GDN_ONLY");
     const char* decision = env_or_null("NINFER_QWEN3_8_27B_LORA_DECISION");
-    if (wide == nullptr || (narrow == nullptr && decision == nullptr)) {
-        std::cout << "skip: NINFER_QWEN3_8_27B_LORA_ZERO and NINFER_QWEN3_8_27B_LORA_GDN_ONLY or "
-                     "NINFER_QWEN3_8_27B_LORA_DECISION are required\n";
+    const char* embedding        = env_or_null("NINFER_QWEN3_8_27B_LORA_EMBEDDING");
+    const char* embedding_narrow = env_or_null("NINFER_QWEN3_8_27B_LORA_EMBEDDING_NARROW");
+    const bool embeddings        = embedding != nullptr && embedding_narrow != nullptr;
+    if (wide == nullptr || (narrow == nullptr && decision == nullptr && !embeddings)) {
+        std::cout << "skip: NINFER_QWEN3_8_27B_LORA_ZERO and NINFER_QWEN3_8_27B_LORA_GDN_ONLY, "
+                     "NINFER_QWEN3_8_27B_LORA_DECISION or NINFER_QWEN3_8_27B_LORA_EMBEDDING{,"
+                     "_NARROW} are required\n";
         return 77;
     }
     if (decision != nullptr) { check_decision_pool(wide, decision); }
+    if (embeddings) {
+        ninfer::test::check_embedding_pool(lora_pool_spec(), embedding, embedding_narrow, wide,
+                                           check);
+    }
     if (narrow == nullptr) {
         if (failures != 0) {
             std::cerr << failures << " check(s) failed\n";

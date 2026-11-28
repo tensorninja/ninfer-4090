@@ -41,6 +41,14 @@ object with exactly these fields: `format` (`ninfer-decision-head`), `format_ver
 `readout` (`final_norm`), `escape` (`kev-v1`), `delimiters` (the five strings below), `description`,
 `release_date` (`YYYY-MM-DD`) and `base_model`.
 
+`--embedding-head "$peft/embedding_head.safetensors"` instead makes an embedding adapter, which
+serves only `/v1/embeddings`. It adds `embedding/head/weight` BF16 `[D,2304]`,
+`embedding/head/bias` `[D]` and `embedding/metadata`, with `D` in `[1, 2304]`. The metadata contract
+is the Qwen one ([§4.7](qwen3.8-27b-lora-adapters.md#47-embedding-adapters)) with `hidden_size`
+2304 and `pooling_token` `<|content_model_end_sampling|>` (EOS 200006). An adapter carries at most
+one head. A pool holding an embedding adapter adds an embedding-head region of its largest `D` to
+every slot, (D × 2304 + D) × 2 B, about 10 MiB at D = 2304.
+
 ## Sites and application order
 
 `N` indexes the 24 stored layers. Each targeted module has its own factors, even when several

@@ -1,6 +1,7 @@
 #include "targets/inkling2_mini/impl/load/lora_bindings.h"
 
 #include <ninfer/targets/inkling2/decision.h>
+#include <ninfer/targets/inkling2/embedding.h>
 
 #include "targets/inkling2_mini/impl/config.h"
 
@@ -83,6 +84,10 @@ runtime::lora::PoolSpec lora_pool_spec() {
             runtime::lora::DecisionHeadSpec{.hidden      = DecisionConfig::hidden,
                                             .pointer_dim = DecisionConfig::pointer_dim,
                                             .delimiters  = inkling2::kDecisionDelimiterNames},
+        .embedding =
+            runtime::lora::EmbeddingHeadSpec{.hidden        = EmbeddingConfig::hidden,
+                                             .max_dim       = EmbeddingConfig::max_dim,
+                                             .pooling_token = inkling2::kEmbeddingPoolingToken},
     };
 }
 

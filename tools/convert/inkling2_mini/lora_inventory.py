@@ -8,6 +8,8 @@ IDENTITY = ArtifactIdentity("inkling-2-mini", "lora-bf16")
 LAYERS = 24
 SUPPORTED_RANKS = (8, 16, 32, 64)
 HIDDEN = 2304
+# The token whose final-norm hidden state an embedding head reads (EOS 200006).
+EMBEDDING_POOLING_TOKEN = "<|content_model_end_sampling|>"
 EXPERTS = 128
 
 

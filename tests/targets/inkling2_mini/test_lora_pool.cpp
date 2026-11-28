@@ -9,6 +9,7 @@
 //
 // The pool identity is the base model: a Qwen adapter cannot enter an Inkling pool and an
 // Inkling adapter cannot enter a Qwen pool. This test never loads a base model.
+#include "targets/lora_embedding_pool.h"
 #include "targets/inkling2_mini/impl/load/lora_bindings.h"
 
 #if NINFER_BUILD_QWEN3_8_27B
@@ -216,6 +217,16 @@ int main() {
                      "adapter is not checked\n";
     }
 #endif
+
+    const char* embedding        = env_or_null("NINFER_INKLING2_MINI_LORA_EMBEDDING");
+    const char* embedding_narrow = env_or_null("NINFER_INKLING2_MINI_LORA_EMBEDDING_NARROW");
+    if (embedding != nullptr && embedding_narrow != nullptr) {
+        ninfer::test::check_embedding_pool(lora_pool_spec(), embedding, embedding_narrow, attention,
+                                           check);
+    } else {
+        std::cout << "  NINFER_INKLING2_MINI_LORA_EMBEDDING{,_NARROW} unset: the embedding-head "
+                     "region is not checked\n";
+    }
 
     PoolDirectory pool("union");
     pool.add("attention", attention).add("experts", experts);

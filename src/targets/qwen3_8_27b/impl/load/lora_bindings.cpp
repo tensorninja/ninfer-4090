@@ -1,6 +1,7 @@
 #include "targets/qwen3_8_27b/impl/load/lora_bindings.h"
 
 #include <ninfer/targets/qwen3_8/decision.h>
+#include <ninfer/targets/qwen3_8/embedding.h>
 
 #include "targets/qwen3_8_27b/impl/config.h"
 
@@ -104,6 +105,10 @@ runtime::lora::PoolSpec lora_pool_spec() {
         .decision = runtime::lora::DecisionHeadSpec{.hidden      = DecisionConfig::hidden,
                                                     .pointer_dim = DecisionConfig::pointer_dim,
                                                     .delimiters = qwen3_8::kDecisionDelimiterNames},
+        .embedding =
+            runtime::lora::EmbeddingHeadSpec{.hidden        = EmbeddingConfig::hidden,
+                                             .max_dim       = EmbeddingConfig::max_dim,
+                                             .pooling_token = qwen3_8::kEmbeddingPoolingToken},
     };
 }
 
