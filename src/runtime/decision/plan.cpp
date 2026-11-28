@@ -27,6 +27,17 @@ void validate_layout(const DecisionLayout& layout) {
                     "decision option readouts must ascend inside the branch");
             }
         }
+        // Images lie inside the instructions: after the question delimiter, before the first
+        // option's readout, in order and disjoint.
+        std::uint64_t image_end = 1;
+        for (const DecisionBranchImage& image : branch.images) {
+            if (image.count == 0 || image.offset < image_end ||
+                static_cast<std::uint64_t>(image.offset) + image.count > readouts.front()) {
+                throw std::invalid_argument(
+                    "decision question images must lie in order inside the instructions");
+            }
+            image_end = static_cast<std::uint64_t>(image.offset) + image.count;
+        }
         cursor += branch.length;
     }
     if (cursor != layout.branch_tokens.size()) {
@@ -87,11 +98,45 @@ PassReadouts pass_readouts(const DecisionLayout& layout, const DecisionPlan::Pas
         for (const std::uint32_t readout : branch.option_readouts) {
             out.key_columns.push_back(column + static_cast<std::int32_t>(readout));
         }
+        for (const DecisionBranchImage& image : branch.images) {
+            out.images.push_back(
+                ImageRun{.column = column + static_cast<std::int32_t>(image.offset),
+                         .count  = static_cast<std::int32_t>(image.count),
+                         .item   = image.item,
+                         .first  = 0});
+        }
     }
     if (out.ids.size() != pass.columns) {
         throw std::logic_error("decision pass does not hold its planned columns");
     }
     return out;
+}
+
+std::vector<ImageRun> chunk_image_runs(const DecisionBranch& branch, std::uint32_t begin,
+                                       std::uint32_t end) {
+    std::vector<ImageRun> runs;
+    for (const DecisionBranchImage& image : branch.images) {
+        const std::uint32_t first = std::max(image.offset, begin);
+        const std::uint32_t last  = std::min(image.offset + image.count, end);
+        if (first >= last) { continue; }
+        runs.push_back(ImageRun{.column = static_cast<std::int32_t>(first - begin),
+                                .count  = static_cast<std::int32_t>(last - first),
+                                .item   = image.item,
+                                .first  = first - image.offset});
+    }
+    return runs;
+}
+
+bool images_after(const DecisionLayout& layout, const DecisionPlan& plan, std::size_t next_pass,
+                  std::size_t next_long) noexcept {
+    const auto shows = [&](std::uint32_t index) { return !layout.branches[index].images.empty(); };
+    for (std::size_t pass = next_pass; pass < plan.passes.size(); ++pass) {
+        if (std::ranges::any_of(plan.passes[pass].branches, shows)) { return true; }
+    }
+    for (std::size_t index = next_long; index < plan.long_branches.size(); ++index) {
+        if (shows(plan.long_branches[index])) { return true; }
+    }
+    return false;
 }
 
 void store_pass_probabilities(const DecisionPlan::Pass& pass, const PassReadouts& readouts,

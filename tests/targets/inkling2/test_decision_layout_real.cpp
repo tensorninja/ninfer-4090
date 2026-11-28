@@ -165,6 +165,78 @@ void check_images(const Frontend& frontend, const Frontend& text_only) {
     }
 }
 
+// Question images render as the state's placeholder runs inside the branch, leave the state
+// untouched, encode each distinct image once and charge the Vision budget once per image.
+void check_question_images(const Frontend& frontend, const Frontend& text_only) {
+    const DecisionInput plain{
+        .state     = {user_item(text_parts("S"))},
+        .questions = {{text_parts("Compare"), {"no", "yes"}}, {text_parts("Pick"), {"no", "yes"}}},
+        .overflow  = DecisionStateOverflow::Reject};
+    DecisionInput input             = plain;
+    input.questions[0].instructions = {{.text = "A"}, image(41, 1, 17), {.text = "B"}};
+    input.questions[1].instructions = {image(41, 1, 17), image(40, 81, 31)};
+    const auto prompt               = frontend.prepare_decision(input);
+    const auto reference            = frontend.prepare_decision(plain);
+    CHECK(prompt.state.token_ids == reference.state.token_ids && !prompt.state.has_media());
+    CHECK(prompt.state.preprocessing_digest == reference.state.preprocessing_digest);
+    CHECK(prompt.branch_tokens ==
+          std::vector<TokenId>{200012, 32,     200005, 200054, 200054, 33,     200013,
+                               316,    200014, 200013, 4298,   200014, 200015, 200012,
+                               200005, 200054, 200054, 200005, 200054, 200054, 200054,
+                               200013, 316,    200014, 200013, 4298,   200014, 200015});
+    CHECK(prompt.branches.size() == 2 && prompt.branches[1].begin == 13);
+    const auto& first  = prompt.branches[0].images;
+    const auto& second = prompt.branches[1].images;
+    CHECK(first.size() == 1 && first[0].offset == 3 && first[0].count == 2 && first[0].item == 0);
+    CHECK(second.size() == 2 && second[0].offset == 2 && second[0].count == 2 &&
+          second[0].item == 0 && second[1].offset == 5 && second[1].count == 3 &&
+          second[1].item == 1);
+    CHECK(prompt.branches[0].option_readouts == std::vector<std::uint32_t>{8, 11});
+    CHECK(prompt.summary.images == 3 && prompt.summary.vision_tokens == 7 &&
+          prompt.summary.encoded_images == 2 && prompt.summary.encoded_vision_tokens == 5);
+    CHECK(prompt.branch_media.images.size() == 2 &&
+          prompt.branch_media.state_images == std::vector<std::int32_t>{-1, -1});
+    CHECK(prompt.branch_media.images[1].patch_width == 2 &&
+          prompt.branch_media.images[1].patch_height == 6);
+
+    // A question image repeating a state image is not charged again; the next distinct one is,
+    // and its error names the request-wide index with the state's images first.
+    input.state       = {user_item({{.text = "S"}, image(41, 1, 17)})};
+    const auto repeat = frontend.prepare_decision(input);
+    CHECK(repeat.branch_media.state_images == std::vector<std::int32_t>{0, -1});
+    CHECK(repeat.summary.images == 4 && repeat.summary.encoded_images == 3);
+    input.questions[1].instructions.push_back(image(1, 1, 0));
+    try {
+        (void)frontend.prepare_decision(input);
+        CHECK(false);
+    } catch (const DecisionMediaError& error) {
+        CHECK(error.kind() == DecisionMediaErrorKind::BudgetExceeded && error.image_index() == 4);
+    }
+    input.questions[1].instructions.back().image.bytes.clear();
+    try {
+        (void)frontend.prepare_decision(input);
+        CHECK(false);
+    } catch (const DecisionMediaError& error) {
+        CHECK(error.kind() == DecisionMediaErrorKind::InvalidMedia && error.image_index() == 4);
+    }
+    input.questions[1].instructions.pop_back();
+    try {
+        (void)text_only.prepare_decision(input);
+        CHECK(false);
+    } catch (const RequestError& error) { CHECK(error.kind() == RequestErrorKind::Unavailable); }
+
+    // The 128-image limit counts every occurrence, the Vision budget each distinct image.
+    input.questions[1].instructions.assign(126, image(41, 1, 17));
+    CHECK(frontend.prepare_decision(input).summary.images == 128);
+    input.questions[1].instructions.push_back(image(41, 1, 17));
+    try {
+        (void)frontend.prepare_decision(input);
+        CHECK(false);
+    } catch (const RequestError& error) {
+        CHECK(error.kind() == RequestErrorKind::MediaBudgetExceeded);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -183,8 +255,10 @@ int main() {
         const auto text_only = make_frontend(resources, tokenizer);
         check_layout(text_only, *tokenizer);
         check_limits(text_only);
-        check_images(make_frontend(resources, tokenizer, {.vision = true, .vision_max_tokens = 5}),
-                     text_only);
+        const auto vision =
+            make_frontend(resources, tokenizer, {.vision = true, .vision_max_tokens = 5});
+        check_images(vision, text_only);
+        check_question_images(vision, text_only);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

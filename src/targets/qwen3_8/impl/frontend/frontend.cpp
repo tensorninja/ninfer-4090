@@ -1043,16 +1043,16 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     if (input.questions.empty()) {
         throw std::invalid_argument("a decision needs at least one question");
     }
-    const bool has_images = std::ranges::any_of(input.state, [](const DecisionItem& item) {
-        return std::ranges::any_of(item.parts, [](const DecisionPart& part) {
-            return part.kind == DecisionPartKind::Image;
-        });
-    });
-    if (has_images && !impl_->vision_enabled) {
+    const std::size_t images = runtime::decision::count_images(input);
+    if (images != 0 && !impl_->vision_enabled) {
         throw std::invalid_argument("Vision is disabled for this Engine");
     }
+    if (images > runtime::decision::kMaxImages) {
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                           "a decision holds at most 128 images");
+    }
     fi::ProcessorOptions options = impl_->processor;
-    options.max_media_items      = 128;
+    options.max_media_items      = runtime::decision::kMaxImages;
     options.max_prompt_tokens    = runtime::decision::kMaxStateTokens;
     fi::ProcessedDecisionState processed;
     try {
@@ -1063,11 +1063,21 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     prompt.summary.discarded_state_tokens = processed.discarded_state_tokens;
     prompt.summary.images          = static_cast<std::uint32_t>(processed.input.stats.media_items);
     prompt.summary.vision_tokens = static_cast<std::uint32_t>(processed.input.stats.vision_tokens);
-    prompt.state                 = convert_processed(std::move(processed.input));
+    const std::size_t state_images = processed.input.vision_items.size();
+    fi::DecisionBranchImages branch_images(*impl_->tokenizer, options, processed.input);
+    prompt.state                   = convert_processed(std::move(processed.input));
     const fi::Tokenizer& tokenizer = *impl_->tokenizer;
     runtime::decision::layout_decision_branches(
-        [&](std::string_view text) { return tokenizer.encode(text); }, *impl_->decision_delimiters,
-        input, prompt.state.token_ids.size(), prompt);
+        [&](std::string_view text) { return tokenizer.encode(text); },
+        [&](const DecisionPart& part, std::size_t index) { return branch_images.add(part, index); },
+        *impl_->decision_delimiters, input, prompt.state.token_ids.size(), state_images, prompt);
+    if (runtime::decision::has_branch_images(prompt)) {
+        fi::ProcessedInput store      = std::move(branch_images).finish();
+        prompt.branch_media.positions = fi::decision_branch_positions(
+            prompt, store,
+            static_cast<std::int32_t>(prompt.state.token_ids.size()) + prompt.state.rope_delta);
+        prompt.branch_media.store = convert_processed(std::move(store));
+    }
     prompt.prepare_seconds = std::chrono::duration<double>(Clock::now() - start).count();
     prompt.state.prepare.seconds = prompt.prepare_seconds;
     return prompt;

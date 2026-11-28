@@ -156,7 +156,18 @@ prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt
 // One System One branch pass over the resident prefix [0, state.text_kv_base); see
 // TextContext::decision_pass. `state` carries no MTP or DFlash backend.
 void decision_pass(PrefillContext& state, std::span<const TokenId> ids,
-                   std::span<const runtime::decision::Segment> segments);
+                   std::span<const runtime::decision::Segment> segments,
+                   std::span<const std::int32_t> rope_positions = {},
+                   const DecisionImages* images                 = nullptr);
+
+// One chunk of a long decision branch that shows question images: `row` is the state then the
+// branch, `positions` its axis-major [3, row] MRoPE positions, and the runs of `images` address
+// the chunk's columns. Runs in state.phase and samples nothing.
+[[nodiscard]] PrefillChunkResult prefill_decision_chunk(PrefillContext& state,
+                                                        std::span<const TokenId> row,
+                                                        std::span<const std::int32_t> positions,
+                                                        std::uint32_t nominal_length,
+                                                        const DecisionImages& images);
 
 struct MtpBridgeInput {
     const Tensor* previous_hidden = nullptr;

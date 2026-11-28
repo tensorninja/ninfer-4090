@@ -97,6 +97,10 @@ struct RequestBasePlanImpl<NINFER_QWEN38_VARIANT> {
     // Present for a System One decision, which prefills its state and branches and reads its
     // pointer head instead of generating.
     std::shared_ptr<const runtime::decision::DecisionPlan> decision;
+    // A decision's distinct question images (DecisionBranchMedia::store), which it encodes once
+    // after its state, and the bytes of their encoded rows.
+    std::shared_ptr<const qwen3_8::VisionControl> branch_vision_control;
+    std::size_t branch_vision_bytes = 0;
 };
 
 template <>
@@ -123,6 +127,7 @@ struct RequestPlanImpl<NINFER_QWEN38_VARIANT> {
     std::uint32_t text_kv_page_ceiling        = 0;
     std::uint32_t backend_kv_page_ceiling     = 0;
     std::shared_ptr<const runtime::decision::DecisionPlan> decision;
+    std::shared_ptr<const qwen3_8::VisionControl> branch_vision_control;
 };
 
 } // namespace ninfer::targets::qwen3_8::detail
@@ -321,6 +326,17 @@ struct RequestControl {
         std::uint32_t long_cursor = 0;
         std::vector<TokenId> long_row;
         std::uint32_t long_keys = 0;
+        // Question images: their Vision controls, the BF16 [hidden, rows] store their encoded
+        // rows land in (the request transient, or the leased KV tail), each item's first store
+        // row, the next item to encode and, for a long branch showing one, its row positions.
+        std::shared_ptr<const qwen3_8::VisionControl> branch_vision;
+        Tensor branch_store;
+        std::vector<std::uint32_t> branch_rows;
+        std::size_t next_image = 0;
+        std::vector<CudaEventTimer> branch_timers;
+        std::vector<std::int32_t> long_positions;
+        // Host media payloads (state, question images) not yet released.
+        std::uint32_t media_payloads = 0;
         DecisionOutcome outcome;
         bool complete = false;
     };
@@ -625,6 +641,8 @@ private:
     // One chunk of the current long branch; returns the branch tokens it computed.
     [[nodiscard]] std::uint32_t decision_long_unit(SequenceState& sequence,
                                                    RequestControl::Decision& decision);
+    // Encodes the next distinct question image into the decision's image store.
+    void decision_image_unit(RequestControl::Decision& decision);
     void enqueue_dflash_context_append(std::span<const std::uint32_t> lanes,
                                        std::span<const std::uint32_t> starts,
                                        std::span<const std::uint32_t> counts);

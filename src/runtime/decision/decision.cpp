@@ -94,8 +94,27 @@ user_state_parts(std::span<const DecisionItem> state) {
     return parts;
 }
 
-void layout_decision_branches(const TextEncoder& encode, const Delimiters& delimiters,
-                              const DecisionInput& input, std::size_t state_tokens,
+std::size_t count_images(const DecisionInput& input) noexcept {
+    const auto images = [](const std::vector<DecisionPart>& parts) {
+        return static_cast<std::size_t>(std::ranges::count_if(
+            parts, [](const DecisionPart& part) { return part.kind == DecisionPartKind::Image; }));
+    };
+    std::size_t count = 0;
+    for (const DecisionItem& item : input.state) { count += images(item.parts); }
+    for (const DecisionQuestion& question : input.questions) {
+        count += images(question.instructions);
+    }
+    return count;
+}
+
+bool has_branch_images(const DecisionLayout& layout) noexcept {
+    return std::ranges::any_of(layout.branches,
+                               [](const DecisionBranch& branch) { return !branch.images.empty(); });
+}
+
+void layout_decision_branches(const TextEncoder& encode, const ImageEncoder& image,
+                              const Delimiters& delimiters, const DecisionInput& input,
+                              std::size_t state_tokens, std::size_t state_images,
                               DecisionLayout& layout) {
     if (input.questions.empty()) {
         throw std::invalid_argument("a decision needs at least one question");
@@ -103,12 +122,16 @@ void layout_decision_branches(const TextEncoder& encode, const Delimiters& delim
     std::vector<TokenId>& tokens = layout.branch_tokens;
     const auto state             = checked_u32(state_tokens);
 
-    DecisionSummary& summary = layout.summary;
-    summary.state_tokens     = state;
-    summary.questions        = checked_u32(input.questions.size());
+    DecisionSummary& summary      = layout.summary;
+    summary.state_tokens          = state;
+    summary.questions             = checked_u32(input.questions.size());
+    summary.encoded_images        = summary.images;
+    summary.encoded_vision_tokens = summary.vision_tokens;
     layout.branches.reserve(input.questions.size());
 
     const std::uint32_t row_budget = kMaxRowTokens - state;
+    std::size_t image_index        = state_images;
+    std::vector<bool> encoded;
     for (const DecisionQuestion& question : input.questions) {
         if (question.options.empty() || question.options.size() > kMaximumDecisionOptions) {
             throw std::invalid_argument("a decision question needs 1 to 255 options");
@@ -119,10 +142,30 @@ void layout_decision_branches(const TextEncoder& encode, const Delimiters& delim
         tokens.push_back(delimiters.question);
         std::string instructions;
         for (const DecisionPart& part : question.instructions) {
-            if (part.kind != DecisionPartKind::Text) {
-                throw DecisionInputError("question images are not supported yet");
+            if (part.kind == DecisionPartKind::Text) {
+                instructions += part.text;
+                continue;
             }
-            instructions += part.text;
+            append_text(tokens, encode, instructions);
+            instructions.clear();
+            BranchImage rendered = image(part, image_index++);
+            if (rendered.count == 0 || rendered.first > rendered.tokens.size() ||
+                rendered.count > rendered.tokens.size() - rendered.first) {
+                throw std::logic_error("question image rows lie outside its tokens");
+            }
+            branch.images.push_back(
+                DecisionBranchImage{.offset = checked_u32(tokens.size() + rendered.first - begin),
+                                    .count  = rendered.count,
+                                    .item   = rendered.item});
+            tokens.insert(tokens.end(), rendered.tokens.begin(), rendered.tokens.end());
+            summary.images += 1;
+            summary.vision_tokens += rendered.count;
+            if (rendered.item >= encoded.size()) { encoded.resize(rendered.item + 1, false); }
+            if (!encoded[rendered.item]) {
+                encoded[rendered.item] = true;
+                summary.encoded_images += 1;
+                summary.encoded_vision_tokens += rendered.count;
+            }
         }
         append_text(tokens, encode, instructions);
         branch.option_readouts.reserve(question.options.size());

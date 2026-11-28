@@ -168,6 +168,40 @@ ninfer::DecisionInput with_images(ninfer::DecisionInput input, std::uint8_t colo
     return input;
 }
 
+bool has_question_images(const ninfer::DecisionInput& input) {
+    return std::ranges::any_of(input.questions, [](const ninfer::DecisionQuestion& question) {
+        return std::ranges::any_of(question.instructions, [](const ninfer::DecisionPart& part) {
+            return part.kind == ninfer::DecisionPartKind::Image;
+        });
+    });
+}
+
+ninfer::DecisionPart image_part(ninfer::OwnedMedia media) {
+    return {.kind = ninfer::DecisionPartKind::Image, .image = std::move(media)};
+}
+
+// A text-only state, two questions showing the same 80x80 picture (4 Vision cells), the triage
+// questions, and a long catalogue question whose 640x480 picture (192 cells) straddles the
+// first chunk boundary of its branch.
+ninfer::DecisionInput question_image_decision(std::uint32_t sentences, std::uint32_t seed) {
+    ninfer::DecisionInput input{.state     = {{.parts = {{.text = ticket_text(sentences, seed)}}}},
+                                .questions = triage_questions()};
+    input.questions.insert(input.questions.begin(),
+                           {{.instructions = {{.text = "Which colour dominates this picture? "},
+                                              image_part(picture(70, 80, 80)),
+                                              {.text = " Answer with one option."}},
+                             .options      = {"red", "green", "blue"}},
+                            {.instructions = {image_part(picture(70, 80, 80)),
+                                              {.text = "Is this picture a checkerboard?"}},
+                             .options      = {"false", "true"}}});
+    ninfer::DecisionQuestion catalogue = catalogue_question();
+    catalogue.instructions             = {{.text = ticket_text(36, seed + 1)},
+                                          image_part(picture(200, 640, 480)),
+                                          {.text = catalogue.instructions.front().text}};
+    input.questions.push_back(std::move(catalogue));
+    return input;
+}
+
 ninfer::DecisionOptions decider(bool reuse) {
     return {.adapter = kDeciderName, .allow_prefix_reuse = reuse};
 }
@@ -262,9 +296,12 @@ void verify_cold_repeat(ninfer::Engine& engine, const ninfer::DecisionInput& inp
                2ULL * first.summary.input_tokens(),
            label + ": decision prefill accounting");
     if (first.summary.images != 0) {
+        // State images encode inside state time, question images inside branch time.
+        const double budget = first.timings.state_seconds +
+                              (has_question_images(input) ? first.timings.branch_seconds : 0.0);
         expect(first.summary.vision_tokens != 0 && first.timings.vision_seconds > 0 &&
-                   first.timings.vision_seconds <= first.timings.state_seconds,
-               label + ": image telemetry omitted Vision or counted it outside state time");
+                   first.timings.vision_seconds <= budget,
+               label + ": image telemetry omitted Vision or counted it outside its unit time");
     }
     std::cout << label << ": state " << first.summary.state_tokens << " branches "
               << first.summary.branch_tokens << " passes " << first.branch_passes << " long chunks "
@@ -335,10 +372,13 @@ void verify_retained_state(ninfer::Engine& engine, const ninfer::DecisionInput& 
            label + ": the retained decision state was not evicted from L1");
     const std::uint64_t restores = engine.runtime_stats().continuation_l2_restore_successes;
     const ninfer::DecisionResult restored = decide(engine, input, true);
+    // Question images are encoded for every decision; only state images come from the cache.
+    const bool question_images = has_question_images(input);
     expect(restored.state_source == ninfer::ContinuationSource::L2 &&
                restored.reused_state_tokens == restored.summary.state_tokens &&
                restored.reused_state_tokens > 0 && restored.timings.restore_seconds > 0 &&
-               restored.timings.state_seconds == 0 && restored.timings.vision_seconds == 0,
+               restored.timings.state_seconds == 0 &&
+               (question_images || restored.timings.vision_seconds == 0),
            label + ": a decision whose state left L1 did not restore it from L2");
     expect(engine.runtime_stats().continuation_l2_restore_successes == restores + 1,
            label + ": the L2 decision restore was not counted");
@@ -443,6 +483,36 @@ void verify_overflow(const ninfer::Engine& engine) {
            "a state within the limit was truncated");
 }
 
+// A question repeating the state's 800x800 picture (400 cells) is charged once against the
+// 512-cell budget and reads the state's rows; over a resident state those rows are encoded for
+// the question alone.
+void verify_question_repeats_state_image(ninfer::Engine& engine) {
+    const auto shared = picture(150, 800, 800);
+    const ninfer::DecisionInput input{
+        .state     = {{.parts = {image_part(shared), {.text = ticket_text(6, 7)}}}},
+        .questions = {{.instructions = {image_part(shared), {.text = "Is this the same picture?"}},
+                       .options      = {"false", "true"}},
+                      triage_questions().front()}};
+    const ninfer::DecisionResult cold = decide(engine, input, true);
+    expect(well_formed(cold, input) && cold.summary.images == 2 &&
+               cold.state_source == ninfer::ContinuationSource::None,
+           "a question repeating the state image did not run cold");
+    const ninfer::DecisionResult again = decide(engine, input, true);
+    expect(again.state_source == ninfer::ContinuationSource::L1 &&
+               again.timings.vision_seconds > 0 && again.probabilities == cold.probabilities,
+           "a question repeating a resident state image differs from the cold decision");
+}
+
+// The same image question as one packed pass and, at 128 columns, as a long branch whose image
+// cells straddle chunk boundaries. The state fits one chunk in both.
+ninfer::DecisionInput packed_image_question() {
+    return {.state     = {{.parts = {{.text = ticket_text(6, 21)}}}},
+            .questions = {{.instructions = {{.text = "Which colour dominates this picture? "},
+                                            image_part(picture(90, 640, 480)),
+                                            {.text = " Answer with one option."}},
+                           .options      = {"red", "green", "blue"}}}};
+}
+
 ninfer::EngineOptions engine_options(const char* weights, const PoolDirectory* pool) {
     ninfer::EngineOptions options;
     options.artifact_path            = weights;
@@ -506,6 +576,47 @@ std::string decision_image_after_chat(const char* weights, const PoolDirectory& 
     return ids.front();
 }
 
+// The packed image question as one pass and as a long branch, and under dynamic Vision, whose
+// question images encode into the leased KV tail, bit for bit the resident encoder's answers.
+void verify_long_image_branch(const char* weights, const PoolDirectory& pool) {
+    const ninfer::DecisionInput image_question = packed_image_question();
+    const auto shared                          = picture(150, 800, 800);
+    const ninfer::DecisionInput repeat{
+        .state     = {{.parts = {image_part(shared), {.text = ticket_text(6, 7)}}}},
+        .questions = {{.instructions = {image_part(shared), {.text = "Is this the same picture?"}},
+                       .options      = {"false", "true"}},
+                      {.instructions = {image_part(picture(40, 200, 120)), {.text = "Is it dark?"}},
+                       .options      = {"false", "true"}}}};
+    ninfer::DecisionResult packed;
+    ninfer::DecisionResult resident;
+    {
+        ninfer::Engine engine(engine_options(weights, &pool));
+        packed   = decide(engine, image_question, false);
+        resident = decide(engine, repeat, false);
+    }
+    {
+        auto dynamic        = engine_options(weights, &pool);
+        dynamic.vision_mode = ninfer::VisionMode::Dynamic;
+        // The lease and an image prompt must fit the pool, as in tools/smoke/serve_inkling.py.
+        dynamic.max_context = 4 * kMaxContext;
+        dynamic.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(8 * kMaxContext);
+        ninfer::Engine engine(dynamic);
+        expect(engine.load_summary().vision_mode == ninfer::VisionMode::Dynamic,
+               "the dynamic Vision Engine resolved another mode");
+        expect(decide(engine, image_question, false).probabilities == packed.probabilities &&
+                   decide(engine, repeat, false).probabilities == resident.probabilities,
+               "question images under dynamic Vision differ from resident Vision");
+    }
+    auto narrow          = engine_options(weights, &pool);
+    narrow.prefill_chunk = 128;
+    ninfer::Engine engine(narrow);
+    const ninfer::DecisionResult chunked = decide(engine, image_question, false);
+    const float worst                    = max_difference(chunked, packed);
+    std::cout << "question image long vs packed max |dp| " << worst << '\n';
+    expect(packed.branch_passes == 1 && chunked.long_branch_chunks >= 2 && worst <= kPackingBar,
+           "a long image branch moved beyond the bar from its packed pass");
+}
+
 int run(const char* weights, const char* decision) {
     std::vector<ninfer::TokenId> reference;
     {
@@ -530,23 +641,31 @@ int run(const char* weights, const char* decision) {
     const auto first_image = decision_image_after_chat(weights, pool, 5);
     expect(decision_image_after_chat(weights, pool, 11) == first_image,
            "preceding DSpark chat changed the decision image payload");
-    ninfer::Engine engine(engine_options(weights, &pool));
-    verify_registration(engine);
-    const ninfer::DecisionInput ringed = mixed_decision(100, 1);
-    const ninfer::DecisionInput deep   = mixed_decision(330, 2);
-    verify_cold_repeat(engine, ringed, "1k state");
-    verify_cold_repeat(engine, deep, "4k state");
-    verify_cold_repeat(engine, with_images(mixed_decision(60, 3)), "image state");
-    verify_questions_are_independent(engine, ringed, "1k state");
-    verify_questions_are_independent(engine, deep, "4k state");
-    auto two_long = deep;
-    two_long.questions.push_back(catalogue_question());
-    verify_retained_state(engine, two_long, "4k state with two long branches");
-    verify_retained_state(engine, with_images(mixed_decision(60, 9)), "image state");
-    verify_prefix_continuation(engine);
-    verify_chat_is_unaffected(engine, reference);
-    verify_adapter_kinds_do_not_cross(engine);
-    verify_overflow(engine);
+    {
+        ninfer::Engine engine(engine_options(weights, &pool));
+        verify_registration(engine);
+        const ninfer::DecisionInput ringed = mixed_decision(100, 1);
+        const ninfer::DecisionInput deep   = mixed_decision(330, 2);
+        verify_cold_repeat(engine, ringed, "1k state");
+        verify_cold_repeat(engine, deep, "4k state");
+        verify_cold_repeat(engine, with_images(mixed_decision(60, 3)), "image state");
+        verify_questions_are_independent(engine, ringed, "1k state");
+        verify_questions_are_independent(engine, deep, "4k state");
+        auto two_long = deep;
+        two_long.questions.push_back(catalogue_question());
+        verify_retained_state(engine, two_long, "4k state with two long branches");
+        verify_retained_state(engine, with_images(mixed_decision(60, 9)), "image state");
+        const ninfer::DecisionInput questioned = question_image_decision(100, 13);
+        verify_cold_repeat(engine, questioned, "question images");
+        verify_questions_are_independent(engine, questioned, "question images");
+        verify_retained_state(engine, question_image_decision(60, 9), "question images");
+        verify_question_repeats_state_image(engine);
+        verify_prefix_continuation(engine);
+        verify_chat_is_unaffected(engine, reference);
+        verify_adapter_kinds_do_not_cross(engine);
+        verify_overflow(engine);
+    }
+    verify_long_image_branch(weights, pool);
     return failures == 0 ? 0 : 1;
 }
 

@@ -338,6 +338,47 @@ class RefModel:
             state.position += len(part)
             state.kv.length = state.position
 
+    def append_multimodal_hidden(
+        self, batch: MultimodalBatch, vision: VisionOutput, offset: int, length: int,
+        rows: Sequence[int],
+    ) -> torch.Tensor:
+        """Append `batch` tokens `[offset, offset + length)` at the resident cursor with the
+        batch's own three-axis positions and visual rows; return final-norm hidden at `rows`.
+
+        `rows` are offsets into the span. The resident position delta is left as it is, so the
+        span's positions are the batch's alone. No logits, sampling or MTP run.
+        """
+        _, state = self._ready()
+        if length <= 0 or offset < 0 or offset + length > batch.prompt_length:
+            raise ValueError("multimodal span lies outside its batch")
+        if state.position + length > state.capacity:
+            raise ValueError("prefill exceeds prepared context capacity")
+        if any(not 0 <= row < length for row in rows):
+            raise ValueError("hidden rows must lie inside the prefilled span")
+        ids = batch.input_ids.tolist()
+        hidden = torch.empty(len(rows), CFG.hidden, device=self.device, dtype=torch.bfloat16)
+        tap = NullTap()
+        for chunk, begin in enumerate(range(0, length, self.prefill_chunk)):
+            count = min(self.prefill_chunk, length - begin)
+            x = self.embed(ids[offset + begin : offset + begin + count])
+            batch.scatter_visual_embeddings_(
+                x, vision.image_embeddings, vision.video_embeddings, offset=offset + begin
+            )
+            positions = batch.position_ids[:, offset + begin : offset + begin + count].to(
+                device=self.device, dtype=torch.int32
+            )
+            x = run_text(self, x, positions, state.position, phase="prefill", step=0,
+                         chunk=chunk, tap=tap)
+            state.position += count
+            state.kv.length = state.position
+            picked = [(index, row - begin) for index, row in enumerate(rows)
+                      if begin <= row < begin + count]
+            if picked:
+                source = torch.tensor([row for _, row in picked], device=self.device)
+                target = torch.tensor([index for index, _ in picked], device=self.device)
+                hidden[target] = self.final_hidden(x.index_select(0, source))
+        return hidden
+
     def prefill(
         self,
         ids: Iterable[int],

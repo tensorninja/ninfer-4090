@@ -41,8 +41,9 @@ states, branches longer than a pass) through the engine CLI with every state col
 The reference needs the GPU alone after the engine runs; its result is reused while its inputs
 are unchanged. `report.json` in the work directory holds every number.
 
-Image decisions use native OpenAI requests with base64 data-URL images, not Engine-prepared
-tokens or pixels. First run a BF16-KV server with prefix/continuation reuse disabled:
+Image decisions use native OpenAI requests with base64 data-URL images in the state or in
+question instructions, not Engine-prepared tokens or pixels. First run a BF16-KV server with
+prefix/continuation reuse disabled:
 
     python -m tools.parity.qwen3_8_27b.decision image-capture --requests images.jsonl \
         --base-url http://127.0.0.1:8080/v1 --out served.jsonl
@@ -1014,8 +1015,8 @@ def image_gates(arguments: argparse.Namespace) -> None:
             raise SystemExit("reference probabilities are not finite normalized distributions")
         if response["usage"]["input_tokens"] != result["input_tokens"]:
             raise SystemExit("Engine token usage differs from independent native preparation")
-    if not any(result["image_grid_thw"] for result in oracle):
-        raise SystemExit("image qualification needs at least one image-bearing state")
+    if not any(result["image_grid_thw"] or result["question_image_grid_thw"] for result in oracle):
+        raise SystemExit("image qualification needs at least one image in a state or question")
     comparison = agreement(engine, [row for result in oracle for row in result["questions"]])
     report = {"configuration": {
         "weights": str(arguments.weights), "peft": str(arguments.peft), "head": str(head),

@@ -22,6 +22,8 @@ opt into truncation. Both reject a state plus branch above 73,728 tokens. An ima
 OpenAI state is `<|content_image|>` (200005) followed by `ceil(H/40) * ceil(W/40)`
 placeholders (200054) whose rows are the FP32 Vision oracle's embeddings (`vision.py`,
 native resolution padded to 40 pixels), rounded to BF16 in place of the token embedding.
+OpenAI question instructions may hold `input_text` and `input_image` parts; an image renders
+the same run inside the branch, and the state never sees it.
 
 Question `k` is the causal row `state + branch_k` at positions `0 .. F + L - 1`. Its readouts
 are the final normalized hidden (`ForwardOutput.hidden`: the final attention-residual read
@@ -55,6 +57,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import io
 import json
 import math
@@ -142,7 +145,7 @@ def kev_option_text(name: str, description: Any) -> str:
 @dataclass(frozen=True)
 class Question:
     name: str
-    instructions: str
+    instructions: tuple[str | dict, ...]  # texts and OpenAI `input_image` parts, in order
     options: tuple[str, ...]
     keys: tuple[str, ...]  # the names probabilities are reported under, in option order
 
@@ -173,7 +176,7 @@ def typesafe_questions(value: dict) -> tuple[Any, list[Question]]:
             options, keys = [kev_render(x) for x in criteria], [str(i) for i in range(len(criteria))]
         else:
             raise ValueError(f"question {qid}: type must be noul, choice or score")
-        out.append(Question(qid, kev_render(q.get("instructions")), tuple(options), tuple(keys)))
+        out.append(Question(qid, (kev_render(q.get("instructions")),), tuple(options), tuple(keys)))
     return value["state"], out
 
 
@@ -250,12 +253,35 @@ def openai_questions(value: dict) -> list[Question]:
             raise ValueError("questions must be predicate, choice or score")
         if any(not isinstance(x, str) for x in (*labels, *descriptions)):
             raise ValueError("option labels and descriptions must be text")
-        instructions = question.get("instructions")
-        if not isinstance(instructions, str):
-            raise ValueError("question instructions must be text")
         options = tuple(label + (": " + d if d else "") for label, d in zip(labels, descriptions))
+        instructions = openai_instructions(question.get("instructions"))
         out.append(Question(str(question.get("name", "")), instructions, options, tuple(keys)))
     return out
+
+
+def openai_instructions(value: Any) -> tuple[str | dict, ...]:
+    """A question's instructions: a string, or `input_text` and `input_image` parts whose
+    adjacent texts coalesce."""
+    if isinstance(value, str):
+        return (value,)
+    if not isinstance(value, list) or not value:
+        raise ValueError("question instructions must be text or a nonempty part array")
+    parts: list[str | dict] = []
+    for part in value:
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind == "input_text":
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise ValueError("decision text must be a string")
+            if parts and isinstance(parts[-1], str):
+                parts[-1] += text
+            else:
+                parts.append(text)
+        elif kind == "input_image":
+            parts.append(part)
+        else:
+            raise ValueError("question instructions support only input_text and input_image")
+    return tuple(parts)
 
 
 # --------------------------------------------------------------------------- images
@@ -299,6 +325,8 @@ class Branch:
     ids: list[int]
     options: tuple[int, ...]  # branch-relative offsets of each option's CLOSE
     decide: int  # branch-relative offset of DECIDE (the last token)
+    # (branch offset of the first placeholder, rows, cols, RGB8) per question image, in order.
+    images: list[tuple[int, int, int, np.ndarray]] = field(default_factory=list)
 
 
 @dataclass
@@ -319,7 +347,16 @@ class Prepared:
 def layout_branches(encode: Callable[[str], list[int]], state_len: int, questions: list[Question]) -> list[Branch]:
     branches = []
     for q in questions:
-        ids = [QUESTION, *encode(q.instructions)]
+        ids, images = [QUESTION], []
+        for part in q.instructions:
+            if isinstance(part, str):
+                ids += encode(part)
+                continue
+            rgb = image_rgb(part)
+            rows, cols = math.ceil(rgb.shape[0] / CELL), math.ceil(rgb.shape[1] / CELL)
+            ids.append(IMAGE_MARKER)
+            images.append((len(ids), rows, cols, rgb))
+            ids += [IMAGE_PAD] * (rows * cols)
         closes = []
         for option in q.options:
             ids += [OPTION_OPEN, *encode(option), OPTION_CLOSE]
@@ -327,7 +364,7 @@ def layout_branches(encode: Callable[[str], list[int]], state_len: int, question
         ids.append(DECIDE)
         if state_len + len(ids) > MAX_ROW:
             raise ValueError(f"question {q.name!r}: state plus branch is {state_len + len(ids)} tokens, above {MAX_ROW}")
-        branches.append(Branch(ids, tuple(closes), len(ids) - 1))
+        branches.append(Branch(ids, tuple(closes), len(ids) - 1, images))
     return branches
 
 
@@ -493,11 +530,18 @@ def run_jobs(oracle, jobs: list[Job], chunk: int | None, batch_tokens: int) -> N
 
 def state_inputs(oracle, prepared: Prepared, vision: Callable[[np.ndarray], torch.Tensor]) -> torch.Tensor:
     """Token ids of a text state, else BF16 embeddings with the Vision rows in place."""
-    ids = torch.tensor(prepared.state)
-    if not prepared.images:
-        return ids
-    x = oracle.embed(ids.to(oracle.device)).clone()
-    for offset, rows, cols, rgb in prepared.images:
+    return embedded_inputs(oracle, prepared.state, prepared.images, vision)
+
+
+def embedded_inputs(
+    oracle, ids: list[int], images: list[tuple[int, int, int, np.ndarray]], vision: Callable[[np.ndarray], torch.Tensor]
+) -> torch.Tensor:
+    """Token ids of a text sequence, else BF16 embeddings with the Vision rows in place."""
+    tokens = torch.tensor(ids)
+    if not images:
+        return tokens
+    x = oracle.embed(tokens.to(oracle.device)).clone()
+    for offset, rows, cols, rgb in images:
         cells = vision(rgb).to(oracle.device)
         if cells.shape != (rows * cols, CFG.hidden):
             raise ValueError(f"Vision returned {tuple(cells.shape)} rows for a {rows}x{cols} grid")
@@ -521,13 +565,17 @@ def evaluate(
     states = [state_inputs(oracle, d, vision) for d in decisions]
 
     def branch_inputs(n: int, branch: Branch, with_state: bool) -> torch.Tensor:
-        ids = torch.tensor(branch.ids)
+        inputs = embedded_inputs(oracle, branch.ids, branch.images, vision)
         if not with_state:
-            return ids
+            return inputs
         state = states[n]
+        if state.dim() == 1 and inputs.dim() == 1:
+            return torch.cat([state, inputs])
         if state.dim() == 1:
-            return torch.cat([state, ids])
-        return torch.cat([state, oracle.embed(ids.to(device))])
+            state = oracle.embed(state.to(device))
+        if inputs.dim() == 1:
+            inputs = oracle.embed(inputs.to(device))
+        return torch.cat([state, inputs])
 
     jobs: list[tuple[int, Job]] = []
     if mode in ("isolated", "chunked", "unbatched"):
@@ -623,12 +671,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     oracles = {t: Oracle(weights, getattr(torch, t), lora=lora) for t in dtypes}
     print(f"LOAD: {time.perf_counter() - started:.1f}s, {torch.cuda.memory_allocated() / 2**30:.2f} GiB")
 
-    cells: dict[int, torch.Tensor] = {}  # each image's Vision rows, computed once for all modes
+    # Each distinct decoded image's Vision rows, computed once for every use and mode.
+    cells: dict[tuple, torch.Tensor] = {}
 
     def vision(rgb: np.ndarray) -> torch.Tensor:
-        if id(rgb) not in cells:
-            cells[id(rgb)] = vision_embeddings(rgb, args.checkpoint, str(weights.device))
-        return cells[id(rgb)]
+        key = (rgb.shape, hashlib.sha256(rgb.tobytes()).digest())
+        if key not in cells:
+            cells[key] = vision_embeddings(rgb, args.checkpoint, str(weights.device))
+        return cells[key]
 
     questions = sum(len(d.branches) for d in decisions)
     runs = [(t, m) for t in dtypes for m in modes]
@@ -673,6 +723,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "input_tokens": d.input_tokens,
             "state_truncated": d.state_truncated,
             "images": [[rows, cols] for _, rows, cols, _ in d.images],
+            "question_images": [[[rows, cols] for _, rows, cols, _ in b.images] for b in d.branches],
             "names": [q.name for q in d.questions],
             "keys": [list(q.keys) for q in d.questions],
             "questions": results[first][n],

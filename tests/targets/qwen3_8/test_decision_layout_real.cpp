@@ -342,6 +342,123 @@ int check_kev_parity(const std::filesystem::path& dir) {
     return 0;
 }
 
+ninfer::DecisionPart ppm(int width, int height, std::uint8_t pixel) {
+    ninfer::DecisionPart part{.kind = ninfer::DecisionPartKind::Image};
+    const auto header = "P6\n" + std::to_string(width) + " " + std::to_string(height) + "\n255\n";
+    part.image.media_type = "image/x-portable-pixmap";
+    part.image.bytes.assign(header.begin(), header.end());
+    part.image.bytes.insert(part.image.bytes.end(), static_cast<std::size_t>(width) * height * 3,
+                            pixel);
+    part.detail = ninfer::ImageDetail::Original;
+    return part;
+}
+
+// Question images render like state images, dedupe by content and profile, charge the budget
+// once and report errors at their request-wide image index.
+int check_question_images(const std::filesystem::path& dir) {
+    q8::FrontendResources resources;
+    resources.tokenizer_json                 = read_file(dir / "tokenizer.json");
+    resources.tokenizer_config_json          = read_file(dir / "tokenizer_config.json");
+    resources.chat_template_jinja            = read_file(dir / "chat_template.jinja");
+    resources.generation_config_json         = read_file(dir / "generation_config.json");
+    resources.preprocessor_config_json       = read_file(dir / "preprocessor_config.json");
+    resources.video_preprocessor_config_json = read_file(dir / "video_preprocessor_config.json");
+    const q8::Frontend frontend              = q8::make_frontend(resources, true, 12);
+    const q8::Frontend text_only             = q8::make_frontend(resources, false);
+    Failures failures;
+
+    // 64x64 Original is 2x2 merged rows; 96x64 is 3x2.
+    ninfer::DecisionInput input{
+        .state     = {{.parts = {{.text = "A"}, ppm(64, 64, 17), {.text = "B"}}}},
+        .questions = {{.instructions =
+                           {{.text = "Look"}, ppm(64, 64, 17), {.text = " here"}, ppm(96, 64, 99)},
+                       .options = {"no", "yes"}},
+                      {.instructions = {ppm(96, 64, 99), {.text = "Again"}}, .options = {"x"}}}};
+    const q8::DecisionPrompt prompt                         = frontend.prepare_decision(input);
+    const ninfer::targets::qwen3_8::VisionItem& state_image = prompt.state.vision_items.at(0);
+    const std::size_t pad                                   = state_image.token_spans.at(0).begin;
+    const TokenId start                                     = prompt.state.token_ids.at(pad - 1);
+    const TokenId image_pad                                 = prompt.state.token_ids.at(pad);
+    const TokenId end                                       = prompt.state.token_ids.at(pad + 4);
+    const auto shows = [&](const ninfer::DecisionBranch& branch, std::size_t index,
+                           std::uint32_t rows, std::uint32_t item) {
+        const ninfer::DecisionBranchImage& image = branch.images.at(index);
+        const std::size_t at                     = branch.begin + image.offset;
+        bool placeholders                        = image.count == rows && image.item == item &&
+                            prompt.branch_tokens.at(at - 1) == start &&
+                            prompt.branch_tokens.at(at + rows) == end;
+        for (std::uint32_t row = 0; row < rows; ++row) {
+            placeholders = placeholders && prompt.branch_tokens.at(at + row) == image_pad;
+        }
+        return placeholders;
+    };
+    failures.check(prompt.branches.size() == 2 && prompt.branches[0].images.size() == 2 &&
+                       prompt.branches[1].images.size() == 1,
+                   "question images", "image spans per branch");
+    failures.check(shows(prompt.branches[0], 0, 4, 0) && shows(prompt.branches[0], 1, 6, 1) &&
+                       shows(prompt.branches[1], 0, 6, 1),
+                   "question images", "placeholders or items");
+    failures.check(prompt.branch_media.store.vision_items.size() == 2 &&
+                       prompt.branch_media.store.token_ids.size() == 10 &&
+                       prompt.branch_media.positions.size() == 3 * prompt.branch_tokens.size(),
+                   "question images", "branch media store");
+    failures.check(prompt.summary.images == 4 && prompt.summary.vision_tokens == 20 &&
+                       prompt.summary.encoded_images == 3 &&
+                       prompt.summary.encoded_vision_tokens == 14,
+                   "question images", "summary image counts");
+    // The branch continues the state's MRoPE text position; an image takes its grid there and
+    // the text after it continues past the grid.
+    const std::size_t tape = prompt.branch_tokens.size();
+    const auto position    = [&](std::size_t axis, std::size_t column) {
+        return prompt.branch_media.positions.at(axis * tape + column);
+    };
+    const auto origin =
+        static_cast<std::int32_t>(prompt.state.token_ids.size()) + prompt.state.rope_delta;
+    const std::size_t first = prompt.branches[0].images[0].offset;
+    failures.check(position(0, 0) == origin && position(1, 0) == origin &&
+                       position(0, first) == origin + static_cast<std::int32_t>(first) &&
+                       position(1, first + 3) == origin + static_cast<std::int32_t>(first) + 1 &&
+                       position(2, first + 3) == origin + static_cast<std::int32_t>(first) + 1 &&
+                       position(0, first + 4) == origin + static_cast<std::int32_t>(first) + 2,
+                   "question images", "branch MRoPE positions");
+
+    const auto media_error = [&](const ninfer::DecisionInput& bad,
+                                 ninfer::DecisionMediaErrorKind kind, std::size_t index) {
+        try {
+            (void)frontend.prepare_decision(bad);
+        } catch (const ninfer::DecisionMediaError& error) {
+            return error.kind() == kind && error.image_index() == index;
+        }
+        return false;
+    };
+    // 4 state + 6 question rows leave 2: a further distinct 96x64 image does not fit.
+    ninfer::DecisionInput over = input;
+    over.questions[1].instructions.push_back(ppm(96, 64, 5));
+    failures.check(media_error(over, ninfer::DecisionMediaErrorKind::BudgetExceeded, 4),
+                   "question images", "budget error at the request-wide index");
+    ninfer::DecisionInput broken = input;
+    broken.questions[1].instructions[0].image.bytes.resize(4);
+    failures.check(media_error(broken, ninfer::DecisionMediaErrorKind::InvalidMedia, 3),
+                   "question images", "invalid media at the request-wide index");
+    try {
+        (void)text_only.prepare_decision(input);
+        failures.check(false, "question images", "a Vision-disabled frontend took them");
+    } catch (const std::invalid_argument&) {}
+    ninfer::DecisionInput many{.state     = {{.parts = {{.text = "A"}}}},
+                               .questions = {{.instructions = {}, .options = {"x"}}}};
+    many.questions[0].instructions.assign(129, ppm(64, 64, 1));
+    try {
+        (void)frontend.prepare_decision(many);
+        failures.check(false, "question images", "129 images were accepted");
+    } catch (const ninfer::RequestError& error) {
+        failures.check(error.kind() == ninfer::RequestErrorKind::MediaBudgetExceeded,
+                       "question images", "129 images failed with the wrong kind");
+    }
+    if (failures.count() != 0) { return 1; }
+    std::cout << "question images ok\n";
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -351,7 +468,8 @@ int main() {
         return 77;
     }
     try {
-        return check_kev_parity(dir);
+        const int kev = check_kev_parity(dir);
+        return check_question_images(dir) != 0 ? 1 : kev;
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

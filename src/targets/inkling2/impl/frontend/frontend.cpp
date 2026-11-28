@@ -119,23 +119,40 @@ std::vector<frontend_internal::ChatMessage> chat_messages(const std::vector<Chat
     return out;
 }
 
-std::uint32_t prepare_image(std::span<const std::uint8_t> bytes, std::uint32_t& remaining,
-                            PreparedPrompt* prompt) {
-    auto image = media::decode::decode_image(
+media::decode::Image decode_prompt_image(std::span<const std::uint8_t> bytes) {
+    return media::decode::decode_image(
         bytes, {.image_alpha = media::decode::AlphaBackground::Checkerboard8});
-    const auto cells = (1ULL + (image.width - 1) / 40) * (1ULL + (image.height - 1) / 40);
+}
+
+std::uint64_t image_cells(const media::decode::Image& image) {
+    return (1ULL + (image.width - 1) / 40) * (1ULL + (image.height - 1) / 40);
+}
+
+// The content identity of a decoded image: its dimensions and RGB8 pixels.
+artifact::Sha256Digest image_digest(const media::decode::Image& image) {
+    artifact::Sha256 hash;
+    const std::array<std::uint32_t, 2> dimensions{static_cast<std::uint32_t>(image.width),
+                                                  static_cast<std::uint32_t>(image.height)};
+    hash.update(std::as_bytes(std::span(dimensions)));
+    hash.update(std::as_bytes(std::span(image.rgb)));
+    return hash.finish();
+}
+
+void charge_cells(std::uint64_t cells, std::uint32_t& remaining) {
     if (cells > remaining) {
         throw media::decode::Error(media::decode::ErrorKind::BudgetExceeded,
                                    "images exceed the Inkling2 Vision token budget");
     }
     remaining -= static_cast<std::uint32_t>(cells);
+}
+
+std::uint32_t prepare_image(std::span<const std::uint8_t> bytes, std::uint32_t& remaining,
+                            PreparedPrompt* prompt) {
+    auto image       = decode_prompt_image(bytes);
+    const auto cells = image_cells(image);
+    charge_cells(cells, remaining);
     if (prompt) {
-        artifact::Sha256 hash;
-        const std::array<std::uint32_t, 2> dimensions{static_cast<std::uint32_t>(image.width),
-                                                      static_cast<std::uint32_t>(image.height)};
-        hash.update(std::as_bytes(std::span(dimensions)));
-        hash.update(std::as_bytes(std::span(image.rgb)));
-        prompt->media.push_back({0, hash.finish()});
+        prompt->media.push_back({0, image_digest(image)});
         prompt->images.push_back(preprocess_rgb(image.rgb, image.width, image.height));
     }
     return static_cast<std::uint32_t>(cells);
@@ -211,6 +228,72 @@ void append_decision_image(const DecisionPart& part, const frontend_internal::To
     state.token_ids.insert(state.token_ids.end(), cells, tokenizer.token_id("<|unused_200054|>"));
 }
 
+// The question images of one decision, prepared like state images into distinct items. An
+// image repeating an earlier question image or a state image (content digest) is charged
+// against the Vision budget, which continues from the state's, only once.
+class DecisionBranchImages {
+public:
+    DecisionBranchImages(const frontend_internal::Tokenizer& tokenizer, std::uint32_t remaining,
+                         const PreparedPrompt& state, DecisionBranchMedia& media)
+        : tokenizer_(tokenizer), remaining_(remaining), state_(state), media_(media) {}
+
+    runtime::decision::BranchImage add(const DecisionPart& part, std::size_t index) {
+        if (part.image.kind != MediaKind::Image || part.image.media_type.starts_with("video/")) {
+            throw DecisionMediaError(index, DecisionMediaErrorKind::InvalidMedia,
+                                     "decision questions support images, not video");
+        }
+        std::uint32_t item  = 0;
+        std::uint32_t cells = 0;
+        try {
+            media::decode::Image image          = decode_prompt_image(part.image.bytes);
+            const artifact::Sha256Digest digest = image_digest(image);
+            cells                               = static_cast<std::uint32_t>(image_cells(image));
+            const auto known                    = std::ranges::find(digests_, digest);
+            if (known != digests_.end()) {
+                item = static_cast<std::uint32_t>(known - digests_.begin());
+            } else {
+                const auto in_state =
+                    std::ranges::find_if(state_.media, [&](const ImageIdentity& media) {
+                        return media.digest == digest;
+                    });
+                if (in_state == state_.media.end()) { charge_cells(cells, remaining_); }
+                item = static_cast<std::uint32_t>(digests_.size());
+                digests_.push_back(digest);
+                media_.state_images.push_back(
+                    in_state == state_.media.end()
+                        ? -1
+                        : static_cast<std::int32_t>(in_state - state_.media.begin()));
+                media_.images.push_back(preprocess_rgb(image.rgb, image.width, image.height));
+            }
+        } catch (const media::decode::Error& error) {
+            throw DecisionMediaError(index,
+                                     error.kind() == media::decode::ErrorKind::BudgetExceeded
+                                         ? DecisionMediaErrorKind::BudgetExceeded
+                                         : DecisionMediaErrorKind::InvalidMedia,
+                                     error.what());
+        } catch (const std::invalid_argument& error) {
+            throw DecisionMediaError(index, DecisionMediaErrorKind::InvalidMedia, error.what());
+        } catch (const std::runtime_error& error) {
+            throw DecisionMediaError(index, DecisionMediaErrorKind::InvalidMedia, error.what());
+        }
+        runtime::decision::BranchImage out;
+        out.tokens.reserve(static_cast<std::size_t>(cells) + 1);
+        out.tokens.push_back(tokenizer_.token_id("<|content_image|>"));
+        out.tokens.insert(out.tokens.end(), cells, tokenizer_.token_id("<|unused_200054|>"));
+        out.first = 1;
+        out.count = cells;
+        out.item  = item;
+        return out;
+    }
+
+private:
+    const frontend_internal::Tokenizer& tokenizer_;
+    std::uint32_t remaining_;
+    const PreparedPrompt& state_;
+    DecisionBranchMedia& media_;
+    std::vector<artifact::Sha256Digest> digests_;
+};
+
 } // namespace
 
 PreparedPrompt Frontend::prepare(PromptInput input) const {
@@ -249,12 +332,13 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     if (!parts) { throw DecisionInputError("conversation and tool items are not supported yet"); }
     const auto images = std::ranges::count_if(
         *parts, [](const DecisionPart* part) { return part->kind == DecisionPartKind::Image; });
-    if (images && !impl_->features.vision) {
+    const std::size_t all_images = runtime::decision::count_images(input);
+    if (all_images != 0 && !impl_->features.vision) {
         throw RequestError(RequestErrorKind::Unavailable, "Vision is disabled for this Engine");
     }
-    if (images > 128) {
+    if (all_images > runtime::decision::kMaxImages) {
         throw RequestError(RequestErrorKind::MediaBudgetExceeded,
-                           "decision state exceeds 128 images");
+                           "a decision holds at most 128 images");
     }
     const auto& tokenizer = *impl_->tokenizer;
     DecisionPrompt prompt;
@@ -280,11 +364,13 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
         runtime::decision::admit_state(state.token_ids, input.overflow, images != 0);
     prompt.summary.images        = static_cast<std::uint32_t>(images);
     prompt.summary.vision_tokens = impl_->features.vision_max_tokens - remaining;
+    DecisionBranchImages branch_images(tokenizer, remaining, state, prompt.branch_media);
     runtime::decision::layout_decision_branches(
         [&](std::string_view run) {
             return tokenizer.encode(run, frontend_internal::AddedTokens::Literal);
         },
-        impl_->delimiters, input, state.token_ids.size(), prompt);
+        [&](const DecisionPart& part, std::size_t index) { return branch_images.add(part, index); },
+        impl_->delimiters, input, state.token_ids.size(), state.media.size(), prompt);
     state.preprocessing_digest = decision_state_digest(state, impl_->delimiters);
     prompt.prepare_seconds     = std::chrono::duration<double>(Clock::now() - start).count();
     state.prepare_seconds_     = prompt.prepare_seconds;

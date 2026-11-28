@@ -28,7 +28,10 @@ separately); its structure is checked here so that misplaced readout offsets can
 Alternatively --openai-requests accepts native /v1/decisions bodies (JSON or JSONL), with images
 embedded as base64 data URLs. This route builds tokens, transformed pixels, grids and MRoPE
 independently from the artifact's library tokenizer/processor, not an Engine prepared dump.
-An image state runs Vision then prefill only; branches continue its MRoPE delta. No generation
+An image state runs Vision then prefill only; branches continue its MRoPE delta. Question
+instructions may hold `input_image` parts: each renders `<|vision_start|>`, its pads and
+`<|vision_end|>` inside the branch, whose three-axis positions start at `state_tokens +
+rope_delta` and advance past each image grid's maximum; the state never sees them. No generation
 or draft head runs. Use BF16 KV for the first qualification. Numerical agreement is not a claim
 that a text-trained decision adapter is accurate on image tasks.
 """
@@ -104,6 +107,9 @@ class PreparedDecision:
     state_tokens: int
     branches: tuple[Branch, ...]
     state_batch: MultimodalBatch | None = None
+    # The branch tape `tokens[state_tokens:]` with every question image occurrence and each
+    # branch's own MRoPE positions, or None when no question shows an image.
+    branch_batch: MultimodalBatch | None = None
 
     @property
     def capacity(self) -> int:
@@ -240,16 +246,8 @@ def prepare_openai(value: dict[str, Any], frontend: Frontend) -> PreparedDecisio
         escaped = re.sub(r"<\|([A-Za-z0-9_]+)\|>", r"<¦\1¦>", text)
         return frontend.tokenizer.encode(escaped, add_special_tokens=False)
 
-    tokens = [STATE]
-    types = [0]
-    pixels = []
-    grids = []
-    for part in openai_state_parts(value["input"]):
-        if isinstance(part, str):
-            ids = encode(part)
-            tokens.extend(ids)
-            types.extend([0] * len(ids))
-            continue
+    def append_image(part: dict[str, Any], tokens: list[int], types: list[int],
+                     pixels: list[torch.Tensor], grids: list[torch.Tensor]) -> None:
         url = part["image_url"]
         if not isinstance(url, str) or not url.startswith("data:image/"):
             raise ValueError("reference images must be embedded base64 image data URLs")
@@ -268,6 +266,18 @@ def prepare_openai(value: dict[str, Any], frontend: Frontend) -> PreparedDecisio
         types.extend([0, *([1] * count), 0])
         pixels.append(image["pixel_values"].cpu())
         grids.append(grid)
+
+    tokens = [STATE]
+    types = [0]
+    pixels = []
+    grids = []
+    for part in openai_state_parts(value["input"]):
+        if isinstance(part, str):
+            ids = encode(part)
+            tokens.extend(ids)
+            types.extend([0] * len(ids))
+            continue
+        append_image(part, tokens, types, pixels, grids)
     state_tokens = len(tokens)
     state_batch = None
     if grids:
@@ -281,17 +291,72 @@ def prepare_openai(value: dict[str, Any], frontend: Frontend) -> PreparedDecisio
     questions = value["questions"]
     if not isinstance(questions, list) or not 1 <= len(questions) <= 200:
         raise ValueError("a decision needs 1 to 200 questions")
+    # A branch continues the state's positions: text at `state_tokens + rope_delta` onward, an
+    # image on its own (t, h, w) grid from there, and text after it past the grid's maximum.
+    origin = state_tokens + (0 if state_batch is None else state_batch.rope_delta)
     branches = []
+    tape_types: list[int] = []
+    tape_positions: list[torch.Tensor] = []
+    branch_pixels: list[torch.Tensor] = []
+    branch_grids: list[torch.Tensor] = []
     for question in questions:
         begin = len(tokens)
-        tokens.extend([QUESTION, *encode(question["instructions"])])
+        tokens.append(QUESTION)
+        branch_types = [0]
+        first_grid = len(branch_grids)
+        for part in openai_instructions(question["instructions"]):
+            if isinstance(part, str):
+                ids = encode(part)
+                tokens.extend(ids)
+                branch_types.extend([0] * len(ids))
+            else:
+                append_image(part, tokens, branch_types, branch_pixels, branch_grids)
         readout_offsets = []
         for option in openai_options(question):
-            tokens.extend([OPTION_OPEN, *encode(option), OPTION_CLOSE])
+            ids = [OPTION_OPEN, *encode(option), OPTION_CLOSE]
+            tokens.extend(ids)
+            branch_types.extend([0] * len(ids))
             readout_offsets.append(len(tokens) - 1 - begin)
         tokens.append(DECIDE)
+        branch_types.append(0)
+        own_grids = branch_grids[first_grid:]
+        positions, _ = build_mrope_positions(
+            torch.tensor(branch_types, dtype=torch.long),
+            torch.cat(own_grids) if own_grids else None, None)
+        tape_types.extend(branch_types)
+        tape_positions.append(positions + origin)
         branches.append(Branch(begin, len(tokens) - begin, tuple(readout_offsets)))
-    return PreparedDecision(tokens, state_tokens, tuple(branches), state_batch)
+    branch_batch = None
+    if branch_grids:
+        branch_batch = MultimodalBatch(
+            torch.tensor(tokens[state_tokens:], dtype=torch.long),
+            torch.tensor(tape_types, dtype=torch.long), torch.cat(tape_positions, dim=1), 0,
+            torch.cat(branch_pixels), torch.cat(branch_grids), None, None,
+        )
+    return PreparedDecision(tokens, state_tokens, tuple(branches), state_batch, branch_batch)
+
+
+def openai_instructions(value: Any) -> list[str | dict[str, Any]]:
+    """A question's instructions: a string, or `input_text` and `input_image` parts whose
+    adjacent texts coalesce."""
+    if isinstance(value, str):
+        return [value]
+    if not isinstance(value, list) or not value:
+        raise ValueError("question instructions must be text or a nonempty part array")
+    parts: list[str | dict[str, Any]] = []
+    for part in value:
+        if part["type"] == "input_text":
+            if not isinstance(part["text"], str):
+                raise ValueError("decision text must be a string")
+            if parts and isinstance(parts[-1], str):
+                parts[-1] += part["text"]
+            else:
+                parts.append(part["text"])
+        elif part["type"] == "input_image":
+            parts.append(part)
+        else:
+            raise ValueError("question instructions support only input_text and input_image")
+    return parts
 
 
 def load_openai(path: str | Path, weights: str | Path) -> list[PreparedDecision]:
@@ -377,14 +442,17 @@ def readouts(model: RefModel, prepared: PreparedDecision) -> list[torch.Tensor]:
     image decisions release it before Vision and re-plan Text after the tower is released.
     """
     with torch.inference_mode():
-        vision = None
-        if prepared.state_batch is not None:
+        vision = branch_vision = None
+        if prepared.state_batch is not None or prepared.branch_batch is not None:
             model.weights = None
             model.state = None
             model.last_hidden = model.last_mtp_hidden = model.last_draft = None
             if model.device.type == "cuda":
                 torch.cuda.empty_cache()
+        if prepared.state_batch is not None:
             vision = model.encode_vision(prepared.state_batch)
+        if prepared.branch_batch is not None:
+            branch_vision = model.encode_vision(prepared.branch_batch)
         if model.state is None or model.state.capacity < prepared.capacity:
             model.prepare(prepared.capacity)
         else:
@@ -397,12 +465,13 @@ def readouts(model: RefModel, prepared: PreparedDecision) -> list[torch.Tensor]:
         rows: list[torch.Tensor] = []
         for branch in prepared.branches:
             model.restore(after_state)
-            rows.append(
-                model.prefill_hidden(
-                    prepared.branch_tokens(branch),
-                    (*branch.option_readouts, branch.length - 1),
-                )
-            )
+            wanted = (*branch.option_readouts, branch.length - 1)
+            if prepared.branch_batch is None:
+                rows.append(model.prefill_hidden(prepared.branch_tokens(branch), wanted))
+            else:
+                rows.append(model.append_multimodal_hidden(
+                    prepared.branch_batch, branch_vision, branch.begin - prepared.state_tokens,
+                    branch.length, wanted))
         return rows
 
 
@@ -510,7 +579,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         cuda = model.device.type == "cuda"
         if cuda:
             torch.cuda.reset_peak_memory_stats(model.device)
-        if not any(decision.state_batch is not None for decision in decisions):
+        if not any(decision.state_batch is not None or decision.branch_batch is not None
+                   for decision in decisions):
             model.prepare(max(decision.capacity for decision in decisions))
         print(f"LOAD: {time.perf_counter() - started:.3f}s")
         if model.weights is not None:
@@ -533,8 +603,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             output = result(temperature, questions)
             if args.openai_requests:
                 batch = decision.state_batch
+                branch_batch = decision.branch_batch
                 output.update(input_tokens=len(decision.tokens), state_tokens=decision.state_tokens,
                               image_grid_thw=[] if batch is None else batch.image_grid_thw.tolist(),
+                              question_image_grid_thw=[] if branch_batch is None
+                              else branch_batch.image_grid_thw.tolist(),
                               rope_delta=0 if batch is None else batch.rope_delta,
                               kv_dtype=args.kv_dtype, prefill_chunk=args.prefill_chunk)
             lines.append(json.dumps(output))

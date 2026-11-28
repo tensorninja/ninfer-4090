@@ -38,8 +38,9 @@ struct DecisionPlan {
     bool retain_state = false;
 };
 
-// Rejects a branch tape whose branches do not tile it in order, or whose option readouts do not
-// ascend strictly inside their branch before its decide token.
+// Rejects a branch tape whose branches do not tile it in order, whose option readouts do not
+// ascend strictly inside their branch before its decide token, or whose image spans are empty,
+// overlap or leave the instructions.
 void validate_layout(const DecisionLayout& layout);
 
 // Plans a validated layout's passes and long branches for `pass_columns` columns per unit.
@@ -55,19 +56,38 @@ struct Segment {
     std::int32_t length = 0;
 };
 
+// Question-image rows inside one unit: the unit's columns [column, column + count) take rows
+// [first, first + count) of the distinct question image `item`.
+struct ImageRun {
+    std::int32_t column = 0;
+    std::int32_t count  = 0;
+    std::uint32_t item  = 0;
+    std::uint32_t first = 0;
+};
+
 // The token columns and readout tables of one pass. `questions` is the pointer-head score table:
 // per question its decide column in `query_columns`, its first option in `key_columns` and its
-// option count.
+// option count. `images` are its question-image runs in column order.
 struct PassReadouts {
     std::vector<TokenId> ids;
     std::vector<Segment> segments;
     std::vector<std::int32_t> query_columns;
     std::vector<std::int32_t> key_columns;
     std::vector<std::int32_t> questions;
+    std::vector<ImageRun> images;
 };
 
 [[nodiscard]] PassReadouts pass_readouts(const DecisionLayout& layout,
                                          const DecisionPlan::Pass& pass);
+
+// The question-image runs of a long-branch chunk [begin, end), in chunk-relative columns.
+[[nodiscard]] std::vector<ImageRun> chunk_image_runs(const DecisionBranch& branch,
+                                                     std::uint32_t begin, std::uint32_t end);
+
+// Whether a unit from pass `next_pass` or long branch `next_long` on still reads a question
+// image; units run every pass before the first long branch.
+[[nodiscard]] bool images_after(const DecisionLayout& layout, const DecisionPlan& plan,
+                                std::size_t next_pass, std::size_t next_long) noexcept;
 
 // Stores one pass's per-option probabilities, laid out as `readouts.key_columns`, per question.
 void store_pass_probabilities(const DecisionPlan::Pass& pass, const PassReadouts& readouts,

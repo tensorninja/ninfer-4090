@@ -149,6 +149,35 @@ def test_native_image_decision_tokens_positions_and_text_only_branches():
     assert openai_options(request["questions"][1]) == ["true", '"true": 文字']
 
 
+def test_question_images_render_in_the_branch_and_continue_the_state_positions():
+    frontend = Frontend(_OfficialSourceBinding())
+    encoded = encoded_png(np.zeros((33, 33, 3), dtype=np.uint8))
+    image = {"type": "input_image", "detail": "original",
+             "image_url": "data:image/png;base64," + base64.b64encode(encoded).decode()}
+    request = {"input": [{"role": "user", "content": [image]}], "questions": [
+        {"type": "predicate", "instructions": "plain"},
+        {"type": "predicate", "instructions": [image, {"type": "input_text", "text": "a"},
+                                                {"type": "input_text", "text": "b"}]}]}
+    prepared = prepare_openai(request, frontend)
+    assert prepared.state_tokens == 7 and prepared.state_batch.rope_delta == -2
+    batch = prepared.branch_batch
+    assert batch is not None and batch.image_grid_thw.tolist() == [[1, 4, 4]]
+    plain, shown = prepared.branches
+    tokens = prepared.branch_tokens(shown)
+    assert tokens[:7] == [QUESTION, VISION_START, *([IMAGE_PAD] * 4), VISION_END]
+    assert frontend.tokenizer.decode(tokens[7:shown.option_readouts[0] - 2]).startswith("ab")
+    origin = prepared.state_tokens + prepared.state_batch.rope_delta
+    assert batch.position_ids[:, : plain.length].tolist() == [
+        list(range(origin, origin + plain.length))] * 3
+    offset = shown.begin - prepared.state_tokens
+    assert (batch.position_ids[:, offset : offset + 8] - origin).tolist() == [
+        [0, 1, 2, 2, 2, 2, 4, 5],
+        [0, 1, 2, 2, 3, 3, 4, 5],
+        [0, 1, 2, 3, 2, 3, 4, 5],
+    ]
+    assert int(batch.mm_token_type_ids.sum()) == 4
+
+
 def test_native_text_decision_preserves_combined_v1_layout():
     from tools.reference.qwen3_8_27b.decision import parse_prepared
 
