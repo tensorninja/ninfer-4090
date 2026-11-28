@@ -4,6 +4,7 @@
 #include "targets/qwen3_8/impl/runtime/schedule.h"
 
 #include "runtime/decision/prompt_cache.h"
+#include "runtime/embedding/embedding.h"
 
 #include "ninfer/ops/pointer_head.h"
 #include "ninfer/ops/scatter.h"
@@ -115,6 +116,23 @@ DecisionHeadScratch allocate_decision_head(WorkspaceArena& work, std::int32_t ch
     return out;
 }
 
+// One embedding pass's head scratch, in the allocation order build_workspace_plan reserves as
+// WorkspacePlan::embedding_head: up to `readouts` columns at the pool's largest D.
+struct EmbeddingHeadScratch {
+    Tensor columns;
+    Tensor hidden;
+    Tensor vectors;
+};
+
+EmbeddingHeadScratch allocate_embedding_head(WorkspaceArena& work, std::int32_t readouts,
+                                             std::int32_t dim) {
+    EmbeddingHeadScratch out;
+    out.columns = work.alloc(DType::I32, {1, readouts});
+    out.hidden  = work.alloc(DType::BF16, {TextConfig::hidden, readouts});
+    out.vectors = work.alloc(DType::FP32, {dim, readouts});
+    return out;
+}
+
 // Gathers `columns` of prefill_hidden and projects them through one head projection.
 void project_readouts(const Tensor& prefill_hidden, const std::vector<std::int32_t>& columns,
                       const Tensor& index_storage, const Tensor& hidden_storage,
@@ -164,21 +182,36 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
     if (!Variant::supports_decisions) {
         throw std::invalid_argument("this target does not serve System One decisions");
     }
-    if (!model.lora || decision_keys.data == nullptr || !decision_host) {
-        throw std::invalid_argument("System One decisions need the LoRA adapter pool");
+    const bool embedding = options.readout == runtime::BranchReadout::Embedding;
+    if (!model.lora ||
+        (embedding ? !embedding_host : (decision_keys.data == nullptr || !decision_host))) {
+        throw std::invalid_argument(embedding ? "embeddings need an embedding adapter pool"
+                                              : "System One decisions need the LoRA adapter pool");
     }
-    const auto& lora = *model.lora;
+    const auto& lora   = *model.lora;
     const auto adapter = static_cast<std::size_t>(options.adapter);
     if (options.adapter < 0 || adapter >= lora.kinds.size() ||
-        lora.kinds[adapter] != LoraAdapterKind::Decision) {
-        throw std::invalid_argument("the selected adapter is not a decision adapter of the pool");
+        lora.kinds[adapter] !=
+            (embedding ? LoraAdapterKind::Embedding : LoraAdapterKind::Decision)) {
+        throw std::invalid_argument("the selected adapter does not serve this readout");
     }
-    if (!lora.decision_head.present() || lora.decision_temperatures.size() != lora.kinds.size()) {
-        throw std::logic_error("the decision adapter pool carries no pointer head");
-    }
-    const double temperature = lora.decision_temperatures[adapter];
-    if (!std::isfinite(temperature) || temperature <= 0.0) {
-        throw std::logic_error("decision adapter temperature must be positive and finite");
+    double temperature = 0.0;
+    if (embedding) {
+        if (!lora.embedding_head.present() || lora.embedding_dims.size() != lora.kinds.size() ||
+            options.embedding_dimensions == 0 ||
+            options.embedding_dimensions >
+                static_cast<std::uint32_t>(lora.embedding_dims[adapter])) {
+            throw std::invalid_argument("embedding dimensions exceed the adapter's head");
+        }
+    } else {
+        if (!lora.decision_head.present() ||
+            lora.decision_temperatures.size() != lora.kinds.size()) {
+            throw std::logic_error("the decision adapter pool carries no pointer head");
+        }
+        temperature = lora.decision_temperatures[adapter];
+        if (!std::isfinite(temperature) || temperature <= 0.0) {
+            throw std::logic_error("decision adapter temperature must be positive and finite");
+        }
     }
 
     const std::uint32_t state = prompt.state_tokens();
@@ -197,7 +230,7 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
             [](const VisionItem& item) { return item.modality != PromptModality::Image; })) {
         throw std::invalid_argument("decisions support image media only");
     }
-    runtime::decision::validate_layout(prompt);
+    runtime::decision::validate_layout(prompt, options.readout);
     for (const auto* tokens : {&prompt.state.token_ids, &prompt.branch_tokens}) {
         for (const TokenId id : *tokens) {
             if (id < 0 || id >= TextConfig::token_domain) {
@@ -207,15 +240,24 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
         }
     }
 
-    auto plan = std::make_shared<DecisionPlan>(
-        runtime::decision::plan_decision(prompt, std::min(prefill_chunk, capacity)));
+    const std::uint32_t pass_columns = std::min(prefill_chunk, capacity);
+    auto plan                        = std::make_shared<DecisionPlan>(
+        embedding ? runtime::decision::plan_decision(
+                        prompt, pass_columns,
+                        std::min(pass_columns, runtime::embedding::kMaxReadoutsPerPass))
+                  : runtime::decision::plan_decision(prompt, pass_columns));
     if (decision_context_tokens(prompt) > capacity) {
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
                            "decision state and its longest branch exceed Engine context capacity");
     }
-    plan->logit_scale =
-        runtime::decision::pointer_logit_scale(Variant::DecisionConfig::pointer_dim, temperature);
-    plan->retain_state = options.allow_prefix_reuse;
+    if (embedding) {
+        plan->readout              = runtime::BranchReadout::Embedding;
+        plan->embedding_dimensions = options.embedding_dimensions;
+    } else {
+        plan->logit_scale = runtime::decision::pointer_logit_scale(
+            Variant::DecisionConfig::pointer_dim, temperature);
+        plan->retain_state = options.allow_prefix_reuse;
+    }
 
     auto base                            = std::make_unique<RequestBasePlanImpl>();
     base->summary.prompt_tokens          = plan->input_tokens;
@@ -299,7 +341,7 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
         decision_state_units(state, 0, plan->pass_columns, base->vision_control.get()) +
         media.store.vision_items.size() + plan->branch_units;
     base->adapter            = options.adapter;
-    base->allow_prefix_reuse = options.allow_prefix_reuse;
+    base->allow_prefix_reuse = options.allow_prefix_reuse && !embedding;
     base->decision           = std::move(plan);
     return RequestBasePlan(std::move(base));
 }
@@ -517,7 +559,10 @@ ProgramImplCore::start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt
                 encoder_work ? *encoder_work : work, staged.prompt.state, *staged.vision_plan,
                 transient);
         }
-        request.decision->outcome.probabilities.resize(questions);
+        (decision_plan->readout == runtime::BranchReadout::Embedding
+             ? request.decision->outcome.embeddings
+             : request.decision->outcome.probabilities)
+            .resize(questions);
         request.decision->outcome.reused_state_tokens = base;
         request.lifecycle                             = Lifecycle::Prefilling;
         return advance_decision(sequence, request);
@@ -690,6 +735,10 @@ void ProgramImplCore::decision_pass_unit(SequenceState& sequence,
         schedule::decision_pass(context, readouts.ids, readouts.segments, rope, &images);
     }
 
+    if (plan.readout == runtime::BranchReadout::Embedding) {
+        store_embeddings(sequence, decision, pass.branches, readouts.query_columns);
+        return;
+    }
     const runtime::lora::DecisionHeadPlanes head = model.lora->decision_head.slot(
         lora_residency_.slot_of(sequence.adapter), model.lora->slots);
     const auto chunk       = static_cast<std::int32_t>(std::min(prefill_chunk, capacity));
@@ -783,6 +832,32 @@ std::uint32_t ProgramImplCore::decision_long_unit(SequenceState& sequence,
     const std::uint32_t end = begin + result.processed_tokens;
     const bool final        = end == branch.length;
 
+    if (plan.readout == runtime::BranchReadout::Embedding) {
+        if (final) {
+            store_embeddings(sequence, decision, std::span<const std::uint32_t>(&branch_index, 1),
+                             {static_cast<std::int32_t>(branch.length - 1U - begin)});
+        }
+    } else {
+        decision_long_readouts(sequence, decision, branch_index, begin, end);
+    }
+    decision.long_cursor = end;
+    if (final) {
+        decision.long_cursor = 0;
+        decision.long_keys   = 0;
+        decision.long_row.clear();
+        decision.long_positions.clear();
+        ++decision.next_long;
+    }
+    return result.processed_tokens;
+}
+
+void ProgramImplCore::decision_long_readouts(SequenceState& sequence,
+                                             RequestControl::Decision& decision,
+                                             std::uint32_t branch_index, std::uint32_t begin,
+                                             std::uint32_t end) {
+    const DecisionPlan& plan     = *decision.plan;
+    const DecisionBranch& branch = decision.prompt.branches[branch_index];
+    const bool final             = end == branch.length;
     const std::vector<std::int32_t> key_columns =
         runtime::decision::chunk_option_columns(branch, begin, end);
     if (!key_columns.empty() || final) {
@@ -829,16 +904,41 @@ std::uint32_t ProgramImplCore::decision_long_unit(SequenceState& sequence,
         }
         work.reset();
     }
+}
 
-    decision.long_cursor = end;
-    if (final) {
-        decision.long_cursor = 0;
-        decision.long_keys   = 0;
-        decision.long_row.clear();
-        decision.long_positions.clear();
-        ++decision.next_long;
+// Projects the hidden columns `columns` of the last pass, one per branch in `branches`, through
+// the leading `embedding_dimensions` rows of the lane adapter's embedding head and stores each
+// branch's raw vector.
+void ProgramImplCore::store_embeddings(const SequenceState& sequence,
+                                       RequestControl::Decision& decision,
+                                       std::span<const std::uint32_t> branches,
+                                       const std::vector<std::int32_t>& columns) {
+    const DecisionPlan& plan = *decision.plan;
+    const auto dimensions    = static_cast<std::int32_t>(plan.embedding_dimensions);
+    const auto count         = static_cast<std::int32_t>(columns.size());
+    const auto readouts      = static_cast<std::int32_t>(std::min<std::uint32_t>(
+        std::min(prefill_chunk, capacity), runtime::embedding::kMaxReadoutsPerPass));
+    if (columns.size() != branches.size() || count == 0 || count > readouts) {
+        throw std::logic_error("embedding readouts exceed the pass head scratch");
     }
-    return result.processed_tokens;
+    const runtime::lora::EmbeddingHeadPlanes head = model.lora->embedding_head.slot(
+        lora_residency_.slot_of(sequence.adapter), model.lora->slots, dimensions);
+    work.reset();
+    mark_workspace_usage(workspace_plan.embedding_head);
+    const EmbeddingHeadScratch scratch =
+        allocate_embedding_head(work, readouts, model.lora->embedding_head.max_dim());
+    Tensor vectors(scratch.vectors.data, DType::FP32, {dimensions, count});
+    project_readouts(prefill_hidden, columns, scratch.columns, scratch.hidden, head.weight,
+                     head.bias, vectors, device.stream);
+    CUDA_CHECK(cudaMemcpyAsync(embedding_host->data(), vectors.data, vectors.bytes(),
+                               cudaMemcpyDeviceToHost, device.stream));
+    device.synchronize();
+    work.reset();
+    const auto* host = static_cast<const float*>(embedding_host->data());
+    for (std::size_t i = 0; i < branches.size(); ++i) {
+        decision.outcome.embeddings[branches[i]].assign(host + i * plan.embedding_dimensions,
+                                                        host + (i + 1) * plan.embedding_dimensions);
+    }
 }
 
 void ProgramImplCore::decision_image_unit(RequestControl::Decision& decision) {

@@ -105,7 +105,7 @@ auto ProgramImpl<Variant>::plan_decision_base(
         (!inputs.features.vision || (!model.vision && !leased_weights))) {
         throw std::invalid_argument("Vision is disabled for this Engine");
     }
-    runtime::decision::validate_layout(prompt);
+    runtime::decision::validate_layout(prompt, options.readout);
     const DecisionBranchMedia& media = prompt.branch_media;
     if (media.has_media()) {
         if (!inputs.features.vision || (!model.vision && !leased_weights)) {

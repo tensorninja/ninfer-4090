@@ -5,6 +5,7 @@
 #include "targets/qwen3_8/impl/runtime/workspace_recipe.h"
 
 #include "core/device.h"
+#include "runtime/embedding/embedding.h"
 #include "core/paged_kv_tail.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/gdn_gating_proj.h"
@@ -613,7 +614,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     }
 
     if constexpr (Variant::supports_decisions) {
-        if (plan.lora.has_decision_head) {
+        if (plan.lora.has_decision_head || plan.lora.embedding_head_dim != 0) {
             // State chunks and long-branch chunks are Decision-phase prefill chunks. A branch pass
             // holds its segment table after the roots and takes the segmented mixers.
             WorkspaceLayoutBuilder chunked;
@@ -629,7 +630,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                       1, chunk);
             post_mixer_stage(pass, 1, chunk, qwen3_8::TextPhase::Decision);
             out.decision_pass = std::max(finish(chunked), finish(pass));
-
+        }
+        if (plan.lora.has_decision_head) {
             // In ProgramImplCore::decision_head's allocation order. A pass holds at most `chunk`
             // readout columns; a long branch's final unit scores up to 255 keys.
             constexpr std::int32_t pointer = Variant::DecisionConfig::pointer_dim;
@@ -646,12 +648,24 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             matrix(head, DType::FP32, 1, keys);
             out.decision_head = finish(head);
         }
+        if (plan.lora.embedding_head_dim != 0) {
+            // In allocate_embedding_head's order: a pass's readout columns, their hidden columns
+            // and their projections.
+            const auto readouts = static_cast<std::int32_t>(
+                std::min<std::uint32_t>(chunk_u32, runtime::embedding::kMaxReadoutsPerPass));
+            WorkspaceLayoutBuilder head;
+            matrix(head, DType::I32, 1, readouts);
+            matrix(head, DType::BF16, TextConfig::hidden, readouts);
+            matrix(head, DType::FP32, static_cast<std::int32_t>(plan.lora.embedding_head_dim),
+                   readouts);
+            out.embedding_head = finish(head);
+        }
     }
 
     out.capacity = std::max({out.text_prefill, out.ordinary_round, out.mtp_prefill, out.mtp_round,
                              out.dflash_context, out.dflash_round,
                              plan.features.dynamic_vision ? std::size_t{0} : out.vision_encode,
-                             out.decision_pass, out.decision_head});
+                             out.decision_pass, out.decision_head, out.embedding_head});
     return out;
 }
 

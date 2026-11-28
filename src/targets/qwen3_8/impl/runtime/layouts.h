@@ -62,9 +62,13 @@ struct WorkspacePlan {
     std::size_t vision_encode  = 0;
     // One decision unit's model body (state chunk, packed branch pass or long-branch chunk) in
     // the Decision phase, and its pointer head: gathered readouts, their projections, the
-    // question table and the probabilities. Both zero unless decisions can run.
+    // question table and the probabilities. The pass is zero unless the pool holds a decision or
+    // an embedding adapter, the pointer head unless it holds a decision adapter.
     std::size_t decision_pass  = 0;
     std::size_t decision_head  = 0;
+    // One embedding pass's head: gathered readout columns and their projections at the pool's
+    // largest D. Zero unless the pool holds an embedding adapter.
+    std::size_t embedding_head = 0;
     std::size_t capacity       = 0;
 };
 

@@ -25,6 +25,8 @@ inline constexpr std::uint32_t kMaxItemTokens  = 32768;
 inline constexpr std::uint64_t kMaxInputTokens = 262144;
 // Image parts of one embedding request, each occurrence counted.
 inline constexpr std::size_t kMaxImages = 128;
+// Items of one embedding branch pass: its readout columns bound the Program's head scratch.
+inline constexpr std::uint32_t kMaxReadoutsPerPass = 512;
 
 // The family's turn framing as token ids.
 struct Framing {

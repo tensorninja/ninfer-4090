@@ -571,6 +571,9 @@ public:
     Tensor decision_keys;
     // Pinned landing buffer of one decision unit's probabilities.
     std::optional<PinnedHostBuffer> decision_host;
+    // Pinned landing buffer of one embedding pass's vectors; empty unless the pool holds an
+    // embedding adapter.
+    std::optional<PinnedHostBuffer> embedding_host;
 
     std::array<SequenceState, kMaximumConcurrency> sequences;
     std::array<RequestControl, kMaximumConcurrency> requests;
@@ -656,6 +659,13 @@ private:
     // One chunk of the current long branch; returns the branch tokens it computed.
     [[nodiscard]] std::uint32_t decision_long_unit(SequenceState& sequence,
                                                    RequestControl::Decision& decision);
+    // The pointer-head readouts of long-branch chunk [begin, end): its option keys and, on the
+    // final chunk, the branch's probabilities.
+    void decision_long_readouts(SequenceState& sequence, RequestControl::Decision& decision,
+                                std::uint32_t branch_index, std::uint32_t begin, std::uint32_t end);
+    void store_embeddings(const SequenceState& sequence, RequestControl::Decision& decision,
+                          std::span<const std::uint32_t> branches,
+                          const std::vector<std::int32_t>& columns);
     // Encodes the next distinct question image into the decision's image store.
     void decision_image_unit(RequestControl::Decision& decision);
     void enqueue_dflash_context_append(std::span<const std::uint32_t> lanes,

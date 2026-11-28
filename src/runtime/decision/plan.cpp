@@ -7,18 +7,21 @@
 
 namespace ninfer::runtime::decision {
 
-void validate_layout(const DecisionLayout& layout) {
+void validate_layout(const DecisionLayout& layout, BranchReadout readout) {
+    const bool decision  = readout == BranchReadout::Decision;
     std::uint64_t cursor = 0;
     for (const DecisionBranch& branch : layout.branches) {
         if (branch.begin != cursor || branch.length < 2 ||
             branch.length > layout.branch_tokens.size() - cursor) {
             throw std::invalid_argument("decision branches must tile their token buffer");
         }
-        if (branch.option_readouts.empty() ||
-            branch.option_readouts.size() > kMaximumDecisionOptions) {
-            throw std::invalid_argument("decision question option count is outside [1, 255]");
-        }
         const std::vector<std::uint32_t>& readouts = branch.option_readouts;
+        if (decision ? (readouts.empty() || readouts.size() > kMaximumDecisionOptions)
+                     : !readouts.empty()) {
+            throw std::invalid_argument(decision
+                                            ? "decision question option count is outside [1, 255]"
+                                            : "an embedding item has no option readouts");
+        }
         for (std::size_t option = 0; option < readouts.size(); ++option) {
             if (readouts[option] >= branch.length - 1 ||
                 (option != 0 && readouts[option] <= readouts[option - 1])) {
@@ -26,12 +29,13 @@ void validate_layout(const DecisionLayout& layout) {
                     "decision option readouts must ascend inside the branch");
             }
         }
-        // Images lie inside the instructions: after the question delimiter, before the first
-        // option's readout, in order and disjoint.
-        std::uint64_t image_end = 1;
+        // Images lie after the branch's first token, in order and disjoint, and before the first
+        // option's readout or the item's pooling token.
+        const std::uint64_t image_limit = decision ? readouts.front() : branch.length - 1U;
+        std::uint64_t image_end         = 1;
         for (const DecisionBranchImage& image : branch.images) {
             if (image.count == 0 || image.offset < image_end ||
-                static_cast<std::uint64_t>(image.offset) + image.count > readouts.front()) {
+                static_cast<std::uint64_t>(image.offset) + image.count > image_limit) {
                 throw std::invalid_argument(
                     "decision question images must lie in order inside the instructions");
             }
@@ -44,11 +48,12 @@ void validate_layout(const DecisionLayout& layout) {
     }
 }
 
-DecisionPlan plan_decision(const DecisionLayout& layout, std::uint32_t pass_columns) {
+DecisionPlan plan_decision(const DecisionLayout& layout, std::uint32_t pass_columns,
+                           std::uint32_t max_branches_per_pass) {
     std::vector<std::uint32_t> lengths;
     lengths.reserve(layout.branches.size());
     for (const DecisionBranch& branch : layout.branches) { lengths.push_back(branch.length); }
-    DecisionPlan plan{branch_pack::pack(lengths, pass_columns)};
+    DecisionPlan plan{branch_pack::pack(lengths, pass_columns, max_branches_per_pass)};
     plan.state_tokens = layout.state_tokens();
     plan.input_tokens =
         layout.state_tokens() + static_cast<std::uint32_t>(layout.branch_tokens.size());

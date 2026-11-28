@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/branch_pack/branch_pack.h"
+#include "runtime/contract/types.h"
 #include "runtime/decision/decision.h"
 
 #include <cstdint>
@@ -18,16 +19,23 @@ struct DecisionPlan : branch_pack::Packing {
     float logit_scale = 0.0F;
     // Keep the state [0, state_tokens) resident as a retained lane after the decision.
     bool retain_state = false;
+    // The embedding readout instead: each branch's last column through the leading
+    // `embedding_dimensions` rows of the adapter's embedding head.
+    BranchReadout readout              = BranchReadout::Decision;
+    std::uint32_t embedding_dimensions = 0;
 };
 
 // Rejects a branch tape whose branches do not tile it in order, whose option readouts do not
-// ascend strictly inside their branch before its decide token, or whose image spans are empty,
-// overlap or leave the instructions.
-void validate_layout(const DecisionLayout& layout);
+// ascend strictly inside their branch before its decide token (an embedding item has none), or
+// whose image spans are empty, overlap or leave the instructions (the item before its pooling
+// token).
+void validate_layout(const DecisionLayout& layout, BranchReadout readout);
 
-// Plans a validated layout's passes and long branches for `pass_columns` columns per unit.
-// `logit_scale` and `retain_state` are left for the caller.
-[[nodiscard]] DecisionPlan plan_decision(const DecisionLayout& layout, std::uint32_t pass_columns);
+// Plans a validated layout's passes and long branches for `pass_columns` columns and at most
+// `max_branches_per_pass` branches per pass. The readout fields are left for the caller.
+[[nodiscard]] DecisionPlan
+plan_decision(const DecisionLayout& layout, std::uint32_t pass_columns,
+              std::uint32_t max_branches_per_pass = branch_pack::kUnboundedBranches);
 
 [[nodiscard]] float pointer_logit_scale(std::int32_t pointer_dim, double temperature);
 

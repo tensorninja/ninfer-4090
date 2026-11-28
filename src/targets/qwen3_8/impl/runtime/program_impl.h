@@ -7,6 +7,7 @@
 #include "ninfer/ops/prepare_ragged_prefix.h"
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/speculative_round.h"
+#include "runtime/embedding/embedding.h"
 #include "runtime/engine/l1_reuse_accounting.h"
 #include "runtime/generation/row_commit.h"
 
@@ -400,6 +401,12 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         sequence.prefix_identity.reserve(static_cast<std::size_t>(capacity) + 1ULL);
     }
     if (model.lora) { lora_residency_ = runtime::lora::SlotResidency(model.lora->slots); }
+    if (model.lora && model.lora->embedding_head.present()) {
+        embedding_host.emplace(sizeof(float) *
+                               static_cast<std::size_t>(model.lora->embedding_head.max_dim()) *
+                               std::min<std::uint32_t>(std::min(prefill_chunk, capacity),
+                                                       runtime::embedding::kMaxReadoutsPerPass));
+    }
 
     if (checkpoint_ring_capacity != 0) {
         if (speculative_backend == SpeculativeBackend::DFlash) {
