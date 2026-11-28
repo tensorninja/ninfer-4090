@@ -6,7 +6,7 @@ import type { ReactNode } from 'react'
 import { cx } from '../components/ui'
 import {
   codeSpans,
-  describeNode,
+  describeInstructions,
   pct,
   positionalLabel,
   previewOf,
@@ -264,7 +264,7 @@ export function PreviewList({
             <IdCell
               answerKey={entry.label}
               type={type?.t === 'str' ? type.v : ''}
-              instructions={describeNode(lastEntry(entry.v, 'instructions')?.v)}
+              instructions={describeInstructions(entry.v, protocol)}
             />
             <span className="pg-ans__verdict pg-pv__what">{previewOf(entry.v, protocol)}</span>
           </div>

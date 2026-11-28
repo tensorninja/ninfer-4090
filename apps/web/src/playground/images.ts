@@ -6,6 +6,8 @@ export const IMAGE_DETAILS = ['auto', 'low', 'high', 'original', 'null', 'missin
 export type ImageDetail = (typeof IMAGE_DETAILS)[number]
 
 export function imagePayloadError(url: string): string | null {
+  if (url.startsWith('http://') || url.startsWith('https://')) return null
+  if (!url.startsWith('data:')) return 'Expected an inline base64 image data URI or an HTTP(S) URL.'
   const separator = url.indexOf(';base64,')
   if (
     !url.startsWith('data:image/') ||
@@ -17,8 +19,6 @@ export function imagePayloadError(url: string): string | null {
   const encoded = url.length - start
   const padding = url.endsWith('==') ? 2 : url.endsWith('=') ? 1 : 0
   if (!encoded || encoded % 4 !== 0) return 'Invalid base64 image data.'
-  if (encoded > (Math.floor(MAX_IMAGE_BYTES / 3) + 1) * 4)
-    return `Image exceeds the maximum of ${MAX_IMAGE_BYTES} decoded bytes.`
   for (let i = start; i < url.length - padding; i++) {
     const code = url.charCodeAt(i)
     if (!(
@@ -30,8 +30,6 @@ export function imagePayloadError(url: string): string | null {
     ))
       return 'Invalid base64 image data.'
   }
-  if ((encoded / 4) * 3 - padding > MAX_IMAGE_BYTES)
-    return `Image exceeds the maximum of ${MAX_IMAGE_BYTES} decoded bytes.`
   return null
 }
 
@@ -56,10 +54,17 @@ export function inputMessages(node: JsonNode | null): InputMessage[] {
   return node.items.flatMap((message, index) => {
     if (message.t !== 'obj') return []
     const role = lastEntry(message, 'role')?.v
-    const content = lastEntry(message, 'content')?.v
-    return role?.t === 'str' && role.v === 'user' && (content?.t === 'str' || content?.t === 'arr')
-      ? [{ index, content }]
-      : []
+    const type = lastEntry(message, 'type')?.v
+    const key =
+      role?.t === 'str' && role.v === 'user'
+        ? 'content'
+        : !role &&
+            type?.t === 'str' &&
+            (type.v === 'function_call_output' || type.v === 'custom_tool_call_output')
+          ? 'output'
+          : null
+    const content = key ? lastEntry(message, key)?.v : undefined
+    return content?.t === 'str' || content?.t === 'arr' ? [{ index, content }] : []
   })
 }
 
@@ -122,9 +127,15 @@ export function insertImages(
   if (!parts.length) return text
   const content = inputMessages(root).find((item) => item.index === message)?.content
   if (!content) {
-    if (root.t === 'arr' && root.items.length === 0 && message === 0)
-      return replace(text, root, `[{"role":"user","content":[${parts.join(',')}]}]`)
-    throw new Error('Select an existing user message with text or content parts.')
+    if (root.t === 'arr' && message === root.items.length && position === 0) {
+      const at = root.e - 1
+      return (
+        text.slice(0, at) +
+        `${message ? ',' : ''}{"role":"user","content":[${parts.join(',')}]}` +
+        text.slice(at)
+      )
+    }
+    throw new Error('Select a user message or tool output with text or content parts.')
   }
   const length = content.t === 'arr' ? content.items.length : 1
   if (!Number.isInteger(position) || position < 0 || position > length)

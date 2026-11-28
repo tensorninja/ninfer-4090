@@ -67,11 +67,10 @@ export function StateEditor({
   const message = messages.find((item) => item.index === messageIndex) ?? messages[0]
   const length = message?.content.t === 'arr' ? message.content.items.length : message ? 1 : 0
   const images = inputImages(node)
+  const totalImages = images.length + (store.getSnapshot().analysis.questions.imageCount ?? 0)
+  const target = message?.index ?? (node?.t === 'arr' ? node.items.length : 0)
   const enabled = store.imageControlsEnabled() && !reading
-  const canInsert =
-    enabled &&
-    images.length < MAX_IMAGES &&
-    (Boolean(message) || (node?.t === 'arr' && !node.items.length))
+  const canInsert = enabled && totalImages < MAX_IMAGES && (Boolean(message) || node?.t === 'arr')
 
   const addField = () => {
     const id = nextId()
@@ -124,8 +123,8 @@ export function StateEditor({
                   try {
                     await store.addImageFiles(
                       selected,
-                      message?.index ?? 0,
-                      position === 'end' ? length : Number(position),
+                      target,
+                      position === 'end' || !message ? length : Number(position),
                       detail,
                     )
                   } catch (error) {
@@ -137,9 +136,9 @@ export function StateEditor({
               />
               <select
                 className="pg-select"
-                aria-label="Image message"
+                aria-label="Image input item"
                 disabled={!canInsert}
-                value={message?.index ?? 0}
+                value={target}
                 onChange={(event) => {
                   setMessageIndex(Number(event.target.value))
                   setPosition('end')
@@ -148,11 +147,11 @@ export function StateEditor({
                 {messages.length ? (
                   messages.map((item) => (
                     <option key={item.index} value={item.index}>
-                      message {item.index + 1}
+                      input item {item.index + 1}
                     </option>
                   ))
                 ) : (
-                  <option value={0}>new user message</option>
+                  <option value={target}>new user message</option>
                 )}
               </select>
               <select
@@ -183,11 +182,11 @@ export function StateEditor({
                 ))}
               </select>
               <span>
-                {images.length}/{MAX_IMAGES} images
+                {totalImages}/{MAX_IMAGES} images
               </span>
             </div>
             <p className="pg-ans__sub">
-              Inline files only; bytes are preserved. JSON controls message and part order. The
+              Files keep their original bytes. Use JSON for HTTP(S) image URLs and part order. The
               server’s request and media budgets still apply.{' '}
               {!store.imageControlsEnabled() && !store.getSnapshot().pending
                 ? 'Image controls require a model with vision enabled (--vision on or --vision dynamic).'
@@ -197,20 +196,24 @@ export function StateEditor({
               <div className="pg-images__list">
                 {images.map((image) => (
                   <figure key={`${image.message}:${image.part}`} className="pg-image">
-                    {image.url && !imagePayloadError(image.url) ? (
+                    {image.url?.startsWith('data:') && !imagePayloadError(image.url) ? (
                       <img
                         src={image.url}
-                        alt={`Message ${image.message + 1}, image part ${image.part + 1}`}
+                        alt={`Input item ${image.message + 1}, image part ${image.part + 1}`}
                         loading="lazy"
                       />
                     ) : (
-                      <span>invalid inline image</span>
+                      <span>
+                        {image.url && !imagePayloadError(image.url)
+                          ? 'remote image'
+                          : 'invalid image'}
+                      </span>
                     )}
                     <figcaption>
-                      message {image.message + 1} · part {image.part + 1}
+                      input item {image.message + 1} · part {image.part + 1}
                       <select
                         className="pg-select"
-                        aria-label={`Detail for message ${image.message + 1} part ${image.part + 1}`}
+                        aria-label={`Detail for input item ${image.message + 1} part ${image.part + 1}`}
                         disabled={!enabled}
                         value={image.detail}
                         onChange={(event) =>

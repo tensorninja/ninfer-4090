@@ -72,7 +72,14 @@ export function readRequest(text: string): SharedRequest | null {
   if (model && model.t !== 'str') return null
   if (input && !model) return null
   const allowed = input
-    ? ['input', 'questions', 'model', 'safety_identifier']
+    ? [
+        'input',
+        'questions',
+        'model',
+        'safety_identifier',
+        'prompt_cache_key',
+        'prompt_cache_options',
+      ]
     : ['state', 'questions', 'model']
   if (parsed.ast.entries.some((entry) => !allowed.includes(entry.k))) return null
   return {

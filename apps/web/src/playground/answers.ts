@@ -61,6 +61,22 @@ export function describeNode(node: JsonNode | undefined): string {
 const describeValue = (value: unknown) =>
   value == null || value === '' ? '' : typeof value === 'string' ? value : JSON.stringify(value)
 
+export function describeInstructions(question: JsonNode | undefined, protocol: Protocol): string {
+  const instructions = lastEntry(question, 'instructions')?.v
+  if (protocol !== 'openai' || instructions?.t !== 'arr') return describeNode(instructions)
+  return instructions.items
+    .map((part) => {
+      const type = lastEntry(part, 'type')?.v
+      if (type?.t === 'str') {
+        if (type.v === 'input_image') return '[image]'
+        if (type.v === 'input_text') return describeNode(lastEntry(part, 'text')?.v)
+        if (type.v === 'input_json') return describeNode(lastEntry(part, 'data')?.v)
+      }
+      return '[invalid part]'
+    })
+    .join('')
+}
+
 const probability = (value: unknown) =>
   typeof value === 'number' && Number.isFinite(value) ? value : 0
 
@@ -201,7 +217,7 @@ export function answerViews(
       key,
       label: protocol === 'openai' ? positionalLabel(record.name, index) : key,
       type,
-      instructions: describeNode(lastEntry(question, 'instructions')?.v),
+      instructions: describeInstructions(question, protocol),
       rows,
       win,
       headline,

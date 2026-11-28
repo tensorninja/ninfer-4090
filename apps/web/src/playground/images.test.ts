@@ -30,7 +30,6 @@ test('file insertion preserves every original byte, without image decoding or re
 })
 
 test.each([
-  'https://example.test/a.png',
   'file-123',
   'file:///a.png',
   'data:video/mp4;base64,AA==',
@@ -101,6 +100,24 @@ test('detail changes preserve the image bytes, duplicate keys and other native e
     const invalid = `[{"role":"user","content":[{"type":"input_image","image_url":"${url}","detail":${JSON.stringify(detail)}}]}]`
     expect(inputImages(parseJson(invalid))[0]!.detail).toBe('invalid')
   }
+})
+
+test('mixed history can receive remote images in a new user message or an existing tool output', () => {
+  const history = '[{"role":"developer","content":"keep this"}]'
+  const remote = 'http://example.test/image.png'
+  expect(JSON.parse(insertImages(history, 1, 0, [remote], 'missing'))[0]).toEqual(
+    JSON.parse(history)[0],
+  )
+  const output =
+    '[{"type":"custom_tool_call","name":"f","call_id":"id","input":""},{"type":"custom_tool_call_output","call_id":"id","output":"original"}]'
+  const inserted = insertImages(output, 1, 1, [remote], 'auto')
+  expect(JSON.parse(inserted)[1].output[0]).toEqual({ type: 'input_text', text: 'original' })
+  expect(inputImages(parseJson(setImageDetail(inserted, 1, 1, 'low')))[0]).toMatchObject({
+    message: 1,
+    part: 1,
+    url: remote,
+    detail: 'low',
+  })
 })
 
 test('image presentation renders only inline images, native detail options and no TypeSafe image controls', () => {

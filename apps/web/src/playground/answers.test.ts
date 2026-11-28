@@ -125,7 +125,7 @@ const OPENAI_QUESTIONS = parseJson(`[
     {"value":"true","description":"a string"},
     {"value":true,"description":"second boolean"}
   ]},
-  {"type":"score","instructions":"How urgent?","levels":[
+  {"type":"score","instructions":[{"type":"input_text","text":"Rate "},{"type":"input_image","image_url":"https://example.test/receipt"},{"type":"input_text","text":" using "},{"type":"input_json","data":{"unit":"days"}}],"levels":[
     {"label":"today","description":"first level"},
     {"label":"today","description":"second level"},
     {"label":"tomorrow"}
@@ -164,7 +164,7 @@ test('OpenAI answers join by position, not name, and preserve native predicate p
   expect(views.map((v) => v.instructions)).toEqual([
     'Is a refund requested?',
     'Which value?',
-    'How urgent?',
+    'Rate [image] using {"unit":"days"}',
   ])
   const v = views[0]!
   expect(v.rows.map((row) => row.label)).toEqual(['no', 'yes'])

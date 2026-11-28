@@ -14,14 +14,7 @@ import { draftStorage, type DraftStorage } from './drafts'
 
 import { formatJson, lineCol, tryParse, type JsonNode, type ObjectNode } from './json'
 import { cardFor, fetchCatalog, type Catalog } from './models'
-import {
-  fileDataUrl,
-  inputImages,
-  insertImages,
-  MAX_IMAGES,
-  setImageDetail,
-  type ImageDetail,
-} from './images'
+import { fileDataUrl, insertImages, MAX_IMAGES, setImageDetail, type ImageDetail } from './images'
 import { PRESETS, presetsFor, type Preset } from './presets'
 import {
   editorFromSnap,
@@ -600,7 +593,8 @@ export class PlaygroundStore {
         'Image insertion is unavailable for the current model or while a request is running.',
       )
     const editor = this.state.editor
-    if (inputImages(this.state.analysis.state.node).length + files.length > MAX_IMAGES)
+    const { state, questions } = this.state.analysis
+    if ((state.imageCount ?? 0) + (questions.imageCount ?? 0) + files.length > MAX_IMAGES)
       throw new Error(`A decision can contain at most ${MAX_IMAGES} images.`)
     const urls = []
     for (const file of files) urls.push(await fileDataUrl(file))

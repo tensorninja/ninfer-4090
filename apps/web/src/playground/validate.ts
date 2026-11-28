@@ -68,6 +68,8 @@ export interface Problem {
 
 export interface SectionResult {
   problems: Problem[]
+  /** OpenAI image parts in this section, including question instructions. */
+  imageCount?: number
   /** The section's value as it is sent; null when its JSON does not parse. */
   node: JsonNode | null
   /** In JSON mode, why the form cannot show this value; '' when it can. */

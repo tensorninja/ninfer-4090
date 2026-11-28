@@ -296,13 +296,22 @@ test('image requests round-trip exactly through import, preview, export, drafts 
   await catalogReady(store)
   store.setQText('{ unfinished TypeSafe')
   const url = 'data:image/png;base64,' + 'AAAA'.repeat(400000)
-  const text = `{\n "model":"unused","model":"decision-v7", "questions":[{"type":"choice","instructions":"Pick","choices":[{"value":true},{"value":"true"},{"value":true}]}],\n "input":[{"role":"user","content":[{"type":"input_text","text":"before"},{"type":"input_image","image_url":"${url}","detail":null},{"type":"input_text","text":"after"}]}],"safety_identifier":"local"\n}\n`
+  const text = `{\n "model":"unused","model":"decision-v7", "questions":[{"type":"choice","instructions":[{"type":"input_text","text":"Pick"},{"type":"input_json","data":{"n":9007199254740993}}],"choices":[{"value":true},{"value":"true"},{"value":true}]}],\n "input":[{"role":"developer","content":"Context"},{"role":"user","content":[{"type":"input_text","text":"before"},{"type":"input_image","image_url":"${url}","detail":null},{"type":"input_text","text":"after"}]}],"safety_identifier":"local","prompt_cache_key":null,"prompt_cache_options":{"mode":"explicit","ttl":"30m"}\n}\n`
   store.importRequest(text)
   await catalogReady(store)
   expect(store.getSnapshot().analysis.errors).toBe(0)
+  expect(store.setMode('questions', 'form')).toBe(false)
   expect(store.exportRequest()).toBe(text)
   expect(curlSnippet('http://h', store.getSnapshot().analysis.body!)).toContain(text)
-  expect(pythonSnippet('http://h', store.getSnapshot().analysis.body!)).toContain(url)
+  const py = pythonSnippet('http://h', store.getSnapshot().analysis.body!)
+  for (const literal of [
+    url,
+    'prompt_cache_key=None',
+    'prompt_cache_options={',
+    '"ttl": "30m"',
+    '"n": 9007199254740993',
+  ])
+    expect(py).toContain(literal)
   expect(() => store.shareLink()).toThrow('too large')
   expect(await store.run()).toBe('done')
   expect(sent).toBe(text)
@@ -399,6 +408,20 @@ test('known vision-disabled models block controls and submission; discovery fail
   )
   expect(manual.getSnapshot().analysis.errors).toBe(0)
   expect(manual.exportRequest()).toContain('data:image/png;base64,AP8=')
+  manual.setQText(
+    JSON.stringify([
+      {
+        type: 'predicate',
+        instructions: Array(127).fill({
+          type: 'input_image',
+          image_url: 'https://example.test/image',
+        }),
+      },
+    ]),
+  )
+  await expect(
+    manual.addImageFiles([new File(['x'], 'x.png', { type: 'image/png' })], 0, 1, 'auto'),
+  ).rejects.toThrow('at most 128')
 })
 
 test('pending file reads cannot overwrite edits or switch protocols, and import is blocked in flight', async () => {

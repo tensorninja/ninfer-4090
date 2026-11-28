@@ -88,7 +88,12 @@ export function pythonSnippet(origin: string, body: RequestBody): string {
   const questions = dedupe(body.questions)
   if (body.protocol === 'openai') {
     const root = tryParse(body.text).ast
-    const safety = root?.t === 'obj' ? lastEntry(root, 'safety_identifier')?.v : undefined
+    const optional = ['safety_identifier', 'prompt_cache_key', 'prompt_cache_options']
+      .map((key) => {
+        const value = lastEntry(root, key)?.v
+        return value ? `${PAD}${key}=${toPy(dedupe(value), 1)},\n` : ''
+      })
+      .join('')
     return (
       `from openai import OpenAI\n\n` +
       `client = OpenAI(api_key="local", base_url=${JSON.stringify(origin + '/v1')})\n\n` +
@@ -96,7 +101,7 @@ export function pythonSnippet(origin: string, body: RequestBody): string {
       `${PAD}model=${JSON.stringify(body.model)},\n` +
       `${PAD}input=${toPy(dedupe(body.state), 1)},\n` +
       `${PAD}questions=${toPy(questions, 1)},\n` +
-      (safety ? `${PAD}safety_identifier=${toPy(safety)},\n` : '') +
+      optional +
       `)\n` +
       `for index, answer in enumerate(response.answers):\n` +
       `${PAD}print(index, answer)\n`

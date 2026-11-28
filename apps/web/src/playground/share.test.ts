@@ -44,11 +44,13 @@ test('a hash that is not a readable request is told apart from no link at all', 
 
 test('native OpenAI share links preserve ordered typed values and select their protocol', () => {
   const body =
-    '{"input":[{"role":"user","content":"context"}],"questions":[{"type":"choice","name":"same","instructions":"Choose","choices":[{"value":true},{"value":"true"},{"value":true}]},{"type":"predicate","name":"same","instructions":"Relevant?"}],"model":"decision-v7"}'
+    '{"input":[{"role":"user","content":"context"}],"questions":[{"type":"choice","name":"same","instructions":[{"type":"input_image","image_url":"https://example.test/img"}],"choices":[{"value":true},{"value":"true"},{"value":true}]},{"type":"predicate","name":"same","instructions":"Relevant?"}],"model":"decision-v7","prompt_cache_options":{"ttl":"30m"},"prompt_cache_key":null}'
   const hash = shareUrl('http://h:8080/playground', body).split('#')[1]!
   const shared = readShareHash('#' + hash)!
   expect(shared.protocol).toBe('openai')
-  expect(buildBody(shared.state, shared.questions, shared.model, shared.protocol).text).toBe(body)
+  expect(
+    buildBody(shared.state, shared.questions, shared.model, shared.protocol, shared.text).text,
+  ).toBe(body)
   expect(readShareHash('#r=' + b64urlEncode('{"state":"s","input":"i","questions":[]}'))).toBeNull()
 })
 
