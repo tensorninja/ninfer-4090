@@ -7,9 +7,11 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ninfer::targets::inkling2 {
 
@@ -241,9 +243,12 @@ std::uint32_t Frontend::count_tokens(PromptInput input) const {
 }
 
 DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
-    const auto start  = Clock::now();
+    const auto start = Clock::now();
+    const std::optional<std::vector<const DecisionPart*>> parts =
+        runtime::decision::user_state_parts(input.state);
+    if (!parts) { throw DecisionInputError("conversation and tool items are not supported yet"); }
     const auto images = std::ranges::count_if(
-        input.state, [](const DecisionPart& part) { return part.kind == DecisionPartKind::Image; });
+        *parts, [](const DecisionPart* part) { return part->kind == DecisionPartKind::Image; });
     if (images && !impl_->features.vision) {
         throw RequestError(RequestErrorKind::Unavailable, "Vision is disabled for this Engine");
     }
@@ -262,12 +267,12 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
                               frontend_internal::AddedTokens::Literal, state.token_ids);
         text.clear();
     };
-    for (const DecisionPart& part : input.state) {
-        if (part.kind == DecisionPartKind::Text) {
-            text += part.text;
+    for (const DecisionPart* part : *parts) {
+        if (part->kind == DecisionPartKind::Text) {
+            text += part->text;
         } else {
             flush_text();
-            append_decision_image(part, tokenizer, remaining, state);
+            append_decision_image(*part, tokenizer, remaining, state);
         }
     }
     flush_text();

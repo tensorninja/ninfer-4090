@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -85,6 +87,12 @@ using TokenLookup = std::function<TokenId(std::string_view)>;
 
 [[nodiscard]] Delimiters resolve_delimiters(const DelimiterNames& names,
                                             const TokenLookup& token_id);
+
+// A state of only User items as one part sequence: each item's parts in order, with a "\n\n"
+// Text part between items. Families concatenate adjacent Text parts into one escaped run. Nullopt
+// when the state holds any other item kind.
+[[nodiscard]] std::optional<std::vector<const DecisionPart*>>
+user_state_parts(std::span<const DecisionItem> state);
 
 // Lays out every question's branch after a state of `state_tokens` tokens: escapes and encodes
 // the texts, records the option and decide readouts, and rejects a branch that does not fit

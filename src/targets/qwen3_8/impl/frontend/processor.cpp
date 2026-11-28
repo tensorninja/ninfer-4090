@@ -14,6 +14,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -765,9 +766,12 @@ ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer, TokenI
                                               const ProcessorOptions& options) {
     ProcessedDecisionState result;
     ProcessedInput& output = result.input;
+    const std::optional<std::vector<const DecisionPart*>> parts =
+        runtime::decision::user_state_parts(input.state);
+    if (!parts) { throw DecisionInputError("conversation and tool items are not supported yet"); }
     PreprocessStats stats;
-    for (const DecisionPart& part : input.state) {
-        if (part.kind == DecisionPartKind::Image) { ++stats.media_items; }
+    for (const DecisionPart* part : *parts) {
+        if (part->kind == DecisionPartKind::Image) { ++stats.media_items; }
     }
     enforce_budget(stats, options);
     if (stats.media_items != 0) { validate_special_token(tokenizer, kImagePad, kImageToken); }
@@ -781,7 +785,8 @@ ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer, TokenI
     };
     const media::decode::Policy policy = decode_policy(options);
     std::string text;
-    for (const DecisionPart& part : input.state) {
+    for (const DecisionPart* state_part : *parts) {
+        const DecisionPart& part = *state_part;
         if (part.kind == DecisionPartKind::Text) {
             text += part.text;
             continue;

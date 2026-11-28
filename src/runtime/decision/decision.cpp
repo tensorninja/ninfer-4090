@@ -82,6 +82,18 @@ Delimiters resolve_delimiters(const DelimiterNames& names, const TokenLookup& to
                       .decide       = token_id(names[4])};
 }
 
+std::optional<std::vector<const DecisionPart*>>
+user_state_parts(std::span<const DecisionItem> state) {
+    static const DecisionPart separator{.kind = DecisionPartKind::Text, .text = "\n\n"};
+    std::vector<const DecisionPart*> parts;
+    for (std::size_t i = 0; i < state.size(); ++i) {
+        if (state[i].kind != DecisionItemKind::User) { return std::nullopt; }
+        if (i != 0) { parts.push_back(&separator); }
+        for (const DecisionPart& part : state[i].parts) { parts.push_back(&part); }
+    }
+    return parts;
+}
+
 void layout_decision_branches(const TextEncoder& encode, const Delimiters& delimiters,
                               const DecisionInput& input, std::size_t state_tokens,
                               DecisionLayout& layout) {
@@ -105,7 +117,14 @@ void layout_decision_branches(const TextEncoder& encode, const Delimiters& delim
         const std::size_t begin = tokens.size();
         branch.begin            = checked_u32(begin);
         tokens.push_back(delimiters.question);
-        append_text(tokens, encode, question.instructions);
+        std::string instructions;
+        for (const DecisionPart& part : question.instructions) {
+            if (part.kind != DecisionPartKind::Text) {
+                throw DecisionInputError("question images are not supported yet");
+            }
+            instructions += part.text;
+        }
+        append_text(tokens, encode, instructions);
         branch.option_readouts.reserve(question.options.size());
         for (const std::string& option : question.options) {
             tokens.push_back(delimiters.option_open);

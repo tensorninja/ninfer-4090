@@ -1,12 +1,14 @@
 #include "product/decision/probability.h"
 #include "product/openai_decisions/answers.h"
 #include "product/openai_decisions/request.h"
+#include "runtime/decision/decision.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <limits>
@@ -30,6 +32,25 @@ void check(bool condition, const std::string& message) {
     if (condition) { return; }
     ++failures;
     std::cerr << message << '\n';
+}
+
+// A user-only state as both families read it: adjacent texts concatenated, images as "<image>".
+std::string flattened(const ninfer::DecisionInput& input) {
+    const auto parts = ninfer::runtime::decision::user_state_parts(input.state);
+    if (!parts) { return "<conversation>"; }
+    std::string text;
+    for (const ninfer::DecisionPart* part : *parts) {
+        text += part->kind == ninfer::DecisionPartKind::Text ? part->text : std::string("<image>");
+    }
+    return text;
+}
+
+std::string flattened(const std::vector<ninfer::DecisionPart>& parts) {
+    std::string text;
+    for (const ninfer::DecisionPart& part : parts) {
+        text += part.kind == ninfer::DecisionPartKind::Text ? part.text : std::string("<image>");
+    }
+    return text;
 }
 
 Json request_body() {
@@ -82,17 +103,20 @@ void test_rendering() {
                                             {{"label", "low"}, {"description", ""}},
                                             {{"label", "high"}}};
     const api::Request strings           = api::parse_request(body.dump());
-    check(strings.model == "decision-adapter" && strings.input.state.size() == 1 &&
-              strings.input.state[0].kind == ninfer::DecisionPartKind::Text &&
-              strings.input.state[0].text == body["input"].get<std::string>(),
+    const auto& state                    = strings.input.decision.state;
+    check(strings.model == "decision-adapter" && state.size() == 1 &&
+              state[0].kind == ninfer::DecisionItemKind::User && state[0].parts.size() == 1 &&
+              state[0].parts[0].text == body["input"].get<std::string>() &&
+              !state[0].parts[0].cache_breakpoint && strings.input.images.empty(),
           "model and evidence must be verbatim, without safety identifier");
-    check(strings.input.questions[0].instructions == " \nIs it true?\t" &&
-              strings.input.questions[0].options == std::vector<std::string>{"no", "yes"},
+    check(strings.input.decision.questions[0].instructions.size() == 1 &&
+              strings.input.decision.questions[0].instructions[0].text == " \nIs it true?\t" &&
+              strings.input.decision.questions[0].options == std::vector<std::string>{"no", "yes"},
           "predicate instructions and no/yes option order");
-    check(strings.input.questions[1].options ==
+    check(strings.input.decision.questions[1].options ==
               std::vector<std::string>{"true", "false", "a\n\"b:   spaced\n"},
           "string-only choices must retain TypeSafe rendering");
-    check(strings.input.questions[2].options ==
+    check(strings.input.decision.questions[2].options ==
                   std::vector<std::string>{"low: bottom", "low", "high"} &&
               strings.questions[2].labels == std::vector<std::string>{"low", "low", "high"},
           "score descriptions render but metadata keeps original repeated labels");
@@ -103,7 +127,7 @@ void test_rendering() {
     body["questions"][1]["choices"].push_back({{"value", false}});
     body["questions"][1]["choices"].push_back({{"value", true}});
     const api::Request mixed = api::parse_request(body.dump());
-    check(mixed.input.questions[1].options ==
+    check(mixed.input.decision.questions[1].options ==
               std::vector<std::string>{"\"true\"", "\"false\"", "\"a\\n\\\"b\":   spaced\n",
                                        "true: boolean", "false", "true"},
           "mixed choices must use JSON scalar spelling for every value");
@@ -113,7 +137,7 @@ void test_rendering() {
 
     const std::string evidence = body["input"].get<std::string>();
     body["input"]              = {{{"role", "user"}, {"content", evidence}}};
-    check(api::parse_request(body.dump()).input.state[0].text == evidence,
+    check(flattened(api::parse_request(body.dump()).input.decision) == evidence,
           "single message equals string");
     body["input"] = {{{"role", "user"},
                       {"type", "message"},
@@ -123,19 +147,27 @@ void test_rendering() {
                         {{"type", "input_text"}, {"text", " c\n"}}}}},
                      {{"role", "user"}, {"content", "next"}},
                      {{"role", "user"}, {"content", Json::array()}}};
-    check(api::parse_request(body.dump()).input.state[0].text == "ab  c\n\n\nnext\n\n",
+    check(flattened(api::parse_request(body.dump()).input.decision) == "ab  c\n\n\nnext\n\n",
           "text parts concatenate without separators; messages join with two newlines");
+    const api::Request messages = api::parse_request(body.dump());
+    check(messages.input.decision.state.size() == 3 &&
+              std::ranges::all_of(messages.input.decision.state,
+                                  [](const ninfer::DecisionItem& item) {
+                                      return item.kind == ninfer::DecisionItemKind::User;
+                                  }) &&
+              messages.input.decision.state[0].parts.size() == 3,
+          "each message is its own user item and keeps its wire parts");
     for (const Json& empty :
          {Json(""), Json::array(), Json::array({{{"role", "user"}, {"content", Json::array()}}})}) {
         body["input"] = empty;
-        check(api::parse_request(body.dump()).input.state[0].text.empty(),
+        check(flattened(api::parse_request(body.dump()).input.decision).empty(),
               "empty supported evidence");
     }
     body["input"] = std::string("a\0b", 3);
-    check(api::parse_request(body.dump()).input.state[0].text == std::string("a\0b", 3),
+    check(flattened(api::parse_request(body.dump()).input.decision) == std::string("a\0b", 3),
           "escaped NUL is valid text");
     body["safety_identifier"] = nullptr;
-    check(api::parse_request(body.dump()).input.state[0].text == std::string("a\0b", 3),
+    check(flattened(api::parse_request(body.dump()).input.decision) == std::string("a\0b", 3),
           "null safety identifier is discarded");
 }
 
@@ -154,7 +186,8 @@ void test_validation() {
         rejected(body, "questions[0].name", "invalid_type");
         body["questions"][0].erase("name");
         body["questions"][0]["instructions"] = value;
-        rejected(body, "questions[0].instructions", "invalid_type");
+        rejected(body, "questions[0].instructions",
+                 value.is_array() ? "invalid_value" : "invalid_type");
     }
     for (const std::string key : {"type", "instructions"}) {
         Json body = request_body();
@@ -219,7 +252,7 @@ void test_validation() {
     body          = request_body();
     body["input"] = {{{"role", "user"}, {"content", {{{"type", "input_text"}, {"text", "abc"}}}}}};
     const Json message_body = body;
-    for (const std::string role : {"system", "developer", "assistant", "tool"}) {
+    for (const std::string role : {"tool", "User", ""}) {
         body["input"][0]["role"] = role;
         rejected(body, "input[0].role");
     }
@@ -260,8 +293,9 @@ void test_validation() {
         body["input"][0]["content"][0]["type"] = type;
         rejected(body, "input[0].content[0].type");
     }
-    for (const std::string url : {"data:image/png;base64,ignored", "https://invalid.example/a.png",
-                                  "file:///not-read.png"}) {
+    for (const std::string url :
+         {"data:image/png;base64,ignored", "file:///not-read.png", "ftp://example.com/a.png",
+          "/tmp/a.png", "a.png", "HTTPS://example.com/a.png"}) {
         body                           = message_body;
         body["input"][0]["content"][0] = {{"type", "input_image"}, {"image_url", url}};
         rejected(body, "input[0].content[0].image_url", "invalid_media");
@@ -330,56 +364,97 @@ void test_limits() {
                 {{"type", "input_text"}, {"text", ""}}, 0, 16384);
     array_limit(request_body(), "/input", "input", {{"role", "user"}, {"content", ""}}, 0, 131072);
     array_limit(request_body(), "/questions", "questions",
-                {{"type", "predicate"}, {"instructions", ""}}, 1, 200);
+                {{"type", "predicate"}, {"instructions", ""}}, 1, 400);
+    array_limit(request_body(), "/questions/0/instructions", "questions[0].instructions",
+                {{"type", "input_text"}, {"text", ""}}, 1, 16384);
+    Json tools                            = request_body();
+    tools["questions"][0]["instructions"] = Json::array({{{"type", "input_text"}, {"text", ""}}});
+    string_limit(tools, "/questions/0/instructions/0/text", "questions[0].instructions[0].text",
+                 10485760);
+    string_limit(request_body(), "/prompt_cache_key", "prompt_cache_key", 64);
+    tools          = request_body();
+    tools["input"] = {{{"type", "function_call"},
+                       {"call_id", "c"},
+                       {"name", "f"},
+                       {"arguments", ""},
+                       {"id", ""}}};
+    string_limit(tools, "/input/0/arguments", "input[0].arguments", 1048576);
+    string_limit(tools, "/input/0/id", "input[0].id", 1048576);
+    tools["input"][0]["type"] = "custom_tool_call";
+    tools["input"][0].erase("arguments");
+    tools["input"][0]["input"] = "";
+    string_limit(tools, "/input/0/input", "input[0].input", 1048576);
+    tools["input"] = {
+        {{"type", "custom_tool_call"}, {"call_id", "c"}, {"name", "f"}, {"input", ""}},
+        {{"type", "custom_tool_call_output"}, {"call_id", "c"}, {"output", ""}}};
+    string_limit(tools, "/input/1/output", "input[1].output", 10485760);
     array_limit(question_set(), "/questions/1/choices", "questions[1].choices",
                 {{"value", "repeated"}}, 2, 255);
     array_limit(question_set(), "/questions/2/levels", "questions[2].levels",
                 {{"label", "repeated"}}, 2, 10);
     body["input"][0]["content"] = {{{"type", "input_text"}, {"text", std::string(10485760, 'a')}},
                                    {{"type", "input_text"}, {"text", "b"}}};
-    check(api::parse_request(body.dump()).input.state[0].text.size() == 10485761,
+    check(flattened(api::parse_request(body.dump()).input.decision).size() == 10485761,
           "input text limit applies to each part, not concatenated evidence");
 }
 
 void test_images() {
     using ninfer::DecisionPartKind;
     using ninfer::ImageDetail;
+    namespace acquire   = ninfer::product::media_acquire;
     const Json image    = {{"type", "input_image"}, {"image_url", "data:image/png;base64,AA=="}};
+    const Json remote   = {{"type", "input_image"}, {"image_url", "https://example.com/a.png"}};
     Json body           = request_body();
     body["input"]       = {{{"role", "user"},
                             {"content",
                              {{{"type", "input_text"}, {"text", "before"}},
                               image,
                               {{"type", "input_text"}, {"text", "after"}}}}},
-                           {{"role", "user"}, {"content", {image}}}};
+                           {{"role", "user"}, {"content", {remote}}}};
+    body["questions"][0]["instructions"] = {{{"type", "input_text"}, {"text", "Is "}},
+                                            image,
+                                            {{"type", "input_text"}, {"text", "it?"}}};
     api::Request parsed = api::parse_request(body.dump());
-    check(parsed.input.images == 2 && parsed.input.state.size() == 4 &&
-              parsed.input.state[0].text == "before" &&
-              parsed.input.state[1].kind == DecisionPartKind::Image &&
-              parsed.input.state[2].text == "after\n\n" &&
-              parsed.input.state[3].param == "input[1].content[0].image_url",
+    const auto& images                   = parsed.input.images;
+    check(images.size() == 3 &&
+              flattened(parsed.input.decision) == "before<image>after\n\n<image>" &&
+              images[0].param == "input[0].content[1].image_url" &&
+              images[1].param == "input[1].content[0].image_url" &&
+              images[2].param == "questions[0].instructions[1].image_url",
           "image order, adjacent text, message separators and source paths are preserved");
-    check(parsed.input.state[1].image.bytes.empty() &&
-              parsed.input.state[1].image.value == image["image_url"].get<std::string>(),
-          "pure parsing retains encoded source without acquiring image bytes");
-    int acquired = 0;
+    check(images[0].source.kind == acquire::SourceKind::Data &&
+              images[0].source.media_type == "image/png" &&
+              images[0].source.value == image["image_url"].get<std::string>() &&
+              images[1].source.kind == acquire::SourceKind::Url &&
+              images[1].source.value == "https://example.com/a.png" &&
+              images[1].source.media_type.empty() && images[0].source.bytes.empty(),
+          "parsing classifies data and HTTP(S) sources without acquiring bytes");
+    const auto& instructions = parsed.input.decision.questions[0].instructions;
+    check(instructions.size() == 3 && instructions[0].text == "Is " &&
+              instructions[1].kind == DecisionPartKind::Image && instructions[2].text == "it?",
+          "question images keep their place between instruction texts");
+    std::vector<std::string> order;
     const auto owned =
-        api::to_decision_input(std::move(parsed.input), [&](const api::SourcePart& part) {
-            check(part.image.kind == ninfer::product::media_acquire::SourceKind::Data &&
-                      part.image.media_type == "image/png",
-                  "acquisition gets only inline image sources");
-            ++acquired;
-            return ninfer::OwnedMedia{.kind = ninfer::MediaKind::Image, .bytes = {0}};
+        api::to_decision_input(std::move(parsed.input), [&](const api::ImageSource& source) {
+            order.push_back(source.param);
+            return ninfer::OwnedMedia{.kind  = ninfer::MediaKind::Image,
+                                      .bytes = {static_cast<std::uint8_t>(order.size())}};
         });
-    check(acquired == 2 && owned.state.size() == 4 && owned.state[1].image.bytes.size() == 1 &&
-              owned.state[2].text == "after\n\n" && owned.questions[0].options.size() == 2 &&
+    check(order == std::vector<std::string>{"input[0].content[1].image_url",
+                                            "input[1].content[0].image_url",
+                                            "questions[0].instructions[1].image_url"} &&
+              owned.state[0].parts[1].image.bytes == std::vector<std::uint8_t>{1} &&
+              owned.state[1].parts[0].image.bytes == std::vector<std::uint8_t>{2} &&
+              owned.questions[0].instructions[1].image.bytes == std::vector<std::uint8_t>{3} &&
+              owned.questions[0].options.size() == 2 &&
               owned.overflow == ninfer::DecisionStateOverflow::Reject,
-          "acquisition materializes ordered public inputs and rejects state truncation");
+          "acquisition fills state then question images in order and rejects state truncation");
     const auto text_only =
         api::to_decision_input(api::parse_request(request_body().dump()).input, {});
-    check(text_only.state[0].text == "evidence" &&
+    check(flattened(text_only) == "evidence" &&
               text_only.overflow == ninfer::DecisionStateOverflow::Reject,
           "OpenAI text also rejects overflow before Engine preparation");
+    body          = request_body();
     body["input"] = {{{"role", "user"}, {"content", {image}}}};
     for (const auto& [detail, expected] :
          std::vector<std::pair<Json, ImageDetail>>{{nullptr, ImageDetail::Auto},
@@ -390,7 +465,8 @@ void test_images() {
         body["input"][0]["content"][0]["detail"] = detail;
         const auto input = api::to_decision_input(api::parse_request(body.dump()).input,
                                                   [](const auto&) { return ninfer::OwnedMedia{}; });
-        check(input.state.back().detail == expected, "detail survives source acquisition");
+        check(input.state.back().parts.back().detail == expected,
+              "detail survives source acquisition");
     }
     for (const Json& detail :
          {Json("invalid"), Json(false), Json(4), Json::array(), Json::object()}) {
@@ -419,14 +495,469 @@ void test_images() {
                                       {"video_url", "data:video/mp4;base64,AA=="}};
     rejected(body, "input[0].content[0].type");
     body["input"][0]["content"] = std::vector<Json>(128, image);
-    check(api::parse_request(body.dump()).input.images == 128, "128 image sources are accepted");
+    check(api::parse_request(body.dump()).input.images.size() == 128,
+          "128 image sources are accepted");
     body["input"].push_back({{"role", "user"}, {"content", {image}}});
     rejected(body, "input[1].content[0]");
+    // The limit spans input messages, tool outputs and every question's instructions.
+    body["input"] = {
+        {{"role", "user"}, {"content", std::vector<Json>(100, image)}},
+        {{"type", "function_call"}, {"call_id", "c"}, {"name", "f"}, {"arguments", ""}},
+        {{"type", "function_call_output"},
+         {"call_id", "c"},
+         {"output", std::vector<Json>(20, remote)}}};
+    body["questions"] = {{{"type", "predicate"}, {"instructions", std::vector<Json>(4, image)}},
+                         {{"type", "predicate"}, {"instructions", std::vector<Json>(4, remote)}}};
+    const api::Request limit = api::parse_request(body.dump());
+    check(limit.input.images.size() == 128 &&
+              limit.input.images[100].param == "input[2].output[0].image_url" &&
+              limit.input.images[127].param == "questions[1].instructions[3].image_url",
+          "128 images across input, tool outputs and instructions are accepted");
+    body["questions"][1]["instructions"].push_back(image);
+    rejected(body, "questions[1].instructions[4]");
+    body["questions"][1]["instructions"] = {{{"type", "input_text"}, {"text", "x"}}};
+    body["input"][2]["output"].push_back(image);
+    body["input"][2]["output"].push_back(image);
+    body["input"][2]["output"].push_back(image);
+    body["input"][2]["output"].push_back(image);
+    body["input"][2]["output"].push_back(image);
+    rejected(body, "questions[0].instructions[3]");
+    body          = request_body();
     body["input"] = {{{"role", "user"}, {"content", {image}}}};
     body["input"][0]["content"][0]["image_url"] =
         "data:image/png;base64," + std::string(1048580, 'A');
-    check(api::parse_request(body.dump()).input.images == 1,
+    check(api::parse_request(body.dump()).input.images.size() == 1,
           "image source strings are not capped by the default text string limit");
+    body["questions"][0]["instructions"] = {
+        {{"type", "input_image"}, {"image_url", "http://example.com/q.png"}, {"detail", "low"}}};
+    const api::Request question = api::parse_request(body.dump());
+    check(question.input.images.size() == 2 &&
+              question.input.images[1].source.kind == acquire::SourceKind::Url &&
+              question.input.decision.questions[0].instructions[0].detail == ImageDetail::Low,
+          "question images accept HTTP URLs and detail");
+    for (const std::string url : {"ftp://example.com/q.png", "file:///q.png", "q.png"}) {
+        body["questions"][0]["instructions"][0]["image_url"] = url;
+        rejected(body, "questions[0].instructions[0].image_url", "invalid_media");
+    }
+    body["questions"][0]["instructions"][0]["image_url"] = "https://example.com/q.png";
+    body["questions"][0]["instructions"][0]["file_id"]   = "file-x";
+    rejected(body, "questions[0].instructions[0].file_id", "unknown_parameter");
+}
+
+Json call(std::string_view type, std::string_view id) {
+    Json item = {{"type", type}, {"call_id", id}};
+    if (type == "function_call") {
+        item["name"]      = "f";
+        item["arguments"] = "{}";
+    } else if (type == "custom_tool_call") {
+        item["name"]  = "f";
+        item["input"] = "";
+    } else {
+        item["output"] = "done";
+    }
+    return item;
+}
+
+void test_items() {
+    using ninfer::DecisionItemKind;
+    using ninfer::DecisionPartKind;
+    Json body     = request_body();
+    body["input"] = Json::array(
+        {{{"role", "developer"}, {"content", "Be strict."}},
+         {{"role", "system"},
+          {"type", "message"},
+          {"content",
+           {{{"type", "input_text"},
+             {"text", "sys"},
+             {"prompt_cache_breakpoint", {{"mode", "explicit"}}}}}}},
+         {{"role", "user"},
+          {"content",
+           {{{"type", "input_text"}, {"text", "hi"}, {"prompt_cache_breakpoint", nullptr}},
+            {{"type", "input_json"}, {"data", Json::parse(R"({"b":1,"a":[true,null]})")}},
+            {{"type", "input_image"},
+             {"image_url", "https://example.com/u.png"},
+             {"prompt_cache_breakpoint", Json::object()}}}}},
+         {{"role", "assistant"},
+          {"phase", "final_answer"},
+          {"content",
+           {{{"type", "output_text"}, {"text", "ok"}}, {{"type", "refusal"}, {"refusal", "no"}}}}},
+         {{"role", "assistant"}, {"phase", nullptr}, {"content", "plain"}},
+         {{"type", "function_call"},
+          {"call_id", "c1"},
+          {"name", "lookup.v2"},
+          {"arguments", "{\"q\": 1}"},
+          {"namespace", "tools"},
+          {"id", "fc_1"},
+          {"status", "completed"}},
+         {{"type", "function_call_output"},
+          {"call_id", "c1"},
+          {"output",
+           {{{"type", "input_text"}, {"text", "result"}},
+            {{"type", "input_image"},
+             {"image_url", "data:image/png;base64,AA=="},
+             {"prompt_cache_breakpoint", {{"mode", "explicit"}}}}}},
+          {"status", nullptr}},
+         {{"type", "custom_tool_call"},
+          {"call_id", "c2"},
+          {"name", "patch"},
+          {"input", "*** diff"},
+          {"id", nullptr},
+          {"namespace", nullptr}},
+         {{"type", "custom_tool_call_output"}, {"call_id", "c2"}, {"output", "applied"}},
+         {{"type", "function_call"}, {"call_id", "c3"}, {"name", "never"}, {"arguments", ""}}});
+    const api::Request parsed = api::parse_request(body.dump());
+    const auto& state         = parsed.input.decision.state;
+    std::vector<DecisionItemKind> kinds;
+    for (const auto& item : state) { kinds.push_back(item.kind); }
+    check(kinds ==
+              std::vector<DecisionItemKind>{
+                  DecisionItemKind::Developer, DecisionItemKind::Developer, DecisionItemKind::User,
+                  DecisionItemKind::Assistant, DecisionItemKind::Assistant,
+                  DecisionItemKind::FunctionCall, DecisionItemKind::FunctionCallOutput,
+                  DecisionItemKind::CustomToolCall, DecisionItemKind::CustomToolCallOutput,
+                  DecisionItemKind::FunctionCall},
+          "every input item variant maps to its kind; system is a developer item");
+    check(state[0].parts.size() == 1 && state[0].parts[0].text == "Be strict." &&
+              state[1].parts[0].text == "sys" && state[1].parts[0].cache_breakpoint &&
+              !state[2].parts[0].cache_breakpoint &&
+              state[2].parts[1].text == R"({"b":1,"a":[true,null]})" &&
+              state[2].parts[2].kind == DecisionPartKind::Image &&
+              state[2].parts[2].cache_breakpoint,
+          "message parts, rendered JSON and explicit breakpoints are kept in place");
+    check(state[3].parts.size() == 2 && state[3].parts[0].text == "ok" &&
+              state[3].parts[1].text == "no" && state[4].parts[0].text == "plain",
+          "assistant output text and refusal text are text parts");
+    check(state[5].call_id == "c1" && state[5].name == "tools.lookup.v2" &&
+              state[5].arguments == "{\"q\": 1}" && state[5].parts.empty() &&
+              state[6].call_id == "c1" && state[6].name == "tools.lookup.v2" &&
+              state[6].parts.size() == 2 && state[6].parts[0].text == "result" &&
+              state[6].parts[1].kind == DecisionPartKind::Image &&
+              state[6].parts[1].cache_breakpoint,
+          "function calls carry namespaced names and verbatim arguments; outputs copy the name");
+    check(state[7].name == "patch" && state[7].arguments == "*** diff" &&
+              state[8].name == "patch" && state[8].parts[0].text == "applied" &&
+              state[9].name == "never",
+          "custom calls carry their input; outputs copy the name; calls need no output");
+    check(parsed.input.images.size() == 2 &&
+              parsed.input.images[0].param == "input[2].content[2].image_url" &&
+              parsed.input.images[1].param == "input[6].output[1].image_url",
+          "tool output images carry their output path");
+    check(flattened(parsed.input.decision) == "<conversation>",
+          "a non-user item leaves the user-only rendering");
+
+    const auto with_input = [](Json input) {
+        Json result     = request_body();
+        result["input"] = std::move(input);
+        return result;
+    };
+    const auto message = [&](std::string_view role, const Json& part) {
+        return with_input(Json::array({{{"role", role}, {"content", Json::array({part})}}}));
+    };
+    const Json text_part  = {{"type", "input_text"}, {"text", "x"}};
+    const Json image_part = {{"type", "input_image"}, {"image_url", "data:image/png;base64,AA=="}};
+    const Json json_part  = {{"type", "input_json"}, {"data", Json::object()}};
+    const Json output     = {{"type", "output_text"}, {"text", "x"}};
+    const Json refusal    = {{"type", "refusal"}, {"refusal", "x"}};
+    for (const std::string role : {"developer", "system"}) {
+        for (const Json& part : {image_part, json_part, output, refusal}) {
+            rejected(message(role, part), "input[0].content[0].type");
+        }
+    }
+    for (const Json& part : {text_part, image_part, json_part}) {
+        rejected(message("assistant", part), "input[0].content[0].type");
+    }
+    for (const Json& part : {output, refusal}) {
+        rejected(message("user", part), "input[0].content[0].type");
+    }
+    Json marked                       = output;
+    marked["prompt_cache_breakpoint"] = nullptr;
+    rejected(message("assistant", marked), "input[0].content[0].prompt_cache_breakpoint",
+             "unknown_parameter");
+    marked                            = json_part;
+    marked["prompt_cache_breakpoint"] = nullptr;
+    rejected(message("user", marked), "input[0].content[0].prompt_cache_breakpoint",
+             "unknown_parameter");
+    body                      = message("assistant", output);
+    body["input"][0]["phase"] = "draft";
+    rejected(body, "input[0].phase");
+    body                      = message("user", text_part);
+    body["input"][0]["phase"] = "commentary";
+    rejected(body, "input[0].phase", "unknown_parameter");
+    rejected(with_input({{{"type", "reasoning"}, {"summary", Json::array()}}}), "input[0].type");
+    rejected(with_input({{{"type", "message"}, {"content", "x"}}}), "input[0].role",
+             "missing_required_parameter");
+    rejected(with_input({{{"content", "x"}}}), "input[0].role", "missing_required_parameter");
+
+    // Tool output parts: text and images only, with breakpoints.
+    for (const Json& part : {json_part, output, refusal}) {
+        Json item      = call("function_call_output", "c");
+        item["output"] = Json::array({part});
+        rejected(with_input({call("function_call", "c"), item}), "input[1].output[0].type");
+    }
+
+    // Call fields.
+    const auto call_body = [&](const Json& item) { return with_input(Json::array({item})); };
+    Json item            = call("function_call", "c");
+    item["output"]       = "x";
+    rejected(call_body(item), "input[0].output", "unknown_parameter");
+    for (const std::string key : {"call_id", "name", "arguments"}) {
+        item = call("function_call", "c");
+        item.erase(key);
+        rejected(call_body(item), "input[0]." + key, "missing_required_parameter");
+    }
+    for (const auto& [type, limit] : std::vector<std::pair<std::string, std::size_t>>{
+             {"function_call", 128}, {"custom_tool_call", 64}}) {
+        item         = call(type, "c");
+        item["name"] = std::string(limit, 'a');
+        static_cast<void>(api::parse_request(call_body(item).dump()));
+        item["name"] = std::string(limit + 1, 'a');
+        rejected(call_body(item), "input[0].name");
+        item["name"]      = "ok";
+        item["namespace"] = std::string(limit, 'n');
+        check(api::parse_request(call_body(item).dump()).input.decision.state[0].name ==
+                  std::string(limit, 'n') + ".ok",
+              type + " namespace at its length limit");
+        item["namespace"] = std::string(limit + 1, 'n');
+        rejected(call_body(item), "input[0].namespace");
+        for (const std::string bad : {"", "a b", "a.b", "a/b", "é"}) {
+            item["namespace"] = bad;
+            rejected(call_body(item), "input[0].namespace");
+        }
+        item.erase("namespace");
+        for (const std::string bad : {"", "a b", "a/b", "é"}) {
+            item["name"] = bad;
+            rejected(call_body(item), "input[0].name");
+        }
+        item["name"] = "a.b";
+        if (type == "function_call") {
+            static_cast<void>(api::parse_request(call_body(item).dump()));
+        } else {
+            rejected(call_body(item), "input[0].name");
+        }
+        item["name"]    = "ok";
+        item["call_id"] = std::string(64, 'i');
+        static_cast<void>(api::parse_request(call_body(item).dump()));
+        for (const std::string bad : {std::string(65, 'i'), std::string()}) {
+            item["call_id"] = bad;
+            rejected(call_body(item), "input[0].call_id");
+        }
+        item["call_id"] = "c";
+        for (const std::string status : {"in_progress", "completed", "incomplete"}) {
+            item["status"] = status;
+            static_cast<void>(api::parse_request(call_body(item).dump()));
+        }
+        item["status"] = "done";
+        rejected(call_body(item), "input[0].status");
+        item["status"] = 1;
+        rejected(call_body(item), "input[0].status", "invalid_type");
+        item.erase("status");
+        item["id"] = 1;
+        rejected(call_body(item), "input[0].id", "invalid_type");
+    }
+
+    // Outputs follow an earlier call with the same id and kind; call ids are unique.
+    rejected(with_input({call("function_call_output", "c")}), "input[0].call_id");
+    rejected(with_input({call("function_call_output", "c"), call("function_call", "c")}),
+             "input[0].call_id");
+    rejected(with_input({call("function_call", "c"), call("function_call_output", "d")}),
+             "input[1].call_id");
+    rejected(with_input({call("function_call", "c"), call("custom_tool_call_output", "c")}),
+             "input[1].call_id");
+    rejected(with_input({call("custom_tool_call", "c"), call("function_call_output", "c")}),
+             "input[1].call_id");
+    rejected(with_input({call("function_call", "c"), call("function_call", "c")}),
+             "input[1].call_id");
+    rejected(with_input({call("function_call", "c"), call("custom_tool_call", "c")}),
+             "input[1].call_id");
+    static_cast<void>(api::parse_request(
+        with_input({call("function_call", "c"), call("custom_tool_call", "d"),
+                    call("custom_tool_call_output", "d"), call("function_call_output", "c"),
+                    call("function_call_output", "c")})
+            .dump()));
+    check(true, "interleaved outputs and repeated outputs for one call are accepted");
+}
+
+struct Case {
+    Json value;
+    std::string param;
+    std::string code;
+};
+
+void test_breakpoints_and_cache_options() {
+    Json body     = request_body();
+    body["input"] = {{{"role", "user"},
+                      {"content",
+                       {{{"type", "input_text"},
+                         {"text", "x"},
+                         {"prompt_cache_breakpoint", {{"mode", "explicit"}}}}}}}};
+    check(api::parse_request(body.dump()).input.decision.state[0].parts[0].cache_breakpoint,
+          "explicit breakpoint is accepted");
+    for (const auto& [marker, param, code] :
+         std::vector<Case>{{{{"mode", "implicit"}}, ".mode", "invalid_value"},
+                           {{{"mode", nullptr}}, ".mode", "invalid_type"},
+                           {{{"ttl", "30m"}}, ".ttl", "unknown_parameter"},
+                           {Json("explicit"), "", "invalid_type"},
+                           {Json(true), "", "invalid_type"}}) {
+        body["input"][0]["content"][0]["prompt_cache_breakpoint"] = marker;
+        rejected(body, "input[0].content[0].prompt_cache_breakpoint" + param, code);
+    }
+    body                                 = request_body();
+    body["questions"][0]["instructions"] = {
+        {{"type", "input_text"}, {"text", "x"}, {"prompt_cache_breakpoint", nullptr}}};
+    rejected(body, "questions[0].instructions[0].prompt_cache_breakpoint", "unknown_parameter");
+    body["questions"][0]["instructions"] = {{{"type", "input_image"},
+                                             {"image_url", "data:image/png;base64,AA=="},
+                                             {"prompt_cache_breakpoint", nullptr}}};
+    rejected(body, "questions[0].instructions[0].prompt_cache_breakpoint", "unknown_parameter");
+
+    body                        = request_body();
+    const api::Request defaults = api::parse_request(body.dump());
+    check(defaults.input.decision.cache_key.empty() &&
+              defaults.input.decision.cache_mode == ninfer::PromptCacheMode::Implicit,
+          "absent cache fields are the shared partition in implicit mode");
+    body["prompt_cache_key"]     = "tenant-7";
+    body["prompt_cache_options"] = {{"mode", "explicit"}, {"ttl", "30m"}};
+    const api::Request keyed     = api::parse_request(body.dump());
+    check(keyed.input.decision.cache_key == "tenant-7" &&
+              keyed.input.decision.cache_mode == ninfer::PromptCacheMode::Explicit,
+          "prompt_cache_key and explicit mode reach the decision input");
+    for (const Json& options : {Json(nullptr), Json::object(), Json{{"mode", nullptr}},
+                                Json{{"mode", "implicit"}}, Json{{"ttl", "30m"}}}) {
+        body["prompt_cache_options"] = options;
+        check(api::parse_request(body.dump()).input.decision.cache_mode ==
+                  ninfer::PromptCacheMode::Implicit,
+              "implicit cache options: " + options.dump());
+    }
+    body["prompt_cache_key"] = nullptr;
+    check(api::parse_request(body.dump()).input.decision.cache_key.empty(),
+          "null prompt_cache_key is the shared partition");
+    body["prompt_cache_key"] = 7;
+    rejected(body, "prompt_cache_key", "invalid_type");
+    body.erase("prompt_cache_key");
+    for (const auto& [options, param, code] :
+         std::vector<Case>{{Json{{"mode", "auto"}}, "prompt_cache_options.mode", "invalid_value"},
+                           {Json{{"mode", 1}}, "prompt_cache_options.mode", "invalid_type"},
+                           {Json{{"ttl", "1h"}}, "prompt_cache_options.ttl", "invalid_value"},
+                           {Json{{"ttl", nullptr}}, "prompt_cache_options.ttl", "invalid_type"},
+                           {Json{{"extra", 1}}, "prompt_cache_options.extra", "unknown_parameter"},
+                           {Json("explicit"), "prompt_cache_options", "invalid_type"}}) {
+        body["prompt_cache_options"] = options;
+        rejected(body, param, code);
+    }
+}
+
+Json nested(std::size_t levels) {
+    Json value = Json::object();
+    for (std::size_t level = 1; level < levels; ++level) {
+        Json outer = Json::object();
+        outer["a"] = std::move(value);
+        value      = std::move(outer);
+    }
+    return value;
+}
+
+void test_input_json() {
+    Json data                  = Json::object();
+    data["z"]                  = 1;
+    data["a"]                  = Json::object();
+    data["a"]["\xC3\xA9"]      = "\xE9\x9B\xAA\n\x01";
+    data["a"]["n"]             = Json::array({1.5, 1e20, -3, true, nullptr, Json::array()});
+    data["s"]                  = "\"q\"/";
+    Json body                  = request_body();
+    body["input"]              = {{{"role", "user"},
+                                   {"content",
+                                    {{{"type", "input_text"}, {"text", "A "}},
+                                     {{"type", "input_json"}, {"data", data}},
+                                     {{"type", "input_text"}, {"text", " B"}}}}}};
+    const std::string expected = "{\"z\":1,\"a\":{\"\xC3\xA9\":\"\xE9\x9B\xAA\\n\\u0001\",\"n\":[1."
+                                 "5,1e+20,-3,true,null,[]]},"
+                                 "\"s\":\"\\\"q\\\"/\"}";
+    // The request text escapes non-ASCII; the rendering must not.
+    const api::Request parsed = api::parse_request(body.dump(2, ' ', true));
+    check(parsed.input.decision.state[0].parts.size() == 3 &&
+              parsed.input.decision.state[0].parts[1].text == expected &&
+              flattened(parsed.input.decision) == "A " + expected + " B",
+          "input_json renders compact, in key order, with non-ASCII verbatim, in place: " +
+              parsed.input.decision.state[0].parts[1].text);
+    body["input"][0]["content"][1]["data"] = Json::parse(R"([{"a":1},{}])");
+    check(api::parse_request(body.dump()).input.decision.state[0].parts[1].text ==
+              R"([{"a":1},{}])",
+          "an array of objects renders as an array");
+    body["input"][0]["content"][1]["data"] = Json::array();
+    check(api::parse_request(body.dump()).input.decision.state[0].parts[1].text == "[]",
+          "an empty array of objects is accepted");
+    for (const Json& bad : {Json(nullptr), Json("x"), Json(1), Json(true)}) {
+        body["input"][0]["content"][1]["data"] = bad;
+        rejected(body, "input[0].content[1].data", "invalid_type");
+    }
+    body["input"][0]["content"][1]["data"] = Json::parse(R"([{}, 1])");
+    rejected(body, "input[0].content[1].data[1]", "invalid_type");
+    body["input"][0]["content"][1].erase("data");
+    rejected(body, "input[0].content[1].data", "missing_required_parameter");
+
+    // Container levels: the root is level 1.
+    body["input"][0]["content"][1]["data"] = nested(32);
+    static_cast<void>(api::parse_request(body.dump()));
+    check(true, "32 container levels are accepted");
+    body["input"][0]["content"][1]["data"] = nested(33);
+    rejected(body, "input[0].content[1].data");
+    Json array_root                        = Json::array({nested(31)});
+    body["input"][0]["content"][1]["data"] = array_root;
+    static_cast<void>(api::parse_request(body.dump()));
+    array_root[0]                          = nested(32);
+    body["input"][0]["content"][1]["data"] = array_root;
+    rejected(body, "input[0].content[1].data");
+
+    // Values: the root object plus one scalar per key.
+    Json wide = Json::object();
+    for (int key = 0; key < 9999; ++key) { wide["k" + std::to_string(key)] = 0; }
+    body["input"][0]["content"][1]["data"] = wide;
+    static_cast<void>(api::parse_request(body.dump()));
+    check(true, "10,000 values are accepted");
+    wide["k9999"]                          = 0;
+    body["input"][0]["content"][1]["data"] = wide;
+    rejected(body, "input[0].content[1].data");
+    Json containers = Json::object();
+    containers["a"] = Json::array();
+    for (int value = 0; value < 9998; ++value) { containers["a"].push_back(Json::object()); }
+    body["input"][0]["content"][1]["data"] = containers;
+    static_cast<void>(api::parse_request(body.dump()));
+    containers["a"].push_back(Json::object());
+    body["input"][0]["content"][1]["data"] = containers;
+    rejected(body, "input[0].content[1].data");
+
+    // Bytes: {"s":"<n bytes>"} is n + 8 compact bytes, measured after rendering.
+    Json sized                             = Json::object();
+    sized["s"]                             = std::string(262144 - 8, 'x');
+    body["input"][0]["content"][1]["data"] = sized;
+    static_cast<void>(api::parse_request(body.dump(4)));
+    check(true, "256 KiB of compact JSON is accepted despite a larger request text");
+    sized["s"] = std::string((262144 - 8) / 2, 'x') + std::string((262144 - 8) / 2, '\n');
+    body["input"][0]["content"][1]["data"] = sized;
+    rejected(body, "input[0].content[1].data");
+    std::string accents;
+    for (int i = 0; i < (262144 - 8) / 2; ++i) { accents += "\xC3\xA9"; }
+    sized["s"]                             = accents;
+    body["input"][0]["content"][1]["data"] = sized;
+    static_cast<void>(api::parse_request(body.dump(-1, ' ', true)));
+    check(true, "non-ASCII counts its UTF-8 bytes, not its escaped request text");
+    sized["s"]                             = accents + "x";
+    body["input"][0]["content"][1]["data"] = sized;
+    rejected(body, "input[0].content[1].data");
+
+    // Question instructions: text and JSON parts merge into one text part.
+    body                                 = request_body();
+    body["questions"][0]["instructions"] = {{{"type", "input_text"}, {"text", "Does "}},
+                                            {{"type", "input_json"}, {"data", {{"k", "v"}}}},
+                                            {{"type", "input_text"}, {"text", " match?"}}};
+    const api::Request merged            = api::parse_request(body.dump());
+    const auto& instructions             = merged.input.decision.questions[0].instructions;
+    check(instructions.size() == 1 && instructions[0].text == R"(Does {"k":"v"} match?)",
+          "instruction texts and JSON merge into one text part");
+    body["questions"][0]["instructions"] = {{{"type", "output_text"}, {"text", "x"}}};
+    rejected(body, "questions[0].instructions[0].type");
+    body["questions"][0]["instructions"] = {{{"type", "input_json"}, {"data", nested(33)}}};
+    rejected(body, "questions[0].instructions[0].data");
 }
 
 struct Oracle {
@@ -624,6 +1155,9 @@ int main() {
         test_validation();
         test_limits();
         test_images();
+        test_items();
+        test_breakpoints_and_cache_options();
+        test_input_json();
         test_probability_math();
         test_answers();
     } catch (const std::exception& error) {

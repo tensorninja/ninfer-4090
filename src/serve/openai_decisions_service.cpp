@@ -100,9 +100,8 @@ PreparedOpenAIDecision OpenAIDecisionsService::prepare(std::string_view body,
     PreparedOpenAIDecision prepared;
     prepared.model     = adapter->name;
     prepared.questions = std::move(request.questions);
-    for (const auto& part : request.input.state) {
-        if (part.kind == DecisionPartKind::Image) { prepared.image_params.push_back(part.param); }
-    }
+    prepared.image_params.reserve(request.input.images.size());
+    for (const auto& image : request.input.images) { prepared.image_params.push_back(image.param); }
     const double parse_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - received).count();
     try {

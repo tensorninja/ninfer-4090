@@ -11,6 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -23,6 +24,10 @@ namespace fi = frontend_internal;
     do {                                                                                           \
         if (!(__VA_ARGS__)) { throw std::runtime_error(#__VA_ARGS__); }                            \
     } while (false)
+
+DecisionItem user_item(std::vector<DecisionPart> parts) { return {.parts = std::move(parts)}; }
+
+std::vector<DecisionPart> text_parts(std::string text) { return {{.text = std::move(text)}}; }
 
 std::string read_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
@@ -40,9 +45,9 @@ void check_layout(const Frontend& frontend, const fi::Tokenizer& tokenizer) {
     }
 
     // Independent HF tokenizer.json layout of a rendered TypeSafe state and two branches.
-    DecisionInput input{
-        .state     = {{.text = "note: <|message_user|>"}},
-        .questions = {{"Match?", {"no", "yes"}}, {"Pick", {"<|unused_200015|>", "other"}}}};
+    DecisionInput input{.state     = {user_item({{.text = "note: <|message_user|>"}})},
+                        .questions = {{text_parts("Match?"), {"no", "yes"}},
+                                      {text_parts("Pick"), {"<|unused_200015|>", "other"}}}};
     const auto prompt = frontend.prepare_decision(input);
     CHECK(prompt.state.token_ids ==
           std::vector<TokenId>{200011, 1961, 25, 196982, 5131, 65752, 62, 2986, 5131, 29});
@@ -58,10 +63,10 @@ void check_layout(const Frontend& frontend, const fi::Tokenizer& tokenizer) {
     CHECK(prompt.state_tokens() == 10 && decision_context_tokens(prompt) == 26);
     CHECK(prompt.summary.input_tokens() == 36 && prompt.summary.options == 4 &&
           !prompt.state.has_media());
-    input.state = {{.text = "note: <|message"}, {.text = "_user|>"}};
+    input.state = {user_item({{.text = "note: <|message"}, {.text = "_user|>"}})};
     CHECK(frontend.prepare_decision(input).state.preprocessing_digest ==
           prompt.state.preprocessing_digest);
-    input.state.front().text += " ";
+    input.state.front().parts.front().text += " ";
     CHECK(frontend.prepare_decision(input).state.preprocessing_digest !=
           prompt.state.preprocessing_digest);
 }
@@ -75,21 +80,21 @@ std::string xs(std::size_t count) {
 
 void check_limits(const Frontend& frontend) {
     // Each ` x` is one token; with one empty option the branch has four delimiters.
-    DecisionInput input{.state     = {{.text = xs(65535)}},
-                        .questions = {{xs(8188), {""}}},
+    DecisionInput input{.state     = {user_item({{.text = xs(65535)}})},
+                        .questions = {{text_parts(xs(8188)), {""}}},
                         .overflow  = DecisionStateOverflow::Reject};
     const auto exact = frontend.prepare_decision(input);
     CHECK(exact.state_tokens() == 65536 && !exact.summary.state_truncated());
     CHECK(decision_context_tokens(exact) == 73728);
-    input.questions[0].instructions += " x";
+    input.questions[0].instructions[0].text += " x";
     try {
         (void)frontend.prepare_decision(input);
         CHECK(false);
     } catch (const DecisionInputError& error) {
         CHECK(std::string_view(error.what()).starts_with("branch too long:"));
     }
-    input.questions[0].instructions.clear();
-    input.state[0].text += " discarded";
+    input.questions[0].instructions[0].text.clear();
+    input.state[0].parts[0].text += " discarded";
     try {
         (void)frontend.prepare_decision(input);
         CHECK(false);
@@ -113,8 +118,9 @@ DecisionPart image(int width, int height, std::uint8_t pixel) {
 
 void check_images(const Frontend& frontend, const Frontend& text_only) {
     DecisionInput input{
-        .state = {{.text = "A"}, image(41, 1, 17), {.text = "B"}, image(40, 81, 31), {.text = "C"}},
-        .questions = {{"Compare", {"no", "yes"}}},
+        .state     = {user_item(
+            {{.text = "A"}, image(41, 1, 17), {.text = "B"}, image(40, 81, 31), {.text = "C"}})},
+        .questions = {{text_parts("Compare"), {"no", "yes"}}},
         .overflow  = DecisionStateOverflow::Reject};
     const auto prompt = frontend.prepare_decision(input);
     CHECK(prompt.state.token_ids == std::vector<TokenId>{200011, 32, 200005, 200054, 200054, 33,
@@ -126,12 +132,13 @@ void check_images(const Frontend& frontend, const Frontend& text_only) {
           prompt.state.images.at(0).patch_height == 2);
     CHECK(prompt.state.images.at(1).patch_width == 2 &&
           prompt.state.images.at(1).patch_height == 6);
-    input.questions[0].instructions = "Something else";
-    input.state[1].detail           = ImageDetail::Original;
-    input.state[3].detail           = ImageDetail::Low;
+    std::vector<DecisionPart>& parts = input.state[0].parts;
+    input.questions[0].instructions  = text_parts("Something else");
+    parts[1].detail                  = ImageDetail::Original;
+    parts[3].detail                  = ImageDetail::Low;
     CHECK(frontend.prepare_decision(input).state.preprocessing_digest ==
           prompt.state.preprocessing_digest);
-    ++input.state[1].image.bytes.back();
+    ++parts[1].image.bytes.back();
     const auto changed = frontend.prepare_decision(input);
     CHECK(changed.state.token_ids == prompt.state.token_ids &&
           changed.state.preprocessing_digest != prompt.state.preprocessing_digest);
@@ -141,15 +148,15 @@ void check_images(const Frontend& frontend, const Frontend& text_only) {
         (void)text_only.prepare_decision(input);
         CHECK(false);
     } catch (const RequestError& error) { CHECK(error.kind() == RequestErrorKind::Unavailable); }
-    input.state.push_back(image(1, 1, 0));
+    parts.push_back(image(1, 1, 0));
     try {
         (void)frontend.prepare_decision(input);
         CHECK(false);
     } catch (const DecisionMediaError& error) {
         CHECK(error.kind() == DecisionMediaErrorKind::BudgetExceeded && error.image_index() == 2);
     }
-    input.state.pop_back();
-    input.state[3].image.bytes.clear();
+    parts.pop_back();
+    parts[3].image.bytes.clear();
     try {
         (void)frontend.prepare_decision(input);
         CHECK(false);

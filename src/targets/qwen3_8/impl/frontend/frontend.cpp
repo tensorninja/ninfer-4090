@@ -1043,9 +1043,11 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     if (input.questions.empty()) {
         throw std::invalid_argument("a decision needs at least one question");
     }
-    const bool has_images =
-        std::any_of(input.state.begin(), input.state.end(),
-                    [](const DecisionPart& part) { return part.kind == DecisionPartKind::Image; });
+    const bool has_images = std::ranges::any_of(input.state, [](const DecisionItem& item) {
+        return std::ranges::any_of(item.parts, [](const DecisionPart& part) {
+            return part.kind == DecisionPartKind::Image;
+        });
+    });
     if (has_images && !impl_->vision_enabled) {
         throw std::invalid_argument("Vision is disabled for this Engine");
     }

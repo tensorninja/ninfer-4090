@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -16,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace ninfer::serve {
 
@@ -131,43 +133,61 @@ std::size_t media_item_count(const GenerationRequest& request) {
     return count;
 }
 
-ninfer::OwnedMedia acquire_media(const ContentPart& part, Clock::time_point deadline,
-                                 const std::function<bool()>& is_cancelled,
-                                 std::size_t& remaining_bytes) {
+// The serving fetch policy shared by every endpoint: data URLs and public HTTP(S) URLs (never a
+// private network), within the request deadline and its remaining aggregate media bytes. Errors
+// name `param`.
+std::vector<std::uint8_t> fetch_media(const ninfer::product::media_acquire::Source& source,
+                                      Clock::time_point deadline,
+                                      const std::function<bool()>& is_cancelled,
+                                      std::size_t& remaining_bytes, std::string_view param) {
+    namespace acquire = ninfer::product::media_acquire;
     if (remaining_bytes == 0) {
-        throw_media_error(ninfer::product::media_acquire::Error(
-            ninfer::product::media_acquire::ErrorKind::BudgetExceeded,
-            "request media exceeds aggregate byte limit"));
+        throw_media_error(acquire::Error(acquire::ErrorKind::BudgetExceeded,
+                                         "request media exceeds aggregate byte limit"),
+                          param);
     }
-    ninfer::product::media_acquire::Policy policy;
+    acquire::Policy policy;
     policy.max_bytes    = std::min(policy.max_bytes, remaining_bytes);
     policy.deadline     = deadline;
     policy.is_cancelled = is_cancelled;
-    std::vector<std::uint8_t> source_bytes;
+    std::vector<std::uint8_t> bytes;
     try {
-        source_bytes = ninfer::product::media_acquire::acquire_bytes(part.source, policy);
-    } catch (const ninfer::product::media_acquire::Error& exception) {
-        throw_media_error(exception);
-    } catch (const std::invalid_argument& exception) { throw_invalid_input(exception); }
+        bytes = acquire::acquire_bytes(source, policy);
+    } catch (const acquire::Error& exception) {
+        throw_media_error(exception, param);
+    } catch (const std::invalid_argument& exception) {
+        throw ApiException({.status  = 400,
+                            .type    = "invalid_request_error",
+                            .message = exception.what(),
+                            .param   = std::string(param),
+                            .code    = "invalid_media"});
+    }
+    remaining_bytes -= bytes.size();
+    return bytes;
+}
 
-    remaining_bytes -= source_bytes.size();
-    ninfer::OwnedMedia media;
-    media.kind =
-        part.kind == ContentKind::Image ? ninfer::MediaKind::Image : ninfer::MediaKind::Video;
-    media.media_type = part.source.media_type;
-    switch (part.source.kind) {
+std::string media_source_name(const ninfer::product::media_acquire::Source& source) {
+    switch (source.kind) {
     case ninfer::product::media_acquire::SourceKind::Path:
     case ninfer::product::media_acquire::SourceKind::Url:
-        media.source_name = part.source.value;
-        break;
+        return source.value;
     case ninfer::product::media_acquire::SourceKind::Data:
-        media.source_name = "inline-data";
-        break;
+        return "inline-data";
     case ninfer::product::media_acquire::SourceKind::Bytes:
-        media.source_name = "inline-bytes";
-        break;
+        return "inline-bytes";
     }
-    media.bytes = std::move(source_bytes);
+    return {};
+}
+
+ninfer::OwnedMedia acquire_media(const ContentPart& part, Clock::time_point deadline,
+                                 const std::function<bool()>& is_cancelled,
+                                 std::size_t& remaining_bytes) {
+    ninfer::OwnedMedia media;
+    media.bytes = fetch_media(part.source, deadline, is_cancelled, remaining_bytes, "messages");
+    media.kind =
+        part.kind == ContentKind::Image ? ninfer::MediaKind::Image : ninfer::MediaKind::Video;
+    media.media_type  = part.source.media_type;
+    media.source_name = media_source_name(part.source);
     return media;
 }
 
@@ -576,7 +596,7 @@ PreparedDecisionRequest GenerationService::prepare_decision(ninfer::DecisionInpu
 PreparedDecisionRequest
 GenerationService::prepare_decision(product::openai_decisions::Input input, std::string adapter,
                                     std::function<bool()> is_cancelled) const {
-    if (input.images != 0 && !decision_images_supported_) {
+    if (!input.images.empty() && !decision_images_supported_) {
         throw ApiException({.status  = 400,
                             .type    = "invalid_request_error",
                             .message = "Vision is disabled for decisions on this server",
@@ -586,39 +606,19 @@ GenerationService::prepare_decision(product::openai_decisions::Input input, std:
     PreparedDecisionRequest prepared;
     prepared.lifetime = acquire_request_lifetime();
     HostInputLease host_input;
-    if (input.images != 0) {
+    if (!input.images.empty()) {
         host_input = acquire_media_input(prepared.lifetime->deadline, is_cancelled);
     }
     std::size_t remaining_bytes = options_.max_request_bytes;
     DecisionInput owned         = product::openai_decisions::to_decision_input(
-        std::move(input), [&](const product::openai_decisions::SourcePart& part) {
-            try {
-                if (remaining_bytes == 0) {
-                    throw product::media_acquire::Error(
-                        product::media_acquire::ErrorKind::BudgetExceeded,
-                        "request media exceeds aggregate byte limit");
-                }
-                product::media_acquire::Policy policy;
-                policy.max_bytes    = std::min(policy.max_bytes, remaining_bytes);
-                policy.allow_remote = false;
-                policy.deadline     = prepared.lifetime->deadline;
-                policy.is_cancelled = is_cancelled;
-                OwnedMedia media;
-                media.kind        = MediaKind::Image;
-                media.media_type  = part.image.media_type;
-                media.source_name = "inline-data";
-                media.bytes       = product::media_acquire::acquire_bytes(part.image, policy);
-                remaining_bytes -= media.bytes.size();
-                return media;
-            } catch (const product::media_acquire::Error& error) {
-                throw_media_error(error, part.param);
-            } catch (const std::invalid_argument& error) {
-                throw ApiException({.status  = 400,
-                                            .type    = "invalid_request_error",
-                                            .message = error.what(),
-                                            .param   = part.param,
-                                            .code    = "invalid_media"});
-            }
+        std::move(input), [&](const product::openai_decisions::ImageSource& image) {
+            OwnedMedia media;
+            media.bytes       = fetch_media(image.source, prepared.lifetime->deadline, is_cancelled,
+                                                    remaining_bytes, image.param);
+            media.kind        = MediaKind::Image;
+            media.media_type  = image.source.media_type;
+            media.source_name = media_source_name(image.source);
+            return media;
         });
     return submit_decision(std::move(prepared), std::move(owned), std::move(adapter),
                            std::move(host_input), is_cancelled);
@@ -692,10 +692,12 @@ void GenerationService::warmup() {
     try {
         for (const std::size_t words : {56U, 184U, 504U}) {
             ninfer::DecisionInput input;
-            input.state = {{.text = "warmup"}};
+            input.state.push_back(
+                {.kind = ninfer::DecisionItemKind::User, .parts = {{.text = "warmup"}}});
             ninfer::DecisionQuestion question;
-            question.instructions.reserve(2 * words);
-            for (std::size_t word = 0; word < words; ++word) { question.instructions += " a"; }
+            std::string& instructions = question.instructions.emplace_back().text;
+            instructions.reserve(2 * words);
+            for (std::size_t word = 0; word < words; ++word) { instructions += " a"; }
             question.options = {"yes", "no"};
             input.questions.push_back(std::move(question));
             (void)engine_->decide(engine_->prepare_decision(std::move(input)),

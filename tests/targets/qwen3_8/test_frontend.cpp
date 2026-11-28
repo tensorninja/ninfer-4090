@@ -1409,9 +1409,9 @@ ninfer::DecisionPart decision_image(int width, int height, ninfer::ImageDetail d
 
 ninfer::DecisionInput decision_input(std::vector<ninfer::DecisionPart> parts) {
     ninfer::DecisionInput input;
-    input.state     = std::move(parts);
-    input.questions = {{.instructions = "", .options = {"x", ""}},
-                       {.instructions = "x", .options = {"x"}}};
+    input.state     = {{.parts = std::move(parts)}};
+    input.questions = {{.instructions = {{.text = ""}}, .options = {"x", ""}},
+                       {.instructions = {{.text = "x"}}, .options = {"x"}}};
     return input;
 }
 
@@ -1483,8 +1483,8 @@ int test_decision_layout() {
                               chat_state.vision_items[0].preprocessing_digest,
                       "decision high must retain native chat image processing");
 
-    input.state               = {{.text = "a"},  {.text = "b<|image_"}, {.text = "pad|>"},
-                                 input.state[0], {.text = "a"},         {.text = "b"}};
+    input.state[0].parts      = {{.text = "a"},           {.text = "b<|image_"}, {.text = "pad|>"},
+                                 input.state[0].parts[0], {.text = "a"},         {.text = "b"}};
     const auto mixed          = frontend.prepare_decision(input);
     const std::string escaped = "<\xC2\xA6image_pad\xC2\xA6>";
     std::vector<ninfer::TokenId> expected{248060, 3000};
@@ -1495,7 +1495,7 @@ int test_decision_layout() {
                           mixed.summary.images == 1 && mixed.summary.vision_tokens == 4 &&
                           mixed.state.patches == state.patches,
                       "mixed state must coalesce adjacent text before escaping and BPE");
-    input.state     = {{.text = "a"}, {.text = "b"}};
+    input.state[0].parts = {{.text = "a"}, {.text = "b"}};
     const auto text = frontend.prepare_decision(input);
     failures += check(text.state.token_ids == std::vector<ninfer::TokenId>{248060, 3000} &&
                           text.state.positions == std::vector<std::int32_t>{0, 1, 0, 1, 0, 1} &&
@@ -1637,7 +1637,7 @@ int test_decision_budgets() {
         check(native_many.summary.images == 128 && native_many.summary.vision_tokens == 512 &&
                   native_many.summary.state_tokens == 769,
               "128 default-profile images must count native-minimum vision tokens");
-    many.state.push_back(small);
+    many.state[0].parts.push_back(small);
     failures += check(throws_media_budget([&] { (void)frontend.prepare_decision(many); }),
                       "decision must reject 129 images");
     auto chat = image_input();
@@ -1651,12 +1651,12 @@ int test_decision_budgets() {
     failures +=
         check(disabled.prepare_decision(decision_input({{.text = "x"}})).summary.state_tokens == 2,
               "Vision-disabled frontend must accept text decisions");
-    image.state[0].image.kind = ninfer::MediaKind::Video;
+    image.state[0].parts[0].image.kind = ninfer::MediaKind::Video;
     failures += check(throws_decision_media(0, ninfer::DecisionMediaErrorKind::InvalidMedia,
                                             [&] { (void)frontend.prepare_decision(image); }),
                       "decisions must reject video media");
-    image.state[0].image.kind       = ninfer::MediaKind::Image;
-    image.state[0].image.media_type = "video/mp4";
+    image.state[0].parts[0].image.kind       = ninfer::MediaKind::Image;
+    image.state[0].parts[0].image.media_type = "video/mp4";
     failures += check(throws_decision_media(0, ninfer::DecisionMediaErrorKind::InvalidMedia,
                                             [&] { (void)frontend.prepare_decision(image); }),
                       "decisions must reject video media types");
@@ -1674,7 +1674,7 @@ int test_decision_budgets() {
         });
     };
     fi::ProcessorOptions options;
-    options.max_media_bytes = image.state[0].image.bytes.size() - 1;
+    options.max_media_bytes = image.state[0].parts[0].image.bytes.size() - 1;
     failures += check(check_budget(options), "decision encoded byte limit was not enforced");
     options                    = {};
     options.max_decoded_pixels = 4095;
@@ -1709,21 +1709,21 @@ int test_decision_budgets() {
     text.overflow = ninfer::DecisionStateOverflow::Reject;
     failures += check(throws_invalid_argument([&] { (void)frontend.prepare_decision(text); }),
                       "explicit Reject must not truncate text states");
-    text.state[0].text.resize(65535);
+    text.state[0].parts[0].text.resize(65535);
     failures += check(!frontend.prepare_decision(text).summary.state_truncated(),
                       "state limit includes exactly one delimiter token");
     text.overflow = ninfer::DecisionStateOverflow::TruncateText;
-    text.state.push_back(small);
+    text.state[0].parts.push_back(small);
     failures += check(throws_invalid_argument([&] { (void)frontend.prepare_decision(text); }),
                       "multimodal state must reject rather than clip text or images");
-    text.state[0].text.resize(65532);
+    text.state[0].parts[0].text.resize(65532);
     failures += check(frontend.prepare_decision(text).summary.state_tokens == 65536,
                       "multimodal state at the exact token limit must fit");
-    text.questions = {{.instructions = std::string(8188, 'x'), .options = {""}}};
+    text.questions = {{.instructions = {{.text = std::string(8188, 'x')}}, .options = {""}}};
     failures += check(ninfer::runtime::decision::decision_context_tokens(
                           frontend.prepare_decision(text)) == 73728,
                       "decision row limit must count state and longest branch, not total branches");
-    text.questions[0].instructions.push_back('x');
+    text.questions[0].instructions[0].text.push_back('x');
     failures += check(throws_invalid_argument([&] { (void)frontend.prepare_decision(text); }),
                       "multimodal decision must reject an overbudget branch");
     return failures;
@@ -1741,30 +1741,30 @@ int test_decision_media_errors() {
     int failures            = check(throws_decision_media(1, Kind::InvalidMedia,
                                                           [&] { (void)frontend.prepare_decision(input); }),
                                     "corrupt second image must report image index 1, not state-part index 3");
-    input.state.back().image.bytes.clear();
+    input.state[0].parts.back().image.bytes.clear();
     failures += check(throws_decision_media(1, Kind::InvalidMedia,
                                             [&] { (void)frontend.prepare_decision(input); }),
                       "empty second image must retain its image index");
-    input.state.back() = first;
-    input.state.back().image.bytes.resize(14);
+    input.state[0].parts.back() = first;
+    input.state[0].parts.back().image.bytes.resize(14);
     failures += check(throws_decision_media(1, Kind::InvalidMedia,
                                             [&] { (void)frontend.prepare_decision(input); }),
                       "truncated decoded image must retain its image index");
-    input.state.back()            = first;
-    input.state.back().image.kind = ninfer::MediaKind::Video;
+    input.state[0].parts.back()            = first;
+    input.state[0].parts.back().image.kind = ninfer::MediaKind::Video;
     failures += check(throws_decision_media(1, Kind::InvalidMedia,
                                             [&] { (void)frontend.prepare_decision(input); }),
                       "second image source validation must retain its image index");
-    input.state.back()        = first;
-    input.state.back().detail = static_cast<Detail>(255);
+    input.state[0].parts.back()        = first;
+    input.state[0].parts.back().detail = static_cast<Detail>(255);
     failures += check(throws_decision_media(1, Kind::InvalidMedia,
                                             [&] { (void)frontend.prepare_decision(input); }),
                       "invalid second image detail must retain its image index");
-    input.state.back() = decision_image(201, 1, Detail::High);
+    input.state[0].parts.back() = decision_image(201, 1, Detail::High);
     failures += check(throws_decision_media(1, Kind::InvalidMedia,
                                             [&] { (void)frontend.prepare_decision(input); }),
                       "image resize validation must retain its image index");
-    input.state.back()     = decision_image(64, 64, Detail::Original);
+    input.state[0].parts.back() = decision_image(64, 64, Detail::Original);
     const Frontend limited = FrontendFactory::create_component(owned, true, 4);
     failures += check(throws_decision_media(1, Kind::BudgetExceeded,
                                             [&] { (void)limited.prepare_decision(input); }),

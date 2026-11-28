@@ -114,21 +114,21 @@ std::string ticket_text(std::uint32_t sentences, std::uint32_t seed) {
 
 std::vector<ninfer::DecisionQuestion> triage_questions() {
     return {
-        {.instructions = "Which team should handle this?",
+        {.instructions = {{.text = "Which team should handle this?"}},
          .options      = {"returns: Exchanges, refunds, wrong or damaged items",
                           "shipping: Delivery status, delays, lost packages",
                           "billing: Charges, invoices, payment problems"}},
-        {.instructions = "Does this message require urgent human attention?",
+        {.instructions = {{.text = "Does this message require urgent human attention?"}},
          .options      = {"false", "true"}},
-        {.instructions = "How frustrated is the customer?",
+        {.instructions = {{.text = "How frustrated is the customer?"}},
          .options      = {"Calm", "Frustrated", "Very angry"}},
     };
 }
 
 // A question whose branch is longer than a pass.
 ninfer::DecisionQuestion catalogue_question() {
-    ninfer::DecisionQuestion question{.instructions = "Which catalogue entry matches the ticket?",
-                                      .options      = {}};
+    ninfer::DecisionQuestion question{
+        .instructions = {{.text = "Which catalogue entry matches the ticket?"}}, .options = {}};
     for (int entry = 0; entry < 48; ++entry) {
         question.options.push_back("entry_" + std::to_string(entry) +
                                    ": Issue concerning catalogue entry number " +
@@ -138,7 +138,7 @@ ninfer::DecisionQuestion catalogue_question() {
 }
 
 ninfer::DecisionInput mixed_decision(std::uint32_t sentences, std::uint32_t seed) {
-    ninfer::DecisionInput input{.state     = {{.text = ticket_text(sentences, seed)}},
+    ninfer::DecisionInput input{.state     = {{.parts = {{.text = ticket_text(sentences, seed)}}}},
                                 .questions = triage_questions()};
     input.questions.push_back(catalogue_question());
     return input;
@@ -160,8 +160,8 @@ ninfer::OwnedMedia picture(std::uint8_t color, int width, int height) {
 }
 
 ninfer::DecisionInput with_images(ninfer::DecisionInput input, std::uint8_t color = 45) {
-    input.state.insert(
-        input.state.begin(),
+    input.state[0].parts.insert(
+        input.state[0].parts.begin(),
         {{.kind = ninfer::DecisionPartKind::Image, .image = picture(color, 320, 240)},
          {.kind  = ninfer::DecisionPartKind::Image,
           .image = picture(static_cast<std::uint8_t>(255 - color), 240, 320)}});
@@ -351,7 +351,7 @@ void verify_retained_state(ninfer::Engine& engine, const ninfer::DecisionInput& 
 void verify_prefix_continuation(ninfer::Engine& engine) {
     const ninfer::DecisionInput shorter = mixed_decision(100, 31);
     ninfer::DecisionInput longer        = shorter;
-    longer.state.back().text += ' ' + ticket_text(40, 32);
+    longer.state.back().parts.back().text += ' ' + ticket_text(40, 32);
     const ninfer::DecisionResult retained = decide(engine, shorter, true);
     const ninfer::DecisionResult cold     = decide(engine, longer, false);
     const ninfer::DecisionResult prefix   = decide(engine, longer, true);
@@ -420,7 +420,7 @@ void verify_adapter_kinds_do_not_cross(ninfer::Engine& engine) {
 // TypeSafe cuts an over-long state text to the state limit, which the 8,192-token lanes then
 // reject for context; OpenAI rejects the state itself.
 void verify_overflow(const ninfer::Engine& engine) {
-    ninfer::DecisionInput input{.state     = {{.text = ticket_text(6000, 8)}},
+    ninfer::DecisionInput input{.state     = {{.parts = {{.text = ticket_text(6000, 8)}}}},
                                 .questions = triage_questions()};
     for (const ninfer::DecisionStateOverflow overflow :
          {ninfer::DecisionStateOverflow::TruncateText, ninfer::DecisionStateOverflow::Reject}) {
@@ -436,7 +436,7 @@ void verify_overflow(const ninfer::Engine& engine) {
                    "an over-long state failed with: " + what);
         }
     }
-    ninfer::DecisionInput fits{.state     = {{.text = ticket_text(100, 2)}},
+    ninfer::DecisionInput fits{.state     = {{.parts = {{.text = ticket_text(100, 2)}}}},
                                .questions = triage_questions()};
     fits.overflow = ninfer::DecisionStateOverflow::Reject;
     expect(!engine.prepare_decision(fits).summary().state_truncated(),
@@ -482,7 +482,7 @@ std::string decision_image_after_chat(const char* weights, const PoolDirectory& 
     ninfer::Engine engine(options);
     const auto chat = engine.generate(engine.prepare(chat_prompt(chat_seed)), greedy());
     expect(chat.speculative.rounds > 0, "preceding chat never drafted");
-    const ninfer::DecisionInput input{.state     = {{.text = ticket_text(20, 1)}},
+    const ninfer::DecisionInput input{.state     = {{.parts = {{.text = ticket_text(20, 1)}}}},
                                       .questions = triage_questions()};
     const auto cold = decide(engine, input, true);
     expect(cold.state_source == ninfer::ContinuationSource::None, "decision did not export cold");

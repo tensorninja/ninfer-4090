@@ -747,27 +747,60 @@ struct DecisionLimits {
     std::uint32_t max_row_tokens   = 0;
 };
 
-struct DecisionQuestion {
-    std::string instructions;
-    std::vector<std::string> options;
-};
-
 enum class ImageDetail : std::uint8_t { Auto, Low, High, Original };
 enum class DecisionPartKind : std::uint8_t { Text, Image };
 enum class DecisionStateOverflow : std::uint8_t { Reject, TruncateText };
 
+// One text or image part of a state item or of a question's instructions, in order.
 struct DecisionPart {
     DecisionPartKind kind = DecisionPartKind::Text;
     std::string text;
     OwnedMedia image;
     ImageDetail detail = ImageDetail::Auto;
+    // State parts only: the client's explicit prompt-cache breakpoint at the end of this part.
+    bool cache_breakpoint = false;
 };
 
-// The rendered state and at least one question, in request order.
+struct DecisionQuestion {
+    std::vector<DecisionPart> instructions;
+    std::vector<std::string> options;
+};
+
+// One item of the decision state. A state of only User items renders as their contents joined
+// by "\n\n"; any other item makes the family render the whole state as its chat transcript.
+enum class DecisionItemKind : std::uint8_t {
+    User,
+    Developer, // OpenAI's system messages arrive here too.
+    Assistant,
+    FunctionCall,
+    FunctionCallOutput,
+    CustomToolCall,
+    CustomToolCallOutput,
+};
+
+struct DecisionItem {
+    DecisionItemKind kind = DecisionItemKind::User;
+    // A message's content, or a tool output's text and image parts. Empty for a call.
+    std::vector<DecisionPart> parts;
+    // Calls and outputs: the call id and the tool name, `namespace.name` when namespaced. An
+    // output carries the name of the call it answers.
+    std::string call_id;
+    std::string name;
+    // A function call's arguments (JSON text) or a custom tool call's input.
+    std::string arguments;
+};
+
+// The state items and at least one question, in request order. Images are indexed (as in
+// DecisionMediaError) in request order: state images first, then each question's in turn.
 struct DecisionInput {
-    std::vector<DecisionPart> state;
+    std::vector<DecisionItem> state;
     std::vector<DecisionQuestion> questions;
     DecisionStateOverflow overflow = DecisionStateOverflow::Reject;
+    // Prompt-cache partition (OpenAI `prompt_cache_key`); empty is the shared partition.
+    std::string cache_key;
+    // Implicit publishes and looks up the whole-state boundary as well as the explicit
+    // breakpoints; Explicit uses only the breakpoints, so a state without any is never reused.
+    PromptCacheMode cache_mode = PromptCacheMode::Implicit;
 };
 
 // Token accounting of one prepared decision.

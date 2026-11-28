@@ -86,10 +86,10 @@ std::string fixture_text(const Json& value) {
 
 ninfer::DecisionInput decision_input(const Json& input) {
     ninfer::DecisionInput decision;
-    decision.state.push_back({.text = fixture_text(input.at("state"))});
+    decision.state.push_back({.parts = {{.text = fixture_text(input.at("state"))}}});
     for (const Json& question : input.at("questions")) {
         ninfer::DecisionQuestion& target = decision.questions.emplace_back();
-        target.instructions              = fixture_text(question.at("instructions"));
+        target.instructions              = {{.text = fixture_text(question.at("instructions"))}};
         for (const Json& option : question.at("options")) {
             target.options.push_back(fixture_text(option));
         }
@@ -160,8 +160,8 @@ void check_user_tokens(const q8::Frontend& frontend, const std::vector<TokenId>&
     const auto text = item.at("text").get<std::string>();
     const auto ids  = item.at("ids").get<std::vector<TokenId>>();
     ninfer::DecisionInput input;
-    input.state.push_back({.text = text});
-    input.questions.push_back({.instructions = text, .options = {text}});
+    input.state.push_back({.parts = {{.text = text}}});
+    input.questions.push_back({.instructions = {{.text = text}}, .options = {text}});
 
     std::vector<TokenId> expected;
     for (std::size_t index = 0; index < 3; ++index) {
@@ -177,8 +177,8 @@ void check_user_tokens(const q8::Frontend& frontend, const std::vector<TokenId>&
                    label, "state tokens differ from kev's");
     failures.check(std::ranges::equal(prompt.branch_tokens, expected_span.subspan(ids.size() + 1)),
                    label, "branch tokens differ from kev's");
-    input.state      = {{.text = text.substr(0, text.size() / 2)},
-                        {.text = text.substr(text.size() / 2)}};
+    input.state[0].parts = {{.text = text.substr(0, text.size() / 2)},
+                            {.text = text.substr(text.size() / 2)}};
     const auto split = frontend.prepare_decision(input);
     failures.check(split.state.token_ids == prompt.state.token_ids, label,
                    "adjacent text parts differ from kev's contiguous text");

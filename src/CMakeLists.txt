@@ -395,7 +395,9 @@ if(NINFER_BUILD_APPS OR BUILD_TESTING)
     product/openai_decisions/request.cpp
     product/openai_decisions/answers.cpp)
   ninfer_internal_includes(ninfer_product_openai_decisions)
-  target_link_libraries(ninfer_product_openai_decisions PUBLIC ninfer_product_decision)
+  # input_json renders through System One's Python json.dumps (compact, ensure_ascii=False).
+  target_link_libraries(ninfer_product_openai_decisions
+    PUBLIC ninfer_product_decision PRIVATE ninfer_product_systemone)
 
   # Host-only System One (TypeSafe) request/answer translation, bit-exact with kev's Python.
   add_library(ninfer_product_systemone STATIC

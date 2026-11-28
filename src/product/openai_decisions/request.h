@@ -25,18 +25,17 @@ struct QuestionMeta {
     std::vector<std::string> labels;
 };
 
-struct SourcePart {
-    DecisionPartKind kind = DecisionPartKind::Text;
-    std::string text;
-    media_acquire::Source image;
-    ImageDetail detail = ImageDetail::Auto;
+struct ImageSource {
+    media_acquire::Source source;
+    // The image_url's wire path, e.g. `input[2].content[0].image_url`.
     std::string param;
 };
 
+// A validated decision whose image parts carry no bytes yet; `images` holds their sources in
+// DecisionInput's image order (state items and parts, then each question's instructions).
 struct Input {
-    std::vector<SourcePart> state;
-    std::vector<DecisionQuestion> questions;
-    std::size_t images = 0;
+    DecisionInput decision;
+    std::vector<ImageSource> images;
 };
 
 struct Request {
@@ -63,5 +62,5 @@ private:
 
 [[nodiscard]] Request parse_request(std::string_view body);
 [[nodiscard]] DecisionInput
-to_decision_input(Input input, const std::function<OwnedMedia(const SourcePart&)>& acquire);
+to_decision_input(Input input, const std::function<OwnedMedia(const ImageSource&)>& acquire);
 }

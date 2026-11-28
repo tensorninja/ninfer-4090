@@ -98,21 +98,21 @@ std::string ticket_text(std::uint32_t sentences, std::uint32_t seed) {
 
 std::vector<ninfer::DecisionQuestion> triage_questions() {
     return {
-        {.instructions = "Which team should handle this?",
+        {.instructions = {{.text = "Which team should handle this?"}},
          .options      = {"returns: Exchanges, refunds, wrong or damaged items",
                           "shipping: Delivery status, delays, lost packages",
                           "billing: Charges, invoices, payment problems"}},
-        {.instructions = "Does this message require urgent human attention?",
+        {.instructions = {{.text = "Does this message require urgent human attention?"}},
          .options      = {"false", "true"}},
-        {.instructions = "How frustrated is the customer?",
+        {.instructions = {{.text = "How frustrated is the customer?"}},
          .options      = {"Calm", "Frustrated", "Very angry"}},
     };
 }
 
 // A question whose branch is several pass widths long.
 ninfer::DecisionQuestion catalogue_question() {
-    ninfer::DecisionQuestion question{.instructions = "Which catalogue entry matches the ticket?",
-                                      .options      = {}};
+    ninfer::DecisionQuestion question{
+        .instructions = {{.text = "Which catalogue entry matches the ticket?"}}, .options = {}};
     for (int entry = 0; entry < 48; ++entry) {
         question.options.push_back("entry_" + std::to_string(entry) +
                                    ": Issue concerning catalogue entry number " +
@@ -123,7 +123,7 @@ ninfer::DecisionQuestion catalogue_question() {
 
 // A multi-chunk state, three packed questions and one long branch.
 ninfer::DecisionInput mixed_decision(std::uint32_t sentences = 40, std::uint32_t seed = 1) {
-    ninfer::DecisionInput input{.state     = {{.text = ticket_text(sentences, seed)}},
+    ninfer::DecisionInput input{.state     = {{.parts = {{.text = ticket_text(sentences, seed)}}}},
                                 .questions = triage_questions()};
     input.questions.push_back(catalogue_question());
     return input;
@@ -132,7 +132,7 @@ ninfer::DecisionInput mixed_decision(std::uint32_t sentences = 40, std::uint32_t
 // A state of about 3,000 tokens: long enough that a decision cannot finish before a cancellation
 // is observed, short enough to leave a lane room for its branch scratch.
 ninfer::DecisionInput long_decision() {
-    return {.state = {{.text = ticket_text(250, 4)}}, .questions = triage_questions()};
+    return {.state = {{.parts = {{.text = ticket_text(250, 4)}}}}, .questions = triage_questions()};
 }
 
 ninfer::OwnedMedia picture(std::uint8_t color, std::uint32_t side = 56) {
@@ -166,12 +166,13 @@ ninfer::OwnedMedia picture(std::uint8_t color, std::uint32_t side = 56) {
 }
 
 ninfer::DecisionInput with_images(ninfer::DecisionInput input, std::uint8_t color = 45) {
-    input.state.insert(input.state.begin(), {{.kind   = ninfer::DecisionPartKind::Image,
-                                              .image  = picture(color),
-                                              .detail = ninfer::ImageDetail::High},
-                                             {.kind   = ninfer::DecisionPartKind::Image,
-                                              .image  = picture(255 - color, 112),
-                                              .detail = ninfer::ImageDetail::High}});
+    input.state[0].parts.insert(input.state[0].parts.begin(),
+                                {{.kind   = ninfer::DecisionPartKind::Image,
+                                  .image  = picture(color),
+                                  .detail = ninfer::ImageDetail::High},
+                                 {.kind   = ninfer::DecisionPartKind::Image,
+                                  .image  = picture(255 - color, 112),
+                                  .detail = ninfer::ImageDetail::High}});
     return input;
 }
 
@@ -330,7 +331,7 @@ int verify_restored_state_is_equivalent(ninfer::Engine& engine, bool images = fa
     const ninfer::DecisionInput shorter =
         images ? with_images(mixed_decision(40, 1)) : mixed_decision(40, 1);
     ninfer::DecisionInput longer = shorter;
-    longer.state.back().text += ' ' + ticket_text(30, 2);
+    longer.state.back().parts.back().text += ' ' + ticket_text(30, 2);
 
     const ninfer::DecisionResult cold_shorter = decide(engine, shorter, false);
     const ninfer::DecisionResult cold_longer  = decide(engine, longer, false);
@@ -510,8 +511,9 @@ int verify_adapter_kinds_do_not_cross(ninfer::Engine& engine) {
 
 int verify_capacity_is_enforced(const ninfer::Engine& engine) {
     try {
-        static_cast<void>(engine.prepare_decision(
-            {.state = {{.text = ticket_text(400, 8)}}, .questions = triage_questions()}));
+        static_cast<void>(
+            engine.prepare_decision({.state     = {{.parts = {{.text = ticket_text(400, 8)}}}},
+                                     .questions = triage_questions()}));
         return fail("a state longer than a lane was prepared");
     } catch (const ninfer::DecisionInputError&) {
         return 0;
@@ -527,7 +529,7 @@ int verify_image_identity_and_leases(ninfer::Engine& engine) {
     const auto first = handle.wait();
     if (!released.expired()) { return fail("completed decision kept its host input lease"); }
     auto changed                = input;
-    changed.state.front().image = picture(230);
+    changed.state.front().parts.front().image = picture(230);
     const auto old_prompt       = engine.prepare_decision(input);
     const auto new_prompt       = engine.prepare_decision(changed);
     if (!std::ranges::equal(old_prompt.state_token_ids(), new_prompt.state_token_ids())) {
@@ -539,7 +541,7 @@ int verify_image_identity_and_leases(ninfer::Engine& engine) {
         return fail("different image bytes at the same grid reused cached state");
     }
     changed                      = input;
-    changed.state.front().detail = ninfer::ImageDetail::Original;
+    changed.state.front().parts.front().detail = ninfer::ImageDetail::Original;
     const auto original          = decide(engine, changed, true);
     if (original.reused_state_tokens != 0 || original.timings.vision_seconds <= 0) {
         return fail("a changed preprocessing profile reused cached image state");

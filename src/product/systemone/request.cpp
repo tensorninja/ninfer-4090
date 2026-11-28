@@ -723,7 +723,8 @@ Request parse_request(std::string_view body) {
     // kev to_record.
     Request request;
     request.model       = model != nullptr ? model->text : std::string(kDefaultModel);
-    request.input.state = {{.text = render(*state)}};
+    request.input.state.push_back(
+        {.kind = DecisionItemKind::User, .parts = {{.text = render(*state)}}});
     request.input.questions.reserve(types.size());
     request.questions.reserve(types.size());
     for (std::size_t q = 0; q < types.size(); ++q) {
@@ -731,7 +732,8 @@ Request parse_request(std::string_view body) {
         const Value* instructions = entry.value.find("instructions");
         const Value* criteria     = entry.value.find("criteria");
         DecisionQuestion question{
-            .instructions = instructions != nullptr ? render(*instructions) : std::string(),
+            .instructions = {{.text =
+                                  instructions != nullptr ? render(*instructions) : std::string()}},
             .options      = {},
         };
         QuestionMeta meta{.id = entry.key, .type = types[q], .keys = {}, .legend = {}};

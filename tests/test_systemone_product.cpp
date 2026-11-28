@@ -167,11 +167,13 @@ void test_requests(const Json& golden) {
                 continue;
             }
             check(request.model == item["model"].get<std::string>(), label + ": model");
-            check(request.input.state.size() == 1 &&
-                      request.input.state[0].kind == ninfer::DecisionPartKind::Text &&
-                      request.input.state[0].text == item["state"].get<std::string>() &&
+            const auto& state = request.input.state;
+            check(state.size() == 1 && state[0].kind == ninfer::DecisionItemKind::User &&
+                      state[0].parts.size() == 1 &&
+                      state[0].parts[0].kind == ninfer::DecisionPartKind::Text &&
+                      state[0].parts[0].text == item["state"].get<std::string>() &&
                       request.input.overflow == ninfer::DecisionStateOverflow::Reject,
-                  label + ": one rendered text part with strict admission");
+                  label + ": one user item of one rendered text part with strict admission");
             const Json& questions = item["questions"];
             const Json& meta      = item["meta"];
             check(request.input.questions.size() == questions.size() &&
@@ -180,7 +182,10 @@ void test_requests(const Json& golden) {
             for (std::size_t q = 0; q < questions.size() && q < request.questions.size(); ++q) {
                 const ninfer::DecisionQuestion& question = request.input.questions[q];
                 const QuestionMeta& actual               = request.questions[q];
-                check(question.instructions == questions[q]["instructions"].get<std::string>(),
+                check(question.instructions.size() == 1 &&
+                          question.instructions[0].kind == ninfer::DecisionPartKind::Text &&
+                          question.instructions[0].text ==
+                              questions[q]["instructions"].get<std::string>(),
                       label + ": instructions of question " + std::to_string(q));
                 check(question.options == questions[q]["options"].get<std::vector<std::string>>(),
                       label + ": options of question " + std::to_string(q));
