@@ -68,7 +68,7 @@ proposal head. A later request cannot enable a capability omitted at startup.
 | `GET /v1/models` | base model, generative adapters, and decision-only adapter model objects |
 | `GET /v1/models/{id}` | lookup of a listed OpenAI model object |
 | `POST /v1/chat/completions` | OpenAI-style chat generation |
-| `POST /v1/decisions` | [OpenAI Decisions](#openai-decisions): typed questions over text and, unless Vision is off, inline images, answered by a decision adapter |
+| `POST /v1/decisions` | [OpenAI Decisions](#openai-decisions): typed questions over text, JSON, conversation and tool history and, unless Vision is off, images, answered by a decision adapter |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
 | `POST /v1/responses/input_tokens` | Responses prompt-token count without generation |
 | `GET /v1/responses/{id}` | retrieve a locally stored terminal Response |
@@ -715,10 +715,12 @@ curl http://127.0.0.1:8080/v1/messages/count_tokens \
 
 ## OpenAI Decisions
 
-`POST /v1/decisions` implements the text and inline-image request and response wire contract of the
-[OpenAI Decisions guide](https://developers.openai.com/api/docs/guides/decisions), inspected
-2026-10-07. The [OpenAI Python SDK](https://github.com/openai/openai-python) requires version
-**3.26.0 or newer** for `client.decisions.create`; its generated
+`POST /v1/decisions` implements the generally available request and response wire contract of the
+[OpenAI Decisions guide](https://developers.openai.com/api/docs/guides/decisions) and
+[API reference](https://developers.openai.com/api/reference/resources/decisions/methods/create),
+inspected 2026-11-27. The [OpenAI Python SDK](https://github.com/openai/openai-python) requires version
+**3.26.0 or newer** for `client.decisions.create`, and a release with the GA request types to send
+part-array instructions, `input_json`, tool items or prompt-cache fields as typed values; its generated
 [request types](https://github.com/openai/openai-python/blob/main/src/openai/types/decision_create_params.py)
 and [response types](https://github.com/openai/openai-python/blob/main/src/openai/types/decision.py)
 describe the SDK wire shape. NInfer runs a local decision adapter for the loaded model, not Luna. This
@@ -759,9 +761,9 @@ print(result.answers[0].probability)
 
 ### Decisions request and rendering
 
-`model`, `input` and `questions` are required. `questions` is an ordered array of **1–200**
+`model`, `input` and `questions` are required. `questions` is an ordered array of **1–400**
 questions; duplicate names and option values are preserved, not keyed or deduplicated. Each
-question requires string `instructions` and one of these types:
+question requires `instructions` and one of these types:
 
 | Type | Options | Result |
 |---|---|---|
@@ -769,16 +771,58 @@ question requires string `instructions` and one of these types:
 | `choice` | `choices`: 2–255 objects with `value` (string or boolean) and optional string `description` | most likely typed `choice`, ordered `probabilities`, `confidence` |
 | `score` | `levels`: 2–10 objects with string `label` and optional string `description` | probability-weighted zero-based level index `score`, ordered `probabilities`, `confidence` |
 
+`instructions` is a string or a non-empty array of `input_text`, `input_image` and `input_json`
+parts. Adjacent text parts concatenate verbatim. Question images are described under
+[Decisions image input](#decisions-image-input); a `prompt_cache_breakpoint` is invalid here.
+
 Each question may have a string `name`; the answer echoes it, or carries `name: null` when it
 was absent. Explicit null names or descriptions, numeric choice values and unknown fields are
 invalid. Optional `safety_identifier` is a string of at most 128 characters or null. It is
-accepted caller metadata, never authentication or prompt text.
+accepted caller metadata, never authentication or prompt text. `prompt_cache_key` and
+`prompt_cache_options` are described under [Decisions prompt caching](#decisions-prompt-caching).
 
-`input` is a string or an array of user messages. Message `content` is a string or an ordered array
-of `{"type": "input_text", "text": "..."}` and `input_image` parts. Adjacent text parts concatenate
-verbatim within each message; messages join with exactly `\n\n`, without trimming. Images retain
-their position among the text parts. Non-user roles, video, audio and files are not supported.
-Images require a server whose Vision is not off; no image is stripped when the server cannot process it.
+`input` is a string or an array of at most 131,072 items:
+
+| Item | Content |
+|---|---|
+| user message (`role: "user"`) | a string or `input_text`, `input_image` and `input_json` parts |
+| developer or system message | a string or `input_text` parts; a system message is a developer message |
+| assistant message | a string or `output_text` and `refusal` parts; `phase` is accepted and not rendered |
+| `function_call` | `call_id`, `name`, `arguments`, optional `namespace`, `id` and `status` |
+| `custom_tool_call` | `call_id`, `name`, `input`, optional `namespace`, `id` and `status` |
+| `function_call_output`, `custom_tool_call_output` | `call_id` and an `output` string or `input_text` and `input_image` parts |
+
+Messages may carry `type: "message"`. Each output must follow a call of the same kind with the
+same `call_id`; two calls cannot share a `call_id`, and a call needs no output. Video, audio,
+files and `file_id` are not supported. Images require a server whose Vision is not off; no image
+is stripped when the server cannot process it.
+
+An `input_json` part carries `data`, an object or an array of objects whose nested values may be
+any JSON. It renders in place as compact JSON text with its key order and non-ASCII characters
+unchanged, as Python's `json.dumps(data, separators=(",", ":"), ensure_ascii=False)` writes it.
+Keys such as `role` or `image_url` inside `data` are data: they create no message and fetch no
+image. A part is limited to 32 container levels, 10,000 values (every value node, containers
+included) and 256 KiB of rendered UTF-8.
+
+A state of only user messages renders as before: adjacent text parts concatenate verbatim within
+each message, and messages join with exactly `\n\n`, without trimming. Images keep their position
+among the text parts. Any other item makes the target render the whole state as its own chat
+transcript after the state delimiter:
+
+- a developer message is a system turn, at any position;
+- consecutive calls attach to the preceding assistant turn as its tool calls, or open an assistant
+  turn without content;
+- a custom call renders as a tool call with arguments `{"input": <input>}`, and a namespaced call
+  as `namespace.name`;
+- function arguments that are not a JSON object render as no arguments;
+- outputs render as tool turns with their text and images in order;
+- there is no generation prompt, tool declaration or reasoning block. Qwen's template still closes
+  each assistant turn's empty thinking block, as it does for chat history.
+
+Qwen uses its chat template's role and XML tool-call framing; Inkling 2 Mini uses its role
+tokens and tool format. Payload text is escaped as state text always is, so a message cannot
+spell a `<|...|>` control token. **The decision-2 adapters were trained on user-only states.**
+They run conversation and tool states, but their accuracy on them is not qualified.
 
 String-only choices render as `value` or `value: description`, matching TypeSafe's choice
 rendering. If any choice is boolean, **every** value renders as a JSON scalar label, so boolean
@@ -798,12 +842,36 @@ is off, a valid image request returns HTTP 400 `vision_disabled`
 and the decision model cards report `modalities.vision: false`. TypeSafe's state format is unchanged;
 this image contract belongs only to OpenAI Decisions.
 
-An image part has `type: "input_image"`, a string `image_url` containing an **inline base64 data URL**,
-and optional `detail`. HTTP(S) URLs, local paths and `file_id` are rejected, even though some
-generation endpoints accept remote image URLs. At most **128 image parts** may appear across the
-request. Image count is only one limit: the whole request must also fit its byte, Vision and context
-budgets. Image acquisition/preparation uses the same bounded media permit and request lifetime as
-chat, with cancellation and deadline handling.
+An image part has `type: "input_image"`, a string `image_url` and optional `detail`. The URL is an
+inline base64 data URL or a public HTTP(S) URL; local paths, other schemes and `file_id` are
+rejected. The server fetches remote images with the generation endpoints' policy: private and
+loopback addresses are refused, connecting may take 5 s and the transfer 60 s, at most three
+redirects are followed, and every fetched byte counts toward the request's media budget. A failed
+fetch returns 502 `media_fetch_failed` and a timed-out one 504 `media_fetch_timeout`, with `param`
+naming the image.
+
+Images may appear in user messages, in tool outputs and in question instructions. At most
+**128 image parts** may appear across the whole request, counting every occurrence. Image count is
+only one limit: the whole request must also fit its byte, Vision and context budgets. Image
+acquisition/preparation uses the same bounded media permit and request lifetime as chat, with
+cancellation and deadline handling.
+
+A question image belongs to that question's branch only: it never enters the shared state, its
+cache identity or any other question. To compare candidates against shared evidence, put the
+evidence in `input` and one candidate in each question:
+
+```json
+{
+  "model": "qwen3.8-27b-decision-2",
+  "input": [{"role": "user", "content": [
+    {"type": "input_text", "text": "The shared image is reference image A."},
+    {"type": "input_image", "image_url": "data:image/png;base64,..."}]}],
+  "questions": [{"type": "predicate", "name": "candidate_1",
+    "instructions": [
+      {"type": "input_text", "text": "Is candidate image B a variant of reference image A?"},
+      {"type": "input_image", "image_url": "https://example.com/candidate-1.jpg"}]}]
+}
+```
 
 ```python
 import base64
@@ -847,8 +915,10 @@ attention-pair figures that follow are Qwen's. Inkling's images are bounded by t
 byte limits, `--vision-max-tokens`, and the state and row token limits.
 
 For an aligned still image, raw patches are `P = (H/16) * (W/16)`, merged image tokens are
-`V = P/4 = H*W/1024`, and the attention-work charge is **`P*P`**, not `V*V`. Request-wide charges
-sum each image's contribution. The limits are:
+`V = P/4 = H*W/1024`, and the attention-work charge is **`P*P`**, not `V*V`. Request-wide Vision
+charges sum each distinct image once: the same content under the same effective preprocessing in
+several questions, or in the state and a question, is encoded once. Its image tokens still count
+in every row that contains it. The limits are:
 
 | Resource | Limit |
 |---|---|
@@ -867,13 +937,15 @@ image, with aligned geometry potentially reducing that ceiling. For example, a 1
 image pads to 1920×1088 (2,040 tokens and 66,585,600 pairs), whereas 2048×1536 already requires
 150,994,944 pairs and is rejected even at the default 8,192-token setting.
 
-Vision runs once per image needed to compute the shared state, never once per question. An exact
-cached state reuses its KV/GDN state without rerunning Vision. Identity includes image content and
-effective preprocessing: resizing and edge-padding the same image to the same grid cannot alias.
+Vision runs once per state image needed to compute the shared state, never once per question, and
+once per distinct question image. An exact cached state reuses its KV/GDN state without rerunning
+Vision. Identity includes image content and effective preprocessing: resizing and edge-padding the
+same image to the same grid cannot alias.
 
 **Image execution support is not image-task qualification.** The existing decision adapters were
-trained on text. Their image-task accuracy and confidence calibration need separate evaluation;
-the text-only fidelity and mixed-load measurements do not establish either. Image decisions use
+trained on text, and never saw an image inside a question. Their image-task accuracy and
+confidence calibration need separate evaluation; the text-only fidelity and mixed-load
+measurements do not establish either. Image decisions use
 the same pointer head and LoRA factors as text decisions, and no image-trained adapter or refusal
 detector is fabricated.
 
@@ -890,6 +962,57 @@ accuracy. To compare another native requests JSONL, use `image-capture` and then
 [`tools/parity/qwen3_8_27b/decision.py`](../tools/parity/qwen3_8_27b/decision.py); capture from a cold
 BF16 server and stop it before running the reference on the same GPU. Inkling 2 Mini's image
 results are in [Inkling 2 Mini fidelity](#inkling-2-mini-fidelity).
+
+Question images were checked the same way on 2026-11-28 (CUDA 13.4, the v2 groupwise-int 27B
+artifact, `qwen3.8-27b-decision-1`, BF16 KV): 4 cold requests with 9 questions put one to three
+images in question instructions, with one image also in the state. Max |Δp| was **0.0111**,
+mean **0.0046**, no answer changed and input-token accounting was exact. Text-only decisions are
+bit-identical with and without question-image support on both targets.
+
+### Decisions prompt caching
+
+A decision's reusable prefix is its shared state: the rendered `input`. Questions, including
+their images, are outside it and are never cached. By default the whole state is one implicit
+boundary, so a repeated `input` reuses its state without client changes. A client can mark
+boundaries inside the state with `"prompt_cache_breakpoint": {"mode": "explicit"}` (or null, for
+none) on an `input_text` or `input_image` part of a user, developer or system message or of a tool
+output. A text marker sits at the end of that part's tokens, moved back to a token boundary when
+the part ends inside a token; an image marker sits after the image's last token, so no boundary
+divides an image. Markers do not change the rendered tokens.
+
+```json
+{
+  "model": "qwen3.8-27b-decision-2",
+  "prompt_cache_key": "refund-policy",
+  "input": [{"role": "user", "content": [
+    {"type": "input_text", "text": "...long policy document...",
+     "prompt_cache_breakpoint": {"mode": "explicit"}},
+    {"type": "input_text", "text": "\n\nCustomer: I want my money back."}]}],
+  "questions": [{"type": "predicate", "instructions": "Is the customer eligible for a refund?"}]
+}
+```
+
+`prompt_cache_options.mode` selects the boundaries a request writes and looks up:
+
+| Mode | Writes | Looks up |
+|---|---|---|
+| `implicit`, null or omitted | the whole state and the latest three markers | the whole state, the written markers and up to the latest 80 markers |
+| `explicit` | the latest four markers | the written markers and up to the latest 80 markers |
+
+In explicit mode a request without markers reuses nothing, from a retained lane or a cached image,
+and publishes nothing. A restore takes the deepest boundary whose exact prefix (tokens, image
+identities, preprocessing and positions) was published, then prefills the rest of the state. The
+answers then reproduce the input semantics of a cold decision, not its arithmetic. A retained lane
+continues only within its own `prompt_cache_key` partition; in explicit mode it continues only from
+a frontier that is one of the request's boundaries.
+
+`prompt_cache_key` is a string of at most 64 characters or null. It partitions reuse: a request
+reuses only states written under the same key, and requests without a key share one partition.
+`prompt_cache_options.ttl` accepts only `"30m"`. Every decision state this server publishes stays
+in the L2 and L3 tiers for at least 30 idle minutes, unless capacity eviction drops it sooner. The
+reusable prefix has no minimum length. Breakpoints are written to the
+[continuation cache](continuation-cache.md#system-one-decision-states) only when it is enabled and
+prefix reuse is not disabled.
 
 ### Decisions answers, usage and errors
 
@@ -908,9 +1031,9 @@ probabilities. A predicate has no separate confidence.
 
 | Usage field | Meaning |
 |---|---|
-| `input_tokens` | expanded state tokens, including visual tokens counted once, plus **all** question-branch tokens |
+| `input_tokens` | expanded state tokens, including visual tokens counted once, plus **all** question-branch tokens, including their visual tokens |
 | `input_tokens_details.cached_tokens` | state tokens actually reused, including retained or restored state; zero on a cold request |
-| `input_tokens_details.cache_write_tokens` | always zero: no separate cache-write accounting, not a claim that the continuation cache is disabled |
+| `input_tokens_details.cache_write_tokens` | state tokens this request publishes beyond the reused ones: its deepest written boundary minus `cached_tokens`, or zero |
 | `output_tokens` | zero: decisions do not generate tokens |
 | `output_tokens_details.reasoning_tokens` | zero |
 | `total_tokens` | equals `input_tokens` |
@@ -1152,6 +1275,24 @@ TypeSafe requests with 55 questions. The image set is 10 OpenAI requests with 26
 four options nearly tie. Reordering a request's questions and repeating a cold decision both give
 bit-identical probabilities. Asking a question alone instead of packed with others changes its
 probabilities by up to about 0.05.
+
+Question images were measured on 2026-11-28 with `inkling-2-mini-decision-2`. The question set is
+12 OpenAI requests with 27 questions that carry their images in question instructions. The state
+set asks the same questions with those images moved into the state, which separates question
+images from image decisions in general. Each row has its own bar:
+
+| Set | Evaluation | Mean \|Δp\| | p95 \|Δp\| | Max \|Δp\| | p95 question max | Changed answers |
+|---|---|---:|---:|---:|---:|---:|
+| question images | FP32 reference, worst mode (bar) | 0.0324 | 0.1043 | 0.157 | 0.1063 | 1 |
+| question images | engine, `bf16` | 0.0274 | 0.0861 | 0.123 | 0.0917 | 1 |
+| question images | engine, `rk4v4` | 0.0299 | 0.0959 | 0.127 | 0.1099 | 0 |
+| state images | FP32 reference, worst mode (bar) | 0.0322 | 0.1074 | 0.163 | 0.1046 | 2 |
+| state images | engine, `bf16` | 0.0245 | 0.0742 | 0.0959 | 0.0791 | 0 |
+| state images | engine, `rk4v4` | 0.0333 | 0.1115 | 0.164 | 0.1253 | 2 |
+
+`bf16` meets both bars. `rk4v4` misses the question-image bar on one statistic, the p95
+per-question max, and the state-image bar on four. Its shortfall therefore belongs to image
+decisions on `rk4v4`, not to question images.
 
 Task quality, through an engine-agnostic System One probe with four lanes of 8,192 tokens, on
 decision-v7's clean knowable questions. The trainer's row is its own evaluation of the same

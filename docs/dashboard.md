@@ -321,11 +321,14 @@ instructions, an empty state, or a model the server does not list. F8 steps thro
 lists the keyboard shortcuts. Token budgets are left to the server.
 
 **OpenAI request.** Input and questions use native JSON editors, not the TypeSafe forms. Input is
-a quoted text string or an array of user messages with ordered text and inline image parts. Questions are an ordered array
-of `predicate`, `choice`, and `score` objects with required string instructions. The checks enforce
-1–200 questions, 2–255 string/boolean choices, 2–10 score levels and at most 128 image parts;
-unsupported fields, remote image URLs, files and videos are errors. Duplicate names and choice
-values are valid and retain their positions and types.
+a quoted text string or an array of messages and tool items, as the
+[request contract](serving.md#decisions-request-and-rendering) defines them. Questions are an
+ordered array of `predicate`, `choice`, and `score` objects whose instructions are a string or an
+array of text, image and JSON parts. The checks mirror the server's: 1–400 questions, 2–255
+string/boolean choices, 2–10 score levels, at most 128 image parts across input and instructions,
+`input_json` limits, tool-output call ids and the prompt-cache fields. Unsupported fields, files
+and videos are errors. Duplicate names and choice values are valid and retain their positions and
+types.
 Native presets cover the billing example, mixed boolean/string choices and text-message input.
 Image presets embed their sample bytes, so they run without uploads or external image URLs:
 
@@ -336,6 +339,18 @@ Image presets embed their sample bytes, so they run without uploads or external 
 | Image: packaging-only damage | The same questions with a visibly intact product beside a damaged box |
 | Images: before and after | Two ordered images, a visible-damage comparison and an explicit unclear option |
 | Image: support screenshot triage | Reading an interface, routing an issue and scoring a documented workaround |
+| Image: match a reference photo | A reference image in `input` and one candidate image in each question's instructions |
+
+Three more presets cover the other GA request features:
+
+| Preset | What it demonstrates |
+|---|---|
+| JSON: verify a duplicate charge | A ticket checked against an `input_json` order record |
+| Conversation: look up a shipment | A developer message, user and assistant turns, and a `function_call` with its output |
+| Prompt caching: run twice and check usage.input_tokens_details.cached_tokens | A long handbook ending in a `prompt_cache_breakpoint`, with a `prompt_cache_key`; the second run reports `cached_tokens` |
+
+The decision-2 adapters answered these presets as intended on Qwen and Inkling, but they are not
+qualified on question images or conversation and tool states.
 
 The damage check and screenshot routing/severity questions adapt the patterns in the
 [OpenAI Decisions guide](https://developers.openai.com/api/docs/guides/decisions). The bundled samples

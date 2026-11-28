@@ -240,9 +240,12 @@ state's MRoPE continuation offset. It has no continuation hidden state, Vision e
 MTP or DFlash state, sampled token, or turn
 checkpoint, because a decision never samples, decodes, or drafts.
 
-- **Alias.** The image is published under one write-once `@decision/v2/` alias derived from the exact state row and
-  namespaced by the decision adapter, like every other alias. A decision has no routed session,
-  no `prompt_cache_key`, and no boundary alias.
+- **Alias.** The image is published under one write-once `@decision/v2/` alias derived from the
+  exact state row, or the exact prefix `[0, d)` of it at an OpenAI
+  [prompt-cache breakpoint](serving.md#decisions-prompt-caching), and namespaced by the decision
+  adapter and the request's `prompt_cache_key`, like every other alias. A decision has no routed
+  session. Only the whole-state alias carries the state's MRoPE continuation offset; a prefix
+  inside the state is continued by the rest of the state, whose positions its identity fixes.
 - **Identity.** The decision-state compatibility key is derived from the chat continuation key, so
   it carries the same artifact, KV codec, model-binding, and runtime-profile identity, and a chat
   image and a decision image reject each other at the first comparison. Preflight also requires
@@ -251,24 +254,29 @@ checkpoint, because a decision never samples, decodes, or drafts.
   exact segment inventory. A resize and an edge-pad of the same source into the same grid are
   different identities. `auto` resolves to `high` before identity construction. Decisions
   consume only `decision_state` images, and chat never does.
-- **Publication.** A decision that retains its state (`allow_prefix_reuse`) publishes it when it
-  completes. The execution thread fences the lane and queues the export; the publication worker
-  copies the state out and stores it. Publication happens only when the submit-time lookup found no
-  usable image under the alias, so a state continued in L1 is republished only if its alias lapsed,
-  and a state restored from L2 or L3 is not republished.
+- **Publication.** A decision that retains its state (`allow_prefix_reuse`) publishes the whole
+  state when it completes, unless its request is in explicit prompt-cache mode. The execution thread
+  fences the lane and queues the export; the publication worker copies the state out and stores it.
+  The state prefill also ends a chunk at each breakpoint depth the request writes and captures the
+  prefix there. Publication happens only when the submit-time lookup found no usable image under
+  the alias, so a state continued in L1 is republished only if its alias lapsed, and a state
+  restored from L2 or L3 is not republished. Decision publications get an L2 and L3 idle lifetime
+  of at least 30 minutes.
 - **Restore.** Submission looks the alias up as descriptors only. Admission restores the image only
   when no idle lane already retains the whole state: the restore reserves the decision's planned
   entitlement, imports the KV, GDN and position state into an idle lane, and the decision then runs
   only its branches, without recomputing Vision. The result reports `state_source` `l2` or `l3`,
   `reused_state_tokens` equal to `Ls`, and
-  `restore_seconds`. Restoring copies the published state byte for byte. A decision's outcome (L1
+  `restore_seconds`. A breakpoint image restores its prefix, and the decision prefills the rest of
+  the state. Restoring copies the published state byte for byte. A decision's outcome (L1
   continuation, L2/L3 restore, or miss reason) counts in the continuation metrics like a chat
   request's.
-- **Exact state only.** Continuing a shorter retained state as the prefix of a longer one remains L1
-  lane planning. L2 and L3 match only the exact state: a longer state derives a different alias, and
-  an image's GDN state exists only at its own frontier. L1 frontiers may not split a Vision item's
-  consumer span. Appending text after a reused image retains the state's MRoPE geometry even when
-  no new Vision item needs encoding.
+- **Published depths only.** Continuing a shorter retained state as the prefix of a longer one is
+  L1 lane planning, within one `prompt_cache_key` partition. L2 and L3 match only a published
+  depth, the whole state or a breakpoint: an image's GDN state exists only at its own frontier.
+  Neither an L1 frontier nor a breakpoint may split a Vision item's consumer span. Appending text
+  after a reused image retains the state's MRoPE geometry even when no new Vision item needs
+  encoding.
 - **Sizing.** A retained decision state counts against `--continuation-cache-l1-mib` like a chat
   session. A 65k-token state is 4.1 GiB under BF16 KV, so at the default 768 MiB it leaves L1 as
   soon as its lane goes idle and every repeat pays an L2 restore (about 3 s on an RTX 4090) instead
@@ -284,7 +292,8 @@ names the adapter's fingerprint. For a state of `S` tokens, the image carries on
 planes, which are the global KV `[0, S)` and the sliding rings and convolution state at `S`. It
 has no DSpark draft layers or planes, sampled token, or turn checkpoint, because a decision never
 drafts or decodes. A retained state may also continue as the prefix of a longer state of the same
-adapter, in L1 only.
+adapter and `prompt_cache_key`. Breakpoint prefixes publish and restore as on Qwen; only the
+whole-state alias includes the preprocessing digest.
 
 Global KV costs 32 KiB per token under BF16 and 8.5 KiB under `rk4v4`, plus about 160 MiB of
 ring rows, so a 62,611-token state is about 2.1 GiB under BF16 KV and 0.7 GiB under `rk4v4`. The
@@ -502,7 +511,8 @@ Implemented:
 - pointer-free complete Qwen continuation images and exact prefix/compatibility preflight;
 - retained-lane L1 policy, host L2 catalog, restore/demotion, bounded aliases, and history;
 - automatic stable-prefix aliases, private restores, and single-flight construction;
-- System One `decision_state` images: exact-state publication at completion and L2/L3 restore;
+- System One `decision_state` images: whole-state and OpenAI breakpoint-prefix publication and
+  L2/L3 restore;
 - asynchronous coalesced L3 persistence, chunk deduplication, SHA-256 verification, atomic
   publication, startup discovery, quotas, TTL, and filesystem reserve;
 - Prometheus continuation, persistence, occupancy, and L1 counters.

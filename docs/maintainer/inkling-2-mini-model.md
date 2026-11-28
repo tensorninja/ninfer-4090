@@ -483,6 +483,8 @@ quantized activations. Both deltas read the BF16 rows before quantization.
 
 A decision prefills the state once. For a state of `F` tokens, branch token `j` has position
 `F+j` starting at `j=0`; it sees the state and its own causal prefix, never another question.
+A question image's marker and image tokens are branch tokens at their own positions. Its Vision
+embeddings, computed once per distinct image, replace the image-token rows of that branch only.
 The head reads section 9's BF16 `hidden` at `decide` and each `option_close`, before unembedding:
 
 ```text

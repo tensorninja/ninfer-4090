@@ -144,8 +144,12 @@ Merging into base weights, rescanning the directory after startup, and adapters 
 `qwen3.6-35b-a3b` are outside the current product.
 
 Both targets answer decisions through OpenAI's `POST /v1/decisions` and TypeSafe's System One API
-with kev's semantics. OpenAI accepts text and, with Vision enabled at startup, inline images in
-input order. TypeSafe retains its text-rendered state contract.
+with kev's semantics. OpenAI accepts the GA request contract: text, `input_json`, conversation and
+tool history rendered with each family's chat template, question-instruction images, inline or
+public HTTP(S) images in input order (with Vision enabled at startup), up to 400 questions, and
+prompt-cache breakpoints, key and options backed by partial-state aliases. The decision adapters
+are qualified only on user-only states with state images. TypeSafe retains its text-rendered state
+contract.
 A decision adapter is a LoRA adapter
 plus a pointer head (converted with `--decision-head`); it lives in the same pool and slots as
 generative adapters and is selected per request by its actual pool name on both surfaces, in the
@@ -163,7 +167,8 @@ with the original and used token counts on every answer in that mode. OpenAI rep
 usage. `docs/serving.md` owns the exact wire contracts.
 A decision is a prefill-only request (the state, then one branch per question, each continuing the
 state alone) whose readouts feed the pointer head; it never samples, decodes or drafts. Vision is
-computed only for uncached state images, not once per question. Inkling decision qualification
+computed only for uncached state images and once per distinct question image, not once per
+question. Inkling decision qualification
 compares native A4/A8 probabilities against the Inkling FP32 reference on BF16 and `rk4v4` KV.
 Qwen text decisions are qualified to kev's per-question serving tolerance on BF16 KV; other codecs serve them with
 the measured deviation `docs/serving.md` publishes, and nothing enforces a codec. Decision
@@ -347,8 +352,9 @@ them, but must update the corresponding active authorities and affected implemen
 - `src/product/systemone` owns the System One protocol values: request validation with kev's error
   shapes, state and question rendering, answers and confidences, and CPython `json.dumps`/`round`
   parity. It holds no model semantics; the Engine receives rendered texts.
-- `src/product/openai_decisions` owns OpenAI Decisions validation, ordered text/image sources, ordered typed
-  answers and usage; `src/product/decision` owns the shared probability calculations. Serving
+- `src/product/openai_decisions` owns OpenAI Decisions validation, typed state items, ordered
+  text/image sources with their wire paths, `input_json` rendering, the prompt-cache fields, ordered
+  typed answers and usage; `src/product/decision` owns the shared probability calculations. Serving
   owns protocol-specific admission and errors; both decision surfaces use the same public Engine
   route, adapter pool, bounded FIFO, slots and continuation cache.
 - `tools/convert/qwen3_8_27b` and `tools/convert/inkling2_mini` each own their package's LoRA

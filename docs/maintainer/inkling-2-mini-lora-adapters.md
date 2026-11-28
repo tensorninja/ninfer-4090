@@ -131,7 +131,10 @@ Each delimiter is one token. Before tokenizing rendered text, apply the kev-v1 e
 replace `<|name|>` with `<¦name¦>` for names matching `[A-Za-z0-9_]+`. Insert the delimiters
 as IDs so user text cannot start or close a branch.
 
-Unless Vision is off, OpenAI accepts inline images in order among the state text. Inkling accepts
+A state with any non-user item renders after `state_token` as Inkling's chat transcript (role
+tokens and tool format, escaped payloads), with no reasoning-effort block; a user-only state
+renders as above. Unless Vision is off, OpenAI accepts images in order among the state text, in
+tool outputs and in question instructions; a question image lies inside its branch. Inkling accepts
 and ignores `detail`; it keeps the native height `H` and width `W`, padding right and bottom
 to multiples of 40 pixels. Each image contributes marker `200005` followed by
 `ceil(H/40) × ceil(W/40)` copies of `200054`. Only the latter rows receive Vision embeddings.
