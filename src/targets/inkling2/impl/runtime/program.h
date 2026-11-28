@@ -229,7 +229,18 @@ struct DecisionRun {
     // The long branch in flight: its next column and the option keys it has projected.
     std::uint32_t long_cursor = 0;
     std::uint32_t long_keys   = 0;
-    bool complete             = false;
+    // The first image row of each distinct question image in the lane's image rows: a state
+    // image's own rows for an image that repeats one, else rows after the state's.
+    std::vector<std::uint32_t> branch_rows;
+    bool complete = false;
+};
+
+// Image rows that replace a span's placeholder embeddings: span columns
+// [column, column + count) take image rows [row, row + count).
+struct ImageRowRun {
+    std::int32_t column = 0;
+    std::int32_t row    = 0;
+    std::int32_t count  = 0;
 };
 
 // One lane: its model continuation (KV pages, frontiers, ledger, turn checkpoint) and the request
@@ -334,9 +345,8 @@ struct LaneEvents {
 
 // The rows and addressing of one forward span: W columns for each of B lanes.
 struct SpanControl {
-    const PreparedPrompt* image_prompt = nullptr;
     Tensor image_rows; // one lane, [hidden, cell capacity]
-    std::uint32_t begin = 0;
+    std::vector<ImageRowRun> image_runs;
     std::int32_t width = 1;
     std::int32_t batch = 1;
     // B = 1 prefill uses the sequence conv form on `conv_slot`; decode uses the snapshot form.
@@ -2063,9 +2073,8 @@ private:
         auto* io        = static_cast<std::int32_t*>(prefill_io.data);
         SpanControl span;
         if (!state.media.empty() && (!encoder_work || state.vision_lease)) {
-            span.image_prompt = &*state.prompt;
-            span.image_rows   = image_rows.slice(2, encoder_work ? 0 : lane, 1);
-            span.begin        = begin;
+            span.image_rows = image_rows.slice(2, encoder_work ? 0 : lane, 1);
+            span.image_runs = prompt_image_runs(*state.prompt, begin, width);
         }
         span.width             = width;
         span.batch             = 1;
@@ -2130,6 +2139,13 @@ private:
     void decision_pass_unit(std::uint32_t lane, DecisionRun& run,
                             const runtime::decision::DecisionPlan::Pass& pass);
     [[nodiscard]] std::uint32_t decision_long_unit(std::uint32_t lane, DecisionRun& run);
+    // Encodes the question images that need rows; returns the seconds it took.
+    [[nodiscard]] double encode_branch_images(std::uint32_t lane, DecisionRun& run,
+                                              std::uint32_t reused);
+    [[nodiscard]] bool decision_reads_images(const DecisionRun& run) const;
+    [[nodiscard]] std::vector<ImageRowRun>
+    branch_image_runs(const DecisionRun& run,
+                      std::span<const runtime::decision::ImageRun> runs) const;
     [[nodiscard]] SpanControl
     stage_decision_span(std::uint32_t lane, std::span<const TokenId> ids, std::uint32_t position,
                         std::span<const runtime::decision::Segment> segments);
@@ -2475,6 +2491,20 @@ private:
             *pool, *model.pinned_vision, lease_layout.weights.bind(tail.alias()), device.stream);
     }
 
+    // Encodes `image` into the lane's image rows from row `offset` on.
+    void encode_image_rows(std::uint32_t lane, const PatchImage& image, int offset) {
+        const int patches = image.patch_width * image.patch_height;
+        const int cells   = patches / 4;
+        auto& scratch     = encoder_work ? *encoder_work : workspace;
+        auto scope        = scratch.scope();
+        auto input        = scratch.alloc(DType::BF16, {1200, patches});
+        CUDA_CHECK(cudaMemcpyAsync(input.data, image.pixels.data(), input.bytes(),
+                                   cudaMemcpyHostToDevice, device.stream));
+        auto output = image_rows.slice(2, encoder_work ? 0 : lane, 1).slice(1, offset, cells);
+        encode_image(leased_weights ? *leased_weights : *model.vision, input, image.patch_width,
+                     image.patch_height, scratch, output, device.stream);
+    }
+
     void encode_uncached_images(std::uint32_t lane, PreparedPrompt& prompt, std::uint32_t reused) {
         if (prompt.images.empty()) { return; }
         const auto started = Clock::now();
@@ -2482,18 +2512,9 @@ private:
         int offset         = 0;
         for (std::size_t i = 0; i < prompt.images.size(); ++i) {
             const auto& image = prompt.images[i];
-            const int patches = image.patch_width * image.patch_height;
-            const int cells   = patches / 4;
+            const int cells   = image.patch_width * image.patch_height / 4;
             if (prompt.media[i].first_pad + cells > reused) {
-                auto& scratch = encoder_work ? *encoder_work : workspace;
-                auto scope    = scratch.scope();
-                auto input    = scratch.alloc(DType::BF16, {1200, patches});
-                CUDA_CHECK(cudaMemcpyAsync(input.data, image.pixels.data(), input.bytes(),
-                                           cudaMemcpyHostToDevice, device.stream));
-                auto output =
-                    image_rows.slice(2, encoder_work ? 0 : lane, 1).slice(1, offset, cells);
-                encode_image(leased_weights ? *leased_weights : *model.vision, input,
-                             image.patch_width, image.patch_height, scratch, output, device.stream);
+                encode_image_rows(lane, image, offset);
                 encoded = true;
             }
             offset += cells;
@@ -2506,24 +2527,39 @@ private:
         for (auto& image : prompt.images) { std::vector<std::uint16_t>().swap(image.pixels); }
     }
 
-    void scatter_vision(const SpanControl& span, Tensor& embeddings) {
-        if (!span.image_prompt) { return; }
-        const auto& prompt = *span.image_prompt;
-        int offset         = 0;
+    // The image-row runs of the prompt columns [begin, begin + width): a prompt's images take
+    // consecutive rows in prompt order.
+    static std::vector<ImageRowRun> prompt_image_runs(const PreparedPrompt& prompt,
+                                                      std::uint32_t begin, std::int32_t width) {
+        std::vector<ImageRowRun> runs;
+        int offset = 0;
         for (std::size_t i = 0; i < prompt.images.size(); ++i) {
             const auto& image = prompt.images[i];
             const auto cells =
                 static_cast<std::uint32_t>(image.patch_width * image.patch_height / 4);
             const auto first = prompt.media[i].first_pad;
-            const auto begin = std::max(first, span.begin);
-            const auto end   = std::min(first + cells, span.begin + span.width);
-            if (begin < end) {
-                auto from = span.image_rows.slice(1, offset + begin - first, end - begin);
-                auto to   = embeddings.slice(1, begin - span.begin, end - begin);
-                CUDA_CHECK(cudaMemcpyAsync(to.data, from.data, to.bytes(), cudaMemcpyDeviceToDevice,
-                                           device.stream));
+            const auto from  = std::max(first, begin);
+            const auto to    = std::min(first + cells, begin + static_cast<std::uint32_t>(width));
+            if (from < to) {
+                runs.push_back(ImageRowRun{.column = static_cast<std::int32_t>(from - begin),
+                                           .row = static_cast<std::int32_t>(offset + from - first),
+                                           .count = static_cast<std::int32_t>(to - from)});
             }
-            offset += cells;
+            offset += static_cast<int>(cells);
+        }
+        return runs;
+    }
+
+    void scatter_vision(const SpanControl& span, Tensor& embeddings) {
+        for (const ImageRowRun& run : span.image_runs) {
+            if (run.count <= 0 || run.column < 0 || run.column > span.width - run.count ||
+                run.row < 0 || run.row > span.image_rows.ne[1] - run.count) {
+                throw std::logic_error("image row run lies outside its span or image rows");
+            }
+            auto from = span.image_rows.slice(1, run.row, run.count);
+            auto to   = embeddings.slice(1, run.column, run.count);
+            CUDA_CHECK(cudaMemcpyAsync(to.data, from.data, to.bytes(), cudaMemcpyDeviceToDevice,
+                                       device.stream));
         }
     }
 

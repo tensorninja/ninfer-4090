@@ -75,6 +75,15 @@ inline constexpr ModelConfig kCfg{};
 inline constexpr float kAttnScale                     = kAttentionScale;
 inline constexpr std::uint32_t kPrefillChunkAlignment = 128;
 
+// The question-image rows one decision unit scatters over its token embeddings: `store` (BF16
+// [hidden, rows]) holds every distinct question image's Vision rows, item k from store column
+// `item_rows[k]`, and `runs` address the unit's columns.
+struct DecisionImages {
+    const Tensor* store = nullptr;
+    std::span<const std::uint32_t> item_rows;
+    std::span<const runtime::decision::ImageRun> runs;
+};
+
 // One registered site paired with the destination it corrects.
 struct LoraDestination {
     const runtime::lora::SiteWeights* site = nullptr;
@@ -240,9 +249,20 @@ public:
     // attention sees the cached prefix and its own causal past, whose K/V it reads from the pass
     // at BF16; its GDN convolution and recurrence start from the current state slot, which the
     // segmented mixers only read. The pass writes no KV page. The final-norm hidden of every
-    // column lands in prefill_hidden; no lm_head runs and nothing is sampled.
+    // column lands in prefill_hidden; no lm_head runs and nothing is sampled. A pass showing
+    // question images supplies every column's axis-major [3, T] MRoPE positions in
+    // `rope_positions` and the image rows that replace their placeholder embeddings.
     void decision_pass(std::span<const int> ids,
-                       std::span<const runtime::decision::Segment> segments, std::uint32_t prefix);
+                       std::span<const runtime::decision::Segment> segments, std::uint32_t prefix,
+                       std::span<const std::int32_t> rope_positions = {},
+                       const DecisionImages* images                 = nullptr);
+    // One chunk [begin, begin + nominal_length) of a decision row whose question images are
+    // already encoded: `positions` are the row's axis-major [3, row] MRoPE positions and the
+    // runs of `images` address the chunk's columns. Nothing is sampled.
+    [[nodiscard]] PrefillChunkResult
+    prefill_chunk(std::span<const int> row, std::span<const std::int32_t> positions,
+                  std::uint32_t begin, std::uint32_t nominal_length, std::int32_t rope_delta,
+                  const DecisionImages& images);
     void ordinary_decode_batch(const Tensor& ids, const Tensor& cache_positions,
                                const Tensor& rope_positions, const Tensor& kv_table_rows,
                                const Tensor& linear_state_slots, ops::GqaExecutionEnvelope envelope,
@@ -316,6 +336,8 @@ private:
         VisionPrefillSession* vision = nullptr;
         std::uint32_t begin          = 0;
         std::int32_t rope_delta      = 0;
+        // Encoded question images, which a decision row takes instead of a Vision session.
+        const DecisionImages* images = nullptr;
     };
 
     struct TextPrefill {

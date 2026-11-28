@@ -106,7 +106,8 @@ prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt
 }
 
 void decision_pass(PrefillContext& state, std::span<const TokenId> ids,
-                   std::span<const runtime::decision::Segment> segments) {
+                   std::span<const runtime::decision::Segment> segments,
+                   std::span<const std::int32_t> rope_positions, const DecisionImages* images) {
     if (state.dflash != nullptr || state.mtp_kv.valid() || state.mtp_cache != nullptr) {
         throw std::logic_error("a decision pass carries no speculative backend");
     }
@@ -117,7 +118,27 @@ void decision_pass(PrefillContext& state, std::span<const TokenId> ids,
     configure_text_card(card, state.execution, nullptr, state.current_state_slot,
                         state.turn_checkpoint_state_slot, 0, state.adapter);
     card.set_rope_delta(state.rope_delta);
-    card.decision_pass(std::span<const int>(ids.data(), ids.size()), segments, state.text_kv_base);
+    card.decision_pass(std::span<const int>(ids.data(), ids.size()), segments, state.text_kv_base,
+                       rope_positions, images);
+}
+
+PrefillChunkResult prefill_decision_chunk(PrefillContext& state, std::span<const TokenId> row,
+                                          std::span<const std::int32_t> positions,
+                                          std::uint32_t nominal_length,
+                                          const DecisionImages& images) {
+    if (state.dflash != nullptr || state.mtp_kv.valid() || state.mtp_cache != nullptr) {
+        throw std::logic_error("a decision chunk carries no speculative backend");
+    }
+    TextContext card(state.execution.device, state.execution.model, state.execution.work,
+                     state.text_kv, state.execution.linear_attention, state.execution.io,
+                     state.execution.prefill_hidden, state.execution.prefill_chunk,
+                     state.text_kv_base, qwen3_8::PagedKVCacheView(), &state.text_cache, nullptr);
+    configure_text_card(card, state.execution, nullptr, state.current_state_slot,
+                        state.turn_checkpoint_state_slot, 0, state.adapter);
+    card.set_prefill_turn_checkpoint_frontier(-1);
+    card.set_prefill_phase(state.phase);
+    return card.prefill_chunk(std::span<const int>(row.data(), row.size()), positions,
+                              state.text_kv_base, nominal_length, state.rope_delta, images);
 }
 
 void mtp_bridge_multimodal(PrefillContext& state, const PreparedPromptData& prompt,

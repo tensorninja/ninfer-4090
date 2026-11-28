@@ -812,9 +812,13 @@ struct DecisionSummary {
     std::uint32_t longest_branch = 0;
     std::uint32_t questions      = 0;
     std::uint32_t options        = 0;
-    std::uint32_t images         = 0;
-    std::uint32_t vision_tokens  = 0;
-    std::size_t discarded_state_tokens = 0;
+    // Image parts of the state and the questions and their Vision tokens, counting every
+    // occurrence; the encoded ones count each distinct question image once.
+    std::uint32_t images                = 0;
+    std::uint32_t vision_tokens         = 0;
+    std::uint32_t encoded_images        = 0;
+    std::uint32_t encoded_vision_tokens = 0;
+    std::size_t discarded_state_tokens  = 0;
 
     [[nodiscard]] bool state_truncated() const noexcept { return discarded_state_tokens != 0; }
 
@@ -826,6 +830,15 @@ struct DecisionSummary {
 // One question's branch in a prepared decision's token layout (kev model.encode): the state row
 // [<|fim_prefix|>, state...] is followed, per question in request order, by the branch
 // [<|fim_middle|>, instructions..., (<|box_start|>, option..., <|box_end|>)..., <|fim_suffix|>].
+// An instruction image is the family's placeholder run inside the instructions.
+struct DecisionBranchImage {
+    // Branch-relative columns [offset, offset + count) take the Vision rows of the prepared
+    // decision's distinct question image `item`, in order.
+    std::uint32_t offset = 0;
+    std::uint32_t count  = 0;
+    std::uint32_t item   = 0;
+};
+
 struct DecisionBranch {
     // Offset of the branch's first token in the branch tape, and its length.
     std::uint32_t begin  = 0;
@@ -833,6 +846,8 @@ struct DecisionBranch {
     // Branch-relative offsets of each option's closing delimiter, in option order. The decide
     // readout is the branch's last token.
     std::vector<std::uint32_t> option_readouts;
+    // The instruction images in branch order.
+    std::vector<DecisionBranchImage> images;
 };
 
 // A decision that does not fit its token budgets. `what()` is the client-visible detail.
@@ -882,8 +897,11 @@ struct DecisionTimings {
     double queue_seconds   = 0.0;
     double restore_seconds = 0.0; // Import of an L2/L3 state image; zero for L1 or a cold state.
     double state_seconds   = 0.0; // State prefill.
+    // Vision encoding: of state images, inside state_seconds, and of question images, inside
+    // branch_seconds.
     double vision_seconds    = 0.0;
-    double branch_seconds  = 0.0; // Branch passes, long-branch chunks, readout and head.
+    // Question-image encoding, branch passes, long-branch chunks, readout and head.
+    double branch_seconds    = 0.0;
     double execution_seconds = 0.0; // Admission to result.
     double total_seconds     = 0.0; // Submission to result.
 

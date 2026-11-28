@@ -106,6 +106,44 @@ auto ProgramImpl<Variant>::plan_decision_base(
         throw std::invalid_argument("Vision is disabled for this Engine");
     }
     runtime::decision::validate_layout(prompt);
+    const DecisionBranchMedia& media = prompt.branch_media;
+    if (media.has_media()) {
+        if (!inputs.features.vision || (!model.vision && !leased_weights)) {
+            throw std::invalid_argument("Vision is disabled for this Engine");
+        }
+        if (media.state_images.size() != media.images.size()) {
+            throw std::invalid_argument("decision question images are incomplete");
+        }
+        // The state's rows, then those of every question image that repeats no state image.
+        std::uint64_t rows = 0;
+        for (const PatchImage& image : prompt.state.images) {
+            rows += static_cast<std::uint64_t>(image.patch_width) * image.patch_height / 4;
+        }
+        for (std::size_t item = 0; item < media.images.size(); ++item) {
+            const std::int32_t repeats = media.state_images[item];
+            if (repeats >= static_cast<std::int32_t>(prompt.state.images.size())) {
+                throw std::invalid_argument("decision question image repeats no state image");
+            }
+            if (repeats < 0) {
+                rows += static_cast<std::uint64_t>(media.images[item].patch_width) *
+                        media.images[item].patch_height / 4;
+            }
+        }
+        if (rows > static_cast<std::uint64_t>(image_rows.ne[1])) {
+            throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                               "decision images exceed the Vision row envelope");
+        }
+        for (const DecisionBranch& branch : prompt.branches) {
+            for (const DecisionBranchImage& image : branch.images) {
+                if (image.item >= media.images.size() ||
+                    static_cast<std::uint64_t>(media.images[image.item].patch_width) *
+                            media.images[image.item].patch_height / 4 !=
+                        image.count) {
+                    throw std::invalid_argument("decision question image span names no item");
+                }
+            }
+        }
+    }
     for (const auto* tokens : {&prompt.state.token_ids, &prompt.branch_tokens}) {
         for (const TokenId id : *tokens) {
             if (id < 0 || id >= Text::token_domain) {
@@ -176,15 +214,19 @@ auto ProgramImpl<Variant>::plan_decision_for_lane(
         plan->reuse      = PrefixReusePath::AppendAtFrontier;
         plan->reuse_base = state.execution_frontier;
     }
-    if (state.kv && state.kv->tail_page_count() && media_after(prompt.state, plan->reuse_base)) {
+    // A lease of the KV tail needs a lane that holds none of it; question images read the
+    // leased rows through the last branch unit showing one.
+    const bool branch_media = prompt.branch_media.has_media();
+    if (state.kv && state.kv->tail_page_count() &&
+        (branch_media || media_after(prompt.state, plan->reuse_base))) {
         plan->reuse      = PrefixReusePath::FullReset;
         plan->reuse_base = 0;
     }
     plan->summary.reusable_prompt_tokens = plan->reuse_base;
     plan->capture_frontiers =
         runtime::decision::capture_frontiers(prompt, capture_depths, plan->reuse_base);
-    const bool needs_encoder              = media_after(prompt.state, plan->reuse_base);
-    plan->summary.kv_tail_pages           = needs_encoder ? tail.tail_pages() : 0;
+    const bool needs_encoder    = branch_media || media_after(prompt.state, plan->reuse_base);
+    plan->summary.kv_tail_pages = needs_encoder ? tail.tail_pages() : 0;
     plan->summary.admission.main_kv_pages = plan->kv_page_entitlement + plan->summary.kv_tail_pages;
     plan->summary.service_work_quanta =
         decision_detail::state_units(decision.state_tokens, plan->reuse_base, decision.pass_columns,
@@ -264,8 +306,10 @@ ProgramImpl<Variant>::start_decision_lane(std::uint32_t lane, DecisionPrompt&& p
         run.outcome.reused_state_tokens = base;
         state.lifecycle                 = Lifecycle::Prefilling;
         encode_uncached_images(lane, run.prompt.state, base);
-        run.outcome.vision_seconds = state.timings.vision_seconds;
-        run.outcome.state_seconds  = run.outcome.vision_seconds;
+        const double branch_vision = encode_branch_images(lane, run, base);
+        run.outcome.state_seconds  = state.timings.vision_seconds;
+        run.outcome.branch_seconds = branch_vision;
+        run.outcome.vision_seconds = state.timings.vision_seconds + branch_vision;
         return advance_decision(lane);
     } catch (...) {
         try {
@@ -291,9 +335,6 @@ runtime::PrefillStepResult ProgramImpl<Variant>::advance_decision(std::uint32_t 
     std::uint32_t processed = 0;
     if (run.state_cursor < plan.state_tokens) {
         processed = decision_state_unit(lane, run);
-        if (state.vision_lease && !media_after(run.prompt.state, run.state_cursor)) {
-            state.vision_lease.reset();
-        }
         run.outcome.state_seconds += elapsed();
     } else if (run.next_pass < plan.passes.size()) {
         const auto& pass = plan.passes[run.next_pass];
@@ -307,6 +348,7 @@ runtime::PrefillStepResult ProgramImpl<Variant>::advance_decision(std::uint32_t 
         ++run.outcome.long_branch_chunks;
         run.outcome.branch_seconds += elapsed();
     }
+    if (state.vision_lease && !decision_reads_images(run)) { state.vision_lease.reset(); }
     run.complete = run.state_cursor == plan.state_tokens && run.next_pass == plan.passes.size() &&
                    run.next_long == plan.long_branches.size();
     runtime::PrefillStepResult result;
@@ -436,10 +478,9 @@ std::uint32_t ProgramImpl<Variant>::decision_state_unit(std::uint32_t lane, Deci
     const std::span<const TokenId> ids(run.prompt.state.token_ids);
     SpanControl span = stage_decision_span(lane, ids.subspan(begin, width), begin, {});
     if (run.prompt.state.has_media() && (!encoder_work || state.vision_lease)) {
-        span.image_prompt = &run.prompt.state;
         span.image_rows =
             image_rows.slice(2, encoder_work ? 0 : static_cast<std::int32_t>(lane), 1);
-        span.begin        = begin;
+        span.image_runs = prompt_image_runs(run.prompt.state, begin, span.width);
     }
     span.readout_first = span.width - 1;
     span.readout       = 1;
@@ -463,8 +504,13 @@ void ProgramImpl<Variant>::decision_pass_unit(std::uint32_t lane, DecisionRun& r
                                               const runtime::decision::DecisionPlan::Pass& pass) {
     const runtime::decision::PassReadouts readouts =
         runtime::decision::pass_readouts(run.prompt, pass);
-    const SpanControl span =
+    SpanControl span =
         stage_decision_span(lane, readouts.ids, run.plan->state_tokens, readouts.segments);
+    if (!readouts.images.empty()) {
+        span.image_rows =
+            image_rows.slice(2, encoder_work ? 0 : static_cast<std::int32_t>(lane), 1);
+        span.image_runs = branch_image_runs(run, readouts.images);
+    }
     const runtime::lora::DecisionHeadPlanes head = decision_head(lanes[lane].adapter);
     const auto query_count = static_cast<std::int32_t>(readouts.query_columns.size());
     const auto key_count   = static_cast<std::int32_t>(readouts.key_columns.size());
@@ -507,7 +553,13 @@ std::uint32_t ProgramImpl<Variant>::decision_long_unit(std::uint32_t lane, Decis
     const bool final          = end == branch.length;
     const std::span<const TokenId> ids =
         std::span<const TokenId>(run.prompt.branch_tokens).subspan(branch.begin + begin, width);
-    const SpanControl span = stage_decision_span(lane, ids, state + begin, {});
+    SpanControl span = stage_decision_span(lane, ids, state + begin, {});
+    if (!branch.images.empty()) {
+        span.image_rows =
+            image_rows.slice(2, encoder_work ? 0 : static_cast<std::int32_t>(lane), 1);
+        span.image_runs =
+            branch_image_runs(run, runtime::decision::chunk_image_runs(branch, begin, end));
+    }
     const std::vector<std::int32_t> key_columns =
         runtime::decision::chunk_option_columns(branch, begin, end);
     const auto option_count = static_cast<std::int32_t>(branch.option_readouts.size());
@@ -554,6 +606,69 @@ std::uint32_t ProgramImpl<Variant>::decision_long_unit(std::uint32_t lane, Decis
         ++run.next_long;
     }
     return width;
+}
+
+// Places every distinct question image in the lane's image rows: one repeating a state image
+// takes that image's rows, encoded here unless this request encoded them for its state; the
+// others follow the state's rows.
+template <class Variant>
+double ProgramImpl<Variant>::encode_branch_images(std::uint32_t lane, DecisionRun& run,
+                                                  std::uint32_t reused) {
+    DecisionBranchMedia& media = run.prompt.branch_media;
+    if (!media.has_media()) { return 0.0; }
+    const PreparedPrompt& state = run.prompt.state;
+    const auto cells_of         = [](const PatchImage& image) {
+        return static_cast<std::uint32_t>(image.patch_width * image.patch_height / 4);
+    };
+    std::vector<std::uint32_t> state_rows;
+    std::uint32_t next = 0;
+    for (const PatchImage& image : state.images) {
+        state_rows.push_back(next);
+        next += cells_of(image);
+    }
+    const auto started = Clock::now();
+    run.branch_rows.reserve(media.images.size());
+    for (std::size_t item = 0; item < media.images.size(); ++item) {
+        const PatchImage& image   = media.images[item];
+        const std::int32_t repeat = media.state_images[item];
+        std::uint32_t row         = next;
+        bool encode               = true;
+        if (repeat >= 0) {
+            const auto index = static_cast<std::size_t>(repeat);
+            row              = state_rows[index];
+            encode           = state.media[index].first_pad + cells_of(image) <= reused;
+        } else {
+            next += cells_of(image);
+        }
+        if (encode) { encode_image_rows(lane, image, static_cast<int>(row)); }
+        run.branch_rows.push_back(row);
+    }
+    device.synchronize();
+    for (PatchImage& image : media.images) { std::vector<std::uint16_t>().swap(image.pixels); }
+    return std::chrono::duration<double>(Clock::now() - started).count();
+}
+
+// Whether a unit from the decision's cursor on still reads the lane's image rows.
+template <class Variant>
+bool ProgramImpl<Variant>::decision_reads_images(const DecisionRun& run) const {
+    return media_after(run.prompt.state, run.state_cursor) ||
+           (run.prompt.branch_media.has_media() &&
+            runtime::decision::images_after(run.prompt, *run.plan, run.next_pass, run.next_long));
+}
+
+template <class Variant>
+std::vector<ImageRowRun>
+ProgramImpl<Variant>::branch_image_runs(const DecisionRun& run,
+                                        std::span<const runtime::decision::ImageRun> runs) const {
+    std::vector<ImageRowRun> out;
+    out.reserve(runs.size());
+    for (const runtime::decision::ImageRun& image : runs) {
+        out.push_back(ImageRowRun{
+            .column = image.column,
+            .row    = static_cast<std::int32_t>(run.branch_rows.at(image.item) + image.first),
+            .count  = image.count});
+    }
+    return out;
 }
 
 template <class Variant>

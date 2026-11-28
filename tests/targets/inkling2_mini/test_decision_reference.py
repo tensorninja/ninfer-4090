@@ -115,6 +115,20 @@ def test_openai_image_placeholders_and_alpha_composite():
     assert rgb[0, 1].tolist() == [204] * 3 and rgb[0, 8].tolist() == [153] * 3 and rgb[8, 8].tolist() == [204] * 3
 
 
+def test_openai_question_images_render_inside_the_branch():
+    image = {"type": "input_image", "image_url": png_data_url(np.full((50, 90, 4), 255, dtype=np.uint8))}
+    instructions = [{"type": "input_text", "text": "a"}, {"type": "input_text", "text": "b"}, image]
+    request = {"input": "s", "questions": [{"type": "predicate", "instructions": instructions}]}
+    p = d.prepare_openai(request, chars)
+    assert p.state == [d.STATE, *chars("s")] and not p.images
+    (branch,) = p.branches
+    assert branch.ids[:4] == [d.QUESTION, *chars("ab"), d.IMAGE_MARKER]
+    assert branch.ids[4:10] == [d.IMAGE_PAD] * 6 and branch.ids[10] == d.OPTION_OPEN
+    (offset, rows, cols, rgb), = branch.images
+    assert (offset, rows, cols, rgb.shape) == (4, 2, 3, (50, 90, 3))
+    assert [branch.ids[o] for o in branch.options] == [d.OPTION_CLOSE] * 2
+
+
 def test_pointer_head_matches_the_formula(tmp_path):
     path = tmp_path / "decision_head.safetensors"
     synth.write_decision_head(path, seed=3, head_std=0.05, temperature=1.3)

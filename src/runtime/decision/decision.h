@@ -26,6 +26,8 @@ namespace ninfer::runtime::decision {
 inline constexpr std::uint32_t kMaxStateTokens = 65536;
 inline constexpr std::uint32_t kMaxRowTokens   = kMaxStateTokens + 8192;
 inline constexpr DecisionLimits kLimits{kMaxStateTokens, kMaxRowTokens};
+// Image parts of one decision: the state's and every question's, each occurrence counted.
+inline constexpr std::size_t kMaxImages = 128;
 
 // Apply the limit to the encoded state, including its delimiter. Return the number discarded.
 [[nodiscard]] std::size_t admit_state(std::vector<TokenId>& tokens, DecisionStateOverflow overflow,
@@ -52,7 +54,8 @@ struct DecisionLayout {
     [[nodiscard]] std::uint32_t state_tokens() const noexcept { return summary.state_tokens; }
 };
 
-template <class State>
+// `branch_media` holds the family's distinct question images that DecisionBranch::images name.
+template <class State, class BranchMedia>
 struct DecisionPrompt : DecisionLayout {
     State state;
     // State depths (delimiter included) at the client's explicit cache breakpoints: ascending,
@@ -63,7 +66,8 @@ struct DecisionPrompt : DecisionLayout {
     // DecisionInput::cache_key and cache_mode; prompt_cache.h derives the cache boundaries.
     std::string cache_key;
     PromptCacheMode cache_mode = PromptCacheMode::Implicit;
-    double prepare_seconds     = 0.0;
+    BranchMedia branch_media;
+    double prepare_seconds = 0.0;
 };
 
 // What one completed decision produced.
@@ -111,12 +115,34 @@ using TokenLookup = std::function<TokenId(std::string_view)>;
 [[nodiscard]] std::optional<std::vector<const DecisionPart*>>
 user_state_parts(std::span<const DecisionItem> state);
 
-// Lays out every question's branch after a state of `state_tokens` tokens: escapes and encodes
-// the texts, records the option and decide readouts, and rejects a branch that does not fit
-// kMaxRowTokens with the state. Fills every summary member except the state's own media and
-// truncation facts.
-void layout_decision_branches(const TextEncoder& encode, const Delimiters& delimiters,
-                              const DecisionInput& input, std::size_t state_tokens,
+// Image parts of the state and of every question.
+[[nodiscard]] std::size_t count_images(const DecisionInput& input) noexcept;
+
+// Whether any branch of a laid-out decision shows a question image.
+[[nodiscard]] bool has_branch_images(const DecisionLayout& layout) noexcept;
+
+// One question image as the family renders it: `tokens` in the branch, of which
+// [first, first + count) take the Vision rows of the family's distinct question image `item`.
+struct BranchImage {
+    std::vector<TokenId> tokens;
+    std::uint32_t first = 0;
+    std::uint32_t count = 0;
+    std::uint32_t item  = 0;
+};
+
+// Prepares the question image `part` whose request-wide image index (state images first, as
+// DecisionMediaError reports it) is `index`, registering it with the family's branch media.
+using ImageEncoder = std::function<BranchImage(const DecisionPart& part, std::size_t index)>;
+
+// Lays out every question's branch after a state of `state_tokens` tokens holding
+// `state_images` images: escapes and encodes the texts (adjacent text parts as one run),
+// renders the images through `image`, records the option and decide readouts and image spans,
+// and rejects a branch that does not fit kMaxRowTokens with the state. Fills every summary
+// member except the state's own media and truncation facts, adding the question images to the
+// state's media counts.
+void layout_decision_branches(const TextEncoder& encode, const ImageEncoder& image,
+                              const Delimiters& delimiters, const DecisionInput& input,
+                              std::size_t state_tokens, std::size_t state_images,
                               DecisionLayout& layout);
 
 } // namespace ninfer::runtime::decision

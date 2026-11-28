@@ -276,8 +276,15 @@ media::decode::Image pad_image(const media::decode::Image& input, Size size) {
     return out;
 }
 
-Prepared prepare_image(media::decode::Image image, ImageDetail detail,
-                       const ProcessorOptions& options, PreprocessStats& stats) {
+// The grid and preprocessing identity an image takes under `detail`, before any pixel work.
+struct ImageProfile {
+    Size size;
+    bool original = false;
+    VisionItem item;
+};
+
+ImageProfile image_profile(const media::decode::Image& image, ImageDetail detail,
+                           const ProcessorOptions& options) {
     const bool original            = detail == ImageDetail::Original;
     const std::uint64_t min_pixels = original ? 0 : options.image_min_pixels;
     const std::uint64_t max_pixels =
@@ -285,23 +292,28 @@ Prepared prepare_image(media::decode::Image image, ImageDetail detail,
         : detail == ImageDetail::Low
             ? std::min<std::uint64_t>(options.image_max_pixels, 512ULL * 512ULL)
             : options.image_max_pixels;
-    const Size size = original
-                          ? Size{((image.height + kFactor - 1) / kFactor) * kFactor,
-                                 ((image.width + kFactor - 1) / kFactor) * kFactor}
-                          : smart_resize_image(image.height, image.width, min_pixels, max_pixels);
-    const int gh    = size.h / kPatch;
-    const int gw    = size.w / kPatch;
-    Prepared out;
+    ImageProfile out;
+    out.original      = original;
+    out.size          = original ? Size{((image.height + kFactor - 1) / kFactor) * kFactor,
+                               ((image.width + kFactor - 1) / kFactor) * kFactor}
+                                 : smart_resize_image(image.height, image.width, min_pixels, max_pixels);
     out.item.modality = Modality::Image;
-    out.item.grid     = {1, gh, gw};
+    out.item.grid     = {1, out.size.h / kPatch, out.size.w / kPatch};
     out.item.preprocessing_digest = preprocessing_digest(
         original ? "replicate_right_bottom" : "smartresize_bicubic_antialias",
         {min_pixels, max_pixels, static_cast<std::uint64_t>(image.height),
-         static_cast<std::uint64_t>(image.width), static_cast<std::uint64_t>(size.h),
-         static_cast<std::uint64_t>(size.w)});
-    add_budget(stats, out.item);
-    enforce_budget(stats, options);
-    image = original ? pad_image(image, size) : resize_bicubic(image, size);
+         static_cast<std::uint64_t>(image.width), static_cast<std::uint64_t>(out.size.h),
+         static_cast<std::uint64_t>(out.size.w)});
+    return out;
+}
+
+Prepared render_image(media::decode::Image image, const ImageProfile& profile) {
+    const Size size = profile.size;
+    const int gh    = size.h / kPatch;
+    const int gw    = size.w / kPatch;
+    Prepared out;
+    out.item = profile.item;
+    image    = profile.original ? pad_image(image, size) : resize_bicubic(image, size);
     out.patches.reserve(static_cast<std::size_t>(gh) * gw * kPatchFeatures);
     const std::vector<const media::decode::Image*> frames{&image, &image};
     for (int block_y = 0; block_y < gh / kMerge; ++block_y) {
@@ -315,6 +327,14 @@ Prepared prepare_image(media::decode::Image image, ImageDetail detail,
         }
     }
     return out;
+}
+
+Prepared prepare_image(media::decode::Image image, ImageDetail detail,
+                       const ProcessorOptions& options, PreprocessStats& stats) {
+    const ImageProfile profile = image_profile(image, detail, options);
+    add_budget(stats, profile.item);
+    enforce_budget(stats, options);
+    return render_image(std::move(image), profile);
 }
 
 Prepared prepare_video(const ChatPart& part, const ProcessorOptions& options,
@@ -947,6 +967,144 @@ ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer,
     }
     finish_processed(output, stats, options);
     return result;
+}
+
+DecisionBranchImages::DecisionBranchImages(const Tokenizer& tokenizer,
+                                           const ProcessorOptions& options,
+                                           const ProcessedInput& state)
+    : tokenizer_(tokenizer), options_(options), charged_(state.stats) {
+    // The request-wide image count is checked before any image is prepared, and question
+    // images never count against the state's token limit.
+    charged_.media_items   = 0;
+    charged_.prompt_tokens = 0;
+    state_.reserve(state.vision_items.size());
+    for (const VisionItem& item : state.vision_items) {
+        state_.emplace_back(item.content_digest, item.preprocessing_digest);
+    }
+}
+
+runtime::decision::BranchImage DecisionBranchImages::add(const DecisionPart& part,
+                                                         std::size_t image_index) {
+    const auto media_error = [&](DecisionMediaErrorKind kind, const char* message) {
+        return DecisionMediaError(image_index, kind, message);
+    };
+    if (part.image.kind != MediaKind::Image || part.image.media_type.starts_with("video/")) {
+        throw media_error(DecisionMediaErrorKind::InvalidMedia,
+                          "decision questions support images, not video");
+    }
+    if (sources_.empty()) { validate_special_token(tokenizer_, kImagePad, kImageToken); }
+    // Auto and High resolve to one preprocessing profile.
+    const ImageDetail detail = part.detail == ImageDetail::Auto ? ImageDetail::High : part.detail;
+    const Sha256Digest bytes = sha256(part.image.bytes);
+    const auto source        = std::ranges::find_if(sources_, [&](const Source& known) {
+        return known.bytes_digest == bytes && known.detail == detail;
+    });
+    std::uint32_t item       = 0;
+    if (source != sources_.end()) {
+        item = source->item;
+    } else {
+        media::decode::Image decoded;
+        ImageProfile profile;
+        try {
+            decoded = media::decode::decode_image(part.image.bytes, decode_policy(options_));
+            profile = image_profile(decoded, detail, options_);
+        } catch (const media::decode::Error& error) {
+            throw media_error(error.kind() == media::decode::ErrorKind::BudgetExceeded
+                                  ? DecisionMediaErrorKind::BudgetExceeded
+                                  : DecisionMediaErrorKind::InvalidMedia,
+                              error.what());
+        } catch (const std::invalid_argument& error) {
+            throw media_error(DecisionMediaErrorKind::InvalidMedia, error.what());
+        } catch (const std::runtime_error& error) {
+            throw media_error(DecisionMediaErrorKind::InvalidMedia, error.what());
+        }
+        const auto same = std::ranges::find_if(store_.vision_items, [&](const VisionItem& known) {
+            return known.content_digest == bytes &&
+                   known.preprocessing_digest == profile.item.preprocessing_digest;
+        });
+        if (same != store_.vision_items.end()) {
+            item = static_cast<std::uint32_t>(same - store_.vision_items.begin());
+        } else {
+            const bool in_state =
+                std::ranges::find(state_, std::pair{bytes, profile.item.preprocessing_digest}) !=
+                state_.end();
+            if (!in_state) {
+                add_budget(charged_, profile.item);
+                try {
+                    enforce_budget(charged_, options_);
+                } catch (const ProcessorError& error) {
+                    throw media_error(DecisionMediaErrorKind::BudgetExceeded, error.what());
+                }
+            }
+            Prepared media         = render_image(std::move(decoded), profile);
+            const std::size_t rows = static_cast<std::size_t>(profile.item.grid.h / kMerge) *
+                                     (profile.item.grid.w / kMerge);
+            media.item.token_spans.push_back(TokenSpan{store_.input_ids.size(), rows});
+            store_.input_ids.insert(store_.input_ids.end(), rows, kImageToken);
+            add_budget(store_.stats, media.item);
+            item = static_cast<std::uint32_t>(store_.vision_items.size());
+            append_media(store_, std::move(media), part.image.bytes);
+        }
+        sources_.push_back(Source{.bytes_digest = bytes, .detail = detail, .item = item});
+    }
+    const VisionGrid grid = store_.vision_items[item].grid;
+    const auto rows       = static_cast<std::uint32_t>((grid.h / kMerge) * (grid.w / kMerge));
+    runtime::decision::BranchImage out;
+    out.tokens.reserve(rows + 2);
+    out.tokens.push_back(tokenizer_.token_id(kVisionStart));
+    out.tokens.insert(out.tokens.end(), rows, kImageToken);
+    out.tokens.push_back(tokenizer_.token_id(kVisionEnd));
+    out.first = 1;
+    out.count = rows;
+    out.item  = item;
+    return out;
+}
+
+ProcessedInput DecisionBranchImages::finish() && {
+    store_.token_types.assign(store_.input_ids.size(), static_cast<std::uint8_t>(Modality::Image));
+    store_.stats.media_items   = store_.vision_items.size();
+    store_.stats.prompt_tokens = store_.input_ids.size();
+    store_.stats.patch_bytes   = store_.patches.size() * sizeof(float);
+    return std::move(store_);
+}
+
+std::vector<std::int32_t> decision_branch_positions(const runtime::decision::DecisionLayout& layout,
+                                                    const ProcessedInput& store,
+                                                    std::int32_t origin) {
+    if (!runtime::decision::has_branch_images(layout)) { return {}; }
+    const std::size_t length = layout.branch_tokens.size();
+    std::vector<std::int32_t> out(3 * length);
+    const auto set = [&](std::size_t index, std::int32_t t, std::int32_t h, std::int32_t w) {
+        out[index]              = t;
+        out[length + index]     = h;
+        out[2 * length + index] = w;
+    };
+    for (const DecisionBranch& branch : layout.branches) {
+        std::int32_t current  = origin;
+        std::uint32_t column  = 0;
+        const auto text_until = [&](std::uint32_t end) {
+            for (; column < end; ++column, ++current) {
+                set(branch.begin + column, current, current, current);
+            }
+        };
+        for (const DecisionBranchImage& image : branch.images) {
+            text_until(image.offset);
+            const VisionGrid grid = store.vision_items.at(image.item).grid;
+            const int gh          = grid.h / kMerge;
+            const int gw          = grid.w / kMerge;
+            if (static_cast<std::uint64_t>(gh) * gw != image.count) {
+                throw std::logic_error("question image span does not match its grid");
+            }
+            for (int y = 0; y < gh; ++y) {
+                for (int x = 0; x < gw; ++x, ++column) {
+                    set(branch.begin + column, current, current + y, current + x);
+                }
+            }
+            current += std::max(gh, gw);
+        }
+        text_until(branch.length);
+    }
+    return out;
 }
 
 } // namespace ninfer::targets::qwen3_8::frontend_internal

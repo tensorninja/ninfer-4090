@@ -176,6 +176,28 @@ ninfer::DecisionInput with_images(ninfer::DecisionInput input, std::uint8_t colo
     return input;
 }
 
+ninfer::DecisionPart image_part(ninfer::OwnedMedia media) {
+    return {.kind   = ninfer::DecisionPartKind::Image,
+            .image  = std::move(media),
+            .detail = ninfer::ImageDetail::High};
+}
+
+// Two questions showing the same 448x448 picture (196 Vision rows, packed at kPrefillChunk)
+// around a text-only state and the triage questions.
+ninfer::DecisionInput question_image_decision(std::uint8_t color = 70) {
+    ninfer::DecisionInput input{.state     = {{.parts = {{.text = ticket_text(15, 31)}}}},
+                                .questions = triage_questions()};
+    input.questions.insert(input.questions.begin(),
+                           {{.instructions = {{.text = "Which colour dominates this picture? "},
+                                              image_part(picture(color, 448)),
+                                              {.text = " Answer with one option."}},
+                             .options      = {"red", "green", "blue"}},
+                            {.instructions = {image_part(picture(color, 448)),
+                                              {.text = "Is this picture a checkerboard?"}},
+                             .options      = {"false", "true"}}});
+    return input;
+}
+
 ninfer::DecisionOptions decider(bool reuse) {
     return {.adapter = kDeciderName, .allow_prefix_reuse = reuse};
 }
@@ -719,6 +741,63 @@ int verify_image_identity_and_leases(ninfer::Engine& engine) {
     return 0;
 }
 
+// Question images are encoded once per distinct image, never reach the state and leave the
+// arithmetic of every question independent of the others.
+int verify_question_images(ninfer::Engine& engine) {
+    const ninfer::DecisionInput input   = question_image_decision();
+    const ninfer::DecisionResult first  = decide(engine, input, false);
+    const ninfer::DecisionResult second = decide(engine, input, false);
+    if (!well_formed(first, input) || first.probabilities != second.probabilities) {
+        return fail("a cold question-image decision is malformed or not bit-identical");
+    }
+    if (first.summary.images != 2 || first.summary.encoded_images != 1 ||
+        first.summary.vision_tokens != 392 || first.summary.encoded_vision_tokens != 196 ||
+        first.timings.vision_seconds <= 0 ||
+        first.timings.vision_seconds > first.timings.state_seconds + first.timings.branch_seconds) {
+        return fail("question-image telemetry does not count one encoded image");
+    }
+    ninfer::DecisionInput text_only = input;
+    text_only.questions             = triage_questions();
+    const auto with_questions       = engine.prepare_decision(input);
+    if (!std::ranges::equal(with_questions.state_token_ids(),
+                            engine.prepare_decision(text_only).state_token_ids())) {
+        return fail("a question image changed the state");
+    }
+    for (std::size_t question = 0; question < 2; ++question) {
+        ninfer::DecisionInput alone         = input;
+        alone.questions                     = {input.questions[question]};
+        const ninfer::DecisionResult single = decide(engine, alone, false);
+        float worst                         = 0.0F;
+        for (std::size_t option = 0; option < single.probabilities.at(0).size(); ++option) {
+            worst = std::max(worst, std::fabs(single.probabilities[0][option] -
+                                              first.probabilities[question][option]));
+        }
+        std::cout << "question image " << question << " alone max |dp| " << worst << '\n';
+        if (!well_formed(single, alone) || worst > 0.1F) {
+            return fail("a question image asked alone moved beyond 0.1 from the shared image");
+        }
+    }
+    (void)decide(engine, input, true);
+    const ninfer::DecisionResult resident = decide(engine, input, true);
+    if (resident.reused_state_tokens != first.summary.state_tokens ||
+        resident.probabilities != first.probabilities) {
+        return fail("question images over a resident state differ from the cold decision");
+    }
+
+    // The same 640x640 picture (400 rows) in the state and a question is charged once against
+    // the 512-token budget, and its question runs as a long branch across chunk boundaries.
+    const auto shared = picture(150, 640);
+    ninfer::DecisionInput repeated{
+        .state     = {{.parts = {image_part(shared), {.text = ticket_text(4, 7)}}}},
+        .questions = {{.instructions = {image_part(shared), {.text = "Is this the same picture?"}},
+                       .options      = {"false", "true"}}}};
+    const ninfer::DecisionResult long_branch = decide(engine, repeated, false);
+    if (!well_formed(long_branch, repeated) || long_branch.long_branch_chunks < 2) {
+        return fail("a question repeating the state image did not run as a long branch");
+    }
+    return 0;
+}
+
 int verify_state_restores_from_l3(ninfer::EngineOptions options) {
     PoolDirectory cache("l3");
     options.continuation_cache.tiers                    = ninfer::ContinuationCacheTiers::L1L2L3;
@@ -774,6 +853,7 @@ int exercise_engine(ninfer::Engine& engine) {
         return result;
     }
     if (const int result = verify_image_identity_and_leases(engine); result != 0) { return result; }
+    if (const int result = verify_question_images(engine); result != 0) { return result; }
     if (const int result = verify_lanes_report_their_work(engine); result != 0) { return result; }
     if (const int result = verify_chat_and_decisions_are_independent(engine); result != 0) {
         return result;
@@ -804,18 +884,43 @@ int exercise(const char* artifact, const char* decision_path) {
     options.vision_max_tokens        = 512;
     options.continuation_cache.tiers = ninfer::ContinuationCacheTiers::L1L2;
 
-    const auto probe = with_images(mixed_decision());
+    const auto probe          = with_images(mixed_decision());
+    const auto question_probe = question_image_decision();
+    // A state that fits one chunk at both widths.
+    ninfer::DecisionInput packed_probe = question_probe;
+    packed_probe.state                 = {{.parts = {{.text = ticket_text(6, 31)}}}};
+    packed_probe.questions             = {question_probe.questions.front()};
     ninfer::DecisionResult resident;
+    ninfer::DecisionResult resident_questions;
+    ninfer::DecisionResult packed;
     {
         ninfer::Engine engine(options);
         if (const int result = exercise_engine(engine); result != 0) { return result; }
-        resident = decide(engine, probe, false);
+        resident           = decide(engine, probe, false);
+        resident_questions = decide(engine, question_probe, false);
+        packed             = decide(engine, packed_probe, false);
     }
     if (const int result = verify_state_restores_from_l3(options); result != 0) { return result; }
+    {
+        // At 128 columns the image question no longer fits one pass: it runs as a long branch
+        // whose image rows straddle a chunk boundary.
+        auto narrow          = options;
+        narrow.prefill_chunk = 128;
+        ninfer::Engine engine(narrow);
+        const ninfer::DecisionResult chunked = decide(engine, packed_probe, false);
+        const float worst                    = max_difference(chunked, packed);
+        std::cout << "question image long vs packed max |dp| " << worst << '\n';
+        if (packed.branch_passes != 1 || chunked.long_branch_chunks < 2 || worst > 0.1F) {
+            return fail("a long image branch moved beyond 0.1 from its packed pass");
+        }
+    }
     options.vision_mode = ninfer::VisionMode::Dynamic;
     ninfer::Engine dynamic(options);
     if (decide(dynamic, probe, false).probabilities != resident.probabilities) {
         return fail("dynamic Vision changed cold image decision probabilities");
+    }
+    if (decide(dynamic, question_probe, false).probabilities != resident_questions.probabilities) {
+        return fail("dynamic Vision changed cold question-image probabilities");
     }
     return verify_chat_and_decisions_are_independent(dynamic);
 }

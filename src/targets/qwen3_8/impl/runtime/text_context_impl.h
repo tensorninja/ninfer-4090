@@ -163,6 +163,36 @@ private:
     T previous_;
 };
 
+// Replaces the placeholder embeddings of the call columns [t0, t0 + columns), which `x` holds,
+// with their question-image rows. Run columns count from the call's first column.
+void scatter_decision_images(const DecisionImages& images, Tensor& x, std::int32_t t0,
+                             std::int32_t columns, cudaStream_t stream) {
+    if (images.runs.empty()) { return; }
+    const Tensor* store = images.store;
+    if (store == nullptr || store->dtype != DType::BF16 || store->ne[0] != x.ne[0] ||
+        store->data == nullptr) {
+        throw std::invalid_argument("decision image store must be BF16 [hidden, rows]");
+    }
+    for (const runtime::decision::ImageRun& run : images.runs) {
+        if (run.item >= images.item_rows.size() || run.count <= 0 || run.column < 0 ||
+            static_cast<std::uint64_t>(images.item_rows[run.item]) + run.first + run.count >
+                static_cast<std::uint64_t>(store->ne[1])) {
+            throw std::invalid_argument("decision image run lies outside its store");
+        }
+        const std::int32_t begin = std::max(run.column, t0);
+        const std::int32_t end   = std::min(run.column + run.count, t0 + columns);
+        if (begin >= end) { continue; }
+        const Tensor from =
+            store->slice(1,
+                         static_cast<std::int32_t>(images.item_rows[run.item] + run.first) +
+                             (begin - run.column),
+                         end - begin);
+        const Tensor to = x.slice(1, begin - t0, end - begin);
+        CUDA_CHECK(
+            cudaMemcpyAsync(to.data, from.data, to.bytes(), cudaMemcpyDeviceToDevice, stream));
+    }
+}
+
 } // namespace
 
 void DFlashFeatureSink::begin(const Tensor& value) {
@@ -1277,6 +1307,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                     1, visual_begin, static_cast<std::int32_t>(local_scatter_indices.size()));
                 ops::scatter(embeddings, indices_device, x, s);
             }
+            if (multimodal != nullptr && multimodal->images != nullptr) {
+                scatter_decision_images(*multimodal->images, x, t0, len, s);
+            }
             if constexpr (Tap::enabled) { tap.begin(x); }
             run_layers(x, prefill_phase_, tap);
             if constexpr (requires { tap.capture_positions(positions, s); }) {
@@ -1460,11 +1493,31 @@ PrefillChunkResult TextContext::prefill_chunk(const qwen3_8::PreparedPromptData&
                         finalize_at_end);
 }
 
+PrefillChunkResult TextContext::prefill_chunk(std::span<const int> row,
+                                              std::span<const std::int32_t> positions,
+                                              std::uint32_t begin, std::uint32_t nominal_length,
+                                              std::int32_t rope_delta,
+                                              const DecisionImages& images) {
+    if (begin >= row.size() || nominal_length == 0 || nominal_length > row.size() - begin) {
+        throw std::invalid_argument("decision row chunk is outside the row");
+    }
+    if (positions.size() != 3 * row.size()) {
+        throw std::invalid_argument("decision row positions must have shape [3,T]");
+    }
+    const MultimodalPrefill multimodal{row, positions, nullptr, begin, rope_delta, &images};
+    NullTap tap;
+    return prefill_impl(row.subspan(begin, nominal_length), nullptr, &multimodal, tap, false);
+}
+
 void TextContext::decision_pass(std::span<const int> ids,
                                 std::span<const runtime::decision::Segment> segments,
-                                std::uint32_t prefix) {
+                                std::uint32_t prefix, std::span<const std::int32_t> rope_positions,
+                                const DecisionImages* images) {
     if (ids.empty() || ids.size() > prefill_chunk_ || segments.empty()) {
         throw std::invalid_argument("decision pass must hold 1 to prefill_chunk columns");
+    }
+    if (!rope_positions.empty() && rope_positions.size() != 3 * ids.size()) {
+        throw std::invalid_argument("decision pass MRoPE positions must have shape [3,T]");
     }
     if (mtp_enabled() || prefill_hidden_.data == nullptr) {
         throw std::logic_error("decision pass needs a Text-only card with prefill hidden storage");
@@ -1498,28 +1551,33 @@ void TextContext::decision_pass(std::span<const int> ids,
     nvtx::ScopedRange pass_range(nvtx::Name::PrefillChunk, nvtx::Category::Prefill,
                                  static_cast<std::uint64_t>(T));
     {
-        const auto roots =
-            workspace_recipe::text_prefill_roots<TextConfig>(work_, T, rope_delta_ != 0 ? 1 : 0, 0);
+        const bool mrope = !rope_positions.empty();
+        const auto roots = workspace_recipe::text_prefill_roots<TextConfig>(
+            work_, T, mrope ? 3 : (rope_delta_ != 0 ? 1 : 0), 0);
         Tensor ids_device = roots.ids;
         copy_i32(ids.data(), ids_device, s);
         Tensor positions = roots.positions;
         copy_i32(positions_host.data(), positions, s);
-        Tensor rope_positions = positions;
-        if (rope_delta_ != 0) {
-            rope_positions = roots.rope_positions;
+        Tensor rope = positions;
+        if (mrope) {
+            rope = roots.rope_positions;
+            copy_i32(rope_positions.data(), rope, s);
+        } else if (rope_delta_ != 0) {
+            rope = roots.rope_positions;
             ops::set_i32_scalar(io_.rope_delta, rope_delta_, s);
-            ops::offset_i32_positions(positions, io_.rope_delta, rope_positions, s);
+            ops::offset_i32_positions(positions, io_.rope_delta, rope, s);
         }
         Tensor segment_table = workspace_recipe::decision_segment_table(
             work_, static_cast<std::int32_t>(segments.size()));
         copy_i32(table_host.data(), segment_table, s);
         ScopedPositions scoped_cache(active_cache_positions_, positions);
-        ScopedPositions scoped_rope(active_rope_positions_, rope_positions);
+        ScopedPositions scoped_rope(active_rope_positions_, rope);
         ScopedValue<const Tensor*> scoped_segments(active_segment_table_, &segment_table);
         ScopedValue<std::uint32_t> scoped_prefix(segment_prefix_, prefix);
 
         Tensor x = roots.residual;
         ops::embedding(ids_device, *embed_, x, s);
+        if (images != nullptr) { scatter_decision_images(*images, x, 0, T, s); }
         run_layers(x, Phase::Decision);
         Tensor xf = matrix_window(prefill_hidden_, T);
         ops::rmsnorm(x, *final_norm_, kCfg.rms_eps, true, xf, s);

@@ -246,6 +246,48 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
         base->summary.transient_alignment = 256;
         base->summary.transient_bytes     = encoder_work ? 0 : base->vision_transient_bytes;
     }
+    const DecisionBranchMedia& media = prompt.branch_media;
+    if (media.has_media()) {
+        // Every distinct question image is encoded once, after the state, into one store that
+        // the request transient (or the leased KV tail) holds until its last branch unit.
+        if (!vision_enabled || (!model.vision && !leased_weights)) {
+            throw std::invalid_argument("Vision is disabled for this Engine");
+        }
+        if (media.positions.size() != 3 * prompt.branch_tokens.size() ||
+            media.store.token_types.size() != media.store.token_ids.size() ||
+            std::ranges::any_of(media.store.vision_items, [](const VisionItem& item) {
+                return item.modality != PromptModality::Image;
+            })) {
+            throw std::invalid_argument("decision question images are incomplete");
+        }
+        auto control =
+            std::make_shared<qwen3_8::VisionControl>(qwen3_8::build_vision_control(media.store));
+        for (const auto& item : control->items) {
+            if (schedule::VisionContext::workspace_bytes(item) >
+                (encoder_work ? encoder_work->capacity() : work.capacity())) {
+                throw std::invalid_argument(
+                    "decision image exceeds the Program workspace envelope");
+            }
+        }
+        for (const DecisionBranch& branch : prompt.branches) {
+            for (const DecisionBranchImage& image : branch.images) {
+                if (image.item >= control->items.size() ||
+                    control->items[image.item].merged_count != image.count) {
+                    throw std::invalid_argument("decision question image span names no item");
+                }
+            }
+        }
+        base->branch_vision_bytes =
+            schedule::VisionContext::output_transient_bytes(media.store.token_ids.size());
+        if (encoder_work && base->branch_vision_bytes > lease_layout.output.bytes) {
+            throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                               "decision question images exceed the Vision output envelope");
+        }
+        base->branch_vision_control       = std::move(control);
+        base->summary.transient_alignment = 256;
+        base->summary.transient_bytes =
+            encoder_work ? 0 : std::max(base->vision_transient_bytes, base->branch_vision_bytes);
+    }
     base->text_kv_page_entitlement       = pages_for_tokens(state + plan->scratch_extent);
     base->text_kv_page_ceiling           = base->text_kv_page_entitlement;
     base->summary.admission              = runtime::AdmissionResources{
@@ -255,7 +297,7 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
     };
     base->summary.service_work_quanta =
         decision_state_units(state, 0, plan->pass_columns, base->vision_control.get()) +
-        plan->branch_units;
+        media.store.vision_items.size() + plan->branch_units;
     base->adapter            = options.adapter;
     base->allow_prefix_reuse = options.allow_prefix_reuse;
     base->decision           = std::move(plan);
@@ -303,12 +345,15 @@ RequestPlan ProgramImplCore::plan_decision_for_lane(std::uint32_t lane,
         plan->reuse      = ReusePath::AppendAtFrontier;
         plan->reuse_base = sequence.execution_frontier;
     }
-    if (sequence.kv && sequence.kv->text.tail_page_count() && base.vision_control &&
-        std::any_of(base.vision_control->items.begin(), base.vision_control->items.end(),
-                    [&](const auto& item) {
-                        return static_cast<std::uint32_t>(item.scatter_indices.back()) >=
-                               plan->reuse_base;
-                    })) {
+    // A lease of the KV tail needs a lane that holds none of it.
+    if (sequence.kv && sequence.kv->text.tail_page_count() &&
+        (base.branch_vision_control ||
+         (base.vision_control &&
+          std::any_of(base.vision_control->items.begin(), base.vision_control->items.end(),
+                      [&](const auto& item) {
+                          return static_cast<std::uint32_t>(item.scatter_indices.back()) >=
+                                 plan->reuse_base;
+                      })))) {
         plan->reuse      = ReusePath::FullReset;
         plan->reuse_base = 0;
     }
@@ -336,11 +381,20 @@ RequestPlan ProgramImplCore::plan_decision_for_lane(std::uint32_t lane,
             plan->vision                      = std::move(vision);
         }
     }
+    std::size_t branch_images = 0;
+    if (base.branch_vision_control) {
+        branch_images                     = base.branch_vision_control->items.size();
+        plan->branch_vision_control       = base.branch_vision_control;
+        plan->summary.transient_alignment = 256;
+        plan->summary.transient_bytes =
+            encoder_work ? 0 : std::max(plan->summary.transient_bytes, base.branch_vision_bytes);
+    }
     plan->summary.service_work_quanta =
         decision_state_units(decision.state_tokens, plan->reuse_base, decision.pass_columns,
                              base.vision_control.get(), plan->capture_frontiers) +
-        decision.branch_units;
-    plan->summary.kv_tail_pages = plan->vision.has_value() ? tail.tail_pages() : 0;
+        branch_images + decision.branch_units;
+    plan->summary.kv_tail_pages =
+        plan->vision.has_value() || plan->branch_vision_control ? tail.tail_pages() : 0;
     plan->summary.admission.main_kv_pages =
         plan->text_kv_page_entitlement + plan->summary.kv_tail_pages;
     return RequestPlan(std::move(plan));
@@ -398,7 +452,8 @@ ProgramImplCore::start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt
         }
         sequence.text_kv_valid = base;
         bind_sequence_kv(sequence);
-        if (request_plan.vision && encoder_work) {
+        const bool branch_vision = bool(request_plan.branch_vision_control);
+        if ((request_plan.vision || branch_vision) && encoder_work) {
             request.vision_lease = std::make_unique<runtime::VisionLease>(
                 decoder->text_kv.pool(), *model.pinned_vision,
                 lease_layout.weights.bind(tail.alias()), device.stream);
@@ -424,18 +479,38 @@ ProgramImplCore::start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt
         request.backend_kv_page_ceiling = 0;
 
         const std::size_t questions = prompt.branches.size();
-        const bool host_input_consumed = !request_plan.vision;
-        if (host_input_consumed) { prompt.state.release_media_payload(); }
+        if (!request_plan.vision) { prompt.state.release_media_payload(); }
+        const std::uint32_t media_payloads =
+            (request_plan.vision ? 1U : 0U) + (branch_vision ? 1U : 0U);
         request.decision.emplace(RequestControl::Decision{
             .prompt                      = std::move(prompt),
             .plan                        = decision_plan,
             .vision_plan                 = std::move(request_plan.vision),
-            .host_input_consumed_pending = host_input_consumed,
+            .host_input_consumed_pending = media_payloads == 0,
             .reused_state_tokens         = base,
             .state_cursor                = base,
             .capture_frontiers           = std::move(request_plan.capture_frontiers),
         });
         auto& staged = *request.decision;
+        staged.media_payloads = media_payloads;
+        if (branch_vision) {
+            const PreparedPromptData& store = staged.prompt.branch_media.store;
+            if (transient.data == nullptr ||
+                transient.size <
+                    schedule::VisionContext::output_transient_bytes(store.token_ids.size())) {
+                throw std::logic_error("decision question images have no output region");
+            }
+            staged.branch_vision = request_plan.branch_vision_control;
+            staged.branch_store =
+                Tensor(transient.data, DType::BF16,
+                       {TextConfig::hidden, static_cast<std::int32_t>(store.token_ids.size())});
+            staged.branch_rows.reserve(store.vision_items.size());
+            for (const VisionItem& item : store.vision_items) {
+                staged.branch_rows.push_back(
+                    static_cast<std::uint32_t>(item.token_spans.front().begin));
+            }
+            staged.branch_timers.reserve(store.vision_items.size());
+        }
         if (staged.vision_plan) {
             staged.vision = std::make_unique<schedule::VisionPrefillSession>(
                 device, leased_weights ? *leased_weights : *model.vision,
@@ -501,14 +576,10 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
                 throw std::logic_error("decision state chunk made invalid progress");
             }
             if (decision.vision && decision.vision->release_consumed_media_payload()) {
-                host_input_consumed = true;
+                host_input_consumed = --decision.media_payloads == 0;
             }
             processed = result.processed_tokens;
             decision.state_cursor += processed;
-            if (request.vision_lease &&
-                decision.state_cursor >= decision.vision_plan->uses.back().end) {
-                request.vision_lease.reset();
-            }
             sequence.text_kv_valid = decision.state_cursor;
             if (!decision.capture_frontiers.empty() &&
                 decision.state_cursor == decision.capture_frontiers.front()) {
@@ -525,6 +596,15 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
             }
             decision.outcome.state_seconds +=
                 std::chrono::duration<double>(Clock::now() - started).count();
+        } else if (decision.branch_vision &&
+                   decision.next_image < decision.branch_vision->items.size()) {
+            decision_image_unit(decision);
+            if (decision.next_image == decision.branch_vision->items.size()) {
+                decision.prompt.branch_media.store.release_media_payload();
+                host_input_consumed = --decision.media_payloads == 0;
+            }
+            decision.outcome.branch_seconds +=
+                std::chrono::duration<double>(Clock::now() - started).count();
         } else if (decision.next_pass < plan.passes.size()) {
             const DecisionPlan::Pass& pass = plan.passes[decision.next_pass];
             decision_pass_unit(sequence, decision, pass);
@@ -539,9 +619,26 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
             decision.outcome.branch_seconds +=
                 std::chrono::duration<double>(Clock::now() - started).count();
         }
+        // The lease lasts while a state image is still to be read or a branch unit still reads
+        // the question-image store it holds.
+        if (request.vision_lease &&
+            (!decision.vision_plan ||
+             decision.state_cursor >= decision.vision_plan->uses.back().end) &&
+            (!decision.branch_vision ||
+             (decision.next_image == decision.branch_vision->items.size() &&
+              !runtime::decision::images_after(decision.prompt, plan, decision.next_pass,
+                                               decision.next_long)))) {
+            request.vision_lease.reset();
+        }
         decision.complete = decision.state_cursor == plan.state_tokens &&
                             decision.next_pass == plan.passes.size() &&
                             decision.next_long == plan.long_branches.size();
+        if (decision.complete && !decision.branch_timers.empty()) {
+            for (const CudaEventTimer& timer : decision.branch_timers) {
+                decision.outcome.vision_seconds += timer.elapsed_ms() / 1000.0;
+            }
+            decision.branch_timers.clear();
+        }
         return runtime::PrefillStepResult{.summary                 = summary,
                                           .processed_prompt_tokens = processed,
                                           .complete                = decision.complete,
@@ -566,7 +663,30 @@ void ProgramImplCore::decision_pass_unit(SequenceState& sequence,
         sequence, plan.state_tokens,
         LinearStateSlots::current_state_slot(sequence.lane, max_concurrency));
     mark_workspace_usage(workspace_plan.decision_pass);
-    schedule::decision_pass(context, readouts.ids, readouts.segments);
+    if (readouts.images.empty()) {
+        schedule::decision_pass(context, readouts.ids, readouts.segments);
+    } else {
+        // A pass showing a question image takes every column's MRoPE position from the branch
+        // tape and the image rows from the store.
+        const std::vector<std::int32_t>& tape = decision.prompt.branch_media.positions;
+        const std::size_t tape_tokens         = decision.prompt.branch_tokens.size();
+        const std::size_t columns             = readouts.ids.size();
+        std::vector<std::int32_t> rope(3 * columns);
+        std::size_t column = 0;
+        for (const std::uint32_t index : pass.branches) {
+            const DecisionBranch& branch = decision.prompt.branches[index];
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                std::copy_n(tape.begin() +
+                                static_cast<std::ptrdiff_t>(axis * tape_tokens + branch.begin),
+                            branch.length,
+                            rope.begin() + static_cast<std::ptrdiff_t>(axis * columns + column));
+            }
+            column += branch.length;
+        }
+        const schedule::DecisionImages images{&decision.branch_store, decision.branch_rows,
+                                              readouts.images};
+        schedule::decision_pass(context, readouts.ids, readouts.segments, rope, &images);
+    }
 
     const runtime::lora::DecisionHeadPlanes head = model.lora->decision_head.slot(
         lora_residency_.slot_of(sequence.adapter), model.lora->slots);
@@ -620,13 +740,41 @@ std::uint32_t ProgramImplCore::decision_long_unit(SequenceState& sequence,
         decision.long_keys = 0;
     }
 
+    if (decision.long_cursor == 0 && !branch.images.empty()) {
+        // The row's MRoPE positions: the state's, then the branch's from the tape.
+        const PreparedPromptData& state       = decision.prompt.state;
+        const std::vector<std::int32_t>& tape = decision.prompt.branch_media.positions;
+        const std::size_t tape_tokens         = decision.prompt.branch_tokens.size();
+        const std::size_t row                 = decision.long_row.size();
+        decision.long_positions.resize(3 * row);
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            const auto out =
+                decision.long_positions.begin() + static_cast<std::ptrdiff_t>(axis * row);
+            std::copy_n(state.positions.begin() +
+                            static_cast<std::ptrdiff_t>(axis * plan.state_tokens),
+                        plan.state_tokens, out);
+            std::copy_n(tape.begin() +
+                            static_cast<std::ptrdiff_t>(axis * tape_tokens + branch.begin),
+                        branch.length, out + static_cast<std::ptrdiff_t>(plan.state_tokens));
+        }
+    }
+
     const std::uint32_t begin   = decision.long_cursor;
     const std::uint32_t nominal = std::min(plan.pass_columns, branch.length - begin);
     schedule::PrefillContext context =
         decision_prefill_context(sequence, plan.state_tokens + begin, branch_slot);
     mark_workspace_usage(workspace_plan.decision_pass);
-    const schedule::PrefillChunkResult result = schedule::prefill_text_chunk(
-        context, decision.long_row, nominal, std::nullopt, false);
+    const std::vector<runtime::decision::ImageRun> runs =
+        runtime::decision::chunk_image_runs(branch, begin, begin + nominal);
+    schedule::PrefillChunkResult result;
+    if (branch.images.empty()) {
+        result =
+            schedule::prefill_text_chunk(context, decision.long_row, nominal, std::nullopt, false);
+    } else {
+        const schedule::DecisionImages images{&decision.branch_store, decision.branch_rows, runs};
+        result = schedule::prefill_decision_chunk(context, decision.long_row,
+                                                  decision.long_positions, nominal, images);
+    }
     if (result.processed_tokens != nominal) {
         throw std::logic_error("decision long-branch chunk did not consume its planned width");
     }
@@ -685,9 +833,37 @@ std::uint32_t ProgramImplCore::decision_long_unit(SequenceState& sequence,
         decision.long_cursor = 0;
         decision.long_keys   = 0;
         decision.long_row.clear();
+        decision.long_positions.clear();
         ++decision.next_long;
     }
     return result.processed_tokens;
+}
+
+void ProgramImplCore::decision_image_unit(RequestControl::Decision& decision) {
+    const qwen3_8::VisionControl& control  = *decision.branch_vision;
+    const PreparedPromptData& store        = decision.prompt.branch_media.store;
+    const std::size_t index                = decision.next_image;
+    const qwen3_8::VisionItemControl& item = control.items[index];
+    const std::size_t patch_offset         = item.patch_begin * VisionConfig::patch_dim;
+    const std::size_t patch_count          = item.patch_count * VisionConfig::patch_dim;
+    if (patch_offset > store.patches.size() || patch_count > store.patches.size() - patch_offset) {
+        throw std::invalid_argument("decision question image patches exceed their payload");
+    }
+    Tensor output =
+        decision.branch_store.slice(1, static_cast<std::int32_t>(decision.branch_rows[index]),
+                                    static_cast<std::int32_t>(item.merged_count));
+    WorkspaceArena& workspace = encoder_work ? *encoder_work : work;
+    if (!encoder_work) { mark_workspace_usage(workspace_plan.vision_encode); }
+    const schedule::VisionContext encoder(device, leased_weights ? *leased_weights : *model.vision);
+    decision.branch_timers.emplace_back(device);
+    decision.branch_timers.back().start();
+    encoder.encode(
+        schedule::VisionItemView{
+            std::span<const float>(store.patches).subspan(patch_offset, patch_count), &item},
+        output, workspace);
+    decision.branch_timers.back().record_stop();
+    workspace.reset();
+    ++decision.next_image;
 }
 
 DecisionOutcome ProgramImplCore::take_decision_lane(std::uint32_t lane) {

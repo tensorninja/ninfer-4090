@@ -57,8 +57,9 @@ cache_boundaries(std::span<const std::uint32_t> markers, std::uint32_t state,
     return out;
 }
 
-template <class State>
-[[nodiscard]] std::vector<CacheBoundary> cache_boundaries(const DecisionPrompt<State>& prompt) {
+template <class State, class BranchMedia>
+[[nodiscard]] std::vector<CacheBoundary>
+cache_boundaries(const DecisionPrompt<State, BranchMedia>& prompt) {
     return cache_boundaries(prompt.cache_breakpoints, prompt.state_tokens(), prompt.cache_mode);
 }
 
@@ -67,8 +68,9 @@ template <class State>
 // state at its frontier only, so the frontier is the one depth it can serve. Implicit mode
 // continues any retained prefix, as a cached prefix match does; explicit mode only one at a
 // looked-up breakpoint, and none when the request has no breakpoints.
-template <class State>
-[[nodiscard]] bool l1_continues(const DecisionPrompt<State>& prompt, std::uint32_t frontier) {
+template <class State, class BranchMedia>
+[[nodiscard]] bool l1_continues(const DecisionPrompt<State, BranchMedia>& prompt,
+                                std::uint32_t frontier) {
     if (prompt.cache_mode == PromptCacheMode::Implicit) { return true; }
     const std::vector<CacheBoundary> boundaries = cache_boundaries(prompt);
     return std::ranges::any_of(boundaries,
@@ -77,10 +79,10 @@ template <class State>
 
 // The interior depths (past `reuse_base`, inside the state) a lane prefill captures for
 // publication, validated against the prompt's written boundaries. `depths` ascend.
-template <class State>
+template <class State, class BranchMedia>
 [[nodiscard]] std::vector<std::uint32_t>
-capture_frontiers(const DecisionPrompt<State>& prompt, std::span<const std::uint32_t> depths,
-                  std::uint32_t reuse_base) {
+capture_frontiers(const DecisionPrompt<State, BranchMedia>& prompt,
+                  std::span<const std::uint32_t> depths, std::uint32_t reuse_base) {
     const std::vector<CacheBoundary> boundaries = cache_boundaries(prompt);
     std::vector<std::uint32_t> out;
     for (const std::uint32_t depth : depths) {
