@@ -2,12 +2,14 @@
 #include "media/decode/decode.h"
 
 #include "targets/inkling2/impl/frontend/chat_template.h"
+#include "targets/inkling2/impl/frontend/python_json.h"
 #include "targets/inkling2/impl/frontend/tokenizer.h"
 
 #include <algorithm>
 #include <chrono>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -189,16 +191,16 @@ artifact::Sha256Digest decision_state_digest(const PreparedPrompt& state,
     return hash.finish();
 }
 
-void append_decision_image(const DecisionPart& part, const frontend_internal::Tokenizer& tokenizer,
-                           std::uint32_t& remaining, PreparedPrompt& state) {
+// Preprocesses one state image into `state` and returns its pad count.
+std::uint32_t prepare_decision_image(const DecisionPart& part, std::uint32_t& remaining,
+                                     PreparedPrompt& state) {
     const auto index = state.media.size();
     if (part.image.kind != MediaKind::Image || part.image.media_type.starts_with("video/")) {
         throw DecisionMediaError(index, DecisionMediaErrorKind::InvalidMedia,
                                  "decision state supports images, not video");
     }
-    std::uint32_t cells;
     try {
-        cells = prepare_image(part.image.bytes, remaining, &state);
+        return prepare_image(part.image.bytes, remaining, &state);
     } catch (const media::decode::Error& error) {
         throw DecisionMediaError(index, DecisionMediaErrorKind::BudgetExceeded, error.what());
     } catch (const std::invalid_argument& error) {
@@ -206,9 +208,119 @@ void append_decision_image(const DecisionPart& part, const frontend_internal::To
     } catch (const std::runtime_error& error) {
         throw DecisionMediaError(index, DecisionMediaErrorKind::InvalidMedia, error.what());
     }
-    state.token_ids.push_back(tokenizer.token_id("<|content_image|>"));
-    state.media.back().first_pad = static_cast<std::uint32_t>(state.token_ids.size());
-    state.token_ids.insert(state.token_ids.end(), cells, tokenizer.token_id("<|unused_200054|>"));
+}
+
+// A state of only user items: each run of adjacent text escaped as one literal string and each
+// image as `<|content_image|>` and its pads. A text breakpoint snaps back to the last token that
+// ends at or before its byte; an image breakpoint follows the image's last pad.
+void append_user_state(std::span<const DecisionPart* const> parts,
+                       const frontend_internal::Tokenizer& tokenizer, std::uint32_t& remaining,
+                       PreparedPrompt& state, std::vector<std::uint32_t>& breakpoints) {
+    std::vector<TokenId>& tokens = state.token_ids;
+    std::vector<std::string_view> run;
+    std::vector<bool> run_marks;
+    const auto flush_run = [&] {
+        const runtime::decision::EscapedTexts escaped =
+            runtime::decision::escape_decision_texts(run);
+        std::size_t token = tokens.size();
+        tokenizer.encode_into(escaped.text, frontend_internal::AddedTokens::Literal, tokens);
+        // Literal byte-level BPE spells the run exactly, so token byte lengths locate the cut.
+        std::size_t bytes = 0;
+        for (std::size_t i = 0; i < run.size(); ++i) {
+            if (!run_marks[i]) { continue; }
+            while (token < tokens.size() &&
+                   bytes + tokenizer.token_bytes(tokens[token]).size() <= escaped.ends[i]) {
+                bytes += tokenizer.token_bytes(tokens[token]).size();
+                ++token;
+            }
+            breakpoints.push_back(static_cast<std::uint32_t>(token));
+        }
+        run.clear();
+        run_marks.clear();
+    };
+    for (const DecisionPart* part : parts) {
+        if (part->kind == DecisionPartKind::Text) {
+            run.push_back(part->text);
+            run_marks.push_back(part->cache_breakpoint);
+            continue;
+        }
+        flush_run();
+        const std::uint32_t cells = prepare_decision_image(*part, remaining, state);
+        tokens.push_back(tokenizer.token_id("<|content_image|>"));
+        state.media.back().first_pad = static_cast<std::uint32_t>(tokens.size());
+        tokens.insert(tokens.end(), cells, tokenizer.token_id("<|unused_200054|>"));
+        if (part->cache_breakpoint) {
+            breakpoints.push_back(static_cast<std::uint32_t>(tokens.size()));
+        }
+    }
+    flush_run();
+}
+
+// The template messages of a state holding a non-user item. Calls join the assistant turn they
+// follow, or open one with no content; outputs are tool turns whose author the template resolves
+// from their call. A custom call's arguments are {"input": its input}.
+std::vector<frontend_internal::ChatMessage>
+transcript_messages(std::span<const DecisionItem> state) {
+    namespace fi = frontend_internal;
+    std::vector<fi::ChatMessage> messages;
+    messages.reserve(state.size());
+    bool calls_attach = false;
+    for (const DecisionItem& item : state) {
+        if (item.kind == DecisionItemKind::FunctionCall ||
+            item.kind == DecisionItemKind::CustomToolCall) {
+            if (!calls_attach) { messages.push_back({.role = "assistant"}); }
+            calls_attach = true;
+            std::string arguments;
+            if (item.kind == DecisionItemKind::FunctionCall) {
+                arguments = item.arguments;
+            } else {
+                arguments = "{\"input\":";
+                fi::pyjson::dump_string(item.arguments, arguments);
+                arguments += '}';
+            }
+            messages.back().tool_calls.push_back(
+                {.id = item.call_id, .name = item.name, .arguments_json = std::move(arguments)});
+            continue;
+        }
+        fi::ChatMessage& message = messages.emplace_back();
+        switch (item.kind) {
+        case DecisionItemKind::User:
+            message.role = "user";
+            break;
+        case DecisionItemKind::Developer:
+            message.role = "system";
+            break;
+        case DecisionItemKind::Assistant:
+            message.role = "assistant";
+            break;
+        default:
+            message.role         = "tool";
+            message.tool_call_id = item.call_id;
+            break;
+        }
+        // A list of parts renders as a single string content does; a part list keeps each
+        // part's breakpoint.
+        message.form = item.parts.empty() ? fi::ContentForm::Absent : fi::ContentForm::Parts;
+        for (const DecisionPart& part : item.parts) {
+            message.parts.push_back({.kind             = part.kind == DecisionPartKind::Image
+                                                             ? fi::ChatPartKind::Image
+                                                             : fi::ChatPartKind::Text,
+                                     .text             = part.text,
+                                     .cache_breakpoint = part.cache_breakpoint});
+        }
+        calls_attach = item.kind == DecisionItemKind::Assistant;
+    }
+    // Except for an assistant's lone empty text before its calls, which as a string renders
+    // nothing.
+    for (fi::ChatMessage& message : messages) {
+        if (!message.tool_calls.empty() && message.parts.size() == 1 &&
+            message.parts.front().kind == fi::ChatPartKind::Text &&
+            message.parts.front().text.empty()) {
+            message.form = fi::ContentForm::Absent;
+            message.parts.clear();
+        }
+    }
+    return messages;
 }
 
 } // namespace
@@ -244,11 +356,13 @@ std::uint32_t Frontend::count_tokens(PromptInput input) const {
 
 DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     const auto start = Clock::now();
-    const std::optional<std::vector<const DecisionPart*>> parts =
-        runtime::decision::user_state_parts(input.state);
-    if (!parts) { throw DecisionInputError("conversation and tool items are not supported yet"); }
-    const auto images = std::ranges::count_if(
-        *parts, [](const DecisionPart* part) { return part->kind == DecisionPartKind::Image; });
+    std::size_t images = 0;
+    for (const DecisionItem& item : input.state) {
+        images += static_cast<std::size_t>(
+            std::ranges::count_if(item.parts, [](const DecisionPart& part) {
+                return part.kind == DecisionPartKind::Image;
+            }));
+    }
     if (images && !impl_->features.vision) {
         throw RequestError(RequestErrorKind::Unavailable, "Vision is disabled for this Engine");
     }
@@ -261,23 +375,44 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     auto& state = prompt.state;
     state.token_ids.push_back(impl_->delimiters.state);
     std::uint32_t remaining = impl_->features.vision_max_tokens;
-    std::string text;
-    const auto flush_text = [&] {
-        tokenizer.encode_into(runtime::decision::escape_decision_text(text),
-                              frontend_internal::AddedTokens::Literal, state.token_ids);
-        text.clear();
-    };
-    for (const DecisionPart* part : *parts) {
-        if (part->kind == DecisionPartKind::Text) {
-            text += part->text;
-        } else {
-            flush_text();
-            append_decision_image(*part, tokenizer, remaining, state);
+    std::vector<std::uint32_t> breakpoints;
+    const std::optional<std::vector<const DecisionPart*>> user_parts =
+        runtime::decision::user_state_parts(input.state);
+    if (user_parts) {
+        append_user_state(*user_parts, tokenizer, remaining, state, breakpoints);
+    } else {
+        std::vector<std::uint32_t> pads;
+        pads.reserve(images);
+        for (const DecisionItem& item : input.state) {
+            for (const DecisionPart& part : item.parts) {
+                if (part.kind == DecisionPartKind::Image) {
+                    pads.push_back(prepare_decision_image(part, remaining, state));
+                }
+            }
+        }
+        const frontend_internal::RenderedChat rendered = impl_->chat.render(
+            transcript_messages(input.state), {.decision_transcript = true}, pads);
+        state.token_ids.insert(state.token_ids.end(), rendered.token_ids.begin(),
+                               rendered.token_ids.end());
+        for (std::size_t i = 0; i < rendered.images.size(); ++i) {
+            state.media[i].first_pad = static_cast<std::uint32_t>(rendered.images[i].first_pad + 1);
+        }
+        for (const frontend_internal::ChatBoundary& boundary : rendered.boundaries) {
+            if (boundary.kind == frontend_internal::ChatBoundaryKind::Breakpoint) {
+                breakpoints.push_back(static_cast<std::uint32_t>(boundary.token_offset + 1));
+            }
         }
     }
-    flush_text();
-    prompt.summary.discarded_state_tokens =
-        runtime::decision::admit_state(state.token_ids, input.overflow, images != 0);
+    // Only a user-only (TypeSafe) state may be truncated; a transcript keeps its framing whole.
+    prompt.summary.discarded_state_tokens = runtime::decision::admit_state(
+        state.token_ids, user_parts ? input.overflow : DecisionStateOverflow::Reject, images != 0);
+    for (const std::uint32_t depth : breakpoints) {
+        if (depth > state.token_ids.size()) { break; }
+        if (depth > 1 &&
+            (prompt.cache_breakpoints.empty() || depth > prompt.cache_breakpoints.back())) {
+            prompt.cache_breakpoints.push_back(depth);
+        }
+    }
     prompt.summary.images        = static_cast<std::uint32_t>(images);
     prompt.summary.vision_tokens = impl_->features.vision_max_tokens - remaining;
     runtime::decision::layout_decision_branches(

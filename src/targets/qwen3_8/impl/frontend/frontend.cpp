@@ -1056,10 +1056,11 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     options.max_prompt_tokens    = runtime::decision::kMaxStateTokens;
     fi::ProcessedDecisionState processed;
     try {
-        processed = fi::process_decision_state(*impl_->tokenizer, impl_->decision_delimiters->state,
-                                               input, options);
+        processed = fi::process_decision_state(*impl_->tokenizer, impl_->chat_template,
+                                               impl_->decision_delimiters->state, input, options);
     } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
     DecisionPrompt prompt;
+    prompt.cache_breakpoints              = std::move(processed.cache_breakpoints);
     prompt.summary.discarded_state_tokens = processed.discarded_state_tokens;
     prompt.summary.images          = static_cast<std::uint32_t>(processed.input.stats.media_items);
     prompt.summary.vision_tokens = static_cast<std::uint32_t>(processed.input.stats.vision_tokens);

@@ -1670,7 +1670,8 @@ int test_decision_budgets() {
                                    .generation_config_json = owned.generation_config_json});
     const auto check_budget = [&](fi::ProcessorOptions options) {
         return throws_decision_media(0, ninfer::DecisionMediaErrorKind::BudgetExceeded, [&] {
-            (void)fi::process_decision_state(tokenizer, 248060, image, options);
+            (void)fi::process_decision_state(tokenizer, reasoning_effort_template(), 248060, image,
+                                             options);
         });
     };
     fi::ProcessorOptions options;
@@ -1689,7 +1690,8 @@ int test_decision_budgets() {
     options.max_prompt_tokens = 6;
     bool prompt_budget        = false;
     try {
-        (void)fi::process_decision_state(tokenizer, 248060, image, options);
+        (void)fi::process_decision_state(tokenizer, reasoning_effort_template(), 248060, image,
+                                         options);
     } catch (const fi::ProcessorError& error) {
         prompt_budget = error.kind() == fi::ProcessorErrorKind::BudgetExceeded;
     }
@@ -1774,18 +1776,22 @@ int test_decision_media_errors() {
                                    .generation_config_json = owned.generation_config_json});
     fi::ProcessorOptions options;
     options.max_decoded_pixels = 1024;
-    failures +=
-        check(throws_decision_media(
-                  1, Kind::BudgetExceeded,
-                  [&] { (void)fi::process_decision_state(tokenizer, 248060, input, options); }),
-              "decoder pixel resource limits must retain the second image index");
+    failures += check(throws_decision_media(1, Kind::BudgetExceeded,
+                                            [&] {
+                                                (void)fi::process_decision_state(
+                                                    tokenizer, reasoning_effort_template(), 248060,
+                                                    input, options);
+                                            }),
+                      "decoder pixel resource limits must retain the second image index");
     options                 = {};
     options.max_media_bytes = first.image.bytes.size();
-    failures +=
-        check(throws_decision_media(
-                  1, Kind::BudgetExceeded,
-                  [&] { (void)fi::process_decision_state(tokenizer, 248060, input, options); }),
-              "decoder encoded-byte resource limits must retain the second image index");
+    failures += check(throws_decision_media(1, Kind::BudgetExceeded,
+                                            [&] {
+                                                (void)fi::process_decision_state(
+                                                    tokenizer, reasoning_effort_template(), 248060,
+                                                    input, options);
+                                            }),
+                      "decoder encoded-byte resource limits must retain the second image index");
     return failures;
 }
 

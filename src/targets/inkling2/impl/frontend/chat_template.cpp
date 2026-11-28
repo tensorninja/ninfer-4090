@@ -1,6 +1,7 @@
 #include "targets/inkling2/impl/frontend/chat_template.h"
 
 #include "artifact/sha256.h"
+#include "runtime/decision/decision.h"
 #include "targets/inkling2/impl/frontend/python_json.h"
 #include "targets/inkling2/impl/frontend/utf8.h"
 
@@ -89,10 +90,15 @@ struct Framing {
 // token, so a text run is encoded as one string exactly as HF would see it.
 class Builder {
 public:
-    Builder(const Tokenizer& tokenizer, std::span<const std::uint32_t> image_token_counts)
-        : tokenizer_(tokenizer), framing_(tokenizer), image_token_counts_(image_token_counts) {}
+    Builder(const Tokenizer& tokenizer, std::span<const std::uint32_t> image_token_counts,
+            bool decision)
+        : tokenizer_(tokenizer), framing_(tokenizer), image_token_counts_(image_token_counts),
+          decision_(decision) {}
 
     const Framing& framing() const noexcept { return framing_; }
+
+    // Whether this renders a decision transcript.
+    bool decision() const noexcept { return decision_; }
 
     void special(TokenId id) {
         flush();
@@ -103,6 +109,15 @@ public:
     void text(std::string_view value) {
         out_.text += value;
         pending_ += value;
+    }
+
+    // Message text, a name or tool-call JSON: escaped in a decision transcript.
+    void payload(std::string_view value) {
+        if (decision_) {
+            text(runtime::decision::escape_decision_text(value));
+        } else {
+            text(value);
+        }
     }
 
     void image() {
@@ -138,6 +153,7 @@ private:
     const Tokenizer& tokenizer_;
     Framing framing_;
     std::span<const std::uint32_t> image_token_counts_;
+    bool decision_ = false;
     RenderedChat out_;
     std::string pending_;
 };
@@ -197,11 +213,20 @@ TokenId role_token(const Framing& framing, std::string_view role) {
     template_error("Unknown message role: " + std::string(role));
 }
 
-// The arguments mapping the template iterates: falsy arguments render as {}.
-pyjson::Value tool_call_arguments(const ChatToolCall& call) {
+// The arguments mapping the template iterates: falsy arguments render as {}, and so does anything
+// but an object in a decision transcript.
+pyjson::Value tool_call_arguments(const ChatToolCall& call, bool decision) {
     if (call.arguments_json.empty()) { return pyjson::Value::object(); }
-    pyjson::Value arguments = pyjson::parse(call.arguments_json);
-    if (!arguments.truthy()) { return pyjson::Value::object(); }
+    pyjson::Value arguments;
+    try {
+        arguments = pyjson::parse(call.arguments_json);
+    } catch (const std::invalid_argument&) {
+        if (decision) { return pyjson::Value::object(); }
+        throw;
+    }
+    if (!arguments.truthy() || (decision && !arguments.is_object())) {
+        return pyjson::Value::object();
+    }
     if (arguments.is_string()) {
         template_error("tool call arguments must be a parsed object, not a JSON string; "
                        "canonicalize upstream");
@@ -211,7 +236,7 @@ pyjson::Value tool_call_arguments(const ChatToolCall& call) {
 }
 
 void emit_tool_call(Builder& builder, const ChatToolCall& call) {
-    const pyjson::Value arguments = tool_call_arguments(call);
+    const pyjson::Value arguments = tool_call_arguments(call, builder.decision());
     std::vector<const pyjson::Value::Member*> members;
     for (const pyjson::Value::Member& member : arguments.members()) { members.push_back(&member); }
     // dictsort(case_sensitive=true): Python str order, which is UTF-8 byte order.
@@ -230,20 +255,22 @@ void emit_tool_call(Builder& builder, const ChatToolCall& call) {
 
     const Framing& framing = builder.framing();
     builder.special(framing.message_model);
-    builder.text(call.name);
+    builder.payload(call.name);
     builder.special(framing.content_invoke_tool_json);
-    builder.text(json);
+    // Every `<|name|>` in this JSON lies inside one of its strings, so escaping the text escapes
+    // exactly the name, keys and values.
+    builder.payload(json);
     builder.special(framing.end_message);
 }
 
 // `rtok`: the role token followed by the author name, opening each of a message's blocks.
 void emit_header(Builder& builder, TokenId role, const std::string& author) {
     builder.special(role);
-    builder.text(author);
+    builder.payload(author);
 }
 
-void emit_message(Builder& builder, const std::vector<ChatMessage>& messages,
-                  const ChatMessage& message) {
+void emit_message(Builder& builder, const std::vector<ChatMessage>& messages, std::size_t index) {
+    const ChatMessage& message = messages[index];
     const Framing& framing = builder.framing();
     const TokenId role     = role_token(framing, message.role);
     const bool assistant   = message.role == "assistant";
@@ -270,7 +297,7 @@ void emit_message(Builder& builder, const std::vector<ChatMessage>& messages,
     if (assistant && has_reasoning) {
         emit_header(builder, role, author);
         builder.special(framing.content_thinking);
-        builder.text(message.reasoning_content);
+        builder.payload(message.reasoning_content);
         builder.special(framing.end_message);
     }
 
@@ -279,14 +306,20 @@ void emit_message(Builder& builder, const std::vector<ChatMessage>& messages,
          !(assistant && (!message.tool_calls.empty() || has_reasoning)))) {
         emit_header(builder, role, author);
         builder.special(framing.content_text);
-        builder.text(message.content);
+        builder.payload(message.content);
         builder.special(framing.end_message);
     } else if (message.form == ContentForm::Parts) {
+        const auto part_end = [&](const ChatPart& part) {
+            if (builder.decision() && part.cache_breakpoint) {
+                builder.boundary(ChatBoundaryKind::Breakpoint, index);
+            }
+        };
         for (const ChatPart& part : message.parts) {
             if (part.kind == ChatPartKind::Text) {
                 emit_header(builder, role, author);
                 builder.special(framing.content_text);
-                builder.text(part.text);
+                builder.payload(part.text);
+                part_end(part);
                 builder.special(framing.end_message);
                 continue;
             }
@@ -295,6 +328,7 @@ void emit_message(Builder& builder, const std::vector<ChatMessage>& messages,
             }
             emit_header(builder, role, author);
             builder.image();
+            part_end(part);
             builder.special(framing.end_message);
         }
     }
@@ -361,12 +395,12 @@ RenderedChat ChatTemplate::render(const std::vector<ChatMessage>& messages,
     if (image_token_counts.size() != image_count(messages)) {
         throw std::invalid_argument("image token counts do not match the prompt's image parts");
     }
-    Builder builder(*tokenizer_, image_token_counts);
-    if (!options.tool_jsons.empty()) {
+    Builder builder(*tokenizer_, image_token_counts, options.decision_transcript);
+    if (!options.tool_jsons.empty() && !options.decision_transcript) {
         emit_tool_declaration(builder, options.tool_jsons);
         builder.boundary(ChatBoundaryKind::ToolDeclaration, 0);
     }
-    bool effort_emitted = false;
+    bool effort_emitted = options.decision_transcript;
     for (std::size_t index = 0; index < messages.size(); ++index) {
         const ChatMessage& message = messages[index];
         (void)role_token(builder.framing(), message.role);
@@ -375,7 +409,7 @@ RenderedChat ChatTemplate::render(const std::vector<ChatMessage>& messages,
             builder.boundary(ChatBoundaryKind::ReasoningEffort, index);
             effort_emitted = true;
         }
-        emit_message(builder, messages, message);
+        emit_message(builder, messages, index);
         builder.boundary(ChatBoundaryKind::Message, index);
     }
     if (!effort_emitted) {

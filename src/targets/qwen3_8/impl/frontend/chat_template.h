@@ -67,11 +67,13 @@ struct ChatMessage {
 
     [[nodiscard]] bool has_media() const noexcept;
     // part_ends, when given, receives the byte offset in the returned string at which each part
-    // ends, in part order.
-    [[nodiscard]] std::string rendered_content(bool add_vision_id = false,
-                                               int* image_count   = nullptr,
-                                               int* video_count   = nullptr,
-                                               std::vector<std::size_t>* part_ends = nullptr) const;
+    // ends, in part order. `escape_text` passes every run of adjacent text parts through
+    // runtime::decision::escape_decision_text as one string.
+    [[nodiscard]] std::string rendered_content(bool add_vision_id                  = false,
+                                               int* image_count                    = nullptr,
+                                               int* video_count                    = nullptr,
+                                               std::vector<std::size_t>* part_ends = nullptr,
+                                               bool escape_text                    = false) const;
 };
 
 struct ChatRenderOptions {
@@ -83,6 +85,14 @@ struct ChatRenderOptions {
     bool add_vision_id                              = false;
     PromptCacheMode prompt_cache_mode               = PromptCacheMode::Implicit;
     std::vector<std::string> tool_jsons;
+    // A decision state: the messages framed as the template frames them, with every payload
+    // (content, tool names, argument keys and values) escaped by
+    // runtime::decision::escape_decision_text. A system message is framed wherever it appears,
+    // assistant content is never split into reasoning, and arguments that are not a JSON object
+    // render as none. Whatever the other options say, the transcript has no reasoning
+    // instructions, tools block, generation prompt or template-derived boundaries; its only
+    // boundaries are Explicit ones at the end of every part marked as a cache breakpoint.
+    bool decision_transcript = false;
 };
 
 struct PromptBoundaryByteHint {

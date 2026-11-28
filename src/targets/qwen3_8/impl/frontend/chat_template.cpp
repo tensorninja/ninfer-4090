@@ -1,5 +1,6 @@
 #include "targets/qwen3_8/impl/frontend/chat_template.h"
 
+#include "runtime/decision/decision.h"
 #include "targets/qwen3_8/impl/frontend/digest.h"
 
 #include <nlohmann/json.hpp>
@@ -64,7 +65,7 @@ bool ends_with(const std::string& text, std::string_view suffix) {
            text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-long last_real_user_query(const std::vector<ChatMessage>& messages) {
+std::optional<long> last_real_user_query(const std::vector<ChatMessage>& messages) {
     for (long i = static_cast<long>(messages.size()) - 1; i >= 0; --i) {
         const ChatMessage& message = messages[static_cast<std::size_t>(i)];
         if (message.role != "user") { continue; }
@@ -73,7 +74,7 @@ long last_real_user_query(const std::vector<ChatMessage>& messages) {
             return i;
         }
     }
-    throw std::invalid_argument("no user query found in chat messages");
+    return std::nullopt;
 }
 
 std::string lstrip_newlines(std::string text) {
@@ -173,24 +174,49 @@ std::string parameter_text(const OrderedJson& value) {
     return tojson_text(value);
 }
 
-std::string render_tool_call(const ToolCall& call, bool allow_empty_arguments) {
+// A decision transcript's arguments, or a discarded value when they are not JSON or nest deeper
+// than tojson_text should recurse: client text a decision must render, never reject.
+OrderedJson decision_arguments(const std::string& text) {
+    constexpr int kMaxDepth = 64;
+
+    struct TooDeep {};
+
+    try {
+        return OrderedJson::parse(
+            text,
+            [](int depth, nlohmann::detail::parse_event_t, OrderedJson&) {
+                if (depth > kMaxDepth) { throw TooDeep{}; }
+                return true;
+            },
+            false);
+    } catch (const TooDeep&) { return OrderedJson(nlohmann::detail::value_t::discarded); }
+}
+
+// `decision`: a decision transcript's call, whose payloads are escaped and whose arguments render
+// as none unless they are a JSON object.
+std::string render_tool_call(const ToolCall& call, bool allow_empty_arguments, bool decision) {
+    const auto payload = [decision](const std::string& text) {
+        return decision ? runtime::decision::escape_decision_text(text) : text;
+    };
     if (allow_empty_arguments && call.arguments_json.empty()) {
-        return "<tool_call>\n<function=" + call.name + ">\n</function>\n</tool_call>";
+        return "<tool_call>\n<function=" + payload(call.name) + ">\n</function>\n</tool_call>";
     }
-    OrderedJson args = OrderedJson::parse(call.arguments_json);
+    OrderedJson args = decision ? decision_arguments(call.arguments_json)
+                                : OrderedJson::parse(call.arguments_json);
     if (!args.is_object()) {
-        throw std::invalid_argument("tool call arguments must be a JSON object");
+        if (!decision) { throw std::invalid_argument("tool call arguments must be a JSON object"); }
+        args = OrderedJson::object();
     }
 
     std::string rendered;
     rendered += "<tool_call>\n<function=";
-    rendered += call.name;
+    rendered += payload(call.name);
     rendered += ">\n";
     for (auto it = args.begin(); it != args.end(); ++it) {
         rendered += "<parameter=";
-        rendered += it.key();
+        rendered += payload(it.key());
         rendered += ">\n";
-        rendered += parameter_text(it.value());
+        rendered += payload(parameter_text(it.value()));
         rendered += "\n</parameter>\n";
     }
     rendered += "</function>\n</tool_call>";
@@ -254,17 +280,36 @@ bool ChatMessage::has_media() const noexcept {
 }
 
 std::string ChatMessage::rendered_content(bool add_vision_id, int* image_count, int* video_count,
-                                          std::vector<std::size_t>* part_ends) const {
+                                          std::vector<std::size_t>* part_ends,
+                                          bool escape_text) const {
     int local_images = 0;
     int local_videos = 0;
     int& images      = image_count == nullptr ? local_images : *image_count;
     int& videos      = video_count == nullptr ? local_videos : *video_count;
     std::string out;
-    if (part_ends != nullptr) {
-        part_ends->clear();
-        part_ends->reserve(parts.size());
-    }
-    for (const ChatPart& part : parts) {
+    if (part_ends != nullptr) { part_ends->assign(parts.size(), 0); }
+    // Escaped text parts wait here so that one escape sees each run of adjacent text whole.
+    std::vector<std::string_view> run;
+    std::size_t run_begin = 0;
+    const auto flush_run  = [&] {
+        if (run.empty()) { return; }
+        runtime::decision::EscapedTexts escaped = runtime::decision::escape_decision_texts(run);
+        if (part_ends != nullptr) {
+            for (std::size_t i = 0; i < run.size(); ++i) {
+                (*part_ends)[run_begin + i] = out.size() + escaped.ends[i];
+            }
+        }
+        out += escaped.text;
+        run.clear();
+    };
+    for (std::size_t index = 0; index < parts.size(); ++index) {
+        const ChatPart& part = parts[index];
+        if (escape_text && part.kind == ChatPartKind::Text) {
+            if (run.empty()) { run_begin = index; }
+            run.push_back(part.text);
+            continue;
+        }
+        flush_run();
         switch (part.kind) {
         case ChatPartKind::Text:
             out += part.text;
@@ -280,8 +325,9 @@ std::string ChatMessage::rendered_content(bool add_vision_id, int* image_count, 
             out += "<|vision_start|><|video_pad|><|vision_end|>";
             break;
         }
-        if (part_ends != nullptr) { part_ends->push_back(out.size()); }
+        if (part_ends != nullptr) { (*part_ends)[index] = out.size(); }
     }
+    flush_run();
     return out;
 }
 
@@ -313,11 +359,15 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                                           ChatRenderOptions options) const {
     if (messages.empty()) { throw std::invalid_argument("chat messages must not be empty"); }
 
+    const bool decision        = options.decision_transcript;
     const bool effort_template = semantics_ == ChatTemplateSemantics::ReasoningEffort;
     const std::string_view reasoning_instructions =
-        resolve_reasoning_instructions(semantics_, options);
+        decision ? std::string_view() : resolve_reasoning_instructions(semantics_, options);
+    const bool has_tools         = !decision && !options.tool_jsons.empty();
+    const bool generation_prompt = !decision && options.add_generation_prompt;
 
-    const bool implicit_boundaries = options.prompt_cache_mode == PromptCacheMode::Implicit;
+    const bool implicit_boundaries =
+        !decision && options.prompt_cache_mode == PromptCacheMode::Implicit;
     std::vector<PromptBoundaryByteHint> boundaries;
     // Boundaries are produced in rendering order, so they arrive ascending. Two that land on the
     // same byte merge: the merged boundary publishes if either did, and a client breakpoint
@@ -345,21 +395,30 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     std::size_t num_sys = 0;
     std::string merged_system;
     bool system_breakpoint = false;
+    // Decision transcripts: the end of each marked leading system part in `merged_system`.
+    std::vector<std::size_t> system_marks;
+    std::vector<std::size_t> part_ends;
     while (num_sys < messages.size() && messages[num_sys].role == "system") {
-        if (messages[num_sys].has_media()) {
+        const ChatMessage& message = messages[num_sys];
+        if (message.has_media()) {
             throw std::invalid_argument("system message cannot contain images or videos");
         }
-        const std::string block = trim_ascii_whitespace(messages[num_sys].rendered_content());
+        const std::string raw =
+            message.rendered_content(false, nullptr, nullptr, &part_ends, decision);
+        const std::string block = trim_ascii_whitespace(raw);
         if (!merged_system.empty() && !block.empty()) { merged_system += "\n\n"; }
-        merged_system += block;
-        for (const ChatPart& part : messages[num_sys].parts) {
-            system_breakpoint = system_breakpoint || part.cache_breakpoint;
+        const std::size_t lead = leading_ascii_whitespace(raw);
+        for (std::size_t part = 0; part < message.parts.size(); ++part) {
+            if (!message.parts[part].cache_breakpoint) { continue; }
+            system_breakpoint = true;
+            system_marks.push_back(merged_system.size() +
+                                   std::clamp(part_ends[part], lead, lead + block.size()) - lead);
         }
+        merged_system += block;
         ++num_sys;
     }
 
     std::string rendered;
-    const bool has_tools = !options.tool_jsons.empty();
     if (has_tools) {
         rendered +=
             render_tools_system_block(options.tool_jsons, merged_system, reasoning_instructions);
@@ -369,6 +428,11 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             if (!reasoning_instructions.empty()) {
                 rendered += reasoning_instructions;
                 if (!merged_system.empty()) { rendered += "\n\n"; }
+            }
+            if (decision) {
+                for (const std::size_t mark : system_marks) {
+                    push_boundary(PromptBoundaryKind::Explicit, rendered.size() + mark, true);
+                }
             }
             rendered += merged_system;
             rendered += "<|im_end|>\n";
@@ -384,51 +448,60 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         }
         // A breakpoint on a system (developer) message lands on the system/tools boundary, which
         // is how explicit mode reaches that prefix.
-        if (system_breakpoint) {
+        if (system_breakpoint && !decision) {
             push_boundary(PromptBoundaryKind::Explicit, rendered.size(), true);
         }
     }
 
-    const long last_query_index = last_real_user_query(messages);
+    // The template rejects a conversation without a user query. A decision transcript renders it
+    // with the template's own starting value, the last message index.
+    const std::optional<long> last_query = last_real_user_query(messages);
+    if (!last_query && !decision) {
+        throw std::invalid_argument("no user query found in chat messages");
+    }
+    const long last_query_index = last_query.value_or(static_cast<long>(messages.size()) - 1);
     std::optional<std::size_t> stable_turn_byte_offset;
     std::optional<std::size_t> rolling_tool_byte_offset;
     std::optional<std::size_t> user_turn_byte_offset;
     bool has_completed_tool_history = false;
 
     int image_count = 0;
-    int video_count = 0;
-    std::vector<std::size_t> part_ends;
+    int video_count  = 0;
     bool opener_mark = false;
     for (std::size_t i = 0; i < messages.size(); ++i) {
         const ChatMessage& message = messages[i];
         if (i < num_sys) { continue; }
-        if (message.role == "system") {
+        if (message.role == "system" && !decision) {
             throw std::invalid_argument("system message must be at the beginning");
         }
         if (!is_allowed_role(message.role)) {
             throw std::invalid_argument("unsupported chat role: " + message.role);
         }
-        const std::string raw =
-            message.rendered_content(options.add_vision_id, &image_count, &video_count, &part_ends);
+        if (message.role == "system" && message.has_media()) {
+            throw std::invalid_argument("system message cannot contain images or videos");
+        }
+        const std::string raw     = message.rendered_content(options.add_vision_id, &image_count,
+                                                             &video_count, &part_ends, decision);
         const std::string content = trim_ascii_whitespace(raw);
         // A breakpoint on the message's last part sits after the message close; one on an
-        // earlier part sits at the end of that part's text. Trimming the content shifts every
-        // inner offset by the leading whitespace and clips it to what remains. On the final
-        // message the close is followed only by the assistant opener this request appends, which
-        // is what the next turn's history reproduces and where the lane keeps its turn checkpoint,
-        // so the boundary sits there and is published from the completed lane at no prefill cost.
+        // earlier part, or any part of a decision transcript, sits at the end of that part's
+        // text. Trimming the content shifts every inner offset by the leading whitespace and
+        // clips it to what remains. On the final message the close is followed only by the
+        // assistant opener this request appends, which is what the next turn's history
+        // reproduces and where the lane keeps its turn checkpoint, so the boundary sits there and
+        // is published from the completed lane at no prefill cost.
         const std::size_t lead = leading_ascii_whitespace(raw);
         std::vector<std::size_t> inner_marks;
         bool close_mark = false;
         for (std::size_t part = 0; part < message.parts.size(); ++part) {
             if (!message.parts[part].cache_breakpoint) { continue; }
-            if (part + 1 == message.parts.size()) {
+            if (part + 1 == message.parts.size() && !decision) {
                 close_mark = true;
                 continue;
             }
             inner_marks.push_back(std::clamp(part_ends[part], lead, lead + content.size()) - lead);
         }
-        if (close_mark && i + 1 == messages.size() && options.add_generation_prompt) {
+        if (close_mark && i + 1 == messages.size() && generation_prompt) {
             close_mark  = false;
             opener_mark = true;
         }
@@ -440,8 +513,15 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             }
         };
 
+        if (message.role == "system") {
+            rendered += "<|im_start|>system\n";
+            push_inner_marks(rendered.size(), 0);
+            rendered += content;
+            rendered += "<|im_end|>\n";
+            continue;
+        }
         if (message.role == "user") {
-            if (static_cast<long>(i) == last_query_index) {
+            if (static_cast<long>(i) == last_query_index && !decision) {
                 user_turn_byte_offset = rendered.size();
             }
             rendered += "<|im_start|>user\n";
@@ -472,7 +552,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         std::string body = content;
         if (!message.reasoning_content.empty()) {
             reasoning = message.reasoning_content;
-        } else if (!effort_template) {
+        } else if (!effort_template && !decision) {
             ThinkParts parts = derive_think_parts(content);
             reasoning        = std::move(parts.reasoning);
             body             = std::move(parts.content);
@@ -505,14 +585,15 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                 } else {
                     rendered += "\n";
                 }
-                rendered += render_tool_call(message.tool_calls[call_index], effort_template);
+                rendered += render_tool_call(message.tool_calls[call_index],
+                                             effort_template || decision, decision);
             }
         }
         rendered += "<|im_end|>\n";
         if (close_mark) { push_boundary(PromptBoundaryKind::Explicit, rendered.size(), true); }
     }
 
-    if (options.add_generation_prompt) {
+    if (generation_prompt) {
         rendered += "<|im_start|>assistant\n";
         rolling_tool_byte_offset = rendered.size();
         if (!stable_turn_byte_offset) { stable_turn_byte_offset = rolling_tool_byte_offset; }
@@ -526,11 +607,12 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             rendered += "<think>\n\n</think>\n\n";
         }
     }
-    const std::optional<std::size_t> turn_rewrite_byte_offset =
+    std::optional<std::size_t> turn_rewrite_byte_offset =
         options.prefix_checkpoint_policy == PrefixCheckpointPolicy::RollingTool &&
                 has_completed_tool_history && rolling_tool_byte_offset
             ? rolling_tool_byte_offset
             : stable_turn_byte_offset;
+    if (decision) { turn_rewrite_byte_offset.reset(); }
     if (turn_rewrite_byte_offset) {
         // The lane ends this request holding its turn checkpoint at the rewrite frontier, and a
         // restore deeper than that frontier would leave it nothing to rewind to. Under the

@@ -14,6 +14,35 @@ bool is_word_byte(char c) noexcept {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
 }
 
+// Appends the escape of `text` to `escaped` and, when `matches` is given, the [begin, end) byte
+// range in `text` of every rewritten `<|name|>`.
+void escape_into(std::string_view text, std::string& escaped,
+                 std::vector<std::pair<std::size_t, std::size_t>>* matches) {
+    escaped.reserve(escaped.size() + text.size());
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        // Python re.sub(r"<\|([A-Za-z0-9_]+)\|>") scans left to right for non-overlapping matches;
+        // the name class excludes '|', so a failed candidate never hides a later match.
+        if (text[pos] == '<' && pos + 1 < text.size() && text[pos + 1] == '|') {
+            std::size_t end = pos + 2;
+            while (end < text.size() && is_word_byte(text[end])) { ++end; }
+            if (end > pos + 2 && end + 1 < text.size() && text[end] == '|' &&
+                text[end + 1] == '>') {
+                escaped.push_back('<');
+                escaped.append(kBrokenBar);
+                escaped.append(text.substr(pos + 2, end - pos - 2));
+                escaped.append(kBrokenBar);
+                escaped.push_back('>');
+                if (matches != nullptr) { matches->emplace_back(pos, end + 2); }
+                pos = end + 2;
+                continue;
+            }
+        }
+        escaped.push_back(text[pos]);
+        ++pos;
+    }
+}
+
 void append_text(std::vector<TokenId>& tokens, const TextEncoder& encode, std::string_view text) {
     const std::vector<TokenId> ids = encode(escape_decision_text(text));
     tokens.insert(tokens.end(), ids.begin(), ids.end());
@@ -49,29 +78,28 @@ std::uint64_t decision_context_tokens(const DecisionLayout& layout) noexcept {
 
 std::string escape_decision_text(std::string_view text) {
     std::string escaped;
-    escaped.reserve(text.size());
-    std::size_t pos = 0;
-    while (pos < text.size()) {
-        // Python re.sub(r"<\|([A-Za-z0-9_]+)\|>") scans left to right for non-overlapping matches;
-        // the name class excludes '|', so a failed candidate never hides a later match.
-        if (text[pos] == '<' && pos + 1 < text.size() && text[pos + 1] == '|') {
-            std::size_t end = pos + 2;
-            while (end < text.size() && is_word_byte(text[end])) { ++end; }
-            if (end > pos + 2 && end + 1 < text.size() && text[end] == '|' &&
-                text[end + 1] == '>') {
-                escaped.push_back('<');
-                escaped.append(kBrokenBar);
-                escaped.append(text.substr(pos + 2, end - pos - 2));
-                escaped.append(kBrokenBar);
-                escaped.push_back('>');
-                pos = end + 2;
-                continue;
-            }
-        }
-        escaped.push_back(text[pos]);
-        ++pos;
-    }
+    escape_into(text, escaped, nullptr);
     return escaped;
+}
+
+EscapedTexts escape_decision_texts(std::span<const std::string_view> texts) {
+    std::string joined;
+    for (const std::string_view text : texts) { joined += text; }
+    std::vector<std::pair<std::size_t, std::size_t>> matches;
+    EscapedTexts result;
+    escape_into(joined, result.text, &matches);
+    // Each rewrite lengthens the text by two bytes (two '|' become U+00A6).
+    constexpr std::size_t kGrowth = 2 * kBrokenBar.size() - 2;
+    result.ends.reserve(texts.size());
+    std::size_t end   = 0;
+    std::size_t match = 0;
+    for (const std::string_view text : texts) {
+        end += text.size();
+        while (match < matches.size() && matches[match].second <= end) { ++match; }
+        const bool inside = match < matches.size() && matches[match].first < end;
+        result.ends.push_back((inside ? matches[match].first : end) + kGrowth * match);
+    }
+    return result;
 }
 
 Delimiters resolve_delimiters(const DelimiterNames& names, const TokenLookup& token_id) {

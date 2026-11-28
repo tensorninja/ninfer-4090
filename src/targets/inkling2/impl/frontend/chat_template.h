@@ -30,6 +30,8 @@ enum class ChatPartKind : std::uint8_t { Text, Image };
 struct ChatPart {
     ChatPartKind kind = ChatPartKind::Text;
     std::string text;
+    // Decision transcripts: a Breakpoint boundary follows this part's tokens.
+    bool cache_breakpoint = false;
 };
 
 struct ChatMessage {
@@ -57,6 +59,11 @@ struct ChatRenderOptions {
     std::vector<std::string> tool_jsons;
     // A value in [0, 0.99]; absent renders kDefaultReasoningEffort.
     std::optional<double> reasoning_effort;
+    // A decision state: the messages framed as the template frames them, with every payload
+    // (contents, names, tool-call JSON) escaped by runtime::decision::escape_decision_text and
+    // arguments that are not a JSON object rendered as none. Whatever the other options say, it
+    // has no tool declaration or reasoning-effort block.
+    bool decision_transcript = false;
 };
 
 // One image's tokens: `<|content_image|>` at `marker` followed by `pad_tokens` image pads, which
@@ -71,6 +78,7 @@ enum class ChatBoundaryKind : std::uint8_t {
     ToolDeclaration, // after the tool_declare system block
     ReasoningEffort, // after the "Thinking effort level" system block
     Message,         // after every block of messages[message]
+    Breakpoint,      // decision transcripts: after a part marked as a cache breakpoint
 };
 
 struct ChatBoundary {

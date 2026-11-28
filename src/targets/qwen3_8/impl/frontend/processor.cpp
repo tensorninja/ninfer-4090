@@ -4,6 +4,8 @@
 #include "runtime/decision/decision.h"
 #include "targets/qwen3_8/impl/frontend/digest.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -15,6 +17,7 @@
 #include <iterator>
 #include <limits>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -761,92 +764,187 @@ ProcessedInput Processor::process(const std::vector<ChatMessage>& messages,
     return output;
 }
 
-ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer, TokenId state_token,
-                                              const DecisionInput& input,
+namespace {
+
+// A state of only user items: each run of adjacent text escaped as one string, and each image as
+// the chat template's single-pad placeholder, with an Explicit hint after every marked part.
+RenderedChat render_user_state(std::span<const DecisionPart* const> parts) {
+    RenderedChat rendered;
+    std::vector<std::string_view> run;
+    std::vector<bool> run_marks;
+    const auto mark = [&](std::size_t byte_offset) {
+        rendered.boundaries.push_back(
+            {.kind = PromptBoundaryKind::Explicit, .byte_offset = byte_offset, .publish = true});
+    };
+    const auto flush_run = [&] {
+        const runtime::decision::EscapedTexts escaped =
+            runtime::decision::escape_decision_texts(run);
+        for (std::size_t i = 0; i < run.size(); ++i) {
+            if (run_marks[i]) { mark(rendered.text.size() + escaped.ends[i]); }
+        }
+        rendered.text += escaped.text;
+        run.clear();
+        run_marks.clear();
+    };
+    for (const DecisionPart* part : parts) {
+        if (part->kind == DecisionPartKind::Text) {
+            run.push_back(part->text);
+            run_marks.push_back(part->cache_breakpoint);
+            continue;
+        }
+        flush_run();
+        rendered.text += kVisionStart;
+        rendered.text += kImagePad;
+        rendered.text += kVisionEnd;
+        if (part->cache_breakpoint) { mark(rendered.text.size()); }
+    }
+    flush_run();
+    return rendered;
+}
+
+// The template messages of a state holding a non-user item. Calls join the assistant turn they
+// follow, or open one with no content; outputs are tool turns. A custom call's arguments are
+// {"input": its input}.
+std::vector<ChatMessage> transcript_messages(std::span<const DecisionItem> state) {
+    std::vector<ChatMessage> messages;
+    messages.reserve(state.size());
+    bool calls_attach = false;
+    for (const DecisionItem& item : state) {
+        if (item.kind == DecisionItemKind::FunctionCall ||
+            item.kind == DecisionItemKind::CustomToolCall) {
+            if (!calls_attach) { messages.push_back({.role = "assistant"}); }
+            calls_attach = true;
+            std::string arguments =
+                item.kind == DecisionItemKind::FunctionCall
+                    ? item.arguments
+                    : nlohmann::ordered_json::object({{"input", item.arguments}})
+                          .dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
+            messages.back().tool_calls.push_back(
+                {.id = item.call_id, .name = item.name, .arguments_json = std::move(arguments)});
+            continue;
+        }
+        ChatMessage& message = messages.emplace_back();
+        switch (item.kind) {
+        case DecisionItemKind::User:
+            message.role = "user";
+            break;
+        case DecisionItemKind::Developer:
+            message.role = "system";
+            break;
+        case DecisionItemKind::Assistant:
+            message.role = "assistant";
+            break;
+        default:
+            message.role         = "tool";
+            message.tool_call_id = item.call_id;
+            break;
+        }
+        message.parts.reserve(item.parts.size());
+        for (const DecisionPart& part : item.parts) {
+            ChatPart& target        = message.parts.emplace_back(part.kind == DecisionPartKind::Text
+                                                                     ? ChatPart::text_part(part.text)
+                                                                     : ChatPart::image({}));
+            target.cache_breakpoint = part.cache_breakpoint;
+        }
+        calls_attach = item.kind == DecisionItemKind::Assistant;
+    }
+    return messages;
+}
+
+Prepared prepare_decision_image(const DecisionPart& part, std::size_t image_index,
+                                const ProcessorOptions& options,
+                                const media::decode::Policy& policy, PreprocessStats& stats) {
+    if (part.image.kind != MediaKind::Image || part.image.media_type.starts_with("video/")) {
+        throw DecisionMediaError(image_index, DecisionMediaErrorKind::InvalidMedia,
+                                 "decision state supports images, not video");
+    }
+    switch (part.detail) {
+    case ImageDetail::Auto:
+    case ImageDetail::Low:
+    case ImageDetail::High:
+    case ImageDetail::Original:
+        break;
+    default:
+        throw DecisionMediaError(image_index, DecisionMediaErrorKind::InvalidMedia,
+                                 "unsupported decision image detail");
+    }
+    media::decode::Image decoded;
+    try {
+        decoded = media::decode::decode_image(part.image.bytes, policy);
+    } catch (const media::decode::Error& error) {
+        if (error.kind() == media::decode::ErrorKind::BudgetExceeded) {
+            throw DecisionMediaError(image_index, DecisionMediaErrorKind::BudgetExceeded,
+                                     error.what());
+        }
+        throw;
+    } catch (const std::invalid_argument& error) {
+        throw DecisionMediaError(image_index, DecisionMediaErrorKind::InvalidMedia, error.what());
+    } catch (const std::runtime_error& error) {
+        throw DecisionMediaError(image_index, DecisionMediaErrorKind::InvalidMedia, error.what());
+    }
+    try {
+        return prepare_image(std::move(decoded), part.detail, options, stats);
+    } catch (const ProcessorError& error) {
+        if (error.kind() == ProcessorErrorKind::BudgetExceeded) {
+            throw DecisionMediaError(image_index, DecisionMediaErrorKind::BudgetExceeded,
+                                     error.what());
+        }
+        throw;
+    } catch (const std::invalid_argument& error) {
+        throw DecisionMediaError(image_index, DecisionMediaErrorKind::InvalidMedia, error.what());
+    }
+}
+
+} // namespace
+
+ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer,
+                                              const CompiledChatTemplate& chat_template,
+                                              TokenId state_token, const DecisionInput& input,
                                               const ProcessorOptions& options) {
     ProcessedDecisionState result;
     ProcessedInput& output = result.input;
-    const std::optional<std::vector<const DecisionPart*>> parts =
-        runtime::decision::user_state_parts(input.state);
-    if (!parts) { throw DecisionInputError("conversation and tool items are not supported yet"); }
+    std::vector<const DecisionPart*> images;
+    for (const DecisionItem& item : input.state) {
+        for (const DecisionPart& part : item.parts) {
+            if (part.kind == DecisionPartKind::Image) { images.push_back(&part); }
+        }
+    }
     PreprocessStats stats;
-    for (const DecisionPart* part : *parts) {
-        if (part->kind == DecisionPartKind::Image) { ++stats.media_items; }
-    }
+    stats.media_items = images.size();
     enforce_budget(stats, options);
-    if (stats.media_items != 0) { validate_special_token(tokenizer, kImagePad, kImageToken); }
-    output.input_ids.push_back(state_token);
-    output.vision_items.reserve(stats.media_items);
-    const auto flush_text = [&](std::string& text) {
-        const std::vector<int> ids =
-            tokenizer.encode(runtime::decision::escape_decision_text(text));
-        output.input_ids.insert(output.input_ids.end(), ids.begin(), ids.end());
-        text.clear();
-    };
+    if (!images.empty()) { validate_special_token(tokenizer, kImagePad, kImageToken); }
+
+    const std::optional<std::vector<const DecisionPart*>> user_parts =
+        runtime::decision::user_state_parts(input.state);
+    RenderedChat rendered =
+        user_parts
+            ? render_user_state(*user_parts)
+            : chat_template.render(transcript_messages(input.state),
+                                   {.add_generation_prompt = false, .decision_transcript = true});
+
     const media::decode::Policy policy = decode_policy(options);
-    std::string text;
-    for (const DecisionPart* state_part : *parts) {
-        const DecisionPart& part = *state_part;
-        if (part.kind == DecisionPartKind::Text) {
-            text += part.text;
-            continue;
-        }
-        flush_text(text);
-        const std::size_t image_index = output.vision_items.size();
-        if (part.image.kind != MediaKind::Image || part.image.media_type.starts_with("video/")) {
-            throw DecisionMediaError(image_index, DecisionMediaErrorKind::InvalidMedia,
-                                     "decision state supports images, not video");
-        }
-        switch (part.detail) {
-        case ImageDetail::Auto:
-        case ImageDetail::Low:
-        case ImageDetail::High:
-        case ImageDetail::Original:
-            break;
-        default:
-            throw DecisionMediaError(image_index, DecisionMediaErrorKind::InvalidMedia,
-                                     "unsupported decision image detail");
-        }
-        media::decode::Image decoded;
-        try {
-            decoded = media::decode::decode_image(part.image.bytes, policy);
-        } catch (const media::decode::Error& error) {
-            if (error.kind() == media::decode::ErrorKind::BudgetExceeded) {
-                throw DecisionMediaError(image_index, DecisionMediaErrorKind::BudgetExceeded,
-                                         error.what());
-            }
-            throw;
-        } catch (const std::invalid_argument& error) {
-            throw DecisionMediaError(image_index, DecisionMediaErrorKind::InvalidMedia,
-                                     error.what());
-        } catch (const std::runtime_error& error) {
-            throw DecisionMediaError(image_index, DecisionMediaErrorKind::InvalidMedia,
-                                     error.what());
-        }
-        Prepared media;
-        try {
-            media = prepare_image(std::move(decoded), part.detail, options, stats);
-        } catch (const ProcessorError& error) {
-            if (error.kind() == ProcessorErrorKind::BudgetExceeded) {
-                throw DecisionMediaError(image_index, DecisionMediaErrorKind::BudgetExceeded,
-                                         error.what());
-            }
-            throw;
-        } catch (const std::invalid_argument& error) {
-            throw DecisionMediaError(image_index, DecisionMediaErrorKind::InvalidMedia,
-                                     error.what());
-        }
-        output.input_ids.push_back(tokenizer.token_id(kVisionStart));
-        output.input_ids.insert(output.input_ids.end(),
-                                static_cast<std::size_t>(media.item.grid.h / kMerge) *
-                                    (media.item.grid.w / kMerge),
-                                kImageToken);
-        output.input_ids.push_back(tokenizer.token_id(kVisionEnd));
-        append_media(output, std::move(media), part.image.bytes);
+    output.vision_items.reserve(images.size());
+    for (std::size_t index = 0; index < images.size(); ++index) {
+        const DecisionPart& part = *images[index];
+        append_media(output, prepare_decision_image(part, index, options, policy, stats),
+                     part.image.bytes);
     }
-    flush_text(text);
-    result.discarded_state_tokens =
-        runtime::decision::admit_state(output.input_ids, input.overflow, stats.media_items != 0);
+    rendered            = expand_placeholders(std::move(rendered), output.vision_items);
+    EncodedChat encoded = encode_rendered_chat(tokenizer, rendered);
+    output.input_ids.reserve(encoded.input_ids.size() + 1);
+    output.input_ids.push_back(state_token);
+    output.input_ids.insert(output.input_ids.end(), encoded.input_ids.begin(),
+                            encoded.input_ids.end());
+    // Only a user-only (TypeSafe) state may be truncated; a transcript keeps its framing whole.
+    result.discarded_state_tokens = runtime::decision::admit_state(
+        output.input_ids, user_parts ? input.overflow : DecisionStateOverflow::Reject,
+        !images.empty());
+    // Encoded boundaries are ascending and past the first token, so past the delimiter here.
+    for (const PromptBoundary& boundary : encoded.boundaries) {
+        const std::uint32_t depth = boundary.depth + 1;
+        if (depth > output.input_ids.size()) { break; }
+        result.cache_breakpoints.push_back(depth);
+    }
     finish_processed(output, stats, options);
     return result;
 }

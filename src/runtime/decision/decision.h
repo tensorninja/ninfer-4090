@@ -55,6 +55,11 @@ struct DecisionLayout {
 template <class State>
 struct DecisionPrompt : DecisionLayout {
     State state;
+    // State depths (delimiter included) at the client's explicit cache breakpoints: ascending,
+    // distinct, past the delimiter and within the state. A text part's breakpoint snaps back to
+    // the last token boundary at or before the part's end; an image part's follows the image's
+    // last token.
+    std::vector<std::uint32_t> cache_breakpoints;
     double prepare_seconds = 0.0;
 };
 
@@ -79,6 +84,15 @@ struct DecisionOutcome {
 // rewritten to `<¦name¦>` (U+00A6) before tokenization, so caller text can never produce the
 // delimiters or any other `<|...|>` control token.
 [[nodiscard]] std::string escape_decision_text(std::string_view text);
+
+// escape_decision_text of the concatenation of `texts`, and the byte offset in it at which each
+// text ends. An end inside a `<|name|>` that spans two texts maps to the start of its escape.
+struct EscapedTexts {
+    std::string text;
+    std::vector<std::size_t> ends;
+};
+
+[[nodiscard]] EscapedTexts escape_decision_texts(std::span<const std::string_view> texts);
 
 // The family tokenizer seen by the layout: token ids of one already-escaped text, and the id of
 // one named added token (throwing std::out_of_range when it is absent).

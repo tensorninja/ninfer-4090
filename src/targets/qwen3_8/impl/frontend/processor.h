@@ -124,10 +124,15 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
 struct ProcessedDecisionState {
     ProcessedInput input;
     std::size_t discarded_state_tokens = 0;
+    // See runtime::decision::DecisionPrompt::cache_breakpoints.
+    std::vector<std::uint32_t> cache_breakpoints;
 };
 
-ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer, TokenId state_token,
-                                              const DecisionInput& input,
+// The state row [state_token, state...]. A state of only user items is their escaped text and
+// images; any other item renders the whole state as the chat template's decision transcript.
+ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer,
+                                              const CompiledChatTemplate& chat_template,
+                                              TokenId state_token, const DecisionInput& input,
                                               const ProcessorOptions& options);
 
 class Processor {
