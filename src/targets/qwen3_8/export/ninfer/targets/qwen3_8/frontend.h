@@ -121,6 +121,9 @@ public:
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
     // System One decision layout (see decision.h). Throws DecisionInputError for budget errors.
     [[nodiscard]] DecisionPrompt prepare_decision(const DecisionInput& input) const;
+    // Embedding layout (runtime/embedding/embedding.h) as a decision prompt whose branches are the
+    // items. Throws DecisionInputError for budget errors.
+    [[nodiscard]] DecisionPrompt prepare_embedding(const EmbeddingInput& input) const;
     // Tokens of plain text with added-token parsing and no template.
     [[nodiscard]] std::uint32_t count_text_tokens(std::string_view text) const;
     [[nodiscard]] OutputSession make_output_session(const PreparedPrompt& prompt,

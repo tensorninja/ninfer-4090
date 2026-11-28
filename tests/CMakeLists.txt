@@ -344,6 +344,10 @@ ninfer_add_test(ninfer_systemone_product_test
   SOURCES test_systemone_product.cpp
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_product_systemone)
+ninfer_add_test(ninfer_runtime_embedding_test
+  SOURCES test_runtime_embedding.cpp
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_runtime_embedding)
 ninfer_add_test(ninfer_openai_decisions_product_test
   SOURCES test_openai_decisions_product.cpp
   LIBRARIES ninfer_product_openai_decisions ninfer_product_systemone ninfer_runtime_decision)

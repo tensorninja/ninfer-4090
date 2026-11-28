@@ -1,8 +1,10 @@
 #include <ninfer/targets/qwen3_8/frontend.h>
 
+#include <ninfer/targets/qwen3_8/embedding.h>
 #include <ninfer/targets/qwen3_8/frontend_resources.h>
 #include <ninfer/targets/qwen3_8/prepared_prompt.h>
 
+#include "runtime/embedding/embedding.h"
 #include "targets/qwen3_8/impl/frontend/chat_template.h"
 #include "targets/qwen3_8/impl/frontend/processor.h"
 #include "targets/qwen3_8/impl/frontend/test_access.h"
@@ -706,6 +708,16 @@ public:
         } catch (const std::out_of_range&) {
             if (registered_checkpoint) { throw; }
         }
+        try {
+            embedding_framing = runtime::embedding::Framing{
+                .system_open  = tokenizer->encode(kEmbeddingSystemOpen),
+                .system_close = tokenizer->encode(kEmbeddingSystemClose),
+                .user_open    = tokenizer->encode(kEmbeddingUserOpen),
+                .item_close   = tokenizer->encode(kEmbeddingItemClose),
+                .pooling      = tokenizer->token_id(kEmbeddingPoolingToken)};
+        } catch (const std::out_of_range&) {
+            if (registered_checkpoint) { throw; }
+        }
     }
 
     fi::CompiledChatTemplate chat_template;
@@ -713,6 +725,7 @@ public:
     fi::ProcessorOptions processor;
     StopPolicy defaults;
     std::optional<runtime::decision::Delimiters> decision_delimiters;
+    std::optional<runtime::embedding::Framing> embedding_framing;
     bool vision_enabled                             = true;
     PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool;
 };
@@ -1082,6 +1095,46 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
         prompt.branch_media.store = convert_processed(std::move(store));
     }
     prompt.prepare_seconds = std::chrono::duration<double>(Clock::now() - start).count();
+    prompt.state.prepare.seconds = prompt.prepare_seconds;
+    return prompt;
+}
+
+DecisionPrompt Frontend::prepare_embedding(const EmbeddingInput& input) const {
+    const auto start = Clock::now();
+    if (!impl_->embedding_framing.has_value()) {
+        throw std::logic_error("this tokenizer has no embedding framing tokens");
+    }
+    const std::size_t images = runtime::embedding::count_images(input);
+    if (images != 0 && !impl_->vision_enabled) {
+        throw std::invalid_argument("Vision is disabled for this Engine");
+    }
+    if (images > runtime::embedding::kMaxImages) {
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                           "an embedding request holds at most 128 images");
+    }
+    const fi::Tokenizer& tokenizer              = *impl_->tokenizer;
+    const runtime::decision::TextEncoder encode = [&](std::string_view text) {
+        return tokenizer.encode(text);
+    };
+    const runtime::embedding::Framing& framing = *impl_->embedding_framing;
+    DecisionPrompt prompt;
+    prompt.state.token_ids = runtime::embedding::layout_state(encode, framing, input.instruction);
+    assign_text_positions(prompt.state);
+    fi::ProcessorOptions options = impl_->processor;
+    options.max_media_items      = runtime::embedding::kMaxImages;
+    fi::ProcessedInput text_state;
+    fi::DecisionBranchImages item_images(tokenizer, options, text_state);
+    runtime::embedding::layout_items(
+        encode,
+        [&](const ContentPart& part, std::size_t index) { return item_images.add(part, index); },
+        framing, input, prompt.state.token_ids.size(), prompt);
+    if (runtime::decision::has_branch_images(prompt)) {
+        fi::ProcessedInput store      = std::move(item_images).finish();
+        prompt.branch_media.positions = fi::decision_branch_positions(
+            prompt, store, static_cast<std::int32_t>(prompt.state.token_ids.size()));
+        prompt.branch_media.store = convert_processed(std::move(store));
+    }
+    prompt.prepare_seconds       = std::chrono::duration<double>(Clock::now() - start).count();
     prompt.state.prepare.seconds = prompt.prepare_seconds;
     return prompt;
 }

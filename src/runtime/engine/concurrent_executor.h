@@ -7,6 +7,7 @@
 #include "runtime/cache/continuation_cache.h"
 #include "runtime/contract/types.h"
 #include "runtime/decision/prompt_cache.h"
+#include "runtime/embedding/embedding.h"
 #include "runtime/engine/admission_policy.h"
 #include "runtime/engine/continuation_candidate_selection.h"
 #include "runtime/engine/l1_retention_policy.h"
@@ -122,7 +123,10 @@ public:
     // Compile-time capabilities. A package without one declares no Program method for it, and
     // every path that would call one is discarded.
     static constexpr bool kDecisions = Package::supports_decisions;
-    static constexpr bool kLora      = Package::supports_lora;
+    // An embedding runs on the decision route with the embedding readout.
+    static constexpr bool kEmbeddings = Package::supports_embeddings;
+    static constexpr bool kLora       = Package::supports_lora;
+    static_assert(!kEmbeddings || (kDecisions && kLora));
 
     // `adapters` is the LoRA pool in index order; telemetry names a lane's or a bank slot's adapter
     // through it.
@@ -236,17 +240,19 @@ public:
         friend class ConcurrentExecutor;
     };
 
-    // A decision's handle. Destroying it unconsumed cancels the decision.
-    class DecisionSubmission {
+    // The handle of a request on the decision route: a decision (DecisionResult) or an embedding
+    // (EmbeddingResult). Destroying it unconsumed cancels the request.
+    template <class Result>
+    class RouteSubmission {
     public:
-        DecisionSubmission() noexcept = default;
+        RouteSubmission() noexcept = default;
 
-        ~DecisionSubmission() { reset(); }
+        ~RouteSubmission() { reset(); }
 
-        DecisionSubmission(DecisionSubmission&& other) noexcept
+        RouteSubmission(RouteSubmission&& other) noexcept
             : owner_(std::exchange(other.owner_, nullptr)), request_(std::move(other.request_)) {}
 
-        DecisionSubmission& operator=(DecisionSubmission&& other) noexcept {
+        RouteSubmission& operator=(RouteSubmission&& other) noexcept {
             if (this != &other) {
                 reset();
                 owner_   = std::exchange(other.owner_, nullptr);
@@ -255,19 +261,20 @@ public:
             return *this;
         }
 
-        DecisionSubmission(const DecisionSubmission&)            = delete;
-        DecisionSubmission& operator=(const DecisionSubmission&) = delete;
+        RouteSubmission(const RouteSubmission&)            = delete;
+        RouteSubmission& operator=(const RouteSubmission&) = delete;
 
-        DecisionResult wait(const CancellationView& cancellation) {
+        Result wait(const CancellationView& cancellation) {
             if (owner_ == nullptr || request_ == nullptr) {
-                throw std::logic_error("decision submission is empty");
+                throw std::logic_error("decision-route submission is empty");
             }
             ConcurrentExecutor* owner = std::exchange(owner_, nullptr);
-            return owner->wait_for_decision(std::exchange(request_, nullptr), cancellation);
+            return owner->template wait_for_route<Result>(std::exchange(request_, nullptr),
+                                                          cancellation);
         }
 
     private:
-        DecisionSubmission(ConcurrentExecutor& owner, std::shared_ptr<Request> request) noexcept
+        RouteSubmission(ConcurrentExecutor& owner, std::shared_ptr<Request> request) noexcept
             : owner_(&owner), request_(std::move(request)) {}
 
         void reset() noexcept {
@@ -282,6 +289,9 @@ public:
 
         friend class ConcurrentExecutor;
     };
+
+    using DecisionSubmission  = RouteSubmission<DecisionResult>;
+    using EmbeddingSubmission = RouteSubmission<EmbeddingResult>;
 
     // A System One decision joins the same bounded FIFO as a generation and is admitted under the
     // same lane, KV and adapter-slot rules. `adapter_name` is echoed in the result.
@@ -358,6 +368,35 @@ public:
         }
         enqueue_pending(request);
         return DecisionSubmission(*this, std::move(request));
+    }
+
+    // An embedding joins the same FIFO as a decision with the embedding readout. It never consults
+    // or writes the continuation cache, and its lane retains nothing.
+    EmbeddingSubmission submit_embedding(DecisionPrompt prompt, ResolvedDecisionOptions options,
+                                         EmbeddingSummary summary, std::string adapter_name,
+                                         Clock::time_point pending_deadline = {},
+                                         HostInputLease host_input          = {})
+        requires kEmbeddings
+    {
+        const Clock::time_point submitted = Clock::now();
+        pending_deadline                  = resolve_pending_deadline(submitted, pending_deadline);
+        const std::uint64_t request_id    = claim_outstanding();
+        std::shared_ptr<Request> request;
+        try {
+            DecisionWork work{.summary   = prompt.summary,
+                              .prompt    = std::move(prompt),
+                              .options   = options,
+                              .adapter   = std::move(adapter_name),
+                              .embedding = EmbeddingWork{.summary = summary}};
+            request = std::make_shared<Request>(
+                request_id, std::move(work), pending_deadline, submitted, std::move(host_input),
+                CachedContinuation{}, std::vector<StableBoundary>{});
+        } catch (...) {
+            release_reserved_capacity();
+            throw;
+        }
+        enqueue_pending(request);
+        return EmbeddingSubmission(*this, std::move(request));
     }
 
     Submission submit(PreparedPrompt prompt, PromptSummary prompt_summary, double prepare_seconds,
@@ -1567,7 +1606,9 @@ private:
                 state.processing    = true;
                 state.prompt_tokens = request->prompt_summary.prompt_tokens;
                 if (request->begin) { state.cached_tokens = request->begin->reused_prompt_tokens; }
-                state.work    = request->decision ? SlotWork::Decision : SlotWork::Generation;
+                state.work    = !request->decision             ? SlotWork::Generation
+                                : request->decision->embedding ? SlotWork::Embedding
+                                                               : SlotWork::Decision;
                 state.adapter = adapter_name(request->options.execution.adapter);
             } else if (instance_.program->has_retained_lane(lane)) {
                 state.retained       = true;
@@ -1687,8 +1728,8 @@ private:
         }
     }
 
-    DecisionResult wait_for_decision(std::shared_ptr<Request> request,
-                                     const CancellationView& cancellation) {
+    template <class Result>
+    Result wait_for_route(std::shared_ptr<Request> request, const CancellationView& cancellation) {
         struct ConsumerGuard {
             ConcurrentExecutor* owner;
             std::shared_ptr<Request> request;
@@ -1720,14 +1761,32 @@ private:
             if (!done) { continue; }
 
             if (caller_error != nullptr) { std::rethrow_exception(caller_error); }
-            std::lock_guard lock(request->mutex);
+            std::unique_lock lock(request->mutex);
             if (request->error != nullptr) { std::rethrow_exception(request->error); }
-            return std::move(request->decision->result);
+            if constexpr (std::is_same_v<Result, EmbeddingResult>) {
+                EmbeddingResult result = std::move(request->decision->embedding->result);
+                lock.unlock();
+                // The executor hands back the head rows; normalizing here keeps it off the
+                // execution thread.
+                for (std::vector<float>& vector : result.embeddings) {
+                    vector = embedding::normalize(vector, result.dimensions);
+                }
+                return result;
+            } else {
+                return std::move(request->decision->result);
+            }
         }
     }
 
-    // What a System One decision carries through the queue instead of a prompt, an output session
-    // and a budget. `prompt` moves into the Program at admission; `summary` stays for the result.
+    // An embedding's accounting and result, which replace the decision's.
+    struct EmbeddingWork {
+        EmbeddingSummary summary;
+        EmbeddingResult result;
+    };
+
+    // What a request on the decision route carries through the queue instead of a prompt, an
+    // output session and a budget. `prompt` moves into the Program at admission; `summary` stays
+    // for the result.
     struct DecisionWork {
         DecisionSummary summary;
         DecisionPrompt prompt;
@@ -1738,6 +1797,8 @@ private:
         std::string state_alias;
         bool publish_state = false;
         DecisionResult result;
+        // Set for an embedding.
+        std::optional<EmbeddingWork> embedding;
     };
 
     struct Request {
@@ -2273,7 +2334,9 @@ private:
         if (request->decision) {
             complete_error(request, std::make_exception_ptr(RequestError(
                                         RequestErrorKind::Cancelled,
-                                        "decision was cancelled before it completed")));
+                                        request->decision->embedding
+                                            ? "embedding was cancelled before it completed"
+                                            : "decision was cancelled before it completed")));
             return;
         }
         (void)request->output.preview_terminal(FinishReason::Cancelled);
@@ -2769,7 +2832,9 @@ private:
         if (step.host_input_consumed || step.complete) { request->host_input.reset(); }
         const std::uint32_t lane = *request->lane;
         cumulative_stats_.computed_prefill_tokens += step.processed_prompt_tokens;
-        cumulative_stats_.decision_prefill_tokens += step.processed_prompt_tokens;
+        (request->decision->embedding ? cumulative_stats_.embedding_prefill_tokens
+                                      : cumulative_stats_.decision_prefill_tokens) +=
+            step.processed_prompt_tokens;
         request->prefill_processed.fetch_add(step.processed_prompt_tokens,
                                              std::memory_order_relaxed);
         request->prefill_reused.store(step.summary.reused_prompt_tokens,
@@ -2792,33 +2857,53 @@ private:
         DecisionOutcome outcome                   = instance_.program->take_decision_lane(lane);
         const Clock::time_point completed         = Clock::now();
         DecisionWork& work                        = *request->decision;
-        DecisionResult& result                    = work.result;
-        result.probabilities                      = std::move(outcome.probabilities);
-        result.summary                            = work.summary;
-        result.reused_state_tokens                = outcome.reused_state_tokens;
+        const Clock::time_point admitted          = request->admitted.value_or(request->submitted);
+        const DecisionTimings timings{
+            .prepare_seconds = request->prepare_seconds,
+            .queue_seconds   = std::chrono::duration<double>(admitted - request->submitted).count(),
+            .restore_seconds =
+                static_cast<double>(request->continuation.restore_microseconds) / 1e6,
+            .state_seconds     = outcome.state_seconds,
+            .vision_seconds    = outcome.vision_seconds,
+            .branch_seconds    = outcome.branch_seconds,
+            .execution_seconds = std::chrono::duration<double>(completed - admitted).count(),
+            .total_seconds     = request->prepare_seconds +
+                             std::chrono::duration<double>(completed - request->submitted).count(),
+        };
+        if (work.embedding) {
+            // wait_for_route normalizes the head rows on the consumer's thread.
+            EmbeddingResult& result = work.embedding->result;
+            result.embeddings       = std::move(outcome.embeddings);
+            result.dimensions       = work.options.embedding_dimensions;
+            result.summary          = work.embedding->summary;
+            result.item_passes      = outcome.branch_passes;
+            result.long_item_chunks = outcome.long_branch_chunks;
+            result.timings          = timings;
+            result.adapter          = work.adapter;
+            result.slot             = static_cast<std::int32_t>(lane);
+            lane_sessions_[lane].reset();
+            retained_digest_cache_[lane].clear();
+            retained_checkpoints_cache_[lane].clear();
+            remove_completed_slot(lane);
+            publish_runtime_stats();
+            complete_decision(request);
+            return;
+        }
+        DecisionResult& result     = work.result;
+        result.probabilities       = std::move(outcome.probabilities);
+        result.summary             = work.summary;
+        result.reused_state_tokens = outcome.reused_state_tokens;
         // Admission classified a resident state as L1 unless a restore had already named the tier
         // it imported the state from.
         result.state_source = outcome.reused_state_tokens == 0 ? ContinuationSource::None
                               : request->continuation.source != ContinuationSource::None
                                   ? request->continuation.source
                                   : ContinuationSource::L1;
-        result.branch_passes     = outcome.branch_passes;
+        result.branch_passes      = outcome.branch_passes;
         result.long_branch_chunks = outcome.long_branch_chunks;
-        result.adapter           = work.adapter;
-        result.slot              = static_cast<std::int32_t>(lane);
-        const Clock::time_point admitted = request->admitted.value_or(request->submitted);
-        result.timings                   = DecisionTimings{
-                              .prepare_seconds = request->prepare_seconds,
-                              .queue_seconds   = std::chrono::duration<double>(admitted - request->submitted).count(),
-                              .restore_seconds =
-                static_cast<double>(request->continuation.restore_microseconds) / 1e6,
-                              .state_seconds     = outcome.state_seconds,
-                              .vision_seconds    = outcome.vision_seconds,
-                              .branch_seconds    = outcome.branch_seconds,
-                              .execution_seconds = std::chrono::duration<double>(completed - admitted).count(),
-                              .total_seconds     = request->prepare_seconds +
-                             std::chrono::duration<double>(completed - request->submitted).count(),
-        };
+        result.adapter            = work.adapter;
+        result.slot               = static_cast<std::int32_t>(lane);
+        result.timings            = timings;
         lane_sessions_[lane].reset();
         if (instance_.program->has_retained_lane(lane)) {
             retained_last_used_[lane]     = completed;

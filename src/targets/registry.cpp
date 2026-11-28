@@ -186,6 +186,9 @@ ConstructedTarget construct_registered(const EngineOptions& requested, DeviceCon
     summary.decisions_supported  = Target::supports_decisions;
     summary.decision_images_supported =
         Target::supports_decisions && (options.vision_mode != ninfer::VisionMode::Off);
+    summary.embeddings_supported = Target::supports_embeddings;
+    summary.embedding_images_supported =
+        Target::supports_embeddings && (options.vision_mode != ninfer::VisionMode::Off);
     summary.vision_mode          = options.vision_mode;
     summary.vision_mode_reason   = std::string(vision.reason);
     summary.decision_limits      = Target::decision_limits;

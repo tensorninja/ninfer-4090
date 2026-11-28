@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/types.h"
+#include "runtime/embedding/embedding.h"
 #include "runtime/engine/concurrent_executor.h"
 #include "targets/registry.h"
 
@@ -188,6 +189,68 @@ std::span<const DecisionBranch> PreparedDecision::branches() const noexcept {
     });
 }
 
+// A prepared embedding is a decision-route prompt whose branches are the items.
+class PreparedEmbedding::Impl {
+public:
+    template <class FamilyDecision>
+    Impl(FamilyDecision prepared, EmbeddingSummary embedding_summary)
+        : summary(embedding_summary),
+          value(std::in_place_type<FamilyDecision>, std::move(prepared)) {}
+
+    template <class R, class F>
+    R read(R empty, F&& f) const {
+        return std::visit(
+            [&](const auto& prepared) -> R {
+                if constexpr (std::is_same_v<std::remove_cvref_t<decltype(prepared)>,
+                                             std::monostate>) {
+                    return empty;
+                } else {
+                    return f(prepared);
+                }
+            },
+            value);
+    }
+
+    EmbeddingSummary summary;
+    targets::DecisionPromptValue value;
+};
+
+PreparedEmbedding::PreparedEmbedding() noexcept                               = default;
+PreparedEmbedding::~PreparedEmbedding()                                       = default;
+PreparedEmbedding::PreparedEmbedding(PreparedEmbedding&&) noexcept            = default;
+PreparedEmbedding& PreparedEmbedding::operator=(PreparedEmbedding&&) noexcept = default;
+
+PreparedEmbedding::PreparedEmbedding(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+const EmbeddingSummary& PreparedEmbedding::summary() const noexcept {
+    static const EmbeddingSummary empty;
+    return impl_ != nullptr ? impl_->summary : empty;
+}
+
+PreparedEmbedding::operator bool() const noexcept { return impl_ != nullptr; }
+
+std::span<const TokenId> PreparedEmbedding::state_token_ids() const noexcept {
+    if (impl_ == nullptr) { return {}; }
+    return impl_->read(std::span<const TokenId>(), [](const auto& prepared) {
+        return std::span<const TokenId>(prepared.state.token_ids);
+    });
+}
+
+std::span<const TokenId> PreparedEmbedding::item_token_ids() const noexcept {
+    if (impl_ == nullptr) { return {}; }
+    return impl_->read(std::span<const TokenId>(), [](const auto& prepared) {
+        return std::span<const TokenId>(prepared.branch_tokens);
+    });
+}
+
+std::span<const DecisionBranch> PreparedEmbedding::items() const noexcept {
+    if (impl_ == nullptr) { return {}; }
+    return impl_->read(std::span<const DecisionBranch>(), [](const auto& prepared) {
+        return std::span<const DecisionBranch>(prepared.branches);
+    });
+}
+
 class GenerationHandle::Impl {
 public:
     class Concept {
@@ -250,12 +313,25 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
     return impl->wait(sink, cancellation);
 }
 
-class DecisionHandle::Impl {
+namespace engine_detail {
+
+// The waiting half of a decision-route handle: the executor's submission, which keeps the Engine
+// alive until it is consumed.
+template <class Result>
+class RouteWaiter {
 public:
+    template <class Submission>
+    RouteWaiter(std::shared_ptr<void> keep_alive, Submission submission)
+        : state_(
+              std::make_unique<Model<Submission>>(std::move(keep_alive), std::move(submission))) {}
+
+    Result wait(const CancellationView& cancellation) { return state_->wait(cancellation); }
+
+private:
     class Concept {
     public:
-        virtual ~Concept()                                                 = default;
-        virtual DecisionResult wait(const CancellationView& cancellation) = 0;
+        virtual ~Concept()                                        = default;
+        virtual Result wait(const CancellationView& cancellation) = 0;
     };
 
     template <class Submission>
@@ -264,7 +340,7 @@ public:
         Model(std::shared_ptr<void> keep_alive, Submission submission)
             : keep_alive_(std::move(keep_alive)), submission_(std::move(submission)) {}
 
-        DecisionResult wait(const CancellationView& cancellation) override {
+        Result wait(const CancellationView& cancellation) override {
             return submission_.wait(cancellation);
         }
 
@@ -273,15 +349,19 @@ public:
         Submission submission_;
     };
 
-    template <class Submission>
-    Impl(std::shared_ptr<void> keep_alive, Submission submission)
-        : state_(std::make_unique<Model<Submission>>(std::move(keep_alive),
-                                                     std::move(submission))) {}
-
-    DecisionResult wait(const CancellationView& cancellation) { return state_->wait(cancellation); }
-
-private:
     std::unique_ptr<Concept> state_;
+};
+
+} // namespace engine_detail
+
+class DecisionHandle::Impl : public engine_detail::RouteWaiter<DecisionResult> {
+public:
+    using RouteWaiter::RouteWaiter;
+};
+
+class EmbeddingHandle::Impl : public engine_detail::RouteWaiter<EmbeddingResult> {
+public:
+    using RouteWaiter::RouteWaiter;
 };
 
 DecisionHandle::DecisionHandle() noexcept                            = default;
@@ -295,6 +375,21 @@ DecisionHandle::operator bool() const noexcept { return impl_ != nullptr; }
 
 DecisionResult DecisionHandle::wait(const CancellationView& cancellation) {
     if (impl_ == nullptr) { throw std::logic_error("DecisionHandle is empty"); }
+    std::unique_ptr<Impl> impl = std::move(impl_);
+    return impl->wait(cancellation);
+}
+
+EmbeddingHandle::EmbeddingHandle() noexcept                             = default;
+EmbeddingHandle::~EmbeddingHandle()                                     = default;
+EmbeddingHandle::EmbeddingHandle(EmbeddingHandle&&) noexcept            = default;
+EmbeddingHandle& EmbeddingHandle::operator=(EmbeddingHandle&&) noexcept = default;
+
+EmbeddingHandle::EmbeddingHandle(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+
+EmbeddingHandle::operator bool() const noexcept { return impl_ != nullptr; }
+
+EmbeddingResult EmbeddingHandle::wait(const CancellationView& cancellation) {
+    if (impl_ == nullptr) { throw std::logic_error("EmbeddingHandle is empty"); }
     std::unique_ptr<Impl> impl = std::move(impl_);
     return impl->wait(cancellation);
 }
@@ -685,6 +780,96 @@ DecisionHandle Engine::submit_decision(PreparedDecision decision, DecisionOption
 DecisionResult Engine::decide(PreparedDecision decision, DecisionOptions options,
                               const CancellationView& cancellation) {
     return submit_decision(std::move(decision), std::move(options)).wait(cancellation);
+}
+
+PreparedEmbedding Engine::prepare_embedding(EmbeddingInput input) const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (!impl_->load.embeddings_supported) {
+        throw RequestError(RequestErrorKind::Unavailable,
+                           "target '" + impl_->load.target + "' does not serve embeddings");
+    }
+    if (!impl_->load.embedding_images_supported && runtime::embedding::count_images(input) != 0) {
+        throw RequestError(RequestErrorKind::Unavailable,
+                           "image embeddings are unavailable for this Engine");
+    }
+    return visit_target<PreparedEmbedding>(impl_->active, [&](auto& target) -> PreparedEmbedding {
+        using Package = typename std::remove_cvref_t<decltype(target)>::Package;
+        if constexpr (!Package::supports_embeddings) {
+            throw std::logic_error("embedding target does not declare embeddings");
+        } else {
+            typename Package::FamilyTypes::DecisionPrompt prepared =
+                target.loaded->frontend.prepare_embedding(input);
+            const std::uint32_t capacity = target.capacity;
+            const std::uint64_t context  = decision_context_tokens(prepared);
+            if (context > capacity) {
+                throw DecisionInputError(
+                    "embedding needs " + std::to_string(context) + " tokens of context (a " +
+                    std::to_string(prepared.state_tokens()) + "-token state and its longest " +
+                    "item); this server's lanes hold " + std::to_string(capacity));
+            }
+            const EmbeddingSummary summary = runtime::embedding::summarize(prepared);
+            return PreparedEmbedding(
+                std::make_unique<PreparedEmbedding::Impl>(std::move(prepared), summary));
+        }
+    });
+}
+
+EmbeddingHandle Engine::submit_embedding(PreparedEmbedding embedding, EmbeddingOptions options,
+                                         std::chrono::steady_clock::time_point pending_deadline,
+                                         HostInputLease host_input) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (embedding.impl_ == nullptr) { throw std::invalid_argument("PreparedEmbedding is empty"); }
+    if (!impl_->load.embeddings_supported) {
+        throw RequestError(RequestErrorKind::Unavailable,
+                           "target '" + impl_->load.target + "' does not serve embeddings");
+    }
+    const EmbeddingSummary summary = embedding.impl_->summary;
+    if (summary.images != 0 && !impl_->load.embedding_images_supported) {
+        throw RequestError(RequestErrorKind::Unavailable,
+                           "image embeddings are unavailable for this Engine");
+    }
+    const std::int32_t adapter =
+        resolve_adapter(impl_->load.lora_adapters, LoraAdapterKind::Embedding, options.adapter);
+    const LoraAdapterInfo& info = impl_->load.lora_adapters[static_cast<std::size_t>(adapter)];
+    const std::uint32_t dimensions =
+        runtime::embedding::resolve_dimensions(info, options.dimensions);
+    if (summary.longest_item > info.max_item_tokens) {
+        throw DecisionInputError("item too long: " + std::to_string(summary.longest_item) +
+                                 " tokens (adapter '" + info.name + "' accepts at most " +
+                                 std::to_string(info.max_item_tokens) + ")");
+    }
+    const runtime::ResolvedDecisionOptions resolved{
+        .adapter              = adapter,
+        .allow_prefix_reuse   = false,
+        .readout              = runtime::BranchReadout::Embedding,
+        .embedding_dimensions = dimensions,
+    };
+    return std::visit(
+        [&](auto& executor) -> EmbeddingHandle {
+            using Executor = std::remove_cvref_t<decltype(executor)>;
+            if constexpr (std::is_same_v<Executor, std::monostate>) {
+                throw std::logic_error("concurrent Engine executor is unavailable");
+            } else {
+                using TargetExecutor = std::remove_cvref_t<decltype(*executor)>;
+                if constexpr (!TargetExecutor::kEmbeddings) {
+                    throw std::logic_error("embedding target does not declare embeddings");
+                } else {
+                    auto submission = executor->submit_embedding(
+                        std::get<typename TargetExecutor::DecisionPrompt>(
+                            std::move(embedding.impl_->value)),
+                        resolved, summary, std::move(options.adapter), pending_deadline,
+                        std::move(host_input));
+                    return EmbeddingHandle(
+                        std::make_unique<EmbeddingHandle::Impl>(impl_, std::move(submission)));
+                }
+            }
+        },
+        impl_->executor);
+}
+
+EmbeddingResult Engine::embed(PreparedEmbedding embedding, EmbeddingOptions options,
+                              const CancellationView& cancellation) {
+    return submit_embedding(std::move(embedding), std::move(options)).wait(cancellation);
 }
 
 const EngineOptions& Engine::options() const {

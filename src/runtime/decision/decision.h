@@ -74,6 +74,9 @@ struct DecisionPrompt : DecisionLayout {
 struct DecisionOutcome {
     // Per question in request order, the option probabilities in option order.
     std::vector<std::vector<float>> probabilities;
+    // Embedding readout instead: per branch in request order, the leading
+    // ResolvedDecisionOptions::embedding_dimensions rows of the head output, before normalization.
+    std::vector<std::vector<float>> embeddings;
     // State tokens restored from the lane instead of computed.
     std::uint32_t reused_state_tokens = 0;
     std::uint32_t branch_passes       = 0;

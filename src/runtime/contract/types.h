@@ -31,11 +31,23 @@ struct ResolvedExecutionOptions {
     bool allow_prefix_reuse = true;
 };
 
-// A System One decision's execution options. `adapter` is the pool index of a decision adapter;
-// Engine has already rejected every other selection.
+// What a request on the decision route reads out at its branches: System One option
+// probabilities through a decision adapter's pointer head, or one vector per branch through an
+// embedding adapter's embedding head.
+enum class BranchReadout : std::uint8_t {
+    Decision,
+    Embedding,
+};
+
+// The execution options of a request on the decision route. `adapter` is the pool index of an
+// adapter of the readout's kind; Engine has already rejected every other selection. An embedding
+// never reuses or retains state.
 struct ResolvedDecisionOptions {
     std::int32_t adapter    = -1;
     bool allow_prefix_reuse = true;
+    BranchReadout readout   = BranchReadout::Decision;
+    // Embedding readout: the leading head rows each branch hands back, in [1, embedding_dim].
+    std::uint32_t embedding_dimensions = 0;
 };
 
 struct ResolvedRequestOptions {

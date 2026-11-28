@@ -108,6 +108,57 @@ private:
     friend class Engine;
 };
 
+// An escaped, tokenized and laid-out embedding request, ready to submit.
+class PreparedEmbedding {
+public:
+    PreparedEmbedding() noexcept;
+    ~PreparedEmbedding();
+
+    PreparedEmbedding(PreparedEmbedding&&) noexcept;
+    PreparedEmbedding& operator=(PreparedEmbedding&&) noexcept;
+
+    PreparedEmbedding(const PreparedEmbedding&)            = delete;
+    PreparedEmbedding& operator=(const PreparedEmbedding&) = delete;
+
+    [[nodiscard]] const EmbeddingSummary& summary() const noexcept;
+    [[nodiscard]] explicit operator bool() const noexcept;
+
+    [[nodiscard]] std::span<const TokenId> state_token_ids() const noexcept;
+    [[nodiscard]] std::span<const TokenId> item_token_ids() const noexcept;
+    // Each item's branch in item_token_ids(); option_readouts are empty.
+    [[nodiscard]] std::span<const DecisionBranch> items() const noexcept;
+
+private:
+    class Impl;
+    explicit PreparedEmbedding(std::unique_ptr<Impl> impl) noexcept;
+    std::unique_ptr<Impl> impl_;
+
+    friend class Engine;
+};
+
+class EmbeddingHandle {
+public:
+    EmbeddingHandle() noexcept;
+    ~EmbeddingHandle();
+
+    EmbeddingHandle(EmbeddingHandle&&) noexcept;
+    EmbeddingHandle& operator=(EmbeddingHandle&&) noexcept;
+
+    EmbeddingHandle(const EmbeddingHandle&)            = delete;
+    EmbeddingHandle& operator=(const EmbeddingHandle&) = delete;
+
+    [[nodiscard]] explicit operator bool() const noexcept;
+
+    EmbeddingResult wait(const CancellationView& cancellation = {});
+
+private:
+    class Impl;
+    explicit EmbeddingHandle(std::unique_ptr<Impl> impl) noexcept;
+    std::unique_ptr<Impl> impl_;
+
+    friend class Engine;
+};
+
 class Engine {
 public:
     explicit Engine(EngineOptions options);
@@ -151,6 +202,19 @@ public:
                     std::chrono::steady_clock::time_point pending_deadline = {},
                     HostInputLease host_input                              = {});
     DecisionResult decide(PreparedDecision decision, DecisionOptions options,
+                          const CancellationView& cancellation = {});
+
+    // Embeddings, on the decision route. prepare_embedding escapes, tokenizes and lays out the
+    // input and throws DecisionInputError when it does not fit its budgets; submit_embedding joins
+    // the same bounded FIFO. Both throw RequestError(Unavailable) on a target without embedding
+    // support; submit_embedding throws RequestError(UnknownAdapter) unless the options name an
+    // embedding adapter, and std::invalid_argument for dimensions the adapter does not serve.
+    [[nodiscard]] PreparedEmbedding prepare_embedding(EmbeddingInput input) const;
+    [[nodiscard]] EmbeddingHandle
+    submit_embedding(PreparedEmbedding embedding, EmbeddingOptions options,
+                     std::chrono::steady_clock::time_point pending_deadline = {},
+                     HostInputLease host_input                              = {});
+    EmbeddingResult embed(PreparedEmbedding embedding, EmbeddingOptions options,
                           const CancellationView& cancellation = {});
 
     // Tokens of plain text encoded with added-token parsing and no template.

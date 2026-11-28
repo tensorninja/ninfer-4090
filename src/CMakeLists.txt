@@ -422,6 +422,14 @@ add_library(ninfer_runtime_decision STATIC runtime/decision/decision.cpp runtime
 ninfer_internal_includes(ninfer_runtime_decision)
 target_link_libraries(ninfer_runtime_decision PUBLIC ninfer_runtime_branch_pack)
 
+add_library(ninfer_runtime_embedding STATIC runtime/embedding/embedding.cpp)
+ninfer_internal_includes(ninfer_runtime_embedding)
+target_link_libraries(ninfer_runtime_embedding PUBLIC ninfer_runtime_decision)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  # The FP64 normalization is exact against its Python reference only without contracted FMAs.
+  target_compile_options(ninfer_runtime_embedding PRIVATE -ffp-contract=off)
+endif()
+
 # One cold closed registry plus the opaque public product Engine. Family and exact-target
 # directories contribute their sources directly to this single compile owner below.
 add_library(ninfer_engine STATIC
@@ -455,6 +463,7 @@ endif()
 target_link_libraries(ninfer_engine
   PRIVATE
     ninfer_runtime_decision
+    ninfer_runtime_embedding
     ninfer_artifact
     ninfer_continuation_cache
     ninfer_core

@@ -860,7 +860,8 @@ struct DecisionBranch {
     std::vector<DecisionBranchImage> images;
 };
 
-// A decision that does not fit its token budgets. `what()` is the client-visible detail.
+// A decision or embedding that does not fit its token budgets. `what()` is the client-visible
+// detail.
 class DecisionInputError : public std::invalid_argument {
 public:
     using std::invalid_argument::invalid_argument;
@@ -951,7 +952,8 @@ struct EmbeddingItem {
 };
 
 struct EmbeddingInput {
-    // The system-turn instruction. Empty selects the adapter's default_instruction.
+    // The system-turn instruction, laid out verbatim; an empty one omits the system turn. Serving
+    // substitutes the adapter's default_instruction when the request names none.
     std::string instruction;
     // 1 to kMaximumEmbeddingItems items, each with at least one part. Images are indexed (as in
     // DecisionMediaError) in item order.

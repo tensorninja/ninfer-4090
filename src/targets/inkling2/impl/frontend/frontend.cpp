@@ -1,4 +1,8 @@
 #include <ninfer/targets/inkling2/frontend.h>
+
+#include <ninfer/targets/inkling2/embedding.h>
+
+#include "runtime/embedding/embedding.h"
 #include "media/decode/decode.h"
 
 #include "targets/inkling2/impl/frontend/chat_template.h"
@@ -32,6 +36,20 @@ runtime::decision::Delimiters decision_delimiters(const frontend_internal::Token
         });
 }
 
+runtime::embedding::Framing embedding_framing(const frontend_internal::Tokenizer& tokenizer) {
+    const auto ids = [&](std::span<const std::string_view> names) {
+        std::vector<TokenId> out;
+        out.reserve(names.size());
+        for (const std::string_view name : names) { out.push_back(tokenizer.token_id(name)); }
+        return out;
+    };
+    return runtime::embedding::Framing{.system_open  = ids(kEmbeddingSystemOpen),
+                                       .system_close = ids(kEmbeddingSystemClose),
+                                       .user_open    = ids(kEmbeddingUserOpen),
+                                       .item_close   = ids(kEmbeddingItemClose),
+                                       .pooling      = tokenizer.token_id(kEmbeddingPoolingToken)};
+}
+
 } // namespace
 
 class Frontend::Impl {
@@ -41,12 +59,14 @@ public:
          StartupFeatures features_in)
         : tokenizer(std::move(tokenizer_in)),
           chat(frontend_internal::ChatTemplate::resolve(resources.chat_template_jinja, tokenizer)),
-          features(features_in), delimiters(decision_delimiters(*tokenizer)) {}
+          features(features_in), delimiters(decision_delimiters(*tokenizer)),
+          framing(embedding_framing(*tokenizer)) {}
 
     std::shared_ptr<const frontend_internal::Tokenizer> tokenizer;
     frontend_internal::ChatTemplate chat;
     StartupFeatures features;
     runtime::decision::Delimiters delimiters;
+    runtime::embedding::Framing framing;
 };
 
 namespace {
@@ -504,6 +524,34 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     state.preprocessing_digest = decision_profile_digest(impl_->delimiters);
     prompt.prepare_seconds     = std::chrono::duration<double>(Clock::now() - start).count();
     state.prepare_seconds_     = prompt.prepare_seconds;
+    return prompt;
+}
+
+DecisionPrompt Frontend::prepare_embedding(const EmbeddingInput& input) const {
+    const auto start         = Clock::now();
+    const std::size_t images = runtime::embedding::count_images(input);
+    if (images != 0 && !impl_->features.vision) {
+        throw RequestError(RequestErrorKind::Unavailable, "Vision is disabled for this Engine");
+    }
+    if (images > runtime::embedding::kMaxImages) {
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                           "an embedding request holds at most 128 images");
+    }
+    const auto& tokenizer                       = *impl_->tokenizer;
+    const runtime::decision::TextEncoder encode = [&](std::string_view run) {
+        return tokenizer.encode(run, frontend_internal::AddedTokens::Literal);
+    };
+    DecisionPrompt prompt;
+    auto& state     = prompt.state;
+    state.token_ids = runtime::embedding::layout_state(encode, impl_->framing, input.instruction);
+    DecisionBranchImages item_images(tokenizer, impl_->features.vision_max_tokens, state,
+                                     prompt.branch_media);
+    runtime::embedding::layout_items(
+        encode,
+        [&](const ContentPart& part, std::size_t index) { return item_images.add(part, index); },
+        impl_->framing, input, state.token_ids.size(), prompt);
+    prompt.prepare_seconds = std::chrono::duration<double>(Clock::now() - start).count();
+    state.prepare_seconds_ = prompt.prepare_seconds;
     return prompt;
 }
 

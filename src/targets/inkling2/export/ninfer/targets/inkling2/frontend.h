@@ -66,6 +66,9 @@ class Frontend {
 public:
     [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
     [[nodiscard]] DecisionPrompt prepare_decision(const DecisionInput& input) const;
+    // Embedding layout (runtime/embedding/embedding.h) as a decision prompt whose branches are the
+    // items. Throws DecisionInputError for budget errors.
+    [[nodiscard]] DecisionPrompt prepare_embedding(const EmbeddingInput& input) const;
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input) const;
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;

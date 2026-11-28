@@ -9,7 +9,7 @@ add_library(ninfer_inkling2_frontend STATIC
   impl/frontend/tokenizer.cpp
   impl/frontend/utf8.cpp)
 ninfer_internal_includes(ninfer_inkling2_frontend)
-target_link_libraries(ninfer_inkling2_frontend PUBLIC ninfer_text ninfer_sha256 ninfer_runtime_decision PRIVATE ninfer_media_decode)
+target_link_libraries(ninfer_inkling2_frontend PUBLIC ninfer_text ninfer_sha256 ninfer_runtime_decision ninfer_runtime_embedding PRIVATE ninfer_media_decode)
 
 # Family load-time mechanisms compiled into the engine.
 target_sources(ninfer_engine PRIVATE
