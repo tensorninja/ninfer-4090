@@ -1932,6 +1932,9 @@ private:
         // Prompt length of the admitted plan; with the two counters above it gives the tokens a
         // prefilling lane still has to consume, which orders chunk issue across lanes.
         std::uint32_t prefill_total_tokens = 0;
+        // Prompt tokens other lanes computed while this lane sat in the prefilling set without
+        // progress; it ages the lane's place in the chunk order.
+        std::uint64_t prefill_wait_credit = 0;
         std::optional<GenerationBudget> budget;
         // Absent when the guard is disabled. Trips between rounds rather than inside one, so a
         // confirmed cycle costs at most one further round before the lane is terminated.
@@ -3264,26 +3267,82 @@ private:
                                                        : 0;
     }
 
-    // Shortest remaining prompt first, admission order on ties. Chunks are the unit, so this is
-    // preemption at chunk granularity: a lane with a few hundred tokens left finishes within a
-    // couple of units even while another lane still has a hundred thousand to consume, which is
-    // the order that minimises mean time to first token for the set.
+    // Whether the decode rows are owed a round before the next prefill unit. Decode rounds and
+    // prefill units are not comparable units of work: a unit costs several rounds, so alternating
+    // them one for one hands the execution thread almost entirely to prefill and starves every
+    // lane that is already generating. They are balanced by elapsed time instead, which keeps the
+    // share independent of the unit size and self-tunes to the measured cost of each unit on this
+    // model and device. A balance of zero keeps one-for-one alternation: every unit is still
+    // followed by exactly one decode round. Larger values buy the generating lanes a
+    // proportional share of the thread.
+    [[nodiscard]] bool decode_is_owed(const RoundMembership& membership,
+                                      bool previous_unit_was_decode) const noexcept {
+        return !membership.empty() &&
+               (!previous_unit_was_decode ||
+                decode_seconds_since_prefill_ < prefill_decode_balance_ * prefill_step_seconds_);
+    }
+
+    // Tracks the recent cost of a prefill unit, so the balance follows prompt length and batch
+    // composition rather than a compiled-in constant, and opens a new decode allowance.
+    void record_prefill_unit(Clock::time_point started) noexcept {
+        const double step = std::chrono::duration<double>(Clock::now() - started).count();
+        prefill_step_seconds_ =
+            prefill_step_seconds_ == 0.0 ? step : 0.75 * prefill_step_seconds_ + 0.25 * step;
+        decode_seconds_since_prefill_ = 0.0;
+    }
+
+    // Shortest remaining prompt first, aged by waiting, admission order on ties. Chunks are the
+    // unit, so this is preemption at chunk granularity: a lane with a few hundred tokens left
+    // finishes within a couple of units even while another lane still has a hundred thousand to
+    // consume, which minimises mean time to first token for the set. Each lane's remainder is
+    // reduced by the prompt tokens other lanes computed while it waited, so a lane that keeps
+    // losing to fresh admissions only slightly shorter than itself is served once the others have
+    // computed as much as it has left, instead of never.
     [[nodiscard]] std::uint32_t select_prefill_lane() const {
         if (prefill_lanes_.empty()) { throw std::logic_error("no request owns staged prefill"); }
         std::uint32_t chosen        = prefill_lanes_.front();
-        std::uint32_t chosen_remain = std::numeric_limits<std::uint32_t>::max();
+        std::int64_t chosen_urgency = std::numeric_limits<std::int64_t>::max();
         for (const std::uint32_t lane : prefill_lanes_) {
             const auto& request = slots_[lane];
             if (request == nullptr || request->decode_ready) {
                 throw std::logic_error("staged prefill lane has invalid request state");
             }
-            const std::uint32_t remain = remaining_prefill_tokens(*request);
-            if (remain < chosen_remain) {
-                chosen        = lane;
-                chosen_remain = remain;
+            const std::int64_t urgency =
+                static_cast<std::int64_t>(remaining_prefill_tokens(*request)) -
+                static_cast<std::int64_t>(request->prefill_wait_credit);
+            if (urgency < chosen_urgency) {
+                chosen         = lane;
+                chosen_urgency = urgency;
             }
         }
         return chosen;
+    }
+
+    struct PrefillWaiter {
+        std::uint32_t lane      = 0;
+        std::uint32_t remaining = 0;
+    };
+
+    [[nodiscard]] std::vector<PrefillWaiter> prefill_waiters() const {
+        std::vector<PrefillWaiter> waiters;
+        waiters.reserve(prefill_lanes_.size());
+        for (const std::uint32_t lane : prefill_lanes_) {
+            waiters.push_back({lane, remaining_prefill_tokens(*slots_[lane])});
+        }
+        return waiters;
+    }
+
+    // Credits the tokens one prefill unit computed to every lane that was prefilling before it and
+    // made no progress in it.
+    void credit_prefill_waiters(std::span<const PrefillWaiter> waiters, std::uint64_t computed) {
+        if (computed == 0) { return; }
+        for (const PrefillWaiter& waiter : waiters) {
+            const auto& request = slots_[waiter.lane];
+            if (request != nullptr && lane_is_prefilling(waiter.lane) &&
+                remaining_prefill_tokens(*request) == waiter.remaining) {
+                request->prefill_wait_credit += computed;
+            }
+        }
     }
 
     void run_prefill_step() {
@@ -4703,21 +4762,7 @@ private:
                     std::chrono::duration<double>(Clock::now() - upkeep_started).count();
 
                 if (!prefill_lanes_.empty()) {
-                    // Decode rounds and prefill chunks are not comparable units of work: a chunk
-                    // costs several rounds, so alternating them one for one hands the execution
-                    // thread almost entirely to whichever lane is still consuming its prompt and
-                    // starves every lane that is already generating. Balance them by elapsed time
-                    // instead of by count, which keeps the share independent of the chunk size and
-                    // self-tunes to the measured cost of each unit on this model and device.
-                    // A balance of zero keeps the historical one-for-one alternation: every
-                    // chunk is still followed by exactly one decode round. Larger values buy the
-                    // generating lanes a proportional share of the thread.
-                    const bool decode_is_owed =
-                        !membership.empty() &&
-                        (!previous_unit_was_decode ||
-                         decode_seconds_since_prefill_ <
-                             prefill_decode_balance_ * prefill_step_seconds_);
-                    if (decode_is_owed) {
+                    if (decode_is_owed(membership, previous_unit_was_decode)) {
                         const auto started = Clock::now();
                         timed_decode_round(membership);
                         decode_seconds_since_prefill_ +=
@@ -4732,6 +4777,8 @@ private:
                     // goes to the shortest resident prefill as before.
                     const auto started = Clock::now();
                     bool ran_unit      = false;
+                    const std::vector<PrefillWaiter> waiters = prefill_waiters();
+                    const std::uint64_t computed_before = cumulative_stats_.computed_prefill_tokens;
                     if (have_pending && prefill_lanes_.size() < max_concurrency_) {
                         const auto admission_started = Clock::now();
                         const AdmissionProgress progress = try_admit_one();
@@ -4744,25 +4791,23 @@ private:
                         if (prefill_lanes_.empty()) { continue; }
                         timed_prefill_step();
                     }
-                    const double step =
-                        std::chrono::duration<double>(Clock::now() - started).count();
-                    // Track the recent cost of a chunk so the balance follows prompt length
-                    // and batch composition rather than a compiled-in constant.
-                    prefill_step_seconds_ = prefill_step_seconds_ == 0.0
-                                                ? step
-                                                : 0.75 * prefill_step_seconds_ + 0.25 * step;
-                    decode_seconds_since_prefill_ = 0.0;
-                    previous_unit_was_decode      = false;
+                    credit_prefill_waiters(waiters, cumulative_stats_.computed_prefill_tokens -
+                                                        computed_before);
+                    record_prefill_unit(started);
+                    previous_unit_was_decode = false;
                     continue;
                 }
-                decode_seconds_since_prefill_ = 0.0;
 
-                if (have_pending && (membership.empty() || previous_unit_was_decode)) {
+                // An admission whose request completes within its first unit (a decision on a
+                // restored state, a short embedding) never joins the prefilling set, so the same
+                // balance gates admission here.
+                if (have_pending && !decode_is_owed(membership, previous_unit_was_decode)) {
                     const auto admission_started = Clock::now();
                     const AdmissionProgress progress = try_admit_one();
                     cumulative_stats_.worker_admission_seconds +=
                         std::chrono::duration<double>(Clock::now() - admission_started).count();
                     if (progress == AdmissionProgress::RanGpuUnit) {
+                        record_prefill_unit(admission_started);
                         previous_unit_was_decode = false;
                         continue;
                     }
@@ -4772,7 +4817,10 @@ private:
                 }
 
                 if (!membership.empty()) {
+                    const auto started = Clock::now();
                     timed_decode_round(membership);
+                    decode_seconds_since_prefill_ +=
+                        std::chrono::duration<double>(Clock::now() - started).count();
                     previous_unit_was_decode = true;
                     continue;
                 }

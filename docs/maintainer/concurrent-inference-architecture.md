@@ -918,9 +918,8 @@ if the prefilling set is non-empty:
             try admission; an admitted request runs its first chunk as this unit
         if no request was admitted:
             run the next PrefillChunk of the prefilling lane with the fewest remaining
-            prompt tokens
-else if the pending queue is non-empty and (no DECODE_READY request exists or the previous
-     unit was a DecodeRound):
+            prompt tokens, less its wait credit
+else if the pending queue is non-empty and decode is not owed (as above):
     try admission; an admitted request runs its first prefill/finalization unit
 else if one or more requests are DECODE_READY:
     run one DecodeRound containing all of them
@@ -934,8 +933,8 @@ else:
 DecodeRound -> PrefillUnit -> DecodeRound -> PrefillUnit -> ...
 ```
 
-其中每个 PrefillUnit 要么是一次 admission 的 first chunk，要么是 prefilling set 中 shortest-remaining lane
-的下一个 chunk。没有 decode-ready request 时，prefill units 连续执行；prefilling set 为空时，decode
+其中每个 PrefillUnit 要么是一次 admission 的 first chunk，要么是 prefilling set 中 aged shortest-remaining
+lane 的下一个 chunk。没有 decode-ready request 时，prefill units 连续执行；prefilling set 为空时，decode
 rounds 连续执行。
 
 Admission 不再等待 prefilling set 清空。§5 选中的 head 或 backfill request 在下一次 prefill unit 上被
@@ -948,7 +947,11 @@ progress。一个 Vision request 在另一个 Vision lane 仍持有 transient re
 
 选择 shortest-remaining-first 的原因：chunk 是不可分割的 unit，因此这是 chunk 粒度的 SRPT。一个只剩几
 百个 suffix tokens 的 continuation restore 在一两个 unit 内即可进入 decode，而不必等另一 lane 的整个 cold
-prompt；长 prompt 因此最多被延迟其他 lanes 剩余 suffix 的总量，而 set 的平均 TTFT 最小。
+prompt，set 的平均 TTFT 最小。纯 SRPT 在持续 ingress 下会饿死一个 lane：每次释放的 lane 都 admission 一个
+只略短的新 request（例如大小相近的 merged embedding lanes），旧 lane 永远排在后面。因此排序键是 remaining
+tokens 减去 wait credit：lane 在 prefilling set 中而某个 unit 没有推进它时，该 unit 计算的 prompt tokens
+计入它的 credit。一个 lane 因此至多等到其他 lanes 计算了它剩余的 token 量后被选中，之后 credit 保留，它连续
+推进到完成。没有竞争时顺序仍是 SRPT。
 
 Prefill chunk profile 限制插入两个 decode rounds 之间的 GPU 时间。其具体 token/media extent 是经过
 target 和 hardware qualification 的配置，不属于 scheduler semantic。Vision 和其他 prefill GPU phases
