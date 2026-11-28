@@ -276,15 +276,15 @@ void check_encode(const q8::Frontend& frontend, const Json& item, const std::str
                    label, "summary counts differ from kev's layout");
 }
 
-ninfer::DecisionPart text_part(std::string text, bool breakpoint = false) {
+ninfer::ContentPart text_part(std::string text, bool breakpoint = false) {
     return {.text = std::move(text), .cache_breakpoint = breakpoint};
 }
 
 // A 64 x 64 PPM at original detail: 2 x 2 merged patches, four image pads.
-ninfer::DecisionPart image_part(bool breakpoint) {
-    ninfer::DecisionPart part{.kind             = ninfer::DecisionPartKind::Image,
-                              .detail           = ninfer::ImageDetail::Original,
-                              .cache_breakpoint = breakpoint};
+ninfer::ContentPart image_part(bool breakpoint) {
+    ninfer::ContentPart part{.kind             = ninfer::ContentPartKind::Image,
+                             .detail           = ninfer::ImageDetail::Original,
+                             .cache_breakpoint = breakpoint};
     const std::string header = "P6\n64 64\n255\n";
     part.image.kind          = ninfer::MediaKind::Image;
     part.image.bytes.assign(header.begin(), header.end());
@@ -296,7 +296,7 @@ ninfer::DecisionPart image_part(bool breakpoint) {
     return part;
 }
 
-ninfer::DecisionItem item(ninfer::DecisionItemKind kind, std::vector<ninfer::DecisionPart> parts,
+ninfer::DecisionItem item(ninfer::DecisionItemKind kind, std::vector<ninfer::ContentPart> parts,
                           std::string call_id = {}, std::string name = {},
                           std::string arguments = {}) {
     return {.kind      = kind,
@@ -383,7 +383,7 @@ void check_transcript(const q8::Frontend& frontend, Failures& failures) {
                    "breakpoint depths differ");
     auto unmarked = state;
     for (ninfer::DecisionItem& entry : unmarked) {
-        for (ninfer::DecisionPart& part : entry.parts) { part.cache_breakpoint = false; }
+        for (ninfer::ContentPart& part : entry.parts) { part.cache_breakpoint = false; }
     }
     const q8::DecisionPrompt plain = prepare_state(frontend, unmarked);
     failures.check(plain.state.token_ids == expected && plain.cache_breakpoints.empty(),
@@ -492,8 +492,8 @@ int check_kev_parity(const std::filesystem::path& dir) {
     return 0;
 }
 
-ninfer::DecisionPart ppm(int width, int height, std::uint8_t pixel) {
-    ninfer::DecisionPart part{.kind = ninfer::DecisionPartKind::Image};
+ninfer::ContentPart ppm(int width, int height, std::uint8_t pixel) {
+    ninfer::ContentPart part{.kind = ninfer::ContentPartKind::Image};
     const auto header = "P6\n" + std::to_string(width) + " " + std::to_string(height) + "\n255\n";
     part.image.media_type = "image/x-portable-pixmap";
     part.image.bytes.assign(header.begin(), header.end());

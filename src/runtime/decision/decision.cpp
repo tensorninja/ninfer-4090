@@ -110,22 +110,22 @@ Delimiters resolve_delimiters(const DelimiterNames& names, const TokenLookup& to
                       .decide       = token_id(names[4])};
 }
 
-std::optional<std::vector<const DecisionPart*>>
+std::optional<std::vector<const ContentPart*>>
 user_state_parts(std::span<const DecisionItem> state) {
-    static const DecisionPart separator{.kind = DecisionPartKind::Text, .text = "\n\n"};
-    std::vector<const DecisionPart*> parts;
+    static const ContentPart separator{.kind = ContentPartKind::Text, .text = "\n\n"};
+    std::vector<const ContentPart*> parts;
     for (std::size_t i = 0; i < state.size(); ++i) {
         if (state[i].kind != DecisionItemKind::User) { return std::nullopt; }
         if (i != 0) { parts.push_back(&separator); }
-        for (const DecisionPart& part : state[i].parts) { parts.push_back(&part); }
+        for (const ContentPart& part : state[i].parts) { parts.push_back(&part); }
     }
     return parts;
 }
 
 std::size_t count_images(const DecisionInput& input) noexcept {
-    const auto images = [](const std::vector<DecisionPart>& parts) {
+    const auto images = [](const std::vector<ContentPart>& parts) {
         return static_cast<std::size_t>(std::ranges::count_if(
-            parts, [](const DecisionPart& part) { return part.kind == DecisionPartKind::Image; }));
+            parts, [](const ContentPart& part) { return part.kind == ContentPartKind::Image; }));
     };
     std::size_t count = 0;
     for (const DecisionItem& item : input.state) { count += images(item.parts); }
@@ -169,8 +169,8 @@ void layout_decision_branches(const TextEncoder& encode, const ImageEncoder& ima
         branch.begin            = checked_u32(begin);
         tokens.push_back(delimiters.question);
         std::string instructions;
-        for (const DecisionPart& part : question.instructions) {
-            if (part.kind == DecisionPartKind::Text) {
+        for (const ContentPart& part : question.instructions) {
+            if (part.kind == ContentPartKind::Text) {
                 instructions += part.text;
                 continue;
             }

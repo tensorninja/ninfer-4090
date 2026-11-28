@@ -112,7 +112,7 @@ using TokenLookup = std::function<TokenId(std::string_view)>;
 // A state of only User items as one part sequence: each item's parts in order, with a "\n\n"
 // Text part between items. Families concatenate adjacent Text parts into one escaped run. Nullopt
 // when the state holds any other item kind.
-[[nodiscard]] std::optional<std::vector<const DecisionPart*>>
+[[nodiscard]] std::optional<std::vector<const ContentPart*>>
 user_state_parts(std::span<const DecisionItem> state);
 
 // Image parts of the state and of every question.
@@ -132,7 +132,7 @@ struct BranchImage {
 
 // Prepares the question image `part` whose request-wide image index (state images first, as
 // DecisionMediaError reports it) is `index`, registering it with the family's branch media.
-using ImageEncoder = std::function<BranchImage(const DecisionPart& part, std::size_t index)>;
+using ImageEncoder = std::function<BranchImage(const ContentPart& part, std::size_t index)>;
 
 // Lays out every question's branch after a state of `state_tokens` tokens holding
 // `state_images` images: escapes and encodes the texts (adjacent text parts as one run),

@@ -507,9 +507,9 @@ PreparedDecision Engine::prepare_decision(DecisionInput input) const {
         throw RequestError(RequestErrorKind::Unavailable,
                            "target '" + impl_->load.target + "' does not serve decisions");
     }
-    const auto has_image = [](const std::vector<DecisionPart>& parts) {
+    const auto has_image = [](const std::vector<ContentPart>& parts) {
         return std::ranges::any_of(
-            parts, [](const DecisionPart& part) { return part.kind == DecisionPartKind::Image; });
+            parts, [](const ContentPart& part) { return part.kind == ContentPartKind::Image; });
     };
     if (!impl_->load.decision_images_supported &&
         (std::ranges::any_of(input.state,

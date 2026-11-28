@@ -372,7 +372,7 @@ template <class Variant>
 SpanControl
 ProgramImpl<Variant>::stage_decision_span(std::uint32_t lane, std::span<const TokenId> ids,
                                           std::uint32_t position,
-                                          std::span<const runtime::decision::Segment> segments) {
+                                          std::span<const runtime::branch_pack::Segment> segments) {
     const auto width        = static_cast<std::int32_t>(ids.size());
     const auto base         = static_cast<std::int32_t>(prefill_chunk);
     const auto count        = static_cast<std::int32_t>(segments.size());
@@ -501,7 +501,7 @@ std::uint32_t ProgramImpl<Variant>::decision_state_unit(std::uint32_t lane, Deci
 
 template <class Variant>
 void ProgramImpl<Variant>::decision_pass_unit(std::uint32_t lane, DecisionRun& run,
-                                              const runtime::decision::DecisionPlan::Pass& pass) {
+                                              const runtime::branch_pack::Pass& pass) {
     const runtime::decision::PassReadouts readouts =
         runtime::decision::pass_readouts(run.prompt, pass);
     SpanControl span =

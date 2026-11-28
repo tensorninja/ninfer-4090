@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <iterator>
 #include <stdexcept>
 
 namespace ninfer::runtime::decision {
@@ -46,31 +45,13 @@ void validate_layout(const DecisionLayout& layout) {
 }
 
 DecisionPlan plan_decision(const DecisionLayout& layout, std::uint32_t pass_columns) {
-    DecisionPlan plan;
+    std::vector<std::uint32_t> lengths;
+    lengths.reserve(layout.branches.size());
+    for (const DecisionBranch& branch : layout.branches) { lengths.push_back(branch.length); }
+    DecisionPlan plan{branch_pack::pack(lengths, pass_columns)};
     plan.state_tokens = layout.state_tokens();
     plan.input_tokens =
         layout.state_tokens() + static_cast<std::uint32_t>(layout.branch_tokens.size());
-    plan.pass_columns = pass_columns;
-    for (std::uint32_t index = 0; index < layout.branches.size(); ++index) {
-        const std::uint32_t length = layout.branches[index].length;
-        if (length > pass_columns) {
-            plan.long_branches.push_back(index);
-            plan.branch_units += 1ULL + (static_cast<std::uint64_t>(length) - 1ULL) / pass_columns;
-            plan.scratch_extent = std::max(plan.scratch_extent, length);
-            continue;
-        }
-        auto pass = std::find_if(plan.passes.begin(), plan.passes.end(),
-                                 [&](const DecisionPlan::Pass& candidate) {
-                                     return candidate.columns + length <= pass_columns;
-                                 });
-        if (pass == plan.passes.end()) {
-            plan.passes.emplace_back();
-            pass = std::prev(plan.passes.end());
-            ++plan.branch_units;
-        }
-        pass->branches.push_back(index);
-        pass->columns += length;
-    }
     return plan;
 }
 
@@ -78,7 +59,7 @@ float pointer_logit_scale(std::int32_t pointer_dim, double temperature) {
     return static_cast<float>(1.0 / (std::sqrt(static_cast<double>(pointer_dim)) * temperature));
 }
 
-PassReadouts pass_readouts(const DecisionLayout& layout, const DecisionPlan::Pass& pass) {
+PassReadouts pass_readouts(const DecisionLayout& layout, const branch_pack::Pass& pass) {
     PassReadouts out;
     out.ids.reserve(pass.columns);
     out.segments.reserve(pass.branches.size());
@@ -88,7 +69,7 @@ PassReadouts pass_readouts(const DecisionLayout& layout, const DecisionPlan::Pas
         const DecisionBranch& branch = layout.branches[index];
         const auto column            = static_cast<std::int32_t>(out.ids.size());
         const auto length            = static_cast<std::int32_t>(branch.length);
-        out.segments.push_back(Segment{.column = column, .length = length});
+        out.segments.push_back(branch_pack::Segment{.column = column, .length = length});
         const auto first = layout.branch_tokens.begin() + static_cast<std::ptrdiff_t>(branch.begin);
         out.ids.insert(out.ids.end(), first, first + length);
         out.questions.push_back(static_cast<std::int32_t>(out.query_columns.size()));
@@ -139,7 +120,7 @@ bool images_after(const DecisionLayout& layout, const DecisionPlan& plan, std::s
     return false;
 }
 
-void store_pass_probabilities(const DecisionPlan::Pass& pass, const PassReadouts& readouts,
+void store_pass_probabilities(const branch_pack::Pass& pass, const PassReadouts& readouts,
                               std::span<const float> probabilities, DecisionOutcome& outcome) {
     if (probabilities.size() != readouts.key_columns.size()) {
         throw std::logic_error("decision pass probabilities do not match its option readouts");

@@ -748,12 +748,12 @@ struct DecisionLimits {
 };
 
 enum class ImageDetail : std::uint8_t { Auto, Low, High, Original };
-enum class DecisionPartKind : std::uint8_t { Text, Image };
+enum class ContentPartKind : std::uint8_t { Text, Image };
 enum class DecisionStateOverflow : std::uint8_t { Reject, TruncateText };
 
 // One text or image part of a state item or of a question's instructions, in order.
-struct DecisionPart {
-    DecisionPartKind kind = DecisionPartKind::Text;
+struct ContentPart {
+    ContentPartKind kind = ContentPartKind::Text;
     std::string text;
     OwnedMedia image;
     ImageDetail detail = ImageDetail::Auto;
@@ -762,7 +762,7 @@ struct DecisionPart {
 };
 
 struct DecisionQuestion {
-    std::vector<DecisionPart> instructions;
+    std::vector<ContentPart> instructions;
     std::vector<std::string> options;
 };
 
@@ -781,7 +781,7 @@ enum class DecisionItemKind : std::uint8_t {
 struct DecisionItem {
     DecisionItemKind kind = DecisionItemKind::User;
     // A message's content, or a tool output's text and image parts. Empty for a call.
-    std::vector<DecisionPart> parts;
+    std::vector<ContentPart> parts;
     // Calls and outputs: the call id and the tool name, `namespace.name` when namespaced. An
     // output carries the name of the call it answers.
     std::string call_id;

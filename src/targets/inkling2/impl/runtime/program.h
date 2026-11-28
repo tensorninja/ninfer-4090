@@ -2137,7 +2137,7 @@ private:
     [[nodiscard]] runtime::PrefillStepResult advance_decision(std::uint32_t lane);
     [[nodiscard]] std::uint32_t decision_state_unit(std::uint32_t lane, DecisionRun& run);
     void decision_pass_unit(std::uint32_t lane, DecisionRun& run,
-                            const runtime::decision::DecisionPlan::Pass& pass);
+                            const runtime::branch_pack::Pass& pass);
     [[nodiscard]] std::uint32_t decision_long_unit(std::uint32_t lane, DecisionRun& run);
     // Encodes the question images that need rows; returns the seconds it took.
     [[nodiscard]] double encode_branch_images(std::uint32_t lane, DecisionRun& run,
@@ -2148,7 +2148,7 @@ private:
                       std::span<const runtime::decision::ImageRun> runs) const;
     [[nodiscard]] SpanControl
     stage_decision_span(std::uint32_t lane, std::span<const TokenId> ids, std::uint32_t position,
-                        std::span<const runtime::decision::Segment> segments);
+                        std::span<const runtime::branch_pack::Segment> segments);
     template <class Readout>
     void run_decision_span(const SpanControl& span, Readout&& readout);
     void project_readouts(const Tensor& hidden, std::span<const std::int32_t> columns,

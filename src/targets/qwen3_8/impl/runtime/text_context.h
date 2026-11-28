@@ -253,9 +253,9 @@ public:
     // question images supplies every column's axis-major [3, T] MRoPE positions in
     // `rope_positions` and the image rows that replace their placeholder embeddings.
     void decision_pass(std::span<const int> ids,
-                       std::span<const runtime::decision::Segment> segments, std::uint32_t prefix,
-                       std::span<const std::int32_t> rope_positions = {},
-                       const DecisionImages* images                 = nullptr);
+                       std::span<const runtime::branch_pack::Segment> segments,
+                       std::uint32_t prefix, std::span<const std::int32_t> rope_positions = {},
+                       const DecisionImages* images = nullptr);
     // One chunk [begin, begin + nominal_length) of a decision row whose question images are
     // already encoded: `positions` are the row's axis-major [3, row] MRoPE positions and the
     // runs of `images` address the chunk's columns. Nothing is sampled.

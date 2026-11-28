@@ -39,16 +39,16 @@ std::string flattened(const ninfer::DecisionInput& input) {
     const auto parts = ninfer::runtime::decision::user_state_parts(input.state);
     if (!parts) { return "<conversation>"; }
     std::string text;
-    for (const ninfer::DecisionPart* part : *parts) {
-        text += part->kind == ninfer::DecisionPartKind::Text ? part->text : std::string("<image>");
+    for (const ninfer::ContentPart* part : *parts) {
+        text += part->kind == ninfer::ContentPartKind::Text ? part->text : std::string("<image>");
     }
     return text;
 }
 
-std::string flattened(const std::vector<ninfer::DecisionPart>& parts) {
+std::string flattened(const std::vector<ninfer::ContentPart>& parts) {
     std::string text;
-    for (const ninfer::DecisionPart& part : parts) {
-        text += part.kind == ninfer::DecisionPartKind::Text ? part.text : std::string("<image>");
+    for (const ninfer::ContentPart& part : parts) {
+        text += part.kind == ninfer::ContentPartKind::Text ? part.text : std::string("<image>");
     }
     return text;
 }
@@ -399,7 +399,7 @@ void test_limits() {
 }
 
 void test_images() {
-    using ninfer::DecisionPartKind;
+    using ninfer::ContentPartKind;
     using ninfer::ImageDetail;
     namespace acquire   = ninfer::product::media_acquire;
     const Json image    = {{"type", "input_image"}, {"image_url", "data:image/png;base64,AA=="}};
@@ -431,7 +431,7 @@ void test_images() {
           "parsing classifies data and HTTP(S) sources without acquiring bytes");
     const auto& instructions = parsed.input.decision.questions[0].instructions;
     check(instructions.size() == 3 && instructions[0].text == "Is " &&
-              instructions[1].kind == DecisionPartKind::Image && instructions[2].text == "it?",
+              instructions[1].kind == ContentPartKind::Image && instructions[2].text == "it?",
           "question images keep their place between instruction texts");
     std::vector<std::string> order;
     const auto owned =
@@ -560,7 +560,7 @@ Json call(std::string_view type, std::string_view id) {
 
 void test_items() {
     using ninfer::DecisionItemKind;
-    using ninfer::DecisionPartKind;
+    using ninfer::ContentPartKind;
     Json body     = request_body();
     body["input"] = Json::array(
         {{{"role", "developer"}, {"content", "Be strict."}},
@@ -621,7 +621,7 @@ void test_items() {
               state[1].parts[0].text == "sys" && state[1].parts[0].cache_breakpoint &&
               !state[2].parts[0].cache_breakpoint &&
               state[2].parts[1].text == R"({"b":1,"a":[true,null]})" &&
-              state[2].parts[2].kind == DecisionPartKind::Image &&
+              state[2].parts[2].kind == ContentPartKind::Image &&
               state[2].parts[2].cache_breakpoint,
           "message parts, rendered JSON and explicit breakpoints are kept in place");
     check(state[3].parts.size() == 2 && state[3].parts[0].text == "ok" &&
@@ -631,7 +631,7 @@ void test_items() {
               state[5].arguments == "{\"q\": 1}" && state[5].parts.empty() &&
               state[6].call_id == "c1" && state[6].name == "tools.lookup.v2" &&
               state[6].parts.size() == 2 && state[6].parts[0].text == "result" &&
-              state[6].parts[1].kind == DecisionPartKind::Image &&
+              state[6].parts[1].kind == ContentPartKind::Image &&
               state[6].parts[1].cache_breakpoint,
           "function calls carry namespaced names and verbatim arguments; outputs copy the name");
     check(state[7].name == "patch" && state[7].arguments == "*** diff" &&

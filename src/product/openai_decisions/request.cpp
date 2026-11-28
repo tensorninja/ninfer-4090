@@ -239,7 +239,7 @@ bool breakpoint(const Json& part, std::string_view path) {
     return true;
 }
 
-DecisionPart image_part(Input& input, const Json& part, std::string_view path) {
+ContentPart image_part(Input& input, const Json& part, std::string_view path) {
     ImageSource image;
     image.param     = field(path, "image_url");
     const Json& url = required(part, "image_url", path);
@@ -272,7 +272,7 @@ DecisionPart image_part(Input& input, const Json& part, std::string_view path) {
                 "invalid_media");
     }
     image.source.value = source;
-    DecisionPart result{.kind = DecisionPartKind::Image};
+    ContentPart result{.kind = ContentPartKind::Image};
     if (const Json* detail = present(part, "detail")) {
         const std::string param    = field(path, "detail");
         const std::string& setting = text(*detail, param);
@@ -312,10 +312,10 @@ std::string_view expected_parts(Parts context) {
 
 // A content, output or instructions value: a string or an array of parts. State parts stay one
 // per wire part so a breakpoint keeps its boundary; instruction texts merge when adjacent.
-std::vector<DecisionPart> parse_parts(Input& input, const Json& content, std::string_view param,
-                                      Parts context) {
+std::vector<ContentPart> parse_parts(Input& input, const Json& content, std::string_view param,
+                                     Parts context) {
     const bool instructions = context == Parts::Instructions;
-    std::vector<DecisionPart> parts;
+    std::vector<ContentPart> parts;
     if (content.is_string()) {
         parts.push_back({.text = text(content, param, instructions ? kStringLimit : kInputLimit)});
         return parts;
@@ -325,7 +325,7 @@ std::vector<DecisionPart> parse_parts(Input& input, const Json& content, std::st
     const bool markers                = context != Parts::Assistant && !instructions;
     const std::string_view marker_key = markers ? "prompt_cache_breakpoint" : "";
     const auto push_text              = [&](std::string value, bool marker) {
-        if (instructions && !parts.empty() && parts.back().kind == DecisionPartKind::Text) {
+        if (instructions && !parts.empty() && parts.back().kind == ContentPartKind::Text) {
             parts.back().text += value;
             return;
         }
@@ -347,7 +347,7 @@ std::vector<DecisionPart> parse_parts(Input& input, const Json& content, std::st
                 invalid(path, "Decisions supports at most 128 images per request.");
             }
             fields(part, path, {"type", "image_url", "detail"}, marker_key);
-            DecisionPart image     = image_part(input, part, path);
+            ContentPart image      = image_part(input, part, path);
             image.cache_breakpoint = markers && breakpoint(part, path);
             parts.push_back(std::move(image));
         } else if (type == "input_json" && (context == Parts::User || instructions)) {
@@ -628,9 +628,9 @@ Request parse_request(std::string_view body) {
 DecisionInput to_decision_input(Input input,
                                 const std::function<OwnedMedia(const ImageSource&)>& acquire) {
     std::size_t next  = 0;
-    const auto attach = [&](std::vector<DecisionPart>& parts) {
-        for (DecisionPart& part : parts) {
-            if (part.kind == DecisionPartKind::Image) {
+    const auto attach = [&](std::vector<ContentPart>& parts) {
+        for (ContentPart& part : parts) {
+            if (part.kind == ContentPartKind::Image) {
                 part.image = acquire(input.images.at(next++));
             }
         }

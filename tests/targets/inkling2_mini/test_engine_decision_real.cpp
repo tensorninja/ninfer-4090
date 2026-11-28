@@ -162,22 +162,22 @@ ninfer::OwnedMedia picture(std::uint8_t color, int width, int height) {
 ninfer::DecisionInput with_images(ninfer::DecisionInput input, std::uint8_t color = 45) {
     input.state[0].parts.insert(
         input.state[0].parts.begin(),
-        {{.kind = ninfer::DecisionPartKind::Image, .image = picture(color, 320, 240)},
-         {.kind  = ninfer::DecisionPartKind::Image,
+        {{.kind = ninfer::ContentPartKind::Image, .image = picture(color, 320, 240)},
+         {.kind  = ninfer::ContentPartKind::Image,
           .image = picture(static_cast<std::uint8_t>(255 - color), 240, 320)}});
     return input;
 }
 
 bool has_question_images(const ninfer::DecisionInput& input) {
     return std::ranges::any_of(input.questions, [](const ninfer::DecisionQuestion& question) {
-        return std::ranges::any_of(question.instructions, [](const ninfer::DecisionPart& part) {
-            return part.kind == ninfer::DecisionPartKind::Image;
+        return std::ranges::any_of(question.instructions, [](const ninfer::ContentPart& part) {
+            return part.kind == ninfer::ContentPartKind::Image;
         });
     });
 }
 
-ninfer::DecisionPart image_part(ninfer::OwnedMedia media) {
-    return {.kind = ninfer::DecisionPartKind::Image, .image = std::move(media)};
+ninfer::ContentPart image_part(ninfer::OwnedMedia media) {
+    return {.kind = ninfer::ContentPartKind::Image, .image = std::move(media)};
 }
 
 // A text-only state, two questions showing the same 80x80 picture (4 Vision cells), the triage

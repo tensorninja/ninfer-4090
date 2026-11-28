@@ -608,7 +608,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
             decision.outcome.branch_seconds +=
                 std::chrono::duration<double>(Clock::now() - started).count();
         } else if (decision.next_pass < plan.passes.size()) {
-            const DecisionPlan::Pass& pass = plan.passes[decision.next_pass];
+            const runtime::branch_pack::Pass& pass = plan.passes[decision.next_pass];
             decision_pass_unit(sequence, decision, pass);
             processed = pass.columns;
             ++decision.next_pass;
@@ -657,7 +657,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
 
 void ProgramImplCore::decision_pass_unit(SequenceState& sequence,
                                          RequestControl::Decision& decision,
-                                         const DecisionPlan::Pass& pass) {
+                                         const runtime::branch_pack::Pass& pass) {
     const DecisionPlan& plan = *decision.plan;
     const runtime::decision::PassReadouts readouts =
         runtime::decision::pass_readouts(decision.prompt, pass);

@@ -1397,9 +1397,9 @@ FrontendResources decision_resources() {
     return result;
 }
 
-ninfer::DecisionPart decision_image(int width, int height, ninfer::ImageDetail detail) {
-    ninfer::DecisionPart part;
-    part.kind             = ninfer::DecisionPartKind::Image;
+ninfer::ContentPart decision_image(int width, int height, ninfer::ImageDetail detail) {
+    ninfer::ContentPart part;
+    part.kind             = ninfer::ContentPartKind::Image;
     part.detail           = detail;
     part.image.kind       = ninfer::MediaKind::Image;
     part.image.bytes      = gradient_ppm(width, height);
@@ -1407,7 +1407,7 @@ ninfer::DecisionPart decision_image(int width, int height, ninfer::ImageDetail d
     return part;
 }
 
-ninfer::DecisionInput decision_input(std::vector<ninfer::DecisionPart> parts) {
+ninfer::DecisionInput decision_input(std::vector<ninfer::ContentPart> parts) {
     ninfer::DecisionInput input;
     input.state     = {{.parts = std::move(parts)}};
     input.questions = {{.instructions = {{.text = ""}}, .options = {"x", ""}},
@@ -1622,7 +1622,7 @@ int test_decision_budgets() {
     const Frontend frontend = FrontendFactory::create_component(owned);
     using Detail            = ninfer::ImageDetail;
     auto small              = decision_image(1, 1, Detail::Original);
-    auto many               = decision_input(std::vector<ninfer::DecisionPart>(128, small));
+    auto many               = decision_input(std::vector<ninfer::ContentPart>(128, small));
     const auto full         = frontend.prepare_decision(many);
     int failures =
         check(full.summary.images == 128 && full.summary.vision_tokens == 128 &&
@@ -1632,7 +1632,7 @@ int test_decision_budgets() {
                   full.state.vision_items.back().token_spans[0].begin == 383,
               "decision-specific image limit/counts must allow 128 small images");
     const auto native_many = frontend.prepare_decision(
-        decision_input(std::vector<ninfer::DecisionPart>(128, decision_image(1, 1, Detail::Auto))));
+        decision_input(std::vector<ninfer::ContentPart>(128, decision_image(1, 1, Detail::Auto))));
     failures +=
         check(native_many.summary.images == 128 && native_many.summary.vision_tokens == 512 &&
                   native_many.summary.state_tokens == 769,

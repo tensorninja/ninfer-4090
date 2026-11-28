@@ -1510,7 +1510,7 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> row,
 }
 
 void TextContext::decision_pass(std::span<const int> ids,
-                                std::span<const runtime::decision::Segment> segments,
+                                std::span<const runtime::branch_pack::Segment> segments,
                                 std::uint32_t prefix, std::span<const std::int32_t> rope_positions,
                                 const DecisionImages* images) {
     if (ids.empty() || ids.size() > prefill_chunk_ || segments.empty()) {
@@ -1531,7 +1531,7 @@ void TextContext::decision_pass(std::span<const int> ids,
     std::vector<std::int32_t> table_host;
     table_host.reserve(2 * segments.size());
     std::int32_t column = 0;
-    for (const runtime::decision::Segment& segment : segments) {
+    for (const runtime::branch_pack::Segment& segment : segments) {
         if (segment.column != column || segment.length <= 0 || segment.length > T - column) {
             throw std::invalid_argument("decision pass segments must tile its columns in order");
         }

@@ -167,17 +167,17 @@ ninfer::OwnedMedia picture(std::uint8_t color, std::uint32_t side = 56) {
 
 ninfer::DecisionInput with_images(ninfer::DecisionInput input, std::uint8_t color = 45) {
     input.state[0].parts.insert(input.state[0].parts.begin(),
-                                {{.kind   = ninfer::DecisionPartKind::Image,
+                                {{.kind   = ninfer::ContentPartKind::Image,
                                   .image  = picture(color),
                                   .detail = ninfer::ImageDetail::High},
-                                 {.kind   = ninfer::DecisionPartKind::Image,
+                                 {.kind   = ninfer::ContentPartKind::Image,
                                   .image  = picture(255 - color, 112),
                                   .detail = ninfer::ImageDetail::High}});
     return input;
 }
 
-ninfer::DecisionPart image_part(ninfer::OwnedMedia media) {
-    return {.kind   = ninfer::DecisionPartKind::Image,
+ninfer::ContentPart image_part(ninfer::OwnedMedia media) {
+    return {.kind   = ninfer::ContentPartKind::Image,
             .image  = std::move(media),
             .detail = ninfer::ImageDetail::High};
 }

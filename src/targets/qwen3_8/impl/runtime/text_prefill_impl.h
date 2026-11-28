@@ -106,7 +106,7 @@ prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt
 }
 
 void decision_pass(PrefillContext& state, std::span<const TokenId> ids,
-                   std::span<const runtime::decision::Segment> segments,
+                   std::span<const runtime::branch_pack::Segment> segments,
                    std::span<const std::int32_t> rope_positions, const DecisionImages* images) {
     if (state.dflash != nullptr || state.mtp_kv.valid() || state.mtp_cache != nullptr) {
         throw std::logic_error("a decision pass carries no speculative backend");

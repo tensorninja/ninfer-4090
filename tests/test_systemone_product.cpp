@@ -170,7 +170,7 @@ void test_requests(const Json& golden) {
             const auto& state = request.input.state;
             check(state.size() == 1 && state[0].kind == ninfer::DecisionItemKind::User &&
                       state[0].parts.size() == 1 &&
-                      state[0].parts[0].kind == ninfer::DecisionPartKind::Text &&
+                      state[0].parts[0].kind == ninfer::ContentPartKind::Text &&
                       state[0].parts[0].text == item["state"].get<std::string>() &&
                       request.input.overflow == ninfer::DecisionStateOverflow::Reject,
                   label + ": one user item of one rendered text part with strict admission");
@@ -183,7 +183,7 @@ void test_requests(const Json& golden) {
                 const ninfer::DecisionQuestion& question = request.input.questions[q];
                 const QuestionMeta& actual               = request.questions[q];
                 check(question.instructions.size() == 1 &&
-                          question.instructions[0].kind == ninfer::DecisionPartKind::Text &&
+                          question.instructions[0].kind == ninfer::ContentPartKind::Text &&
                           question.instructions[0].text ==
                               questions[q]["instructions"].get<std::string>(),
                       label + ": instructions of question " + std::to_string(q));

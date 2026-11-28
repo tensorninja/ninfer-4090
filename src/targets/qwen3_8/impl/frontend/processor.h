@@ -147,7 +147,7 @@ public:
 
     // Renders [<|vision_start|>, <|image_pad|> x rows, <|vision_end|>]; media failures are
     // DecisionMediaError at `image_index`.
-    [[nodiscard]] runtime::decision::BranchImage add(const DecisionPart& part,
+    [[nodiscard]] runtime::decision::BranchImage add(const ContentPart& part,
                                                      std::size_t image_index);
 
     // The store prompt: the placeholder rows of every distinct image in item order, with their

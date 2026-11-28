@@ -652,7 +652,7 @@ private:
                                                                     std::uint32_t base,
                                                                     std::int32_t current_slot);
     void decision_pass_unit(SequenceState& sequence, RequestControl::Decision& decision,
-                            const DecisionPlan::Pass& pass);
+                            const runtime::branch_pack::Pass& pass);
     // One chunk of the current long branch; returns the branch tokens it computed.
     [[nodiscard]] std::uint32_t decision_long_unit(SequenceState& sequence,
                                                    RequestControl::Decision& decision);

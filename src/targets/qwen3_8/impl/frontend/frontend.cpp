@@ -1072,7 +1072,7 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     const fi::Tokenizer& tokenizer = *impl_->tokenizer;
     runtime::decision::layout_decision_branches(
         [&](std::string_view text) { return tokenizer.encode(text); },
-        [&](const DecisionPart& part, std::size_t index) { return branch_images.add(part, index); },
+        [&](const ContentPart& part, std::size_t index) { return branch_images.add(part, index); },
         *impl_->decision_delimiters, input, prompt.state.token_ids.size(), state_images, prompt);
     if (runtime::decision::has_branch_images(prompt)) {
         fi::ProcessedInput store      = std::move(branch_images).finish();

@@ -415,8 +415,12 @@ if(NINFER_BUILD_APPS OR BUILD_TESTING)
   endif()
 endif()
 
+add_library(ninfer_runtime_branch_pack STATIC runtime/branch_pack/branch_pack.cpp)
+ninfer_internal_includes(ninfer_runtime_branch_pack)
+
 add_library(ninfer_runtime_decision STATIC runtime/decision/decision.cpp runtime/decision/plan.cpp)
 ninfer_internal_includes(ninfer_runtime_decision)
+target_link_libraries(ninfer_runtime_decision PUBLIC ninfer_runtime_branch_pack)
 
 # One cold closed registry plus the opaque public product Engine. Family and exact-target
 # directories contribute their sources directly to this single compile owner below.

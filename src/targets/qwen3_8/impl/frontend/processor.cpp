@@ -788,7 +788,7 @@ namespace {
 
 // A state of only user items: each run of adjacent text escaped as one string, and each image as
 // the chat template's single-pad placeholder, with an Explicit hint after every marked part.
-RenderedChat render_user_state(std::span<const DecisionPart* const> parts) {
+RenderedChat render_user_state(std::span<const ContentPart* const> parts) {
     RenderedChat rendered;
     std::vector<std::string_view> run;
     std::vector<bool> run_marks;
@@ -806,8 +806,8 @@ RenderedChat render_user_state(std::span<const DecisionPart* const> parts) {
         run.clear();
         run_marks.clear();
     };
-    for (const DecisionPart* part : parts) {
-        if (part->kind == DecisionPartKind::Text) {
+    for (const ContentPart* part : parts) {
+        if (part->kind == ContentPartKind::Text) {
             run.push_back(part->text);
             run_marks.push_back(part->cache_breakpoint);
             continue;
@@ -860,8 +860,8 @@ std::vector<ChatMessage> transcript_messages(std::span<const DecisionItem> state
             break;
         }
         message.parts.reserve(item.parts.size());
-        for (const DecisionPart& part : item.parts) {
-            ChatPart& target        = message.parts.emplace_back(part.kind == DecisionPartKind::Text
+        for (const ContentPart& part : item.parts) {
+            ChatPart& target        = message.parts.emplace_back(part.kind == ContentPartKind::Text
                                                                      ? ChatPart::text_part(part.text)
                                                                      : ChatPart::image({}));
             target.cache_breakpoint = part.cache_breakpoint;
@@ -871,7 +871,7 @@ std::vector<ChatMessage> transcript_messages(std::span<const DecisionItem> state
     return messages;
 }
 
-Prepared prepare_decision_image(const DecisionPart& part, std::size_t image_index,
+Prepared prepare_decision_image(const ContentPart& part, std::size_t image_index,
                                 const ProcessorOptions& options,
                                 const media::decode::Policy& policy, PreprocessStats& stats) {
     if (part.image.kind != MediaKind::Image || part.image.media_type.starts_with("video/")) {
@@ -923,10 +923,10 @@ ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer,
                                               const ProcessorOptions& options) {
     ProcessedDecisionState result;
     ProcessedInput& output = result.input;
-    std::vector<const DecisionPart*> images;
+    std::vector<const ContentPart*> images;
     for (const DecisionItem& item : input.state) {
-        for (const DecisionPart& part : item.parts) {
-            if (part.kind == DecisionPartKind::Image) { images.push_back(&part); }
+        for (const ContentPart& part : item.parts) {
+            if (part.kind == ContentPartKind::Image) { images.push_back(&part); }
         }
     }
     PreprocessStats stats;
@@ -934,7 +934,7 @@ ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer,
     enforce_budget(stats, options);
     if (!images.empty()) { validate_special_token(tokenizer, kImagePad, kImageToken); }
 
-    const std::optional<std::vector<const DecisionPart*>> user_parts =
+    const std::optional<std::vector<const ContentPart*>> user_parts =
         runtime::decision::user_state_parts(input.state);
     RenderedChat rendered =
         user_parts
@@ -945,7 +945,7 @@ ProcessedDecisionState process_decision_state(const Tokenizer& tokenizer,
     const media::decode::Policy policy = decode_policy(options);
     output.vision_items.reserve(images.size());
     for (std::size_t index = 0; index < images.size(); ++index) {
-        const DecisionPart& part = *images[index];
+        const ContentPart& part = *images[index];
         append_media(output, prepare_decision_image(part, index, options, policy, stats),
                      part.image.bytes);
     }
@@ -983,7 +983,7 @@ DecisionBranchImages::DecisionBranchImages(const Tokenizer& tokenizer,
     }
 }
 
-runtime::decision::BranchImage DecisionBranchImages::add(const DecisionPart& part,
+runtime::decision::BranchImage DecisionBranchImages::add(const ContentPart& part,
                                                          std::size_t image_index) {
     const auto media_error = [&](DecisionMediaErrorKind kind, const char* message) {
         return DecisionMediaError(image_index, kind, message);

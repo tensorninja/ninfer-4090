@@ -25,9 +25,9 @@ namespace fi = frontend_internal;
         if (!(__VA_ARGS__)) { throw std::runtime_error(#__VA_ARGS__); }                            \
     } while (false)
 
-DecisionItem user_item(std::vector<DecisionPart> parts) { return {.parts = std::move(parts)}; }
+DecisionItem user_item(std::vector<ContentPart> parts) { return {.parts = std::move(parts)}; }
 
-std::vector<DecisionPart> text_parts(std::string text) { return {{.text = std::move(text)}}; }
+std::vector<ContentPart> text_parts(std::string text) { return {{.text = std::move(text)}}; }
 
 std::string read_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
@@ -108,8 +108,8 @@ void check_limits(const Frontend& frontend) {
     CHECK(truncated.state.preprocessing_digest == exact.state.preprocessing_digest);
 }
 
-DecisionPart image(int width, int height, std::uint8_t pixel) {
-    DecisionPart part{.kind = DecisionPartKind::Image};
+ContentPart image(int width, int height, std::uint8_t pixel) {
+    ContentPart part{.kind = ContentPartKind::Image};
     const auto header = "P6\n" + std::to_string(width) + " " + std::to_string(height) + "\n255\n";
     part.image.bytes.assign(header.begin(), header.end());
     part.image.bytes.insert(part.image.bytes.end(), width * height * 3, pixel);
@@ -132,7 +132,7 @@ void check_images(const Frontend& frontend, const Frontend& text_only) {
           prompt.state.images.at(0).patch_height == 2);
     CHECK(prompt.state.images.at(1).patch_width == 2 &&
           prompt.state.images.at(1).patch_height == 6);
-    std::vector<DecisionPart>& parts = input.state[0].parts;
+    std::vector<ContentPart>& parts  = input.state[0].parts;
     input.questions[0].instructions  = text_parts("Something else");
     parts[1].detail                  = ImageDetail::Original;
     parts[3].detail                  = ImageDetail::Low;
@@ -165,7 +165,7 @@ void check_images(const Frontend& frontend, const Frontend& text_only) {
     }
 }
 
-DecisionItem item(DecisionItemKind kind, std::vector<DecisionPart> parts, std::string call_id = {},
+DecisionItem item(DecisionItemKind kind, std::vector<ContentPart> parts, std::string call_id = {},
                   std::string name = {}, std::string arguments = {}) {
     return {.kind      = kind,
             .parts     = std::move(parts),
@@ -174,7 +174,7 @@ DecisionItem item(DecisionItemKind kind, std::vector<DecisionPart> parts, std::s
             .arguments = std::move(arguments)};
 }
 
-DecisionPart marked(DecisionPart part) {
+ContentPart marked(ContentPart part) {
     part.cache_breakpoint = true;
     return part;
 }
@@ -244,7 +244,7 @@ void check_transcript(const Frontend& frontend) {
     CHECK(prompt.cache_breakpoints == std::vector<std::uint32_t>{15, 36, 54, 195, 247, 266});
     auto unmarked = state;
     for (DecisionItem& entry : unmarked) {
-        for (DecisionPart& part : entry.parts) { part.cache_breakpoint = false; }
+        for (ContentPart& part : entry.parts) { part.cache_breakpoint = false; }
     }
     const auto plain = prepare_state(frontend, unmarked);
     CHECK(plain.state.token_ids == expected && plain.cache_breakpoints.empty() &&

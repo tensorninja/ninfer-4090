@@ -202,7 +202,7 @@ artifact::Sha256Digest decision_profile_digest(const runtime::decision::Delimite
 }
 
 // Preprocesses one state image into `state` and returns its pad count.
-std::uint32_t prepare_decision_image(const DecisionPart& part, std::uint32_t& remaining,
+std::uint32_t prepare_decision_image(const ContentPart& part, std::uint32_t& remaining,
                                      PreparedPrompt& state) {
     const auto index = state.media.size();
     if (part.image.kind != MediaKind::Image || part.image.media_type.starts_with("video/")) {
@@ -223,7 +223,7 @@ std::uint32_t prepare_decision_image(const DecisionPart& part, std::uint32_t& re
 // A state of only user items: each run of adjacent text escaped as one literal string and each
 // image as `<|content_image|>` and its pads. A text breakpoint snaps back to the last token that
 // ends at or before its byte; an image breakpoint follows the image's last pad.
-void append_user_state(std::span<const DecisionPart* const> parts,
+void append_user_state(std::span<const ContentPart* const> parts,
                        const frontend_internal::Tokenizer& tokenizer, std::uint32_t& remaining,
                        PreparedPrompt& state, std::vector<std::uint32_t>& breakpoints) {
     std::vector<TokenId>& tokens = state.token_ids;
@@ -248,8 +248,8 @@ void append_user_state(std::span<const DecisionPart* const> parts,
         run.clear();
         run_marks.clear();
     };
-    for (const DecisionPart* part : parts) {
-        if (part->kind == DecisionPartKind::Text) {
+    for (const ContentPart* part : parts) {
+        if (part->kind == ContentPartKind::Text) {
             run.push_back(part->text);
             run_marks.push_back(part->cache_breakpoint);
             continue;
@@ -311,8 +311,8 @@ transcript_messages(std::span<const DecisionItem> state) {
         // A list of parts renders as a single string content does; a part list keeps each
         // part's breakpoint.
         message.form = item.parts.empty() ? fi::ContentForm::Absent : fi::ContentForm::Parts;
-        for (const DecisionPart& part : item.parts) {
-            message.parts.push_back({.kind             = part.kind == DecisionPartKind::Image
+        for (const ContentPart& part : item.parts) {
+            message.parts.push_back({.kind             = part.kind == ContentPartKind::Image
                                                              ? fi::ChatPartKind::Image
                                                              : fi::ChatPartKind::Text,
                                      .text             = part.text,
@@ -342,7 +342,7 @@ public:
                          const PreparedPrompt& state, DecisionBranchMedia& media)
         : tokenizer_(tokenizer), remaining_(remaining), state_(state), media_(media) {}
 
-    runtime::decision::BranchImage add(const DecisionPart& part, std::size_t index) {
+    runtime::decision::BranchImage add(const ContentPart& part, std::size_t index) {
         if (part.image.kind != MediaKind::Image || part.image.media_type.starts_with("video/")) {
             throw DecisionMediaError(index, DecisionMediaErrorKind::InvalidMedia,
                                      "decision questions support images, not video");
@@ -434,9 +434,9 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     const auto start = Clock::now();
     std::size_t images = 0;
     for (const DecisionItem& item : input.state) {
-        images += static_cast<std::size_t>(
-            std::ranges::count_if(item.parts, [](const DecisionPart& part) {
-                return part.kind == DecisionPartKind::Image;
+        images +=
+            static_cast<std::size_t>(std::ranges::count_if(item.parts, [](const ContentPart& part) {
+                return part.kind == ContentPartKind::Image;
             }));
     }
     const std::size_t all_images = runtime::decision::count_images(input);
@@ -455,7 +455,7 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     state.token_ids.push_back(impl_->delimiters.state);
     std::uint32_t remaining = impl_->features.vision_max_tokens;
     std::vector<std::uint32_t> breakpoints;
-    const std::optional<std::vector<const DecisionPart*>> user_parts =
+    const std::optional<std::vector<const ContentPart*>> user_parts =
         runtime::decision::user_state_parts(input.state);
     if (user_parts) {
         append_user_state(*user_parts, tokenizer, remaining, state, breakpoints);
@@ -463,8 +463,8 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
         std::vector<std::uint32_t> pads;
         pads.reserve(images);
         for (const DecisionItem& item : input.state) {
-            for (const DecisionPart& part : item.parts) {
-                if (part.kind == DecisionPartKind::Image) {
+            for (const ContentPart& part : item.parts) {
+                if (part.kind == ContentPartKind::Image) {
                     pads.push_back(prepare_decision_image(part, remaining, state));
                 }
             }
@@ -499,7 +499,7 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
         [&](std::string_view run) {
             return tokenizer.encode(run, frontend_internal::AddedTokens::Literal);
         },
-        [&](const DecisionPart& part, std::size_t index) { return branch_images.add(part, index); },
+        [&](const ContentPart& part, std::size_t index) { return branch_images.add(part, index); },
         impl_->delimiters, input, state.token_ids.size(), state.media.size(), prompt);
     state.preprocessing_digest = decision_profile_digest(impl_->delimiters);
     prompt.prepare_seconds     = std::chrono::duration<double>(Clock::now() - start).count();
