@@ -1061,6 +1061,8 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
     DecisionPrompt prompt;
     prompt.cache_breakpoints              = std::move(processed.cache_breakpoints);
+    prompt.cache_key                      = input.cache_key;
+    prompt.cache_mode                     = input.cache_mode;
     prompt.summary.discarded_state_tokens = processed.discarded_state_tokens;
     prompt.summary.images          = static_cast<std::uint32_t>(processed.input.stats.media_items);
     prompt.summary.vision_tokens = static_cast<std::uint32_t>(processed.input.stats.vision_tokens);

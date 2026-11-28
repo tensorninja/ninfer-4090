@@ -258,6 +258,8 @@ struct SequenceState {
     // token, tail hidden, backend KV or checkpoint. Only a later decision of the same adapter
     // continues it; it is never a generation prefix.
     bool decision_state = false;
+    // The prompt-cache partition (`prompt_cache_key`) of the request that left a decision state.
+    std::string decision_partition;
     TurnCheckpoint turn_checkpoint;
     UserTurnAnchor user_turn_anchor;
     // Host ring of past turn checkpoints, ascending by frontier. Populated only when the
@@ -314,6 +316,8 @@ struct RequestControl {
         bool host_input_consumed_pending  = false;
         std::uint32_t reused_state_tokens = 0;
         std::uint32_t state_cursor        = 0;
+        // Interior cache boundaries still to capture, ascending; the front is popped when reached.
+        std::vector<std::uint32_t> capture_frontiers;
         std::size_t next_pass             = 0;
         std::size_t next_long             = 0;
         // Branch tokens of the current long branch already computed, its row (state then
@@ -347,8 +351,11 @@ public:
     // take_decision_lane.
     [[nodiscard]] RequestBasePlan plan_decision_base(const DecisionPrompt& prompt,
                                                      const runtime::ResolvedDecisionOptions& options);
-    [[nodiscard]] RequestPlan plan_decision_for_lane(std::uint32_t lane, const DecisionPrompt& prompt,
-                                                     const RequestBasePlan& base);
+    // `capture_depths` are the interior cache boundaries this request builds (ascending).
+    [[nodiscard]] RequestPlan plan_decision_for_lane(std::uint32_t lane,
+                                                     const DecisionPrompt& prompt,
+                                                     const RequestBasePlan& base,
+                                                     std::span<const std::uint32_t> capture_depths);
     [[nodiscard]] runtime::PrefillStepResult
     start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt, RequestPlan&& plan,
                         runtime::TransientRegion transient);
@@ -357,10 +364,18 @@ public:
         return lane < max_concurrency && sequences[lane].retained &&
                sequences[lane].decision_state;
     }
-    // Image kind `decision_state` (decision_impl.h): a retained decision state published to the
-    // continuation cache under the alias of its exact state row, and restored only by a decision
-    // of exactly that state and adapter.
-    [[nodiscard]] std::optional<std::string> decision_state_alias(const DecisionPrompt& prompt) const;
+
+    // Image kind `decision_state` (decision_impl.h): a decision state prefix at one of the
+    // decision's prompt-cache boundaries, published to the continuation cache under the alias of
+    // its exact prefix, and restored only by a decision whose state begins with that prefix under
+    // the same adapter.
+    [[nodiscard]] std::optional<std::string> decision_state_alias(const DecisionPrompt& prompt,
+                                                                  std::uint32_t depth) const;
+    [[nodiscard]] cache::ContinuationImage decision_state_image(const SequenceState& sequence,
+                                                                std::uint32_t depth,
+                                                                std::int32_t rope_delta,
+                                                                PinnedTransferBuffer& transfer,
+                                                                cudaStream_t stream) const;
     [[nodiscard]] cache::ContinuationImage export_decision_state_background(std::uint32_t lane) const;
     [[nodiscard]] std::uint32_t
     preflight_decision_state_metadata(const cache::SessionCandidateDescriptor& candidate,

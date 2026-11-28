@@ -277,6 +277,8 @@ struct LaneState {
     // draft context. `decision_digest` is the state's preprocessing digest.
     bool decision_state = false;
     artifact::Sha256Digest decision_digest{};
+    // The prompt-cache partition (`prompt_cache_key`) of the request that left a decision state.
+    std::string decision_partition;
 };
 
 // Owning CUDA stream and event handles.
@@ -1007,14 +1009,19 @@ public:
     [[nodiscard]] BasePlan plan_decision_base(const DecisionPrompt& prompt,
                                               const runtime::ResolvedDecisionOptions& options);
     [[nodiscard]] Plan plan_decision_for_lane(std::uint32_t lane, const DecisionPrompt& prompt,
-                                              const BasePlan& base_plan);
+                                              const BasePlan& base_plan,
+                                              std::span<const std::uint32_t> capture_depths);
     [[nodiscard]] runtime::PrefillStepResult start_decision_lane(std::uint32_t lane,
                                                                  DecisionPrompt&& prompt,
                                                                  Plan&& plan_in,
                                                                  runtime::TransientRegion);
     [[nodiscard]] DecisionOutcome take_decision_lane(std::uint32_t lane);
-    [[nodiscard]] std::optional<std::string>
-    decision_state_alias(const DecisionPrompt& prompt) const;
+    [[nodiscard]] std::optional<std::string> decision_state_alias(const DecisionPrompt& prompt,
+                                                                  std::uint32_t depth) const;
+    [[nodiscard]] cache::ContinuationImage
+    decision_state_image(std::uint32_t lane, std::uint32_t depth,
+                         const artifact::Sha256Digest& preprocessing,
+                         PinnedTransferBuffer& transfer, cudaStream_t stream) const;
     [[nodiscard]] cache::ContinuationImage
     export_decision_state_background(std::uint32_t lane) const;
     [[nodiscard]] std::uint32_t

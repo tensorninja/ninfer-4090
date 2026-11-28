@@ -372,7 +372,9 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     }
     const auto& tokenizer = *impl_->tokenizer;
     DecisionPrompt prompt;
-    auto& state = prompt.state;
+    prompt.cache_key  = input.cache_key;
+    prompt.cache_mode = input.cache_mode;
+    auto& state       = prompt.state;
     state.token_ids.push_back(impl_->delimiters.state);
     std::uint32_t remaining = impl_->features.vision_max_tokens;
     std::vector<std::uint32_t> breakpoints;

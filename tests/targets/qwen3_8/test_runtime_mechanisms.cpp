@@ -505,7 +505,8 @@ void test_decision_state_identity() {
     state.rope_delta = -2;
     const ninfer::cache::Bytes key{1, 2, 3};
     const auto prefix  = image::decision_state_prefix(state);
-    const auto alias   = image::decision_state_alias(key, state);
+    const auto alias =
+        image::decision_state_alias(key, state, static_cast<std::uint32_t>(state.token_ids.size()));
     const auto digest  = image::decision_state_digest(prefix, state.rope_delta);
     const auto decoded = image::decode_prefix(prefix);
     q36::detail::ResidentPrefixIdentity resident;
@@ -515,7 +516,8 @@ void test_decision_state_identity() {
     const auto rejects_change = [&](auto change) {
         auto changed = state;
         change(changed);
-        expect(image::decision_state_alias(key, changed) != alias,
+        expect(image::decision_state_alias(
+                   key, changed, static_cast<std::uint32_t>(changed.token_ids.size())) != alias,
                "decision state alias rejects changed state semantics");
         expect(image::decision_state_digest(image::decision_state_prefix(changed),
                                             changed.rope_delta) != digest,

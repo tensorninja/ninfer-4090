@@ -60,7 +60,10 @@ struct DecisionPrompt : DecisionLayout {
     // the last token boundary at or before the part's end; an image part's follows the image's
     // last token.
     std::vector<std::uint32_t> cache_breakpoints;
-    double prepare_seconds = 0.0;
+    // DecisionInput::cache_key and cache_mode; prompt_cache.h derives the cache boundaries.
+    std::string cache_key;
+    PromptCacheMode cache_mode = PromptCacheMode::Implicit;
+    double prepare_seconds     = 0.0;
 };
 
 // What one completed decision produced.

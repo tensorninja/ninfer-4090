@@ -293,8 +293,9 @@ Program<Variant>::plan_decision_base(const DecisionPrompt& prompt,
 template <class Variant>
 RequestPlan<Variant>
 Program<Variant>::plan_decision_for_lane(std::uint32_t lane, const DecisionPrompt& prompt,
-                                         const RequestBasePlan<Variant>& base) {
-    return impl_->plan_decision_for_lane(lane, prompt, base);
+                                         const RequestBasePlan<Variant>& base,
+                                         std::span<const std::uint32_t> capture_depths) {
+    return impl_->plan_decision_for_lane(lane, prompt, base, capture_depths);
 }
 
 template <class Variant>
@@ -316,9 +317,9 @@ bool Program<Variant>::retained_lane_holds_decision(std::uint32_t lane) const no
 }
 
 template <class Variant>
-std::optional<std::string>
-Program<Variant>::decision_state_alias(const DecisionPrompt& prompt) const {
-    return impl_->decision_state_alias(prompt);
+std::optional<std::string> Program<Variant>::decision_state_alias(const DecisionPrompt& prompt,
+                                                                  std::uint32_t depth) const {
+    return impl_->decision_state_alias(prompt, depth);
 }
 
 template <class Variant>

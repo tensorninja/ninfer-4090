@@ -901,6 +901,9 @@ struct DecisionResult {
     // State tokens restored instead of computed, and where they came from.
     std::uint32_t reused_state_tokens = 0;
     ContinuationSource state_source   = ContinuationSource::None;
+    // State tokens this decision wrote to the prompt cache beyond what it reused: the deepest
+    // cache boundary it published minus reused_state_tokens. OpenAI's `cache_write_tokens`.
+    std::uint32_t cache_write_tokens  = 0;
     std::uint32_t branch_passes       = 0;
     std::uint32_t long_branch_chunks  = 0;
     DecisionTimings timings;

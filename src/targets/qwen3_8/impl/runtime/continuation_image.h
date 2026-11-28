@@ -363,8 +363,9 @@ inline std::vector<PromptBoundaryAlias> boundary_aliases(
     return result;
 }
 
-// Image kind `decision_state`: one retained System One decision state, the main-text KV [0, Ls) and
-// the lane's current GDN slot of the state row [<|fim_prefix|>, state...]. It carries no MTP or
+// Image kind `decision_state`: one System One decision state prefix [0, d) of the state row
+// [<|fim_prefix|>, state...], where d is the whole state Ls or a prompt-cache breakpoint inside it:
+// the main-text KV [0, d) and the GDN state at d. It carries no MTP or
 // DFlash state, tail hidden state, sampled token or turn checkpoint, so it is a different state ABI
 // from a chat continuation over the same engine identity: its key extends the chat key and an image
 // of either kind fails the other kind's first identity comparison.
@@ -376,11 +377,36 @@ decision_state_compatibility_key(std::span<const std::uint8_t> continuation_key)
     return std::move(out).finish();
 }
 
-// The canonical exact prefix of a decision state, and its SHA-256, the image's frontier digest.
-inline cache::Bytes decision_state_prefix(const PreparedPromptData& state) {
+// The canonical exact prefix [0, depth) of a decision state row, and its SHA-256, the image's
+// frontier digest. A prefix inside the state keeps only the Vision items it contains; a cache
+// boundary never divides one.
+inline cache::Bytes decision_state_prefix(const std::vector<TokenId>& ledger,
+                                          ResidentPrefixIdentity identity, std::uint32_t depth) {
+    if (depth == 0 || depth > ledger.size() || depth > identity.size()) {
+        throw std::invalid_argument("decision state prefix depth is out of bounds");
+    }
+    identity.truncate(depth);
+    const std::vector<TokenId> tokens(ledger.begin(),
+                                      ledger.begin() + static_cast<std::ptrdiff_t>(depth));
+    return encode_prefix(tokens, identity.export_prefix(depth));
+}
+
+inline cache::Bytes decision_state_prefix(const PreparedPromptData& state, std::uint32_t depth) {
     ResidentPrefixIdentity identity;
     identity.assign(state);
-    return encode_prefix(state.token_ids, identity.export_prefix(state.token_ids.size()));
+    return decision_state_prefix(state.token_ids, std::move(identity), depth);
+}
+
+inline cache::Bytes decision_state_prefix(const PreparedPromptData& state) {
+    return decision_state_prefix(state, static_cast<std::uint32_t>(state.token_ids.size()));
+}
+
+// The MRoPE delta an image of the state prefix [0, depth) is named and verified with. Branches
+// continue at state + rope_delta, so only the whole state carries it; a prefix inside the state
+// is continued by the rest of the state, whose positions the prefix identity already fixes.
+inline std::int32_t decision_state_rope_delta(const PreparedPromptData& state,
+                                              std::uint32_t depth) noexcept {
+    return depth == state.token_ids.size() ? state.rope_delta : 0;
 }
 
 inline cache::Bytes decision_state_digest(std::span<const std::uint8_t> prefix,
@@ -395,22 +421,24 @@ inline cache::Bytes decision_state_digest(std::span<const std::uint8_t> prefix,
     return cache::Bytes(digest.begin(), digest.end());
 }
 
-// Content-addressed alias of a decision state: the exact state row under the decision-state key.
-// Only the whole state is named. A decision continuing a retained shorter state is an L1 lane
-// decision; a cached image serves exactly the state it holds.
+// Content-addressed alias of a decision state prefix [0, depth): the exact prefix of the state row
+// (tokens, types, MRoPE positions and Vision items) under the decision-state key, with the MRoPE
+// delta when the prefix is the whole state. Depths are the decision's prompt-cache boundaries; an
+// image serves exactly the prefix it holds, and the decision prefills the rest of its state.
 inline std::string decision_state_alias(std::span<const std::uint8_t> decision_key,
-                                        const PreparedPromptData& state) {
+                                        const PreparedPromptData& state, std::uint32_t depth) {
     if (state.token_ids.empty() ||
-        state.token_ids.size() > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::invalid_argument("decision state alias needs a state row");
+        state.token_ids.size() > std::numeric_limits<std::uint32_t>::max() || depth == 0 ||
+        depth > state.token_ids.size()) {
+        throw std::invalid_argument("decision state alias needs a state row prefix");
     }
     Writer canonical;
     canonical.string("ninfer/qwen3.8/decision-state-alias");
     canonical.u32(2);
     canonical.blob(decision_key);
-    canonical.u32(static_cast<std::uint32_t>(state.token_ids.size()));
-    canonical.i32(state.rope_delta);
-    canonical.blob(decision_state_prefix(state));
+    canonical.u32(depth);
+    canonical.i32(decision_state_rope_delta(state, depth));
+    canonical.blob(decision_state_prefix(state, depth));
     const cache::Bytes bytes = std::move(canonical).finish();
     artifact::Sha256 hash;
     hash.update(std::as_bytes(std::span(bytes)));

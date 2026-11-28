@@ -1115,6 +1115,15 @@ void test_answers() {
     check(cold["usage"]["input_tokens_details"]["cached_tokens"] == 0 &&
               cold["usage"]["input_tokens"] == 100 && cold["usage"]["total_tokens"] == 100,
           "cold usage counts prefill only");
+    result.reused_state_tokens = 40;
+    result.cache_write_tokens  = 31;
+    const Json written = Json::parse(api::response_body("served-name", result, request.questions));
+    check(written["usage"]["input_tokens_details"] ==
+                  Json{{"cached_tokens", 40}, {"cache_write_tokens", 31}} &&
+              written["usage"]["input_tokens"] == 100,
+          "cache writes are reported beside the reused tokens, both inside input_tokens");
+    result.reused_state_tokens   = 0;
+    result.cache_write_tokens    = 0;
     result.summary.images        = 2;
     result.summary.vision_tokens = 512;
     result.summary.state_tokens += 516;

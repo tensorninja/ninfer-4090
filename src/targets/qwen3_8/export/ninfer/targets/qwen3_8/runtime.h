@@ -232,32 +232,41 @@ public:
     // its state chunks, branch passes and long-branch chunks; it never joins a decode batch. Once
     // advance_prefill_lane reports it complete, take_decision_lane returns its probabilities and
     // leaves the state [0, state_tokens) retained when the plan allows reuse. A retained decision
-    // state is continued only by a later decision of the same adapter.
+    // state is continued only by a later decision of the same adapter and prompt-cache partition
+    // whose cache mode admits its frontier (runtime/decision/prompt_cache.h). `capture_depths`
+    // are the interior cache boundaries this request builds (ascending); the state prefill
+    // captures a `decision_state` image at each one it computes, drained through
+    // take_captured_continuations_lane.
     [[nodiscard]] RequestBasePlan<Variant>
     plan_decision_base(const DecisionPrompt& prompt,
                        const runtime::ResolvedDecisionOptions& options);
-    [[nodiscard]] RequestPlan<Variant> plan_decision_for_lane(std::uint32_t lane,
-                                                              const DecisionPrompt& prompt,
-                                                              const RequestBasePlan<Variant>& base);
+    [[nodiscard]] RequestPlan<Variant>
+    plan_decision_for_lane(std::uint32_t lane, const DecisionPrompt& prompt,
+                           const RequestBasePlan<Variant>& base,
+                           std::span<const std::uint32_t> capture_depths);
     [[nodiscard]] runtime::PrefillStepResult
     start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt, RequestPlan<Variant>&& plan,
                         runtime::TransientRegion transient);
     [[nodiscard]] DecisionOutcome take_decision_lane(std::uint32_t lane);
     [[nodiscard]] bool retained_lane_holds_decision(std::uint32_t lane) const noexcept;
-    // Continuation image kind `decision_state`: a retained decision state, its text KV and GDN
-    // slot only. It is named by the alias of its exact state row (empty for a state that cannot be
-    // named; the caller scopes it by adapter like every alias) and restored only for a decision of
-    // exactly that state and adapter; continuing a shorter retained state stays L1 lane planning.
-    // These calls mirror the chat continuation calls below. A decision call never accepts a chat
-    // image and a chat call never accepts a decision image. The export follows
-    // `fence_lane_for_export` under the same contract as `export_continuation_lane_background`.
-    [[nodiscard]] std::optional<std::string> decision_state_alias(const DecisionPrompt& prompt) const;
+    // Continuation image kind `decision_state`: a decision state prefix [0, d), its text KV and
+    // GDN state only, at one of the decision's prompt-cache boundaries d (the whole state or an
+    // interior breakpoint). It is named by the alias of its exact prefix (empty for a prefix that
+    // cannot be named; the caller scopes it by adapter and partition) and restored only for a
+    // decision whose state begins with that prefix under the same adapter, which then prefills
+    // the rest of its state. These calls mirror the chat continuation calls below. A decision
+    // call never accepts a chat image and a chat call never accepts a decision image. The export
+    // follows `fence_lane_for_export` under the same contract as
+    // `export_continuation_lane_background`.
+    [[nodiscard]] std::optional<std::string> decision_state_alias(const DecisionPrompt& prompt,
+                                                                  std::uint32_t depth) const;
     [[nodiscard]] cache::ContinuationImage
     export_decision_state_background(std::uint32_t lane) const;
     [[nodiscard]] std::uint32_t
     preflight_decision_state_metadata(const cache::SessionCandidateDescriptor& candidate,
                                       const DecisionPrompt& prompt) const noexcept;
-    // The state extent when the image is exactly the decision's state under `adapter`, else zero.
+    // The image's depth when it is exactly a prefix of the decision's state under `adapter`, else
+    // zero.
     [[nodiscard]] std::uint32_t
     preflight_decision_state(const cache::ContinuationImage& image, const DecisionPrompt& prompt,
                              std::int32_t adapter,

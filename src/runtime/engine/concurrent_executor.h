@@ -6,6 +6,7 @@
 #include "ninfer/types.h"
 #include "runtime/cache/continuation_cache.h"
 #include "runtime/contract/types.h"
+#include "runtime/decision/prompt_cache.h"
 #include "runtime/engine/admission_policy.h"
 #include "runtime/engine/continuation_candidate_selection.h"
 #include "runtime/engine/l1_retention_policy.h"
@@ -73,6 +74,29 @@ inline std::string adapter_scoped_alias(std::string_view scope, std::string_view
     scoped += '\x1f';
     scoped += alias;
     return scoped;
+}
+
+// A decision's cache scope: its adapter's, narrowed by the request's `prompt_cache_key` partition
+// (hex-encoded; empty is the shared partition), so a different key never reaches the same alias.
+inline std::string partitioned_scope(std::string scope, std::string_view partition) {
+    if (partition.empty()) { return scope; }
+    static constexpr char kHex[] = "0123456789abcdef";
+    scope += "\x1fkey:";
+    for (const char byte : partition) {
+        const auto value = static_cast<unsigned char>(byte);
+        scope.push_back(kHex[value >> 4]);
+        scope.push_back(kHex[value & 0x0FU]);
+    }
+    return scope;
+}
+
+// Every alias a decision writes stays at least this long in L2 and L3 while idle: the retention
+// OpenAI's `prompt_cache_options.ttl` "30m" names. A tier configured with no expiry keeps none.
+inline constexpr std::chrono::seconds kDecisionMinimumIdleTtl = std::chrono::minutes(30);
+
+[[nodiscard]] inline std::chrono::seconds with_minimum_idle_ttl(std::chrono::seconds configured,
+                                                                std::chrono::seconds minimum) {
+    return configured <= std::chrono::seconds::zero() ? configured : std::max(configured, minimum);
 }
 
 template <class Instance>
@@ -272,37 +296,62 @@ public:
         const std::uint64_t request_id    = claim_outstanding();
         std::shared_ptr<Request> request;
         try {
-            // The exact state is the decision's only cacheable unit. Its alias is namespaced by the
-            // adapter like every chat alias, since the state encodes the adapter's weights, and the
-            // lookup is descriptors only, as for a prompt boundary.
+            // The decision's cacheable units are its state prefixes at its prompt-cache boundaries
+            // (runtime/decision/prompt_cache.h): the whole state and the client's breakpoints. Each
+            // alias is namespaced by the adapter like every chat alias, since the state encodes the
+            // adapter's weights, and by the request's partition; the lookups are descriptors only
+            // and pool into one candidate set, deepest first, as a prompt's boundaries do.
             std::string state_alias;
+            bool publish_state = false;
             CachedContinuation state_continuation;
+            std::vector<StableBoundary> boundaries;
             if (continuation_lookup_enabled(static_cast<bool>(continuation_cache_),
                                             options.allow_prefix_reuse)) {
-                if (std::optional<std::string> alias =
-                        instance_.program->decision_state_alias(prompt)) {
-                    state_alias = adapter_scoped_alias(adapter_scope(options.adapter), *alias);
-                    state_continuation = lookup_continuation(
-                        state_alias, ContinuationAliasKind::StablePrefix, false, true);
+                const std::string scope =
+                    partitioned_scope(adapter_scope(options.adapter), prompt.cache_key);
+                for (const auto& boundary : runtime::decision::cache_boundaries(prompt)) {
+                    std::optional<std::string> alias =
+                        instance_.program->decision_state_alias(prompt, boundary.depth);
+                    if (!alias) { continue; }
+                    StableBoundary entry{.depth   = boundary.depth,
+                                         .publish = boundary.write,
+                                         .alias   = adapter_scoped_alias(scope, *alias)};
+                    CachedContinuation lookup = lookup_continuation(
+                        entry.alias, ContinuationAliasKind::StablePrefix, false, true);
+                    // A written boundary is published only when its alias names no usable image.
+                    // An unavailable entry counts as lapsed and is re-stored.
+                    const bool unpublished =
+                        entry.publish && !lookup.image &&
+                        std::ranges::none_of(lookup.candidates, [](const auto& item) {
+                            return item.status == cache::CacheLookupStatus::Hit;
+                        });
+                    if (boundary.depth == prompt.state_tokens()) {
+                        // The whole state is the retained lane's frontier: published from it at
+                        // completion, so a state reused from L1 is republished only if its alias
+                        // lapsed, and no flight guards it.
+                        if (entry.publish) { state_alias = entry.alias; }
+                        publish_state            = unpublished;
+                        entry.completion_publish = unpublished;
+                    } else {
+                        // An interior breakpoint is captured during the state prefill under a
+                        // write-once flight, as a prompt boundary is.
+                        entry.flight_needed = unpublished;
+                    }
+                    merge_stable_lookup(state_continuation, std::move(lookup));
+                    boundaries.push_back(std::move(entry));
                 }
             }
-            // Published at completion only when the alias names no usable image, so a state reused
-            // from L1 is republished only if its alias lapsed. An unavailable entry counts as
-            // lapsed: a cold recomputation is bit-identical and so re-stores the same content.
-            const bool publish_state =
-                !state_alias.empty() && !state_continuation.image &&
-                std::ranges::none_of(state_continuation.candidates, [](const auto& item) {
-                    return item.status == cache::CacheLookupStatus::Hit;
-                });
-            request = std::make_shared<Request>(request_id,
-                                                DecisionWork{.summary     = prompt.summary,
-                                                             .prompt      = std::move(prompt),
-                                                             .options     = options,
-                                                             .adapter     = std::move(adapter_name),
-                                                             .state_alias = std::move(state_alias),
-                                                             .publish_state = publish_state},
-                                                pending_deadline, submitted, std::move(host_input),
-                                                std::move(state_continuation));
+            request =
+                std::make_shared<Request>(request_id,
+                                          DecisionWork{.summary       = prompt.summary,
+                                                       .prompt        = std::move(prompt),
+                                                       .options       = options,
+                                                       .adapter       = std::move(adapter_name),
+                                                       .state_alias   = std::move(state_alias),
+                                                       .publish_state = publish_state},
+                                          pending_deadline, submitted, std::move(host_input),
+                                          std::move(state_continuation), std::move(boundaries));
+            acquire_stable_flights(request, false);
         } catch (...) {
             release_reserved_capacity();
             throw;
@@ -824,6 +873,8 @@ private:
         std::string boundary_alias;
         std::uint32_t boundary_depth = 0;
         bool decision_state          = false;
+        // Lower bound on the L2/L3 idle TTL the publication stores its image with.
+        std::chrono::seconds minimum_idle_ttl{0};
     };
 
     struct PendingSessionPublication {
@@ -1047,19 +1098,19 @@ private:
         return publication_completed_ >= sequence || publication_stopping_;
     }
 
-    PublicationTicket queue_publication(cache::ContinuationImage image, const std::string& session,
-                                         std::optional<cache::ContentId> expected_head,
-                                         std::optional<std::uint64_t> expected_generation =
-                                             std::nullopt,
-                                         bool immutable = false,
-                                        std::optional<std::pair<std::string, std::uint64_t>>
-                                            stable_flight = std::nullopt) noexcept {
+    PublicationTicket queue_publication(
+        cache::ContinuationImage image, const std::string& session,
+        std::optional<cache::ContentId> expected_head,
+        std::optional<std::uint64_t> expected_generation = std::nullopt, bool immutable = false,
+        std::optional<std::pair<std::string, std::uint64_t>> stable_flight = std::nullopt,
+        std::chrono::seconds minimum_idle_ttl                              = {}) noexcept {
         Publication item{.image               = std::move(image),
                          .session             = session,
                          .expected_head       = std::move(expected_head),
                          .expected_generation = expected_generation,
                          .immutable           = immutable,
-                         .stable_flight       = std::move(stable_flight)};
+                         .stable_flight       = std::move(stable_flight),
+                         .minimum_idle_ttl    = minimum_idle_ttl};
         return enqueue_publication(std::move(item));
     }
 
@@ -1139,15 +1190,16 @@ private:
                                       const std::optional<cache::ContentId>& expected_head,
                                       std::optional<std::uint64_t> expected_generation,
                                       std::optional<cache::SessionPublishOutcome>& outcome,
-                                      bool& threw) noexcept {
+                                      bool& threw,
+                                      std::chrono::seconds minimum_idle_ttl = {}) noexcept {
         PublicationStatus status = PublicationStatus::Failed;
         outcome.reset();
         threw = false;
         try {
             const cache::StoreOptions options{
                 .recompute_cost = static_cast<double>(image.frontier_tokens),
-                .l2_idle_ttl    = publication_l2_ttl_,
-                .l3_idle_ttl    = publication_l3_ttl_,
+                .l2_idle_ttl    = with_minimum_idle_ttl(publication_l2_ttl_, minimum_idle_ttl),
+                .l3_idle_ttl    = with_minimum_idle_ttl(publication_l3_ttl_, minimum_idle_ttl),
             };
             const auto frontier_tokens = image.frontier_tokens;
             if (immutable) {
@@ -1285,9 +1337,10 @@ private:
                 if (export_failed || alias_depth != item.boundary_depth) {
                     threw = true;
                 } else {
-                    boundary_status = run_publication(
-                        item.session.empty() ? std::move(item.image) : item.image,
-                        item.boundary_alias, true, std::nullopt, std::nullopt, outcome, threw);
+                    boundary_status =
+                        run_publication(item.session.empty() ? std::move(item.image) : item.image,
+                                        item.boundary_alias, true, std::nullopt, std::nullopt,
+                                        outcome, threw, item.minimum_idle_ttl);
                 }
                 account_publication(boundary_status, outcome, threw);
             }
@@ -1298,8 +1351,8 @@ private:
                     outcome.reset();
                 } else {
                     status = run_publication(std::move(item.image), item.session, item.immutable,
-                                             item.expected_head, item.expected_generation,
-                                             outcome, threw);
+                                             item.expected_head, item.expected_generation, outcome,
+                                             threw, item.minimum_idle_ttl);
                 }
                 account_publication(status, outcome, threw);
                 item.ticket->store(status, std::memory_order_release);
@@ -1688,25 +1741,26 @@ private:
     };
 
     struct Request {
-        // A System One decision. It has no routing hint, prompt boundaries or output session. Its
-        // state candidates are a lane that retained the same adapter's decision state, planned per
-        // lane, and the cached image of exactly its state, looked up under `state_alias` and
-        // carried as the stable candidate pool.
+        // A System One decision. It has no routing hint or output session. Its state candidates
+        // are a lane that retained a decision state of the same adapter and partition, planned per
+        // lane, and the cached images of its state prefixes at its cache boundaries, looked up at
+        // submission and carried as the stable candidate pool.
         Request(std::uint64_t request_identity, DecisionWork work, Clock::time_point limit,
                 Clock::time_point submit_time, HostInputLease input_lease,
-                CachedContinuation state_continuation)
+                CachedContinuation state_continuation, std::vector<StableBoundary> state_boundaries)
             : id(request_identity), host_input(std::move(input_lease)),
               prompt_summary{.prompt_tokens = work.summary.input_tokens(),
                              .has_media     = work.prompt.state.has_media()},
               prepare_seconds(work.prompt.prepare_seconds), deadline(limit), submitted(submit_time),
-              stable_continuation(std::move(state_continuation)), decision(std::move(work)) {
+              stable_continuation(std::move(state_continuation)),
+              boundaries(std::move(state_boundaries)), decision(std::move(work)) {
             options.execution.adapter            = decision->options.adapter;
             options.execution.allow_prefix_reuse = decision->options.allow_prefix_reuse;
             continuation.lookup_microseconds     = stable_continuation.lookup_microseconds;
             if (!decision->options.allow_prefix_reuse) {
                 continuation.final_miss_reason = ContinuationMissReason::Disabled;
             } else {
-                if (!decision->state_alias.empty()) {
+                if (!boundaries.empty()) {
                     continuation.alias_kind = ContinuationAliasKind::StablePrefix;
                 }
                 continuation.final_miss_reason =
@@ -2721,6 +2775,7 @@ private:
         request->prefill_reused.store(step.summary.reused_prompt_tokens,
                                       std::memory_order_relaxed);
         consume_service_work(request, 1);
+        publish_captured_boundaries(request, kDecisionMinimumIdleTtl);
         if (cancel_at_boundary) {
             leave_prefill(lane);
             instance_.program->abort_lane(lane);
@@ -2730,6 +2785,7 @@ private:
             return;
         }
         if (!step.complete) { return; }
+        release_stable_builders(request);
 
         leave_prefill(lane);
         request->begin = step.summary;
@@ -2773,6 +2829,12 @@ private:
             retained_digest_cache_[lane].clear();
             retained_checkpoints_cache_[lane].clear();
         }
+        // What this request wrote beyond what it reused: its deepest queued boundary.
+        result.cache_write_tokens =
+            request->deepest_published_depth > result.reused_state_tokens
+                ? request->deepest_published_depth - result.reused_state_tokens
+                : 0;
+        request->continuation.cache_write_tokens = result.cache_write_tokens;
         account_continuation(*request);
         remove_completed_slot(lane);
         (void)enforce_l1_retention();
@@ -2802,8 +2864,9 @@ private:
             Publication job;
             job.export_lane    = lane;
             job.decision_state = true;
-            job.boundary_alias = work.state_alias;
-            job.boundary_depth = work.summary.state_tokens;
+            job.boundary_alias   = work.state_alias;
+            job.boundary_depth   = work.summary.state_tokens;
+            job.minimum_idle_ttl = kDecisionMinimumIdleTtl;
             instance_.program->fence_lane_for_export(lane);
             if (enqueue_publication(std::move(job))) {
                 request->deepest_published_depth = work.summary.state_tokens;
@@ -2818,7 +2881,43 @@ private:
         cumulative_stats_.worker_publish_seconds += publish_seconds;
     }
 
+    // Queues the images the lane captured at the boundaries this request builds during its last
+    // prefill unit, each under its write-once flight, with `minimum_idle_ttl` as its retention.
+    void publish_captured_boundaries(const std::shared_ptr<Request>& request,
+                                     std::chrono::seconds minimum_idle_ttl) noexcept {
+        if (!continuation_cache_ || !request->options.execution.allow_prefix_reuse ||
+            !request->lane || request->boundaries.empty()) {
+            return;
+        }
+        try {
+            for (auto& captured :
+                 instance_.program->take_captured_continuations_lane(*request->lane)) {
+                const auto boundary =
+                    std::ranges::find_if(request->boundaries, [&](const StableBoundary& candidate) {
+                        return candidate.depth == captured.depth && candidate.builder &&
+                               !candidate.publication_pending;
+                    });
+                // The plan captures only at depths this request builds, so an image without
+                // a builder role is a flight released underneath it; dropping it is correct.
+                if (boundary == request->boundaries.end()) { continue; }
+                auto ticket = queue_publication(
+                    std::move(captured.image), boundary->alias, std::nullopt, std::nullopt, true,
+                    std::pair<std::string, std::uint64_t>{boundary->alias, request->id},
+                    minimum_idle_ttl);
+                if (ticket) {
+                    boundary->publication_pending = true;
+                    request->deepest_published_depth =
+                        std::max(request->deepest_published_depth, captured.depth);
+                    request->continuation.completion_publication_queued = true;
+                } else {
+                    release_stable_builder(request, *boundary);
+                }
+            }
+        } catch (...) { release_stable_builders(request); }
+    }
+
     void complete_decision(const std::shared_ptr<Request>& request) {
+        release_stable_builders(request);
         release_planning_state(request);
         {
             std::lock_guard lock(request->mutex);
@@ -2847,33 +2946,7 @@ private:
                                       std::memory_order_relaxed);
         consume_service_work(request, 1);
         if (step.host_input_consumed || step.complete) { request->host_input.reset(); }
-        if (continuation_cache_ && request->options.execution.allow_prefix_reuse && request->lane &&
-            !request->boundaries.empty()) {
-            try {
-                for (auto& captured :
-                     instance_.program->take_captured_continuations_lane(*request->lane)) {
-                    const auto boundary = std::ranges::find_if(
-                        request->boundaries, [&](const StableBoundary& candidate) {
-                            return candidate.depth == captured.depth && candidate.builder &&
-                                   !candidate.publication_pending;
-                        });
-                    // The plan captures only at depths this request builds, so an image without
-                    // a builder role is a flight released underneath it; dropping it is correct.
-                    if (boundary == request->boundaries.end()) { continue; }
-                    auto ticket = queue_publication(
-                        std::move(captured.image), boundary->alias, std::nullopt, std::nullopt,
-                        true, std::pair<std::string, std::uint64_t>{boundary->alias, request->id});
-                    if (ticket) {
-                        boundary->publication_pending = true;
-                        request->deepest_published_depth =
-                            std::max(request->deepest_published_depth, captured.depth);
-                        request->continuation.completion_publication_queued = true;
-                    } else {
-                        release_stable_builder(request, *boundary);
-                    }
-                }
-            } catch (...) { release_stable_builders(request); }
-        }
+        publish_captured_boundaries(request, std::chrono::seconds::zero());
         if (step.complete) { release_stable_builders(request); }
         if (cancel_at_boundary) {
             if (!request->lane) { throw std::logic_error("cancelled prefill has no request lane"); }
@@ -3077,7 +3150,8 @@ private:
         if constexpr (kDecisions) {
             if (request->decision) {
                 request->lane_plans[lane].emplace(instance_.program->plan_decision_for_lane(
-                    lane, request->decision->prompt, *request->base_plan));
+                    lane, request->decision->prompt, *request->base_plan,
+                    capture_depths(*request)));
             }
         }
         if (!request->lane_plans[lane]) {

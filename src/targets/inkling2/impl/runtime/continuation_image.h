@@ -429,12 +429,14 @@ decode_boundary(std::span<const std::uint8_t> bytes) {
 
 // ------------------------------------------------------------------------- decision states
 
-// Image kind `decision_state`: one retained System One decision state of S tokens, the global KV
-// [0, S) and the lane state at S over the sliding visits only (no draft layers), with no sampled
-// token or turn checkpoint. Its key extends the chat key, so an image of either kind fails the
-// other kind's first identity comparison. The frontier digest and the alias cover the canonical
-// prefix of the state row and the frontend's preprocessing digest; the metadata names the
-// decision adapter whose weights the state encodes.
+// Image kind `decision_state`: one System One decision state prefix of d tokens, where d is the
+// whole state S or a prompt-cache breakpoint inside it: the global KV [0, d) and the lane state at
+// d over the sliding visits only (no draft layers), with no sampled token or turn checkpoint. Its
+// key extends the chat key, so an image of either kind fails the other kind's first identity
+// comparison. The frontier digest and the alias cover the canonical prefix [0, d) of the state row
+// (tokens, and the identity and first pad of every image inside it) and, for the whole state, the
+// frontend's preprocessing digest; the metadata names the decision adapter whose weights the state
+// encodes.
 [[nodiscard]] inline cache::Bytes
 decision_state_compatibility_key(std::span<const std::uint8_t> continuation_key,
                                  std::size_t target_planes) {
@@ -445,8 +447,25 @@ decision_state_compatibility_key(std::span<const std::uint8_t> continuation_key,
     return std::move(out).finish();
 }
 
+[[nodiscard]] inline cache::Bytes decision_state_prefix(const PreparedPrompt& state,
+                                                        std::uint32_t depth) {
+    if (depth == 0 || depth > state.token_ids.size()) {
+        throw std::invalid_argument("decision state prefix depth is out of bounds");
+    }
+    return encode_prefix(std::span<const TokenId>(state.token_ids).first(depth), state.media);
+}
+
 [[nodiscard]] inline cache::Bytes decision_state_prefix(const PreparedPrompt& state) {
-    return encode_prefix(state.token_ids, state.media);
+    return decision_state_prefix(state, static_cast<std::uint32_t>(state.token_ids.size()));
+}
+
+// The preprocessing digest an image of the state prefix [0, d) is named and verified with. The
+// frontend's digest covers the whole state row, so only the whole state carries it; a prefix
+// inside the state is identified by its canonical prefix alone, under the build's one decision
+// image preprocessing profile.
+[[nodiscard]] inline artifact::Sha256Digest
+decision_state_preprocessing(const PreparedPrompt& state, std::uint32_t depth) {
+    return depth == state.token_ids.size() ? state.preprocessing_digest : artifact::Sha256Digest{};
 }
 
 [[nodiscard]] inline cache::Bytes
@@ -459,17 +478,20 @@ decision_state_digest(std::span<const std::uint8_t> prefix,
 }
 
 [[nodiscard]] inline std::string decision_state_alias(std::span<const std::uint8_t> decision_key,
-                                                      const PreparedPrompt& state) {
+                                                      const PreparedPrompt& state,
+                                                      std::uint32_t depth) {
     if (state.token_ids.empty() ||
-        state.token_ids.size() > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::invalid_argument("decision state alias needs a state row");
+        state.token_ids.size() > std::numeric_limits<std::uint32_t>::max() || depth == 0 ||
+        depth > state.token_ids.size()) {
+        throw std::invalid_argument("decision state alias needs a state row prefix");
     }
     Writer canonical;
     canonical.string("ninfer/inkling2/decision-state-alias");
     canonical.u32(kImageVersion);
     canonical.blob(decision_key);
-    canonical.u32(static_cast<std::uint32_t>(state.token_ids.size()));
-    canonical.blob(decision_state_digest(decision_state_prefix(state), state.preprocessing_digest));
+    canonical.u32(depth);
+    canonical.blob(decision_state_digest(decision_state_prefix(state, depth),
+                                         decision_state_preprocessing(state, depth)));
     const cache::Bytes digest = sha256(std::move(canonical).finish());
     constexpr char hex[]      = "0123456789abcdef";
     std::string alias("@decision/inkling2/v1/");

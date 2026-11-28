@@ -75,7 +75,8 @@ std::string response_body(std::string_view model, const DecisionResult& result,
     const auto input_tokens = result.summary.input_tokens();
     Json usage              = {{"input_tokens", input_tokens},
                                {"input_tokens_details",
-                                {{"cached_tokens", result.reused_state_tokens}, {"cache_write_tokens", 0}}},
+                                {{"cached_tokens", result.reused_state_tokens},
+                                 {"cache_write_tokens", result.cache_write_tokens}}},
                                {"output_tokens", 0},
                                {"output_tokens_details", {{"reasoning_tokens", 0}}},
                                {"total_tokens", input_tokens}};

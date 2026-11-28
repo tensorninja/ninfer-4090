@@ -15,6 +15,7 @@
 #include "ninfer/ops/pointer_head.h"
 #include "ninfer/ops/scatter.h"
 #include "runtime/decision/plan.h"
+#include "runtime/decision/prompt_cache.h"
 
 #include <cuda_runtime.h>
 
@@ -44,10 +45,20 @@ namespace decision_detail {
                               image::prefix_media(lane.media, depth));
 }
 
-[[nodiscard]] inline std::uint64_t state_units(std::uint32_t state, std::uint32_t reuse_base,
-                                               std::uint32_t chunk) noexcept {
+// State chunks from `reuse_base`, each split at the next capture frontier (ascending `captures`,
+// all past `reuse_base` and inside the state), as decision_state_unit issues them.
+[[nodiscard]] inline std::uint64_t
+state_units(std::uint32_t state, std::uint32_t reuse_base, std::uint32_t chunk,
+            std::span<const std::uint32_t> captures = {}) noexcept {
+    std::uint64_t units = 0;
+    for (const std::uint32_t end : captures) {
+        if (end <= reuse_base || end >= state) { continue; }
+        units += 1ULL + (static_cast<std::uint64_t>(end - reuse_base) - 1ULL) / chunk;
+        reuse_base = end;
+    }
     const std::uint32_t suffix = state - reuse_base;
-    return suffix == 0 ? 0ULL : 1ULL + (static_cast<std::uint64_t>(suffix) - 1ULL) / chunk;
+    return units +
+           (suffix == 0 ? 0ULL : 1ULL + (static_cast<std::uint64_t>(suffix) - 1ULL) / chunk);
 }
 
 inline void upload_i32(std::span<const std::int32_t> host, const Tensor& device,
@@ -130,11 +141,13 @@ auto ProgramImpl<Variant>::plan_decision_base(
     return BasePlan(std::move(base));
 }
 
-// Only a retained decision state of the same adapter continues: its rings and conv slot exist
-// only at its own frontier, so that frontier must be a prefix of this state.
+// Only a retained decision state of the same adapter and prompt-cache partition continues: its
+// rings and conv slot exist only at its own frontier, so that frontier must be a prefix of this
+// state the request's cache mode lets it reuse.
 template <class Variant>
-auto ProgramImpl<Variant>::plan_decision_for_lane(std::uint32_t lane, const DecisionPrompt& prompt,
-                                                  const BasePlan& base_plan) -> Plan {
+auto ProgramImpl<Variant>::plan_decision_for_lane(
+    std::uint32_t lane, const DecisionPrompt& prompt, const BasePlan& base_plan,
+    std::span<const std::uint32_t> capture_depths) -> Plan {
     require_lane(lane);
     if (running(lanes[lane])) {
         throw std::logic_error("cannot plan a request while the lane is active");
@@ -157,8 +170,9 @@ auto ProgramImpl<Variant>::plan_decision_for_lane(std::uint32_t lane, const Deci
     plan->decision            = base.decision;
     const LaneState& state    = lanes[lane];
     if (base.reusable && state.retained && state.kv && state.decision_state &&
-        state.adapter == base.adapter &&
-        decision_detail::continues_state(state, prompt.state, state.execution_frontier)) {
+        state.adapter == base.adapter && state.decision_partition == prompt.cache_key &&
+        decision_detail::continues_state(state, prompt.state, state.execution_frontier) &&
+        runtime::decision::l1_continues(prompt, state.execution_frontier)) {
         plan->reuse      = PrefixReusePath::AppendAtFrontier;
         plan->reuse_base = state.execution_frontier;
     }
@@ -167,12 +181,14 @@ auto ProgramImpl<Variant>::plan_decision_for_lane(std::uint32_t lane, const Deci
         plan->reuse_base = 0;
     }
     plan->summary.reusable_prompt_tokens = plan->reuse_base;
+    plan->capture_frontiers =
+        runtime::decision::capture_frontiers(prompt, capture_depths, plan->reuse_base);
     const bool needs_encoder              = media_after(prompt.state, plan->reuse_base);
     plan->summary.kv_tail_pages           = needs_encoder ? tail.tail_pages() : 0;
     plan->summary.admission.main_kv_pages = plan->kv_page_entitlement + plan->summary.kv_tail_pages;
     plan->summary.service_work_quanta =
-        decision_detail::state_units(decision.state_tokens, plan->reuse_base,
-                                     decision.pass_columns) +
+        decision_detail::state_units(decision.state_tokens, plan->reuse_base, decision.pass_columns,
+                                     plan->capture_frontiers) +
         decision.branch_units;
     return Plan(std::move(plan));
 }
@@ -218,8 +234,9 @@ ProgramImpl<Variant>::start_decision_lane(std::uint32_t lane, DecisionPrompt&& p
         }
         state.checkpoint     = {};
         state.retained       = false;
-        state.decision_state = false;
-        state.adapter        = plan.adapter;
+        state.decision_state     = false;
+        state.decision_partition = prompt.cache_key;
+        state.adapter            = plan.adapter;
         if (plan.summary.kv_tail_pages) { acquire_vision(state); }
         state.kv->materialize_tokens(decision->state_tokens + decision->scratch_extent,
                                      device.stream);
@@ -236,7 +253,7 @@ ProgramImpl<Variant>::start_decision_lane(std::uint32_t lane, DecisionPrompt&& p
         state.reuse_base         = base;
         state.reuse              = plan.reuse;
         state.reusable           = false;
-        state.capture_frontiers.clear();
+        state.capture_frontiers  = plan.capture_frontiers;
         state.captured.clear();
         state.prompt.reset();
         const std::size_t questions = prompt.branches.size();
@@ -412,7 +429,10 @@ std::uint32_t ProgramImpl<Variant>::decision_state_unit(std::uint32_t lane, Deci
     LaneState& state          = lanes[lane];
     const std::uint32_t begin = run.state_cursor;
     const std::uint32_t total = run.plan->state_tokens;
-    const std::uint32_t width = std::min(run.plan->pass_columns, total - begin);
+    // A chunk ends on the next capture frontier so the state there can be exported.
+    const std::uint32_t width = std::min(
+        {run.plan->pass_columns, total - begin,
+         state.capture_frontiers.empty() ? total : state.capture_frontiers.front() - begin});
     const std::span<const TokenId> ids(run.prompt.state.token_ids);
     SpanControl span = stage_decision_span(lane, ids.subspan(begin, width), begin, {});
     if (run.prompt.state.has_media() && (!encoder_work || state.vision_lease)) {
@@ -428,6 +448,13 @@ std::uint32_t ProgramImpl<Variant>::decision_state_unit(std::uint32_t lane, Deci
     run.state_cursor += width;
     state.execution_frontier = run.state_cursor;
     state.ledger_frontier    = run.state_cursor;
+    if (!state.capture_frontiers.empty() && run.state_cursor == state.capture_frontiers.front()) {
+        state.captured.push_back(CapturedContinuation{
+            .depth = run.state_cursor,
+            .image = decision_state_image(lane, run.state_cursor, artifact::Sha256Digest{},
+                                          continuation_transfer, device.stream)});
+        state.capture_frontiers.erase(state.capture_frontiers.begin());
+    }
     return width;
 }
 
@@ -564,15 +591,47 @@ DecisionOutcome ProgramImpl<Variant>::take_decision_lane(std::uint32_t lane) {
 // ------------------------------------------------------------------ decision-state images
 
 template <class Variant>
-std::optional<std::string>
-ProgramImpl<Variant>::decision_state_alias(const DecisionPrompt& prompt) const {
+std::optional<std::string> ProgramImpl<Variant>::decision_state_alias(const DecisionPrompt& prompt,
+                                                                      std::uint32_t depth) const {
     const std::uint32_t state = prompt.state_tokens();
-    if (state == 0 || state > capacity || state != prompt.state.token_ids.size()) {
+    if (state == 0 || state > capacity || state != prompt.state.token_ids.size() || depth == 0 ||
+        depth > state) {
         return std::nullopt;
     }
     try {
-        return image::decision_state_alias(decision_key, prompt.state);
+        return image::decision_state_alias(decision_key, prompt.state, depth);
     } catch (...) { return std::nullopt; }
+}
+
+// The lane's decision state prefix [0, depth): its global KV and the sliding-visit rings and conv
+// slot, which must hold the state at `depth`. `preprocessing` is the whole state's digest, zero
+// inside it.
+template <class Variant>
+cache::ContinuationImage ProgramImpl<Variant>::decision_state_image(
+    std::uint32_t lane, std::uint32_t depth, const artifact::Sha256Digest& preprocessing,
+    PinnedTransferBuffer& transfer, cudaStream_t stream) const {
+    const LaneState& state = lanes[lane];
+    if (!state.kv || depth == 0 || depth > capacity || state.execution_frontier != depth ||
+        state.ledger.size() < depth || state.adapter < 0) {
+        throw std::logic_error("lane holds no exportable decision state prefix");
+    }
+    cache::ContinuationImage out;
+    out.format_version    = image::kImageVersion;
+    out.compatibility_key = decision_key;
+    out.frontier_tokens   = depth;
+    out.prefix_identity =
+        image::encode_prefix(std::span<const TokenId>(state.ledger).first(depth), state.media);
+    out.frontier_prefix_digest = image::decision_state_digest(out.prefix_identity, preprocessing);
+    out.frontier_metadata      = image::encode_decision_state(
+        image::DecisionStateMetadata{.state_tokens  = depth,
+                                          .adapter       = adapter_fingerprint(state.adapter),
+                                          .preprocessing = preprocessing});
+    image::emit_paged(out.segments, export_paged_kv_logical(*state.kv, depth, transfer, stream,
+                                                            target_plane_count()));
+    cache::Bytes lane_bytes;
+    lane_to_bytes(lane, depth, kDecisionRingLayers, lane_bytes, transfer, stream);
+    out.segments.emplace(image::kLaneSegment, std::move(lane_bytes));
+    return out;
 }
 
 template <class Variant>
@@ -583,29 +642,12 @@ ProgramImpl<Variant>::export_decision_state_background(std::uint32_t lane) const
     const LaneState& state       = lanes[lane];
     const std::uint32_t frontier = state.execution_frontier;
     if (!state.retained || !state.decision_state || state.lifecycle != Lifecycle::Complete ||
-        !state.kv || frontier == 0 || frontier > capacity || state.ledger.size() != frontier ||
-        state.adapter < 0) {
+        state.ledger.size() != frontier) {
         throw std::logic_error("lane holds no complete exportable decision state");
     }
-    cache::ContinuationImage out;
-    out.format_version    = image::kImageVersion;
-    out.compatibility_key = decision_key;
-    out.frontier_tokens   = frontier;
-    out.prefix_identity   = image::encode_prefix(state.ledger, state.media);
-    out.frontier_prefix_digest =
-        image::decision_state_digest(out.prefix_identity, state.decision_digest);
-    out.frontier_metadata = image::encode_decision_state(
-        image::DecisionStateMetadata{.state_tokens  = frontier,
-                                     .adapter       = adapter_fingerprint(state.adapter),
-                                     .preprocessing = state.decision_digest});
-    image::emit_paged(out.segments,
-                      export_paged_kv_logical(*state.kv, frontier, export_transfer,
-                                              export_stream.get(), target_plane_count()));
-    cache::Bytes lane_bytes;
-    lane_to_bytes(lane, frontier, kDecisionRingLayers, lane_bytes, export_transfer,
-                  export_stream.get());
-    out.segments.emplace(image::kLaneSegment, std::move(lane_bytes));
-    return out;
+    // Published right after the decision that left it, so the retained state is that whole state.
+    return decision_state_image(lane, frontier, state.decision_digest, export_transfer,
+                                export_stream.get());
 }
 
 template <class Variant>
@@ -615,14 +657,16 @@ std::uint32_t ProgramImpl<Variant>::preflight_decision_state_metadata(
     if (candidate.status != cache::CacheLookupStatus::Hit ||
         candidate.image_format_version != image::kImageVersion ||
         candidate.compatibility_key != decision_key || state == 0 || state > capacity ||
-        state != prompt.state.token_ids.size() || candidate.frontier_tokens != state ||
-        candidate.boundary_tokens != 0 || !candidate.boundary_prefix_digest.empty()) {
+        state != prompt.state.token_ids.size() || candidate.frontier_tokens == 0 ||
+        candidate.frontier_tokens > state || candidate.boundary_tokens != 0 ||
+        !candidate.boundary_prefix_digest.empty()) {
         return 0;
     }
-    return image::decision_state_digest(image::decision_state_prefix(prompt.state),
-                                        prompt.state.preprocessing_digest) ==
+    const auto depth = static_cast<std::uint32_t>(candidate.frontier_tokens);
+    return image::decision_state_digest(image::decision_state_prefix(prompt.state, depth),
+                                        image::decision_state_preprocessing(prompt.state, depth)) ==
                    candidate.frontier_prefix_digest
-               ? state
+               ? depth
                : 0;
 }
 
@@ -635,17 +679,19 @@ ProgramImpl<Variant>::preflight_decision_state(const cache::ContinuationImage& c
     const std::uint32_t state = prompt.state_tokens();
     if (candidate.format_version != image::kImageVersion ||
         candidate.compatibility_key != decision_key || state == 0 || state > capacity ||
-        state != prompt.state.token_ids.size() || candidate.frontier_tokens != state ||
-        candidate.boundary_tokens != 0 || !candidate.boundary_prefix_digest.empty() ||
-        !candidate.boundary_metadata.empty() || !model.lora || adapter < 0 ||
+        state != prompt.state.token_ids.size() || candidate.frontier_tokens == 0 ||
+        candidate.frontier_tokens > state || candidate.boundary_tokens != 0 ||
+        !candidate.boundary_prefix_digest.empty() || !candidate.boundary_metadata.empty() ||
+        !model.lora || adapter < 0 ||
         static_cast<std::size_t>(adapter) >= model.lora->fingerprints.size()) {
         return 0;
     }
-    const cache::Bytes expected = image::decision_state_prefix(prompt.state);
+    const auto depth            = static_cast<std::uint32_t>(candidate.frontier_tokens);
+    const cache::Bytes expected = image::decision_state_prefix(prompt.state, depth);
     const bool exact            = candidate.prefix_identity == expected;
     if (divergence != nullptr) {
         if (exact) {
-            *divergence = state;
+            *divergence = depth;
         } else {
             std::vector<ImageIdentity> media;
             const std::vector<TokenId> ledger = image::decode_prefix(
@@ -656,15 +702,15 @@ ProgramImpl<Variant>::preflight_decision_state(const cache::ContinuationImage& c
     }
     const image::DecisionStateMetadata metadata =
         image::decode_decision_state(candidate.frontier_metadata);
-    if (!exact || metadata.state_tokens != state ||
+    if (!exact || metadata.state_tokens != depth ||
         metadata.adapter != adapter_fingerprint(adapter) ||
-        metadata.preprocessing != prompt.state.preprocessing_digest ||
+        metadata.preprocessing != image::decision_state_preprocessing(prompt.state, depth) ||
         candidate.frontier_prefix_digest !=
             image::decision_state_digest(expected, metadata.preprocessing) ||
         !image::has_inventory(candidate, image::segment_inventory(target_plane_count(), false))) {
         return 0;
     }
-    return state;
+    return depth;
 }
 
 template <class Variant>
@@ -699,15 +745,15 @@ ContinuationRestoreFailure ProgramImpl<Variant>::import_decision_state_lane(
     if (lane >= max_concurrency || running(lanes[lane]) || lanes[lane].retained || lanes[lane].kv) {
         return Failure::LaneUnavailable;
     }
-    const std::uint32_t state = preflight_decision_state(candidate, prompt, adapter, nullptr);
-    if (state == 0) { return Failure::VerifyDepthMismatch; }
-    if (decoded.global_kv.valid_tokens != state || decoded.checkpoint ||
-        decoded.lane.size() != lane_state_bytes(state, kDecisionRingLayers)) {
+    const std::uint32_t depth = preflight_decision_state(candidate, prompt, adapter, nullptr);
+    if (depth == 0) { return Failure::VerifyDepthMismatch; }
+    if (decoded.global_kv.valid_tokens != depth || decoded.checkpoint ||
+        decoded.lane.size() != lane_state_bytes(depth, kDecisionRingLayers)) {
         return Failure::MetadataMismatch;
     }
     // The decision's planned entitlement, long-branch scratch included, as a cold admission
     // reserves.
-    const std::uint32_t pages = std::max(pages_for_tokens(state), entitlement.text_pages);
+    const std::uint32_t pages = std::max(pages_for_tokens(depth), entitlement.text_pages);
     if (!kv_reservation_fits(pages, 0)) { return Failure::KvReservationExhausted; }
     LaneState& lane_state = lanes[lane];
     try {
@@ -718,15 +764,18 @@ ContinuationRestoreFailure ProgramImpl<Variant>::import_decision_state_lane(
                                 device.stream, target_plane_count());
         lane_state.kv->bind_row(static_cast<std::int32_t>(lane), device.stream);
         lane_state.conv_slot = 0;
-        bytes_to_lane(lane, state, kDecisionRingLayers, decoded.lane, continuation_transfer,
+        bytes_to_lane(lane, depth, kDecisionRingLayers, decoded.lane, continuation_transfer,
                       device.stream);
         device.synchronize();
-        // Exactly the lane take_decision_lane leaves for this state.
-        lane_state.ledger             = prompt.state.token_ids;
-        lane_state.media              = prompt.state.media;
-        lane_state.decision_digest    = prompt.state.preprocessing_digest;
-        lane_state.execution_frontier = state;
-        lane_state.ledger_frontier    = state;
+        // Exactly the lane take_decision_lane leaves for a decision state of `depth` tokens.
+        lane_state.ledger.assign(prompt.state.token_ids.begin(),
+                                 prompt.state.token_ids.begin() + depth);
+        const auto media = image::prefix_media(prompt.state.media, depth);
+        lane_state.media.assign(media.begin(), media.end());
+        lane_state.decision_digest    = image::decision_state_preprocessing(prompt.state, depth);
+        lane_state.decision_partition = prompt.cache_key;
+        lane_state.execution_frontier = depth;
+        lane_state.ledger_frontier    = depth;
         lane_state.prompt.reset();
         lane_state.adapter        = adapter;
         lane_state.pending        = PendingKind::None;

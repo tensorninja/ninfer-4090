@@ -169,21 +169,27 @@ public:
     // System One decisions: a prefill-only lane whose units are its state chunks, branch passes
     // and long-branch chunks. take_decision_lane returns the probabilities and, when the plan
     // allows reuse, leaves the state [0, state_tokens) retained for a later decision of the same
-    // adapter. A decision-state image (`@decision/inkling2/v1/` aliases) serves only a decision of
-    // exactly that state, adapter and preprocessing.
+    // adapter and prompt-cache partition whose cache mode admits its frontier
+    // (runtime/decision/prompt_cache.h). A decision-state image (`@decision/inkling2/v1/`
+    // aliases) holds a state prefix at one of the decision's cache boundaries, the whole state or
+    // an interior breakpoint, and serves only a decision whose state begins with exactly that
+    // prefix under the same adapter. `capture_depths` are the interior boundaries this request
+    // builds (ascending); the state prefill captures an image at each one it computes, drained
+    // through take_captured_continuations_lane.
     [[nodiscard]] RequestBasePlan<Variant>
     plan_decision_base(const DecisionPrompt& prompt,
                        const runtime::ResolvedDecisionOptions& options);
-    [[nodiscard]] RequestPlan<Variant> plan_decision_for_lane(std::uint32_t lane,
-                                                              const DecisionPrompt& prompt,
-                                                              const RequestBasePlan<Variant>& base);
+    [[nodiscard]] RequestPlan<Variant>
+    plan_decision_for_lane(std::uint32_t lane, const DecisionPrompt& prompt,
+                           const RequestBasePlan<Variant>& base,
+                           std::span<const std::uint32_t> capture_depths);
     [[nodiscard]] runtime::PrefillStepResult
     start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt, RequestPlan<Variant>&& plan,
                         runtime::TransientRegion transient);
     [[nodiscard]] DecisionOutcome take_decision_lane(std::uint32_t lane);
     [[nodiscard]] bool retained_lane_holds_decision(std::uint32_t lane) const noexcept;
-    [[nodiscard]] std::optional<std::string>
-    decision_state_alias(const DecisionPrompt& prompt) const;
+    [[nodiscard]] std::optional<std::string> decision_state_alias(const DecisionPrompt& prompt,
+                                                                  std::uint32_t depth) const;
     [[nodiscard]] cache::ContinuationImage
     export_decision_state_background(std::uint32_t lane) const;
     [[nodiscard]] std::uint32_t

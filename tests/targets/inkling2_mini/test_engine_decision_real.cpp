@@ -366,6 +366,161 @@ void verify_prefix_continuation(ninfer::Engine& engine) {
               << max_difference(prefix, cold) << '\n';
 }
 
+// `marked` items of eight sentences, each ending in an explicit breakpoint, then an unmarked
+// item. States built from the same seed share their tokens up to every breakpoint. ticket_text
+// repeats when seeds differ by a multiple of 125, so segment and tail seeds keep apart mod 125.
+ninfer::DecisionInput marked_decision(std::uint32_t seed, std::uint32_t marked,
+                                      std::uint32_t tail_seed, std::string key,
+                                      ninfer::PromptCacheMode mode) {
+    ninfer::DecisionInput input{
+        .questions = triage_questions(), .cache_key = std::move(key), .cache_mode = mode};
+    for (std::uint32_t item = 0; item < marked; ++item) {
+        input.state.push_back(
+            {.parts = {{.text = ticket_text(8, seed * 10U + item), .cache_breakpoint = true}}});
+    }
+    input.state.push_back({.parts = {{.text = ticket_text(8, tail_seed)}}});
+    return input;
+}
+
+std::uint64_t publication_outcomes(const ninfer::RuntimeStats& stats) {
+    return stats.continuation_publication_successes + stats.continuation_publication_failures +
+           stats.continuation_publication_superseded + stats.continuation_publication_coalesced;
+}
+
+// Waits for `expected` publication outcomes beyond `before`, lets a stray one land, and returns
+// how many of them succeeded.
+std::uint64_t settled_publications(const ninfer::Engine& engine, const ninfer::RuntimeStats& before,
+                                   std::uint64_t expected) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (publication_outcomes(engine.runtime_stats()) < publication_outcomes(before) + expected &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const ninfer::RuntimeStats after = engine.runtime_stats();
+    if (publication_outcomes(after) != publication_outcomes(before) + expected) {
+        return ~std::uint64_t{0};
+    }
+    return after.continuation_publication_successes - before.continuation_publication_successes;
+}
+
+void release_retained_lanes(ninfer::Engine& engine) {
+    const std::vector<ninfer::SlotState> lanes = engine.slot_states();
+    for (std::uint32_t lane = 0; lane < lanes.size(); ++lane) {
+        if (lanes[lane].retained) { static_cast<void>(engine.erase_slot(lane)); }
+    }
+}
+
+// OpenAI prompt caching over a decision state. An explicit breakpoint publishes the state's
+// prefix (rings, conv slots and global KV) at its depth, and a later state sharing that prefix
+// imports it and prefills the rest; cache_write_tokens is the deepest published depth past the
+// reused one. As for a retained prefix, the import is held to the observable contract and its
+// distance from the cold run is only reported.
+void verify_prompt_cache_breakpoints(ninfer::Engine& engine) {
+    using Mode = ninfer::PromptCacheMode;
+    // Explicit mode writes only the breakpoint, whose depth is therefore the write.
+    ninfer::RuntimeStats before = engine.runtime_stats();
+    const ninfer::DecisionResult first =
+        decide(engine, marked_decision(10, 1, 1, "", Mode::Explicit), true);
+    const std::uint32_t depth = first.cache_write_tokens;
+    expect(first.reused_state_tokens == 0 && depth > 1 && depth < first.summary.state_tokens,
+           "an explicit breakpoint did not write its interior depth");
+    expect(settled_publications(engine, before, 1) == 1,
+           "an explicit-mode decision did not publish exactly its breakpoint");
+    const ninfer::DecisionInput sibling  = marked_decision(10, 1, 2, "", Mode::Explicit);
+    const ninfer::DecisionResult cold    = decide(engine, sibling, false);
+    const ninfer::DecisionResult partial = decide(engine, sibling, true);
+    expect(partial.state_source == ninfer::ContinuationSource::L2 &&
+               partial.reused_state_tokens == depth && partial.cache_write_tokens == 0 &&
+               partial.timings.restore_seconds > 0 && partial.timings.state_seconds > 0,
+           "a state sharing a breakpoint did not import it from L2 and prefill the rest");
+    expect(well_formed(partial, sibling), "a decision on an imported breakpoint is malformed");
+    std::cout << "breakpoint import: reused " << partial.reused_state_tokens << " of "
+              << partial.summary.state_tokens << ", max |dp| vs cold "
+              << max_difference(partial, cold) << '\n';
+
+    // A prompt_cache_key is its own partition, for L2 as for L1.
+    before = engine.runtime_stats();
+    const ninfer::DecisionResult foreign =
+        decide(engine, marked_decision(10, 1, 3, "tenant-b", Mode::Explicit), true);
+    expect(foreign.reused_state_tokens == 0 && foreign.cache_write_tokens == depth &&
+               settled_publications(engine, before, 1) == 1,
+           "another prompt_cache_key reused the shared partition's breakpoint");
+    const ninfer::DecisionResult partitioned =
+        decide(engine, marked_decision(10, 1, 4, "tenant-b", Mode::Explicit), true);
+    expect(partitioned.state_source == ninfer::ContinuationSource::L2 &&
+               partitioned.reused_state_tokens == depth,
+           "a prompt_cache_key partition did not serve its own breakpoint");
+    // Empty lanes keep the next two decisions off each other's retained state.
+    release_retained_lanes(engine);
+    const ninfer::DecisionInput retained = marked_decision(11, 1, 5, "tenant-c", Mode::Implicit);
+    before                               = engine.runtime_stats();
+    const ninfer::DecisionResult owner   = decide(engine, retained, true);
+    expect(owner.reused_state_tokens == 0 &&
+               owner.cache_write_tokens == owner.summary.state_tokens &&
+               settled_publications(engine, before, 2) == 2,
+           "an implicit decision did not write its breakpoint and its whole state");
+    ninfer::DecisionInput elsewhere = retained;
+    elsewhere.cache_key             = "tenant-d";
+    before                          = engine.runtime_stats();
+    expect(decide(engine, elsewhere, true).reused_state_tokens == 0 &&
+               settled_publications(engine, before, 2) == 2,
+           "a retained state served another prompt_cache_key");
+    const ninfer::DecisionResult home = decide(engine, retained, true);
+    expect(home.state_source == ninfer::ContinuationSource::L1 &&
+               home.reused_state_tokens == home.summary.state_tokens &&
+               home.cache_write_tokens == 0,
+           "a retained state did not serve its own prompt_cache_key from L1");
+
+    // Explicit mode without breakpoints neither reuses (not even the retained or published
+    // whole state) nor writes.
+    ninfer::DecisionInput bare{.state     = {{.parts = {{.text = ticket_text(30, 12)}}}},
+                               .questions = triage_questions()};
+    before = engine.runtime_stats();
+    static_cast<void>(decide(engine, bare, true));
+    expect(settled_publications(engine, before, 1) == 1,
+           "an implicit decision did not publish its whole state");
+    bare.cache_mode = Mode::Explicit;
+    before          = engine.runtime_stats();
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        const ninfer::DecisionResult unmarked = decide(engine, bare, true);
+        expect(unmarked.reused_state_tokens == 0 &&
+                   unmarked.state_source == ninfer::ContinuationSource::None &&
+                   unmarked.cache_write_tokens == 0,
+               "an explicit-mode decision without breakpoints reused or wrote a state");
+    }
+    expect(settled_publications(engine, before, 0) == 0,
+           "an explicit-mode decision without breakpoints published");
+
+    // Implicit mode writes the latest three of five breakpoints and the whole state, so the
+    // second breakpoint misses and the third imports.
+    before = engine.runtime_stats();
+    const ninfer::DecisionResult many =
+        decide(engine, marked_decision(13, 5, 60, "", Mode::Implicit), true);
+    expect(many.cache_write_tokens == many.summary.state_tokens &&
+               settled_publications(engine, before, 4) == 4,
+           "an implicit decision with five breakpoints did not write four boundaries");
+    const ninfer::DecisionInput early_input = marked_decision(13, 2, 61, "", Mode::Explicit);
+    before                                  = engine.runtime_stats();
+    const ninfer::DecisionResult early      = decide(engine, early_input, true);
+    expect(early.reused_state_tokens == 0 && early.cache_write_tokens != 0 &&
+               settled_publications(engine, before, 2) == 2,
+           "an unwritten breakpoint of an implicit decision was reused");
+    // Explicit mode continues a retained state from L1 when its frontier is a breakpoint.
+    ninfer::DecisionInput extended                      = early_input;
+    extended.state.back().parts.back().cache_breakpoint = true;
+    extended.state.push_back({.parts = {{.text = ticket_text(8, 62)}}});
+    const ninfer::DecisionResult continued = decide(engine, extended, true);
+    expect(continued.state_source == ninfer::ContinuationSource::L1 &&
+               continued.reused_state_tokens == early.summary.state_tokens,
+           "an explicit breakpoint at a retained frontier did not continue it from L1");
+    const ninfer::DecisionResult late =
+        decide(engine, marked_decision(13, 3, 63, "", Mode::Explicit), true);
+    expect(late.state_source == ninfer::ContinuationSource::L2 &&
+               late.reused_state_tokens > early.cache_write_tokens && late.cache_write_tokens == 0,
+           "the oldest written breakpoint of an implicit decision was not reused");
+}
+
 // Chat on lanes that held decision states, and chat beside running decisions, is the chat a
 // fresh Engine produces.
 void verify_chat_is_unaffected(ninfer::Engine& engine,
@@ -543,6 +698,7 @@ int run(const char* weights, const char* decision) {
     two_long.questions.push_back(catalogue_question());
     verify_retained_state(engine, two_long, "4k state with two long branches");
     verify_retained_state(engine, with_images(mixed_decision(60, 9)), "image state");
+    verify_prompt_cache_breakpoints(engine);
     verify_prefix_continuation(engine);
     verify_chat_is_unaffected(engine, reference);
     verify_adapter_kinds_do_not_cross(engine);
