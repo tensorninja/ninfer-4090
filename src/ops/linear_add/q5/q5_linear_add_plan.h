@@ -14,8 +14,6 @@ namespace ninfer::ops::detail {
 enum class Q5LinearAddScheduleId {
     GemvResidual,
     SmallTMmaResidual,
-    MmaResidualR64C24,
-    MmaResidualR64C64,
     MmaResidualR64C128,
     Int8ResidualT128R128,
     Int8ResidualT128R160,

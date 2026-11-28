@@ -12,12 +12,6 @@
 namespace ninfer::ops::detail {
 namespace {
 
-using MmaR64C24Schedule =
-    Q5RowSplitMmaGemmSchedule<64, 24, 64, 16, 8, 2, 2, Q5FragmentPipeline::Serial, Cache::cg,
-                              Cache::cg, Q5ScaleLoad::Pair32>;
-using MmaR64C64Schedule =
-    Q5RowSplitMmaGemmSchedule<64, 64, 64, 32, 32, 2, 3, Q5FragmentPipeline::PingPong, Cache::ca,
-                              Cache::ca, Q5ScaleLoad::Scalar16>;
 using MmaR64C128Schedule =
     Q5RowSplitMmaGemmSchedule<64, 128, 64, 64, 32, 2, 1, Q5FragmentPipeline::Serial, Cache::cg,
                               Cache::cg, Q5ScaleLoad::Pair32>;
@@ -59,16 +53,6 @@ void launch_route(const Tensor& x, const Weight& w, Tensor& residual_out, cudaSt
 }
 
 } // namespace
-
-void q5_linear_add_mma_r64_c24_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
-                                      cudaStream_t stream) {
-    launch_route<MmaR64C24Schedule>(x, w, residual_out, stream);
-}
-
-void q5_linear_add_mma_r64_c64_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
-                                      cudaStream_t stream) {
-    launch_route<MmaR64C64Schedule>(x, w, residual_out, stream);
-}
 
 void q5_linear_add_mma_r64_c128_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                        cudaStream_t stream) {

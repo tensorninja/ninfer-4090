@@ -12,8 +12,8 @@ int main() {
         // AllowA8 shares every Q4 route below the INT8 crossover with A16 and
         // replaces the routes above it. Cases straddle the crossover at 256/257
         // and cover partial token tiles of the INT8 schedule's 256-column block.
-        constexpr std::array<std::int32_t, 12> kTokenCases{
-            1, 32, 128, 255, 256, 257, 300, 384, 512, 513, 640, 641,
+        constexpr std::array<std::int32_t, 14> kTokenCases{
+            1, 32, 33, 65, 128, 255, 256, 257, 300, 384, 512, 513, 640, 641,
         };
         const int failures = run_profile(
             "LinearSwiGLU Q4_A8",

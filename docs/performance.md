@@ -1078,7 +1078,8 @@ applies the FP16 scale in FP32, and stages the activation tile once per CTA. Spl
 (K = 17408 and 6144) on a full wave; the K = 5120 projections need no split. Each Op keeps its
 own epilogue (residual add, fused SiLU·up, or the two-output store of the split parents) and the
 route is registered over the whole T ≤ 32 interval under `A16Only`, so a token's result does not
-depend on the width of the call. The same shapes now measure:
+depend on the width of the call (the route has since been widened to short prefill passes; see
+below). The same shapes now measure:
 
 | Op (route at T≤32) | T=1 | T=4 | T=8 | T=12 | T=16 |
 |---|---:|---:|---:|---:|---:|
@@ -1110,6 +1111,43 @@ per round).
 The grouped LoRA Op launches one shrink and one expand kernel for up to six sites. The sites
 share adapter selectors but can read different BF16 inputs. A negative selector skips both
 projections for that token. See the [grouped Op contract](../include/ninfer/ops/lora.h).
+
+### Short prefill passes: wide small-T tiles
+
+Decision branches and embedding items are single A16 prefill passes of 33 to a few hundred
+columns. Above T = 32 they used to fall onto GEMM routes that ran at 120–220 GB/s, so a 36-token
+branch cost 2.5× a 32-token one. The small-T mechanism now registers tile widths up to 64 columns
+(two stages at two CTAs per SM, still inside 48 KiB of static shared memory; the Q4 SwiGLU tile
+of 40 columns keeps three). A call wider than 64 columns is cut into even column slices, each a
+multiple of 8. The slices of one row tile are adjacent in `blockIdx.x`, so the second weight read
+hits L2. Every column is contracted on its own in the same order, so a token's result still does
+not depend on the width of the call. Tiles of at most 32 columns never slice and compile to the
+decode kernels unchanged.
+
+The A16 catalogs now give the route these intervals: Q4 gate/up + SwiGLU T = 2..4096, Q5
+residual projections T = 2..256 (K = 6144) and T = 2..320 (K = 17408), and both input
+projections T = 1..4096. The Q4 C40/C48 and materialized SwiGLU routes and the Q5 C24/C64
+residual routes are gone. The A8 catalogs share the A16 route below their unchanged INT8
+crossovers (Q4 SwiGLU T ≤ 256, Q5 T ≤ 128). Past T = 4096 the activations outgrow L2 and the
+route collapses, because every 64-row tile re-reads the whole activation matrix. At T = 8192 the
+Q4 SwiGLU took 30.7 ms against 21.6 ms for the C128 GEMM. Op benchmarks (`bench/ops`, cold L2,
+RTX 4090 at 2730 MHz, medians in µs, previous route → small-T):
+
+| T | Q4 gate/up + SwiGLU | Q5 + residual K=6144 | Q5 + residual K=17408 | attention input Q4/Q5 | GDN input Q4/Q5 |
+|---:|---:|---:|---:|---:|---:|
+| 32 | 177 → 177 | 54 → 54 | 121 → 121 | 83 → 83 | 100 → 101 |
+| 33 | 516 → 184 | 124 → 51 | 340 → 117 | 205 → 85 | 248 → 96 |
+| 48 | 454 → 207 | 122 → 64 | 336 → 141 | 206 → 95 | 249 → 111 |
+| 64 | 531 → 241 | 166 → 71 | 455 → 157 | 200 → 112 | 249 → 123 |
+| 96 | 534 → 311 | 173 → 92 | 473 → 208 | 315 → 163 | 251 → 171 |
+| 128 | 532 → 370 | 168 → 108 | 457 → 240 | 302 → 185 | 250 → 199 |
+| 256 | 828 → 669 | 210 → 186 | 567 → 426 | 535 → 305 | 426 → 354 |
+| 1024 | 2844 → 2592 | C128 | C128 | 1796 → 1127 | 1503 → 1319 |
+
+End to end on Qwen3.8-27B (one request at a time, `rk4v4`, a 601-token cached decision state),
+the median branch pass went from 75.7 to 29.9 ms at 36 tokens, from 90.2 to 38.7 ms at 56, from
+96.3 to 61.1 ms at 104, from 136.0 to 76.0 ms at 136 and from 262.1 to 216.3 ms at 392.
+Embedding items moved the same way: 75.5 → 29.6 ms at 34 tokens and 134.6 → 75.2 ms at 130.
 
 ### System One decision latency
 
@@ -1246,7 +1284,8 @@ Admission merging packs queued embeddings with the same adapter and instruction,
 the same state, into one lane. It was measured on 2026-11-28 on the same card with CUDA 13.4. The
 setup was Qwen3.8-27B v2, `rk4v4` KV, MTP with three draft tokens and three lanes. The bank held two
 slots: a synthetic rank-16 embedding adapter on seven sites with a 1,024-wide head, and
-`qwen3.8-27b-decision-2`. The SM clock held 2,715 to 2,730 MHz in every run.
+`qwen3.8-27b-decision-2`. The SM clock held 2,625 to 2,730 MHz in every run. The numbers include the wide small-T tiles
+described in [Short prefill passes](#short-prefill-passes-wide-small-t-tiles).
 
 `scripts/merge_probe.py` sends 512 single-item requests from 32 clients, one route at a time. An
 embedding item is a distinct 40-word text: a 14-token state plus a 43-token item. A decision asks one
@@ -1264,43 +1303,43 @@ python3 scripts/merge_probe.py --label on --embedding-model <embedding adapter> 
 
 | Server | Embeddings/s | p50 / p99 | Chat beside | Decisions/s | p50 / p99 | Chat beside |
 |---|---:|---:|---:|---:|---:|---:|
-| Merging off | 7.2 | 4.57 / 4.60 s | 29.5 tok/s | 20.1 | 1.63 / 1.64 s | 43.5 tok/s |
-| Merging on, window 0 | 37.6 | 0.85 / 0.86 s | 8.1 tok/s | 80.0 | 0.39 / 0.69 s | 6.4 tok/s |
-| Merging on, window 2 ms | 37.6 | 0.85 / 0.86 s | 8.1 tok/s | 79.8 | 0.39 / 0.74 s | 6.4 tok/s |
-| Window 2 ms, 2,048-token cap | 33.1 | 1.23 / 1.27 s | 11.3 tok/s | 79.9 | 0.39 / 0.74 s | 6.4 tok/s |
-| Window 2 ms, balance 1 | 20.9 | 1.57 / 1.62 s | 47.7 tok/s | 45.3 | 0.72 / 0.75 s | 46.1 tok/s |
+| Merging off | 10.1 | 3.33 / 3.36 s | 41.0 tok/s | 20.1 | 1.63 / 1.64 s | 43.5 tok/s |
+| Merging on, window 0 | 34.0 | 1.25 / 1.57 s | 19.5 tok/s | 89.7 | 0.34 / 0.64 s | 7.2 tok/s |
+| Merging on, window 2 ms | 38.7 | 0.83 / 0.85 s | 11.1 tok/s | 90.6 | 0.34 / 0.44 s | 6.9 tok/s |
+| Window 2 ms, 2,048-token cap | 36.7 | 1.25 / 1.28 s | 16.6 tok/s | 90.1 | 0.34 / 0.66 s | 6.9 tok/s |
+| Window 2 ms, balance 1 | 21.4 | 1.78 / 1.99 s | 49.3 tok/s | 51.8 | 0.63 / 0.67 s | 45.8 tok/s |
 
 Chat alone streamed 97 tok/s. Without merging, each request is one small unit. With the default
 balance of 0, one decode round runs between units, so most of a request's time is spent waiting in
-the queue. Merging turns 32 queued requests into one lane: an embedding lane runs about 1,800 item
-tokens in two passes of 0.4 s, at 2,200 tok/s. That raises throughput 5.2× for embeddings and 4×
-for decisions. With balance 0, the chat stream gets one decode round per merged pass and slows to
-6 to 8 tok/s; its chunk gap p50 equals the pass time, 0.29 to 0.39 s. With
-`--prefill-decode-balance 1` the chat stream gets decode time equal to the prefill time. Merged
-embeddings then run 2.9× faster and merged decisions 2.3× faster than without merging, and the
-chat stream is faster too. A pass is at most `--prefill-chunk` columns, so the gap p99 stays at
-one pass. The cap only splits the queue into smaller lanes, and at 2,048 tokens it costs 12% of
-embedding throughput.
+the queue. Merging turns the queued requests into one lane, which raises throughput 3.8× for
+embeddings and 4.5× for decisions. With balance 0, the chat stream gets one decode round per merged
+pass and slows to 7 to 11 tok/s. Beside decisions its chunk gap p50 equals the pass time, 0.34 s.
+With `--prefill-decode-balance 1` the chat stream gets decode time equal to the prefill time.
+Merged embeddings then run 2.1× faster and merged decisions 2.6× faster than without merging, and
+the chat stream is faster too. A pass is at most `--prefill-chunk` columns, so the gap p99 stays at
+about one pass. The cap only splits the queue into smaller lanes, and at 2,048 tokens it costs 5%
+of embedding throughput.
 
 The window matters only when a lane is free. On an otherwise idle server (`--no-chat`):
 
 | Load | Server | Embeddings/s | p50 / p99 | Decisions/s | p50 / p99 |
 |---|---|---:|---:|---:|---:|
-| 16 clients | merging off | 10.4 | 1.53 / 1.63 s | 36.2 | 435 / 486 ms |
-| 16 clients | window 0 | 32.7 | 0.47 / 1.46 s | 65.1 | 220 / 265 ms |
-| 16 clients | window 2 ms | 32.0 | 0.50 / 0.50 s | 65.6 | 243 / 250 ms |
-| 1 client | merging off | 10.3 | 97 / 98 ms | 32.5 | 31 / 31 ms |
-| 1 client | window 2 ms | 10.1 | 99 / 102 ms | 30.5 | 33 / 34 ms |
+| 16 clients | merging off | 17.3 | 911 / 1,085 ms | 36.2 | 435 / 483 ms |
+| 16 clients | window 0 | 40.0 | 400 / 403 ms | 89.8 | 178 / 184 ms |
+| 16 clients | window 2 ms | 38.6 | 414 / 418 ms | 88.1 | 181 / 188 ms |
+| 1 client | merging off | 17.0 | 59 / 59 ms | 32.4 | 31 / 32 ms |
+| 1 client | window 2 ms | 16.4 | 61 / 71 ms | 30.5 | 33 / 35 ms |
 
-With window 0, a burst admits its first request alone and the rest merge behind it, which gives
-an uneven tail. A 2 ms window gathers the burst into one lane and cuts the embedding p99 from 1.46 s
-to 0.50 s. A lone request pays the 2 ms. The defaults are therefore a 2 ms window and a
-16,384-token cap. The cap bounds one merged lane to about 7 s of A16 prefill.
+With window 0, a burst admits its first request alone and the rest merge behind it. On the idle
+server that lone request is short enough that the window gains nothing. Beside a chat stream, the
+lane frees while requests are still arriving, and window 0 admits several small lanes. There the
+2 ms window raises embedding throughput from 34.0 to 38.7 per second and cuts the p99 from 1.57 s
+to 0.85 s. A lone request pays the 2 ms. The defaults are therefore a 2 ms window and a 16,384-token
+cap.
 
-A single short embedding takes 97 ms: 22 ms for the 14-token state and 73 ms for the 43-token item.
-A decision branch of 21 tokens takes 27 ms. Per token, the item pass costs more than a 1,800-token
-merged pass. The cause is not yet attributed. The first suspect is the A16 linear path between 25
-and 64 columns.
+A single short embedding takes 59 ms. The 14-token state pass takes 22 ms and the 43-token item pass 35 ms.
+Before the wide small-T tiles, the item pass took 73 ms and the request 97 ms, because every pass
+wider than 32 columns fell onto slower GEMM routes. A decision branch of 21 tokens takes 27 ms.
 
 Before the merged runs above, shortest-remaining-first ordering starved a merged lane. In a run
 with window 0, it was admitted with 18 items and waited 14.6 s while slightly smaller lanes were

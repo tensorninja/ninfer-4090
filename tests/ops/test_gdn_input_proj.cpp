@@ -93,9 +93,10 @@ int run_q4_q5() {
     DevicePackedWeight value_z_weight(
         quantized_weight::make_patterned_weight(QType::Q5G64_F16S, 12288, kHidden, 419U));
     int failures = 0;
-    // A16: the small-T tensor-core route over T <= 32 (every n-tile width and a masked
-    // column in each), then the grouped mixed schedule.
-    for (const std::int32_t tokens : {1, 2, 3, 8, 12, 16, 17, 24, 25, 32, 33}) {
+    // A16: the small-T tensor-core route over T <= 4096 (every n-tile width with a masked
+    // column, and each column-slice count), then the grouped mixed schedule.
+    for (const std::int32_t tokens : {1,  2,  3,  8,  12, 16, 17, 24,  25,  32,   33,  40,
+                                      41, 48, 49, 56, 57, 64, 65, 128, 129, 4096, 4097}) {
         failures += run_q4_q5_case(query_key, value_z_weight, tokens);
     }
     // AllowA8 is one INT8 route over every T.

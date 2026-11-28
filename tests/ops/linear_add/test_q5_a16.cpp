@@ -12,16 +12,19 @@ using ninfer::test::linear_add::WeightFormat;
 
 int q5_a16_conformance() {
     // Starts of the registered positive-T regions. run_shape checks b-1/b/b+1 for every start,
-    // plus one interior point for every region, through the public Op.
-    constexpr std::array<std::int32_t, 4> kK6144RouteStarts{2, 33, 49, 129};
-    constexpr std::array<std::int32_t, 7> kK6144RouteInteriors{1, 8, 16, 24, 40, 96, 256};
+    // plus interior points at every small-T tile width and column-slice count, through the
+    // public Op.
+    constexpr std::array<std::int32_t, 2> kK6144RouteStarts{2, 257};
+    constexpr std::array<std::int32_t, 16> kK6144RouteInteriors{8,  16, 24, 32, 33, 40,  41,  48,
+                                                                49, 56, 57, 64, 65, 128, 129, 512};
 
     int failures = 0;
     failures += ninfer::test::linear_add::run_shape(
         "Q5_A16 LinearAdd", WeightFormat::Q5G64F16S, ActivationCompute::A16,
         ShapeCase{5120, 6144, 401U, kK6144RouteStarts, kK6144RouteInteriors});
-    constexpr std::array<std::int32_t, 4> kK17408RouteStarts{2, 33, 49, 129};
-    constexpr std::array<std::int32_t, 7> kK17408RouteInteriors{1, 8, 16, 24, 40, 96, 256};
+    constexpr std::array<std::int32_t, 2> kK17408RouteStarts{2, 321};
+    constexpr std::array<std::int32_t, 17> kK17408RouteInteriors{
+        8, 16, 24, 32, 33, 40, 41, 48, 49, 56, 57, 64, 65, 128, 129, 256, 512};
     failures += ninfer::test::linear_add::run_shape(
         "Q5_A16 LinearAdd", WeightFormat::Q5G64F16S, ActivationCompute::A16,
         ShapeCase{5120, 17408, 409U, kK17408RouteStarts, kK17408RouteInteriors});

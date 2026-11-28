@@ -38,49 +38,44 @@ constexpr std::array<SupportSpec, 2> kSupports{{
     {5120, 17408, 17408},
 }};
 
-// The small-T tensor-core route owns the whole decode token domain above T = 1:
-// 64-row CTAs with split-K, weight codes contracted as exact integers on the
-// tensor cores, so it stays near the weight-streaming floor through T = 32.
-constexpr std::array<RouteSpec, 5> kK6144Routes{{
+// The small-T tensor-core route owns T = 2 up to its crossover with the C128 GEMM:
+// 64-row CTAs with split-K, weight codes contracted as exact integers on the tensor
+// cores, and calls wider than 64 columns cut into column slices. Measured on
+// RTX 4090 / sm_89 (cold L2) against the routes it replaces: K=6144 50 vs 124 us at
+// T=33, 70 vs 166 at T=64, 109 vs 168 at T=128, 178 vs 210 at T=256 and a tie at
+// T=288; K=17408 116 vs 340 us at T=33, 160 vs 455 at T=64, 246 vs 460 at T=128,
+// 532 vs 596 at T=320 and a tie at T=352.
+constexpr std::array<RouteSpec, 3> kK6144Routes{{
     {{1, 1}, Q5LinearAddScheduleId::GemvResidual},
-    {{2, 32}, Q5LinearAddScheduleId::SmallTMmaResidual},
-    {{33, 48}, Q5LinearAddScheduleId::MmaResidualR64C24},
-    {{49, 128}, Q5LinearAddScheduleId::MmaResidualR64C64},
-    {{129, kAnyCols}, Q5LinearAddScheduleId::MmaResidualR64C128},
+    {{2, 256}, Q5LinearAddScheduleId::SmallTMmaResidual},
+    {{257, kAnyCols}, Q5LinearAddScheduleId::MmaResidualR64C128},
 }};
 
-constexpr std::array<RouteSpec, 5> kK17408Routes{{
+constexpr std::array<RouteSpec, 3> kK17408Routes{{
     {{1, 1}, Q5LinearAddScheduleId::GemvResidual},
-    {{2, 32}, Q5LinearAddScheduleId::SmallTMmaResidual},
-    {{33, 48}, Q5LinearAddScheduleId::MmaResidualR64C24},
-    {{49, 128}, Q5LinearAddScheduleId::MmaResidualR64C64},
-    {{129, kAnyCols}, Q5LinearAddScheduleId::MmaResidualR64C128},
+    {{2, 320}, Q5LinearAddScheduleId::SmallTMmaResidual},
+    {{321, kAnyCols}, Q5LinearAddScheduleId::MmaResidualR64C128},
 }};
 
-// AllowA8 replaces the widest interval - the one the BF16 catalog already gives
-// to MmaResidualR64C128 - with the INT8 prefill route. Measured on
-// RTX 4090 / sm_89 against that route, activation quantization included:
-// 1.50x at T=256 and 1.62x/1.49x at T=1024 for k=6144/17408. Every narrower
-// interval is shared with A16 and stays bit-identical.
+// AllowA8 replaces everything above T = 128 with the INT8 prefill route. Measured
+// on RTX 4090 / sm_89 against MmaResidualR64C128, activation quantization
+// included: 1.50x at T=256 and 1.62x/1.49x at T=1024 for k=6144/17408. Every
+// narrower interval is shared with A16 and stays bit-identical.
 //
 // Group-64 activation quantization is a semantic boundary, not a private
 // implementation choice: it costs roughly 5x the BF16 route's error against the
 // FP64 oracle on dense activations. It is therefore reachable only through
 // AllowA8, exactly as NVFP4's W4A4 routes are reachable only through AllowA4.
 // See docs/maintainer/op-development.md section 2.1.
-constexpr std::array<RouteSpec, 5> kK6144A8Routes{{
+constexpr std::array<RouteSpec, 3> kK6144A8Routes{{
     {{1, 1}, Q5LinearAddScheduleId::GemvResidual},
-    {{2, 32}, Q5LinearAddScheduleId::SmallTMmaResidual},
-    {{33, 48}, Q5LinearAddScheduleId::MmaResidualR64C24},
-    {{49, 128}, Q5LinearAddScheduleId::MmaResidualR64C64},
+    {{2, 128}, Q5LinearAddScheduleId::SmallTMmaResidual},
     {{129, kAnyCols}, Q5LinearAddScheduleId::Int8ResidualT128R128},
 }};
 
-constexpr std::array<RouteSpec, 5> kK17408A8Routes{{
+constexpr std::array<RouteSpec, 3> kK17408A8Routes{{
     {{1, 1}, Q5LinearAddScheduleId::GemvResidual},
-    {{2, 32}, Q5LinearAddScheduleId::SmallTMmaResidual},
-    {{33, 48}, Q5LinearAddScheduleId::MmaResidualR64C24},
-    {{49, 128}, Q5LinearAddScheduleId::MmaResidualR64C64},
+    {{2, 128}, Q5LinearAddScheduleId::SmallTMmaResidual},
     {{129, kAnyCols}, Q5LinearAddScheduleId::Int8ResidualT128R160},
 }};
 
@@ -131,7 +126,7 @@ std::size_t int8_workspace_bytes(std::int32_t k, std::int32_t cols) {
 template <class Allocator>
 SmallTMmaWorkspace allocate_small_t_workspace(Allocator& allocator, std::int32_t rows,
                                               std::int32_t k, std::int32_t cols) {
-    return allocate_small_t_mma_workspace(allocator, small_t_mma_tile_cols(cols),
+    return allocate_small_t_mma_workspace(allocator, small_t_mma_columns(cols),
                                           rows / SmallTMmaShape::kRows,
                                           q5_linear_add_small_t_split_k(k).splits);
 }
@@ -160,10 +155,6 @@ const char* q5_linear_add_schedule_name(Q5LinearAddScheduleId schedule) noexcept
         return "linear_add.q5.gemv.residual";
     case Q5LinearAddScheduleId::SmallTMmaResidual:
         return "linear_add.q5.small_t.mma.r64.splitk.residual";
-    case Q5LinearAddScheduleId::MmaResidualR64C24:
-        return "linear_add.q5.mma.r64.c24.cta_collective_residual";
-    case Q5LinearAddScheduleId::MmaResidualR64C64:
-        return "linear_add.q5.mma.r64.c64.cta_collective_residual";
     case Q5LinearAddScheduleId::MmaResidualR64C128:
         return "linear_add.q5.mma.r64.c128.cta_collective_residual";
     case Q5LinearAddScheduleId::Int8ResidualT128R128:
@@ -260,12 +251,6 @@ void q5_linear_add_execute_plan(const Q5LinearAddPlan& plan, const Tensor& x, co
         q5_linear_add_small_t_mma_launch(x, w, residual_out, scratch, stream);
         return;
     }
-    case Q5LinearAddScheduleId::MmaResidualR64C24:
-        q5_linear_add_mma_r64_c24_launch(x, w, residual_out, stream);
-        return;
-    case Q5LinearAddScheduleId::MmaResidualR64C64:
-        q5_linear_add_mma_r64_c64_launch(x, w, residual_out, stream);
-        return;
     case Q5LinearAddScheduleId::MmaResidualR64C128:
         q5_linear_add_mma_r64_c128_launch(x, w, residual_out, stream);
         return;

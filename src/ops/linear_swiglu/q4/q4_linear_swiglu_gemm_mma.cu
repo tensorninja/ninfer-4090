@@ -11,8 +11,6 @@
 namespace ninfer::ops::detail {
 namespace {
 
-using GateUpC40Cfg = GemmCfg<64, 40, 64, 64, 8, 2, 1, false, true, true>;
-using GateUpC48Cfg = GemmCfg<64, 48, 64, 64, 8, 2, 1, false, true, true>;
 // WN32 (4 warps) measured against the inherited WN16 on sm_89 with the
 // variants bench: +1.3% at T=1024 and +3.4% at T=2048, tied at T=512. The
 // sm_120a-tuned WN16 remains correct; this is an Ada occupancy preference.
@@ -59,16 +57,6 @@ void launch_route(const Tensor& x, const Weight& weight, Tensor& out, cudaStream
 void q4_linear_swiglu_mma_split_half_pair_r32_c128_launch(const Tensor& x, const Weight& weight,
                                                           Tensor& out, cudaStream_t stream) {
     launch_route<GateUpC128Cfg>(x, weight, out, stream);
-}
-
-void q4_linear_swiglu_mma_split_half_pair_r32_c40_launch(const Tensor& x, const Weight& weight,
-                                                         Tensor& out, cudaStream_t stream) {
-    launch_route<GateUpC40Cfg>(x, weight, out, stream);
-}
-
-void q4_linear_swiglu_mma_split_half_pair_r32_c48_launch(const Tensor& x, const Weight& weight,
-                                                         Tensor& out, cudaStream_t stream) {
-    launch_route<GateUpC48Cfg>(x, weight, out, stream);
 }
 
 } // namespace ninfer::ops::detail

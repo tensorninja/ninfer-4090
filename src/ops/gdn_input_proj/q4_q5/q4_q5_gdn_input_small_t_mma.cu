@@ -25,13 +25,14 @@ std::int32_t leading_dim(const Tensor& t) {
 // qkv, tiles [64, 256) the Q5 value/z rows into the qkv tail and z. The 6144-row value/z split
 // falls on a tile boundary.
 template <int TileCols>
-void launch_tile(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
-                 Tensor& qk, Tensor& value, Tensor& z, const SmallTMmaWorkspace& scratch,
-                 const SmallTMmaSplitK& split_k, cudaStream_t stream) {
+void launch_tile(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight, Tensor& qk,
+                 Tensor& value, Tensor& z, const SmallTMmaWorkspace& scratch,
+                 const SmallTMmaSplitK& split_k, std::int32_t slices, cudaStream_t stream) {
     SmallTMmaParams p;
     p.x                = static_cast<const __nv_bfloat16*>(x.data);
     p.k                = kHidden;
     p.cols             = x.ne[1];
+    p.slices           = slices;
     p.groups_per_split = split_k.groups_per_split;
     p.partials         = scratch.partials;
     p.counters         = scratch.counters;
@@ -56,16 +57,11 @@ void launch_tile(const Tensor& x, const Weight& qk_weight, const Weight& value_z
     p.tiles0         = kQkRows / SmallTMmaShape::kRows;
 
     const std::int32_t tiles = p.tiles0 + kValueZRows / SmallTMmaShape::kRows;
-    const dim3 grid(static_cast<unsigned>(tiles), static_cast<unsigned>(split_k.splits), 1u);
-    if (split_k.splits > 1) {
-        CUDA_CHECK(cudaMemsetAsync(scratch.counters, 0, sizeof(int) * tiles, stream));
-    }
-    constexpr int kStages    = 3;
-    constexpr int kMinBlocks = 2;
-    small_t_rowsplit_mma_kernel<TileCols, kStages, kMinBlocks, SmallTMmaEpilogue::Store,
-                                SmallTMmaCodec::Mixed>
-        <<<grid, SmallTMmaShape::kThreads, 0, stream>>>(p);
-    CUDA_CHECK(cudaGetLastError());
+    // Tiles wider than 32 columns keep two CTAs on two stages: one CTA with four stages won
+    // 5% on a single slice and lost 12% on two (T=72).
+    constexpr int kStages = TileCols <= 32 ? 3 : 2;
+    small_t_rowsplit_mma_launch<TileCols, kStages, 2, SmallTMmaEpilogue::Store,
+                                SmallTMmaCodec::Mixed>(p, tiles, split_k.splits, stream);
 }
 
 } // namespace
@@ -75,30 +71,21 @@ void q4_q5_gdn_input_small_t_mma_launch(const Tensor& x, const Weight& qk_weight
                                         Tensor& z, const SmallTMmaWorkspace& scratch,
                                         cudaStream_t stream) {
     const std::int32_t cols = x.ne[1];
-    if (cols < 1 || cols > SmallTMmaShape::kMaxCols || x.ne[0] != kHidden ||
-        qk_weight.n != kQkRows || value_z_weight.n != kValueZRows ||
-        qk_weight.padded_shape[1] != kHidden || value_z_weight.padded_shape[1] != kHidden ||
-        qk.ne[0] != kQkRows || value.ne[0] != kValueRows || z.ne[0] != kZRows) {
+    if (cols < 1 || x.ne[0] != kHidden || qk_weight.n != kQkRows ||
+        value_z_weight.n != kValueZRows || qk_weight.padded_shape[1] != kHidden ||
+        value_z_weight.padded_shape[1] != kHidden || qk.ne[0] != kQkRows ||
+        value.ne[0] != kValueRows || z.ne[0] != kZRows) {
         throw std::invalid_argument("q4/q5 GDN input small-T mma: shape outside the route");
     }
     const SmallTMmaSplitK split_k = q4_q5_gdn_input_small_t_split_k();
     if (split_k.splits > 1 && (scratch.partials == nullptr || scratch.counters == nullptr)) {
         throw std::invalid_argument("q4/q5 GDN input small-T mma: split-K workspace missing");
     }
-    switch (small_t_mma_tile_cols(cols)) {
-    case 8:
-        launch_tile<8>(x, qk_weight, value_z_weight, qk, value, z, scratch, split_k, stream);
-        return;
-    case 16:
-        launch_tile<16>(x, qk_weight, value_z_weight, qk, value, z, scratch, split_k, stream);
-        return;
-    case 24:
-        launch_tile<24>(x, qk_weight, value_z_weight, qk, value, z, scratch, split_k, stream);
-        return;
-    default:
-        launch_tile<32>(x, qk_weight, value_z_weight, qk, value, z, scratch, split_k, stream);
-        return;
-    }
+    const SmallTMmaColumns columns = small_t_mma_columns(cols);
+    small_t_mma_dispatch_tile_cols(columns.tile_cols, [&]<int TileCols>() {
+        launch_tile<TileCols>(x, qk_weight, value_z_weight, qk, value, z, scratch, split_k,
+                              columns.slices, stream);
+    });
 }
 
 } // namespace ninfer::ops::detail

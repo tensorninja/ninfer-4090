@@ -25,11 +25,12 @@ std::int32_t leading_dim(const Tensor& t) {
 template <int TileCols>
 void launch_tile(const Tensor& x, const Weight& query_key, const Weight& gate_value, Tensor& q,
                  Tensor& gate, Tensor& k, Tensor& v, const SmallTMmaWorkspace& scratch,
-                 const SmallTMmaSplitK& split_k, cudaStream_t stream) {
+                 const SmallTMmaSplitK& split_k, std::int32_t slices, cudaStream_t stream) {
     SmallTMmaParams p;
     p.x                = static_cast<const __nv_bfloat16*>(x.data);
     p.k                = kHidden;
     p.cols             = x.ne[1];
+    p.slices           = slices;
     p.groups_per_split = split_k.groups_per_split;
     p.partials         = scratch.partials;
     p.counters         = scratch.counters;
@@ -56,16 +57,11 @@ void launch_tile(const Tensor& x, const Weight& query_key, const Weight& gate_va
     p.tiles0         = kParentRows / SmallTMmaShape::kRows;
 
     const std::int32_t tiles = 2 * p.tiles0;
-    const dim3 grid(static_cast<unsigned>(tiles), static_cast<unsigned>(split_k.splits), 1u);
-    if (split_k.splits > 1) {
-        CUDA_CHECK(cudaMemsetAsync(scratch.counters, 0, sizeof(int) * tiles, stream));
-    }
-    constexpr int kStages    = 3;
-    constexpr int kMinBlocks = 2;
-    small_t_rowsplit_mma_kernel<TileCols, kStages, kMinBlocks, SmallTMmaEpilogue::Store,
-                                SmallTMmaCodec::Mixed>
-        <<<grid, SmallTMmaShape::kThreads, 0, stream>>>(p);
-    CUDA_CHECK(cudaGetLastError());
+    // Tiles wider than 32 columns keep two CTAs on two stages: one CTA with four stages won
+    // 5% on a single slice and lost 12% on two (T=72).
+    constexpr int kStages = TileCols <= 32 ? 3 : 2;
+    small_t_rowsplit_mma_launch<TileCols, kStages, 2, SmallTMmaEpilogue::Store,
+                                SmallTMmaCodec::Mixed>(p, tiles, split_k.splits, stream);
 }
 
 } // namespace
@@ -75,9 +71,8 @@ void q4_q5_attn_input_small_t_mma_launch(const Tensor& x, const Weight& query_ke
                                          Tensor& k, Tensor& v, const SmallTMmaWorkspace& scratch,
                                          cudaStream_t stream) {
     const std::int32_t cols = x.ne[1];
-    if (cols < 1 || cols > SmallTMmaShape::kMaxCols || x.ne[0] != kHidden ||
-        query_key_weight.n != kParentRows || gate_value_weight.n != kParentRows ||
-        query_key_weight.padded_shape[1] != kHidden ||
+    if (cols < 1 || x.ne[0] != kHidden || query_key_weight.n != kParentRows ||
+        gate_value_weight.n != kParentRows || query_key_weight.padded_shape[1] != kHidden ||
         gate_value_weight.padded_shape[1] != kHidden || q.ne[0] != kSplitRow ||
         gate.ne[0] != kSplitRow || k.ne[0] != kParentRows - kSplitRow ||
         v.ne[0] != kParentRows - kSplitRow) {
@@ -88,24 +83,11 @@ void q4_q5_attn_input_small_t_mma_launch(const Tensor& x, const Weight& query_ke
         throw std::invalid_argument(
             "q4/q5 attention input small-T mma: split-K workspace missing");
     }
-    switch (small_t_mma_tile_cols(cols)) {
-    case 8:
-        launch_tile<8>(x, query_key_weight, gate_value_weight, q, gate, k, v, scratch, split_k,
-                       stream);
-        return;
-    case 16:
-        launch_tile<16>(x, query_key_weight, gate_value_weight, q, gate, k, v, scratch, split_k,
-                        stream);
-        return;
-    case 24:
-        launch_tile<24>(x, query_key_weight, gate_value_weight, q, gate, k, v, scratch, split_k,
-                        stream);
-        return;
-    default:
-        launch_tile<32>(x, query_key_weight, gate_value_weight, q, gate, k, v, scratch, split_k,
-                        stream);
-        return;
-    }
+    const SmallTMmaColumns columns = small_t_mma_columns(cols);
+    small_t_mma_dispatch_tile_cols(columns.tile_cols, [&]<int TileCols>() {
+        launch_tile<TileCols>(x, query_key_weight, gate_value_weight, q, gate, k, v, scratch,
+                              split_k, columns.slices, stream);
+    });
 }
 
 } // namespace ninfer::ops::detail

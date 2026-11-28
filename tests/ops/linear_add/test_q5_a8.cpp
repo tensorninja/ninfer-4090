@@ -11,20 +11,21 @@ using ninfer::test::linear_add::ShapeCase;
 using ninfer::test::linear_add::WeightFormat;
 
 int q5_a8_conformance() {
-    // Same registered region boundaries as A16: AllowA8 replaces only the widest
-    // interval, so every start below 129 must still select the shared A16 route
-    // and the crossing at 128/129/130 must select the INT8 one. The interiors
+    // AllowA8 shares the A16 small-T route below 129, so every T up to 128 must still
+    // select it and the crossing at 128/129/130 must select the INT8 one. The interiors
     // carry T past the boundary in both the masked (129, 130, 192) and exact
     // (256, 512) tile shapes of the INT8 schedule.
-    constexpr std::array<std::int32_t, 4> kK6144RouteStarts{2, 33, 49, 129};
-    constexpr std::array<std::int32_t, 9> kK6144RouteInteriors{1, 8, 16, 24, 40, 96, 192, 256, 512};
+    constexpr std::array<std::int32_t, 2> kK6144RouteStarts{2, 129};
+    constexpr std::array<std::int32_t, 10> kK6144RouteInteriors{8,  16, 24,  33,  40,
+                                                                65, 96, 192, 256, 512};
 
     int failures = 0;
     failures += ninfer::test::linear_add::run_shape(
         "Q5_A8 LinearAdd", WeightFormat::Q5G64F16S, ActivationCompute::A8,
         ShapeCase{5120, 6144, 401U, kK6144RouteStarts, kK6144RouteInteriors});
-    constexpr std::array<std::int32_t, 4> kK17408RouteStarts{2, 33, 49, 129};
-    constexpr std::array<std::int32_t, 9> kK17408RouteInteriors{1, 8, 16, 24, 40, 96, 192, 256, 512};
+    constexpr std::array<std::int32_t, 2> kK17408RouteStarts{2, 129};
+    constexpr std::array<std::int32_t, 10> kK17408RouteInteriors{8,  16, 24,  33,  40,
+                                                                 65, 96, 192, 256, 512};
     failures += ninfer::test::linear_add::run_shape(
         "Q5_A8 LinearAdd", WeightFormat::Q5G64F16S, ActivationCompute::A8,
         ShapeCase{5120, 17408, 409U, kK17408RouteStarts, kK17408RouteInteriors});

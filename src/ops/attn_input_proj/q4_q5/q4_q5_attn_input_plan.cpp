@@ -29,12 +29,15 @@ struct RouteSpec {
 };
 
 // The small-T tensor-core route covers every decode width, T=1 included: it beat the
-// parent-split gemv pair there (33 vs 40 us warm, 74 vs 78 us cold). Above 32 columns the
-// r32 grouped schedule is the faster of the two grouped schedules at every width (the r16
-// schedule measured 248 vs 155 us at T=33..40), so it takes the whole prefill interval.
+// parent-split gemv pair there (33 vs 40 us warm, 74 vs 78 us cold). Calls wider than 64
+// columns run as column slices, and the route beats the r32 grouped schedule through
+// T = 6144 (cold L2, RTX 4090: 85 vs 205 us at T=33, 114 vs 200 at T=64, 184 vs 302 at
+// T=128, 1127 vs 1796 at T=1024, 4.45 vs 6.93 ms at T=4096). Every row tile re-reads the
+// whole activation matrix from L2, so past L2 the route collapses (14.4 vs 13.8 ms at
+// T=8192); the interval stops at 4096, where the activations take 42 of the 72 MB.
 constexpr std::array<RouteSpec, 2> kA16Routes{{
-    {{1, 32}, Q4Q5AttnInputScheduleId::SmallTMma},
-    {{33, kAnyCols}, Q4Q5AttnInputScheduleId::GroupedHomogeneousPairMmaR32C64S4},
+    {{1, 4096}, Q4Q5AttnInputScheduleId::SmallTMma},
+    {{4097, kAnyCols}, Q4Q5AttnInputScheduleId::GroupedHomogeneousPairMmaR32C64S4},
 }};
 
 // AllowA8 replaces the widest interval with the INT8 prefill route. The BF16
@@ -93,7 +96,7 @@ std::size_t int8_workspace_bytes(std::int32_t k, std::int32_t cols) {
 template <class Allocator>
 SmallTMmaWorkspace allocate_small_t_workspace(Allocator& allocator, std::int32_t cols) {
     constexpr std::int32_t kTiles = 2 * 7168 / SmallTMmaShape::kRows;
-    return allocate_small_t_mma_workspace(allocator, small_t_mma_tile_cols(cols), kTiles,
+    return allocate_small_t_mma_workspace(allocator, small_t_mma_columns(cols), kTiles,
                                           q4_q5_attn_input_small_t_split_k().splits);
 }
 

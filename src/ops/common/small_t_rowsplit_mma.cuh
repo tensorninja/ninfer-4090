@@ -1,8 +1,8 @@
 #pragma once
 
-// Closed Q4/Q5 RowSplit small-T tensor-core mechanism for the decode token
-// domain (T <= 32). Semantic Ops own the exact job set, route plan, workspace
-// and fixed instantiations.
+// Closed Q4/Q5 RowSplit small-T tensor-core mechanism for narrow calls: the
+// decode token domain and short prefill passes. Semantic Ops own the exact job
+// set, route plan, workspace, widest tile and fixed instantiations.
 //
 // A CTA owns 64 weight rows and a contiguous range of 64-wide K groups. Eight
 // warps form four 16-row groups times two K phases: the warps of phase p
@@ -16,12 +16,17 @@
 // below the weight stream for T <= 32 - the 16-row draft-head kernel re-reads
 // them four times as often and is L2-bound past T = 8.
 //
+// A call wider than the Op's widest tile is cut into `slices` even column
+// slices; the slices of one row tile are adjacent in blockIdx.x, so they run
+// together and the second weight read is an L2 hit.
+//
 // Weights whose row count cannot fill the machine at 64 rows per CTA split K
 // across gridDim.y CTAs. Every split writes its FP32 tile to the caller's
 // workspace; the last split to arrive (per-tile counter, zeroed by the caller
 // before the launch) sums the splits in a fixed order and runs the epilogue,
 // so the result is deterministic.
 
+#include "core/device.h"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
@@ -33,6 +38,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 namespace ninfer::ops::detail {
 
@@ -52,15 +58,16 @@ struct SmallTMmaJob {
 struct SmallTMmaParams {
     const __nv_bfloat16* x = nullptr; // [k, cols], k contiguous per column
     std::int32_t k         = 0;       // multiple of 64
-    std::int32_t cols      = 0;       // 1 <= cols <= TileCols
+    std::int32_t cols      = 0;       // 1 <= cols <= slices * TileCols
+    std::int32_t slices    = 1;       // column slices per row tile
     // Groups per split; gridDim.y splits cover k / 64 groups. Even, so a stage's two groups
     // share one 4-byte scale word.
     std::int32_t groups_per_split = 0;
     SmallTMmaJob job0;
     SmallTMmaJob job1;
-    std::int32_t tiles0 = 0; // blockIdx.x < tiles0 -> job0, else job1
-    // Split-K (gridDim.y > 1): partials hold gridDim.y * tiles * 64 * TileCols floats,
-    // counters one int per tile, zero at launch.
+    std::int32_t tiles0 = 0; // row tile < tiles0 -> job0, else job1
+    // Split-K (gridDim.y > 1): partials hold gridDim.y * gridDim.x * 64 * TileCols floats,
+    // counters one int per blockIdx.x, zero at launch.
     float* partials = nullptr;
     int* counters   = nullptr;
 };
@@ -107,12 +114,12 @@ __device__ __forceinline__ unsigned q5_pair(unsigned word, unsigned hi2, int lid
 
 template <int TileCols, int kStages, SmallTMmaEpilogue Epi, bool Q5>
 __device__ __forceinline__ void small_t_mma_run(const SmallTMmaParams& p, const SmallTMmaJob& job,
-                                                int tile, int tile_global, std::uint8_t* smem) {
+                                                int tile, int slice, std::uint8_t* smem) {
     using Shape          = SmallTMmaShape;
     constexpr int kNt    = TileCols / 8;
     constexpr int kStageBytes = Shape::stage_bytes(TileCols);
     constexpr int kGroupK = Shape::kGroupK;
-    static_assert(TileCols % 8 == 0 && TileCols >= 8 && TileCols <= 32);
+    static_assert(TileCols % 8 == 0 && TileCols >= 8 && TileCols <= Shape::kMaxTileCols);
 
     const int tid   = static_cast<int>(threadIdx.x);
     const int warp  = tid >> 5;
@@ -123,6 +130,12 @@ __device__ __forceinline__ void small_t_mma_run(const SmallTMmaParams& p, const 
     const int phase = warp >> 2;
     const int split = static_cast<int>(blockIdx.y);
     const int splits = static_cast<int>(gridDim.y);
+    // This CTA's columns: [col_base, col_base + cols) of the call. An even split of more than
+    // 64 columns gives every slice more than 32, so tiles up to 32 columns never slice.
+    constexpr bool kSliced      = TileCols > 32;
+    const std::int32_t col_base = kSliced ? slice * TileCols : 0;
+    const int cols              = kSliced ? min(TileCols, p.cols - col_base) : p.cols;
+    const __nv_bfloat16* x      = kSliced ? p.x + static_cast<std::int64_t>(col_base) * p.k : p.x;
 
     const std::int32_t groups_per_row = p.k / kGroupK;
     const std::int32_t group_begin    = split * p.groups_per_split;
@@ -191,10 +204,10 @@ __device__ __forceinline__ void small_t_mma_run(const SmallTMmaParams& p, const 
                 const int rem = item - g * (TileCols * 8);
                 const int col = rem >> 3;
                 const int k8  = rem & 7;
-                const bool live = col < p.cols;
+                const bool live = col < cols;
                 const __nv_bfloat16* src =
-                    live ? p.x + static_cast<std::int64_t>(col) * p.k + (g0 + g) * kGroupK + k8 * 8
-                         : p.x;
+                    live ? x + static_cast<std::int64_t>(col) * p.k + (g0 + g) * kGroupK + k8 * 8
+                         : x;
                 cp_async_zfill<16>(stage_act(buffer) + g * (TileCols * kGroupK) +
                                        small_t_mma::act_offset(col, k8 * 8),
                                    src, live ? 16 : 0);
@@ -317,11 +330,12 @@ __device__ __forceinline__ void small_t_mma_run(const SmallTMmaParams& p, const 
     }
 
     if (splits > 1) {
-        const std::int32_t tiles = static_cast<std::int32_t>(gridDim.x);
+        const std::int32_t units = static_cast<std::int32_t>(gridDim.x);
+        const std::int32_t unit  = static_cast<std::int32_t>(blockIdx.x);
         const auto partial_at    = [&](int s, int nt) {
             return reinterpret_cast<float4*>(p.partials) +
-                   ((static_cast<std::int64_t>(s) * tiles + tile_global) * 4 + rg) * (kNt * 32) +
-                   nt * 32 + lane;
+                   ((static_cast<std::int64_t>(s) * units + unit) * 4 + rg) * (kNt * 32) + nt * 32 +
+                   lane;
         };
 #pragma unroll
         for (int nt = 0; nt < kNt; ++nt) { __stcg(partial_at(split, nt), sum[nt]); }
@@ -330,7 +344,7 @@ __device__ __forceinline__ void small_t_mma_run(const SmallTMmaParams& p, const 
         int* flag = reinterpret_cast<int*>(smem + Shape::kWarps * kNt * 32 * sizeof(float4));
         asm volatile("bar.sync 1, 128;");
         if (tid == 0) {
-            const int prev = atomicAdd(p.counters + tile_global, 1);
+            const int prev = atomicAdd(p.counters + unit, 1);
             *flag          = prev == splits - 1;
         }
         asm volatile("bar.sync 1, 128;");
@@ -366,16 +380,15 @@ __device__ __forceinline__ void small_t_mma_run(const SmallTMmaParams& p, const 
         for (int nt = 0; nt < kNt; ++nt) {
             const float4 up = *red_at(rg + 6, nt);
             const int col0  = nt * 8 + 2 * lid;
-            if (col0 < p.cols) {
-                job.out0[static_cast<std::int64_t>(col0) * job.ld0 + out_row_a] =
-                    __float2bfloat16_rn(silu(sum[nt].x) * up.x);
-                job.out0[static_cast<std::int64_t>(col0) * job.ld0 + out_row_b] =
-                    __float2bfloat16_rn(silu(sum[nt].z) * up.z);
+            const std::int64_t c0 = col_base + col0;
+            if (col0 < cols) {
+                job.out0[c0 * job.ld0 + out_row_a] = __float2bfloat16_rn(silu(sum[nt].x) * up.x);
+                job.out0[c0 * job.ld0 + out_row_b] = __float2bfloat16_rn(silu(sum[nt].z) * up.z);
             }
-            if (col0 + 1 < p.cols) {
-                job.out0[static_cast<std::int64_t>(col0 + 1) * job.ld0 + out_row_a] =
+            if (col0 + 1 < cols) {
+                job.out0[(c0 + 1) * job.ld0 + out_row_a] =
                     __float2bfloat16_rn(silu(sum[nt].y) * up.y);
-                job.out0[static_cast<std::int64_t>(col0 + 1) * job.ld0 + out_row_b] =
+                job.out0[(c0 + 1) * job.ld0 + out_row_b] =
                     __float2bfloat16_rn(silu(sum[nt].w) * up.w);
             }
         }
@@ -397,7 +410,8 @@ __device__ __forceinline__ void small_t_mma_run(const SmallTMmaParams& p, const 
             base = 0;
         }
         const auto emit = [&](std::int32_t col, std::int32_t row, float value) {
-            __nv_bfloat16* dst = out + static_cast<std::int64_t>(col) * ld + (row - base);
+            __nv_bfloat16* dst =
+                out + static_cast<std::int64_t>(col_base + col) * ld + (row - base);
             if constexpr (Epi == SmallTMmaEpilogue::Residual) {
                 value += __bfloat162float(*dst);
             }
@@ -406,11 +420,11 @@ __device__ __forceinline__ void small_t_mma_run(const SmallTMmaParams& p, const 
 #pragma unroll
         for (int nt = 0; nt < kNt; ++nt) {
             const int col0 = nt * 8 + 2 * lid;
-            if (col0 < p.cols) {
+            if (col0 < cols) {
                 emit(col0, row_a_global, sum[nt].x);
                 emit(col0, row_b_global, sum[nt].z);
             }
-            if (col0 + 1 < p.cols) {
+            if (col0 + 1 < cols) {
                 emit(col0 + 1, row_a_global, sum[nt].y);
                 emit(col0 + 1, row_b_global, sum[nt].w);
             }
@@ -422,20 +436,74 @@ template <int TileCols, int Stages, int MinBlocks, SmallTMmaEpilogue Epi, SmallT
 __global__ void __launch_bounds__(SmallTMmaShape::kThreads, MinBlocks)
     small_t_rowsplit_mma_kernel(SmallTMmaParams p) {
     __shared__ __align__(128) std::uint8_t smem[SmallTMmaShape::smem_bytes(TileCols, Stages)];
-    const int tile_global = static_cast<int>(blockIdx.x);
+    const int unit        = static_cast<int>(blockIdx.x);
+    const int tile_global = TileCols > 32 ? unit / p.slices : unit;
+    const int slice       = unit - tile_global * p.slices;
     if constexpr (Codec == SmallTMmaCodec::Q4) {
-        small_t_mma_run<TileCols, Stages, Epi, false>(p, p.job0, tile_global, tile_global, smem);
+        small_t_mma_run<TileCols, Stages, Epi, false>(p, p.job0, tile_global, slice, smem);
     } else if constexpr (Codec == SmallTMmaCodec::Q5) {
-        small_t_mma_run<TileCols, Stages, Epi, true>(p, p.job0, tile_global, tile_global, smem);
+        small_t_mma_run<TileCols, Stages, Epi, true>(p, p.job0, tile_global, slice, smem);
     } else {
         if (tile_global < p.tiles0) {
-            small_t_mma_run<TileCols, Stages, Epi, false>(p, p.job0, tile_global, tile_global,
-                                                          smem);
+            small_t_mma_run<TileCols, Stages, Epi, false>(p, p.job0, tile_global, slice, smem);
         } else {
-            small_t_mma_run<TileCols, Stages, Epi, true>(p, p.job1, tile_global - p.tiles0,
-                                                         tile_global, smem);
+            small_t_mma_run<TileCols, Stages, Epi, true>(p, p.job1, tile_global - p.tiles0, slice,
+                                                         smem);
         }
     }
+}
+
+// One CTA per (row tile, column slice), slices fastest, times `splits` K splits; `tiles` counts
+// the row tiles of both jobs. Clears the split-K arrival counters first.
+template <int TileCols, int Stages, int MinBlocks, SmallTMmaEpilogue Epi, SmallTMmaCodec Codec>
+void small_t_rowsplit_mma_launch(const SmallTMmaParams& p, std::int32_t tiles, std::int32_t splits,
+                                 cudaStream_t stream) {
+    constexpr int kBytes = SmallTMmaShape::smem_bytes(TileCols, Stages);
+    static_assert(kBytes <= 48 * 1024, "small-T mma stages must fit static shared memory");
+    // The phase reduction and the split-K arrival flag reuse the pipeline buffers.
+    static_assert(kBytes >=
+                  SmallTMmaShape::kWarps * (TileCols / 8) * 32 * static_cast<int>(sizeof(float4)) +
+                      static_cast<int>(sizeof(int)));
+    const std::int32_t units = tiles * p.slices;
+    if (splits > 1) { CUDA_CHECK(cudaMemsetAsync(p.counters, 0, sizeof(int) * units, stream)); }
+    const dim3 grid(static_cast<unsigned>(units), static_cast<unsigned>(splits), 1u);
+    small_t_rowsplit_mma_kernel<TileCols, Stages, MinBlocks, Epi, Codec>
+        <<<grid, SmallTMmaShape::kThreads, 0, stream>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Calls visit.template operator()<TileCols>() for a registered tile width (8 to 64, step 8).
+template <class Visit>
+void small_t_mma_dispatch_tile_cols(std::int32_t tile_cols, Visit&& visit) {
+    switch (tile_cols) {
+    case 8:
+        visit.template operator()<8>();
+        return;
+    case 16:
+        visit.template operator()<16>();
+        return;
+    case 24:
+        visit.template operator()<24>();
+        return;
+    case 32:
+        visit.template operator()<32>();
+        return;
+    case 40:
+        visit.template operator()<40>();
+        return;
+    case 48:
+        visit.template operator()<48>();
+        return;
+    case 56:
+        visit.template operator()<56>();
+        return;
+    case 64:
+        visit.template operator()<64>();
+        return;
+    default:
+        break;
+    }
+    throw std::invalid_argument("small-T mma: unregistered tile width");
 }
 
 } // namespace ninfer::ops::detail

@@ -1,7 +1,6 @@
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_plan.h"
 
 #include "ninfer/ops/linear.h"
-#include "ninfer/ops/silu_mul.h"
 #include "core/layout.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_kernels.h"
 
@@ -31,17 +30,16 @@ struct RouteSpec {
 
 constexpr Q4LinearSwiGluProblem kShape{34816, 17408, 5120, 5120, 1};
 
-constexpr std::array<RouteSpec, 10> kA16Routes{{
+// The small-T tensor-core route slices wide calls into tiles of at most 64 columns and
+// beats the routes it replaces through T = 6144 (cold L2, RTX 4090: 184 vs 516 us at T=33,
+// 241 vs 531 at T=64, 370 vs 532 at T=128, 669 vs 828 at T=256, 2592 vs 2844 at T=1024,
+// 10.3 vs 10.8 ms at T=4096). Every row tile re-reads the whole activation matrix from
+// L2, so once it outgrows L2 the route collapses (30.7 vs 21.6 ms at T=8192); the interval
+// stops at 4096, where the activations take 42 of the 72 MB.
+constexpr std::array<RouteSpec, 3> kA16Routes{{
     {{1, 1}, Q4LinearSwiGluScheduleId::GemvPair},
-    {{2, 32}, Q4LinearSwiGluScheduleId::SmallTMma},
-    {{33, 40}, Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C40},
-    {{41, 48}, Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C48},
-    {{49, 128}, Q4LinearSwiGluScheduleId::Materialized},
-    {{129, 256}, Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128},
-    {{257, 384}, Q4LinearSwiGluScheduleId::Materialized},
-    {{385, 512}, Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128},
-    {{513, 640}, Q4LinearSwiGluScheduleId::Materialized},
-    {{641, kAnyCols}, Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128},
+    {{2, 4096}, Q4LinearSwiGluScheduleId::SmallTMma},
+    {{4097, kAnyCols}, Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128},
 }};
 
 // AllowA8 replaces every route above the crossover with the INT8 prefill route.
@@ -55,13 +53,9 @@ constexpr std::array<RouteSpec, 10> kA16Routes{{
 // implementation choice: it costs roughly 8x the BF16 route's error against the
 // FP64 oracle on dense activations. It is therefore reachable only through
 // AllowA8, exactly as NVFP4's W4A4 routes are reachable only through AllowA4.
-constexpr std::array<RouteSpec, 7> kA8Routes{{
+constexpr std::array<RouteSpec, 3> kA8Routes{{
     {{1, 1}, Q4LinearSwiGluScheduleId::GemvPair},
-    {{2, 32}, Q4LinearSwiGluScheduleId::SmallTMma},
-    {{33, 40}, Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C40},
-    {{41, 48}, Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C48},
-    {{49, 128}, Q4LinearSwiGluScheduleId::Materialized},
-    {{129, 256}, Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128},
+    {{2, 256}, Q4LinearSwiGluScheduleId::SmallTMma},
     {{257, kAnyCols}, Q4LinearSwiGluScheduleId::Int8FoldedT128R64},
 }};
 
@@ -95,17 +89,6 @@ bool supported_shape(const Q4LinearSwiGluProblem& problem) noexcept {
            problem.padded_k == kShape.padded_k;
 }
 
-template <class Allocator>
-Tensor allocate_materialized_workspace(Allocator& allocator, std::int32_t rows, std::int32_t cols) {
-    return allocator.alloc(DType::BF16, {rows, cols});
-}
-
-std::size_t materialized_workspace_bytes(std::int32_t rows, std::int32_t cols) {
-    WorkspaceLayoutBuilder layout;
-    (void)allocate_materialized_workspace(layout, rows, cols);
-    return layout.peak_bytes(1);
-}
-
 // Group-64 quantized activation codes plus their FP32 group scales, over the
 // weight's K_pad; the tail groups are zero-filled by the quantizer.
 template <class Allocator>
@@ -129,7 +112,7 @@ std::size_t int8_workspace_bytes(std::int32_t k, std::int32_t cols) {
 template <class Allocator>
 SmallTMmaWorkspace allocate_small_t_workspace(Allocator& allocator, std::int32_t output_rows,
                                               std::int32_t k, std::int32_t cols) {
-    return allocate_small_t_mma_workspace(allocator, small_t_mma_tile_cols(cols),
+    return allocate_small_t_mma_workspace(allocator, small_t_mma_columns(cols),
                                           output_rows / (SmallTMmaShape::kRows / 2),
                                           q4_linear_swiglu_small_t_split_k(k).splits);
 }
@@ -148,12 +131,6 @@ const char* q4_linear_swiglu_schedule_name(Q4LinearSwiGluScheduleId schedule) no
         return "linear_swiglu.q4.gemv.paired_rows";
     case Q4LinearSwiGluScheduleId::SmallTMma:
         return "linear_swiglu.q4.small_t.mma.r32x2.swiglu";
-    case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C40:
-        return "linear_swiglu.q4.mma.split_half_pair.r32.c40";
-    case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C48:
-        return "linear_swiglu.q4.mma.split_half_pair.r32.c48";
-    case Q4LinearSwiGluScheduleId::Materialized:
-        return "linear_swiglu.q4.materialized";
     case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128:
         return "linear_swiglu.q4.mma.split_half_pair.r32.c128";
     case Q4LinearSwiGluScheduleId::Int8FoldedT128R64:
@@ -182,18 +159,11 @@ Q4LinearSwiGluPlan q4_linear_swiglu_resolve_plan(const Q4LinearSwiGluProblem& pr
             };
             switch (route.schedule) {
             case Q4LinearSwiGluScheduleId::GemvPair:
-            case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C40:
-            case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C48:
+            case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128:
                 return plan;
             case Q4LinearSwiGluScheduleId::SmallTMma:
                 plan.workspace_bytes =
                     small_t_workspace_bytes(problem.output_rows, problem.k, problem.cols);
-                return plan;
-            case Q4LinearSwiGluScheduleId::Materialized:
-                plan.workspace_bytes =
-                    materialized_workspace_bytes(problem.gate_up_rows, problem.cols);
-                return plan;
-            case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128:
                 return plan;
             case Q4LinearSwiGluScheduleId::Int8FoldedT128R64:
                 plan.workspace_bytes = int8_workspace_bytes(problem.k, problem.cols);
@@ -247,20 +217,6 @@ void q4_linear_swiglu_execute_plan(const Q4LinearSwiGluPlan& plan, const Tensor&
         const SmallTMmaWorkspace scratch = allocate_small_t_workspace(ws, problem.output_rows,
                                                                       problem.k, problem.cols);
         q4_linear_swiglu_small_t_mma_launch(x, w, out, scratch, stream);
-        return;
-    }
-    case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C40:
-        q4_linear_swiglu_mma_split_half_pair_r32_c40_launch(x, w, out, stream);
-        return;
-    case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C48:
-        q4_linear_swiglu_mma_split_half_pair_r32_c48_launch(x, w, out, stream);
-        return;
-    case Q4LinearSwiGluScheduleId::Materialized: {
-        auto scratch_scope = ws.scope();
-        Tensor gate_up = allocate_materialized_workspace(ws, problem.gate_up_rows, problem.cols);
-        linear(x, w, gate_up, stream);
-        silu_mul(gate_up.slice(0, 0, problem.output_rows),
-                 gate_up.slice(0, problem.output_rows, problem.output_rows), out, stream);
         return;
     }
     case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128:
