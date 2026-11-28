@@ -696,8 +696,8 @@ Embedding 与 decision 是 prefill-only request：一个 state 后接若干 bran
   使所有成员命名同一组 cache boundaries。Embedding 的 state 就是 instruction，因此同一 adapter 与
   instruction（包括都用 adapter 的 `default_instruction`）的请求可以合并；embedding 的不同
   `dimensions` 可以合并，执行按最宽者计算，每个成员在 host 上截取自己的宽度再归一化。
-- **不合并。** 带 question image 或 image item 的请求（其 rows 引用自身的 branch media，且 image item
-  本来就各自成行），以及单独就超过 token cap 的请求。
+- **不合并。** 带 question image 或 image item 的请求（其 rows 引用自身的 branch media），以及单独就
+  超过 token cap 的请求。
 - **选择。** 每个 admission turn，若 FIFO head 有 merge key，Scheduler 按队列顺序挑选同 key 的
   later requests，直到 branch tokens 之和达到 `EngineOptions::merging.max_tokens` 或 branch 数达到
   `kMaximumEmbeddingItems`；第一个放不下的请求终止挑选，同 key 请求之间保持相对顺序。选择是

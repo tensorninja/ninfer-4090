@@ -444,6 +444,27 @@ the pool's largest `D`: (D × 5120 + D) × 2 B, 40 MiB at D = 4096. An adapter o
 the leading rows and stages zeros in the rest; any other occupant stages zeros. A pool without an
 embedding adapter has no region.
 
+**Request layout.** An embedding is a prefill-only request on the decision route. Its state is the
+chat template's system turn holding the escaped instruction,
+`<|im_start|>system\n` … `<|im_end|>\n`, which an empty instruction omits, then the user-turn opener `<|im_start|>user\n`. Each item is a
+branch that continues the state alone: its escaped text and image placeholders in input order, then
+`<|im_end|>` and the pooling token `<|endoftext|>`. Text and image items pack together into
+segmented branch passes (`src/runtime/branch_pack`) of at most 512 readouts each, and Vision
+encodes each distinct image once per request. An item longer than a pass runs alone in chunks, as
+a long decision branch does. Every unit runs in `TextPhase::Decision`, so the passes use BF16
+activations only. `ops::pointer_head_project` applies the head to the gathered pooling columns
+into FP32 `[D, n]`, and the host truncates and normalizes each vector in FP64. Embeddings use no
+prefix reuse or continuation cache, and the lane retains nothing after the request.
+`src/runtime/embedding` owns the limits: 8,192 state tokens, 32,768 tokens per item (lowered by
+`max_item_tokens`), and 262,144 tokens for the state plus every item.
+[Serving](../serving.md#openai-embeddings) owns the wire contract.
+
+**Qualification.** `tools/reference/qwen3_8_27b/embedding.py` prefills each item from a snapshot
+of the state and evaluates the head in FP64 from the same BF16 tensors the engine holds. On a
+synthetic adapter the engine's vectors sit at cosine 0.994 to 0.998 from it, and
+`tests/targets/qwen3_8_27b/test_engine_embedding_real.cpp` holds packed, alone, long-item and
+merged executions of one item to cosine 0.99 of each other.
+
 ## 5. Op contract — `ops::lora_delta_add`
 
 The [Op contract](../../include/ninfer/ops/lora.h) defines both overloads. A call updates one
@@ -732,6 +753,96 @@ with no replay in flight, and is amortized against the prefill of the request th
 publishes both, the per-slot occupant and pin, and the count of admissions that waited for a slot as
 `/telemetry` `adapters.resident`/`stages`/`stage_seconds`/`slot_waits` and per interval on the
 throughput record, so thrashing is visible without instrumentation.
+
+### 6.9 Shared-weight stack
+
+Generation, decisions and embeddings run on one set of resident base weights in one process. A
+request names its adapter, and the adapter adds only its low-rank factors and, for decisions and
+embeddings, a head stored in the same slot. In the diagram:
+
+- `███` marks frozen base weights, resident once and shared by every request;
+- `░L░` marks the LoRA delta from the request's slot, which a request without an adapter skips;
+- `[H]` marks a per-adapter head stored in the same slot.
+
+```text
+                 GENERATION (chat)       DECISION                 EMBEDDING
+                 base, or a              decision adapter         embedding adapter
+                 generative adapter
+                 ──────────────────      ──────────────────────   ──────────────────────────────
+ input layout    chat template           state ++ question        state = system turn holding
+                                         branches (packed)        the instruction + user opener;
+                                                                  items = branches (packed),
+                                                                  each ending <|im_end|>
+                                                                  <|endoftext|> (pooling token)
+                         │                      │                          │
+                         └──────────────────────┼──────────────────────────┘
+                                                ▼
+ ┌──────────────────────────────────────────────────────────────────────────────────────────────┐
+ │ ███ Vision tower: 27 blocks + 2×2 merger → 5120     frozen, no LoRA                          │
+ │     modes off / on / dynamic lease; reads chat media, decision state and                     │
+ │     question images, and embedding image items                                               │
+ ├──────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ ███ embed_tokens [248320,5120]                      frozen, no LoRA, used by all three       │
+ ├──────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ 64 decoder layers, pattern (GDN, GDN, GDN, FullAttn) × 16                                    │
+ │                                                                                              │
+ │  GDN layer ×48                           FullAttn layer ×16                                  │
+ │  ┌───────────────────────────────────┐     ┌──────────────────────────────────────┐          │
+ │  │ ███ RMSNorm                       │     │ ███ RMSNorm                          │          │
+ │  │ ███ in_proj_qkv → conv, SiLU      │     │ ███ q_proj ──░L░ attention/query     │          │
+ │  │ ███ in_proj_z, in_proj_a/b        │     │            ──░L░ attention/gate      │          │
+ │  │ ███ Gated DeltaNet recurrence     │     │ ███ k_proj ──░L░ attention/key       │          │
+ │  │ ███ gated RMSNorm                 │     │ ███ v_proj ──░L░ attention/value     │          │
+ │  │ ███ out_proj ──░L░ gdn/output     │     │ ███ GQA attention (paged KV codec)   │          │
+ │  ├───────────────────────────────────┤     │ ███ o_proj ──░L░ attention/output    │          │
+ │  │ ███ RMSNorm                       │     ├──────────────────────────────────────┤          │
+ │  │ ███ gate/up SwiGLU                │     │ ███ RMSNorm, gate/up SwiGLU          │          │
+ │  │ ███ down ──░L░ mlp/down           │     │ ███ down ──░L░ mlp/down              │          │
+ │  └───────────────────────────────────┘     └──────────────────────────────────────┘          │
+ │                                                                                              │
+ │  All three request types run these weights and Ops. An adapter adds only its own             │
+ │  low-rank delta B·(A·x) at the 7 sites, through ops::lora_delta_add. Chat prefill may        │
+ │  take the INT8-activation routes; decision and embedding passes run BF16 activations         │
+ │  only (TextPhase::Decision).                                                                 │
+ ├──────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ ███ final RMSNorm → h [5120, T]                     shared readout point                     │
+ └─────────────┬────────────────────────────────┬─────────────────────────────────┬─────────────┘
+               │                                │                                 │
+               ▼                                ▼                                 ▼
+ ┌───────────────────────────┐   ┌─────────────────────────────┐   ┌─────────────────────────────┐
+ │ ███ lm_head [248320,5120] │   │ [H] pointer head, 256×5120  │   │ [H] embedding head, D×5120  │
+ │ ███ MTP layer or DFlash   │   │ q = Wq·h[decide] + bq       │   │ v = W·h[pooling] + b        │
+ │     drafter (decode only) │   │ k = Wk·h[option_close] + bk │   │ (40 MiB per slot, D = 4096) │
+ │ sample → decode loop      │   │ softmax(q·k / 16T) → probs  │   │ truncate to d (Matryoshka)  │
+ └───────────────────────────┘   │ prefill only, no lm_head    │   │ → L2-normalize → vector     │
+                                 └─────────────────────────────┘   │ prefill only, no lm_head    │
+                                                                   └─────────────────────────────┘
+   ops::linear                     ops::pointer_head_project         ops::pointer_head_project
+                                   + ops::pointer_head_score         (same Op, other weights)
+```
+
+What each request type reuses:
+
+| Component | Generation | Decision | Embedding |
+|---|:-:|:-:|:-:|
+| Vision tower, `embed_tokens`, 64 decoder layers, final norm | ✔ | ✔ | ✔ |
+| LoRA sites (7, from a slot) | optional | ✔ | ✔ |
+| Activation profile | INT8 routes allowed in prefill, BF16 in decode | BF16 only (`TextPhase::Decision`) | BF16 only (`TextPhase::Decision`) |
+| Chunked state prefill | ✔ | ✔ | ✔ |
+| Packed segmented branch passes (`src/runtime/branch_pack`) | – | ✔ | ✔ |
+| Readout from the final-RMSNorm hidden state | last column → `lm_head` | `decide` and `option_close` columns | pooling-token column |
+| Head | `lm_head` (frozen) | pointer head (in slot) | embedding head (in slot) |
+| Decode, MTP or DFlash, sampling | ✔ | – | – |
+| State after the request | retained lane, continuation cache | state retained, continuation cache under decision aliases | none; the lane retains nothing |
+| Admission merging | – | queued decisions on the same state | queued text embeddings with the same adapter and instruction |
+
+Memory: the embedding-head region in each slot (§4.7) is the only resident tensor that embeddings
+add, and it exists only when the pool holds an embedding adapter. Such a pool also sizes the
+Program workspace for decision-route passes, as a decision adapter does, plus an FP32 head scratch
+of `D` rows by min(prefill chunk, 512) columns. The workspace holds the largest of its phases, so
+this grows it only when a decision-route phase is the largest. The base weights stay resident once,
+and all three request types share them.
+[Inkling 2 Mini](inkling-2-mini-lora-adapters.md#shared-weight-stack) has the matching stack.
 
 ## 7. Serving and model routing
 

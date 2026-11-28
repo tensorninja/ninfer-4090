@@ -23,7 +23,8 @@ NInfer-4090 runs two models on one 24 GB NVIDIA GeForce RTX 4090:
 NInfer is a C++20/CUDA inference engine written from scratch, with no PyTorch, TensorRT, or
 llama.cpp underneath, and every kernel is tuned for these two models on this one card. The default
 build and the Docker image contain both models, and both use the same server, generation APIs,
-prefix cache, LoRA adapter serving, and decision APIs. [Which model?](#which-model) compares them.
+prefix cache, LoRA adapter serving, decision APIs, and the embeddings API.
+[Which model?](#which-model) compares them.
 
 The clip above is [Caudra](https://caudra.ai) running Qwen3.8-27B on it. The bar above the input is
 the live prefill rate that NInfer streams while it reads the prompt.
@@ -48,6 +49,9 @@ the live prefill rate that NInfer streams while it reads the prompt.
   and TypeSafe's System One API (the JEV protocol). A decision adapter returns calibrated
   probabilities by prefill alone, in 101 ms for six questions on a cached 8K-token state on
   Qwen3.8-27B and 70 ms on Inkling 2 Mini. [Decisions](#decisions-openai-and-typesafe-system-one)
+- **Embeddings on the same weights.** `POST /v1/embeddings` turns text and image items into
+  Matryoshka vectors through an embedding adapter, in the same process that serves chat.
+  [Three request types](#one-resident-model-three-request-types)
 - **Decision adapters for both models.** `qwen3.8-27b-decision-2` and `inkling-2-mini-decision-2`
   are the current decision adapters. On the hard and devtools panels they are 11.4 and 14.1
   points more accurate than their decision-1 predecessors.
@@ -82,6 +86,7 @@ size of a gap, not exact ratios. [Speed](#speed-on-one-rtx-4090) and
 | Decision adapter | `qwen3.8-27b-decision-2`, 0.881 accuracy on decision-v7 dev | `inkling-2-mini-decision-2`, 0.854 accuracy on decision-v7 dev |
 | Decision latency, six questions, cached 8K state | 101 ms | 70 ms |
 | Decision fidelity | meets kev's per-question tolerance on `bf16` and `int8` KV | looser: one question's probability can move by up to about 0.5 |
+| Embeddings | `/v1/embeddings` with an embedding adapter, BF16 activations | `/v1/embeddings` with an embedding adapter, native 4-bit and 8-bit experts |
 
 NInfer has not run a chat-quality benchmark that compares the two models. The decision panels in
 [Decision-2 adapters](#decision-2-adapters) are the only measured quality comparison.
@@ -354,6 +359,8 @@ With `caveman-1.lora.ninfer` and `qwen3.8-27b-decision-1.lora.ninfer` in `lora/`
 | `qwen3.8-27b-caveman-1` | generative adapter, `<model>-<name>` | generation APIs |
 | `qwen3.8-27b-decision-1` | decision adapter, bare name | `/v1/decisions` and `/typesafe/v1/systemone` |
 
+An embedding adapter in the directory is listed by its bare name and served on `/v1/embeddings`.
+
 How the pool behaves:
 
 - **The pool costs no VRAM.** Any number of adapters can sit in the directory. `--lora-slots`
@@ -365,7 +372,8 @@ How the pool behaves:
 - **Mixed ranks and sites.** Adapters with different ranks and target modules share one bank,
   which runs the union of their sites at the highest rank with exact zero padding.
 - **Small cost.** A rank-16 slot is 80.5 MiB on the GPU, plus 5 MiB for a pointer head when the
-  pool holds a decision adapter. A selected adapter costs about 7 to 8% of prefill and 4 to 7.5%
+  pool holds a decision adapter and 40 MiB for a 4,096-wide embedding head when it holds an
+  embedding adapter. A selected adapter costs about 7 to 8% of prefill and 4 to 7.5%
   of decode. A resident adapter costs base requests nothing measurable.
 - **Cached state stays per adapter.** KV and recurrent state computed under one adapter is never
   reused under another. Lanes, cache aliases, and saved slot images all record the adapter's
@@ -377,7 +385,8 @@ How the pool behaves:
 Adapters come from any standard PEFT LoRA directory, trained with SFT or reinforcement learning.
 A rank-16 GRPO adapter that moved held-out puzzle reward from 0.6029 to 0.8624 served through the
 same path as an SFT adapter. `tools/convert/qwen3_8_27b/convert_lora.py` converts a PEFT directory
-to `.ninfer`, and `--decision-head` adds the pointer head of a decision adapter. Supported modules,
+to `.ninfer`. `--decision-head` adds the pointer head of a decision adapter, and `--embedding-head`
+adds the embedding head of an embedding adapter. Supported modules,
 conversion, and the runtime design are in
 [Qwen3.8-27B LoRA adapters](docs/maintainer/qwen3.8-27b-lora-adapters.md).
 
@@ -459,6 +468,22 @@ On the decision-v7 locked test, 1,200 knowable questions scored once, `qwen3.8-2
 reaches 0.856 accuracy with Brier 0.190 and ECE 0.020. `qwen3.8-27b-decision-2` reaches 0.870 on
 the same split. Adapter training is outside this repository.
 
+## One resident model, three request types
+
+One server loads the base weights once and answers three request types on them: generation,
+decisions and embeddings. Each request names the adapter it runs. A generative adapter adds only
+LoRA factors. A decision adapter adds a pointer head and an embedding adapter adds a linear
+embedding head, each stored in the adapter's GPU slot. Decisions and embeddings run prefill only
+and never decode. An embedding request takes text and image items and returns one L2-normalized
+vector per item, at any Matryoshka width the adapter was trained for. Embedding adapters are
+trained outside this repository and converted with `--embedding-head`. Queued embeddings for the
+same adapter and instruction, and queued decisions on the same state, merge into one lane at
+admission ([measurements](docs/performance.md#admission-merging)).
+[OpenAI Embeddings](docs/serving.md#openai-embeddings) has the wire contract. The
+[Qwen3.8-27B](docs/maintainer/qwen3.8-27b-lora-adapters.md#69-shared-weight-stack) and
+[Inkling 2 Mini](docs/maintainer/inkling-2-mini-lora-adapters.md#shared-weight-stack) adapter
+references show which weights each request type shares.
+
 ## Decisions: OpenAI and TypeSafe System One
 
 A decision reads a state and a list of typed questions and returns a probability for every
@@ -473,12 +498,14 @@ is the slow System Two. In NInfer both are ordinary requests to one engine:
 flowchart LR
     chat["System Two: chat<br/>/v1/chat/completions, /v1/responses, /v1/messages"] --> fifo
     decide["System One: decisions<br/>/v1/decisions, /typesafe/v1/systemone"] --> fifo
+    embed["embeddings<br/>/v1/embeddings"] --> fifo
     fifo["one bounded FIFO<br/>one scheduler"] --> lanes["1-8 lanes<br/>one paged KV pool"]
     weights["Qwen3.8-27B or Inkling 2 Mini weights<br/>resident once"] --- lanes
     bank["LoRA bank<br/>--lora-slots device slabs"] --- lanes
-    pool["adapter pool in --lora-dir<br/>chat and decision adapters"] -.->|"staged at admission"| bank
+    pool["adapter pool in --lora-dir<br/>chat, decision and embedding adapters"] -.->|"staged at admission"| bank
     lanes -->|"prefill, then decode rounds with MTP or DSpark"| text["streamed text"]
     lanes -->|"prefill only: the state, then one branch per question"| head["pointer head<br/>calibrated probabilities"]
+    lanes -->|"prefill only: the instruction, then one branch per item"| ehead["embedding head<br/>normalized vectors"]
 ```
 
 Two wire protocols reach the same decision adapter:
@@ -1011,7 +1038,8 @@ python3 -m tools.convert.inkling2_mini.convert_lora --adapter "$peft" \
 ```
 
 A generative adapter becomes the chat model `inkling-2-mini-<name>`. A decision adapter keeps its
-bare name on `/v1/decisions` and `/typesafe/v1/systemone`. With DSpark, the drafter proposes from
+bare name on `/v1/decisions` and `/typesafe/v1/systemone`, and an embedding adapter keeps its
+bare name on `/v1/embeddings`. With DSpark, the drafter proposes from
 the base weights and the target verifies with the adapter.
 
 `inkling-2-mini-decision-2` is the current Inkling decision adapter. Its accuracy against
@@ -1031,7 +1059,9 @@ depth, where time to first token goes, cache fill and churn across the three tie
 usage and slot residency, decisions with their latency split, board telemetry from NVML, and the
 VRAM budget. It can also replay a `--request-log-jsonl` file offline.
 [`/playground`](docs/dashboard.md#playground) builds and runs OpenAI and TypeSafe decision
-requests, with image inputs on the OpenAI side, and shows each answer's distribution. The
+requests, with image inputs on the OpenAI side, and shows each answer's distribution.
+`/playground/embeddings` embeds text and image items with an embedding adapter and shows their
+similarity matrix and a retrieval ranking. The
 screenshots below predate the decision views.
 
 ![NInfer dashboard under a light agent workload: three lanes with one running, reuse served from
@@ -1056,8 +1086,8 @@ This fork is an `sm_89` port of [NInfer-3090](https://github.com/Don-Chad/ninfer
 derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the speed work above:
 
 - **Inkling 2 Mini.** A second model family runs the checkpoint's native NVFP4 and MXFP8 experts
-  on the 4090's INT8 and FP16 tensor cores, with DSpark drafting, image input, LoRA adapters, and
-  decisions, behind the same Engine and server. [Inkling 2 Mini](#inkling-2-mini)
+  on the 4090's INT8 and FP16 tensor cores, with DSpark drafting, image input, LoRA adapters,
+  decisions, and embeddings, behind the same Engine and server. [Inkling 2 Mini](#inkling-2-mini)
 - **Tiered continuation cache.** Complete model state moves between GPU lanes (L1), host RAM (L2),
   and a restart-persistent content-addressed disk store (L3). For Qwen3.8-27B that is paged KV,
   Gated DeltaNet recurrent state, hidden state, turn checkpoints, and MTP state. For Inkling 2 Mini
@@ -1103,8 +1133,8 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
   48 layer visits, so one question's probability can move by up to about 0.5 between equivalent
   evaluations. [Decision fidelity](#decision-fidelity-depends-on-the-kv-mode)
 - **One unit of GPU work at a time.** Prefill chunks of different lanes interleave and decode
-  rounds alternate with prefill, but prefill never runs beside decode. Decisions are prefill units
-  too.
+  rounds alternate with prefill, but prefill never runs beside decode. Decisions and embeddings are
+  prefill units too.
 - **Measured at one to four lanes.** Higher lane counts are untested on the 4090.
 - **Keep Qwen3.8-27B's `--prefill-chunk` at 2,688 or below.** Larger chunks leave the split-K
   schedule.
@@ -1118,7 +1148,8 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
 
 ## Documentation
 
-- [HTTP serving](docs/serving.md): every endpoint, streaming, prefix reuse, decisions, and errors.
+- [HTTP serving](docs/serving.md): every endpoint, streaming, prefix reuse, decisions, embeddings,
+  and errors.
 - [CLI](docs/cli.md): the `ninfer` command-line runner.
 - [Tiered continuation cache](docs/continuation-cache.md): tiers, session routing, and persistence.
 - [Performance](docs/performance.md): methods and results.

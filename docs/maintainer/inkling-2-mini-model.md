@@ -822,8 +822,8 @@ The embedding table stays resident on the device. The planner's capacity curve s
 fixed state of `max_concurrency` lanes, the workspace and a 192 MiB graph allowance, and each
 further page group adds the codec pages of the 8 global visits plus the draft planes with DSpark.
 An adapter pool adds its slots and doubles the graph allowance to 384 MiB, because base and
-adapted rows capture separate graph families. A pool with a decision adapter adds a 161.8 MiB
-long-branch save region per lane
+adapted rows capture separate graph families. A pool with a decision or embedding adapter adds a
+161.8 MiB long-branch save region per lane
 ([adapter costs](inkling-2-mini-lora-adapters.md#pool-residency-and-reuse)).
 The context limit is 262,144 positions, the relative-attention Op's largest visible-key envelope
 (`kRelativeAttentionMaxContext`). The planner rejects a larger `--max-context` at startup.

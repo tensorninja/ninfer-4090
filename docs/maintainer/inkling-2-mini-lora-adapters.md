@@ -1,8 +1,8 @@
-# Inkling 2 Mini LoRA adapters and decisions
+# Inkling 2 Mini LoRA adapters, decisions and embeddings
 
-`inkling-2-mini/native` serves generative adapters and decision adapters from the same pool.
+`inkling-2-mini/native` serves generative, decision and embedding adapters from the same pool.
 The [base artifact](inkling-2-mini-artifact.md) supplies the weights, tokenizer and image
-processor. The adapter supplies decoder factors and, for decisions only, a pointer head.
+processor. The adapter supplies decoder factors and, for decisions or embeddings, a head.
 
 ## Adapter format
 
@@ -90,10 +90,11 @@ use `lora/` without discovering the Inkling adapter.
 
 `--lora-slots` fixes the number of resident device slabs, not the number of adapters on disk.
 Each slab covers the union of the pool's sites at the pool's highest rank. Missing sites and
-unused rank rows or columns contribute zero. A pool with a decision adapter also reserves a head
-in every slot. At admission a resident adapter keeps its slot. Otherwise the Engine takes a free
-slot or evicts the least recently used unpinned adapter. Live requests pin their adapters; if
-all slots are pinned the request waits. Slot addresses stay fixed when the occupant changes.
+unused rank rows or columns contribute zero. A pool with a decision or embedding adapter also
+reserves that head in every slot. At admission a resident adapter keeps its slot. Otherwise the
+Engine takes a free slot or evicts the least recently used unpinned adapter. Live requests pin
+their adapters; if all slots are pinned the request waits. Slot addresses stay fixed when the
+occupant changes.
 
 A BF16 factor pair at padded rank `r` takes `2r × (in + out)` bytes per targeted layer, and an
 expert pair takes 128 times that. Measured slot sizes at rank 16 across all 24 layers:
@@ -105,8 +106,8 @@ expert pair takes 128 times that. Measured slot sizes at rank 16 across all 24 l
 | `inkling-2-mini-decision-1` (attention sites and head) | 22.6 MiB |
 
 The pool sizes every slot for its union, so one expert adapter in the pool makes every slot
-776 MiB. A pool with a decision adapter also reserves a long-branch save region of 161.8 MiB
-per lane for the scratch copies of rings and convolution state, and about 209 MiB more
+776 MiB. A pool with a decision or embedding adapter also reserves a long-branch save region of
+161.8 MiB per lane for the scratch copies of rings and convolution state, and about 209 MiB more
 workspace. Any pool doubles the CUDA Graph allowance from 192 to 384 MiB, because base and
 adapted rows capture separate graph families. All of this comes out of KV capacity; see
 [the measured loss](../performance.md#lora-adapters).
@@ -198,6 +199,158 @@ text. On images it misses in mean |Δp|, 0.0263 against 0.0253, and in max |Δp|
 cold repeats are bitwise; asking a question alone instead of packed changes it by up to about
 0.05. [Inkling 2 Mini fidelity](../serving.md#inkling-2-mini-fidelity) publishes the tables and the
 served task quality.
+
+## Embedding rows and readout
+
+OpenAI `POST /v1/embeddings` takes the embedding adapter's pool name; the
+[serving contract](../serving.md#openai-embeddings) specifies the wire format. An embedding is a
+prefill-only request on the decision route. Its state is a system message holding the escaped
+instruction, which an empty instruction omits, then the user-message opener. Each item is a branch
+that continues the state alone:
+
+```text
+state = <|message_system|> <|content_text|> instruction <|end_message|>
+        <|message_user|> <|content_text|>
+item  = parts <|end_message|> <|content_model_end_sampling|>
+```
+
+The kev-v1 escape applies to the instruction and item text, and adjacent text parts of an item
+form one string. An image part renders as for a question image: marker `200005`, then
+`ceil(H/40) × ceil(W/40)` copies of `200054` at native resolution, and `detail` is ignored. Vision
+encodes each distinct image once per request. Text and image items pack together into segmented
+branch passes of at most 512 readouts each; an item longer than a pass runs alone in chunks over
+scratch copies of the rings and convolution state, as a long decision branch does.
+
+The head reads the final normalized BF16 hidden row at EOS 200006, `v = W h + b` in FP32 through
+`ops::pointer_head_project`, and the host truncates the vector to the requested width and
+L2-normalizes it in FP64. State and items run the native A4/A8 expert forward. Embeddings use no
+prefix reuse or continuation cache, and the lane retains nothing after the request. The limits are
+8,192 state tokens, 32,768 tokens per item (lowered by `max_item_tokens`) and 262,144 tokens for the
+state plus every item.
+
+`tools/reference/inkling2_mini/embedding.py` is the FP32 oracle. It evaluates each item as the
+isolated causal row `state + item` with native A4/A8 quantization and the head in FP64. Chunk
+boundaries move BF16 roundings, router choices and NVFP4 scales that the 48 visits amplify: on a
+synthetic head the oracle's own isolated, chunked and unbatched modes span cosine 0.70 to 0.97 for a
+long item. `tests/targets/inkling2_mini/test_engine_embedding_real.cpp` therefore holds packed and
+alone executions to cosine 0.99 and long-item chunks only to 0.5, a bar that catches a wrong
+readout.
+
+## Shared-weight stack
+
+Generation, decisions and embeddings run on one set of resident base weights in one process. The
+legend is the [Qwen one](qwen3.8-27b-lora-adapters.md#69-shared-weight-stack): `███` frozen base
+weights, `░L░` the LoRA delta from the request's slot, `[H]` a per-adapter head in the same slot.
+
+```text
+                 GENERATION (chat)        DECISION                    EMBEDDING
+                 base, or a               decision adapter            embedding adapter
+                 generative adapter
+                 ──────────────────       ────────────────────────    ─────────────────────────────
+ input layout    Inkling chat             state ++ question           state = system message
+                 template with            branches (packed),          holding the instruction
+                 reasoning effort         delimited by                + user-message opener;
+                                          <|unused_200011|> to        items = branches (packed),
+                                          <|unused_200015|>           each ending <|end_message|>
+                                                                      then EOS 200006 (pooling)
+                         │                        │                             │
+                         └────────────────────────┼─────────────────────────────┘
+                                                  ▼
+ ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
+ │ ███ Vision: 23-layer ViT (width 1024) → 2×2 merge (4096)            frozen, no LoRA            │
+ │     → projector 4096 → 4096 → 2304; images only, native resolution padded to                   │
+ │     multiples of 40 px; reads chat images, decision state and question images,                 │
+ │     and embedding image items                                                                  │
+ ├────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ ███ embed [201024,2304] → RMSNorm (embed_norm) = x0    image rows replace placeholders         │
+ ├────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ LOOPED DECODER: 24 stored layers, 48 visits per token, no RoPE                                 │
+ │                                                                                                │
+ │  visits 0-5    PRELUDE  layers 0-5    ─┐                                                       │
+ │  visits 6-17   CORE p0  layers 6-17    │ same weights ×3; each visit has its own               │
+ │  visits 18-29  CORE p1  layers 6-17  ◄─┤ KV and conv state; p1 and p2 restart from             │
+ │  visits 30-41  CORE p2  layers 6-17  ◄─┤ the saved prelude state and blend messages            │
+ │                                        │ from the previous pass through                        │
+ │                                        │ ███ loop controllers (rank 64)                        │
+ │  visits 42-47  CODA     layers 18-23  ─┘                                                       │
+ │  global attention: layers 5, 11, 17, 23 (8 global visits, paged KV codec)                      │
+ │  sliding window 1024: the other 20 layers (40 visits, BF16 cyclic rings)                       │
+ │                                                                                                │
+ │  ONE LAYER VISIT                                                                               │
+ │  ┌──────────────────────────────────────────────────────────────────────────────────────┐      │
+ │  │ ███ AttnRes read over B + [P] → xq, xk, xv (pseudo-queries, attention norms)         │      │
+ │  │                                                                                      │      │
+ │  │ ATTENTION (24 query heads, 8 KV heads × 128, relative bias, sinks)                   │      │
+ │  │   ███ wq_du          (xq) ──░L░  q     [24×128]                                      │      │
+ │  │   ███ wr_du          (xq) ──░L░  r     [24×16]   relative-distance bias              │      │
+ │  │   ███ gate_attn      (xq) ──░L░  gate  [24×128]                                      │      │
+ │  │   ███ attn_sink_proj (xq) ──░L░  sink  [24]                                          │      │
+ │  │   ███ wk_dv          (xk) ──░L░  k     [1024]  → short conv → clip → KV              │      │
+ │  │   ███ wv_dv          (xv) ──░L░  v     [1024]  → short conv → RMS norm → KV          │      │
+ │  │   ███ relative attention (sliding ring or global paged KV)                           │      │
+ │  │   ███ wo_ud ──░L░ → ███ static short conv (attention output)                         │      │
+ │  │                                                                                      │      │
+ │  │ ███ AttnRes read (MLP input, mlp_norm)                                               │      │
+ │  │                                                                                      │      │
+ │  │ MoE: 128 routed experts, top-8, no shared expert                                     │      │
+ │  │   ███ router gate [128,2304] (BF16, FP32 bias)                                       │      │
+ │  │   ███ w13_e [2304 rows, gate/up interleaved] ──░L░ w13,e (per expert,                │      │
+ │  │       added to FP32 gate/up before SiTU)                                             │      │
+ │  │   ███ SiTU (softcap 4 / 25) · γ                                                      │      │
+ │  │   ███ w2_e ──░L░ w2,e (per expert, added to the FP32 down output)                    │      │
+ │  │   numerics: layers 0-19 NVFP4 W4A4, layers 20-23 MXFP8 W8A8; the LoRA                │      │
+ │  │   deltas read the BF16 rows before activation quantization                           │      │
+ │  │ ███ static short conv (MoE output)                                                   │      │
+ │  │                                                                                      │      │
+ │  │ ███ residual update: P ← (P + attn_out) + y; a new block starts every 6 layers       │      │
+ │  └──────────────────────────────────────────────────────────────────────────────────────┘      │
+ │  The 9 LoRA sites belong to stored layers, so core layers 6-17 apply the same                  │
+ │  factors on all three of their visits.                                                         │
+ ├────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ ███ final AttnRes read (output_query) over [E, b0, c², P², d]                                  │
+ │ ███ final RMSNorm → hidden [2304, T] BF16             shared readout point                     │
+ └───────────────┬─────────────────────────────────┬────────────────────────────────┬─────────────┘
+                 │                                 │                                │
+                 ▼                                 ▼                                ▼
+ ┌───────────────────────────────┐  ┌─────────────────────────────┐  ┌────────────────────────────┐
+ │ ███ unembed [201024,2304]     │  │ [H] pointer head, 256×2304  │  │ [H] embedding head, D×2304 │
+ │     softcap 30·tanh(z/30)     │  │ q = Wq·h[decide] + bq       │  │ v = W·h[EOS] + b           │
+ │ ███ DSpark drafter, 3 layers: │  │ k = Wk·h[option_close] + bk │  │ (about 10 MiB per slot,    │
+ │     taps 5/23/41/48, Markov   │  │ softmax(q·k / 16T) → probs  │  │  D = 2304)                 │
+ │     head; shares embed and    │  │ prefill only: no unembed,   │  │ truncate to d (Matryoshka) │
+ │     unembed; K = 1..7         │  │ no DSpark                   │  │ → L2-normalize → vector    │
+ │ sample → decode loop          │  └─────────────────────────────┘  │ prefill only: no unembed,  │
+ └───────────────────────────────┘                                   │ no DSpark                  │
+                                                                     └────────────────────────────┘
+   ops::linear_fp32                   ops::pointer_head_project        ops::pointer_head_project
+   + ops::tanh_softcap                + ops::pointer_head_score        (same Op, other weights)
+```
+
+What each request type reuses:
+
+| Component | Generation | Decision | Embedding |
+|---|:-:|:-:|:-:|
+| Vision tower, embed and `embed_norm`, 24 layers in 48 visits, AttnRes, loop controllers, MoE experts, short convolutions, final read and norm | ✔ | ✔ | ✔ |
+| Expert numerics (native NVFP4 A4, MXFP8 A8) | ✔ | ✔ (no A16 path) | ✔ (no A16 path) |
+| LoRA sites (7 attention sites and per-expert `w13`/`w2`, from a slot) | optional | ✔ | ✔ |
+| Chunked state prefill (sliding rings, global KV, convolution slots) | ✔ | ✔ | ✔ |
+| Packed segmented branch passes (segmented relative attention and short convolutions) | – | ✔ | ✔ |
+| Readout from the final-norm hidden state | last column → unembed | `decide` and `option_close` columns | EOS column |
+| Head | unembed (frozen) | pointer head (in slot) | embedding head (in slot) |
+| Decode, DSpark drafting, sampling | ✔ | – | – |
+| State after the request | retained lane, continuation cache | state retained, continuation cache under `@decision/inkling2/v1/` | none; the lane retains nothing |
+
+How it differs from Qwen:
+
+- The decoder loops: its 12 core layers run three times, so one set of LoRA factors per stored layer
+  acts on three visits.
+- There are no GDN layers and no dense MLP. The LoRA set instead includes the routed per-expert
+  `w13` and `w2` sites.
+- Decisions and embeddings keep the native A4/A8 experts. Qwen runs them with BF16 activations.
+- The hidden size is 2304, so the embedding head takes about 10 MiB per slot at D = 2304, against
+  about 40 MiB on Qwen at D = 4096. A pool with an embedding adapter also reserves the 161.8 MiB
+  long-branch save region per lane that a decision adapter needs.
+- Vision ignores `detail`. Images keep their native resolution, padded to multiples of 40 pixels.
 
 ## Training
 

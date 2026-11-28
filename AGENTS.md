@@ -175,6 +175,19 @@ the measured deviation `docs/serving.md` publishes, and nothing enforces a codec
 training, its corpus and the engine-agnostic System One probe live outside this repository; kev's
 `/permute` and `/separate` endpoints and decisions on `qwen3.6-35b-a3b` are outside the product.
 
+Both targets also answer OpenAI `POST /v1/embeddings` with an embedding adapter: a LoRA adapter
+plus a linear head `[D, hidden]` with bias (converted with `--embedding-head`), in the same pool and
+slots as the other adapters and selected by its pool name. An embedding is a prefill-only request on
+the decision route. The state is the family's system turn holding the instruction (the adapter's
+`default_instruction` when the request names none), then the user-turn opener; each text or image
+item is a branch that continues the state alone and ends with end-of-turn and the pooling token
+(Qwen `<|endoftext|>`, Inkling EOS 200006). The head reads the final-norm hidden state there, and
+the host truncates to the requested Matryoshka width and L2-normalizes in FP64. Qwen runs embedding
+passes in `TextPhase::Decision`; Inkling keeps its native A4/A8 experts. Image items follow the
+Decisions image policy. Embeddings use no prefix reuse or continuation cache, the lane retains
+nothing, and limits reject rather than truncate. There is no CLI embedding command, and
+`qwen3.6-35b-a3b` serves no embeddings. Embedding training lives outside this repository.
+
 KV storage is selected at startup from BF16, INT8, and the Hadamard-rotated codecs (`rk8v4`,
 `rk4v4`, and `rk2v4-e8` with E8-root keys); every packed 4-bit plane uses one midrise codec.
 `rk4v4` is the shipping default and serves Qwen3.8-27B's full native 262,144-token context on
@@ -193,8 +206,10 @@ address or block-table entry moves, and text can reclaim the whole pool between 
 
 The current workload is one GPU and one resident model instance with a startup-fixed one to eight
 active requests. The Engine forms one compact decode batch at every round boundary and uses bounded
-FIFO ingress with no request preemption. Large-scale or preemptive continuous batching, priority/QoS
-scheduling, additional checkpoint targets, and retargeting the implementation to another execution
+FIFO ingress with no request preemption. Admission merging is the one FIFO amendment: queued
+embeddings with the same adapter and instruction, and queued decisions on the same state, join the
+head's lane (`--merge-max-tokens`, `--merge-window-us`). Large-scale or preemptive continuous
+batching, priority/QoS scheduling, additional checkpoint targets, and retargeting the implementation to another execution
 platform are outside the current product. This is a local, single-owner project. Registered models,
 generated artifacts, and the local workflow are trusted.
 Requirements derived from a different workload, trust model, or deployment model are out of scope
@@ -247,7 +262,7 @@ routing map, not a mandatory reading list:
 - `README.md`, `Makefile`, and executable `--help`: delivered capabilities and exact commands;
 - `docs/README.md`: public documentation map;
 - `docs/cli.md`: CLI input, output, sampling, MTP/DFlash/DSpark, and runtime options;
-- `docs/serving.md`: OpenAI generation/Decisions, Anthropic and TypeSafe HTTP behavior,
+- `docs/serving.md`: OpenAI generation/Decisions/Embeddings, Anthropic and TypeSafe HTTP behavior,
   prefix-reuse paths, and slot endpoints;
 - `docs/continuation-cache.md`: L1/L2/L3 tier semantics, session routing, stable-prefix aliases,
   persistence formats, identity gating, sizing, and metrics;
@@ -256,7 +271,8 @@ routing map, not a mandatory reading list:
 - `docs/llamacpp-comparison.md` and `docs/udp-fork-comparison.md`: cross-engine and sibling-fork
   measurement records, each valid only for the dated configuration it names;
 - `docs/maintainer/concurrent-inference-architecture.md`: bounded ingress, request/slot lifecycle,
-  scheduling, batched execution, CUDA Graph, and speculative-concurrency semantics;
+  scheduling, admission merging, batched execution, CUDA Graph, and speculative-concurrency
+  semantics;
 - `docs/maintainer/paged-kv-cache.md`: shared KV capacity, page ownership, retention, physical
   layouts, and paged consumer contracts;
 - `docs/maintainer/artifact-container.md`, `storage-layouts.md`, and `tensor-formats.md`:
@@ -269,10 +285,11 @@ routing map, not a mandatory reading list:
   binding;
 - `docs/maintainer/inkling-2-mini-model.md`: Inkling 2 Mini mathematics, dimensions, state,
   DSpark and Vision semantics, the family runtime's realization, and Program qualification;
-- `docs/maintainer/inkling-2-mini-lora-adapters.md`: Inkling adapter format and sites, decision
-  layout and qualification, and the training hand-off;
+- `docs/maintainer/qwen3.8-27b-lora-adapters.md` and `inkling-2-mini-lora-adapters.md`: adapter
+  formats and sites, decision and embedding heads, layouts and qualification, the weights the three
+  request types share, and the training hand-off;
 - `tools/reference/inkling2_mini`: the independent FP32 Inkling numerics oracle for Text, DSpark,
-  Vision and decisions;
+  Vision, decisions and embeddings;
 - `docs/maintainer/op-development.md`: Op admission, contracts, implementation ownership,
   qualification, and performance evidence rules;
 - `docs/maintainer/linear-benchmark.md` and `replayssm-gdn.md`: registered linear suites, the
@@ -342,10 +359,13 @@ them, but must update the corresponding active authorities and affected implemen
   `src/targets/inkling2`); the cache moves opaque images and never interprets model state.
 - `src/runtime/lora` owns the target-independent adapter machinery: pool discovery against a
   package-supplied `PoolSpec` (site table, including per-expert sites, and optional pointer-head
-  geometry), the union-profile `Bank` with its staging, the `BankView` a model view binds, and the
-  LRU `SlotResidency`. `src/runtime/decision` owns the decision prompt layout, delimiter resolution
-  from package-supplied names, pass planning, readout geometry and probability storage. Packages
-  supply data and bindings; neither directory holds model mathematics.
+  and embedding-head geometry), the union-profile `Bank` with its staging, the `BankView` a model
+  view binds, and the LRU `SlotResidency`. `src/runtime/decision` owns the decision prompt layout, delimiter resolution
+  from package-supplied names, pass planning, readout geometry and probability storage.
+  `src/runtime/branch_pack` packs branches that continue one state into segmented passes and long
+  branches for both. `src/runtime/embedding` owns the embedding layout from package-supplied
+  framing, its limits, Matryoshka width resolution and FP64 normalization. Packages supply data
+  and bindings; none of these directories holds model mathematics.
 - `src/media/decode` consumes already-owned bytes. URL/path/data acquisition belongs to
   `src/product/media_acquire`, CLI, or serving and is not linked into a target.
 - `src/product/prompt_input` owns the shared product-side JSON/message-to-owning-input adapter.
@@ -357,10 +377,16 @@ them, but must update the corresponding active authorities and affected implemen
   typed answers and usage; `src/product/decision` owns the shared probability calculations. Serving
   owns protocol-specific admission and errors; both decision surfaces use the same public Engine
   route, adapter pool, bounded FIFO, slots and continuation cache.
+- `src/product/openai_embeddings` owns OpenAI Embeddings validation, typed text/image items with
+  their wire paths, and float/base64 responses with usage. `src/product/openai_request` owns the
+  error shape, field checks, body parse and image sources shared by OpenAI Decisions and
+  Embeddings. `src/serve/openai_embeddings_service` owns the route, admission, errors and
+  accounting, on the same public Engine route, adapter pool, bounded FIFO and slots.
 - `tools/convert/qwen3_8_27b` and `tools/convert/inkling2_mini` each own their package's LoRA
-  conversion, including the decision head. `src/ops/lora` owns the linear low-rank correction,
-  `block_scaled_experts` the routed per-expert correction, and `src/ops/pointer_head` the decision
-  readout. The adapter pool and its device slots are package-owned persistent state, and serving
+  conversion, including the decision and embedding heads. `src/ops/lora` owns the linear low-rank
+  correction, `block_scaled_experts` the routed per-expert correction, and `src/ops/pointer_head`
+  the decision readout and the embedding-head projection. The adapter pool and its device slots
+  are package-owned persistent state, and serving
   owns the model-name route table. The family Program drives `runtime::lora::SlotResidency` with
   its lane facts; the executor decides only when to ask for it.
 - `src/serve` owns protocol translation and transport. CLI, server, and benchmark call only the
@@ -421,8 +447,8 @@ and speculative-verify numerics are unchanged and CUDA Graph capture is unaffect
 registered as one route over the whole token domain, so a token's output never depends on the
 width of the call or the column it occupied; that call invariance is what lets prefix reuse and
 continuation restore replay a cached prefix, and a token-count threshold that broke it would not be
-admissible even if it were faster. Every Qwen decision state chunk and branch pass runs in
-`TextPhase::Decision`, which admits only A16: decision probabilities are held to
+admissible even if it were faster. Every Qwen decision or embedding state chunk and branch
+pass runs in `TextPhase::Decision`, which admits only A16: decision probabilities are held to
 kev's serving tolerance against the BF16 evaluation path, and group-64 activation quantization
 alone exceeds it. Inkling keeps native A4/A8 experts for state and branches; it has no A16 expert path.
 
