@@ -401,12 +401,19 @@ inline cache::Bytes decision_state_prefix(const PreparedPromptData& state) {
     return decision_state_prefix(state, static_cast<std::uint32_t>(state.token_ids.size()));
 }
 
-// The MRoPE delta an image of the state prefix [0, depth) is named and verified with. Branches
-// continue at state + rope_delta, so only the whole state carries it; a prefix inside the state
-// is continued by the rest of the state, whose positions the prefix identity already fixes.
+// The MRoPE delta of the state prefix [0, depth), which an image of that prefix is named and
+// verified with: the next position after the prefix, minus `depth`. It depends on the prefix
+// alone, so one prefix has one alias whether it is a whole state or lies inside a longer one, and
+// at the whole state it is the state's own delta, where branches continue.
 inline std::int32_t decision_state_rope_delta(const PreparedPromptData& state,
-                                              std::uint32_t depth) noexcept {
-    return depth == state.token_ids.size() ? state.rope_delta : 0;
+                                              std::uint32_t depth) {
+    std::int32_t maximum = -1;
+    for (int axis = 0; axis < 3; ++axis) {
+        for (const std::int32_t position : state.position_axis(axis).first(depth)) {
+            maximum = std::max(maximum, position);
+        }
+    }
+    return maximum + 1 - static_cast<std::int32_t>(depth);
 }
 
 inline cache::Bytes decision_state_digest(std::span<const std::uint8_t> prefix,

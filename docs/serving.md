@@ -802,7 +802,8 @@ any JSON. It renders in place as compact JSON text with its key order and non-AS
 unchanged, as Python's `json.dumps(data, separators=(",", ":"), ensure_ascii=False)` writes it.
 Keys such as `role` or `image_url` inside `data` are data: they create no message and fetch no
 image. A part is limited to 32 container levels, 10,000 values (every value node, containers
-included) and 256 KiB of rendered UTF-8.
+included) and 256 KiB of rendered UTF-8. Python keeps an integer of any size exactly; NInfer
+rejects a request with an integer outside the 64-bit range rather than rounding it.
 
 A state of only user messages renders as before: adjacent text parts concatenate verbatim within
 each message, and messages join with exactly `\n\n`, without trimming. Images keep their position
@@ -916,9 +917,11 @@ byte limits, `--vision-max-tokens`, and the state and row token limits.
 
 For an aligned still image, raw patches are `P = (H/16) * (W/16)`, merged image tokens are
 `V = P/4 = H*W/1024`, and the attention-work charge is **`P*P`**, not `V*V`. Request-wide Vision
-charges sum each distinct image once: the same content under the same effective preprocessing in
-several questions, or in the state and a question, is encoded once. Its image tokens still count
-in every row that contains it. The limits are:
+charges count a question image once however many questions show it, and not at all when the
+state shows the same content under the same effective preprocessing. Questions sharing an image
+share one encoding of it. Inkling 2 Mini also reuses the state's encoding of an image the state
+shows; Qwen encodes that image again for the branches. Each occurrence of an image within the state
+is charged and encoded. An image's tokens count in every row that contains it. The limits are:
 
 | Resource | Limit |
 |---|---|
@@ -1002,12 +1005,15 @@ divides an image. Markers do not change the rendered tokens.
 In explicit mode a request without markers reuses nothing, from a retained lane or a cached image,
 and publishes nothing. A restore takes the deepest boundary whose exact prefix (tokens, image
 identities, preprocessing and positions) was published, then prefills the rest of the state. The
-answers then reproduce the input semantics of a cold decision, not its arithmetic. A retained lane
-continues only within its own `prompt_cache_key` partition; in explicit mode it continues only from
-a frontier that is one of the request's boundaries.
+answers then reproduce the input semantics of a cold decision, not its arithmetic. With prefix
+reuse on, every decision leaves its whole state in a retained lane, whatever its mode, and the next
+request decides by its own mode whether to continue it. A retained lane continues only within its
+own `prompt_cache_key` partition; in explicit mode it continues only from a frontier that is one of
+the request's boundaries.
 
 `prompt_cache_key` is a string of at most 64 characters or null. It partitions reuse: a request
 reuses only states written under the same key, and requests without a key share one partition.
+An empty key is the same as no key.
 `prompt_cache_options.ttl` accepts only `"30m"`. Every decision state this server publishes stays
 in the L2 and L3 tiers for at least 30 idle minutes, unless capacity eviction drops it sooner. The
 reusable prefix has no minimum length. Breakpoints are written to the
@@ -1033,7 +1039,7 @@ probabilities. A predicate has no separate confidence.
 |---|---|
 | `input_tokens` | expanded state tokens, including visual tokens counted once, plus **all** question-branch tokens, including their visual tokens |
 | `input_tokens_details.cached_tokens` | state tokens actually reused, including retained or restored state; zero on a cold request |
-| `input_tokens_details.cache_write_tokens` | state tokens this request publishes beyond the reused ones: its deepest written boundary minus `cached_tokens`, or zero |
+| `input_tokens_details.cache_write_tokens` | state tokens this request queues for publication beyond the reused ones: its deepest written boundary minus `cached_tokens`, or zero. Publication finishes after the answer, so the count includes a write that later fails or that a concurrent identical write makes redundant |
 | `output_tokens` | zero: decisions do not generate tokens |
 | `output_tokens_details.reasoning_tokens` | zero |
 | `total_tokens` | equals `input_tokens` |

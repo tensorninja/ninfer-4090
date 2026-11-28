@@ -550,6 +550,26 @@ int verify_prompt_cache_breakpoints(ninfer::Engine& engine) {
         late.reused_state_tokens <= early.cache_write_tokens || late.cache_write_tokens != 0) {
         return fail("the oldest written breakpoint of an implicit decision was not reused");
     }
+    // A published whole state after images, whose MRoPE delta is not zero, is the same prefix as
+    // a breakpoint of a longer state.
+    const ninfer::DecisionInput pictured =
+        with_images(marked_decision(15, 0, 71, "", Mode::Implicit), 90);
+    before                             = engine.runtime_stats();
+    const ninfer::DecisionResult whole = decide(engine, pictured, true);
+    if (whole.reused_state_tokens != 0 || settled_publications(engine, before, 1) != 1) {
+        return fail("an image state did not publish its whole state");
+    }
+    release_retained_lanes(engine);
+    ninfer::DecisionInput longer                      = pictured;
+    longer.state.back().parts.back().cache_breakpoint = true;
+    longer.state.push_back({.parts = {{.text = ticket_text(8, 72)}}});
+    before                             = engine.runtime_stats();
+    const ninfer::DecisionResult grown = decide(engine, longer, true);
+    if (grown.state_source != ninfer::ContinuationSource::L2 ||
+        grown.reused_state_tokens != whole.summary.state_tokens ||
+        settled_publications(engine, before, 1) != 1) {
+        return fail("a longer state did not import a published image state at its breakpoint");
+    }
     return 0;
 }
 

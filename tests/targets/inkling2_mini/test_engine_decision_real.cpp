@@ -511,6 +511,17 @@ void verify_prompt_cache_breakpoints(ninfer::Engine& engine) {
                home.reused_state_tokens == home.summary.state_tokens &&
                home.cache_write_tokens == 0,
            "a retained state did not serve its own prompt_cache_key from L1");
+    // A published whole state is the same prefix as a breakpoint of a longer state.
+    release_retained_lanes(engine);
+    ninfer::DecisionInput longer                      = retained;
+    longer.state.back().parts.back().cache_breakpoint = true;
+    longer.state.push_back({.parts = {{.text = ticket_text(8, 64)}}});
+    before                             = engine.runtime_stats();
+    const ninfer::DecisionResult grown = decide(engine, longer, true);
+    expect(grown.state_source == ninfer::ContinuationSource::L2 &&
+               grown.reused_state_tokens == owner.summary.state_tokens &&
+               settled_publications(engine, before, 1) == 1,
+           "a longer state did not import a published whole state at its breakpoint");
 
     // Explicit mode without breakpoints neither reuses (not even the retained or published
     // whole state) nor writes.

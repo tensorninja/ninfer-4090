@@ -492,7 +492,7 @@ std::uint32_t ProgramImpl<Variant>::decision_state_unit(std::uint32_t lane, Deci
     if (!state.capture_frontiers.empty() && run.state_cursor == state.capture_frontiers.front()) {
         state.captured.push_back(CapturedContinuation{
             .depth = run.state_cursor,
-            .image = decision_state_image(lane, run.state_cursor, artifact::Sha256Digest{},
+            .image = decision_state_image(lane, run.state_cursor, state.decision_digest,
                                           continuation_transfer, device.stream)});
         state.capture_frontiers.erase(state.capture_frontiers.begin());
     }
@@ -779,7 +779,7 @@ std::uint32_t ProgramImpl<Variant>::preflight_decision_state_metadata(
     }
     const auto depth = static_cast<std::uint32_t>(candidate.frontier_tokens);
     return image::decision_state_digest(image::decision_state_prefix(prompt.state, depth),
-                                        image::decision_state_preprocessing(prompt.state, depth)) ==
+                                        prompt.state.preprocessing_digest) ==
                    candidate.frontier_prefix_digest
                ? depth
                : 0;
@@ -819,7 +819,7 @@ ProgramImpl<Variant>::preflight_decision_state(const cache::ContinuationImage& c
         image::decode_decision_state(candidate.frontier_metadata);
     if (!exact || metadata.state_tokens != depth ||
         metadata.adapter != adapter_fingerprint(adapter) ||
-        metadata.preprocessing != image::decision_state_preprocessing(prompt.state, depth) ||
+        metadata.preprocessing != prompt.state.preprocessing_digest ||
         candidate.frontier_prefix_digest !=
             image::decision_state_digest(expected, metadata.preprocessing) ||
         !image::has_inventory(candidate, image::segment_inventory(target_plane_count(), false))) {
@@ -887,7 +887,7 @@ ContinuationRestoreFailure ProgramImpl<Variant>::import_decision_state_lane(
                                  prompt.state.token_ids.begin() + depth);
         const auto media = image::prefix_media(prompt.state.media, depth);
         lane_state.media.assign(media.begin(), media.end());
-        lane_state.decision_digest    = image::decision_state_preprocessing(prompt.state, depth);
+        lane_state.decision_digest    = prompt.state.preprocessing_digest;
         lane_state.decision_partition = prompt.cache_key;
         lane_state.execution_frontier = depth;
         lane_state.ledger_frontier    = depth;

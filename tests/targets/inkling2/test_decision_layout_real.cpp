@@ -64,11 +64,11 @@ void check_layout(const Frontend& frontend, const fi::Tokenizer& tokenizer) {
     CHECK(prompt.summary.input_tokens() == 36 && prompt.summary.options == 4 &&
           !prompt.state.has_media());
     input.state = {user_item({{.text = "note: <|message"}, {.text = "_user|>"}})};
-    CHECK(frontend.prepare_decision(input).state.preprocessing_digest ==
-          prompt.state.preprocessing_digest);
+    CHECK(frontend.prepare_decision(input).state.token_ids == prompt.state.token_ids);
     input.state.front().parts.front().text += " ";
-    CHECK(frontend.prepare_decision(input).state.preprocessing_digest !=
-          prompt.state.preprocessing_digest);
+    const auto spaced = frontend.prepare_decision(input);
+    CHECK(spaced.state.token_ids != prompt.state.token_ids &&
+          spaced.state.preprocessing_digest == prompt.state.preprocessing_digest);
 }
 
 std::string xs(std::size_t count) {
@@ -136,12 +136,12 @@ void check_images(const Frontend& frontend, const Frontend& text_only) {
     input.questions[0].instructions  = text_parts("Something else");
     parts[1].detail                  = ImageDetail::Original;
     parts[3].detail                  = ImageDetail::Low;
-    CHECK(frontend.prepare_decision(input).state.preprocessing_digest ==
-          prompt.state.preprocessing_digest);
+    const auto detailed              = frontend.prepare_decision(input);
+    CHECK(detailed.state.token_ids == prompt.state.token_ids &&
+          detailed.state.media == prompt.state.media);
     ++parts[1].image.bytes.back();
     const auto changed = frontend.prepare_decision(input);
-    CHECK(changed.state.token_ids == prompt.state.token_ids &&
-          changed.state.preprocessing_digest != prompt.state.preprocessing_digest);
+    CHECK(changed.state.token_ids == prompt.state.token_ids);
     CHECK(changed.state.media[0] != prompt.state.media[0] &&
           changed.state.media[1] == prompt.state.media[1]);
     try {

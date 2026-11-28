@@ -585,7 +585,9 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
                 decision.state_cursor == decision.capture_frontiers.front()) {
                 sequence.captured_continuations.push_back(CapturedContinuation{
                     .depth = decision.state_cursor,
-                    .image = decision_state_image(sequence, decision.state_cursor, 0,
+                    .image = decision_state_image(sequence, decision.state_cursor,
+                                                  image::decision_state_rope_delta(
+                                                      decision.prompt.state, decision.state_cursor),
                                                   continuation_transfer, device.stream)});
                 decision.capture_frontiers.erase(decision.capture_frontiers.begin());
             }
@@ -922,7 +924,7 @@ std::optional<std::string> ProgramImplCore::decision_state_alias(const DecisionP
 }
 
 // The lane's decision state prefix [0, depth), its GDN state read from the current slot, which
-// must hold the state at `depth`. `rope_delta` is the whole state's delta, zero inside it.
+// must hold the state at `depth`, with `rope_delta` the prefix's decision_state_rope_delta.
 cache::ContinuationImage ProgramImplCore::decision_state_image(const SequenceState& sequence,
                                                                std::uint32_t depth,
                                                                std::int32_t rope_delta,

@@ -189,22 +189,15 @@ frontend_internal::RenderedChat render(const Frontend::Impl& impl, const PromptI
                             counts);
 }
 
-artifact::Sha256Digest decision_state_digest(const PreparedPrompt& state,
-                                             const runtime::decision::Delimiters& delimiters) {
+// The decision preprocessing profile: image preprocessing and delimiter IDs. Tokens and images
+// are not part of it; a state prefix's own identity names them.
+artifact::Sha256Digest decision_profile_digest(const runtime::decision::Delimiters& delimiters) {
     artifact::Sha256 hash;
     constexpr std::string_view domain = "inkling2.decision-state.rgb8.checker8.cell40.v1";
     hash.update(std::as_bytes(std::span(domain)));
     const std::array roles{delimiters.state, delimiters.question, delimiters.option_open,
                            delimiters.option_close, delimiters.decide};
     hash.update(std::as_bytes(std::span(roles)));
-    const std::array counts{static_cast<std::uint32_t>(state.token_ids.size()),
-                            static_cast<std::uint32_t>(state.media.size())};
-    hash.update(std::as_bytes(std::span(counts)));
-    hash.update(std::as_bytes(std::span(state.token_ids)));
-    for (const ImageIdentity& image : state.media) {
-        hash.update(std::as_bytes(std::span(&image.first_pad, 1)));
-        hash.update(std::as_bytes(std::span(image.digest)));
-    }
     return hash.finish();
 }
 
@@ -508,7 +501,7 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
         },
         [&](const DecisionPart& part, std::size_t index) { return branch_images.add(part, index); },
         impl_->delimiters, input, state.token_ids.size(), state.media.size(), prompt);
-    state.preprocessing_digest = decision_state_digest(state, impl_->delimiters);
+    state.preprocessing_digest = decision_profile_digest(impl_->delimiters);
     prompt.prepare_seconds     = std::chrono::duration<double>(Clock::now() - start).count();
     state.prepare_seconds_     = prompt.prepare_seconds;
     return prompt;

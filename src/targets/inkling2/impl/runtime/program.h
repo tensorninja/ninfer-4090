@@ -285,7 +285,7 @@ struct LaneState {
     std::optional<DecisionRun> decision;
     // The retained state is a decision state: the global KV and the sliding-visit rings and conv
     // slot at the frontier of the state row `ledger`, with no sampled token, turn checkpoint or
-    // draft context. `decision_digest` is the state's preprocessing digest.
+    // draft context. `decision_digest` is its decision preprocessing profile.
     bool decision_state = false;
     artifact::Sha256Digest decision_digest{};
     // The prompt-cache partition (`prompt_cache_key`) of the request that left a decision state.

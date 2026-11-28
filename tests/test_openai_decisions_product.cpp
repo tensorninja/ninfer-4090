@@ -895,6 +895,29 @@ void test_input_json() {
     body["input"][0]["content"][1].erase("data");
     rejected(body, "input[0].content[1].data", "missing_required_parameter");
 
+    // Python keeps any integer exactly; one outside 64 bits is rejected, never rounded.
+    body["input"][0]["content"][1]["data"] = {{"id", "ID"}};
+    const std::string text                 = body.dump();
+    const auto with_id                     = [&](std::string_view id) {
+        std::string out = text;
+        out.replace(out.find("\"ID\""), 4, id);
+        return out;
+    };
+    for (const std::string_view id : {"18446744073709551615", "-9223372036854775808"}) {
+        check(api::parse_request(with_id(id)).input.decision.state[0].parts[1].text ==
+                  "{\"id\":" + std::string(id) + "}",
+              "a 64-bit integer renders exactly: " + std::string(id));
+    }
+    check(api::parse_request(with_id("18446744073709551616.0"))
+                  .input.decision.state[0]
+                  .parts[1]
+                  .text == R"({"id":1.8446744073709552e+19})",
+          "a float beyond 64 bits renders as Python's float repr");
+    for (const std::string_view id : {"18446744073709551616", "-9223372036854775809"}) {
+        rejected_body(with_id(id), "", "invalid_value");
+    }
+    rejected_body(text.substr(0, text.size() - 1), "", "invalid_json");
+
     // Container levels: the root is level 1.
     body["input"][0]["content"][1]["data"] = nested(32);
     static_cast<void>(api::parse_request(body.dump()));

@@ -47,7 +47,7 @@ struct PreparedPrompt {
     std::vector<PromptBoundary> boundaries;
     std::vector<ImageIdentity> media;
     std::vector<PatchImage> images; // parallel to media; never retained in a prefix ledger
-    artifact::Sha256Digest preprocessing_digest{}; // prepared decision-state identity
+    artifact::Sha256Digest preprocessing_digest{}; // decision preprocessing profile
     bool reusable           = true;
     double prepare_seconds_ = 0.0;
 

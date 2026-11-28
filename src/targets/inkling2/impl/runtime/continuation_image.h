@@ -459,15 +459,6 @@ decision_state_compatibility_key(std::span<const std::uint8_t> continuation_key,
     return decision_state_prefix(state, static_cast<std::uint32_t>(state.token_ids.size()));
 }
 
-// The preprocessing digest an image of the state prefix [0, d) is named and verified with. The
-// frontend's digest covers the whole state row, so only the whole state carries it; a prefix
-// inside the state is identified by its canonical prefix alone, under the build's one decision
-// image preprocessing profile.
-[[nodiscard]] inline artifact::Sha256Digest
-decision_state_preprocessing(const PreparedPrompt& state, std::uint32_t depth) {
-    return depth == state.token_ids.size() ? state.preprocessing_digest : artifact::Sha256Digest{};
-}
-
 [[nodiscard]] inline cache::Bytes
 decision_state_digest(std::span<const std::uint8_t> prefix,
                       const artifact::Sha256Digest& preprocessing) {
@@ -490,8 +481,8 @@ decision_state_digest(std::span<const std::uint8_t> prefix,
     canonical.u32(kImageVersion);
     canonical.blob(decision_key);
     canonical.u32(depth);
-    canonical.blob(decision_state_digest(decision_state_prefix(state, depth),
-                                         decision_state_preprocessing(state, depth)));
+    canonical.blob(
+        decision_state_digest(decision_state_prefix(state, depth), state.preprocessing_digest));
     const cache::Bytes digest = sha256(std::move(canonical).finish());
     constexpr char hex[]      = "0123456789abcdef";
     std::string alias("@decision/inkling2/v1/");

@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace ninfer::product::openai_decisions {
 namespace {
@@ -32,6 +33,84 @@ constexpr systemone::DumpStyle kCompactJson{
                           std::string_view code = "invalid_value") {
     throw RequestValidationError(400, std::string(message), std::string(param), std::string(code));
 }
+
+// Builds the request as Json::parse does, a repeated key keeping its first position and last
+// value, but stops at an integer outside the 64-bit range. nlohmann would keep that integer as a
+// rounded double, so input_json would no longer spell the client's number as json.dumps does.
+class RequestDom final : public nlohmann::json_sax<Json> {
+public:
+    explicit RequestDom(Json& root) : root_(root) {}
+
+    bool null() override { return value(nullptr); }
+
+    bool boolean(bool v) override { return value(v); }
+
+    bool number_integer(number_integer_t v) override { return value(v); }
+
+    bool number_unsigned(number_unsigned_t v) override { return value(v); }
+
+    bool number_float(number_float_t v, const string_t& lexeme) override {
+        if (lexeme.find_first_of(".eE") == string_t::npos) {
+            integer_overflow_ = true;
+            return false;
+        }
+        return value(v);
+    }
+
+    bool string(string_t& v) override { return value(std::move(v)); }
+
+    bool binary(binary_t& v) override { return value(std::move(v)); }
+
+    bool start_object(std::size_t) override { return open(Json::object()); }
+
+    bool key(string_t& v) override {
+        key_ = std::move(v);
+        return true;
+    }
+
+    bool end_object() override { return close(); }
+
+    bool start_array(std::size_t) override { return open(Json::array()); }
+
+    bool end_array() override { return close(); }
+
+    bool parse_error(std::size_t, const std::string&, const Json::exception&) override {
+        return false;
+    }
+
+    [[nodiscard]] bool integer_overflow() const noexcept { return integer_overflow_; }
+
+private:
+    // Open containers are ancestors of the next value, so adding to the innermost one never
+    // moves another entry of `open_`.
+    Json& place(Json v) {
+        if (open_.empty()) { return root_ = std::move(v); }
+        Json& parent = *open_.back();
+        if (parent.is_object()) { return parent[key_] = std::move(v); }
+        parent.push_back(std::move(v));
+        return parent.back();
+    }
+
+    bool value(Json v) {
+        place(std::move(v));
+        return true;
+    }
+
+    bool open(Json v) {
+        open_.push_back(&place(std::move(v)));
+        return true;
+    }
+
+    bool close() {
+        open_.pop_back();
+        return true;
+    }
+
+    Json& root_;
+    std::vector<Json*> open_;
+    string_t key_;
+    bool integer_overflow_ = false;
+};
 
 std::string field(std::string_view parent, std::string_view key) {
     return parent.empty() ? std::string(key) : std::string(parent) + "." + std::string(key);
@@ -519,9 +598,13 @@ RequestValidationError::RequestValidationError(int status, std::string message, 
 
 Request parse_request(std::string_view body) {
     Json root;
+    RequestDom dom(root);
+    bool parsed = false;
     try {
-        root = Json::parse(body.begin(), body.end());
-    } catch (const Json::exception&) { invalid("", "Invalid JSON body.", "invalid_json"); }
+        parsed = Json::sax_parse(body.begin(), body.end(), &dom);
+    } catch (const Json::exception&) {}
+    if (dom.integer_overflow()) { invalid("", "Integers must fit in 64 bits."); }
+    if (!parsed) { invalid("", "Invalid JSON body.", "invalid_json"); }
     fields(root, "",
            {"model", "input", "questions", "safety_identifier", "prompt_cache_key",
             "prompt_cache_options"});
