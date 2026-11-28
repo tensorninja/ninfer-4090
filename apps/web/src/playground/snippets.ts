@@ -7,6 +7,8 @@
 
 import { dedupe, lastEntry, tryParse, type JsonNode, type ObjectNode } from './json'
 import { isQuestionType, type Protocol, type RequestBody } from './request'
+import { SDK_FIELDS } from './embeddings/request'
+import { EMBEDDINGS } from './models'
 
 const ENDPOINT = '/typesafe/v1/systemone'
 
@@ -14,15 +16,37 @@ export const endpointFor = (protocol: Protocol): string =>
   protocol === 'openai' ? '/v1/decisions' : ENDPOINT
 
 export function curlSnippet(origin: string, body: RequestBody): string {
-  const json = body.text
+  return curlPost(origin + endpointFor(body.protocol), body.text)
+}
+
+export function curlPost(url: string, json: string): string {
   return (
-    `curl -s ${origin}${endpointFor(body.protocol)} \\\n` +
+    `curl -s ${url} \\\n` +
     `  -H 'content-type: application/json' \\\n` +
     `  --data-binary @- <<'NINFER_REQUEST'\n${json}\nNINFER_REQUEST`
   )
 }
 
 const PAD = '    '
+
+export function embeddingSnippets(origin: string, text: string) {
+  const root = tryParse(text).ast
+  const args: string[] = []
+  for (const key of SDK_FIELDS) {
+    const value = lastEntry(root, key)?.v
+    if (value) args.push(`${PAD}${key}=${toPy(value, 1)},`)
+  }
+  // Without an explicit encoding the SDK changes the wire request to base64.
+  if (!lastEntry(root, 'encoding_format')) args.push(`${PAD}encoding_format="float",`)
+  const instruction = lastEntry(root, 'instruction')?.v
+  if (instruction) args.push(`${PAD}extra_body={"instruction": ${toPy(instruction, 1)}},`)
+  const url = origin + EMBEDDINGS
+  return {
+    curl: curlPost(url, text),
+    python: `from openai import OpenAI\n\nclient = OpenAI(api_key="local", base_url=${JSON.stringify(origin + '/v1')})\n# Without encoding_format the SDK requests base64 and decodes it.\nresponse = client.embeddings.create(\n${args.join('\n')}\n)\nprint(response.data[0].embedding)`,
+    js: `const response = await fetch(${JSON.stringify(url)}, {\n  method: "POST",\n  headers: { "Content-Type": "application/json" },\n  body: ${JSON.stringify(text)},\n});\nconsole.log(await response.json());`,
+  }
+}
 
 /** A Python literal for a JSON tree; numbers keep their spelling, which Python reads alike. */
 export function toPy(node: JsonNode, indent = 0): string {

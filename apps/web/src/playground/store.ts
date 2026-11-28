@@ -42,6 +42,7 @@ import {
 } from './request'
 import { readRequest, readShareHash, shareUrl, type SharedRequest } from './share'
 import { endpointFor } from './snippets'
+import { SPLIT_BOUNDS } from './Splitter'
 import { analyze, type Analysis } from './validate'
 import { requestId } from './engine'
 import type { DecisionDoneRecord, DecisionErrorRecord } from '../lib/records'
@@ -163,7 +164,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const clamp = (x: unknown, lo: number, hi: number, fallback: number) =>
   typeof x === 'number' && Number.isFinite(x) ? Math.max(lo, Math.min(hi, x)) : fallback
 
-export const SPLIT_BOUNDS = [0.3, 0.7] as const
 export const SH_BOUNDS = [0.15, 0.75] as const
 
 function readUi(): UiPrefs {

@@ -6,14 +6,23 @@
 
 import { useSyncExternalStore, type MouseEvent } from 'react'
 
-export type Route = 'dashboard' | 'playground'
+export type Route = 'dashboard' | 'playground' | 'embeddings'
 
-export const ROUTE_PATH: Record<Route, string> = { dashboard: '/', playground: '/playground' }
+export const ROUTE_PATH: Record<Route, string> = {
+  dashboard: '/',
+  playground: '/playground',
+  embeddings: '/playground/embeddings',
+}
 
 const NAVIGATE = 'ninfer:navigate'
 
 function routeOf(pathname: string): Route {
-  return pathname.replace(/\/+$/, '') === ROUTE_PATH.playground ? 'playground' : 'dashboard'
+  const path = pathname.replace(/\/+$/, '')
+  return path === ROUTE_PATH.embeddings
+    ? 'embeddings'
+    : path === ROUTE_PATH.playground
+      ? 'playground'
+      : 'dashboard'
 }
 
 function subscribe(onChange: () => void): () => void {

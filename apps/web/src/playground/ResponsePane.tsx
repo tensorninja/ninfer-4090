@@ -166,14 +166,14 @@ function Strip({ run, cards }: { run: CompletedRun; cards: readonly ModelCard[] 
   )
 }
 
-function ErrorBox({
+export function ErrorBox({
   view,
   editor,
   onJump,
 }: {
   view: ErrorView
-  editor: EditorState | null
-  onJump: (loc: Loc) => void
+  editor?: EditorState | null
+  onJump?: (loc: Loc) => void
 }) {
   return (
     <div className="pg-err" role="alert">
@@ -186,7 +186,7 @@ function ErrorBox({
             <li key={j}>
               {line.loc.length ? (
                 <>
-                  {where ? (
+                  {where && onJump ? (
                     <button type="button" className="pg-errloc" onClick={() => onJump(where)}>
                       {label}
                     </button>
@@ -236,7 +236,7 @@ function JsonView({ run }: { run: CompletedRun | null }) {
   )
 }
 
-function CodeBlock({ title, sub, text }: { title: string; sub: string; text: string }) {
+export function CodeBlock({ title, sub, text }: { title: string; sub: string; text: string }) {
   return (
     <div className="pg-block">
       <div className="pg-block__head">

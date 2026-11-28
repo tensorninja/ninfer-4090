@@ -32,34 +32,70 @@ export type Catalog =
 export const modelsPath = (protocol: Protocol) =>
   protocol === 'openai' ? '/v1/models' : '/typesafe/v1/models'
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
+
+export const EMBEDDINGS = '/v1/embeddings'
+
+function openaiModels(data: unknown, endpoint: string) {
+  const models = isRecord(data) && Array.isArray(data.data) ? data.data : []
+  return models.filter(
+    (m): m is Record<string, unknown> & { id: string } =>
+      isRecord(m) &&
+      typeof m.id === 'string' &&
+      Array.isArray(m.supported_endpoints) &&
+      m.supported_endpoints.includes(endpoint),
+  )
+}
+
+export interface EmbeddingModel {
+  id: string
+  dimensions: number
+  sizes: number[]
+  vision: boolean
+  maxTokens: number
+  instruction: string
+}
+
+export function parseEmbeddingCatalog(data: unknown): EmbeddingModel[] {
+  return openaiModels(data, EMBEDDINGS).map((m) => {
+    const sizes = m.matryoshka_dimensions
+    if (
+      !Array.isArray(sizes) ||
+      !sizes.length ||
+      !sizes.every((n, i) => Number.isSafeInteger(n) && n > 0 && (!i || n > sizes[i - 1])) ||
+      sizes.at(-1) !== m.embedding_dimensions ||
+      typeof m.embedding_dimensions !== 'number' ||
+      typeof m.max_item_tokens !== 'number' ||
+      typeof m.default_instruction !== 'string'
+    )
+      throw new Error(`Invalid embedding metadata for ${m.id}.`)
+    return {
+      id: m.id,
+      dimensions: m.embedding_dimensions,
+      sizes,
+      vision: isRecord(m.modalities) && m.modalities.vision === true,
+      maxTokens: m.max_item_tokens,
+      instruction: m.default_instruction,
+    }
+  })
+}
 
 export function parseCatalog(data: unknown, protocol: Protocol = 'typesafe'): ModelCard[] {
   if (protocol === 'openai') {
-    const models = isRecord(data) && Array.isArray(data.data) ? data.data : []
-    return models.filter(isRecord).flatMap((m) =>
-      typeof m.id === 'string' &&
-      Array.isArray(m.supported_endpoints) &&
-      m.supported_endpoints.includes('/v1/decisions')
-        ? [
-            {
-              name: m.id,
-              description: 'OpenAI Decisions. Uses a local decision adapter, not Luna.',
-              release_date: '',
-              adapter: m.id,
-              base: '',
-              rank: 0,
-              temperature: 0,
-              kv_cache: '',
-              max_context: typeof m.context_window === 'number' ? m.context_window : 0,
-              max_state_tokens:
-                typeof m.max_state_tokens === 'number' ? m.max_state_tokens : undefined,
-              vision: isRecord(m.modalities) ? m.modalities.vision === true : false,
-            },
-          ]
-        : [],
-    )
+    return openaiModels(data, '/v1/decisions').map((m) => ({
+      name: m.id,
+      description: 'OpenAI Decisions. Uses a local decision adapter, not Luna.',
+      release_date: '',
+      adapter: m.id,
+      base: '',
+      rank: 0,
+      temperature: 0,
+      kv_cache: '',
+      max_context: typeof m.context_window === 'number' ? m.context_window : 0,
+      max_state_tokens: typeof m.max_state_tokens === 'number' ? m.max_state_tokens : undefined,
+      vision: isRecord(m.modalities) ? m.modalities.vision === true : false,
+    }))
   }
   const models = isRecord(data) && Array.isArray(data.models) ? data.models : []
   return models.filter(isRecord).flatMap((m) =>
@@ -85,13 +121,17 @@ export function parseCatalog(data: unknown, protocol: Protocol = 'typesafe'): Mo
   )
 }
 
-export async function fetchCatalog(protocol: Protocol, signal?: AbortSignal): Promise<ModelCard[]> {
+export async function fetchModels(protocol: Protocol, signal?: AbortSignal): Promise<unknown> {
   const response = await fetch(modelsPath(protocol), {
     headers: { accept: 'application/json' },
     signal,
   })
   if (!response.ok) throw new Error(`HTTP ${response.status}`)
-  return parseCatalog(await response.json(), protocol)
+  return response.json()
+}
+
+export async function fetchCatalog(protocol: Protocol, signal?: AbortSignal): Promise<ModelCard[]> {
+  return parseCatalog(await fetchModels(protocol, signal), protocol)
 }
 
 /** The SDK alias's card: the one served under a name that is not its adapter's. */

@@ -6,8 +6,18 @@
 
 import { lastEntry, tryParse, type JsonNode } from './json'
 import type { Protocol } from './request'
+import { parseEmbeddingRequest } from './embeddings/request'
 
 export const MAX_SHARE_LENGTH = 32768
+
+export function exportJson(text: string, filename: string) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
 
 export function b64urlEncode(text: string): string {
   const bytes = new TextEncoder().encode(text)
@@ -48,7 +58,10 @@ export interface SharedRequest {
  * The request a `#r=` hash carries: undefined when the hash is not a share link, null when it is
  * one that cannot be read.
  */
-export function readShareHash(hash: string): SharedRequest | null | undefined {
+export function decodeShareHash<T>(
+  hash: string,
+  read: (text: string) => T | null,
+): T | null | undefined {
   const m = /^#r=(.*)$/s.exec(hash)
   if (!m) return undefined
   if (hash.length > MAX_SHARE_LENGTH) return null
@@ -58,8 +71,20 @@ export function readShareHash(hash: string): SharedRequest | null | undefined {
   } catch {
     return null
   }
-  return readRequest(text)
+  return read(text)
 }
+
+export const readShareHash = (hash: string) => decodeShareHash(hash, readRequest)
+
+export const readEmbeddingHash = (hash: string) =>
+  decodeShareHash(hash, (text) => {
+    try {
+      parseEmbeddingRequest(text)
+      return text
+    } catch {
+      return null
+    }
+  })
 
 export function readRequest(text: string): SharedRequest | null {
   const parsed = tryParse(text)

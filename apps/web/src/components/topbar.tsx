@@ -15,7 +15,7 @@ const CONNECTION_TONE: Record<string, Tone> = {
   offline: 'danger',
 }
 
-const VIEWS: Route[] = ['dashboard', 'playground']
+const VIEWS: Route[] = ['dashboard', 'playground', 'embeddings']
 
 export function TopBar({
   engine,
@@ -81,7 +81,7 @@ export function TopBar({
             aria-current={route === view ? 'page' : undefined}
             onClick={followRoute(view)}
           >
-            {view}
+            {view === 'playground' ? 'decisions' : view}
           </a>
         ))}
       </nav>

@@ -17,16 +17,11 @@ import { QuestionsEditor } from './QuestionsEditor'
 import { plural, quote } from './request'
 import { ResponsePane } from './ResponsePane'
 import { ProblemList } from './Section'
+import { exportJson } from './share'
 import { endpointFor } from './snippets'
-import { Splitter } from './Splitter'
+import { PaneDivider, Splitter } from './Splitter'
 import { StateEditor } from './StateEditor'
-import {
-  SH_BOUNDS,
-  SPLIT_BOUNDS,
-  usePlayground,
-  type PlaygroundSnapshot,
-  type PlaygroundStore,
-} from './store'
+import { SH_BOUNDS, usePlayground, type PlaygroundSnapshot, type PlaygroundStore } from './store'
 import { LiveRegion, ToastView } from './Toasts'
 import { LOC, type Loc, type Problem } from './validate'
 
@@ -34,8 +29,6 @@ export type { EngineView }
 
 /** Side by side from this window width; stacked below it. */
 const WIDE = 1100
-/** Neither pane narrower than this, side by side. */
-const MIN_PANE = 390
 
 const SHORTCUTS: ReadonlyArray<[string, string]> = [
   [`${MOD}+\u21b5`, 'Run the request, from anywhere'],
@@ -46,13 +39,6 @@ const SHORTCUTS: ReadonlyArray<[string, string]> = [
   ['\u21b5', 'In a form: next field, or a new option / level'],
   ['?', 'Show these shortcuts'],
 ]
-
-function splitBounds(work: HTMLElement | null): readonly [number, number] {
-  const w = work?.getBoundingClientRect().width ?? 0
-  const lo = Math.max(SPLIT_BOUNDS[0], MIN_PANE / w)
-  const hi = Math.min(SPLIT_BOUNDS[1], 1 - (MIN_PANE + 1) / w)
-  return w > 0 && lo < hi ? [lo, hi] : SPLIT_BOUNDS
-}
 
 /** The model card's fields, in the tooltip beside the picker. */
 function CardTip({ card }: { card: ModelCard }) {
@@ -436,14 +422,7 @@ export function Playground({
           className="button"
           onClick={() => {
             try {
-              const url = URL.createObjectURL(
-                new Blob([store.exportRequest()], { type: 'application/json' }),
-              )
-              const link = document.createElement('a')
-              link.href = url
-              link.download = `${editor.protocol}-decision.json`
-              link.click()
-              setTimeout(() => URL.revokeObjectURL(url), 1000)
+              exportJson(store.exportRequest(), `${editor.protocol}-decision.json`)
             } catch (error) {
               store.showToast(error instanceof Error ? error.message : String(error))
             }
@@ -621,21 +600,7 @@ export function Playground({
           </div>
         </section>
 
-        <Splitter
-          orientation="vertical"
-          label="Resize request and response"
-          bounds={() => splitBounds(work.current)}
-          value={() => ui.split}
-          measure={(event) => {
-            const r = work.current!.getBoundingClientRect()
-            return (event.clientX - r.left) / r.width
-          }}
-          onPreview={(share) =>
-            work.current?.style.setProperty('--split', `${(share * 100).toFixed(2)}%`)
-          }
-          onCommit={(share) => store.setUi({ split: share })}
-          onReset={() => store.setUi({ split: 0.5 })}
-        />
+        <PaneDivider work={work} split={ui.split} onCommit={(split) => store.setUi({ split })} />
 
         <ResponsePane
           s={s}

@@ -202,10 +202,10 @@ export function EditorSection<M extends string>({
   onMode: (mode: M) => void
   /** Present in JSON mode. */
   onFormat?: () => void
-  problems: readonly Problem[]
+  problems?: readonly Problem[]
   note?: Note
   onShowNote?: (at: number) => void
-  onJump: (problem: Problem) => void
+  onJump?: (problem: Problem) => void
   children: ReactNode
   className?: string
   style?: CSSProperties
@@ -216,7 +216,9 @@ export function EditorSection<M extends string>({
         <h2 id={`${id}-title`}>{title}</h2>
         <span className="pg-sec__sub">{sub}</span>
         <span className="pg-sec__tools">
-          <ProblemsButton problems={problems} scope={title.toLowerCase()} onJump={onJump} />
+          {problems && onJump && (
+            <ProblemsButton problems={problems} scope={title.toLowerCase()} onJump={onJump} />
+          )}
           {onFormat ? (
             <button
               type="button"

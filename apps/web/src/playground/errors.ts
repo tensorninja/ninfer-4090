@@ -13,6 +13,7 @@
 // type is missing or unknown folds into one line saying which types exist.
 
 import { lastEntry, type JsonNode } from './json'
+import { EMBEDDINGS } from './models'
 import { isQuestionType, orList, QUESTION_TYPES, type Protocol, type QuestionType } from './request'
 
 export interface DetailLine {
@@ -152,6 +153,30 @@ export function describeFailure(
       : typeof detail === 'string' && detail.startsWith('model '))
   if (unknownModel && protocol === 'typesafe') lines = [{ loc: ['model'], msg: String(detail) }]
   if (!lines.length) lines = [{ loc: [], msg: run.text.slice(0, 600) || 'No details.' }]
+
+  if (endpoint === EMBEDDINGS && ![401, 429, 503].includes(status)) {
+    const hints: Record<string, string> = {
+      model_not_found: 'Pick an embedding adapter from /v1/models.',
+      vision_disabled:
+        'Remove the images or start the server with --vision on or --vision dynamic.',
+      context_length_exceeded:
+        'Shorten the item or its instruction. The server does not truncate items.',
+      invalid_media: 'Use an inline image or a reachable HTTPS image URL.',
+      media_budget_exceeded: 'Use smaller images or send fewer images per request.',
+      unknown_parameter: 'Remove the unrecognized field in JSON mode.',
+      invalid_value: 'Check the indicated value against the selected model’s limits.',
+      invalid_type: 'Check the indicated field. Input items must be strings or content objects.',
+    }
+    return {
+      title: `${run.odd ? 'Unexpected embeddings response' : 'Embedding request failed'} (HTTP ${status})`,
+      help:
+        hints[String(error?.code)] ??
+        (status === 413
+          ? 'Reduce the request size and try again.'
+          : 'Check the response details before retrying.'),
+      lines,
+    }
+  }
 
   if (run.odd) {
     return {

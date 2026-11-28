@@ -1,12 +1,15 @@
 # ninfer-web
 
-Observability dashboard for a running `ninfer-serve` instance and both systems it serves, chat
-generation and System One decisions. It shows throughput, scheduler occupancy and lane work, TTFT
+Observability dashboard for chat generation and System One decisions on a running `ninfer-serve`
+instance. It shows throughput, scheduler occupancy and lane work, TTFT
 decomposition, decision latency and state reuse, the shared adapter bank, continuation-cache
 behaviour, VRAM budget, board telemetry, and per-request and per-decision detail, either live or
 replayed from a request log. A second view, `/playground`, builds and runs System One requests
 against the same server and shows each answer's distribution beside what the engine did for that
-decision.
+decision. `/playground/embeddings` runs text and image batches against adapters listed by
+`GET /v1/models`. It shows vectors, pairwise cosine similarity, and retrieval ranks. To compare
+Matryoshka sizes, run the same items twice with different dimensions. Both playgrounds keep local
+drafts and can share a request by link. Opening a link does not run it or fetch remote images.
 
 `docs/dashboard.md` describes what each panel means and how to read it. This file covers building
 and developing the app itself.

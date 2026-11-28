@@ -36,7 +36,7 @@ export function ToastView({
   toast,
   fallback,
 }: {
-  store: PlaygroundStore
+  store: Pick<PlaygroundStore, 'dismissToast'>
   toast: Toast | null
   /** Where focus goes when the control it came from is gone or disabled. */
   fallback: RefObject<HTMLElement | null>

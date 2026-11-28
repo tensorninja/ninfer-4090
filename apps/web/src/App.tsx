@@ -6,6 +6,7 @@ import { useRoute } from './lib/route'
 import { useEngine } from './lib/use-engine'
 import { Playground, type EngineView } from './playground/Playground'
 import { PlaygroundStore } from './playground/store'
+import { EmbeddingsPlayground } from './playground/embeddings/EmbeddingsPlayground'
 import { Dashboard } from './views/Dashboard'
 
 export function App() {
@@ -58,6 +59,8 @@ export function App() {
       />
       {route === 'playground' ? (
         <Playground store={playground.current} engine={engineView} resumeLive={engine.resumeLive} />
+      ) : route === 'embeddings' ? (
+        <EmbeddingsPlayground replay={source === 'file'} />
       ) : (
         <Dashboard
           state={state}

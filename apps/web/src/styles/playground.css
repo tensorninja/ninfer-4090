@@ -29,6 +29,101 @@
   border-bottom: 1px solid var(--line);
 }
 
+.emb-editor {
+  flex: 1 1 auto;
+}
+.emb-form,
+.emb-results {
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+  min-width: 0;
+}
+.emb-form > button {
+  justify-self: start;
+}
+.pg-input.emb-dim {
+  width: 7em;
+}
+.emb-item {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--line);
+  padding: 8px;
+}
+.emb-item legend,
+.emb-summary {
+  color: var(--muted);
+}
+.emb-part {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.emb-upload {
+  position: relative;
+  overflow: hidden;
+}
+.emb-upload input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+  width: 100%;
+}
+.emb-upload:has(:focus-visible) {
+  outline: 2px solid var(--focus);
+}
+.emb-upload:has(:disabled) {
+  opacity: 0.5;
+}
+.emb-results section {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.emb-results p {
+  color: var(--muted);
+}
+.emb-results ol {
+  list-style: decimal;
+  padding-left: 2.5em;
+  line-height: 1.7;
+}
+.emb-matrix {
+  overflow-x: auto;
+}
+.emb-matrix table {
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+.emb-matrix td,
+.emb-matrix th {
+  text-align: center;
+  padding: 5px;
+  border: 1px solid var(--line);
+}
+.emb-vector {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 80px;
+  gap: 4px 8px;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+.emb-vector svg {
+  width: 80px;
+  height: 24px;
+  color: var(--accent);
+}
+.emb-vector code {
+  grid-column: 1 / -1;
+  color: var(--muted);
+}
+
 .pg-images__tools,
 .pg-images__list {
   display: flex;

@@ -20,13 +20,13 @@ function database(): Promise<IDBDatabase> {
   })
 }
 
-async function transact(mode: IDBTransactionMode, value?: unknown): Promise<unknown> {
+async function transact(key: string, mode: IDBTransactionMode, value?: unknown): Promise<unknown> {
   const db = await database()
   try {
     return await new Promise((resolve, reject) => {
       const transaction = db.transaction('drafts', mode)
       const store = transaction.objectStore('drafts')
-      const request = mode === 'readonly' ? store.get('current') : store.put(value, 'current')
+      const request = mode === 'readonly' ? store.get(key) : store.put(value, key)
       transaction.oncomplete = () => resolve(request.result)
       transaction.onabort = () =>
         reject(transaction.error ?? new Error('Draft transaction aborted.'))
@@ -37,9 +37,14 @@ async function transact(mode: IDBTransactionMode, value?: unknown): Promise<unkn
   }
 }
 
-export const draftStorage: DraftStorage = {
-  load: () => transact('readonly'),
-  save: async (value) => {
-    await transact('readwrite', value)
-  },
+function draftsFor(key: string): DraftStorage {
+  return {
+    load: () => transact(key, 'readonly'),
+    save: async (value) => {
+      await transact(key, 'readwrite', value)
+    },
+  }
 }
+
+export const draftStorage = draftsFor('current')
+export const embeddingDraftStorage = draftsFor('embeddings')

@@ -5,12 +5,47 @@
 // it by 2% (Shift: 10%), Home and End go to the limits, and Enter or a double click resets it.
 // Ported from laya's playground (examples/server.py: splitter; Apache-2.0).
 
-import { useLayoutEffect, useRef, type PointerEvent } from 'react'
+import { useLayoutEffect, useRef, type PointerEvent, type RefObject } from 'react'
 
 import { cx } from '../components/ui'
 
 const STEP = 0.02
 const BIG_STEP = 0.1
+
+export const SPLIT_BOUNDS = [0.3, 0.7] as const
+
+export function PaneDivider({
+  work,
+  split,
+  onCommit,
+}: {
+  work: RefObject<HTMLDivElement | null>
+  split: number
+  onCommit: (n: number) => void
+}) {
+  return (
+    <Splitter
+      orientation="vertical"
+      label="Resize request and response"
+      bounds={() => {
+        const w = work.current?.getBoundingClientRect().width ?? 0
+        const lo = Math.max(SPLIT_BOUNDS[0], 390 / w),
+          hi = Math.min(SPLIT_BOUNDS[1], 1 - 391 / w)
+        return w > 0 && lo < hi ? [lo, hi] : SPLIT_BOUNDS
+      }}
+      value={() => split}
+      measure={(e) => {
+        const r = work.current!.getBoundingClientRect()
+        return (e.clientX - r.left) / r.width
+      }}
+      onPreview={(share) =>
+        work.current?.style.setProperty('--split', `${(share * 100).toFixed(2)}%`)
+      }
+      onCommit={onCommit}
+      onReset={() => onCommit(0.5)}
+    />
+  )
+}
 
 export function Splitter({
   orientation,
