@@ -220,6 +220,10 @@ if(NINFER_BUILD_INKLING2_MINI)
     SOURCES targets/inkling2_mini/test_engine_decision_real.cpp
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_inkling2_mini_decision_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_inkling2_mini_embedding_real_test
+    SOURCES targets/inkling2_mini/test_engine_embedding_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_inkling2_mini_embedding_real_test PROPERTIES SKIP_RETURN_CODE 77)
   # Pool identity and slot staging, opt-in through NINFER_INKLING2_MINI_LORA_{ATTN,EXPERTS}.
   ninfer_add_test(ninfer_inkling2_mini_lora_pool_test
     SOURCES targets/inkling2_mini/test_lora_pool.cpp

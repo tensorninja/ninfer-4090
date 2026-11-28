@@ -97,7 +97,7 @@ struct Package {
     static constexpr bool supports_decisions        = true;
     static constexpr bool supports_lora             = true;
     // Serves embeddings through embedding adapters of its LoRA pool, on the decision route.
-    static constexpr bool supports_embeddings = false;
+    static constexpr bool supports_embeddings = true;
     // An unspecified Vision mode resolves to dynamic when the artifact carries the optional Vision
     // region, whose presence this object decides.
     static constexpr bool supports_dynamic_vision   = true;

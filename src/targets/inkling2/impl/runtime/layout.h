@@ -14,6 +14,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/types.h"
+#include "runtime/embedding/embedding.h"
 #include "runtime/lora/slot_residency.h"
 #include "targets/inkling2/impl/runtime/dspark.h"
 #include <ninfer/targets/inkling2/decision.h>
@@ -140,11 +141,11 @@ struct PersistentLayout {
     TensorRegion image_rows;     // projected BF16 rows, kept across interleaved prefill chunks
     LayoutRegion decode_ingress; // DecodeIngress
     TensorRegion blend_sync;     // I32 [kLoopMessageBlendSyncInts]: loop_message_blend counters
-    // With a LoRA bank, FP32 [pointer_dim, kMaximumDecisionOptions, lanes]: the option keys of each
-    // lane's long decision branch in flight, which outlive the chunk that projected them.
+    // With a decision head, FP32 [pointer_dim, kMaximumDecisionOptions, lanes]: the option keys of
+    // each lane's long decision branch in flight, which outlive the chunk that projected them.
     TensorRegion decision_keys;
-    // With a LoRA bank, kDecisionSavedBytes per lane: the sliding rings and committed conv slot a
-    // long decision branch overwrites, restored when the branch ends.
+    // With a decision or embedding head, kDecisionSavedBytes per lane: the sliding rings and
+    // committed conv slot a long branch overwrites, restored when the branch ends.
     LayoutRegion decision_saved;
     // DSpark (see DSparkState); empty without the drafter.
     TensorRegion dspark_features;
@@ -235,6 +236,8 @@ template <class Text>
             DType::FP32,
             {kDecisionPointerDim, static_cast<std::int32_t>(kMaximumDecisionOptions), lanes}, 256,
             "inkling2 decision long-branch keys");
+    }
+    if (inputs.lora.has_decision_head || inputs.lora.embedding_head_dim != 0) {
         layout.decision_saved =
             builder.add(static_cast<std::size_t>(lanes) * kDecisionSavedBytes<Text>, 256,
                         "inkling2 decision long-branch lane state");
@@ -450,6 +453,31 @@ template <class Variant, class Arena>
     return out;
 }
 
+// One embedding unit's head scratch, allocated after its span's buffers: the readout columns, the
+// gathered BF16 readouts and their FP32 head outputs at the pool's largest D.
+struct EmbeddingHeadScratch {
+    Tensor columns; // I32 [readouts]
+    Tensor hidden;  // BF16 [D, readouts]
+    Tensor vectors; // FP32 [dim, readouts]
+};
+
+// Items of one embedding pass: the pass width, capped by the head scratch.
+[[nodiscard]] inline std::int32_t embedding_readouts(std::uint32_t prefill_chunk) {
+    return static_cast<std::int32_t>(
+        std::min(prefill_chunk, runtime::embedding::kMaxReadoutsPerPass));
+}
+
+template <class Variant, class Arena>
+[[nodiscard]] EmbeddingHeadScratch allocate_embedding_head(Arena& arena, std::int32_t readouts,
+                                                           std::int32_t dim) {
+    using Text = typename Variant::TextConfig;
+    EmbeddingHeadScratch out;
+    out.columns = arena.alloc(DType::I32, {readouts});
+    out.hidden  = arena.alloc(DType::BF16, {Text::hidden, readouts});
+    out.vectors = arena.alloc(DType::FP32, {dim, readouts});
+    return out;
+}
+
 // Workspace of one decision unit of at most `prefill_chunk` columns: a state chunk or long-branch
 // chunk (the ordinary prefill visits) or a branch pass (the segmented attention over private
 // branch K/V), then the pointer head over the span's final hidden.
@@ -488,7 +516,16 @@ template <class Variant>
                       ops::lora_delta_add_workspace_capacity_bytes(rank, ops::kMaximumLoraSites,
                                                                    chunk, chunk)}));
     }
-    (void)allocate_decision_head<Variant>(builder, chunk);
+    if (inputs.lora.has_decision_head) {
+        auto scope = builder.scope();
+        (void)allocate_decision_head<Variant>(builder, chunk);
+    }
+    if (inputs.lora.embedding_head_dim != 0) {
+        auto scope = builder.scope();
+        (void)allocate_embedding_head<Variant>(
+            builder, embedding_readouts(inputs.prefill_chunk),
+            static_cast<std::int32_t>(inputs.lora.embedding_head_dim));
+    }
     return builder.peak_bytes(256) + 4096U;
 }
 
@@ -516,9 +553,11 @@ template <class Variant>
                 std::max(speculative, speculative_workspace_bytes<Variant>(inputs, batch));
         }
     }
-    // Decisions run only with a LoRA bank, whose slots carry the pointer heads.
+    // Decisions and embeddings run only with a LoRA bank, whose slots carry their heads.
     const std::size_t decision =
-        inputs.lora.has_decision_head ? decision_workspace_bytes<Variant>(inputs) : 0;
+        inputs.lora.has_decision_head || inputs.lora.embedding_head_dim != 0
+            ? decision_workspace_bytes<Variant>(inputs)
+            : 0;
     return std::max({span_workspace_bytes<Variant>(inputs, chunk, 1, 1),
                      span_workspace_bytes<Variant>(inputs, 1, lanes, lanes), vision_bytes,
                      speculative, decision});

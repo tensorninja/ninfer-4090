@@ -457,7 +457,13 @@ public:
         if (inputs.lora.has_decision_head) {
             decision_host.emplace(sizeof(float) *
                                   std::max<std::size_t>(prefill_chunk, kMaximumDecisionOptions));
-            decision_keys  = layout.decision_keys.bind(backing);
+            decision_keys = layout.decision_keys.bind(backing);
+        }
+        if (inputs.lora.embedding_head_dim != 0) {
+            embedding_host.emplace(sizeof(float) * inputs.lora.embedding_head_dim *
+                                   static_cast<std::size_t>(embedding_readouts(prefill_chunk)));
+        }
+        if (inputs.lora.has_decision_head || inputs.lora.embedding_head_dim != 0) {
             decision_saved = layout.decision_saved.bind(backing);
         }
         ingress_device = layout.decode_ingress.bind(backing);
@@ -1447,6 +1453,8 @@ public:
     PinnedHostBuffer egress_host;
     // A decision unit's option probabilities (at most one per span column or per option).
     std::optional<PinnedHostBuffer> decision_host;
+    // An embedding unit's head outputs, FP32 [dim, items], when the pool holds an embedding head.
+    std::optional<PinnedHostBuffer> embedding_host;
     DecodeIngress* ingress = nullptr;
     std::int32_t* egress   = nullptr;
 
@@ -2158,6 +2166,12 @@ private:
                        std::span<const std::int32_t> questions, const Tensor& table_storage,
                        const Tensor& probabilities_storage, float scale);
     [[nodiscard]] runtime::lora::DecisionHeadPlanes decision_head(std::int32_t adapter) const;
+    // Projects `columns` of a span's final hidden, one per item, through the leading
+    // `embedding_dimensions` rows of the lane adapter's embedding head into `embedding_host`.
+    void project_embeddings(std::uint32_t lane, const DecisionRun& run, const Tensor& hidden,
+                            std::span<const std::int32_t> columns);
+    // After the unit synchronized: hands each of `items` its vector from `embedding_host`.
+    void store_embeddings(DecisionRun& run, std::span<const std::uint32_t> items) const;
 
     [[nodiscard]] Tensor logical_positions_tensor(std::int32_t rows) const {
         auto* base = static_cast<std::uint8_t*>(ingress_device.data) +
