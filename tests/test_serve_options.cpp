@@ -255,6 +255,11 @@ int main() {
     failures += check(configured.log_stats_interval_ms == 0,
                        "--log-stats-interval-ms did not disable periodic reporting");
 
+    const ServeOptions merging = parse(
+        {"ninfer-serve", "model.ninfer", "--merge-max-tokens", "0", "--merge-window-us", "500"});
+    failures += check(merging.merging.max_tokens == 0 && merging.merging.window_us == 500,
+                      "admission merging options did not reach serving options");
+
     const ServeOptions continuation = parse(
         {"ninfer-serve", "model.ninfer", "--continuation-cache-dir", "/var/cache/ninfer",
          "--continuation-cache-policy", "adaptive", "--continuation-cache-namespace", "tenant-a",

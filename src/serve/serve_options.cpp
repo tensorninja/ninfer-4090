@@ -171,7 +171,8 @@ std::string serve_usage_text(const char* argv0) {
     return std::string("usage: ") + argv0 +
            " <model.ninfer> [--host H] [--port N] [--api-key KEY] "
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--max-concurrency N] "
-           "[--max-pending-requests N] [--pending-timeout-ms N] "
+           "[--max-pending-requests N] [--pending-timeout-ms N] [--merge-max-tokens N] "
+           "[--merge-window-us N] "
            "[--prefill-chunk N] [--prefill-decode-balance F] [--turn-checkpoints N] "
            "[--log-stats-interval-ms N] [--device N] "
            "[--max-request-mib N] [--request-log-jsonl FILE] [--slot-save-path DIR] "
@@ -332,6 +333,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--pending-timeout-ms") {
             options.pending_timeout_ms = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--pending-timeout-ms"), "pending-timeout-ms"));
+        } else if (arg == "--merge-max-tokens") {
+            options.merging.max_tokens = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--merge-max-tokens"), "merge-max-tokens"));
+        } else if (arg == "--merge-window-us") {
+            options.merging.window_us = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--merge-window-us"), "merge-window-us"));
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--prefill-chunk"), "prefill-chunk"));

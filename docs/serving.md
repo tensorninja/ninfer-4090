@@ -1563,6 +1563,8 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--max-concurrency N` | maximum admitted requests; valid range `1..8` | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000` |
+| `--merge-max-tokens N` | branch-token cap of one merged embedding or same-state decision request; `0` disables [admission merging](maintainer/concurrent-inference-architecture.md) | `16384` |
+| `--merge-window-us N` | how long a mergeable request at the queue head waits, from submission, for others to join while a lane is free | `2000` |
 | `--prefill-chunk N` | text-prefill chunk | `1024` |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--device N` | CUDA device index | `0` |

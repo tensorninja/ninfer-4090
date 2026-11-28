@@ -815,6 +815,8 @@ std::string format_server_start_json(
            {"max_concurrency", options.max_concurrency},
            {"max_pending_requests", options.max_pending_requests},
            {"pending_timeout_ms", options.pending_timeout_ms},
+           {"merge_max_tokens", options.merging.max_tokens},
+           {"merge_window_us", options.merging.window_us},
            {"prefill_chunk", options.prefill_chunk},
            {"log_stats_interval_ms", options.log_stats_interval_ms},
            {"kv_cache", kv_cache_name(options.kv_cache)},

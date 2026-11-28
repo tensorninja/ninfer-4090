@@ -355,6 +355,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.max_concurrency      = options_.max_concurrency;
     engine_options.max_pending_requests = options_.max_pending_requests;
     engine_options.pending_timeout_ms   = options_.pending_timeout_ms;
+    engine_options.merging                = options_.merging;
     engine_options.prefill_chunk        = options_.prefill_chunk;
     engine_options.prefill_decode_balance = options_.prefill_decode_balance;
     engine_options.turn_checkpoint_ring = options_.turn_checkpoint_ring;

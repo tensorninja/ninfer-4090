@@ -1226,8 +1226,9 @@ one decode round per decision. Its output rate fell to 21% of its rate alone: a 
 took 48 s instead of 9.9 s. The decisions lost less. Their latency is unchanged; waiting for the
 decode round between them added 9.5 ms end to end and cost 11% of their rate. A lighter decision
 load takes proportionally less, because chat gets whatever time the decisions leave.
-`--prefill-decode-balance` does not move this split. It spaces the chunks of a request that is still
-prefilling, and a decision on a retained state completes within the unit that admits it.
+This is the default balance of 0. `--prefill-decode-balance` also gates admission units, so a
+balance above 0 gives the chat rows decode time in proportion to the decision units even though a
+decision on a retained state completes within the unit that admits it.
 
 A cold decision prefills its state first (3 per condition, six questions):
 
@@ -1238,6 +1239,73 @@ A cold decision prefills its state first (3 per condition, six questions):
 
 The state spans several prefill units and a decode round runs between them, so beside chat a cold
 decision takes 4% longer while its state rate is unchanged.
+
+### Admission merging
+
+Admission merging packs queued embeddings with the same adapter and instruction, and decisions on
+the same state, into one lane. It was measured on 2026-11-28 on the same card with CUDA 13.4. The
+setup was Qwen3.8-27B v2, `rk4v4` KV, MTP with three draft tokens and three lanes. The bank held two
+slots: a synthetic rank-16 embedding adapter on seven sites with a 1,024-wide head, and
+`qwen3.8-27b-decision-2`. The SM clock held 2,715 to 2,730 MHz in every run.
+
+`scripts/merge_probe.py` sends 512 single-item requests from 32 clients, one route at a time. An
+embedding item is a distinct 40-word text: a 14-token state plus a 43-token item. A decision asks one
+distinct predicate over a shared 600-word state, which stays retained in L1. A greedy chat stream
+runs throughout. Latency is the HTTP round trip.
+
+```bash
+./build-sm89/apps/ninfer-serve models/qwen3_8_27b.ninfer --max-context 32768 --kv-capacity 98304 \
+  --max-concurrency 3 --max-pending-requests 64 --spec mtp --draft-tokens 3 --lm-head-draft \
+  --lora-dir <embedding and decision adapters> --lora-slots 2 --vision off \
+  [--merge-max-tokens 0 | --merge-window-us N] [--prefill-decode-balance 1]
+python3 scripts/merge_probe.py --label on --embedding-model <embedding adapter> \
+  --decision-model qwen3.8-27b-decision-2 --chat-model qwen3.8-27b
+```
+
+| Server | Embeddings/s | p50 / p99 | Chat beside | Decisions/s | p50 / p99 | Chat beside |
+|---|---:|---:|---:|---:|---:|---:|
+| Merging off | 7.2 | 4.57 / 4.60 s | 29.5 tok/s | 20.1 | 1.63 / 1.64 s | 43.5 tok/s |
+| Merging on, window 0 | 37.6 | 0.85 / 0.86 s | 8.1 tok/s | 80.0 | 0.39 / 0.69 s | 6.4 tok/s |
+| Merging on, window 2 ms | 37.6 | 0.85 / 0.86 s | 8.1 tok/s | 79.8 | 0.39 / 0.74 s | 6.4 tok/s |
+| Window 2 ms, 2,048-token cap | 33.1 | 1.23 / 1.27 s | 11.3 tok/s | 79.9 | 0.39 / 0.74 s | 6.4 tok/s |
+| Window 2 ms, balance 1 | 20.9 | 1.57 / 1.62 s | 47.7 tok/s | 45.3 | 0.72 / 0.75 s | 46.1 tok/s |
+
+Chat alone streamed 97 tok/s. Without merging, each request is one small unit. With the default
+balance of 0, one decode round runs between units, so most of a request's time is spent waiting in
+the queue. Merging turns 32 queued requests into one lane: an embedding lane runs about 1,800 item
+tokens in two passes of 0.4 s, at 2,200 tok/s. That raises throughput 5.2× for embeddings and 4×
+for decisions. With balance 0, the chat stream gets one decode round per merged pass and slows to
+6 to 8 tok/s; its chunk gap p50 equals the pass time, 0.29 to 0.39 s. With
+`--prefill-decode-balance 1` the chat stream gets decode time equal to the prefill time. Merged
+embeddings then run 2.9× faster and merged decisions 2.3× faster than without merging, and the
+chat stream is faster too. A pass is at most `--prefill-chunk` columns, so the gap p99 stays at
+one pass. The cap only splits the queue into smaller lanes, and at 2,048 tokens it costs 12% of
+embedding throughput.
+
+The window matters only when a lane is free. On an otherwise idle server (`--no-chat`):
+
+| Load | Server | Embeddings/s | p50 / p99 | Decisions/s | p50 / p99 |
+|---|---|---:|---:|---:|---:|
+| 16 clients | merging off | 10.4 | 1.53 / 1.63 s | 36.2 | 435 / 486 ms |
+| 16 clients | window 0 | 32.7 | 0.47 / 1.46 s | 65.1 | 220 / 265 ms |
+| 16 clients | window 2 ms | 32.0 | 0.50 / 0.50 s | 65.6 | 243 / 250 ms |
+| 1 client | merging off | 10.3 | 97 / 98 ms | 32.5 | 31 / 31 ms |
+| 1 client | window 2 ms | 10.1 | 99 / 102 ms | 30.5 | 33 / 34 ms |
+
+With window 0, a burst admits its first request alone and the rest merge behind it, which gives
+an uneven tail. A 2 ms window gathers the burst into one lane and cuts the embedding p99 from 1.46 s
+to 0.50 s. A lone request pays the 2 ms. The defaults are therefore a 2 ms window and a
+16,384-token cap. The cap bounds one merged lane to about 7 s of A16 prefill.
+
+A single short embedding takes 97 ms: 22 ms for the 14-token state and 73 ms for the 43-token item.
+A decision branch of 21 tokens takes 27 ms. Per token, the item pass costs more than a 1,800-token
+merged pass. The cause is not yet attributed. The first suspect is the A16 linear path between 25
+and 64 columns.
+
+Before the merged runs above, shortest-remaining-first ordering starved a merged lane. In a run
+with window 0, it was admitted with 18 items and waited 14.6 s while slightly smaller lanes were
+admitted beside it and served first. The chunk order now subtracts the tokens other lanes computed
+while a lane waited ([architecture](maintainer/concurrent-inference-architecture.md) §7.3).
 
 ### Energy measurement
 

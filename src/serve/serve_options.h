@@ -45,6 +45,7 @@ struct ServeOptions {
     std::uint32_t max_concurrency          = 1;
     std::uint32_t max_pending_requests     = 16;
     std::uint32_t pending_timeout_ms       = 30000;
+    RequestMergeOptions merging;
     std::uint32_t prefill_chunk            = 1024;
     double prefill_decode_balance          = 0.0;
     std::uint32_t turn_checkpoint_ring     = 0; // 0 => host turn-checkpoint ring disabled
