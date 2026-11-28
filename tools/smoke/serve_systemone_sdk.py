@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import inspect
 import json
 import math
 import os
@@ -367,9 +368,10 @@ def check_openai_wire(base_url: str, adapter: str, model_id: str, vision: bool) 
                {**questions[1], "choices": [{"value": 1}, {"value": 2}]}]}),
            ("null name", {**payload, "questions": [{**questions[0], "name": None}]}),
            ("empty questions", {**payload, "questions": []}),
-           ("too many questions", {**payload, "questions": [questions[0]] * 201}),
+           ("too many questions", {**payload, "questions": [questions[0]] * 401}),
            ("safety identifier", {**payload, "safety_identifier": "s" * 129}),
-           ("non-user message", {**payload, "input": [{"role": "system", "content": STATE}]}),
+           ("output without its call", {**payload, "input": [
+               {"type": "function_call_output", "call_id": "call_1", "output": STATE}]}),
            ("state overflow", {**payload, "input": overflow_text(max_state)}),
            ("branch overflow", {**payload, "questions": [
                {**questions[0], "instructions": overflow_text(max_row)}]})]
@@ -435,8 +437,14 @@ def check_images(base_url: str, adapter: str, vision: bool, log_path: Path) -> d
                             {**payload, "input": too_many}, authorized())
     require(status == 400 and error["error"]["param"] == "input[0].content[128]",
             f"129 image source limit: {status} {error!r}")
-    for source in ("https://invalid.example/image.png", "file:///not-read.png",
-                   "data:video/mp4;base64,AA=="):
+    status, _, error = http(base_url, "POST", "/v1/decisions",
+                            {**payload, "input": image_input("https://invalid.example/image.png")},
+                            authorized())
+    expected = (502, "media_fetch_failed", "input[0].content[1].image_url") if vision else (
+        400, "vision_disabled", "input")
+    require((status, error["error"]["code"], error["error"]["param"]) == expected,
+            f"unreachable image URL: {status} {error!r}")
+    for source in ("file:///not-read.png", "data:video/mp4;base64,AA=="):
         status, _, error = http(base_url, "POST", "/v1/decisions",
                                 {**payload, "input": image_input(source)}, authorized())
         require(status == 400 and error["error"]["code"] == "invalid_media"
@@ -711,6 +719,37 @@ def run_sdk_client(base_url: str, adapter: str) -> dict[str, Any]:
     }
 
 
+def check_openai_sdk_ga(client: Any, adapter: str) -> dict[str, Any]:
+    """A tool-history state with input_json and a breakpoint, part-array instructions and the
+    prompt-cache fields; an SDK without typed cache parameters sends them in extra_body. With
+    --no-prefix-reuse both runs write and read nothing; otherwise the second reads what the first
+    wrote."""
+    state = [
+        {"role": "developer", "content": "Answer from the order record."},
+        {"role": "user", "content": [
+            {"type": "input_text", "text": STATE, "prompt_cache_breakpoint": {"mode": "explicit"}},
+            {"type": "input_json", "data": {"order": "HW-1", "charges_usd": [28, 28]}}]},
+        {"type": "function_call", "call_id": "call_1", "name": "lookup_refunds",
+         "arguments": "{\"order\":\"HW-1\"}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "No refunds issued."},
+    ]
+    questions = [{"type": "predicate", "name": "duplicate",
+                  "instructions": [{"type": "input_text", "text": "Was the customer charged twice?"}]}]
+    cache = {"prompt_cache_key": "smoke-ga", "prompt_cache_options": {"mode": "explicit"}}
+    typed = "prompt_cache_key" in inspect.signature(client.decisions.create).parameters
+    options = cache if typed else {"extra_body": cache}
+    usages = []
+    for _ in range(2):
+        result = client.decisions.create(model=adapter, input=state, questions=questions, **options)
+        body = result.model_dump(mode="json")
+        check_openai_answer(body, adapter, questions)
+        usages.append(body["usage"]["input_tokens_details"])
+    require(usages[0]["cached_tokens"] == 0
+            and usages[1]["cached_tokens"] == usages[0]["cache_write_tokens"],
+            f"OpenAI SDK prompt-cache usage: {usages}")
+    return {"typed_cache_parameters": typed, "input_tokens_details": usages}
+
+
 def run_openai_sdk_client(base_url: str, adapter: str) -> dict[str, Any]:
     import openai
 
@@ -733,10 +772,17 @@ def run_openai_sdk_client(base_url: str, adapter: str) -> dict[str, Any]:
         require(type(result.answers[-1].probabilities[0].value) is bool
                 and type(result.answers[-1].probabilities[1].value) is str,
                 "OpenAI SDK lost boolean versus string choice values")
+        ga = check_openai_sdk_ga(client, adapter)
         if card.model_dump()["modalities"]["vision"]:
             image = client.decisions.create(model=adapter, input=image_input(detail="original"),
                                             questions=questions)
             check_openai_answer(image.model_dump(mode="json"), adapter, questions)
+            image_questions = [{"type": "predicate", "name": "red", "instructions": [
+                {"type": "input_text", "text": "Is this image mostly red?"},
+                {"type": "input_image", "image_url": image_data_url(), "detail": "original"}]}]
+            question_image = client.decisions.create(model=adapter, input=STATE,
+                                                     questions=image_questions)
+            check_openai_answer(question_image.model_dump(mode="json"), adapter, image_questions)
         else:
             try:
                 client.decisions.create(model=adapter, input=image_input(), questions=questions)
@@ -762,7 +808,7 @@ def run_openai_sdk_client(base_url: str, adapter: str) -> dict[str, Any]:
             except openai.AuthenticationError as error:
                 unauthorized = str(error)
         return {"sdk": openai.__version__, "models": names, "answers": result.model_dump()["answers"],
-                "usage": result.usage.model_dump(),
+                "usage": result.usage.model_dump(), "ga": ga,
                 "errors": {"404": not_found, "400": bad_request, "401": unauthorized}}
     finally:
         client.close()
