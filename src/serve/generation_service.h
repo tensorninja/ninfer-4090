@@ -6,6 +6,7 @@
 
 #include "ninfer/engine.h"
 #include "product/openai_decisions/request.h"
+#include "product/openai_embeddings/request.h"
 #include "serve/request.h"
 #include "serve/serve_options.h"
 #include "serve/tool_call_parser.h"
@@ -111,6 +112,15 @@ struct PreparedDecisionRequest {
     std::shared_ptr<RequestLifetime> lifetime;
 };
 
+// An embedding submitted to the Engine FIFO, held and consumed like PreparedDecisionRequest.
+struct PreparedEmbeddingRequest {
+    ninfer::EmbeddingHandle embedding;
+    ninfer::EmbeddingSummary summary;
+    // Admission to submission: the ingress reservation, image acquisition and the layout.
+    double prepare_seconds = 0.0;
+    std::shared_ptr<RequestLifetime> lifetime;
+};
+
 class GenerationService {
 public:
     explicit GenerationService(ServeOptions options, LoadProgress load_progress = {});
@@ -176,6 +186,15 @@ public:
     ninfer::DecisionResult decide(PreparedDecisionRequest& prepared,
                                   std::function<bool()> is_cancelled = {});
 
+    // `input.embedding.instruction` is final: serving has already substituted the adapter's
+    // default. `dimensions` is validated against the adapter.
+    [[nodiscard]] PreparedEmbeddingRequest
+    prepare_embedding(product::openai_embeddings::Input input, std::string adapter,
+                      std::uint32_t dimensions, std::function<bool()> is_cancelled) const;
+    // Consumes prepared.embedding.
+    ninfer::EmbeddingResult embed(PreparedEmbeddingRequest& prepared,
+                                  std::function<bool()> is_cancelled = {});
+
     // Tokens of plain text with added-token parsing and no template (System One output usage).
     [[nodiscard]] std::uint32_t count_text_tokens(std::string_view text) const {
         return engine_->count_text_tokens(text);
@@ -199,7 +218,8 @@ private:
     ServeOptions options_;
     std::unique_ptr<ninfer::Engine> engine_;
     ninfer::PromptCapabilities prompt_capabilities_;
-    bool decision_images_supported_ = false;
+    bool decision_images_supported_  = false;
+    bool embedding_images_supported_ = false;
     // The Engine's startup-resolved mode; options_.vision_mode may still be Auto.
     ninfer::VisionMode vision_mode_ = ninfer::VisionMode::Off;
     std::shared_ptr<RequestCapacity> request_capacity_;

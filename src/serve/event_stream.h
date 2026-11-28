@@ -80,6 +80,11 @@ public:
                             std::uint32_t output_tokens);
     void emit_decision_error(const DecisionLogContext& context, int status,
                              const std::string& message);
+    void emit_embedding_start(const EmbeddingLogContext& context);
+    void emit_embedding_done(const EmbeddingLogContext& context,
+                             const ninfer::EmbeddingResult& result);
+    void emit_embedding_error(const EmbeddingLogContext& context, int status,
+                              const std::string& message);
     void emit_throughput(const ThroughputReport& report);
 
     // Registers a reader and hands back the retained `server_start` record followed by the replay

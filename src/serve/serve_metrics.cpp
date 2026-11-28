@@ -90,6 +90,31 @@ DecisionTotals ServeMetrics::decision_totals() const {
     return decisions_;
 }
 
+void ServeMetrics::record_embedding(const std::string& adapter_name,
+                                    const ninfer::EmbeddingResult& result) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    embeddings_.embeddings += 1;
+    embeddings_.items += result.summary.items;
+    embeddings_.input_tokens += result.summary.input_tokens();
+    embeddings_.images += result.summary.images;
+    embeddings_.vision_tokens += result.summary.vision_tokens;
+    EmbeddingAdapterTotals& adapter = embeddings_.by_adapter[adapter_name];
+    adapter.embeddings += 1;
+    adapter.items += result.summary.items;
+    embedding_execution_seconds_total_ += result.timings.execution_seconds;
+}
+
+void ServeMetrics::record_embedding_error(const std::string& adapter) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    embeddings_.errors += 1;
+    embeddings_.by_adapter[adapter].errors += 1;
+}
+
+EmbeddingTotals ServeMetrics::embedding_totals() const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return embeddings_;
+}
+
 ServeMetrics::LastCompleted ServeMetrics::last_completed() const {
     const std::lock_guard<std::mutex> lock(mutex_);
     return last_completed_;
@@ -126,6 +151,15 @@ std::string ServeMetrics::render(std::uint32_t max_concurrency, const ninfer::Ru
     append_counter(out, "ninfer:decision_branch_tokens_total", decision_branch_tokens_total_);
     append_counter(out, "ninfer:decision_execution_seconds_total",
                    decision_execution_seconds_total_);
+    // /v1/embeddings requests: answered, failed after they started, the vectors returned, their
+    // input tokens (state and items), image parts and execution without the queue wait.
+    append_counter(out, "ninfer:embeddings_total", embeddings_.embeddings);
+    append_counter(out, "ninfer:embedding_errors_total", embeddings_.errors);
+    append_counter(out, "ninfer:embedding_items_total", embeddings_.items);
+    append_counter(out, "ninfer:embedding_input_tokens_total", embeddings_.input_tokens);
+    append_counter(out, "ninfer:embedding_images_total", embeddings_.images);
+    append_counter(out, "ninfer:embedding_execution_seconds_total",
+                   embedding_execution_seconds_total_);
     append_counter(out, "ninfer:continuation_lookup_hits_total", live.continuation_lookup_hits);
     append_counter(out, "ninfer:continuation_lookup_misses_total",
                    live.continuation_lookup_misses);

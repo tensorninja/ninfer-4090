@@ -359,6 +359,9 @@ ninfer_add_test(ninfer_runtime_embedding_test
 ninfer_add_test(ninfer_openai_decisions_product_test
   SOURCES test_openai_decisions_product.cpp
   LIBRARIES ninfer_product_openai_decisions ninfer_product_systemone ninfer_runtime_decision)
+ninfer_add_test(ninfer_openai_embeddings_product_test
+  SOURCES test_openai_embeddings_product.cpp
+  LIBRARIES ninfer_product_openai_embeddings)
 if(NINFER_BUILD_QWEN3_8_27B)
   ninfer_add_test(ninfer_bench_support_test
   SOURCES test_ninfer_bench_support.cpp

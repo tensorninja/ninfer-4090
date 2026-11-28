@@ -76,6 +76,17 @@ nlohmann::json adapter_inventory_json(const ninfer::LoadSummary& load,
                             {"pointer_dim", adapter.pointer_dim},
                             {"description", adapter.description},
                             {"release_date", adapter.release_date}});
+        } else if (adapter.kind == ninfer::LoraAdapterKind::Embedding) {
+            pool.push_back({{"name", adapter.name},
+                            {"kind", "embedding"},
+                            {"rank", adapter.rank},
+                            {"model_id", adapter.name},
+                            {"embedding_dim", adapter.embedding_dim},
+                            {"matryoshka_dims", adapter.matryoshka_dims},
+                            {"max_item_tokens", adapter.max_item_tokens},
+                            {"default_instruction", adapter.default_instruction},
+                            {"description", adapter.description},
+                            {"release_date", adapter.release_date}});
         } else {
             pool.push_back({{"name", adapter.name},
                             {"kind", "generative"},
@@ -323,6 +334,24 @@ Json decision_request_json(const DecisionLogContext& context) {
                 {"state_truncated", summary.state_truncated()},
                 {"branch_tokens", summary.branch_tokens},
                 {"longest_branch", summary.longest_branch},
+                {"input_tokens", summary.input_tokens()}};
+}
+
+Json embedding_request_json(const EmbeddingLogContext& context) {
+    const ninfer::EmbeddingSummary& summary = context.summary;
+    return Json{{"request_id", context.id},
+                {"x_request_id", context.x_request_id},
+                {"protocol", "openai_embeddings"},
+                {"model", context.adapter},
+                {"adapter", context.adapter},
+                {"dimensions", context.dimensions},
+                {"items", summary.items},
+                {"images", summary.images},
+                {"vision_tokens", summary.vision_tokens},
+                {"encoded_images", summary.encoded_images},
+                {"state_tokens", summary.state_tokens},
+                {"item_tokens", summary.item_tokens},
+                {"longest_item", summary.longest_item},
                 {"input_tokens", summary.input_tokens()}};
 }
 
@@ -613,6 +642,45 @@ std::string format_decision_error(const DecisionLogContext& context, int status,
     std::ostringstream out;
     out << "[req " << context.id << " x_request_id=" << context.x_request_id << "] error " << status
         << " protocol=" << context.protocol << ' ' << message;
+    return out.str();
+}
+
+std::string format_embedding_start(const EmbeddingLogContext& context) {
+    const ninfer::EmbeddingSummary& summary = context.summary;
+    std::ostringstream out;
+    out << "[req " << context.id << " x_request_id=" << context.x_request_id
+        << "] openai_embeddings adapter=" << context.adapter << " items=" << summary.items
+        << " dimensions=" << context.dimensions << " images=" << summary.images
+        << " vision_tokens=" << summary.vision_tokens << " state=" << summary.state_tokens
+        << " item_tokens=" << summary.item_tokens << " longest_item=" << summary.longest_item
+        << " \xE2\x86\x92 submitted";
+    return out.str();
+}
+
+std::string format_embedding_done(const EmbeddingLogContext& context,
+                                  const ninfer::EmbeddingResult& result) {
+    const ninfer::DecisionTimings& timings = result.timings;
+    std::ostringstream out;
+    out << "[req " << context.id << " x_request_id=" << context.x_request_id
+        << "] done embedding adapter=" << context.adapter << " items=" << result.summary.items
+        << " dimensions=" << result.dimensions << " tokens=" << result.summary.input_tokens()
+        << " images=" << result.summary.images << " passes=" << result.item_passes
+        << " long_chunks=" << result.long_item_chunks << " slot=" << result.slot << std::fixed
+        << std::setprecision(1) << " prepare=" << context.prepare_seconds * 1000.0 << "ms"
+        << " queue=" << timings.queue_seconds * 1000.0 << "ms"
+        << " vision=" << timings.vision_seconds * 1000.0 << "ms"
+        << " state_prefill=" << rate(result.summary.state_tokens, timings.state_seconds)
+        << " item_prefill=" << rate(result.summary.item_tokens, timings.branch_seconds)
+        << " execution=" << timings.execution_seconds * 1000.0 << "ms" << " wall="
+        << seconds_str(context.prepare_seconds + timings.total_seconds - timings.prepare_seconds);
+    return out.str();
+}
+
+std::string format_embedding_error(const EmbeddingLogContext& context, int status,
+                                   const std::string& message) {
+    std::ostringstream out;
+    out << "[req " << context.id << " x_request_id=" << context.x_request_id << "] error " << status
+        << " protocol=openai_embeddings " << message;
     return out.str();
 }
 
@@ -914,6 +982,49 @@ std::string format_decision_error_json(const std::string& server_instance_id,
     return record.dump();
 }
 
+std::string format_embedding_start_json(const std::string& server_instance_id,
+                                        std::uint64_t timestamp,
+                                        const EmbeddingLogContext& context) {
+    Json record       = event_base(server_instance_id, timestamp, "embedding_start");
+    record["request"] = embedding_request_json(context);
+    return record.dump();
+}
+
+std::string format_embedding_done_json(const std::string& server_instance_id,
+                                       std::uint64_t timestamp, const EmbeddingLogContext& context,
+                                       const ninfer::EmbeddingResult& result) {
+    const ninfer::DecisionTimings& timings = result.timings;
+    Json record       = event_base(server_instance_id, timestamp, "embedding_done");
+    record["request"] = embedding_request_json(context);
+    record["result"]  = Json{{"dimensions", result.dimensions},
+                             {"item_passes", result.item_passes},
+                             {"long_item_chunks", result.long_item_chunks},
+                             {"slot", result.slot}};
+    // prepare is the HTTP side (validation, images, layout); the rest is the Engine's, from
+    // submission. state + item decompose execution.
+    record["timings_seconds"] =
+        Json{{"prepare", context.prepare_seconds},
+             {"queue", timings.queue_seconds},
+             {"state", timings.state_seconds},
+             {"vision", timings.vision_seconds},
+             {"item", timings.branch_seconds},
+             {"execution", timings.execution_seconds},
+             {"total", context.prepare_seconds + timings.total_seconds - timings.prepare_seconds}};
+    record["rates"] =
+        Json{{"state_tok_s", tokens_per_second(result.summary.state_tokens, timings.state_seconds)},
+             {"item_tok_s", tokens_per_second(result.summary.item_tokens, timings.branch_seconds)}};
+    return record.dump();
+}
+
+std::string format_embedding_error_json(const std::string& server_instance_id,
+                                        std::uint64_t timestamp, const EmbeddingLogContext& context,
+                                        int status, const std::string& message) {
+    Json record       = event_base(server_instance_id, timestamp, "embedding_error");
+    record["request"] = embedding_request_json(context);
+    record["error"]   = Json{{"status", status}, {"message", message}};
+    return record.dump();
+}
+
 std::string format_throughput_json(const std::string& server_instance_id, std::uint64_t timestamp,
                                    const ThroughputReport& report) {
     Json record = event_base(server_instance_id, timestamp, "throughput");
@@ -931,9 +1042,11 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                         static_cast<double>(report.decode_rounds);
     }
     record["interval_seconds"] = report.interval_seconds;
-    // decision_prefill is the System One part of computed_prefill; the rest is chat prefill.
+    // decision_prefill and embedding_prefill are the decision and embedding parts of
+    // computed_prefill; the rest is chat prefill.
     record["tokens"] = Json{{"computed_prefill", report.computed_prefill_tokens},
                             {"decision_prefill", report.decision_prefill_tokens},
+                            {"embedding_prefill", report.embedding_prefill_tokens},
                             {"committed_decode", report.committed_decode_tokens}};
     record["throughput_tokens_per_second"] =
         Json{{"prefill", prefill_rate}, {"decode", decode_rate}};

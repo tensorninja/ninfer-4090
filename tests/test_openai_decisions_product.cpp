@@ -77,7 +77,7 @@ void rejected_body(std::string_view body, std::string_view param, std::string_vi
     try {
         static_cast<void>(api::parse_request(body));
         check(false, "accepted invalid request at " + std::string(param));
-    } catch (const api::RequestValidationError& error) {
+    } catch (const ninfer::product::openai_request::RequestValidationError& error) {
         check(error.status() == 400 && error.param() == param && error.code() == code,
               "wrong validation error at " + std::string(param) + ": " + error.param() + " / " +
                   error.code());

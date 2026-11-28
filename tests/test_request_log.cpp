@@ -527,6 +527,51 @@ int main() {
             "human decision records must identify the submitted protocol");
     }
 
+    EmbeddingLogContext embedding;
+    embedding.id                   = 11;
+    embedding.x_request_id         = "req_embedding";
+    embedding.adapter              = "embedder";
+    embedding.dimensions           = 256;
+    embedding.summary.state_tokens = 20;
+    embedding.summary.item_tokens  = 300;
+    embedding.summary.longest_item = 120;
+    embedding.summary.items        = 4;
+    embedding.summary.images       = 1;
+    embedding.prepare_seconds      = 0.002;
+    ninfer::EmbeddingResult embedded;
+    embedded.summary                   = embedding.summary;
+    embedded.dimensions                = 256;
+    embedded.item_passes               = 2;
+    embedded.long_item_chunks          = 1;
+    embedded.slot                      = 0;
+    embedded.timings.prepare_seconds   = 0.001;
+    embedded.timings.state_seconds     = 0.002;
+    embedded.timings.branch_seconds    = 0.030;
+    embedded.timings.execution_seconds = 0.033;
+    embedded.timings.total_seconds     = 0.040;
+    const Json embedding_start =
+        Json::parse(format_embedding_start_json("serve-test", 4300, embedding));
+    const Json embedding_done =
+        Json::parse(format_embedding_done_json("serve-test", 4400, embedding, embedded));
+    const Json embedding_error =
+        Json::parse(format_embedding_error_json("serve-test", 4500, embedding, 400, "too long"));
+    const Json& embedding_request = embedding_done.at("request");
+    failures += check(
+        embedding_start.at("event") == "embedding_start" &&
+            embedding_start.at("request") == embedding_request &&
+            embedding_error.at("request") == embedding_request &&
+            embedding_request.at("protocol") == "openai_embeddings" &&
+            embedding_request.at("adapter") == "embedder" &&
+            embedding_request.at("dimensions") == 256 && embedding_request.at("items") == 4 &&
+            embedding_request.at("input_tokens") == 320 &&
+            embedding_done.at("result").at("item_passes") == 2 &&
+            embedding_done.at("result").at("long_item_chunks") == 1 &&
+            std::abs(embedding_done.at("timings_seconds").at("total").get<double>() - 0.041) <
+                1e-12 &&
+            std::abs(embedding_done.at("rates").at("item_tok_s").get<double>() - 10000.0) < 1e-6 &&
+            embedding_error.at("error").at("status") == 400,
+        "embedding records must carry the request layout, passes and time decomposition");
+
     ThroughputReport throughput;
     throughput.interval_seconds                            = 2.0;
     throughput.computed_prefill_tokens                     = 100;

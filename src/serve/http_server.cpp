@@ -61,6 +61,8 @@ const char* slot_work_name(ninfer::SlotWork work) {
         return "generation";
     case ninfer::SlotWork::Decision:
         return "decision";
+    case ninfer::SlotWork::Embedding:
+        return "embedding";
     }
     return "unknown";
 }
@@ -410,6 +412,8 @@ ThroughputReport make_throughput_report_impl(const ninfer::RuntimeStats& previou
             monotonic_delta(previous.computed_prefill_tokens, current.computed_prefill_tokens),
         .decision_prefill_tokens =
             monotonic_delta(previous.decision_prefill_tokens, current.decision_prefill_tokens),
+        .embedding_prefill_tokens =
+            monotonic_delta(previous.embedding_prefill_tokens, current.embedding_prefill_tokens),
         .committed_decode_tokens =
             monotonic_delta(previous.committed_decode_tokens, current.committed_decode_tokens),
         .decode_rounds     = monotonic_delta(previous.decode_rounds, current.decode_rounds),
@@ -540,6 +544,28 @@ void HttpServer::log_decision_error(const DecisionLogContext& context, int statu
     events_.emit_decision_error(context, status, message);
     metrics_.end_request(context.id);
     metrics_.record_decision_error(context.adapter);
+}
+
+void HttpServer::log_embedding_start(const EmbeddingLogContext& context) {
+    log_line(format_embedding_start(context));
+    events_.emit_embedding_start(context);
+    metrics_.begin_request(context.id, static_cast<int>(context.summary.input_tokens()));
+}
+
+void HttpServer::log_embedding_done(const EmbeddingLogContext& context,
+                                    const ninfer::EmbeddingResult& result) {
+    log_line(format_embedding_done(context, result));
+    events_.emit_embedding_done(context, result);
+    metrics_.end_request(context.id);
+    metrics_.record_embedding(context.adapter, result);
+}
+
+void HttpServer::log_embedding_error(const EmbeddingLogContext& context, int status,
+                                     const std::string& message) {
+    log_line(format_embedding_error(context, status, message));
+    events_.emit_embedding_error(context, status, message);
+    metrics_.end_request(context.id);
+    metrics_.record_embedding_error(context.adapter);
 }
 
 void HttpServer::log_throughput(const ThroughputReport& report) {
@@ -860,6 +886,9 @@ void HttpServer::register_routes() {
     server_.Post("/v1/decisions", [this](const httplib::Request& req, httplib::Response& res) {
         handle_decisions(req, res);
     });
+    server_.Post("/v1/embeddings", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_embeddings(req, res);
+    });
     server_.Post("/v1/responses/input_tokens",
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_response_input_tokens(req, res);
@@ -935,13 +964,16 @@ std::string HttpServer::require_model(const std::string& model) const {
 }
 
 std::string HttpServer::resolve_messages_model(const std::string& model) const {
-    if (decision_models_ && decision_models_->find(model) != nullptr) {
+    const auto reject = [&](std::string_view endpoint) {
         throw ApiException({.status  = 404,
                             .type    = "invalid_request_error",
-                            .message = "model '" + model + "' supports decisions, not generation",
-                            .param   = "model",
-                            .code    = "model_not_found"});
-    }
+                            .message = "model '" + model + "' supports " + std::string(endpoint) +
+                                       ", not generation",
+                            .param = "model",
+                            .code  = "model_not_found"});
+    };
+    if (decision_models_ && decision_models_->find(model) != nullptr) { reject("decisions"); }
+    if (embedding_models_ && embedding_models_->find(model) != nullptr) { reject("embeddings"); }
     return resolve_model(model).value_or(std::string());
 }
 
@@ -1074,6 +1106,21 @@ void HttpServer::handle_telemetry(const httplib::Request&, httplib::Response& re
                                 {"state_tokens", totals.state_tokens},
                                 {"reused_state_tokens", totals.reused_state_tokens},
                                 {"by_adapter", std::move(by_adapter)}};
+    const EmbeddingTotals embedding_totals = metrics_.embedding_totals();
+    nlohmann::json embedding_adapters      = nlohmann::json::array();
+    for (const auto& [name, adapter] : embedding_totals.by_adapter) {
+        embedding_adapters.push_back({{"adapter", name},
+                                      {"embeddings", adapter.embeddings},
+                                      {"items", adapter.items},
+                                      {"errors", adapter.errors}});
+    }
+    nlohmann::json embeddings = {{"total", embedding_totals.embeddings},
+                                 {"items", embedding_totals.items},
+                                 {"input_tokens", embedding_totals.input_tokens},
+                                 {"images", embedding_totals.images},
+                                 {"vision_tokens", embedding_totals.vision_tokens},
+                                 {"errors", embedding_totals.errors},
+                                 {"by_adapter", std::move(embedding_adapters)}};
 
     const nlohmann::json payload = {
         {"timestamp_unix_ms", unix_time_ms()},
@@ -1089,6 +1136,7 @@ void HttpServer::handle_telemetry(const httplib::Request&, httplib::Response& re
         {"adapters", std::move(adapters)},
         {"systemone", systemone_json(load, systemone_alias_binding(), options_.kv_cache)},
         {"decisions", std::move(decisions)},
+        {"embeddings", std::move(embeddings)},
         {"memory",
          {{"device", memory.device},
           {"max_context", memory.max_context},
@@ -1230,6 +1278,32 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
         write_error(res, error.error());
     } catch (const std::exception& error) {
         log_decision_error(context, 500, error.what());
+        throw;
+    }
+}
+
+void HttpServer::handle_embeddings(const httplib::Request& req, httplib::Response& res) {
+    const auto disconnected = [&req] {
+        return req.is_connection_alive && !req.is_connection_alive();
+    };
+    PreparedOpenAIEmbedding prepared = embeddings_->prepare(req.body, disconnected);
+    EmbeddingLogContext context;
+    context.id              = ++request_seq_;
+    context.x_request_id    = res.get_header_value("x-request-id");
+    context.adapter         = prepared.model;
+    context.dimensions      = prepared.dimensions;
+    context.summary         = prepared.embedding.summary;
+    context.prepare_seconds = prepared.embedding.prepare_seconds;
+    log_embedding_start(context);
+    try {
+        OpenAIEmbeddingOutcome outcome = embeddings_->run(prepared, disconnected);
+        log_embedding_done(context, outcome.result);
+        set_owned_content(res, std::move(outcome.body), prepared.embedding.lifetime);
+    } catch (const ApiException& error) {
+        log_embedding_error(context, error.error().status, error.what());
+        write_error(res, error.error());
+    } catch (const std::exception& error) {
+        log_embedding_error(context, 500, error.what());
         throw;
     }
 }
@@ -1670,18 +1744,30 @@ void HttpServer::attach(GenerationService& service) {
         openai_models_.push_back(
             {adapter_model_ids_.back(), options_.max_context, service.media_enabled()});
     }
-    decision_models_.emplace(load.lora_adapters);
-    for (const auto& adapter : decision_models_->adapters()) {
-        if (resolve_model(adapter.name).has_value()) {
-            throw std::invalid_argument("decision model '" + adapter.name +
-                                        "' conflicts with a generative model id");
+    decision_models_.emplace(load.lora_adapters, ninfer::LoraAdapterKind::Decision);
+    embedding_models_.emplace(load.lora_adapters, ninfer::LoraAdapterKind::Embedding);
+    for (const auto* models : {&*decision_models_, &*embedding_models_}) {
+        for (const auto& adapter : models->adapters()) {
+            if (resolve_model(adapter.name).has_value()) {
+                throw std::invalid_argument("adapter model '" + adapter.name +
+                                            "' conflicts with a generative model id");
+            }
         }
+    }
+    for (const auto& adapter : decision_models_->adapters()) {
         openai_models_.push_back(decision_model(adapter.name, load.decision_limits,
                                                 options_.max_context,
                                                 load.decision_images_supported));
     }
+    std::vector<std::string> other_models;
+    for (const OpenAIModel& model : openai_models_) { other_models.push_back(model.id); }
+    for (const auto& adapter : embedding_models_->adapters()) {
+        openai_models_.push_back(
+            embedding_model(adapter, options_.max_context, load.embedding_images_supported));
+    }
     systemone_.emplace(service, options_, public_model_id_, *decision_models_);
     decisions_.emplace(service, *decision_models_);
+    embeddings_.emplace(service, *embedding_models_, std::move(other_models));
     service_                       = &service;
     events_.emit_server_start(options_, service.sampling_defaults(), public_model_id_,
                               systemone_->alias_binding(), load, service.memory_summary());

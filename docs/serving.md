@@ -65,10 +65,11 @@ proposal head. A later request cannot enable a capability omitted at startup.
 | Method and path | Behavior |
 |---|---|
 | `GET /health` | process health |
-| `GET /v1/models` | base model, generative adapters, and decision-only adapter model objects |
+| `GET /v1/models` | base model, generative adapters, and decision-only and embedding-only adapter model objects |
 | `GET /v1/models/{id}` | lookup of a listed OpenAI model object |
 | `POST /v1/chat/completions` | OpenAI-style chat generation |
 | `POST /v1/decisions` | [OpenAI Decisions](#openai-decisions): typed questions over text, JSON, conversation and tool history and, unless Vision is off, images, answered by a decision adapter |
+| `POST /v1/embeddings` | [OpenAI Embeddings](#openai-embeddings): vectors for text and, unless Vision is off, image items, from an embedding adapter |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
 | `POST /v1/responses/input_tokens` | Responses prompt-token count without generation |
 | `GET /v1/responses/{id}` | retrieve a locally stored terminal Response |
@@ -81,8 +82,8 @@ proposal head. A later request cannot enable a capability omitted at startup.
 | `GET /slots` | per-slot occupancy from the Engine lane table: processing/retained, depths, `session_digest` |
 | `POST /slots/{id}?action=save\|restore\|erase` | session persistence; requires `--slot-save-path` |
 | `GET /metrics` | Prometheus text exposition; see [Metrics](#metrics) |
-| `GET /telemetry` | one live JSON snapshot: board sensors, scheduler occupancy, lane work, VRAM, cache fill, adapter pool and bank residency, System One surface, decision totals |
-| `GET /events` | SSE stream of the schema-24 records `--request-log-jsonl` writes |
+| `GET /telemetry` | one live JSON snapshot: board sensors, scheduler occupancy, lane work, VRAM, cache fill, adapter pool and bank residency, System One surface, decision and embedding totals |
+| `GET /events` | SSE stream of the schema-28 records `--request-log-jsonl` writes |
 
 `/metrics`, `/telemetry`, and `/events` are always registered and cannot be disabled. Like every
 path except `/health`, they require the API key when `--api-key` is set.
@@ -97,14 +98,14 @@ occupancy, the execution thread's wall-clock split with its admission decomposit
 `MemorySummary` VRAM budget, continuation-cache occupancy paired with the configured tier
 capacities it is measured against, the per-lane table (`slots`), the LoRA pool and bank
 (`adapters`), the [System One](#system-one-decisions) surface (`systemone`), and lifetime decision
-counts (`decisions`). NVML failure is reported as `gpu.available = false` with an `error` string
+and embedding counts (`decisions`, `embeddings`). NVML failure is reported as `gpu.available = false` with an `error` string
 rather than failing the request. The engine's readings (scheduler occupancy, lanes, bank residency
 and `MemorySummary`) are the ones the execution thread published at its last unit boundary, so the
 endpoint never waits for the unit in flight and stays responsive while chat and decisions keep the
 GPU busy.
 
 Each `slots[]` entry adds to the `/slots` occupancy what the lane is doing for which system:
-`work` is `generation` or `decision` for the request a lane runs, or the kind of state it retains
+`work` is `generation`, `decision` or `embedding` for the request a lane runs, or the kind of state it retains
 when idle, and `none` for an empty lane; `adapter` names the adapter that request or state belongs
 to, empty for the base weights. A lane retaining a decision state therefore reads as System One
 work even between decisions.
@@ -120,13 +121,14 @@ reduced free memory. `adapters` carries:
 |---|---|
 | `count`, `rank`, `slots` | pool size, the shared bank rank, and the number of device slots |
 | `device_bytes`, `file_bytes` | the bank arena and the pool's adapter files on disk |
-| `pool[]` | every discovered adapter in pool order: `name`, `kind` (`generative` or `decision`), `rank`, and the served `model_id`; a decision adapter adds `temperature`, `pointer_dim`, `description`, and `release_date` |
+| `pool[]` | every discovered adapter in pool order: `name`, `kind` (`generative`, `decision` or `embedding`), `rank`, and the served `model_id`; a decision adapter adds `temperature`, `pointer_dim`, `description`, and `release_date`; an embedding adapter adds `embedding_dim`, `matryoshka_dims`, `max_item_tokens`, `default_instruction`, `description`, and `release_date` |
 | `resident[]` | one entry per device slot: the `adapter` it holds (empty while unfilled) and whether a running lane `pinned` it |
 | `stages`, `stage_seconds` | adapters staged into a slot since startup, a swap or the first fill of an empty slot, and the execution-thread time they took |
 | `slot_waits` | requests whose admission waited because every slot was pinned by a running lane using another adapter |
 
 A generative adapter's `model_id` is `<model>-<name>` on `/v1`; a decision adapter's is its bare
-name on both `/v1/decisions` and `/typesafe`. The pool comes from the load summary rather than
+name on both `/v1/decisions` and `/typesafe`; an embedding adapter's is its bare name on
+`/v1/embeddings`. The pool comes from the load summary rather than
 from served model ids, so an adapter that has taken no traffic is still reported. `systemone`
 carries `supported` (the target can answer decisions), `alias` (`jev-latest`), `binding` (the
 decision adapter the alias resolves to, empty when it is unbound), `target` (the loaded target,
@@ -142,6 +144,10 @@ request rejected before its `decision_start` (malformed body, unknown model) is 
 are the only totals a reader that connects mid-run can get, because `/events` replays only a
 bounded ring of recent records.
 
+`embeddings` counts `/v1/embeddings` requests the same way: `total` answered, the `items` they
+returned, their `input_tokens`, `images` and `vision_tokens`, and `errors`, the requests that ended
+in an `embedding_error` record. `by_adapter[]` splits `embeddings`, `items` and `errors` by adapter.
+
 `cache.l2` and `cache.l3` additionally carry `evictions` and `evicted_bytes`, counting only
 entries pushed out because the live working set exceeded that tier's byte budget. A TTL expiry is
 deliberately not counted as one, and neither is a promotion that was refused for want of room,
@@ -150,7 +156,7 @@ reported apart from `restore_failures` because a deferral leaves the candidate l
 and a failure does not. The same counters appear on the throughput record as cumulative totals
 paired with interval deltas, so churn is readable from a replayed log as well as live.
 
-`GET /events` streams the same schema-24 records `--request-log-jsonl` appends, as named SSE
+`GET /events` streams the same schema-28 records `--request-log-jsonl` appends, as named SSE
 frames whose event name is the record's own `event` field. The records are formatted once and
 fanned out to both sinks, so a live reader and a post-hoc reader of the file see identical lines.
 A connecting reader is replayed the retained `server_start` record followed by a bounded ring of
@@ -1056,6 +1062,134 @@ Decision events and metrics are shared with TypeSafe, not a second accounting pa
 `openai_decisions` or `systemone` (schema 24 and later). The `ninfer:decision_*` metrics aggregate both
 surfaces, and both use the same retained-state and continuation-cache reuse rules described below.
 
+## OpenAI Embeddings
+
+`POST /v1/embeddings` follows the OpenAI embeddings request and response shape and adds two
+extensions: typed-content items with images, in llama.cpp's multimodal shape, and an
+`instruction`. An embedding adapter answers it. The adapter is a LoRA adapter plus a linear
+embedding head, converted with `--embedding-head`, and lives in the same `--lora-dir` pool and
+`--lora-slots` as generative and decision adapters. Name it by its pool name. Embeddings use the
+same Engine, weights, bounded FIFO and KV pool as chat. An embedding is prefill-only: the
+instruction state, then one branch per item. Nothing is sampled, decoded or cached; the lane
+retains nothing afterwards.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(api_key="local", base_url="http://127.0.0.1:8080/v1")
+result = client.embeddings.create(
+    model="qwen3.8-27b-embedding",
+    input=["A refund request for a duplicate charge.", "Photosynthesis in plants."],
+    dimensions=256,
+    extra_body={"instruction": "Represent the customer message for retrieval."},
+)
+print(len(result.data[0].embedding))
+```
+
+The OpenAI Python SDK sends `encoding_format: "base64"` when the caller names none and decodes
+the vectors itself, so `result.data[i].embedding` is a list of floats in both encodings.
+
+### Embeddings request
+
+| Field | Contract |
+|---|---|
+| `model` | required; an embedding adapter's pool name |
+| `input` | required; see the input shapes below |
+| `dimensions` | optional integer from the adapter's smallest Matryoshka width to its `embedding_dimensions`; default `embedding_dimensions` |
+| `encoding_format` | `float` (default) or `base64` |
+| `instruction` | NInfer extension, optional string; see below |
+| `user` | optional string, accepted and ignored |
+
+Unknown fields return 400 `unknown_parameter`. A null optional field reads as absent.
+
+`input` is one of:
+
+- a non-empty string, which is one item;
+- a content object `{"content": ...}`, which is one item;
+- an array of 1 to 2,048 items, each a non-empty string or a content object, in any mix.
+
+A content object holds exactly `content`: a non-empty string, or an array of parts in order.
+A part is `{"type": "text", "text": ...}` or
+`{"type": "image_url", "image_url": {"url": ..., "detail": ...}}`, the Chat Completions part
+shape. `image_url` must be an object; a bare URL string is rejected. An item needs non-empty
+text or an image. The `url` is an inline `data:image/...;base64,` URL or a public HTTP(S) URL,
+fetched with the [Decisions image policy](#decisions-image-input), and `detail` (`auto`, `low`,
+`high` or `original`) selects the same per-family profile as Decisions. A request holds at most
+128 image parts. A server whose Vision is off answers an image item with 400 `vision_disabled`.
+
+Token-id input (an array of integers, or an array of integer arrays) returns 400 `invalid_type`.
+Client token ids come from another tokenizer and cannot be read. An empty string returns 400
+`invalid_value`, as OpenAI does. Limits reject a request; nothing is truncated.
+
+The state is the family's system turn holding the instruction, then the user-turn opener. Without
+`instruction` the server uses the adapter's `default_instruction`. `"instruction": ""` omits the
+system turn. Each item continues the state alone as its own text and images, the end of the user
+turn, and the pooling token. The adapter's head reads the final hidden state at the pooling token.
+The server truncates the head output to `dimensions` and divides it by its Euclidean norm, in FP64,
+then rounds to FP32. A zero vector stays zero.
+
+The instruction state is at most 8,192 tokens. An item is at most 32,768 tokens and the adapter's
+`max_item_tokens`. The state plus all items is at most 262,144 tokens. The state plus the longest
+item must also fit the configured lane context. Image tokens count toward these limits.
+
+### Embeddings response and errors
+
+```json
+{"object": "list",
+ "data": [{"object": "embedding", "index": 0, "embedding": [0.0123, -0.0456]}],
+ "model": "qwen3.8-27b-embedding",
+ "usage": {"prompt_tokens": 42, "total_tokens": 42}}
+```
+
+`data` keeps request order. A `float` embedding prints each component as the shortest decimal
+that reads back as the same FP32 value, with `.0` after an integral one. A `base64` embedding is
+standard base64 of the vector's little-endian IEEE-754 float32 bytes, which
+`numpy.frombuffer(base64.b64decode(s), dtype="<f4")` decodes. Both usage counts are the expanded
+input tokens: the state once, then every item with its image tokens.
+
+Errors use the OpenAI error object of [Decisions](#decisions-answers-usage-and-errors). A
+validation error names its wire path in `param`, such as `input[2].content[0].image_url`:
+
+| Status and code | Cause |
+|---|---|
+| 400 `invalid_type`, `invalid_value`, `missing_required_parameter`, `unknown_parameter`, `invalid_json` | malformed request, token ids, empty strings, `dimensions` out of range |
+| 400 `vision_disabled` | an image item on a server whose Vision is off |
+| 400 `context_length_exceeded` (`param: "instruction"` or `"input"`) | the instruction, or an item or the request, exceeds its token limit |
+| 400 `invalid_media`, 413 `media_budget_exceeded` | an image that cannot be decoded or exceeds the media budget, with `param` naming its `image_url` |
+| 404 `model_not_found` | a name that is not an embedding adapter; for a served base, generative or decision model the message says it does not serve embeddings |
+| 429, 502, 503, 504 | queue saturation, failed or timed-out image fetch, and queue timeout, as for Decisions |
+| 499 `client_disconnected` | the client disconnected before the embedding finished |
+
+Chat Completions, Responses and Decisions reject an embedding adapter's name with 404
+`model_not_found`; Messages rejects it with an Anthropic 404 `not_found_error`.
+
+### Embeddings discovery and accounting
+
+`/v1/models` and `/v1/models/{id}` list each embedding adapter by its pool name with
+`supported_endpoints: ["/v1/embeddings"]`, `context_window` (the server's `--max-context`),
+`modalities.vision` (startup Vision), `embedding_dimensions`, `matryoshka_dimensions` (ascending,
+the last equals `embedding_dimensions`), `max_item_tokens`, `default_instruction`, and
+`description` and `release_date` when the adapter carries them.
+
+The request log records each submitted embedding as `embedding_start` and `embedding_done` or
+`embedding_error`. `/metrics` counts `ninfer:embeddings_total`, `ninfer:embedding_errors_total`,
+`ninfer:embedding_items_total`, `ninfer:embedding_input_tokens_total`,
+`ninfer:embedding_images_total` and `ninfer:embedding_execution_seconds_total`. `/telemetry`
+reports the lifetime embedding, item, input-token, image, vision-token and error counts in its
+`embeddings` object, with per-adapter embedding, item and error counts.
+
+`tools/smoke/serve_embeddings.py` starts its own server for each Vision mode and checks the wire
+contract, encodings, `dimensions`, instructions, images, errors and accounting. With
+`--openai-sdk-python` (Python 3.11, openai 3.26.0 or newer, and numpy) it also drives
+`client.embeddings.create`:
+
+```bash
+/path/to/python3.11 tools/smoke/serve_embeddings.py \
+  --server-bin build-sm89/apps/ninfer-serve --artifact models/qwen3_8_27b.ninfer \
+  --adapter /path/to/qwen3.8-27b-embedding.lora.ninfer \
+  --openai-sdk-python /path/to/openai/bin/python
+```
+
 ## System One decisions
 
 Qwen3.8-27B and Inkling 2 Mini also serve TypeSafe's System One protocol: one state and a set of
@@ -1557,7 +1691,7 @@ is also rejected if it resolves to the model artifact.
   --request-log-jsonl profiles/bench/run/server.requests.jsonl
 ```
 
-Every line is one `ninfer_serve_request_log` schema-24 JSON object. All events carry
+Every line is one `ninfer_serve_request_log` schema-28 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance. Generation request records retain that numeric `request_id` for metrics and
 also carry `x_request_id`, matching the client-visible HTTP response header for log correlation.
@@ -1570,8 +1704,11 @@ also carry `x_request_id`, matching the client-visible HTTP response header for 
 | `request_error` | the resolved request configuration and generation error message |
 | `decision_start` | a submitted decision: `protocol` (`systemone` or `openai_decisions`), `model`, the answering `adapter`, reuse flag, question/option/image counts, visual/state/branch/longest-branch tokens, and state truncation |
 | `decision_done` | output tokens, reused and computed state tokens with their `state_source`, branch passes, long-branch chunks, slot, unrounded `prepare`/`queue`/`restore`/`state`/`vision`/`branch`/`execution`/`total` seconds, and state/branch prefill rates |
-| `decision_error` | the submitted decision and the client-visible status and message |
-| `throughput` | interval token deltas and rates with the System One share of computed prefill (`tokens.decision_prefill`), board energy, scheduler occupancy, decode-round batch statistics, cumulative/delta LoRA bank `stages` and `slot_waits` (`adapters`), and cumulative/delta continuation tier and latency summaries |
+| `decision_error` | the submitted decision and the status and message; a 500 logs the internal error the client does not see |
+| `embedding_start` | a submitted embedding: `protocol` (`openai_embeddings`), `model` and `adapter` (the pool name), `dimensions`, item/image/encoded-image counts, visual/state/item/longest-item tokens and `input_tokens` |
+| `embedding_done` | `dimensions`, item passes, long-item chunks, slot, unrounded `prepare`/`queue`/`state`/`vision`/`item`/`execution`/`total` seconds, and state/item prefill rates |
+| `embedding_error` | the submitted embedding and the status and message; a 500 logs the internal error the client does not see |
+| `throughput` | interval token deltas and rates with the decision and embedding shares of computed prefill (`tokens.decision_prefill`, `tokens.embedding_prefill`), board energy, scheduler occupancy, decode-round batch statistics, cumulative/delta LoRA bank `stages` and `slot_waits` (`adapters`), and cumulative/delta continuation tier and latency summaries |
 
 Decision `timings_seconds.vision` is a subset of `state`, not an additional phase to add to total
 execution time. It is zero for text-only requests and exact-state reuse; state throughput includes
@@ -1613,7 +1750,7 @@ replaces that value with `<redacted>`. The existing stderr summaries remain avai
 but are rounded and are not the aggregation source. Console lines use local
 `[YYYY-MM-DD HH:MM:SS.mmm] [level]` timestamps. Structured request events cover successfully
 prepared OpenAI Responses, OpenAI Chat, and Anthropic generation requests and errors during their
-generation, and decisions from either surface once submitted; schema rejection
+generation, and decisions from either surface and embeddings once submitted; schema rejection
 and token-count-only calls are not measurement requests and do not receive request IDs. A decision
 record's `x_request_id` is its `x-typesafe-request-id` for `systemone`, or `x-request-id` for
 `openai_decisions`; `protocol` also accompanies terminal decision records.
@@ -1623,8 +1760,8 @@ adapter's `kind` and served `model_id`, and `server_start.systemone.binding` the
 
 By default the server also reports aggregate activity every five seconds. `prefill` counts prompt
 suffix tokens actually computed during the interval, excluding prefix-cache hits; the record's
-`tokens.decision_prefill` is the part of it System One decisions evaluated, state chunks and branch
-passes alike, and the remainder is chat prefill. `decode` counts tokens finally committed by decode
+`tokens.decision_prefill` is the part of it decisions evaluated, state chunks and branch passes
+alike, `tokens.embedding_prefill` the part embeddings evaluated, and the remainder is chat prefill. `decode` counts tokens finally committed by decode
 rounds, excluding the first token produced by prefill. For MTP and DFlash this is the accepted
 committed output, not draft or rejected tokens. `avg_decode_batch` is decode row-rounds divided by
 decode rounds during the same interval. The `running`, `prefilling`, `decode_ready`, and `waiting`

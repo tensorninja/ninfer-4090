@@ -929,10 +929,25 @@ static Json model_object(const OpenAIModel& model, std::int64_t created) {
                     {"owned_by", "ninfer"},
                     {"context_window", model.context_window},
                     {"modalities", Json{{"vision", model.vision}}}};
-    payload["supported_endpoints"] =
-        model.decisions ? Json::array({"/v1/decisions"})
-                        : Json::array({"/v1/chat/completions", "/v1/responses", "/v1/messages"});
-    if (model.decisions) { payload["max_state_tokens"] = model.max_state_tokens; }
+    switch (model.endpoint) {
+    case ModelEndpoint::Generation:
+        payload["supported_endpoints"] =
+            Json::array({"/v1/chat/completions", "/v1/responses", "/v1/messages"});
+        break;
+    case ModelEndpoint::Decisions:
+        payload["supported_endpoints"] = Json::array({"/v1/decisions"});
+        payload["max_state_tokens"]    = model.max_state_tokens;
+        break;
+    case ModelEndpoint::Embeddings:
+        payload["supported_endpoints"]   = Json::array({"/v1/embeddings"});
+        payload["embedding_dimensions"]  = model.embedding_dimensions;
+        payload["matryoshka_dimensions"] = model.matryoshka_dimensions;
+        payload["max_item_tokens"]       = model.max_item_tokens;
+        payload["default_instruction"]   = model.default_instruction;
+        if (!model.description.empty()) { payload["description"] = model.description; }
+        if (!model.release_date.empty()) { payload["release_date"] = model.release_date; }
+        break;
+    }
     return payload;
 }
 
@@ -941,8 +956,22 @@ OpenAIModel decision_model(std::string id, const DecisionLimits& limits, std::ui
     return {.id               = std::move(id),
             .context_window   = std::min(max_context, limits.max_row_tokens),
             .vision           = vision,
-            .decisions        = true,
+            .endpoint         = ModelEndpoint::Decisions,
             .max_state_tokens = std::min(max_context, limits.max_state_tokens)};
+}
+
+OpenAIModel embedding_model(const LoraAdapterInfo& adapter, std::uint32_t max_context,
+                            bool vision) {
+    return {.id                    = adapter.name,
+            .context_window        = max_context,
+            .vision                = vision,
+            .endpoint              = ModelEndpoint::Embeddings,
+            .embedding_dimensions  = adapter.embedding_dim,
+            .matryoshka_dimensions = adapter.matryoshka_dims,
+            .max_item_tokens       = std::min(max_context, adapter.max_item_tokens),
+            .default_instruction   = adapter.default_instruction,
+            .description           = adapter.description,
+            .release_date          = adapter.release_date};
 }
 
 std::string make_models_list(std::span<const OpenAIModel> models, std::int64_t created) {

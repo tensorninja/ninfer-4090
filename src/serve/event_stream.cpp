@@ -124,6 +124,23 @@ void EventStream::emit_decision_error(const DecisionLogContext& context, int sta
             false);
 }
 
+void EventStream::emit_embedding_start(const EmbeddingLogContext& context) {
+    publish(format_embedding_start_json(server_instance_id_, unix_time_ms(), context), false);
+}
+
+void EventStream::emit_embedding_done(const EmbeddingLogContext& context,
+                                      const ninfer::EmbeddingResult& result) {
+    publish(format_embedding_done_json(server_instance_id_, unix_time_ms(), context, result),
+            false);
+}
+
+void EventStream::emit_embedding_error(const EmbeddingLogContext& context, int status,
+                                       const std::string& message) {
+    publish(
+        format_embedding_error_json(server_instance_id_, unix_time_ms(), context, status, message),
+        false);
+}
+
 void EventStream::emit_throughput(const ThroughputReport& report) {
     publish(format_throughput_json(server_instance_id_, unix_time_ms(), report), false);
 }

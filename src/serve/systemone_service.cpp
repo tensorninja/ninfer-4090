@@ -55,7 +55,7 @@ std::string new_typesafe_request_id() {
 }
 
 SystemOneService::SystemOneService(GenerationService& generation, const ServeOptions& options,
-                                   std::string public_model_id, const DecisionModels& models)
+                                   std::string public_model_id, const AdapterModels& models)
     : generation_(generation), models_(models), public_model_id_(std::move(public_model_id)) {
     truncate_states_  = options.systemone_truncate_states;
     max_state_tokens_ = generation.load_summary().decision_limits.max_state_tokens;

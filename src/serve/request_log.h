@@ -19,7 +19,7 @@
 
 namespace ninfer::serve {
 
-inline constexpr int kRequestLogSchemaVersion        = 27;
+inline constexpr int kRequestLogSchemaVersion        = 28;
 inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log";
 
 // The --kv-dtype spelling of a KV storage.
@@ -85,6 +85,19 @@ struct DecisionLogContext {
     double prepare_seconds = 0.0;
 };
 
+// An embedding request as submitted: the adapter that answers it (its model name), the output
+// width and the token layout.
+struct EmbeddingLogContext {
+    std::uint64_t id = 0;
+    std::string x_request_id;
+    std::string adapter;
+    std::uint32_t dimensions = 0;
+    ninfer::EmbeddingSummary summary;
+    // Receipt to submission: validation, image acquisition, the ingress reservation and the
+    // layout.
+    double prepare_seconds = 0.0;
+};
+
 struct ServerLogEnvironment {
     int device = 0;
     std::string gpu_name;
@@ -126,8 +139,9 @@ struct BoardEnergySample {
 struct ThroughputReport {
     double interval_seconds               = 0.0;
     std::uint64_t computed_prefill_tokens = 0;
-    // The part of computed_prefill_tokens decisions evaluated.
-    std::uint64_t decision_prefill_tokens = 0;
+    // The parts of computed_prefill_tokens decisions and embeddings evaluated.
+    std::uint64_t decision_prefill_tokens  = 0;
+    std::uint64_t embedding_prefill_tokens = 0;
     std::uint64_t committed_decode_tokens = 0;
     std::uint64_t decode_rounds           = 0;
     std::uint64_t decode_row_rounds       = 0;
@@ -156,6 +170,11 @@ std::string format_decision_done(const DecisionLogContext& context,
                                  const ninfer::DecisionResult& result, std::uint32_t output_tokens);
 std::string format_decision_error(const DecisionLogContext& context, int status,
                                   const std::string& message);
+std::string format_embedding_start(const EmbeddingLogContext& context);
+std::string format_embedding_done(const EmbeddingLogContext& context,
+                                  const ninfer::EmbeddingResult& result);
+std::string format_embedding_error(const EmbeddingLogContext& context, int status,
+                                   const std::string& message);
 
 // Pure JSON formatters are public to repository tests. Each return value is one complete JSON
 // object without a trailing newline.
@@ -190,6 +209,17 @@ std::string format_decision_error_json(const std::string& server_instance_id,
                                        std::uint64_t timestamp_unix_ms,
                                        const DecisionLogContext& context, int status,
                                        const std::string& message);
+std::string format_embedding_start_json(const std::string& server_instance_id,
+                                        std::uint64_t timestamp_unix_ms,
+                                        const EmbeddingLogContext& context);
+std::string format_embedding_done_json(const std::string& server_instance_id,
+                                       std::uint64_t timestamp_unix_ms,
+                                       const EmbeddingLogContext& context,
+                                       const ninfer::EmbeddingResult& result);
+std::string format_embedding_error_json(const std::string& server_instance_id,
+                                        std::uint64_t timestamp_unix_ms,
+                                        const EmbeddingLogContext& context, int status,
+                                        const std::string& message);
 
 ServerLogEnvironment query_server_log_environment(int device);
 

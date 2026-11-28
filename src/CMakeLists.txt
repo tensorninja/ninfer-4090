@@ -391,13 +391,22 @@ if(NINFER_BUILD_APPS OR BUILD_TESTING)
 
   add_library(ninfer_product_decision STATIC product/decision/probability.cpp)
   ninfer_internal_includes(ninfer_product_decision)
+  # Validation shared by the OpenAI Decisions and Embeddings request parsers.
+  add_library(ninfer_product_openai_request STATIC product/openai_request/validation.cpp)
+  ninfer_internal_includes(ninfer_product_openai_request)
   add_library(ninfer_product_openai_decisions STATIC
     product/openai_decisions/request.cpp
     product/openai_decisions/answers.cpp)
   ninfer_internal_includes(ninfer_product_openai_decisions)
   # input_json renders through System One's Python json.dumps (compact, ensure_ascii=False).
   target_link_libraries(ninfer_product_openai_decisions
-    PUBLIC ninfer_product_decision PRIVATE ninfer_product_systemone)
+    PUBLIC ninfer_product_decision ninfer_product_openai_request
+    PRIVATE ninfer_product_systemone)
+  add_library(ninfer_product_openai_embeddings STATIC
+    product/openai_embeddings/request.cpp
+    product/openai_embeddings/response.cpp)
+  ninfer_internal_includes(ninfer_product_openai_embeddings)
+  target_link_libraries(ninfer_product_openai_embeddings PUBLIC ninfer_product_openai_request)
 
   # Host-only System One (TypeSafe) request/answer translation, bit-exact with kev's Python.
   add_library(ninfer_product_systemone STATIC
@@ -492,8 +501,10 @@ if(NINFER_BUILD_SERVE)
     serve/responses_http.cpp
     serve/serve_metrics.cpp
     serve/serve_options.cpp
-    serve/decision_models.cpp
+    serve/adapter_models.cpp
     serve/openai_decisions_service.cpp
+    serve/openai_embeddings_service.cpp
+    serve/decision_route_errors.cpp
     serve/systemone_service.cpp)
   ninfer_internal_includes(ninfer_serve)
   target_include_directories(ninfer_serve PRIVATE
@@ -501,6 +512,7 @@ if(NINFER_BUILD_SERVE)
   # NVML is part of the driver this engine already requires; GET /telemetry reads board
   # utilization, temperature, power and clocks from it.
   target_link_libraries(ninfer_serve
-    PUBLIC ninfer_engine ninfer_product_systemone ninfer_product_openai_decisions Threads::Threads
+    PUBLIC ninfer_engine ninfer_product_systemone ninfer_product_openai_decisions
+           ninfer_product_openai_embeddings Threads::Threads
     PRIVATE ninfer_media_acquire ninfer_inkling_tool_call_parser ${NINFER_CUDART_TARGET} CUDA::nvml)
 endif()

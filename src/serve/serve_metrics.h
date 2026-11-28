@@ -54,6 +54,25 @@ struct DecisionTotals {
     std::map<std::string, DecisionAdapterTotals> by_adapter;
 };
 
+// Embeddings one adapter has answered or failed since this server started.
+struct EmbeddingAdapterTotals {
+    std::uint64_t embeddings = 0;
+    std::uint64_t items      = 0;
+    std::uint64_t errors     = 0;
+};
+
+// Lifetime /v1/embeddings counts, for /telemetry. `embeddings` counts answered requests and
+// `items` the vectors they returned; errors are requests that started and then failed.
+struct EmbeddingTotals {
+    std::uint64_t embeddings    = 0;
+    std::uint64_t items         = 0;
+    std::uint64_t input_tokens  = 0;
+    std::uint64_t images        = 0;
+    std::uint64_t vision_tokens = 0;
+    std::uint64_t errors        = 0;
+    std::map<std::string, EmbeddingAdapterTotals> by_adapter;
+};
+
 class ServeMetrics {
 public:
     // In-flight bookkeeping, hooked on the request start/done/error log
@@ -80,6 +99,12 @@ public:
     void record_decision_error(const std::string& adapter);
 
     [[nodiscard]] DecisionTotals decision_totals() const;
+
+    // Accumulates one answered embedding request, and counts one that failed after it started.
+    void record_embedding(const std::string& adapter, const ninfer::EmbeddingResult& result);
+    void record_embedding_error(const std::string& adapter);
+
+    [[nodiscard]] EmbeddingTotals embedding_totals() const;
 
     // Prompt/cache sizes of the most recent completed request, retained for
     // /slots. llama.cpp keeps the last request's counts on an idle slot and
@@ -114,6 +139,8 @@ private:
     DecisionTotals decisions_;
     std::uint64_t decision_branch_tokens_total_      = 0;
     double decision_execution_seconds_total_         = 0.0;
+    EmbeddingTotals embeddings_;
+    double embedding_execution_seconds_total_ = 0.0;
     LastCompleted last_completed_;
     std::map<std::uint64_t, int> active_;
 };

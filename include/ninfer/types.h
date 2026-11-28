@@ -170,7 +170,8 @@ struct LoraAdapterInfo {
     std::uint32_t pointer_dim = 0;
     // Embedding adapters only: the head's output width, the Matryoshka widths it was trained at
     // (ascending, the last is embedding_dim), the instruction an embedding that names none is laid
-    // out under, and the longest item branch in tokens it accepts.
+    // out under, and the longest item branch in tokens it accepts (its metadata capped by the
+    // runtime's item limit).
     std::uint32_t embedding_dim = 0;
     std::vector<std::uint32_t> matryoshka_dims;
     std::string default_instruction;
@@ -890,6 +891,14 @@ public:
 
     const std::size_t state_tokens;
     const std::uint32_t max_state_tokens;
+};
+
+// An embedding whose instruction alone overflows the state row.
+class EmbeddingInstructionTooLong final : public DecisionInputError {
+public:
+    EmbeddingInstructionTooLong(std::size_t count, std::uint32_t limit)
+        : DecisionInputError("instruction too long: " + std::to_string(count) +
+                             " state tokens (limit " + std::to_string(limit) + ")") {}
 };
 
 enum class DecisionMediaErrorKind : std::uint8_t { InvalidMedia, BudgetExceeded };

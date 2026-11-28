@@ -269,6 +269,31 @@ int main() {
                           "decision Prometheus series");
     }
 
+    // Embedding totals count requests, returned vectors and input tokens per adapter.
+    {
+        ServeMetrics embeddings;
+        ninfer::EmbeddingResult result;
+        result.summary.items        = 4;
+        result.summary.state_tokens = 10;
+        result.summary.item_tokens  = 90;
+        result.summary.images       = 1;
+        embeddings.record_embedding("embed-a", result);
+        embeddings.record_embedding("embed-a", result);
+        embeddings.record_embedding_error("embed-b");
+        const ninfer::serve::EmbeddingTotals totals = embeddings.embedding_totals();
+        failures += check(totals.embeddings == 2 && totals.items == 8 &&
+                              totals.input_tokens == 200 && totals.images == 2 &&
+                              totals.errors == 1 && totals.by_adapter.at("embed-a").items == 8 &&
+                              totals.by_adapter.at("embed-b").errors == 1,
+                          "embedding totals");
+        const auto rendered = parse(embeddings.render(1, ninfer::RuntimeStats{}));
+        failures += check(rendered.at("ninfer:embeddings_total") == 2.0 &&
+                              rendered.at("ninfer:embedding_errors_total") == 1.0 &&
+                              rendered.at("ninfer:embedding_items_total") == 8.0 &&
+                              rendered.at("ninfer:embedding_input_tokens_total") == 200.0,
+                          "embedding Prometheus series");
+    }
+
     std::printf("%s serve metrics\n", failures == 0 ? "OK" : "FAIL");
     return failures == 0 ? 0 : 1;
 }

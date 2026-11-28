@@ -1,7 +1,7 @@
 #pragma once
 
 #include "product/openai_decisions/request.h"
-#include "serve/decision_models.h"
+#include "serve/adapter_models.h"
 #include "serve/generation_service.h"
 
 #include <functional>
@@ -25,7 +25,7 @@ struct OpenAIDecisionOutcome {
 
 class OpenAIDecisionsService {
 public:
-    OpenAIDecisionsService(GenerationService& generation, const DecisionModels& models);
+    OpenAIDecisionsService(GenerationService& generation, const AdapterModels& models);
     [[nodiscard]] PreparedOpenAIDecision prepare(std::string_view body,
                                                  std::function<bool()> is_cancelled = {}) const;
     [[nodiscard]] OpenAIDecisionOutcome run(PreparedOpenAIDecision& prepared,
@@ -33,7 +33,7 @@ public:
 
 private:
     GenerationService& generation_;
-    const DecisionModels& models_;
+    const AdapterModels& models_;
 };
 
 }

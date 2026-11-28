@@ -191,6 +191,33 @@ ninfer::OwnedMedia acquire_media(const ContentPart& part, Clock::time_point dead
     return media;
 }
 
+// An OpenAI request's image, acquired under the same policy; errors name its wire path.
+ninfer::OwnedMedia acquire_image(const ninfer::product::openai_request::ImageSource& image,
+                                 Clock::time_point deadline,
+                                 const std::function<bool()>& is_cancelled,
+                                 std::size_t& remaining_bytes) {
+    ninfer::OwnedMedia media;
+    media.bytes = fetch_media(image.source, deadline, is_cancelled, remaining_bytes, image.param);
+    media.kind  = ninfer::MediaKind::Image;
+    media.media_type  = image.source.media_type;
+    media.source_name = media_source_name(image.source);
+    return media;
+}
+
+// Throws the Engine's own RequestError for a client gone or a deadline passed before submission
+// on the decision route, so its callers map it with their protocol's errors.
+void check_submission_control(Clock::time_point deadline,
+                              const std::function<bool()>& is_cancelled) {
+    if (is_cancelled && is_cancelled()) {
+        throw ninfer::RequestError(RequestErrorKind::Cancelled,
+                                   "client disconnected during preparation");
+    }
+    if (Clock::now() >= deadline) {
+        throw ninfer::RequestError(RequestErrorKind::QueueTimeout,
+                                   "inference request expired during preparation");
+    }
+}
+
 [[noreturn]] void throw_request_error(const ninfer::RequestError& exception) {
     ApiError error;
     error.param   = "messages";
@@ -359,6 +386,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     prompt_capabilities_ = engine_->prompt_capabilities();
     const ninfer::LoadSummary load = engine_->load_summary();
     decision_images_supported_     = load.decision_images_supported;
+    embedding_images_supported_    = load.embedding_images_supported;
     vision_mode_                   = load.vision_mode;
     request_capacity_    = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.max_concurrency) + options_.max_pending_requests);
@@ -611,14 +639,8 @@ GenerationService::prepare_decision(product::openai_decisions::Input input, std:
     }
     std::size_t remaining_bytes = options_.max_request_bytes;
     DecisionInput owned         = product::openai_decisions::to_decision_input(
-        std::move(input), [&](const product::openai_decisions::ImageSource& image) {
-            OwnedMedia media;
-            media.bytes       = fetch_media(image.source, prepared.lifetime->deadline, is_cancelled,
-                                                    remaining_bytes, image.param);
-            media.kind        = MediaKind::Image;
-            media.media_type  = image.source.media_type;
-            media.source_name = media_source_name(image.source);
-            return media;
+        std::move(input), [&](const product::openai_request::ImageSource& image) {
+            return acquire_image(image, prepared.lifetime->deadline, is_cancelled, remaining_bytes);
         });
     return submit_decision(std::move(prepared), std::move(owned), std::move(adapter),
                            std::move(host_input), is_cancelled);
@@ -628,19 +650,9 @@ PreparedDecisionRequest
 GenerationService::submit_decision(PreparedDecisionRequest prepared, ninfer::DecisionInput input,
                                    std::string adapter, HostInputLease host_input,
                                    const std::function<bool()>& is_cancelled) const {
-    const auto check_control = [&] {
-        if (is_cancelled && is_cancelled()) {
-            throw RequestError(RequestErrorKind::Cancelled,
-                               "client disconnected during preparation");
-        }
-        if (Clock::now() >= prepared.lifetime->deadline) {
-            throw RequestError(RequestErrorKind::QueueTimeout,
-                               "inference request expired during preparation");
-        }
-    };
-    check_control();
+    check_submission_control(prepared.lifetime->deadline, is_cancelled);
     ninfer::PreparedDecision decision = engine_->prepare_decision(std::move(input));
-    check_control();
+    check_submission_control(prepared.lifetime->deadline, is_cancelled);
     prepared.summary = decision.summary();
     prepared.prepare_seconds =
         std::chrono::duration<double>(Clock::now() - prepared.lifetime->started).count();
@@ -657,6 +669,47 @@ ninfer::DecisionResult GenerationService::decide(PreparedDecisionRequest& prepar
     ninfer::CancellationView cancellation;
     if (is_cancelled) { cancellation = ninfer::CancellationView(std::move(is_cancelled)); }
     return prepared.decision.wait(cancellation);
+}
+
+PreparedEmbeddingRequest
+GenerationService::prepare_embedding(product::openai_embeddings::Input input, std::string adapter,
+                                     std::uint32_t dimensions,
+                                     std::function<bool()> is_cancelled) const {
+    if (!input.images.empty() && !embedding_images_supported_) {
+        throw ApiException({.status  = 400,
+                            .type    = "invalid_request_error",
+                            .message = "Vision is disabled for embeddings on this server",
+                            .param   = "input",
+                            .code    = "vision_disabled"});
+    }
+    PreparedEmbeddingRequest prepared;
+    prepared.lifetime                = acquire_request_lifetime();
+    const Clock::time_point deadline = prepared.lifetime->deadline;
+    HostInputLease host_input;
+    if (!input.images.empty()) { host_input = acquire_media_input(deadline, is_cancelled); }
+    std::size_t remaining_bytes = options_.max_request_bytes;
+    EmbeddingInput owned        = product::openai_embeddings::to_embedding_input(
+        std::move(input), [&](const product::openai_request::ImageSource& image) {
+            return acquire_image(image, deadline, is_cancelled, remaining_bytes);
+        });
+    check_submission_control(deadline, is_cancelled);
+    ninfer::PreparedEmbedding embedding = engine_->prepare_embedding(std::move(owned));
+    check_submission_control(deadline, is_cancelled);
+    prepared.summary = embedding.summary();
+    prepared.prepare_seconds =
+        std::chrono::duration<double>(Clock::now() - prepared.lifetime->started).count();
+    prepared.embedding = engine_->submit_embedding(
+        std::move(embedding),
+        ninfer::EmbeddingOptions{.adapter = std::move(adapter), .dimensions = dimensions}, deadline,
+        std::move(host_input));
+    return prepared;
+}
+
+ninfer::EmbeddingResult GenerationService::embed(PreparedEmbeddingRequest& prepared,
+                                                 std::function<bool()> is_cancelled) {
+    ninfer::CancellationView cancellation;
+    if (is_cancelled) { cancellation = ninfer::CancellationView(std::move(is_cancelled)); }
+    return prepared.embedding.wait(cancellation);
 }
 
 void GenerationService::warmup() {
@@ -685,19 +738,47 @@ void GenerationService::warmup() {
     // of inside the first request. The kernels do not depend on the adapter, so one suffices.
     const ninfer::LoadSummary summary = load_summary();
     const auto& adapters              = summary.lora_adapters;
-    const auto decision = std::find_if(adapters.begin(), adapters.end(), [](const auto& adapter) {
-        return adapter.kind == ninfer::LoraAdapterKind::Decision;
-    });
+    const auto first                  = [&](ninfer::LoraAdapterKind kind) {
+        return std::find_if(adapters.begin(), adapters.end(),
+                                             [&](const auto& adapter) { return adapter.kind == kind; });
+    };
+    const auto words = [](std::size_t count) {
+        std::string text;
+        text.reserve(2 * count);
+        for (std::size_t word = 0; word < count; ++word) { text += " a"; }
+        return text;
+    };
+    // Embeddings run the same width classes, then the embedding head.
+    const auto embedding = first(ninfer::LoraAdapterKind::Embedding);
+    if (embedding != adapters.end()) {
+        try {
+            for (const std::size_t count : {56U, 184U, 504U}) {
+                if (count + 8 > embedding->max_item_tokens) { break; }
+                ninfer::EmbeddingInput input;
+                input.instruction = embedding->default_instruction;
+                input.items.push_back({.parts = {{.text = words(count)}}});
+                std::optional<ninfer::PreparedEmbedding> prepared;
+                try {
+                    prepared.emplace(engine_->prepare_embedding(std::move(input)));
+                } catch (const ninfer::DecisionInputError&) { break; }
+                (void)engine_->embed(std::move(*prepared),
+                                     ninfer::EmbeddingOptions{.adapter = embedding->name});
+            }
+        } catch (const std::exception& exception) {
+            write_console_log(ConsoleLogLevel::Warning,
+                              std::string("embedding warmup failed (continuing): ") +
+                                  exception.what());
+        }
+    }
+    const auto decision = first(ninfer::LoraAdapterKind::Decision);
     if (decision == adapters.end()) { return; }
     try {
-        for (const std::size_t words : {56U, 184U, 504U}) {
+        for (const std::size_t count : {56U, 184U, 504U}) {
             ninfer::DecisionInput input;
             input.state.push_back(
                 {.kind = ninfer::DecisionItemKind::User, .parts = {{.text = "warmup"}}});
             ninfer::DecisionQuestion question;
-            std::string& instructions = question.instructions.emplace_back().text;
-            instructions.reserve(2 * words);
-            for (std::size_t word = 0; word < words; ++word) { instructions += " a"; }
+            question.instructions.push_back({.text = words(count)});
             question.options = {"yes", "no"};
             input.questions.push_back(std::move(question));
             (void)engine_->decide(engine_->prepare_decision(std::move(input)),

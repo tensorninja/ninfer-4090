@@ -90,18 +90,29 @@ std::string sse_done();
 // max_model_len to read. `modalities` mirrors the llama.cpp /props shape so
 // clients can tell a vision-enabled server from a text-only one behind the
 // same model id; a server without the field is read as text-only.
+enum class ModelEndpoint : std::uint8_t { Generation, Decisions, Embeddings };
+
 struct OpenAIModel {
     std::string id;
     std::uint32_t context_window   = 0;
     bool vision                    = false;
-    bool decisions                 = false;
+    ModelEndpoint endpoint         = ModelEndpoint::Generation;
     std::uint32_t max_state_tokens = 0;
+    // Embedding models: the adapter's widths, item limit, default instruction and model card.
+    std::uint32_t embedding_dimensions = 0;
+    std::vector<std::uint32_t> matryoshka_dimensions;
+    std::uint32_t max_item_tokens = 0;
+    std::string default_instruction;
+    std::string description;
+    std::string release_date;
 };
 
 // A decision adapter's model object. The lane context bounds both the target's declared
 // state-plus-branch row (`context_window`) and its state (`max_state_tokens`).
 OpenAIModel decision_model(std::string id, const DecisionLimits& limits, std::uint32_t max_context,
                            bool vision);
+// An embedding adapter's model object, served by its pool name at the server's context.
+OpenAIModel embedding_model(const LoraAdapterInfo& adapter, std::uint32_t max_context, bool vision);
 
 std::string make_models_list(std::span<const OpenAIModel> models, std::int64_t created);
 std::string make_model_object(const OpenAIModel& model, std::int64_t created);

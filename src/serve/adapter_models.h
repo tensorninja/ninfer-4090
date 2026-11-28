@@ -8,9 +8,11 @@
 
 namespace ninfer::serve {
 
-class DecisionModels {
+// The pool's adapters of one kind, each served as the model named by its pool name: decision
+// adapters on /v1/decisions and /typesafe, embedding adapters on /v1/embeddings.
+class AdapterModels {
 public:
-    explicit DecisionModels(std::span<const LoraAdapterInfo> adapters);
+    AdapterModels(std::span<const LoraAdapterInfo> adapters, LoraAdapterKind kind);
 
     [[nodiscard]] const LoraAdapterInfo* find(std::string_view name) const;
 
@@ -20,4 +22,4 @@ private:
     std::vector<LoraAdapterInfo> adapters_;
 };
 
-}
+} // namespace ninfer::serve

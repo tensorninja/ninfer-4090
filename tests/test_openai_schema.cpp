@@ -981,6 +981,46 @@ int test_package_models() {
     return failures;
 }
 
+// An embedding adapter is advertised by its pool name with its widths, item limit, default
+// instruction and model card, and only the embeddings endpoint.
+int test_embedding_model() {
+    int failures = 0;
+    ninfer::LoraAdapterInfo adapter;
+    adapter.name                = "embedder";
+    adapter.kind                = ninfer::LoraAdapterKind::Embedding;
+    adapter.embedding_dim       = 1024;
+    adapter.matryoshka_dims     = {64, 256, 1024};
+    adapter.max_item_tokens     = 8192;
+    adapter.default_instruction = "Represent this text for retrieval.";
+    adapter.description         = "Retrieval embeddings.";
+    adapter.release_date        = "2026-11-28";
+    const OpenAIModel model     = embedding_model(adapter, 32768, true);
+    const Json card             = Json::parse(make_model_object(model, 1));
+    failures +=
+        check(card.at("id") == "embedder" && card.at("object") == "model" &&
+                  card.at("supported_endpoints") == Json::array({"/v1/embeddings"}) &&
+                  card.at("context_window") == 32768 && card.at("modalities").at("vision") == true,
+              "embedding cards advertise the pool name and only /v1/embeddings");
+    failures += check(card.at("embedding_dimensions") == 1024 &&
+                          card.at("matryoshka_dimensions") == Json::array({64, 256, 1024}) &&
+                          card.at("max_item_tokens") == 8192 &&
+                          card.at("default_instruction") == adapter.default_instruction &&
+                          card.at("description") == adapter.description &&
+                          card.at("release_date") == adapter.release_date &&
+                          !card.contains("max_state_tokens"),
+                      "embedding cards carry the adapter's widths, limits and model card");
+    adapter.description.clear();
+    adapter.release_date.clear();
+    const Json bare = Json::parse(make_model_object(embedding_model(adapter, 32768, false), 1));
+    failures += check(!bare.contains("description") && !bare.contains("release_date") &&
+                          bare.at("modalities").at("vision") == false,
+                      "embedding cards omit an absent model card and follow startup Vision");
+    const std::array<OpenAIModel, 2> models{{{"base", 32768, true}, model}};
+    const Json list = Json::parse(make_models_list(models, 1));
+    failures += check(list.at("data").at(1) == card, "embedding discovery agrees with detail");
+    return failures;
+}
+
 int test_registered_models() {
     int failures = 0;
 #if NINFER_BUILD_QWEN3_8_27B
@@ -1043,6 +1083,7 @@ int main() {
     failures += test_tool_response_serialization();
     failures += test_chunk_serialization();
     failures += test_tool_chunk_serialization();
+    failures += test_embedding_model();
     failures += test_registered_models();
     failures += test_error_body();
     failures += test_finish_reason_wire();

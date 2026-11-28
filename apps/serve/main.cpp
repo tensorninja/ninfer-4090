@@ -97,14 +97,23 @@ int main(int argc, char** argv) {
             ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Info, adapters.str());
             bool decision_adapters = false;
             for (const ninfer::LoraAdapterInfo& adapter : load.lora_adapters) {
-                const bool decision = adapter.kind == ninfer::LoraAdapterKind::Decision;
-                decision_adapters   = decision_adapters || decision;
-                ninfer::serve::write_console_log(
-                    ninfer::serve::ConsoleLogLevel::Info,
-                    decision ? "LoRA adapter: " + adapter.name +
-                                   " (decision model: " + adapter.name + ')'
-                             : "LoRA adapter: " + adapter.name + " (model id: " +
-                                   server.public_model_id() + '-' + adapter.name + ')');
+                decision_adapters =
+                    decision_adapters || adapter.kind == ninfer::LoraAdapterKind::Decision;
+                std::string route;
+                switch (adapter.kind) {
+                case ninfer::LoraAdapterKind::Generative:
+                    route = "model id: " + server.public_model_id() + '-' + adapter.name;
+                    break;
+                case ninfer::LoraAdapterKind::Decision:
+                    route = "decision model: " + adapter.name;
+                    break;
+                case ninfer::LoraAdapterKind::Embedding:
+                    route = "embedding model: " + adapter.name;
+                    break;
+                }
+                ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Info,
+                                                 "LoRA adapter: " + adapter.name + " (" + route +
+                                                     ')');
             }
             if (decision_adapters) {
                 const std::string binding = server.systemone_alias_binding();

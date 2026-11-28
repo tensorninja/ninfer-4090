@@ -4,6 +4,7 @@
 #include "serve/generation_service.h"
 #include "serve/gpu_telemetry.h"
 #include "serve/openai_decisions_service.h"
+#include "serve/openai_embeddings_service.h"
 #include "serve/openai_schema.h"
 #include "serve/response_store.h"
 #include "serve/request_log.h"
@@ -74,6 +75,7 @@ private:
     void handle_systemone(const httplib::Request& req, httplib::Response& res);
     void handle_systemone_models(const httplib::Request& req, httplib::Response& res) const;
     void handle_decisions(const httplib::Request& req, httplib::Response& res);
+    void handle_embeddings(const httplib::Request& req, httplib::Response& res);
 
     // The process-wide console logger serializes lines from request and reporter threads.
     void log_line(const std::string& line);
@@ -85,6 +87,11 @@ private:
                            std::uint32_t output_tokens);
     void log_decision_error(const DecisionLogContext& context, int status,
                             const std::string& message);
+    void log_embedding_start(const EmbeddingLogContext& context);
+    void log_embedding_done(const EmbeddingLogContext& context,
+                            const ninfer::EmbeddingResult& result);
+    void log_embedding_error(const EmbeddingLogContext& context, int status,
+                             const std::string& message);
     void log_throughput(const ThroughputReport& report);
     void run_stats_reporter();
     void stop_stats_reporter();
@@ -104,10 +111,12 @@ private:
     std::vector<std::string> adapter_model_ids_;
     std::vector<std::string> adapter_names_;
     std::vector<OpenAIModel> openai_models_;
-    std::optional<DecisionModels> decision_models_;
+    std::optional<AdapterModels> decision_models_;
+    std::optional<AdapterModels> embedding_models_;
     // Present once a service is attached.
     std::optional<SystemOneService> systemone_;
     std::optional<OpenAIDecisionsService> decisions_;
+    std::optional<OpenAIEmbeddingsService> embeddings_;
     ResponseStore response_store_;
     ServeMetrics metrics_;
     EventStream events_;

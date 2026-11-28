@@ -44,8 +44,7 @@ std::vector<TokenId> layout_state(const decision::TextEncoder& encode, const Fra
     }
     append_ids(tokens, framing.user_open);
     if (tokens.size() > kMaxStateTokens) {
-        throw DecisionInputError("instruction too long: " + std::to_string(tokens.size()) +
-                                 " state tokens (limit " + std::to_string(kMaxStateTokens) + ")");
+        throw EmbeddingInstructionTooLong(tokens.size(), kMaxStateTokens);
     }
     return tokens;
 }

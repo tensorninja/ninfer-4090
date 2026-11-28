@@ -1,5 +1,6 @@
 #include "runtime/lora/bank.h"
 #include "runtime/decision/plan.h"
+#include "runtime/embedding/embedding.h"
 
 #include <nlohmann/json.hpp>
 
@@ -959,7 +960,8 @@ std::vector<LoraAdapterInfo> adapter_infos(const Bank& bank) {
             info.embedding_dim       = static_cast<std::uint32_t>(entry.embedding.dim);
             info.matryoshka_dims     = entry.embedding.matryoshka_dims;
             info.default_instruction = entry.embedding.default_instruction;
-            info.max_item_tokens     = entry.embedding.max_item_tokens;
+            info.max_item_tokens =
+                std::min(entry.embedding.max_item_tokens, runtime::embedding::kMaxItemTokens);
             info.description         = entry.embedding.description;
             info.release_date        = entry.embedding.release_date;
         }
