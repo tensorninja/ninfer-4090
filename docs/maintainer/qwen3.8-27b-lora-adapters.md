@@ -1147,6 +1147,17 @@ The handoff consumed here is a standard PEFT adapter directory containing `adapt
 validation, rejection of unsupported modules, query/gate de-interleave, scale folding, and BF16
 `.lora.ninfer` materialization. NInfer neither trains nor merges the adapter.
 
+An adapter trained against the BF16 checkpoint or another quantization of it corrects weights
+the engine does not serve. `tools/convert/qwen3_8_27b/export_training_base.py` therefore writes
+the artifact's text backbone (token embedding, 64 decoder layers, final norm) as a quantized
+checkpoint under Hugging Face names. It holds the integer codes and FP16 group scales of every
+linear, the directly stored tensors in their stored dtype, the checkpoint's `config.json`, the
+artifact's frontend resources, and a `groupwise_int.json` manifest that records the source
+artifact's SHA-256. The module docstring specifies the code planes and the decode
+`bf16(fp32(code) * fp32(scale))`. A trainer that follows it computes on the weights
+`tools/reference/qwen3_8_27b` decodes, bit for bit
+(`tests/targets/qwen3_8_27b/test_export_training_base.py`).
+
 ## 12. Delivery evidence
 
 | Layer | Gate | Status |
@@ -1299,11 +1310,16 @@ rather than 40% of replies byte-identical to base.
 
 #### Consequences
 
-- **The mismatch remedies are dropped.** Both routes costed here — retraining on a
-  `groupwise-int`-derived checkpoint (measured at a 12% residual reduction, already rejected) and
-  holding the artifact's codes and FP16 scales in the training loop (~20 GB peak, 2–4x slower per
-  step, dominated by the inverse conversion recipe) — existed only to remedy a non-transfer that
-  does not exist. Neither is scheduled.
+- **The mismatch remedies were dropped for generative adapters.** Two routes were costed here:
+  retraining on a `groupwise-int`-derived checkpoint (measured at a 12% residual reduction,
+  already rejected) and holding the artifact's codes and FP16 scales in the training loop. Both
+  existed only to remedy a non-transfer that does not exist for generation. Embedding adapters are
+  different: their head reads one raw hidden state. Over 16 texts of 25–775 tokens, the NF4
+  base's final-norm state at the pooling token reached a minimum cosine of 0.57–0.71 (mean
+  0.74–0.83) to the reference evaluator's on the artifact. A PCA head fitted on NF4 states
+  produced vectors with a cosine near 0 to the engine's. The training-base export (§11) is the
+  second route, taken for that case: on it the same states reach a minimum of 0.9965, the
+  trainer's own packing-noise floor.
 - **The norm table stands.** The served base really is about 1.8x more accurate than the base the
   adapter was fitted against, and the two errors really are orthogonal. That difference is simply
   not large enough to matter behaviourally, which is now a measured result rather than an estimate.
