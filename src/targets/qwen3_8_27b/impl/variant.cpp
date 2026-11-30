@@ -96,6 +96,31 @@ ops::LinearPolicy text_linear_add_policy(const Weight& weight, qwen3_8::TextPhas
                                                                  : ops::LinearPolicy::A16Only;
 }
 
+// The post-mixer's two projection formats and the profiles a phase sizes them for.
+struct PostMixerRoutes {
+    QType gate_up_qtype;
+    QType down_qtype;
+    ops::LinearPolicy gate_up_policy;
+    ops::LinearPolicy down_policy;
+};
+
+PostMixerRoutes post_mixer_routes(WeightsProfile weights_profile, qwen3_8::TextPhase phase) {
+    switch (weights_profile) {
+    case WeightsProfile::GroupwiseInt:
+    case WeightsProfile::GroupwiseIntW8Endpoints:
+        return {.gate_up_qtype  = QType::Q4G64_F16S,
+                .down_qtype     = QType::Q5G64_F16S,
+                .gate_up_policy = capacity_policy(phase),
+                .down_policy    = capacity_policy(phase)};
+    case WeightsProfile::Nvfp4:
+        return {.gate_up_qtype  = QType::NVFP4,
+                .down_qtype     = QType::NVFP4,
+                .gate_up_policy = kNvfp4TextPolicy,
+                .down_policy    = kNvfp4TextPolicy};
+    }
+    throw std::invalid_argument("qwen3_8_27b: invalid weights profile");
+}
+
 constexpr std::size_t kMinimumLeafWorkspaceBytes = 1;
 
 std::size_t gdn_record_workspace_bytes(const Tensor& hidden,
@@ -365,39 +390,29 @@ void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, 
 }
 
 void Variant::post_mixer_lora(const Tensor& hidden, const PostMixerWeights& weights,
-                              Tensor& residual, const runtime::lora::Application& lora,
+                              Tensor& residual, const ops::LoraGroup& gate_up,
+                              const ops::LoraGroup& down, const Tensor& adapter_index,
                               qwen3_8::TextPhase phase, WorkspaceArena& workspace,
                               cudaStream_t stream) {
-    if (!lora.active()) {
-        post_mixer(hidden, weights, residual, phase, workspace, stream);
-        return;
-    }
     auto scope        = workspace.scope();
     Tensor activation = workspace.alloc(DType::BF16, {TextConfig::intermediate, hidden.ne[1]});
-    ops::linear_swiglu(hidden, weights.gate_up, activation,
-                       text_swiglu_policy(weights.gate_up, phase), workspace, stream);
+    const ops::LinearPolicy swiglu_policy = text_swiglu_policy(weights.gate_up, phase);
+    if (gate_up.site_count != 0) {
+        ops::linear_swiglu(hidden, weights.gate_up,
+                           ops::LinearSwiGluLora{.group = gate_up, .adapter_index = adapter_index},
+                           activation, swiglu_policy, workspace, stream);
+    } else {
+        ops::linear_swiglu(hidden, weights.gate_up, activation, swiglu_policy, workspace, stream);
+    }
 
-    // The delta must be accumulated into the residual, so it is applied to the down projection's
-    // output rather than folded into the fused linear_add. The fused op writes `down(activation)
-    // + residual` first, then the correction adds `B * (A * activation)` to the same tensor.
+    // The fused op writes `down(activation) + residual` first, then the down correction adds
+    // `B * (A * activation)` to the same tensor.
     ops::linear_add(activation, weights.down, residual, text_linear_add_policy(weights.down, phase),
                     workspace, stream);
-
-    ops::LoraGroup group;
-    group.rank          = lora.rank;
-    group.stored_rank   = lora.stored_rank;
-    group.adapter_count = lora.slot_count;
-    group.site_count    = 1;
-    group.sites[0]      = ops::LoraSite{
-        .a                = lora.site->a.data,
-        .b                = lora.site->b.data,
-        .n                = residual.ne[0],
-        .k                = TextConfig::intermediate,
-        .a_adapter_stride = lora.site->a_adapter_stride,
-        .b_adapter_stride = lora.site->b_adapter_stride,
-    };
-    std::array<Tensor*, 1> destinations{&residual};
-    ops::lora_delta_add(activation, group, *lora.adapter_index, destinations, workspace, stream);
+    if (down.site_count != 0) {
+        std::array<Tensor*, 1> destinations{&residual};
+        ops::lora_delta_add(activation, down, adapter_index, destinations, workspace, stream);
+    }
 }
 
 std::size_t Variant::post_mixer_lora_workspace_capacity_bytes(WeightsProfile weights_profile,
@@ -406,14 +421,27 @@ std::size_t Variant::post_mixer_lora_workspace_capacity_bytes(WeightsProfile wei
                                                               std::int32_t first,
                                                               std::int32_t last) {
     validate_token_interval(first, last);
+    const PostMixerRoutes routes = post_mixer_routes(weights_profile, phase);
     WorkspaceLayoutBuilder layout;
-    // The activation stays live across the correction, so its bytes are additive rather than
-    // shared with the projection scratch.
     (void)layout.alloc(DType::BF16, {TextConfig::intermediate, last});
     {
+        // NVFP4 registers no gate/up site, so its uncorrected SwiGLU is the only one run. The
+        // Q4 LoRA form's capacity covers its uncorrected form, which a down-only call takes.
         auto scope = layout.scope();
-        (void)layout.alloc_bytes(
-            post_mixer_workspace_capacity_bytes(weights_profile, phase, first, last));
+        (void)layout.alloc_bytes(routes.gate_up_qtype == QType::Q4G64_F16S
+                                     ? ops::linear_swiglu_lora_workspace_capacity_bytes(
+                                           routes.gate_up_qtype, 2 * TextConfig::intermediate,
+                                           TextConfig::hidden, routes.gate_up_policy, rank, first,
+                                           last)
+                                     : ops::linear_swiglu_workspace_capacity_bytes(
+                                           routes.gate_up_qtype, 2 * TextConfig::intermediate,
+                                           TextConfig::hidden, routes.gate_up_policy, first, last));
+    }
+    {
+        auto scope = layout.scope();
+        (void)layout.alloc_bytes(ops::linear_add_workspace_capacity_bytes(
+            routes.down_qtype, TextConfig::hidden, TextConfig::intermediate, routes.down_policy,
+            first, last));
     }
     {
         auto scope = layout.scope();
@@ -603,39 +631,20 @@ std::size_t Variant::post_mixer_workspace_capacity_bytes(WeightsProfile weights_
                                                          qwen3_8::TextPhase phase, std::int32_t first,
                                                          std::int32_t last) {
     validate_token_interval(first, last);
-    QType gate_up_qtype;
-    QType down_qtype;
-    ops::LinearPolicy gate_up_policy;
-    ops::LinearPolicy down_policy;
-    switch (weights_profile) {
-    case WeightsProfile::GroupwiseInt:
-    case WeightsProfile::GroupwiseIntW8Endpoints:
-        gate_up_qtype  = QType::Q4G64_F16S;
-        down_qtype     = QType::Q5G64_F16S;
-        gate_up_policy = capacity_policy(phase);
-        down_policy    = capacity_policy(phase);
-        break;
-    case WeightsProfile::Nvfp4:
-        gate_up_qtype  = QType::NVFP4;
-        down_qtype     = QType::NVFP4;
-        gate_up_policy = kNvfp4TextPolicy;
-        down_policy    = kNvfp4TextPolicy;
-        break;
-    default:
-        throw std::invalid_argument("qwen3_8_27b: invalid weights profile");
-    }
+    const PostMixerRoutes routes = post_mixer_routes(weights_profile, phase);
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::BF16, {TextConfig::intermediate, last});
     {
         auto scope = layout.scope();
         (void)layout.alloc_bytes(ops::linear_swiglu_workspace_capacity_bytes(
-            gate_up_qtype, 2 * TextConfig::intermediate, TextConfig::hidden, gate_up_policy, first,
-            last));
+            routes.gate_up_qtype, 2 * TextConfig::intermediate, TextConfig::hidden,
+            routes.gate_up_policy, first, last));
     }
     {
         auto scope = layout.scope();
         (void)layout.alloc_bytes(ops::linear_add_workspace_capacity_bytes(
-            down_qtype, TextConfig::hidden, TextConfig::intermediate, down_policy, first, last));
+            routes.down_qtype, TextConfig::hidden, TextConfig::intermediate, routes.down_policy,
+            first, last));
     }
     return layout.peak_bytes(1);
 }

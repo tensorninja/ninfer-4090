@@ -557,6 +557,29 @@ std::string pool_name(const std::filesystem::path& path) {
     return name;
 }
 
+// Rejects a BF16 payload holding an Inf or NaN (all exponent bits set). The fused kernels mask a
+// row's correction by zeroing its shrink operand, and 0 * Inf is NaN, so one non-finite value in a
+// resident slot would leak into base-only rows of a mixed-adapter batch. Staging already streams
+// every byte; scanning each payload just before its copy lets the copy read it from cache.
+void require_finite_bf16(std::span<const std::byte> payload, std::string_view adapter,
+                         std::string_view object) {
+    const std::size_t count      = payload.size() / 2U;
+    constexpr std::size_t kChunk = 4096;
+    for (std::size_t begin = 0; begin < count; begin += kChunk) {
+        const std::size_t end    = std::min(count, begin + kChunk);
+        std::uint16_t non_finite = 0;
+        for (std::size_t index = begin; index < end; ++index) {
+            std::uint16_t bits;
+            std::memcpy(&bits, payload.data() + index * 2U, sizeof(bits));
+            non_finite |= static_cast<std::uint16_t>((bits & 0x7F80U) == 0x7F80U);
+        }
+        if (non_finite != 0) {
+            throw std::runtime_error("LoRA adapter '" + std::string(adapter) + "' object '" +
+                                     std::string(object) + "' holds a non-finite value");
+        }
+    }
+}
+
 // Copies one A plane into the pinned slab, zero-padding the rank. `stored_rank` rows carry the
 // artifact's values and the remainder is zero, which contributes nothing to the product and so
 // reproduces the adapter's trained delta exactly at the bank rank. A is row-major
@@ -882,6 +905,8 @@ void Bank::assemble(const PoolEntry& entry, const artifact::Reader& reader) {
         if (!plan.present || !entry.inventory.groups[site.group]) { continue; }
         const artifact::PayloadSpan a = reader.payload(site.a);
         const artifact::PayloadSpan b = reader.payload(site.b);
+        require_finite_bf16(a.data, entry.name, site.a);
+        require_finite_bf16(b.data, entry.name, site.b);
         const auto planes             = static_cast<std::size_t>(expert_planes(site));
         const auto stored_rank        = static_cast<std::size_t>(entry.rank);
         const auto bank_rank          = static_cast<std::size_t>(profile_.rank);
@@ -902,6 +927,7 @@ void Bank::assemble(const PoolEntry& entry, const artifact::Reader& reader) {
         const DecisionHeadPlan& head = *profile_.decision_head;
         const auto copy_head         = [&](std::string_view name, std::uint64_t offset) {
             const artifact::PayloadSpan payload = reader.payload(name);
+            require_finite_bf16(payload.data, entry.name, name);
             std::memcpy(slab + offset, payload.data.data(), payload.data.size());
         };
         copy_head(kHeadQueryWeight, head.query_weight);
@@ -915,6 +941,7 @@ void Bank::assemble(const PoolEntry& entry, const artifact::Reader& reader) {
         for (const auto& [name, offset] :
              {std::pair{kEmbeddingWeight, head.weight}, std::pair{kEmbeddingBias, head.bias}}) {
             const artifact::PayloadSpan payload = reader.payload(name);
+            require_finite_bf16(payload.data, entry.name, name);
             std::memcpy(slab + offset, payload.data.data(), payload.data.size());
         }
     }

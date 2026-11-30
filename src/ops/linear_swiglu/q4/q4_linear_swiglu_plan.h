@@ -3,6 +3,7 @@
 #include "ninfer/ops/linear.h"
 
 #include "core/arena.h"
+#include "ops/common/swiglu_lora.h"
 
 #include <cuda_runtime.h>
 
@@ -43,10 +44,12 @@ std::size_t q4_linear_swiglu_capacity_workspace_bytes(std::int32_t gate_up_rows,
                                                       std::int32_t min_cols,
                                                       std::int32_t max_cols);
 
+// `lora` is null for the uncorrected Op; otherwise every route adds it before silu(gate) * up. The
+// route catalog and its workspace do not depend on it.
 void q4_linear_swiglu_execute_plan(const Q4LinearSwiGluPlan& plan, const Tensor& x, const Weight& w,
-                                   Tensor& out, LinearPolicy policy, WorkspaceArena& ws,
-                                   cudaStream_t stream);
+                                   Tensor& out, LinearPolicy policy, const SwiGluLora* lora,
+                                   WorkspaceArena& ws, cudaStream_t stream);
 void q4_linear_swiglu_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-                               WorkspaceArena& ws, cudaStream_t stream);
+                               const SwiGluLora* lora, WorkspaceArena& ws, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

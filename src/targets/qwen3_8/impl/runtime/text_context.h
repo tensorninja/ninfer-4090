@@ -104,9 +104,9 @@ struct LoraDestination {
 
 struct MlpW {
     const MlpWeights* payload = nullptr;
-    // Registered down-projection site. The delta acts on the SwiGLU activation, which the
-    // package post-mixer leaf owns, so this view is consumed inside that leaf.
-    const runtime::lora::SiteWeights* lora_down = nullptr;
+    // Registered gate, up and down sites. Their deltas act inside the fused gate/up SwiGLU and on
+    // its activation, both private to the package post-mixer leaf, so the leaf consumes them.
+    const qwen3_8::LoraMlpWeights* lora = nullptr;
 };
 
 struct FullLayerW {

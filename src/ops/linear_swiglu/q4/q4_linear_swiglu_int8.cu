@@ -19,7 +19,7 @@ using Int8FoldedCfg =
 
 void q4_linear_swiglu_int8_folded_launch(const Tensor& x, const Weight& weight, Tensor& out,
                                          const Q4LinearSwiGluInt8Workspace& scratch,
-                                         cudaStream_t stream) {
+                                         const SwiGluLora* lora, cudaStream_t stream) {
     const std::int32_t k        = x.ne[0];
     const std::int32_t padded_k = int8_act_padded_k(k);
 
@@ -48,7 +48,13 @@ void q4_linear_swiglu_int8_folded_launch(const Tensor& x, const Weight& weight, 
             out.ne[0],
             0,
         };
-        launch_int8_rowsplit_gemm<Int8FoldedCfg, Int8GemmEpilogue::SwiGlu>(args, stream);
+        if (lora != nullptr) {
+            args.lora              = *lora;
+            args.lora.token_offset = lora->token_offset + offset;
+            launch_int8_rowsplit_gemm<Int8FoldedCfg, Int8GemmEpilogue::SwiGluLora>(args, stream);
+        } else {
+            launch_int8_rowsplit_gemm<Int8FoldedCfg, Int8GemmEpilogue::SwiGlu>(args, stream);
+        }
     }
 }
 

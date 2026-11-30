@@ -7,6 +7,7 @@
 
 #include "ops/common/math.cuh"
 #include "ops/common/rowsplit_mma.cuh"
+#include "ops/common/swiglu_lora.cuh"
 #include "ops/linear/q4/q4_rowsplit_storage.cuh"
 
 #include <cuda_bf16.h>
@@ -15,12 +16,14 @@
 
 namespace ninfer::ops::detail {
 
-template <class Cfg, bool FullTiles>
+// With Lora, `lora`'s correction seeds the gate and up accumulators before the K loop.
+template <class Cfg, bool FullTiles, bool Lora>
 __global__
 __launch_bounds__(Cfg::THREADS, Cfg::MIN_BLOCKS) void q4_linear_swiglu_mma_split_half_pair_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, __nv_bfloat16* __restrict__ out,
-    std::int32_t intermediate, std::int32_t k, std::int32_t t, std::int32_t padded_k) {
+    std::int32_t intermediate, std::int32_t k, std::int32_t t, std::int32_t padded_k,
+    const SwiGluLora lora) {
     constexpr int BM   = Cfg::BM;
     constexpr int BN   = Cfg::BN;
     constexpr int BK   = Cfg::BK;
@@ -160,6 +163,22 @@ __launch_bounds__(Cfg::THREADS, Cfg::MIN_BLOCKS) void q4_linear_swiglu_mma_split
     for (int s = 0; s < S; ++s) {
         if (s < NKT) { stage_load(s, s); }
         ninfer::ops::cp_commit();
+    }
+
+    if constexpr (Lora) {
+        // Seeds gate and up with the correction while the first stages land; the K loop then
+        // accumulates the projection on top.
+        swiglu_lora_mma_rows_m<MT / 2, NT>(
+            lora, 3u, m0, intermediate, t0 + wn * WN, t,
+            [&](int s, int mi, int ni) -> float(&)[4] { return acc[s * (MT / 2) + mi][ni]; });
+#pragma unroll
+        for (int mi = 0; mi < MT; ++mi) {
+#pragma unroll
+            for (int ni = 0; ni < NT; ++ni) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) { acc[mi][ni][c] = swiglu_lora_seed(acc[mi][ni][c]); }
+            }
+        }
     }
 
     for (int it = 0; it < NKT; ++it) {

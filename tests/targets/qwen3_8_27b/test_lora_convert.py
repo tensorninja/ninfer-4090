@@ -53,9 +53,7 @@ def test_registered_site_table_is_closed_and_consistent() -> None:
     assert (gate.hf_row_begin, gate.hf_row_end) == (256, 512)
     assert query.out_features + gate.out_features == query.hf_out_features
 
-    assert set(inventory.UNSERVED_MODULES) == {
-        "mlp.gate_proj", "mlp.up_proj", "linear_attn.in_proj_a", "linear_attn.in_proj_b",
-    }
+    assert set(inventory.UNSERVED_MODULES) == {"linear_attn.in_proj_a", "linear_attn.in_proj_b"}
     assert set(inventory.UNSERVED_MODULES).isdisjoint(inventory.SITES_BY_MODULE)
     assert set(inventory.UNSERVED_MODULES) | set(inventory.SITES_BY_MODULE) == set(
         inventory.TEXT_LAYER_MODULES
@@ -71,11 +69,21 @@ def test_registered_site_table_is_closed_and_consistent() -> None:
     assert (z.hf_module, z.in_features, z.out_features) == ("linear_attn.in_proj_z", 5120, 6144)
     assert qkv.layers() == z.layers() == inventory.GDN_LAYERS
 
+    # The MLP gate and up sites correct the two halves of the fused gate/up parent in every layer,
+    # and follow every earlier site so the slab offsets of those stay where they were.
+    gate = inventory.SITE_BY_KEY["mlp/gate"]
+    up = inventory.SITE_BY_KEY["mlp/up"]
+    assert (gate.hf_module, gate.in_features, gate.out_features) == ("mlp.gate_proj", 5120, 17408)
+    assert (up.hf_module, up.in_features, up.out_features) == ("mlp.up_proj", 5120, 17408)
+    assert gate.a_object != up.a_object
+    assert gate.layers() == up.layers() == tuple(range(inventory.LAYERS))
+    assert inventory.SITE_KEYS[-2:] == ("mlp/gate", "mlp/up")
+
 
 def test_full_inventory_geometry() -> None:
     specs = inventory.build_tensor_specs(16, inventory.ALL_SITE_KEYS)
-    assert len(specs) == 368 + 4 * 48
-    assert inventory.parameter_count(16, inventory.ALL_SITE_KEYS) == 62_652_416
+    assert len(specs) == 368 + 4 * 48 + 4 * 64
+    assert inventory.parameter_count(16, inventory.ALL_SITE_KEYS) == 108_789_760
 
     names = [spec.name for spec in specs]
     assert len(names) == len(set(names))
@@ -162,7 +170,7 @@ def test_zero_adapter_produces_an_exactly_zero_delta(tmp_path: Path) -> None:
 def test_canary_delta_is_exactly_one_scaled_entry_per_site(tmp_path: Path) -> None:
     artifact, manifest, _report = _convert(tmp_path, "canary")
     expected = manifest["expected_delta_entries"]
-    assert len(expected) == 16 * 5 + 48 * 3 + 64
+    assert len(expected) == 16 * 5 + 48 * 3 + 64 * 3
 
     by_site: dict[tuple[int, str], dict] = {
         (entry["layer"], entry["site"]): entry for entry in expected
@@ -291,8 +299,8 @@ def test_report_records_the_adapter_contract(tmp_path: Path) -> None:
     sidecar = json.loads(out.with_suffix(out.suffix + ".conversion.json").read_text())
     assert sidecar == report
     assert report["identity"] == {"model_id": "qwen3.8-27b", "weights_id": "lora-bf16"}
-    assert report["objects"]["formats"] == {"BF16": 560}
-    assert report["objects"]["layouts"] == {"contiguous-le-v1": 560}
+    assert report["objects"]["formats"] == {"BF16": 816}
+    assert report["objects"]["layouts"] == {"contiguous-le-v1": 816}
     assert report["objects"]["resources"] == 0
     assert sorted(report["adapter"]["sites"]) == sorted(inventory.SITE_KEYS)
 
@@ -663,9 +671,11 @@ def test_public_all_linear_config_parses_and_its_unserved_modules_are_named(
     with pytest.raises(convert_lora.LoraConversionError) as error:
         convert_lora.resolve_sites(entries, config)
     message = str(error.value)
-    for module in ("mlp.gate_proj", "mlp.up_proj", "linear_attn.in_proj_a"):
-        assert module in message
-    assert "not served yet" in message
+    assert "linear_attn.in_proj_a is not served yet" in message
+    # gate_proj and up_proj are served, so the refusal lists them among the served modules only.
+    for module in ("mlp.gate_proj", "mlp.up_proj"):
+        assert f"{module} is " not in message
+        assert f"'{module}'" in message.split("Served modules are", 1)[1]
 
 
 def _pair(layer: int, module: str, rows: int, columns: int, rank: int = RANK,
@@ -786,6 +796,42 @@ def test_partial_layer_coverage_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(convert_lora.LoraConversionError, match="covers 63 layers"):
         convert_lora.convert(source, tmp_path / "partial.lora.ninfer")
+
+
+@pytest.mark.parametrize(
+    ("side", "value", "message"),
+    [
+        ("lora_B", float("nan"), "lora_B holds a non-finite value"),
+        ("lora_A", float("inf"), "lora_A holds a non-finite value"),
+        # Finite in FP32, but the BF16 cast overflows it.
+        ("lora_B", 3.0e38, "lora_B holds a non-finite value"),
+    ],
+)
+def test_non_finite_factors_are_rejected(
+    tmp_path: Path, side: str, value: float, message: str
+) -> None:
+    """A non-finite factor would leak into base-only columns of a mixed-adapter batch."""
+
+    site_keys = frozenset({"mlp/gate", "mlp/up"})
+    source = tmp_path / "nonfinite"
+    synthetic.write_adapter(
+        out_dir=source, kind="canary", rank=RANK, alpha=ALPHA, variant="a",
+        seed=1, site_keys=site_keys, sigma=0.02, use_rslora=False,
+    )
+    from safetensors.torch import load_file, save_file
+
+    weights = source / "adapter_model.safetensors"
+    state = load_file(str(weights))
+    key = next(
+        key for key in state if ".layers.5.mlp.up_proj." in key and f".{side}." in key
+    )
+    poisoned = state[key].to(torch.float32).clone()
+    poisoned[0, 0] = value
+    state[key] = poisoned
+    save_file(state, str(weights))
+
+    with pytest.raises(convert_lora.LoraConversionError, match=f"site mlp/up: {message}"):
+        convert_lora.convert(source, tmp_path / "nonfinite.lora.ninfer")
 
 
 def test_unmatched_adapter_tensors_are_rejected() -> None:

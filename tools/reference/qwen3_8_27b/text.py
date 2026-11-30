@@ -107,6 +107,8 @@ def mlp(model, layer, x) -> torch.Tensor:
     h = rmsnorm(x, model.weight(layer_weights.post_attention_norm))
     gate_up = linear(h, model.block_weight(layer_weights.mlp.gate_up))
     gate, up = gate_up.split(CFG.intermediate, dim=-1)
+    if model.lora is not None:
+        gate, up = model.lora.apply_mlp_gate_up(layer, h, gate, up)
     activated = silu_mul(gate, up)
     out = linear(activated, model.weight(layer_weights.mlp.down))
     if model.lora is not None:

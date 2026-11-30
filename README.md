@@ -375,7 +375,8 @@ How the pool behaves:
   embedding calls run for one adapter at a time, so they evaluate only the sites it trained, at its
   own rank.
 - **Small cost.** A rank-16 slot is 80.5 MiB on the GPU for the seven attention, GDN-output and
-  down-projection sites, or 119.5 MiB when the pool also trains the GDN input projections. A
+  down-projection sites, 119.5 MiB when the pool also trains the GDN input projections, and
+  207.5 MiB when it also trains the MLP gate and up projections. A
   pointer head adds 5 MiB when the pool holds a decision adapter, and a 4,096-wide embedding head
   adds 40 MiB when it holds an embedding adapter. In measurements with seven-site adapters, which
   have no GDN input sites, a selected adapter cost about 7 to 8% of prefill and 4 to 7.5% of
@@ -390,9 +391,10 @@ How the pool behaves:
 Adapters come from any standard PEFT LoRA directory, trained with SFT or reinforcement learning.
 A rank-16 GRPO adapter that moved held-out puzzle reward from 0.6029 to 0.8624 served through the
 same path as an SFT adapter. `tools/convert/qwen3_8_27b/convert_lora.py` converts a PEFT directory
-to `.ninfer`. It accepts every linear module of the text decoder layers except the MLP
-`gate_proj` and `up_proj` and the GDN `in_proj_a` and `in_proj_b`. It rejects an adapter that
-trained one of those. `--decision-head` adds the pointer head of a decision adapter, and
+to `.ninfer`. It accepts every linear module of the text decoder layers except the GDN `in_proj_a`
+and `in_proj_b`, and rejects an adapter that trained either. The GDN input projections and the MLP
+`gate_proj` and `up_proj` need the groupwise-int artifact; the NVFP4 artifact refuses an adapter
+that trained them. `--decision-head` adds the pointer head of a decision adapter, and
 `--embedding-head` adds the embedding head of an embedding adapter. Supported modules,
 conversion, and the runtime design are in
 [Qwen3.8-27B LoRA adapters](docs/maintainer/qwen3.8-27b-lora-adapters.md).

@@ -200,8 +200,8 @@ std::size_t q4_linear_swiglu_capacity_workspace_bytes(std::int32_t gate_up_rows,
 }
 
 void q4_linear_swiglu_execute_plan(const Q4LinearSwiGluPlan& plan, const Tensor& x, const Weight& w,
-                                   Tensor& out, LinearPolicy policy, WorkspaceArena& ws,
-                                   cudaStream_t stream) {
+                                   Tensor& out, LinearPolicy policy, const SwiGluLora* lora,
+                                   WorkspaceArena& ws, cudaStream_t stream) {
     const Q4LinearSwiGluProblem problem{w.n, out.ne[0], x.ne[0], w.padded_shape[1], x.ne[1]};
     const Q4LinearSwiGluPlan resolved = q4_linear_swiglu_resolve_plan(problem, policy);
     if (resolved.schedule != plan.schedule || resolved.workspace_bytes != plan.workspace_bytes) {
@@ -210,23 +210,23 @@ void q4_linear_swiglu_execute_plan(const Q4LinearSwiGluPlan& plan, const Tensor&
 
     switch (plan.schedule) {
     case Q4LinearSwiGluScheduleId::GemvPair:
-        q4_linear_swiglu_gemv_pair_launch(x, w, out, stream);
+        q4_linear_swiglu_gemv_pair_launch(x, w, out, lora, stream);
         return;
     case Q4LinearSwiGluScheduleId::SmallTMma: {
         auto scratch_scope               = ws.scope();
         const SmallTMmaWorkspace scratch = allocate_small_t_workspace(ws, problem.output_rows,
                                                                       problem.k, problem.cols);
-        q4_linear_swiglu_small_t_mma_launch(x, w, out, scratch, stream);
+        q4_linear_swiglu_small_t_mma_launch(x, w, out, scratch, lora, stream);
         return;
     }
     case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128:
-        q4_linear_swiglu_mma_split_half_pair_r32_c128_launch(x, w, out, stream);
+        q4_linear_swiglu_mma_split_half_pair_r32_c128_launch(x, w, out, lora, stream);
         return;
     case Q4LinearSwiGluScheduleId::Int8FoldedT128R64: {
         auto scratch_scope = ws.scope();
         const Q4LinearSwiGluInt8Workspace scratch =
             allocate_int8_workspace(ws, problem.k, problem.cols);
-        q4_linear_swiglu_int8_folded_launch(x, w, out, scratch, stream);
+        q4_linear_swiglu_int8_folded_launch(x, w, out, scratch, lora, stream);
         return;
     }
     }
@@ -234,10 +234,10 @@ void q4_linear_swiglu_execute_plan(const Q4LinearSwiGluPlan& plan, const Tensor&
 }
 
 void q4_linear_swiglu_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-                               WorkspaceArena& ws, cudaStream_t stream) {
+                               const SwiGluLora* lora, WorkspaceArena& ws, cudaStream_t stream) {
     const Q4LinearSwiGluProblem problem{w.n, out.ne[0], x.ne[0], w.padded_shape[1], x.ne[1]};
     const Q4LinearSwiGluPlan plan = q4_linear_swiglu_resolve_plan(problem, policy);
-    q4_linear_swiglu_execute_plan(plan, x, w, out, policy, ws, stream);
+    q4_linear_swiglu_execute_plan(plan, x, w, out, policy, lora, ws, stream);
 }
 
 } // namespace ninfer::ops::detail

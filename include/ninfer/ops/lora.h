@@ -44,6 +44,14 @@ struct LoraSite {
  * `stored_rank`; rows of `a` and columns of `b` beyond it are not read. An
  * adapter trained at a lower rank stores zeros in that trailing remainder, so a
  * caller that knows every selected adapter's rank may evaluate only that much.
+ *
+ * Precondition: every factor value of every adapter a group addresses is
+ * finite. Adapter admission enforces it: the converter and bank staging both
+ * reject an adapter holding an Inf or NaN. Consumers rely on it. The fused
+ * linear_swiglu form evaluates one adapter's B against a whole warp tile and
+ * masks the columns routed elsewhere by zeroing their shrink operand, so an
+ * unselected column receives an exact zero only when that B is finite
+ * (0 * Inf is NaN).
  */
 struct LoraGroup {
     std::int32_t rank                             = 0;
@@ -76,10 +84,13 @@ struct LoraGroup {
  * in place; its incoming value is the uncorrected projection result and its
  * outgoing value is that result plus the selected adapter's delta. A column
  * whose adapter index is negative is left exactly unchanged, so the base model
- * and any adapter may share one batch. An element whose correction is exactly
- * zero also keeps its bits, a negative zero included, so evaluating a site
- * against zero factors is bit-identical to skipping it. That holds for finite
- * `x`: an infinite or NaN activation makes `0 * x` NaN.
+ * and any adapter may share one batch. An element whose computed correction is
+ * exactly zero also keeps its bits, a negative zero included, so evaluating a
+ * site against zero factors is bit-identical to skipping it. That holds for
+ * finite `x`: an infinite or NaN activation makes `0 * x` NaN. A correction
+ * that is zero only mathematically, with nonzero factors whose products cancel,
+ * may round to a small nonzero value in the private arithmetic; it is held to
+ * the oracle criterion like any other correction, not to bit-identity.
  *
  * `adapter_index` is a contiguous I32 tensor whose extent is 1 or an exact
  * divisor of T. One element selects uniformly for the whole call; T elements

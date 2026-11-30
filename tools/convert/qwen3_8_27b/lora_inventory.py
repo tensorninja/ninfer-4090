@@ -9,14 +9,16 @@ carries the pointer head and its ``decision/metadata`` resource (below).
 
 The registered site table below is the whole contract.  A site exists only
 where NInfer's schedule exposes a plain BF16 destination that a low-rank delta
-can accumulate into after the projection has run.  The Gated DeltaNet input
+can accumulate into after the projection has run, or where the Op that owns
+the projection takes the correction itself.  The Gated DeltaNet input
 projections qualify on the ``groupwise-int`` artifact because every one of its
 routes writes the BF16 pre-convolution plane and ``z`` before the convolution
-and the gated RMSNorm read them; the ``nvfp4`` artifact's fused routes do not,
-so its engine refuses those two sites at discovery.  ``gate_proj``,
-``up_proj``, ``in_proj_a`` and ``in_proj_b`` are not served yet.  Their deltas
-have to land inside ``ops::linear_swiglu`` before ``silu(g) * u`` and inside
-``ops::gdn_norm_gating_proj`` respectively.
+and the gated RMSNorm read them.  ``gate_proj`` and ``up_proj`` qualify there
+because the Q4 ``ops::linear_swiglu`` adds both deltas to its FP32 gate and up
+before ``silu(g) * u``.  The ``nvfp4`` artifact's fused routes have neither
+form, so its engine refuses those four sites at discovery.  ``in_proj_a`` and
+``in_proj_b`` are not served yet, because their deltas have to land inside
+``ops::gdn_norm_gating_proj``.
 
 The vocabulary endpoints are absent for a different reason.  ``lm_head`` would
 satisfy that rule - its logits destination is already a plain contiguous BF16
@@ -241,6 +243,26 @@ SITE_SPECS: tuple[LoraSiteSpec, ...] = (
         "gdn/z/lora_a",
         "gdn/z/lora_b",
     ),
+    # Appended after the GDN input sites for the same reason. They correct the gate and up halves
+    # of the artifact's fused Q4 `mlp/gate_up` parent before SiLU(gate) * up.
+    _site(
+        "mlp/gate",
+        "mlp.gate_proj",
+        ALL,
+        HIDDEN,
+        INTERMEDIATE,
+        "mlp/gate/lora_a",
+        "mlp/gate/lora_b",
+    ),
+    _site(
+        "mlp/up",
+        "mlp.up_proj",
+        ALL,
+        HIDDEN,
+        INTERMEDIATE,
+        "mlp/up/lora_a",
+        "mlp/up/lora_b",
+    ),
 )
 
 SITE_BY_KEY: dict[str, LoraSiteSpec] = {spec.key: spec for spec in SITE_SPECS}
@@ -273,13 +295,8 @@ for _spec in SITE_SPECS:
     SITES_BY_MODULE[_spec.hf_module] += (_spec.key,)
 
 # Text modules NInfer does not serve yet, and why. Rejected with this message rather than dropped.
-_SWIGLU_PENDING = (
-    "not served yet: its delta must land before silu(gate) * up inside ops::linear_swiglu"
-)
 _GATING_PENDING = "not served yet: its delta must land inside ops::gdn_norm_gating_proj"
 UNSERVED_MODULES: dict[str, str] = {
-    "mlp.gate_proj": _SWIGLU_PENDING,
-    "mlp.up_proj": _SWIGLU_PENDING,
     "linear_attn.in_proj_a": _GATING_PENDING,
     "linear_attn.in_proj_b": _GATING_PENDING,
 }

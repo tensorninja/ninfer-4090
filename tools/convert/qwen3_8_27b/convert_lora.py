@@ -435,6 +435,14 @@ def build_site_tensors(
     padded_b = torch.zeros(site.out_features, config.storage_rank, dtype=torch.bfloat16)
     padded_a[: config.rank] = a.to(torch.bfloat16)
     padded_b[:, : config.rank] = b.to(torch.bfloat16)
+    # The fused kernels mask a column's correction by zeroing its shrink operand, and 0 * Inf is
+    # NaN, so one non-finite factor would leak into base-only columns of the same batch.
+    for side, factor in (("lora_A", padded_a), ("lora_B", padded_b)):
+        if not bool(torch.isfinite(factor).all()):
+            _reject(
+                f"layer {layer} site {site.key}: {side} holds a non-finite value after the "
+                "scale fold and BF16 cast"
+            )
     return padded_a, padded_b
 
 

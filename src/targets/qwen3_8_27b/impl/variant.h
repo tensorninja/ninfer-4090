@@ -101,10 +101,13 @@ struct Variant {
     static void post_mixer(const Tensor& hidden, const PostMixerWeights& weights, Tensor& residual,
                            qwen3_8::TextPhase phase, WorkspaceArena& workspace,
                            cudaStream_t stream);
-    // Post-mixer with the registered down-projection correction folded between the SwiGLU and
-    // the fused down/residual add, because the activation the delta acts on is private here.
+    // Post-mixer with the registered MLP corrections, which act on values private here: `gate_up`
+    // (sites gate, up) lands inside the Q4 SwiGLU before SiLU(gate) * up, and `down` (one site)
+    // adds its delta of the activation after the fused down/residual add. Either group may be
+    // empty (site_count zero); NVFP4 registers no gate/up site.
     static void post_mixer_lora(const Tensor& hidden, const PostMixerWeights& weights,
-                                Tensor& residual, const runtime::lora::Application& lora,
+                                Tensor& residual, const ops::LoraGroup& gate_up,
+                                const ops::LoraGroup& down, const Tensor& adapter_index,
                                 qwen3_8::TextPhase phase, WorkspaceArena& workspace,
                                 cudaStream_t stream);
     static void mtp_post_mixer(const Tensor& hidden, const MtpPostMixerWeights& weights,

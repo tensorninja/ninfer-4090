@@ -23,11 +23,10 @@
 #include <vector>
 
 namespace ninfer::test::linear_swiglu {
-namespace {
 
 // The criterion belongs to the activation-compute profile, not the weight storage format or a
 // private materialized/fused implementation.
-constexpr ReductionCriterion tolerance_for(ActivationCompute activation_compute) {
+ReductionCriterion tolerance_for(ActivationCompute activation_compute) {
     switch (activation_compute) {
     case ActivationCompute::A16:
         return {3.3e-3, 5.0e-3, 6.3e-3};
@@ -41,6 +40,8 @@ constexpr ReductionCriterion tolerance_for(ActivationCompute activation_compute)
     }
     throw std::invalid_argument("linear_swiglu test: unknown activation compute profile");
 }
+
+namespace {
 
 bool cuda_available() { return !test::cuda_unavailable(); }
 
@@ -62,6 +63,8 @@ std::uint64_t mix64(std::uint64_t value) {
     value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
     return value ^ (value >> 31);
 }
+
+} // namespace
 
 std::vector<std::uint16_t> make_activation(const Profile& profile, std::int32_t tokens) {
     std::vector<std::uint16_t> activation(
@@ -104,6 +107,8 @@ std::vector<std::uint16_t> make_activation(const Profile& profile, std::int32_t 
     return activation;
 }
 
+namespace {
+
 struct ActiveValue {
     std::int32_t token;
     double value;
@@ -125,19 +130,13 @@ index_nonzero_activations(const std::vector<std::uint16_t>& activation, std::int
     return by_column;
 }
 
-double silu_fp64(double value) {
-    if (value >= 0.0) { return value / (1.0 + std::exp(-value)); }
-    const double exponential = std::exp(value);
-    return value * exponential / (1.0 + exponential);
-}
-
-std::vector<double> linear_swiglu_oracle_fp64(const Profile& profile,
-                                              const quantized_weight::PackedWeight& weight,
-                                              const std::vector<std::uint16_t>& activation,
-                                              std::int32_t tokens) {
+// Calls visit(row, gate, up) with output row `row`'s FP64 pre-activations over every token, from
+// worker threads that each own a disjoint range of rows.
+template <typename Visit>
+void for_each_gate_up_row(const Profile& profile, const quantized_weight::PackedWeight& weight,
+                          const std::vector<std::uint16_t>& activation, std::int32_t tokens,
+                          const Visit& visit) {
     const auto active_by_column = index_nonzero_activations(activation, profile.input_rows, tokens);
-    std::vector<double> output(checked_elements(profile.output_rows, tokens, "oracle output size"));
-
     const unsigned hardware_threads = std::max(1U, std::thread::hardware_concurrency());
     const std::int32_t thread_count =
         std::min(profile.output_rows, static_cast<std::int32_t>(hardware_threads));
@@ -166,17 +165,56 @@ std::vector<double> linear_swiglu_oracle_fp64(const Profile& profile,
                         up[static_cast<std::size_t>(active.token)] += up_weight * active.value;
                     }
                 }
-                for (std::int32_t token = 0; token < tokens; ++token) {
-                    const double fused = silu_fp64(gate[static_cast<std::size_t>(token)]) *
-                                         up[static_cast<std::size_t>(token)];
-                    output[static_cast<std::size_t>(token) * profile.output_rows + row] = fused;
-                }
+                visit(row, gate, up);
             }
         });
     }
     for (std::thread& worker : workers) { worker.join(); }
+}
+
+std::vector<double> linear_swiglu_oracle_fp64(const Profile& profile,
+                                              const quantized_weight::PackedWeight& weight,
+                                              const std::vector<std::uint16_t>& activation,
+                                              std::int32_t tokens) {
+    std::vector<double> output(checked_elements(profile.output_rows, tokens, "oracle output size"));
+    for_each_gate_up_row(
+        profile, weight, activation, tokens,
+        [&](std::int32_t row, const std::vector<double>& gate, const std::vector<double>& up) {
+            for (std::int32_t token = 0; token < tokens; ++token) {
+                const auto t                          = static_cast<std::size_t>(token);
+                output[t * profile.output_rows + row] = silu_fp64(gate[t]) * up[t];
+            }
+        });
     return output;
 }
+
+} // namespace
+
+double silu_fp64(double value) {
+    if (value >= 0.0) { return value / (1.0 + std::exp(-value)); }
+    const double exponential = std::exp(value);
+    return value * exponential / (1.0 + exponential);
+}
+
+GateUpFp64 gate_up_oracle_fp64(const Profile& profile, const quantized_weight::PackedWeight& weight,
+                               const std::vector<std::uint16_t>& activation, std::int32_t tokens) {
+    const std::size_t elements =
+        checked_elements(profile.output_rows, tokens, "oracle output size");
+    GateUpFp64 result{std::vector<double>(elements), std::vector<double>(elements)};
+    for_each_gate_up_row(
+        profile, weight, activation, tokens,
+        [&](std::int32_t row, const std::vector<double>& gate, const std::vector<double>& up) {
+            for (std::int32_t token = 0; token < tokens; ++token) {
+                const auto t            = static_cast<std::size_t>(token);
+                const std::size_t index = t * profile.output_rows + row;
+                result.gate[index]      = gate[t];
+                result.up[index]        = up[t];
+            }
+        });
+    return result;
+}
+
+namespace {
 
 std::vector<double> read_bf16_output(const test::GuardedDeviceBuffer& output,
                                      std::size_t elements) {

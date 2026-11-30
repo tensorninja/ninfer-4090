@@ -27,6 +27,8 @@ enum class SmallTMmaEpilogue : std::uint8_t {
     // The weight holds gate rows [0, n/2) and up rows [n/2, n). A CTA takes 32 gate rows and
     // their 32 up rows and stores silu(gate) * up for its 32 output rows into out0 (ld0).
     SwiGlu,
+    // SwiGlu with the params' SwiGluLora correction added to gate and up before the product.
+    SwiGluLora,
 };
 
 enum class SmallTMmaCodec : std::uint8_t { Q4, Q5, Mixed };

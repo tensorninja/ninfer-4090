@@ -15,7 +15,8 @@ namespace {
 // so the route never materializes the gate/up projections.
 template <int TileCols>
 void launch_tile(const Tensor& x, const Weight& w, Tensor& out, const SmallTMmaWorkspace& scratch,
-                 const SmallTMmaSplitK& split_k, std::int32_t slices, cudaStream_t stream) {
+                 const SmallTMmaSplitK& split_k, std::int32_t slices, const SwiGluLora* lora,
+                 cudaStream_t stream) {
     SmallTMmaParams p;
     p.x              = static_cast<const __nv_bfloat16*>(x.data);
     p.k              = x.ne[0];
@@ -39,6 +40,12 @@ void launch_tile(const Tensor& x, const Weight& w, Tensor& out, const SmallTMmaW
     // (T=64: 235 vs 274/278 us).
     constexpr int kStages    = TileCols <= 24 ? 4 : (TileCols <= 40 ? 3 : 2);
     constexpr int kMinBlocks = TileCols == 8 ? 3 : 2;
+    if (lora != nullptr) {
+        p.lora = *lora;
+        small_t_rowsplit_mma_launch<TileCols, kStages, kMinBlocks, SmallTMmaEpilogue::SwiGluLora,
+                                    SmallTMmaCodec::Q4>(p, p.tiles0, split_k.splits, stream);
+        return;
+    }
     small_t_rowsplit_mma_launch<TileCols, kStages, kMinBlocks, SmallTMmaEpilogue::SwiGlu,
                                 SmallTMmaCodec::Q4>(p, p.tiles0, split_k.splits, stream);
 }
@@ -46,7 +53,7 @@ void launch_tile(const Tensor& x, const Weight& w, Tensor& out, const SmallTMmaW
 } // namespace
 
 void q4_linear_swiglu_small_t_mma_launch(const Tensor& x, const Weight& w, Tensor& out,
-                                         const SmallTMmaWorkspace& scratch,
+                                         const SmallTMmaWorkspace& scratch, const SwiGluLora* lora,
                                          cudaStream_t stream) {
     const std::int32_t cols = x.ne[1];
     if (cols < 1 || w.n != 2 * out.ne[0] || (out.ne[0] % (SmallTMmaShape::kRows / 2)) != 0 ||
@@ -59,7 +66,7 @@ void q4_linear_swiglu_small_t_mma_launch(const Tensor& x, const Weight& w, Tenso
     }
     const SmallTMmaColumns columns = small_t_mma_columns(cols);
     small_t_mma_dispatch_tile_cols(columns.tile_cols, [&]<int TileCols>() {
-        launch_tile<TileCols>(x, w, out, scratch, split_k, columns.slices, stream);
+        launch_tile<TileCols>(x, w, out, scratch, split_k, columns.slices, lora, stream);
     });
 }
 

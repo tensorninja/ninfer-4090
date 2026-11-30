@@ -65,6 +65,14 @@ struct OptimizedProposalWeights {
     Tensor token_ids;
 };
 
+// The registered MLP sites of one layer. `gate` and `up` correct the two halves of the fused
+// gate/up projection before SiLU(gate) * up; `down` corrects the down projection's output.
+struct LoraMlpWeights {
+    runtime::lora::SiteWeights gate;
+    runtime::lora::SiteWeights up;
+    runtime::lora::SiteWeights down;
+};
+
 // The registered sites of one full-attention layer. `query` and `gate` are two row selections of
 // the same source module, so they share one `a` plane and differ only in `b`.
 struct LoraFullLayerWeights {
@@ -73,7 +81,7 @@ struct LoraFullLayerWeights {
     runtime::lora::SiteWeights key;
     runtime::lora::SiteWeights value;
     runtime::lora::SiteWeights output;
-    runtime::lora::SiteWeights down;
+    LoraMlpWeights mlp;
 };
 
 // The registered sites of one Gated DeltaNet layer. `query_key_value` corrects the concatenated
@@ -82,7 +90,7 @@ struct LoraGdnLayerWeights {
     runtime::lora::SiteWeights query_key_value;
     runtime::lora::SiteWeights z;
     runtime::lora::SiteWeights output;
-    runtime::lora::SiteWeights down;
+    LoraMlpWeights mlp;
 };
 
 // The shared bank view plus this family's per-layer site planes.

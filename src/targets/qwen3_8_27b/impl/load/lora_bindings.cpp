@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <utility>
@@ -24,29 +25,34 @@ constexpr std::int32_t kGdnChannels     = 10240;
 constexpr std::int32_t kIntermediate    = 17408;
 static_assert(DecisionConfig::hidden == kHidden);
 
-// Site indices of one layer in the site table.
+// Site indices of one layer in the site table. A site a profile cannot serve is absent.
+struct MlpSites {
+    std::optional<std::size_t> gate;
+    std::optional<std::size_t> up;
+    std::size_t down = 0;
+};
+
 struct FullLayerSites {
     std::size_t query  = 0;
     std::size_t gate   = 0;
     std::size_t key    = 0;
     std::size_t value  = 0;
     std::size_t output = 0;
-    std::size_t down   = 0;
+    MlpSites mlp;
 };
 
-// The input-projection sites are absent from a profile that cannot serve them.
 struct GdnLayerSites {
     std::optional<std::size_t> query_key_value;
     std::optional<std::size_t> z;
     std::size_t output = 0;
-    std::size_t down   = 0;
+    MlpSites mlp;
 };
 
 struct QwenSiteTable {
     runtime::lora::SiteTable table;
     std::array<FullLayerSites, kFullAttentionLayers> full{};
     std::array<GdnLayerSites, kGdnLayers> gdn{};
-    // The GDN input-projection objects of a profile that does not serve them.
+    // The objects of the sites this profile does not serve.
     std::vector<runtime::lora::UnservedObject> unserved;
 };
 
@@ -57,10 +63,11 @@ bool is_full_layer(std::size_t layer) { return layer >= 3 && (layer - 3) % 4 == 
 // Layers 3, 7, 11, ... are full attention; every other layer is Gated DeltaNet. Within a layer
 // the sites follow the projection order, and `query` and `gate` form one group: the attention
 // parent stores them as row selections of one module sharing one lora_a, so an adapter carries
-// both or neither. The GDN input-projection sites follow every layer's original sites, so the
-// slab places them last; they exist only when the weights profile's GDN projection has a LoRA
-// form, which the groupwise-int split parents do and the NVFP4 single parent does not.
-QwenSiteTable build_site_table(bool gdn_input) {
+// both or neither. The GDN input-projection sites follow every layer's original sites, and the MLP
+// gate and up sites follow those, so the slab appends each addition after the sites it already
+// held. Both additions exist only when the weights profile's projection has a LoRA form: the
+// groupwise-int split GDN parents and Q4 gate/up do, the NVFP4 fused parents do not.
+QwenSiteTable build_site_table(bool input_projections) {
     QwenSiteTable out;
     runtime::lora::SiteTable& table = out.table;
     const auto group                = [&](std::string label) {
@@ -94,33 +101,51 @@ QwenSiteTable build_site_table(bool gdn_input) {
                 site(shared_a, prefix + "attention/gate/lora_b", kHidden, kQuerySize, query_gate);
             sites.key    = pair(prefix + "attention/key", kHidden, kKeyValueSize);
             sites.value  = pair(prefix + "attention/value", kHidden, kKeyValueSize);
-            sites.output = pair(prefix + "attention/output", kAttentionValues, kHidden);
-            sites.down   = pair(prefix + "mlp/down", kIntermediate, kHidden);
+            sites.output   = pair(prefix + "attention/output", kAttentionValues, kHidden);
+            sites.mlp.down = pair(prefix + "mlp/down", kIntermediate, kHidden);
         } else {
             GdnLayerSites& sites = out.gdn[gdn_index++];
             sites.output         = pair(prefix + "gdn/output", kGdnValues, kHidden);
-            sites.down           = pair(prefix + "mlp/down", kIntermediate, kHidden);
+            sites.mlp.down       = pair(prefix + "mlp/down", kIntermediate, kHidden);
         }
     }
+    const auto unserved = [&](const std::string& prefix, std::initializer_list<const char*> paths,
+                              const char* reason) {
+        for (const char* path : paths) {
+            for (const char* factor : {"/lora_a", "/lora_b"}) {
+                out.unserved.push_back(runtime::lora::UnservedObject{.name = prefix + path + factor,
+                                                                     .reason = reason});
+            }
+        }
+    };
     gdn_index = 0;
     for (std::size_t layer = 0; layer < kTextLayers; ++layer) {
         if (is_full_layer(layer)) { continue; }
         GdnLayerSites& sites     = out.gdn[gdn_index++];
         const std::string prefix = layer_prefix(layer);
-        if (gdn_input) {
+        if (input_projections) {
             sites.query_key_value = pair(prefix + "gdn/query_key_value", kHidden, kGdnChannels);
             sites.z               = pair(prefix + "gdn/z", kHidden, kGdnValues);
             continue;
         }
-        for (const char* path : {"gdn/query_key_value", "gdn/z"}) {
-            for (const char* factor : {"/lora_a", "/lora_b"}) {
-                out.unserved.push_back(runtime::lora::UnservedObject{
-                    .name   = prefix + path + factor,
-                    .reason = "the NVFP4 GDN input projection has no LoRA form; convert this "
-                              "adapter without in_proj_qkv and in_proj_z, or serve it on the "
-                              "groupwise-int artifact"});
-            }
+        unserved(prefix, {"gdn/query_key_value", "gdn/z"},
+                 "the NVFP4 GDN input projection has no LoRA form; convert this adapter without "
+                 "in_proj_qkv and in_proj_z, or serve it on the groupwise-int artifact");
+    }
+    full_index = 0;
+    gdn_index  = 0;
+    for (std::size_t layer = 0; layer < kTextLayers; ++layer) {
+        MlpSites& sites =
+            is_full_layer(layer) ? out.full[full_index++].mlp : out.gdn[gdn_index++].mlp;
+        const std::string prefix = layer_prefix(layer);
+        if (input_projections) {
+            sites.gate = pair(prefix + "mlp/gate", kHidden, kIntermediate);
+            sites.up   = pair(prefix + "mlp/up", kHidden, kIntermediate);
+            continue;
         }
+        unserved(prefix, {"mlp/gate", "mlp/up"},
+                 "the NVFP4 gate/up projection has no LoRA form; convert this adapter without "
+                 "gate_proj and up_proj, or serve it on the groupwise-int artifact");
     }
     return out;
 }
@@ -134,6 +159,12 @@ const QwenSiteTable& site_table(WeightsProfile weights_profile) {
 runtime::lora::SiteWeights optional_site(runtime::lora::Bank& bank,
                                          std::optional<std::size_t> index) {
     return index ? bank.site(*index) : runtime::lora::SiteWeights{};
+}
+
+qwen3_8::LoraMlpWeights bind_mlp(runtime::lora::Bank& bank, const MlpSites& sites) {
+    return qwen3_8::LoraMlpWeights{.gate = optional_site(bank, sites.gate),
+                                   .up   = optional_site(bank, sites.up),
+                                   .down = bank.site(sites.down)};
 }
 
 } // namespace
@@ -166,7 +197,7 @@ RuntimeModelView::Lora bind_lora_view(runtime::lora::Bank& bank, WeightsProfile 
         full.key                            = bank.site(sites.key);
         full.value                          = bank.site(sites.value);
         full.output                         = bank.site(sites.output);
-        full.down                           = bank.site(sites.down);
+        full.mlp                            = bind_mlp(bank, sites.mlp);
     }
     for (std::size_t index = 0; index < kGdnLayers; ++index) {
         const GdnLayerSites& sites        = table.gdn[index];
@@ -174,7 +205,7 @@ RuntimeModelView::Lora bind_lora_view(runtime::lora::Bank& bank, WeightsProfile 
         gdn.query_key_value               = optional_site(bank, sites.query_key_value);
         gdn.z                             = optional_site(bank, sites.z);
         gdn.output                        = bank.site(sites.output);
-        gdn.down                          = bank.site(sites.down);
+        gdn.mlp                           = bind_mlp(bank, sites.mlp);
     }
     return view;
 }

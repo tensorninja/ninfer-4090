@@ -52,22 +52,24 @@ namespace {
 // a template parameter makes the branch dependent, so a package that registers no site table
 // never has to declare the leaf.
 template <class V, class Weights>
-[[nodiscard]] bool post_mixer_with_lora(const Tensor& hidden, const Weights& weights,
-                                        Tensor& residual, const runtime::lora::Application& lora,
-                                        qwen3_8::TextPhase phase, WorkspaceArena& workspace,
-                                        cudaStream_t stream) {
+void post_mixer_with_lora(const Tensor& hidden, const Weights& weights, Tensor& residual,
+                          const ops::LoraGroup& gate_up, const ops::LoraGroup& down,
+                          const Tensor& adapter_index, qwen3_8::TextPhase phase,
+                          WorkspaceArena& workspace, cudaStream_t stream) {
     if constexpr (V::supports_lora) {
-        V::post_mixer_lora(hidden, weights, residual, lora, phase, workspace, stream);
-        return true;
+        V::post_mixer_lora(hidden, weights, residual, gate_up, down, adapter_index, phase,
+                           workspace, stream);
     } else {
         (void)hidden;
         (void)weights;
         (void)residual;
-        (void)lora;
+        (void)gate_up;
+        (void)down;
+        (void)adapter_index;
         (void)phase;
         (void)workspace;
         (void)stream;
-        return false;
+        throw std::logic_error("this target registers no LoRA site table");
     }
 }
 
@@ -391,7 +393,7 @@ void TextContext::bind() {
             if (weights_.lora) {
                 const auto& bank = weights_.lora->full_layers[fidx];
                 out.lora         = &bank;
-                out.mlp.lora_down = bank.down.present() ? &bank.down : nullptr;
+                out.mlp.lora     = &bank.mlp;
             }
         } else {
             const std::size_t gidx = static_cast<std::size_t>(ModelConfig::gdn_idx(layer));
@@ -407,7 +409,7 @@ void TextContext::bind() {
             if (weights_.lora) {
                 const auto& bank = weights_.lora->gdn_layers[gidx];
                 out.lora         = &bank;
-                out.mlp.lora_down = bank.down.present() ? &bank.down : nullptr;
+                out.mlp.lora     = &bank.mlp;
             }
         }
     }
@@ -1208,17 +1210,17 @@ void TextContext::mlp_tail(const Tensor* post_norm, const MlpW& m, Tensor& x, Ph
     Tensor h       = workspace_recipe::post_mixer_hidden<TextConfig>(work_, T);
     ops::rmsnorm(x, *post_norm, kCfg.rms_eps, true, h, s);
 
-    // The down-projection delta acts on the SwiGLU activation, which never leaves the package
-    // leaf, so the correction is applied inside that leaf rather than after it.
-    if (active_adapters_ != nullptr && weights_.lora && lora_corrects(m.lora_down)) {
-        const runtime::lora::Application lora{
-            .site          = m.lora_down,
-            .adapter_index = active_adapters_,
-            .rank          = lora_rank(),
-            .stored_rank   = weights_.lora->rank,
-            .slot_count    = static_cast<std::int32_t>(weights_.lora->slots),
-        };
-        if (post_mixer_with_lora<Variant>(h, *m.payload, x, lora, ph, work_, s)) { return; }
+    // The gate/up deltas land inside the fused SwiGLU and the down delta acts on its activation,
+    // neither of which leaves the package leaf, so the corrections are applied inside that leaf.
+    if (active_adapters_ != nullptr && m.lora != nullptr) {
+        const ops::LoraGroup gate_up = lora_group(
+            {&m.lora->gate, &m.lora->up}, {kCfg.intermediate, kCfg.intermediate}, kCfg.hidden);
+        const ops::LoraGroup down = lora_group({&m.lora->down}, {kCfg.hidden}, kCfg.intermediate);
+        if (gate_up.site_count != 0 || down.site_count != 0) {
+            post_mixer_with_lora<Variant>(h, *m.payload, x, gate_up, down, *active_adapters_, ph,
+                                          work_, s);
+            return;
+        }
     }
     Variant::post_mixer(h, *m.payload, x, ph, work_, s);
 }

@@ -2,6 +2,7 @@
 
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/common/swiglu_lora.cuh"
 #include "ops/common/warp.cuh"
 #include "core/device.h" // CUDA_CHECK
 
@@ -54,10 +55,12 @@ __device__ __forceinline__ void q4_issue_pair_tile(uint4 (*__restrict__ s_code)[
     pipe_commit();
 }
 
+template <bool Lora>
 __global__ void q4_linear_swiglu_gemv_pair_kernel(const __nv_bfloat16* __restrict__ x,
                                                   const std::uint8_t* __restrict__ codes,
                                                   const std::uint8_t* __restrict__ scales,
-                                                  __nv_bfloat16* __restrict__ out) {
+                                                  __nv_bfloat16* __restrict__ out,
+                                                  const SwiGluLora lora) {
     constexpr int kStages   = 3;
     constexpr int kPrefetch = kStages - 1;
     __shared__ __align__(16) __nv_bfloat16 x_sh[kK];
@@ -140,20 +143,31 @@ __global__ void q4_linear_swiglu_gemv_pair_kernel(const __nv_bfloat16* __restric
 
     gate_acc = warp_reduce_sum(gate_acc);
     up_acc   = warp_reduce_sum(up_acc);
-    if (lane == 0) { out[out_row] = __float2bfloat16(silu(gate_acc) * up_acc); }
+    if (lane == 0) {
+        if constexpr (Lora) { swiglu_lora_add_both(lora, out_row, 0, gate_acc, up_acc); }
+        out[out_row] = __float2bfloat16(silu(gate_acc) * up_acc);
+    }
 }
 
 } // namespace
 
 void q4_linear_swiglu_gemv_pair_launch(const Tensor& x, const Weight& w, Tensor& out,
-                                       cudaStream_t stream) {
+                                       const SwiGluLora* lora, cudaStream_t stream) {
     if (w.n != kN || w.k != kK || w.padded_shape[1] != kK) {
         throw std::invalid_argument("q4 linear_swiglu GEMV requires weight [34816,5120]");
     }
     const int grid = kIntermediate / kPairsPerBlock;
-    q4_linear_swiglu_gemv_pair_kernel<<<grid, kBlockThreads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(w.qdata),
-        static_cast<const std::uint8_t*>(w.scales), static_cast<__nv_bfloat16*>(out.data));
+    const auto* codes  = static_cast<const std::uint8_t*>(w.qdata);
+    const auto* scales = static_cast<const std::uint8_t*>(w.scales);
+    const auto* input  = static_cast<const __nv_bfloat16*>(x.data);
+    auto* output       = static_cast<__nv_bfloat16*>(out.data);
+    if (lora != nullptr) {
+        q4_linear_swiglu_gemv_pair_kernel<true>
+            <<<grid, kBlockThreads, 0, stream>>>(input, codes, scales, output, *lora);
+    } else {
+        q4_linear_swiglu_gemv_pair_kernel<false>
+            <<<grid, kBlockThreads, 0, stream>>>(input, codes, scales, output, SwiGluLora{});
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

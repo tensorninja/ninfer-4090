@@ -42,6 +42,8 @@ _APPLIED_MODULES = frozenset(
         "linear_attn.in_proj_qkv",
         "linear_attn.in_proj_z",
         "linear_attn.out_proj",
+        "mlp.gate_proj",
+        "mlp.up_proj",
         "mlp.down_proj",
     }
 )
@@ -121,6 +123,14 @@ class LoraAdapter:
                          out: torch.Tensor) -> torch.Tensor:
         delta = self.delta(layer, "linear_attn.out_proj", mixed)
         return out if delta is None else out + delta
+
+    def apply_mlp_gate_up(self, layer: int, h: torch.Tensor, gate: torch.Tensor,
+                          up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Correct the gate and up projections before SiLU(gate) * up."""
+        gate_delta = self.delta(layer, "mlp.gate_proj", h)
+        up_delta = self.delta(layer, "mlp.up_proj", h)
+        return (gate if gate_delta is None else gate + gate_delta,
+                up if up_delta is None else up + up_delta)
 
     def apply_mlp_down(self, layer: int, activated: torch.Tensor,
                        out: torch.Tensor) -> torch.Tensor:

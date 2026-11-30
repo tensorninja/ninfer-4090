@@ -6,6 +6,7 @@
 //   Store:       out[t, n]  = sum_g round(dot_g(W[n], x[t]) * ws[n, g]) * xs[g, t]
 //   AddResidual: out[t, n] += (same sum, rounded once to BF16 after the add)
 //   SwiGlu:      out[t, i]  = SiLU(gate[t, i]) * up[t, i], gate row i, up row I + i
+//   SwiGluLora:  SwiGlu with gate and up seeded by the args' SwiGluLora correction
 //
 // where dot_g is the exact INT32 dot product of the weight codes and the INT8 activation codes over
 // quant group g, and the FP32 accumulation runs over g in K order with one FMA per group:
@@ -49,6 +50,7 @@
 #include "ops/common/math.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/swiglu_lora.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -58,7 +60,7 @@
 namespace ninfer::ops::detail {
 
 enum class Int8GemmCodec { Q4, Q5 };
-enum class Int8GemmEpilogue { Store, AddResidual, SwiGlu };
+enum class Int8GemmEpilogue { Store, AddResidual, SwiGlu, SwiGluLora };
 // How a lane reads the FP16 weight scales of its two channels: two 2-byte loads, or one 8-byte load
 // of both channels' group pairs. Bitwise identical; the choice only moves register allocation, and
 // is measured per schedule (the paired load removes the 10-row-tile spill and spills 4-row tiles).
@@ -144,6 +146,9 @@ struct Int8GemmArgs {
     std::int32_t padded_k  = 0;       // the weight's K_pad
     std::int32_t job_count = 0;
     Int8GemmJob jobs[kInt8GemmMaxJobs];
+    // Read by the SwiGluLora epilogue only, which seeds the accumulators with it before the K loop;
+    // its rows are the job's intermediate rows.
+    SwiGluLora lora;
 };
 
 // clang-format off
@@ -160,7 +165,8 @@ void int8_rowsplit_gemm_kernel(const __grid_constant__ Int8GemmArgs args) {
     constexpr int PS    = S::kPairSlots;
     constexpr int NTH   = S::kThreads;
     constexpr bool kQ5  = S::kQ5;
-    constexpr bool kGlu = Epilogue == Int8GemmEpilogue::SwiGlu;
+    constexpr bool kGlu =
+        Epilogue == Int8GemmEpilogue::SwiGlu || Epilogue == Int8GemmEpilogue::SwiGluLora;
 
     extern __shared__ __align__(16) std::uint8_t smem[];
 
@@ -313,6 +319,22 @@ void int8_rowsplit_gemm_kernel(const __grid_constant__ Int8GemmArgs args) {
     for (int s = 0; s < ST - 1; ++s) {
         if (s < n_groups) { load_stage(s, s); }
         cp_commit();
+    }
+
+    if constexpr (Epilogue == Int8GemmEpilogue::SwiGluLora) {
+        // Seeds gate and up with the correction while the first stages land; the K loop then
+        // accumulates the projection on top.
+        swiglu_lora_mma_tokens_m<MT, NT / 2>(
+            args.lora, t0 + wm * MT * 16, cols, n0 + wn * (NT / 2) * 8, job.rows,
+            [&](int s, int mi, int ni) -> float(&)[4] { return acc[mi][s * (NT / 2) + ni]; });
+#pragma unroll
+        for (int mi = 0; mi < MT; ++mi) {
+#pragma unroll
+            for (int ni = 0; ni < NT; ++ni) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) { acc[mi][ni][c] = swiglu_lora_seed(acc[mi][ni][c]); }
+            }
+        }
     }
 
 #pragma unroll 1
@@ -477,7 +499,9 @@ void launch_int8_rowsplit_gemm_grid(const Int8GemmArgs& args, dim3 grid, cudaStr
 template <class Schedule, Int8GemmEpilogue Epilogue>
 void launch_int8_rowsplit_gemm(Int8GemmArgs args, cudaStream_t stream) {
     constexpr int kTileRows =
-        Epilogue == Int8GemmEpilogue::SwiGlu ? Schedule::kBlockRows / 2 : Schedule::kBlockRows;
+        Epilogue == Int8GemmEpilogue::SwiGlu || Epilogue == Int8GemmEpilogue::SwiGluLora
+            ? Schedule::kBlockRows / 2
+            : Schedule::kBlockRows;
     bool full = args.cols % Schedule::kBlockCols == 0;
     int tiles = 0;
     for (int j = 0; j < args.job_count; ++j) {

@@ -31,6 +31,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/small_t_rowsplit_mma.h"
+#include "ops/common/swiglu_lora.cuh"
 #include "ops/linear/q4/q4_rowsplit_storage.cuh"
 #include "ops/linear/q5/q5_rowsplit_storage.cuh"
 
@@ -70,6 +71,8 @@ struct SmallTMmaParams {
     // counters one int per blockIdx.x, zero at launch.
     float* partials = nullptr;
     int* counters   = nullptr;
+    // Read by the SwiGluLora epilogue only.
+    SwiGluLora lora;
 };
 
 namespace small_t_mma {
@@ -119,6 +122,8 @@ __device__ __forceinline__ void small_t_mma_run(const SmallTMmaParams& p, const 
     constexpr int kNt    = TileCols / 8;
     constexpr int kStageBytes = Shape::stage_bytes(TileCols);
     constexpr int kGroupK = Shape::kGroupK;
+    constexpr bool kSwiGlu =
+        Epi == SmallTMmaEpilogue::SwiGlu || Epi == SmallTMmaEpilogue::SwiGluLora;
     static_assert(TileCols % 8 == 0 && TileCols >= 8 && TileCols <= Shape::kMaxTileCols);
 
     const int tid   = static_cast<int>(threadIdx.x);
@@ -145,7 +150,7 @@ __device__ __forceinline__ void small_t_mma_run(const SmallTMmaParams& p, const 
 
     // Weight row of local row `r` (0..63).
     const auto weight_row = [&](int r) -> std::int32_t {
-        if constexpr (Epi == SmallTMmaEpilogue::SwiGlu) {
+        if constexpr (kSwiGlu) {
             const std::int32_t half = job.n / 2;
             return (r < 32 ? 0 : half) + tile * 32 + (r & 31);
         } else {
@@ -364,10 +369,30 @@ __device__ __forceinline__ void small_t_mma_run(const SmallTMmaParams& p, const 
         }
     }
 
-    if constexpr (Epi == SmallTMmaEpilogue::SwiGlu) {
+    if constexpr (kSwiGlu) {
         // Warps 0/1 hold gate rows, 2/3 the matching up rows. The folded up sums travel
         // through the phase-1 scratch of warps 2/3 (free since the reduction); only warps 0/1
         // store.
+        if constexpr (Epi == SmallTMmaEpilogue::SwiGluLora) {
+            // Each warp corrects the folded rows it holds, so the gate and up expansions run in
+            // parallel. An unselected or exactly uncorrected element keeps its folded bits.
+            float d[kNt][4];
+#pragma unroll
+            for (int nt = 0; nt < kNt; ++nt) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) { d[nt][c] = 0.0f; }
+            }
+            swiglu_lora_mma_rows_m<1, kNt>(p.lora, rg < 2 ? 1u : 2u, tile * 32 + (rg & 1) * 16,
+                                           job.n / 2, col_base, col_base + cols,
+                                           [&](int, int, int nt) -> float(&)[4] { return d[nt]; });
+#pragma unroll
+            for (int nt = 0; nt < kNt; ++nt) {
+                if (d[nt][0] != 0.0f) { sum[nt].x += d[nt][0]; }
+                if (d[nt][1] != 0.0f) { sum[nt].y += d[nt][1]; }
+                if (d[nt][2] != 0.0f) { sum[nt].z += d[nt][2]; }
+                if (d[nt][3] != 0.0f) { sum[nt].w += d[nt][3]; }
+            }
+        }
         if (rg >= 2) {
 #pragma unroll
             for (int nt = 0; nt < kNt; ++nt) { *red_at(rg + 4, nt) = sum[nt]; }
