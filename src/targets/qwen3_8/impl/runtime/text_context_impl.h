@@ -30,6 +30,7 @@
 #include "ninfer/ops/scalar.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/silu_mul.h"
+#include "runtime/lora/bank.h"
 
 #include <cuda_runtime.h>
 
@@ -37,6 +38,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -66,6 +68,35 @@ template <class V, class Weights>
         (void)workspace;
         (void)stream;
         return false;
+    }
+}
+
+// The corrected snapshot and record GDN projections, routed like post_mixer_with_lora.
+template <class V, class Weights, class... Args>
+void gdn_snapshot_with_lora(const Tensor& hidden, const Weights& weights,
+                            const ops::GdnInputLora& lora, Args&&... args) {
+    if constexpr (V::supports_lora) {
+        V::gdn_input_projection_snapshot_lora(hidden, weights, lora, std::forward<Args>(args)...);
+    } else {
+        (void)hidden;
+        (void)weights;
+        (void)lora;
+        ((void)args, ...);
+        throw std::logic_error("this target registers no LoRA site table");
+    }
+}
+
+template <class V, class Weights, class... Args>
+void gdn_record_with_lora(const Tensor& hidden, const Weights& weights,
+                          const ops::GdnInputLora& lora, Args&&... args) {
+    if constexpr (V::supports_lora) {
+        V::gdn_input_projection_record_lora(hidden, weights, lora, std::forward<Args>(args)...);
+    } else {
+        (void)hidden;
+        (void)weights;
+        (void)lora;
+        ((void)args, ...);
+        throw std::logic_error("this target registers no LoRA site table");
     }
 }
 
@@ -383,29 +414,77 @@ void TextContext::bind() {
 }
 
 void TextContext::bind_uniform_adapter(cudaStream_t stream) {
-    active_adapters_ = nullptr;
-    if (!weights_.lora || uniform_adapter_ < 0) { return; }
-    if (uniform_adapter_ >= static_cast<std::int32_t>(weights_.lora->slots)) {
+    active_adapters_  = nullptr;
+    uniform_occupant_ = nullptr;
+    if (!weights_.lora || uniform_adapter_.slot < 0) { return; }
+    if (uniform_adapter_.slot >= static_cast<std::int32_t>(weights_.lora->slots)) {
         throw std::invalid_argument("selected LoRA slot is outside the resident bank");
     }
+    if (uniform_adapter_.occupant == nullptr) {
+        throw std::logic_error("a selected LoRA slot carries no resident adapter");
+    }
     uniform_adapter_storage_ = work_.alloc(DType::I32, {1});
-    copy_i32(&uniform_adapter_, uniform_adapter_storage_, stream);
+    copy_i32(&uniform_adapter_.slot, uniform_adapter_storage_, stream);
     active_adapters_ = &uniform_adapter_storage_;
+    // The call runs eagerly against one slot, whose occupant is fixed while its lane executes, so
+    // the host may narrow the work to what that adapter trained. A batched call cannot: its
+    // selector is device-resident and its graph is replayed across occupants.
+    uniform_occupant_ = uniform_adapter_.occupant;
 }
 
-// Assembles a group from registered sites and runs it. A site whose bank plane is absent is
-// skipped, so an adapter that never trained a site costs nothing.
+bool TextContext::lora_corrects(const runtime::lora::SiteWeights* site) const {
+    if (site == nullptr || !site->present()) { return false; }
+    return uniform_occupant_ == nullptr || uniform_occupant_->inventory.groups.at(site->group);
+}
+
+std::int32_t TextContext::lora_rank() const {
+    return uniform_occupant_ != nullptr ? uniform_occupant_->rank : weights_.lora->rank;
+}
+
+ops::LoraGroup
+TextContext::lora_group(std::initializer_list<const runtime::lora::SiteWeights*> sites,
+                        std::initializer_list<std::int32_t> rows, std::int32_t columns) const {
+    ops::LoraGroup group;
+    group.rank          = lora_rank();
+    group.stored_rank   = weights_.lora->rank;
+    group.adapter_count = static_cast<std::int32_t>(weights_.lora->slots);
+    group.site_count    = static_cast<std::int32_t>(sites.size());
+    bool any            = false;
+    auto row            = rows.begin();
+    std::size_t index   = 0;
+    for (const runtime::lora::SiteWeights* site : sites) {
+        if (lora_corrects(site)) {
+            group.sites[index] = ops::LoraSite{
+                .a                = site->a.data,
+                .b                = site->b.data,
+                .n                = *row,
+                .k                = columns,
+                .a_adapter_stride = site->a_adapter_stride,
+                .b_adapter_stride = site->b_adapter_stride,
+            };
+            any = true;
+        }
+        ++row;
+        ++index;
+    }
+    if (!any) { group.site_count = 0; }
+    return group;
+}
+
+// Assembles a group from registered sites and runs it. A site outside the bank profile, or one the
+// selected occupant never trained, is skipped, so an adapter costs only what it trained.
 void TextContext::lora_apply(std::initializer_list<LoraDestination> sites, const Tensor& input,
                              cudaStream_t stream) {
     if (active_adapters_ == nullptr || !weights_.lora) { return; }
     ops::LoraGroup group;
-    group.rank          = weights_.lora->rank;
+    group.rank          = lora_rank();
+    group.stored_rank   = weights_.lora->rank;
     group.adapter_count = static_cast<std::int32_t>(weights_.lora->slots);
 
     std::array<Tensor*, ops::kMaximumLoraSites> destinations{};
     std::int32_t count = 0;
     for (const LoraDestination& entry : sites) {
-        if (entry.site == nullptr || !entry.site->present()) { continue; }
+        if (!lora_corrects(entry.site)) { continue; }
         group.sites[count] = ops::LoraSite{
             .a                = entry.site->a.data,
             .b                = entry.site->b.data,
@@ -1006,15 +1085,38 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
         Tensor gate_output      = z.view({kCfg.value_dim, width, active_sequence_batch_});
         Tensor& conv_states     = state_.conv.at(static_cast<std::size_t>(gidx));
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+        // The input-projection correction acts between the projection and the convolution, both
+        // private to the leaf, so a corrected call takes the leaf's LoRA form.
+        std::optional<ops::GdnInputLora> input_lora;
+        if (w.lora != nullptr && active_adapters_ != nullptr) {
+            ops::LoraGroup group =
+                lora_group({&w.lora->query_key_value, &w.lora->z},
+                           {2 * kCfg.key_dim + kCfg.value_dim, kCfg.value_dim}, kCfg.hidden);
+            if (group.site_count != 0) {
+                input_lora = ops::GdnInputLora{.group = group, .adapter_index = *active_adapters_};
+            }
+        }
         if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
             if (replay_records_ == nullptr) {
                 throw std::logic_error("Replay-record GDN has no record storage");
             }
             GdnReplayRecordLayer records = replay_records_->layer(gidx, active_sequence_batch_);
-            Variant::gdn_input_projection_record(projection_input, *w.projection, *w.conv1d,
-                                                 conv_states, valid, *active_linear_state_slots_,
-                                                 records.conv, query_output, key_output,
-                                                 value_output, gate_output, ph, work_, s);
+            if (input_lora) {
+                gdn_record_with_lora<Variant>(
+                    projection_input, *w.projection, *input_lora, *w.conv1d, conv_states, valid,
+                    *active_linear_state_slots_, records.conv, query_output, key_output,
+                    value_output, gate_output, ph, work_, s);
+            } else {
+                Variant::gdn_input_projection_record(
+                    projection_input, *w.projection, *w.conv1d, conv_states, valid,
+                    *active_linear_state_slots_, records.conv, query_output, key_output,
+                    value_output, gate_output, ph, work_, s);
+            }
+        } else if (input_lora) {
+            gdn_snapshot_with_lora<Variant>(projection_input, *w.projection, *input_lora, *w.conv1d,
+                                            conv_states, valid, *active_linear_state_slots_,
+                                            *active_linear_state_slots_, query_output, key_output,
+                                            value_output, gate_output, ph, work_, s);
         } else {
             Variant::gdn_input_projection_snapshot(
                 projection_input, *w.projection, *w.conv1d, conv_states, valid,
@@ -1025,6 +1127,10 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
         const auto conv = workspace_recipe::gdn_prefill_conv<TextConfig>(work_, T);
         Tensor qkv      = conv.projected;
         Variant::gdn_input_projection(h, *w.projection, qkv, z, ph, work_, s);
+        if (w.lora != nullptr) {
+            Tensor z_flat = projection.output_gate.view({kCfg.value_dim, T});
+            lora_apply({{&w.lora->query_key_value, &qkv}, {&w.lora->z, &z_flat}}, h, s);
+        }
         Tensor qkv_c = conv.convolved;
         Tensor conv_state =
             state_.conv_slot(static_cast<std::uint32_t>(gidx), linear_state_current_slot_);
@@ -1104,11 +1210,12 @@ void TextContext::mlp_tail(const Tensor* post_norm, const MlpW& m, Tensor& x, Ph
 
     // The down-projection delta acts on the SwiGLU activation, which never leaves the package
     // leaf, so the correction is applied inside that leaf rather than after it.
-    if (m.lora_down != nullptr && active_adapters_ != nullptr && weights_.lora) {
+    if (active_adapters_ != nullptr && weights_.lora && lora_corrects(m.lora_down)) {
         const runtime::lora::Application lora{
             .site          = m.lora_down,
             .adapter_index = active_adapters_,
-            .rank          = weights_.lora->rank,
+            .rank          = lora_rank(),
+            .stored_rank   = weights_.lora->rank,
             .slot_count    = static_cast<std::int32_t>(weights_.lora->slots),
         };
         if (post_mixer_with_lora<Variant>(h, *m.payload, x, lora, ph, work_, s)) { return; }

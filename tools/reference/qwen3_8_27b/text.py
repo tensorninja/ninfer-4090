@@ -59,6 +59,8 @@ def gdn_mixer(model, layer, x, tap, context) -> torch.Tensor:
     qk = linear(h, model.block_weight(gdn_weights.query_key))
     value = linear(h, model.block_weight(gdn_weights.value))
     qkv = torch.cat((qk[:, :CFG.key_dim], qk[:, CFG.key_dim:], value), dim=-1)
+    if model.lora is not None:
+        qkv = model.lora.apply_gdn_input(layer, h, qkv)
     a = linear(h, model.weight(gdn_weights.a_projection))
     b = linear(h, model.weight(gdn_weights.b_projection))
     qkv, state.conv[index] = causal_conv1d(
@@ -80,9 +82,10 @@ def gdn_mixer(model, layer, x, tap, context) -> torch.Tensor:
     )
     value = qkv[:, 2 * CFG.key_dim:].reshape(-1, CFG.gdn_v_heads, CFG.gdn_v_dim)
     out, state.ssm[index] = gated_delta_net(q, k, value, g, beta, state.ssm[index])
-    z = linear(h, model.weight(gdn_weights.z)).reshape(
-        -1, CFG.gdn_v_heads, CFG.gdn_v_dim
-    )
+    z = linear(h, model.weight(gdn_weights.z))
+    if model.lora is not None:
+        z = model.lora.apply_gdn_z(layer, h, z)
+    z = z.reshape(-1, CFG.gdn_v_heads, CFG.gdn_v_dim)
     if tap.level == "op":
         for name, tensor in (("conv", qkv), ("g", g), ("beta", beta), ("gdn", out)):
             model._tap(tap, f"layer_{layer:02d}/op/{name}", tensor, **context)

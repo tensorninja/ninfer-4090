@@ -42,6 +42,7 @@ void lora_delta_add_launch(std::span<const Tensor> inputs, const LoraGroup& grou
     p.adapter_stride = adapter_index.ne[0] == 1 ? 0 : tokens / adapter_index.ne[0];
     p.site_count     = group.site_count;
     p.temp           = temp;
+    p.b_row          = group.stored_rank;
     int rows         = 0;
     bool packed      = true;
     for (int i = 0; i < p.site_count; ++i) {

@@ -5,6 +5,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/lora.h"
 
 #include <cuda_runtime.h>
 
@@ -154,6 +155,52 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
                                   cudaStream_t stream);
 
 /**
+ * Banked low-rank correction of the two-parent Q4/Q5 projections, for the snapshot and record
+ * forms below that take it.
+ *
+ * `group` carries exactly two sites over the [5120] input: sites[0] corrects the [10240]
+ * concatenated q/k/value convolution channels and sites[1] the [6144] z rows. Either may be
+ * inactive. `adapter_index` routes as ops::lora_delta_add does over the B*W aggregate columns in
+ * batch-major order: one entry for the whole call, B entries per sequence, or B*W per column, and
+ * a negative entry leaves its columns uncorrected. The math is
+ *
+ *   p[:,j,b] += B_0[a] * (A_0[a] * x[:,j,b]),   z[:,j,b] += B_1[a] * (A_1[a] * x[:,j,b])
+ *
+ * applied to the projection before the convolution reads it, so the convolution, SiLU, published
+ * snapshots or conv_record, and z all carry the corrected values. The oracle adds the delta,
+ * evaluated naively in FP64 from the represented factors, to the FP64 projection; the BF16
+ * rounding of the projected channels between projection and correction is a private staging
+ * choice, as in the uncorrected form.
+ */
+struct GdnInputLora {
+    LoraGroup group;
+    Tensor adapter_index;
+};
+
+/**
+ * Returns the complete transient capacity of the corrected Q4/Q5 snapshot form for an exact
+ * `batch_size` and every W in the inclusive width interval, with `lora_rank` the largest leading
+ * rank any call evaluates. The domain is that of the uncorrected Q4/Q5 snapshot.
+ */
+[[nodiscard]] std::size_t gdn_input_proj_conv_snapshot_lora_workspace_capacity_bytes(
+    std::int32_t lora_rank, std::int32_t batch_size, std::int32_t min_width,
+    std::int32_t max_width);
+
+/**
+ * gdn_input_proj_conv_snapshot over the two-parent Q4/Q5 projection with a banked LoRA correction
+ * of the projected q/k/value channels and z (see GdnInputLora). Shapes, domain, effects and the
+ * snapshot contract are those of the uncorrected form; the correction's live workspace must not
+ * overlap any operand.
+ */
+void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
+                                  const Weight& value_z_weight, const GdnInputLora& lora,
+                                  const Tensor& conv_weight, Tensor& conv_states,
+                                  const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                  const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
+                                  Tensor& value, Tensor& z, WorkspaceArena& ws,
+                                  cudaStream_t stream);
+
+/**
  * Single-parent form of gdn_input_proj_conv_snapshot. Registered parents are W8G32_F16S RowSplit
  * [12288,2048] and NVFP4 BlockScaleK16M128x4 [16384,5120], both in q/k/value/z row order. W8
  * admits A16Only. For dense B=1, NVFP4 A16Only is registered through W=16 and AllowA4 for every
@@ -218,6 +265,27 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                                 const Tensor& initial_state_slots, Tensor& conv_record,
                                 Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                                 WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
+ * Returns the complete transient capacity of the corrected Q4/Q5 record form for an exact
+ * `batch_size` and every T in the inclusive interval, with `lora_rank` the largest leading rank
+ * any call evaluates. The domain is that of the uncorrected Q4/Q5 record form.
+ */
+[[nodiscard]] std::size_t gdn_input_proj_conv_record_lora_workspace_capacity_bytes(
+    std::int32_t lora_rank, std::int32_t batch_size, std::int32_t min_width,
+    std::int32_t max_width);
+
+/**
+ * gdn_input_proj_conv_record over the two-parent Q4/Q5 projection with a banked LoRA correction
+ * (see GdnInputLora). conv_record holds the corrected projection the convolution consumed, which
+ * is what a replay of the accepted prefix must start from.
+ */
+void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
+                                const Weight& value_z_weight, const GdnInputLora& lora,
+                                const Tensor& conv_weight, const Tensor& conv_states,
+                                const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
+                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
  * Single-parent record-producing form. Registered parents are W8G32_F16S [12288,2048] and NVFP4

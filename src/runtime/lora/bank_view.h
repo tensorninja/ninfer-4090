@@ -30,16 +30,22 @@ struct SiteWeights {
     Tensor b;
     std::size_t a_adapter_stride = 0;
     std::size_t b_adapter_stride = 0;
+    // The site's inventory group in the package's site table: an occupant trained this site
+    // exactly when its inventory holds the group.
+    std::uint32_t group = 0;
 
     [[nodiscard]] bool present() const noexcept { return a.data != nullptr; }
 };
 
 // Everything a package execution leaf needs to correct one site whose input it owns privately.
-// The family passes this only when the bank is resident and the site was trained.
+// The family passes this only when the bank is resident and the site was trained. `stored_rank`
+// is the bank rank; `rank` is the leading rank the call evaluates, which is lower when every
+// selected adapter trained at a lower rank (see ops::LoraGroup).
 struct Application {
     const SiteWeights* site     = nullptr;
     const Tensor* adapter_index = nullptr;
     std::int32_t rank           = 0;
+    std::int32_t stored_rank    = 0;
     std::int32_t slot_count     = 0;
 
     [[nodiscard]] bool active() const noexcept {

@@ -291,13 +291,42 @@ std::size_t composed_snapshot_capacity(std::int32_t channels, std::int32_t aggre
     return layout.peak_bytes(1);
 }
 
+// The registered Q4/Q5 correction sites: the concatenated q/k/value channels, then z.
+constexpr std::int32_t kLoraInputRows   = 5120;
+constexpr std::int32_t kLoraChannelRows = 10240;
+constexpr std::int32_t kLoraZRows       = 6144;
+
+void require_input_lora(const GdnInputLora& lora, const char* op) {
+    if (lora.group.site_count != 2) {
+        throw std::invalid_argument(std::string(op) +
+                                    ": LoRA group must carry the channel and z sites");
+    }
+    const std::array<std::int32_t, 2> rows{kLoraChannelRows, kLoraZRows};
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+        const LoraSite& site = lora.group.sites[index];
+        if (site.a == nullptr || site.b == nullptr) { continue; }
+        if (site.n != rows[index] || site.k != kLoraInputRows) {
+            throw std::invalid_argument(std::string(op) + ": LoRA site geometry is unregistered");
+        }
+    }
+}
+
+// Adds the correction to the projected plane and z before the convolution reads them.
+void apply_input_lora(const GdnInputLora* lora, const Tensor& x_flat, Tensor& projected_flat,
+                      Tensor& z_flat, WorkspaceArena& workspace, cudaStream_t stream) {
+    if (lora == nullptr) { return; }
+    std::array<Tensor*, 2> destinations{&projected_flat, &z_flat};
+    lora_delta_add(x_flat, lora->group, lora->adapter_index, destinations, workspace, stream);
+}
+
 template <class Project>
 void compose_batched_snapshot(const Tensor& x, const Tensor& conv_weight, Tensor& conv_states,
                               const Tensor& valid_columns, const Tensor& initial_state_slots,
                               const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                               Tensor& value, Tensor& z, std::int32_t query_rows,
                               std::int32_t key_rows, std::int32_t value_rows, ConvGeometry geometry,
-                              WorkspaceArena& workspace, cudaStream_t stream, Project&& project) {
+                              WorkspaceArena& workspace, cudaStream_t stream, Project&& project,
+                              const GdnInputLora* lora = nullptr) {
     const std::int32_t channels = query_rows + key_rows + value_rows;
     auto scope                  = workspace.scope();
     ProjectedWorkspace scratch =
@@ -306,6 +335,7 @@ void compose_batched_snapshot(const Tensor& x, const Tensor& conv_weight, Tensor
     Tensor x_flat = flatten_columns(x, x.ne[0], geometry);
     Tensor z_flat = flatten_columns(z, z.ne[0], geometry);
     project(x_flat, scratch.projected, z_flat);
+    apply_input_lora(lora, x_flat, scratch.projected, z_flat, workspace, stream);
 
     Tensor projected(scratch.projected.data, DType::BF16,
                      {channels, geometry.width, geometry.batch});
@@ -319,12 +349,13 @@ void compose_record(const Tensor& x, const Tensor& conv_weight, const Tensor& co
                     const Tensor& valid_columns, const Tensor& initial_state_slots,
                     Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                     ConvGeometry geometry, WorkspaceArena& workspace, cudaStream_t stream,
-                    Project&& project) {
+                    Project&& project, const GdnInputLora* lora = nullptr) {
     auto scope         = workspace.scope();
     Tensor x_flat      = flatten_columns(x, x.ne[0], geometry);
     Tensor record_flat = flatten_columns(conv_record, conv_record.ne[0], geometry);
     Tensor z_flat      = flatten_columns(z, z.ne[0], geometry);
     project(x_flat, record_flat, z_flat);
+    apply_input_lora(lora, x_flat, record_flat, z_flat, workspace, stream);
     detail::gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states, valid_columns,
                                              initial_state_slots, query, key, value, stream);
 }
@@ -731,13 +762,13 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
                                                             batch_size * max_width);
 }
 
-void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
-                                  const Weight& value_z_weight, const Tensor& conv_weight,
-                                  Tensor& conv_states, const Tensor& valid_columns,
-                                  const Tensor& initial_state_slots,
-                                  const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
-                                  Tensor& value, Tensor& z, WorkspaceArena& ws,
-                                  cudaStream_t stream) {
+namespace {
+
+void split_parent_snapshot(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
+                           const GdnInputLora* lora, const Tensor& conv_weight, Tensor& conv_states,
+                           const Tensor& valid_columns, const Tensor& initial_state_slots,
+                           const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
+                           Tensor& value, Tensor& z, WorkspaceArena& ws, cudaStream_t stream) {
     constexpr std::int32_t kHidden     = 5120;
     constexpr std::int32_t kQueryRows  = 2048;
     constexpr std::int32_t kKeyRows    = 2048;
@@ -758,31 +789,24 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
                         "gdn_input_proj_conv_snapshot", "value");
     require_conv_tensor(z, kZRows, geometry.width, geometry.batch, "gdn_input_proj_conv_snapshot",
                         "z");
+    if (lora != nullptr) { require_input_lora(*lora, "gdn_input_proj_conv_snapshot"); }
 
-    if (geometry.batch > 1) {
-        compose_batched_snapshot(
-            x, conv_weight, conv_states, valid_columns, initial_state_slots, snapshot_base_slots,
-            query, key, value, z, kQueryRows, kKeyRows, kValueRows, geometry, ws, stream,
-            [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
-                gdn_input_proj(x_flat, qk_weight, value_z_weight, projected, z_flat, stream);
-            });
-        return;
-    }
-
-    auto scope                 = ws.scope();
-    ProjectedWorkspace scratch = allocate_projected_workspace(ws, kChannels, geometry.width);
-    gdn_input_proj(x, qk_weight, value_z_weight, scratch.projected, z, stream);
-    detail::gdn_projected_conv_snapshot_launch(scratch.projected, conv_weight, conv_states,
-                                               valid_columns, initial_state_slots,
-                                               snapshot_base_slots, query, key, value, stream);
+    // B=1 and B>1 share one composition: project into a BF16 [C,B*W] plane, correct it, convolve.
+    compose_batched_snapshot(
+        x, conv_weight, conv_states, valid_columns, initial_state_slots, snapshot_base_slots, query,
+        key, value, z, kQueryRows, kKeyRows, kValueRows, geometry, ws, stream,
+        [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
+            gdn_input_proj(x_flat, qk_weight, value_z_weight, projected, z_flat, stream);
+        },
+        lora);
 }
 
-void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
-                                const Weight& value_z_weight, const Tensor& conv_weight,
-                                const Tensor& conv_states, const Tensor& valid_columns,
-                                const Tensor& initial_state_slots, Tensor& conv_record,
-                                Tensor& query, Tensor& key, Tensor& value, Tensor& z,
-                                WorkspaceArena& workspace, cudaStream_t stream) {
+void split_parent_record(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
+                         const GdnInputLora* lora, const Tensor& conv_weight,
+                         const Tensor& conv_states, const Tensor& valid_columns,
+                         const Tensor& initial_state_slots, Tensor& conv_record, Tensor& query,
+                         Tensor& key, Tensor& value, Tensor& z, WorkspaceArena& workspace,
+                         cudaStream_t stream) {
     constexpr std::int32_t kHidden     = 5120;
     constexpr std::int32_t kQueryRows  = 2048;
     constexpr std::int32_t kKeyRows    = 2048;
@@ -807,13 +831,90 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                         "z");
     require_record_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                               conv_record, query, key, value, z, workspace);
+    if (lora != nullptr) { require_input_lora(*lora, "gdn_input_proj_conv_record"); }
 
-    compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record,
-                   query, key, value, z, geometry, workspace, stream,
-                   [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
-                       gdn_input_proj(x_flat, qk_weight, value_z_weight, record_flat, z_flat,
-                                      stream);
-                   });
+    compose_record(
+        x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record, query, key,
+        value, z, geometry, workspace, stream,
+        [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
+            gdn_input_proj(x_flat, qk_weight, value_z_weight, record_flat, z_flat, stream);
+        },
+        lora);
+}
+
+std::size_t input_lora_capacity(std::int32_t lora_rank, std::int32_t batch_size,
+                                std::int32_t min_width, std::int32_t max_width) {
+    return lora_delta_add_workspace_capacity_bytes(lora_rank, 2, batch_size * min_width,
+                                                   batch_size * max_width);
+}
+
+} // namespace
+
+std::size_t gdn_input_proj_conv_snapshot_lora_workspace_capacity_bytes(std::int32_t lora_rank,
+                                                                       std::int32_t batch_size,
+                                                                       std::int32_t min_width,
+                                                                       std::int32_t max_width) {
+    require_snapshot_capacity_domain(batch_size, min_width, max_width);
+    WorkspaceLayoutBuilder layout;
+    (void)allocate_projected_workspace(layout, kLoraChannelRows, batch_size * max_width);
+    (void)layout.alloc_bytes(input_lora_capacity(lora_rank, batch_size, min_width, max_width));
+    return layout.peak_bytes(1);
+}
+
+std::size_t gdn_input_proj_conv_record_lora_workspace_capacity_bytes(std::int32_t lora_rank,
+                                                                     std::int32_t batch_size,
+                                                                     std::int32_t min_width,
+                                                                     std::int32_t max_width) {
+    require_record_capacity_domain(batch_size, min_width, max_width);
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(input_lora_capacity(lora_rank, batch_size, min_width, max_width));
+    return layout.peak_bytes(1);
+}
+
+void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
+                                  const Weight& value_z_weight, const Tensor& conv_weight,
+                                  Tensor& conv_states, const Tensor& valid_columns,
+                                  const Tensor& initial_state_slots,
+                                  const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
+                                  Tensor& value, Tensor& z, WorkspaceArena& ws,
+                                  cudaStream_t stream) {
+    split_parent_snapshot(x, qk_weight, value_z_weight, nullptr, conv_weight, conv_states,
+                          valid_columns, initial_state_slots, snapshot_base_slots, query, key,
+                          value, z, ws, stream);
+}
+
+void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
+                                  const Weight& value_z_weight, const GdnInputLora& lora,
+                                  const Tensor& conv_weight, Tensor& conv_states,
+                                  const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                  const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
+                                  Tensor& value, Tensor& z, WorkspaceArena& ws,
+                                  cudaStream_t stream) {
+    split_parent_snapshot(x, qk_weight, value_z_weight, &lora, conv_weight, conv_states,
+                          valid_columns, initial_state_slots, snapshot_base_slots, query, key,
+                          value, z, ws, stream);
+}
+
+void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
+                                const Weight& value_z_weight, const Tensor& conv_weight,
+                                const Tensor& conv_states, const Tensor& valid_columns,
+                                const Tensor& initial_state_slots, Tensor& conv_record,
+                                Tensor& query, Tensor& key, Tensor& value, Tensor& z,
+                                WorkspaceArena& workspace, cudaStream_t stream) {
+    split_parent_record(x, qk_weight, value_z_weight, nullptr, conv_weight, conv_states,
+                        valid_columns, initial_state_slots, conv_record, query, key, value, z,
+                        workspace, stream);
+}
+
+void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
+                                const Weight& value_z_weight, const GdnInputLora& lora,
+                                const Tensor& conv_weight, const Tensor& conv_states,
+                                const Tensor& valid_columns, const Tensor& initial_state_slots,
+                                Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
+                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream) {
+    split_parent_record(x, qk_weight, value_z_weight, &lora, conv_weight, conv_states,
+                        valid_columns, initial_state_slots, conv_record, query, key, value, z,
+                        workspace, stream);
 }
 
 void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value_z_weight,

@@ -37,8 +37,8 @@ DFlashFeatureSink make_dflash_prefill_sink(PrefillContext& state) {
 
 void configure_text_card(TextContext& card, const ExecutionCore& execution,
                          const ops::SamplingConfig* sampling, std::int32_t current_state_slot,
-                         std::int32_t turn_checkpoint_state_slot,
-                         std::uint32_t mtp_proposal_extent, std::int32_t adapter) {
+                         std::int32_t turn_checkpoint_state_slot, std::uint32_t mtp_proposal_extent,
+                         AdapterSelection adapter) {
     card.set_sampling(sampling);
     card.set_linear_state_slots(current_state_slot, turn_checkpoint_state_slot);
     card.set_gdn_state_action(GdnStateAction::UpdateInPlace, nullptr);

@@ -18,7 +18,9 @@
 // With a decision adapter it also gates the pointer-head region: planned only for a pool holding
 // a decision adapter, verbatim head bytes for a decision occupant, zeros for a generative one.
 // With two embedding adapters (NINFER_QWEN3_8_27B_LORA_EMBEDDING and _EMBEDDING_NARROW) it gates
-// the embedding-head region the same way (tests/targets/lora_embedding_pool.h).
+// the embedding-head region the same way (tests/targets/lora_embedding_pool.h). With an adapter
+// that trained every served module (NINFER_QWEN3_8_27B_LORA_ALL_LINEAR) it gates the GDN input
+// sites: served and staged by the groupwise-int profile, refused with a reason by NVFP4.
 #include "targets/qwen3_8_27b/impl/load/lora_bindings.h"
 
 #include "targets/lora_embedding_pool.h"
@@ -38,6 +40,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -45,7 +48,12 @@
 namespace {
 
 using namespace ninfer::runtime::lora;
-using ninfer::targets::qwen3_8_27b::detail::lora_pool_spec;
+using ninfer::targets::qwen3_8_27b::detail::WeightsProfile;
+
+ninfer::runtime::lora::PoolSpec lora_pool_spec() {
+    return ninfer::targets::qwen3_8_27b::detail::lora_pool_spec(
+        WeightsProfile::GroupwiseIntW8Endpoints);
+}
 
 int failures = 0;
 
@@ -267,6 +275,49 @@ void check_decision_pool(const char* generative, const char* decision) {
           "restaging the decision adapter leaves no residue of the generative occupant");
 }
 
+// An adapter that trained the GDN input projections. The groupwise-int profile serves those
+// sites, so the adapter's whole inventory enters the profile and stages exactly. The NVFP4 profile
+// has no LoRA form of that projection and must refuse the adapter by naming the object and the
+// remedy, never as an unknown object.
+void check_gdn_input_pool(const char* all_linear) {
+    PoolDirectory pool("gdn_input");
+    pool.add("all_linear", all_linear);
+
+    ninfer::LoraOptions options;
+    options.directory = pool.path();
+    options.slots     = 1;
+
+    try {
+        (void)discover_pool(
+            options, ninfer::targets::qwen3_8_27b::detail::lora_pool_spec(WeightsProfile::Nvfp4),
+            {});
+        check(false, "the NVFP4 profile refuses a GDN input adapter");
+    } catch (const std::invalid_argument& error) {
+        const std::string message = error.what();
+        check(message.find("/gdn/query_key_value/lora_") != std::string::npos ||
+                  message.find("/gdn/z/lora_") != std::string::npos,
+              "the NVFP4 refusal names a GDN input object: " + message);
+        check(message.find("is not served here") != std::string::npos &&
+                  message.find("in_proj_qkv") != std::string::npos,
+              "the NVFP4 refusal gives the reason and the remedy: " + message);
+    }
+
+    Discovery discovery = discover_pool(options, lora_pool_spec(), {});
+    check(discovery.pool.size() == 1, "the GDN input adapter entered the groupwise-int pool");
+    if (discovery.pool.size() != 1) { return; }
+    const SiteTable& table = discovery.spec.sites;
+    check(discovery.pool[0].inventory.site_count(table) == table.sites.size(),
+          "the adapter trains every groupwise-int site");
+
+    ninfer::DeviceContext device(0);
+    Bank bank(std::move(discovery), device);
+    bank.stage(0, 0, device);
+    const std::vector<unsigned char> slab = read_slot(bank, 0);
+    verify_staged_slab(bank, 0, slab);
+    std::cout << "  GDN input pool: " << bank.spec().sites.sites.size() << " sites in a "
+              << bank.profile().slab_bytes / (1024 * 1024) << " MiB slot\n";
+}
+
 } // namespace
 
 int main() {
@@ -275,11 +326,22 @@ int main() {
     const char* decision = env_or_null("NINFER_QWEN3_8_27B_LORA_DECISION");
     const char* embedding        = env_or_null("NINFER_QWEN3_8_27B_LORA_EMBEDDING");
     const char* embedding_narrow = env_or_null("NINFER_QWEN3_8_27B_LORA_EMBEDDING_NARROW");
+    const char* all_linear       = env_or_null("NINFER_QWEN3_8_27B_LORA_ALL_LINEAR");
     const bool embeddings        = embedding != nullptr && embedding_narrow != nullptr;
+    if (all_linear != nullptr) { check_gdn_input_pool(all_linear); }
     if (wide == nullptr || (narrow == nullptr && decision == nullptr && !embeddings)) {
-        std::cout << "skip: NINFER_QWEN3_8_27B_LORA_ZERO and NINFER_QWEN3_8_27B_LORA_GDN_ONLY, "
-                     "NINFER_QWEN3_8_27B_LORA_DECISION or NINFER_QWEN3_8_27B_LORA_EMBEDDING{,"
-                     "_NARROW} are required\n";
+        if (all_linear != nullptr) {
+            if (failures != 0) {
+                std::cerr << failures << " check(s) failed\n";
+                return 1;
+            }
+            std::cout << "ok\n";
+            return 0;
+        }
+        std::cout
+            << "skip: NINFER_QWEN3_8_27B_LORA_ALL_LINEAR, or NINFER_QWEN3_8_27B_LORA_ZERO and "
+               "NINFER_QWEN3_8_27B_LORA_GDN_ONLY, NINFER_QWEN3_8_27B_LORA_DECISION or "
+               "NINFER_QWEN3_8_27B_LORA_EMBEDDING{,_NARROW} are required\n";
         return 77;
     }
     if (decision != nullptr) { check_decision_pool(wide, decision); }

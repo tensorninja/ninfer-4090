@@ -94,9 +94,10 @@ Package::construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&
     return std::unique_ptr<LoadedModel>(new LoadedModel(std::move(impl)));
 }
 
-runtime::lora::Discovery Package::discover_lora(const EngineOptions& options) {
+runtime::lora::Discovery Package::discover_lora(const EngineOptions& options,
+                                                WeightsProfile weights_profile) {
     return runtime::lora::discover_pool(
-        options.lora, detail::lora_pool_spec(),
+        options.lora, detail::lora_pool_spec(weights_profile),
         artifact::FingerprintCacheOptions{.directory = options.continuation_cache.directory,
                                           .cache_namespace =
                                               options.continuation_cache.cache_namespace});
@@ -109,7 +110,7 @@ LoraAttachment Package::attach_lora(LoadedModel& model, runtime::lora::Discovery
     data.lora_bank            = std::make_unique<runtime::lora::Bank>(std::move(discovery), device);
     runtime::lora::Bank& bank = *data.lora_bank;
 
-    data.runtime.lora = detail::bind_lora_view(bank);
+    data.runtime.lora = detail::bind_lora_view(bank, model.impl_->weights_profile);
 
     LoraAttachment attachment;
     attachment.adapters     = runtime::lora::adapter_infos(bank);

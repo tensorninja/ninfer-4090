@@ -116,7 +116,9 @@ ConstructedTarget construct_registered(const EngineOptions& requested, DeviceCon
     };
     auto load_plan = plan_weights();
     runtime::lora::Discovery discovery;
-    if constexpr (Target::supports_lora) { discovery = Target::discover_lora(options); }
+    if constexpr (Target::supports_lora) {
+        discovery = Target::discover_lora(options, weights_profile);
+    }
     const auto plan_sequence = [&] {
         return Target::make_sequence_planner(device, options, weights_profile,
                                              discovery.startup_slots());

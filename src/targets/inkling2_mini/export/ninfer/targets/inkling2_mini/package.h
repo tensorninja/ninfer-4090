@@ -127,7 +127,8 @@ struct Package {
     [[nodiscard]] static std::unique_ptr<LoadedModel>
     construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&& materialized);
     [[nodiscard]] static detail::LoadInventory inventory(const LoadedModel& model);
-    [[nodiscard]] static runtime::lora::Discovery discover_lora(const EngineOptions& options);
+    [[nodiscard]] static runtime::lora::Discovery discover_lora(const EngineOptions& options,
+                                                                WeightsProfile weights_profile);
     [[nodiscard]] static LoraAttachment
     attach_lora(LoadedModel& model, runtime::lora::Discovery discovery, DeviceContext& device);
     // Inkling2 has no prefix checkpoint policy: its prompt boundaries are template blocks.

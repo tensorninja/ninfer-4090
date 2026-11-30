@@ -7,17 +7,28 @@ The conversion needs no base checkpoint: a LoRA ``A``/``B`` pair is independent
 of the weights it corrects, and every shape this target accepts is a registered
 constant in :mod:`tools.convert.qwen3_8_27b.lora_inventory`.
 
-Three transforms happen here and nowhere else:
+The site set comes from the complete ``lora_A``/``lora_B`` pairs the weights
+file holds, matched by their dotted module path against the pinned text-layer
+inventory.  ``target_modules`` may be a list of leaf or dotted names, a regex
+string or ``"all-linear"``.  The converter records it and cross-checks a list
+against the stored pairs, but its form never decides the site set.
+
+Four transforms happen here and nowhere else:
 
 * ``alpha / r`` (or ``alpha / sqrt(r)`` under rsLoRA) is folded into ``B``, so
   the engine carries no scale and the artifact is self-contained;
+* a rank below a registered bank rank is zero-padded up to it (``A`` gains zero
+  rows and ``B`` zero columns), which leaves ``B @ A`` exactly unchanged;
 * the fused query/gate attention parent is de-interleaved into its two row
   selections, which is exact because ``delta = B @ A`` makes a row slice of
   ``B`` a row slice of ``delta``;
 * everything is materialised as BF16, the only numeric format an adapter uses.
 
-An adapter that targets a module NInfer cannot correct after the fact is
-rejected by name, never silently dropped.
+The converter rejects, with the reason, an adapter that targets a module NInfer
+does not serve or a vision-tower or MTP module, or that carries DoRA
+magnitudes, a fully trained module copy (``modules_to_save``), a rank above
+the served maximum or a base other than Qwen3.8-27B.  It never drops such a
+module silently.
 
 ``--zero-sites`` writes a registered site's ``B`` plane as zeros while keeping
 its full inventory.  ``delta = B @ A`` is then exactly zero, so the site is
@@ -81,12 +92,29 @@ _HEAD_OBJECTS = {
     "key.bias": "decision/head/key/bias",
 }
 
-# PEFT stores `base_model.model.<module path>.lora_{A,B}.weight`. The module
-# path differs between the multimodal wrapper and a text-only load, so the
-# layer index and the module tail are matched as a suffix instead.
+# PEFT stores `base_model.model.<module path>.lora_{A,B}.weight`, some tools with the adapter name
+# before `.weight`. The module path differs between the multimodal wrapper and a text-only load
+# (`model.language_model.layers` or `model.layers`), so the prefix is checked separately.
 _KEY_PATTERN = re.compile(
-    r"(?:^|\.)layers\.(?P<layer>\d+)\.(?P<module>[A-Za-z0-9_.]+?)\.lora_(?P<side>[AB])\.weight$"
+    r"^(?P<prefix>(?:[A-Za-z0-9_]+\.)*?)layers\.(?P<layer>\d+)\.(?P<module>[A-Za-z0-9_.]+?)"
+    r"\.lora_(?P<side>[AB])(?:\.[A-Za-z0-9_]+)?\.weight$"
 )
+# The decoder stack is the only one whose layers are served. The Vision tower and the MTP draft
+# layer carry no adapter sites, and a leaf-name match must never carry their tensors into text.
+_TEXT_PREFIXES = re.compile(r"^(?:base_model\.model\.)?(?:model\.)?(?:language_model\.)?$")
+_VISION_PARTS = ("visual", "vision_tower", "vision_model", "vision")
+_MTP_PARTS = ("mtp",)
+
+# A base name names Qwen3.8-27B when its last path component carries it as a whole token, in any of
+# the spellings the Hub id, a local checkpoint directory or this repository's artifact name use. A
+# local export may append a suffix after a separator (`Qwen3.8-27B-nf4-20261019`); an alphanumeric
+# neighbour (`Qwen3.8-27B0`, `XQwen3.8-27B`) names some other model.
+_BASE_NAME = re.compile(r"(?<![a-z0-9])qwen3[._-]?8[._-]27b(?![a-z0-9])", re.IGNORECASE)
+
+# Initializations that move the adapter's starting term out of the base weights. The trained factors
+# then correct a modified base, and serve the original one only after PEFT converts them to plain
+# LoRA, which also resets init_lora_weights.
+_RESIDUAL_BASE_INITS = ("pissa", "olora", "corda", "loftq")
 
 
 class LoraConversionError(ValueError):
@@ -95,16 +123,34 @@ class LoraConversionError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class AdapterConfig:
+    # The rank the adapter was trained at; `scale` derives from it.
     rank: int
+    # The registered bank rank its factors are stored at, zero-padded.
+    storage_rank: int
     alpha: float
     scale: float
     use_rslora: bool
-    target_modules: tuple[str, ...]
+    # A list of leaf or dotted names, a regex string, "all-linear", or None.
+    target_modules: tuple[str, ...] | str | None
     base_model_name: str | None
 
 
 def _reject(message: str) -> None:
     raise LoraConversionError(message)
+
+
+def _check_base_model(name: object) -> str | None:
+    if name is None or name == "":
+        return None
+    if not isinstance(name, str):
+        _reject(f"base_model_name_or_path={name!r} is not a string")
+    leaf = name.rstrip("/").rsplit("/", 1)[-1]
+    if _BASE_NAME.search(leaf) is None:
+        _reject(
+            f"base_model_name_or_path {name!r} does not name a Qwen3.8-27B base; this converter "
+            "converts only adapters trained against Qwen3.8-27B"
+        )
+    return name
 
 
 def load_adapter_config(adapter_dir: Path) -> AdapterConfig:
@@ -118,18 +164,36 @@ def load_adapter_config(adapter_dir: Path) -> AdapterConfig:
         _reject(f"peft_type {peft_type!r} is not supported; only 'LORA' converts")
 
     for field, message in (
-        ("use_dora", "DoRA carries a per-row magnitude that no registered site stores"),
+        (
+            "use_dora",
+            "DoRA carries a per-row magnitude vector that no registered site stores; retrain "
+            "without DoRA",
+        ),
         ("use_qalora", "QALoRA is not a registered adapter form"),
         ("lora_bias", "LoRA bias terms are not a registered adapter form"),
     ):
         if raw.get(field):
             _reject(f"{field} is set: {message}")
 
+    init = raw.get("init_lora_weights", True)
+    if isinstance(init, str) and init.lower().startswith(_RESIDUAL_BASE_INITS):
+        _reject(
+            f"init_lora_weights={init!r} trains against base weights with the adapter's initial "
+            "term subtracted, so the factors do not correct the original base. Convert the "
+            "adapter PEFT saves with path_initial_model_for_weight_conversion, which is plain LoRA"
+        )
+
     bias = raw.get("bias", "none")
     if bias != "none":
         _reject(f"bias={bias!r} is not supported; train with bias='none'")
 
-    for field in ("modules_to_save", "trainable_token_indices", "target_parameters"):
+    if raw.get("modules_to_save"):
+        _reject(
+            f"modules_to_save is set to {raw['modules_to_save']!r}: those modules were trained "
+            "in full, and an adapter carries only low-rank factors, so NInfer would serve the "
+            "frozen base copy instead. Retrain without modules_to_save"
+        )
+    for field in ("trainable_token_indices", "target_parameters"):
         if raw.get(field):
             _reject(f"{field} is set; only plain low-rank linear sites convert")
 
@@ -147,10 +211,10 @@ def load_adapter_config(adapter_dir: Path) -> AdapterConfig:
             )
 
     rank = raw.get("r")
-    if not isinstance(rank, int):
+    if not isinstance(rank, int) or isinstance(rank, bool):
         _reject(f"adapter rank r={rank!r} is not an integer")
     try:
-        inventory.require_rank(rank)
+        storage_rank = inventory.storage_rank(rank)
     except ValueError as error:
         _reject(str(error))
 
@@ -159,40 +223,27 @@ def load_adapter_config(adapter_dir: Path) -> AdapterConfig:
         _reject(f"lora_alpha={alpha!r} is not a number")
     alpha = float(alpha)
 
+    # The scale belongs to the trained rank; padding to the storage rank adds only zeros.
     use_rslora = bool(raw.get("use_rslora", False))
     scale = alpha / (rank**0.5) if use_rslora else alpha / rank
 
     target_modules = raw.get("target_modules")
-    if isinstance(target_modules, str):
-        _reject(
-            "target_modules is a regex; convert with an explicit module-name list so the "
-            "registered site set is unambiguous"
-        )
-    if not target_modules:
-        _reject("target_modules is empty")
-    modules = tuple(sorted(str(item) for item in target_modules))
-
-    for module in modules:
-        if module in inventory.REJECTED_HF_MODULES:
-            _reject(
-                f"target module {module!r} has no registered NInfer site: "
-                f"{inventory.REJECTED_HF_MODULES[module]}. "
-                f"Retrain with target_modules limited to "
-                f"{sorted(inventory.SUPPORTED_HF_MODULES)}."
-            )
-        if module not in inventory.SUPPORTED_HF_MODULES:
-            _reject(
-                f"target module {module!r} is not a registered adapter site; supported modules "
-                f"are {sorted(inventory.SUPPORTED_HF_MODULES)}"
-            )
+    modules: tuple[str, ...] | str | None
+    if target_modules is None or isinstance(target_modules, str):
+        modules = target_modules
+    elif isinstance(target_modules, list) and all(isinstance(item, str) for item in target_modules):
+        modules = tuple(sorted(target_modules))
+    else:
+        _reject(f"target_modules={target_modules!r} is neither a string nor a list of names")
 
     return AdapterConfig(
         rank=rank,
+        storage_rank=storage_rank,
         alpha=alpha,
         scale=scale,
         use_rslora=use_rslora,
         target_modules=modules,
-        base_model_name=raw.get("base_model_name_or_path"),
+        base_model_name=_check_base_model(raw.get("base_model_name_or_path")),
     )
 
 
@@ -203,28 +254,77 @@ def load_adapter_tensors(adapter_dir: Path) -> dict[str, torch.Tensor]:
     return load_file(str(path))
 
 
+@dataclass(frozen=True, slots=True)
+class ModuleFactors:
+    """The ``lora_A``/``lora_B`` pair of one wrapped module."""
+
+    # The module's name in the base model, as PEFT matches ``target_modules`` against it, for
+    # example ``model.language_model.layers.3.self_attn.q_proj``.
+    path: str
+    sides: dict[str, torch.Tensor]
+
+
+# The PEFT wrapper adds this prefix to every key; the base model's module names do not carry it.
+_PEFT_WRAPPER_PREFIX = "base_model.model."
+
+
 def parse_adapter_state(
     state: dict[str, torch.Tensor],
-) -> dict[tuple[int, str], dict[str, torch.Tensor]]:
-    """Group ``lora_A``/``lora_B`` pairs by ``(layer, module tail)``."""
+) -> dict[tuple[int, str], ModuleFactors]:
+    """Group ``lora_A``/``lora_B`` pairs of the text decoder by ``(layer, dotted module path)``."""
 
-    entries: dict[tuple[int, str], dict[str, torch.Tensor]] = {}
+    magnitudes = sorted(key for key in state if "lora_magnitude_vector" in key)
+    if magnitudes:
+        _reject(
+            f"the adapter stores {len(magnitudes)} DoRA lora_magnitude_vector tensors, for "
+            f"example {magnitudes[0]}; DoRA carries a per-row magnitude that no registered site "
+            "stores. Retrain without DoRA"
+        )
+    vision = sorted(
+        key for key in state if any(part in _VISION_PARTS for part in key.split("."))
+    )
+    if vision:
+        _reject(
+            f"the adapter trains {len(vision)} vision-tower tensors, for example {vision[0]}; "
+            "NInfer's Vision tower carries no adapter sites. Retrain with target_modules limited "
+            "to the language model"
+        )
+    mtp = sorted(key for key in state if any(part in _MTP_PARTS for part in key.split(".")))
+    if mtp:
+        _reject(
+            f"the adapter trains {len(mtp)} MTP tensors, for example {mtp[0]}; the MTP draft "
+            "layer carries no adapter sites"
+        )
+
+    entries: dict[tuple[int, str], ModuleFactors] = {}
     unmatched: list[str] = []
     for key, value in state.items():
-        match = _KEY_PATTERN.search(key)
-        if match is None:
+        match = _KEY_PATTERN.match(key)
+        if match is None or _TEXT_PREFIXES.match(match.group("prefix")) is None:
             unmatched.append(key)
             continue
         layer = int(match.group("layer"))
+        if layer >= inventory.LAYERS:
+            _reject(f"{key} names layer {layer}; Qwen3.8-27B has {inventory.LAYERS} layers")
         module = match.group("module")
-        entries.setdefault((layer, module), {})[match.group("side")] = value
+        prefix = match.group("prefix").removeprefix(_PEFT_WRAPPER_PREFIX)
+        path = f"{prefix}layers.{layer}.{module}"
+        factors = entries.setdefault((layer, module), ModuleFactors(path=path, sides={}))
+        if factors.path != path:
+            _reject(f"layer {layer} module {module} is stored under {factors.path} and {path}")
+        factors.sides[match.group("side")] = value
     if unmatched:
+        reasons = []
+        for name, reason in inventory.NON_LAYER_MODULES.items():
+            if any(name in key.split(".") for key in unmatched):
+                reasons.append(f"{name}: {reason}")
+        detail = f" ({'; '.join(reasons)})" if reasons else ""
         _reject(
             f"{len(unmatched)} adapter tensors are outside the decoder layer stack, "
-            f"for example {sorted(unmatched)[:3]}"
+            f"for example {sorted(unmatched)[:3]}{detail}"
         )
-    for (layer, module), sides in entries.items():
-        missing = {"A", "B"} - set(sides)
+    for (layer, module), factors in entries.items():
+        missing = {"A", "B"} - set(factors.sides)
         if missing:
             _reject(f"layer {layer} module {module} is missing lora_{sorted(missing)[0]}")
     return entries
@@ -234,22 +334,41 @@ def _module_leaf(module: str) -> str:
     return module.rsplit(".", 1)[-1]
 
 
+def _targets(entry: str, path: str) -> bool:
+    """PEFT list semantics: an entry names a module by its whole path or a dotted suffix of it."""
+
+    return path == entry or path.endswith("." + entry)
+
+
 def resolve_sites(
-    entries: dict[tuple[int, str], dict[str, torch.Tensor]],
+    entries: dict[tuple[int, str], ModuleFactors],
     config: AdapterConfig,
 ) -> frozenset[str]:
     """Determine the registered site set and verify per-layer completeness."""
 
     present: dict[str, set[int]] = {}
+    unserved: dict[str, str] = {}
     for (layer, module), _sides in entries.items():
-        leaf = _module_leaf(module)
-        site_keys = inventory.SUPPORTED_HF_MODULES.get(leaf)
-        if site_keys is None:
-            reason = inventory.REJECTED_HF_MODULES.get(leaf)
-            detail = f": {reason}" if reason else ""
-            _reject(f"adapter targets module {leaf!r}, which has no registered site{detail}")
-        for site_key in site_keys:
+        if module not in inventory.TEXT_LAYER_MODULES:
+            expected = inventory.TEXT_MODULE_BY_LEAF.get(_module_leaf(module))
+            hint = f"; the text inventory names it {expected!r}" if expected else ""
+            _reject(
+                f"adapter targets layer module {module!r}, which is not a decoder linear of "
+                f"Qwen3.8-27B{hint}"
+            )
+        if module in inventory.UNSERVED_MODULES:
+            unserved[module] = inventory.UNSERVED_MODULES[module]
+            continue
+        for site_key in inventory.SITES_BY_MODULE[module]:
             present.setdefault(site_key, set()).add(layer)
+    if not entries:
+        _reject("the weights file stores no lora_A/lora_B pair")
+    if unserved:
+        detail = "; ".join(f"{module} is {reason}" for module, reason in sorted(unserved.items()))
+        _reject(
+            f"adapter targets modules NInfer does not serve: {detail}. Served modules are "
+            f"{sorted(inventory.SITES_BY_MODULE)}"
+        )
 
     for site_key, layers in sorted(present.items()):
         expected = set(inventory.SITE_BY_KEY[site_key].layers())
@@ -261,44 +380,34 @@ def resolve_sites(
                 f"{len(expected)}; missing={missing[:6]} unexpected={extra[:6]}"
             )
 
-    targeted_leaves = {leaf for leaf in config.target_modules}
-    resolved_leaves = {_module_leaf(module) for (_layer, module) in entries}
-    if targeted_leaves != resolved_leaves:
-        _reject(
-            f"adapter_config target_modules {sorted(targeted_leaves)} does not match the "
-            f"stored tensors {sorted(resolved_leaves)}"
+    # A list names every module PEFT wrapped, so a stored pair it does not name means the config
+    # and the weights file belong to different adapters. A regex or "all-linear" is not checked.
+    if isinstance(config.target_modules, tuple):
+        stray = sorted(
+            {
+                factors.path
+                for factors in entries.values()
+                if not any(_targets(entry, factors.path) for entry in config.target_modules)
+            }
         )
+        if stray:
+            _reject(
+                f"the weights file stores {len(stray)} modules that adapter_config "
+                f"target_modules {list(config.target_modules)} does not name, for example "
+                f"{stray[:3]}"
+            )
     return frozenset(present)
 
 
-def _site_source(
-    entries: dict[tuple[int, str], dict[str, torch.Tensor]],
-    layer: int,
-    site: inventory.LoraSiteSpec,
-) -> dict[str, torch.Tensor]:
-    key = (layer, site.hf_module)
-    if key in entries:
-        return entries[key]
-    leaf = _module_leaf(site.hf_module)
-    matches = [
-        value
-        for (entry_layer, module), value in entries.items()
-        if entry_layer == layer and _module_leaf(module) == leaf
-    ]
-    if len(matches) != 1:
-        _reject(f"layer {layer} site {site.key}: expected one {leaf} module, found {len(matches)}")
-    return matches[0]
-
-
 def build_site_tensors(
-    entries: dict[tuple[int, str], dict[str, torch.Tensor]],
+    entries: dict[tuple[int, str], ModuleFactors],
     layer: int,
     site: inventory.LoraSiteSpec,
     config: AdapterConfig,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(A, B)`` for one site: exact shapes, scale folded, BF16."""
+    """Return ``(A, B)`` for one site: storage-rank shapes, scale folded, BF16."""
 
-    sides = _site_source(entries, layer, site)
+    sides = entries[(layer, site.hf_module)].sides
     a = sides["A"].to(torch.float32)
     b = sides["B"].to(torch.float32)
 
@@ -319,9 +428,14 @@ def build_site_tensors(
         b = b.reshape(site.hf_heads, site.hf_head_rows, config.rank)
         b = b[:, site.hf_row_begin : site.hf_row_end, :]
         b = b.reshape(site.out_features, config.rank)
-    b = (b * config.scale).contiguous()
+    b = b * config.scale
 
-    return a.to(torch.bfloat16).contiguous(), b.to(torch.bfloat16).contiguous()
+    # Zero rows of A and zero columns of B add exact zeros to every entry of B @ A.
+    padded_a = torch.zeros(config.storage_rank, site.in_features, dtype=torch.bfloat16)
+    padded_b = torch.zeros(site.out_features, config.storage_rank, dtype=torch.bfloat16)
+    padded_a[: config.rank] = a.to(torch.bfloat16)
+    padded_b[:, : config.rank] = b.to(torch.bfloat16)
+    return padded_a, padded_b
 
 
 @dataclass(frozen=True, slots=True)
@@ -465,7 +579,7 @@ def convert(
                 "site must be present in the source adapter for the inventory to be preserved"
             )
 
-    specs = inventory.build_tensor_specs(config.rank, site_keys)
+    specs = inventory.build_tensor_specs(config.storage_rank, site_keys)
     if decision_head is not None:
         specs += inventory.decision_head_specs()
     container_specs: tuple[ArtifactTensorSpec | ArtifactResourceSpec, ...] = tuple(
@@ -508,8 +622,9 @@ def convert(
     writer.finish()  # raises unless every planned payload was written
 
     statistics = family_conversion.object_statistics(writer.objects)
-    # Storage is deliberately unchanged by masking, so `parameters` stays the inventory count and
-    # `effective_parameters` reports how much of it can still move an activation.
+    # Storage is deliberately unchanged by masking and padding, so `stored_parameters` counts the
+    # payload at the stored rank, while `effective_parameters` counts the trained factors of the
+    # sites that can still move an activation.
     live_sites = site_keys - zero_sites
     report: dict[str, object] = {
         "identity": {"model_id": identity.model_id, "weights_id": identity.weights_id},
@@ -520,14 +635,19 @@ def convert(
             "base_model_name_or_path": config.base_model_name,
         },
         "adapter": {
-            "rank": config.rank,
+            "rank": config.storage_rank,
+            "trained_rank": config.rank,
             "lora_alpha": config.alpha,
             "use_rslora": config.use_rslora,
             "folded_scale": config.scale,
-            "target_modules": list(config.target_modules),
+            "target_modules": (
+                list(config.target_modules)
+                if isinstance(config.target_modules, tuple)
+                else config.target_modules
+            ),
             "sites": sorted(site_keys),
             "zeroed_sites": sorted(zero_sites),
-            "parameters": inventory.parameter_count(config.rank, site_keys),
+            "stored_parameters": inventory.parameter_count(config.storage_rank, site_keys),
             "effective_parameters": (
                 inventory.parameter_count(config.rank, live_sites) if live_sites else 0
             ),
@@ -638,12 +758,18 @@ def main() -> None:
         print(f"  embedding adapter  D {head_metadata['embedding_dim']}  "
               f"matryoshka {head_metadata['matryoshka_dims']}  "
               f"release {head_metadata['release_date']}")
-    print(f"  rank {adapter['rank']}  alpha {adapter['lora_alpha']}  scale {adapter['folded_scale']}")
+    padded = (
+        f" (trained at {adapter['trained_rank']}, zero-padded)"
+        if adapter["trained_rank"] != adapter["rank"]
+        else ""
+    )
+    print(f"  rank {adapter['rank']}{padded}  alpha {adapter['lora_alpha']}  "
+          f"scale {adapter['folded_scale']}")
     print(f"  sites {', '.join(adapter['sites'])}")
     if adapter["zeroed_sites"]:
         print(f"  zeroed {', '.join(adapter['zeroed_sites'])}  "
-              f"({adapter['effective_parameters']} of {adapter['parameters']} parameters live)")
-    print(f"  {objects['count']} objects, {adapter['parameters']} parameters, "
+              f"({adapter['effective_parameters']} trained parameters live)")
+    print(f"  {objects['count']} objects, {adapter['stored_parameters']} stored parameters, "
           f"{report['artifact']['bytes']} bytes")
 
 

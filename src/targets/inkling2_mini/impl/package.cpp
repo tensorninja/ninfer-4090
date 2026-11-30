@@ -96,7 +96,7 @@ detail::LoadInventory Package::inventory(const LoadedModel& model) {
     };
 }
 
-runtime::lora::Discovery Package::discover_lora(const EngineOptions& options) {
+runtime::lora::Discovery Package::discover_lora(const EngineOptions& options, WeightsProfile) {
     return runtime::lora::discover_pool(
         options.lora, detail::lora_pool_spec(),
         artifact::FingerprintCacheOptions{.directory = options.continuation_cache.directory,

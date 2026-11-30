@@ -138,6 +138,7 @@ int run_dense_case(const char* label, const SiteShape& shape, std::int32_t rank,
 
     ops::LoraGroup group;
     group.rank          = rank;
+    group.stored_rank   = rank;
     group.adapter_count = adapter_count;
     group.site_count    = 1;
     group.sites[0]      = ops::LoraSite{
@@ -210,6 +211,7 @@ int run_canary_case(const char* label, const SiteShape& shape, std::int32_t rank
 
     ops::LoraGroup group;
     group.rank          = rank;
+    group.stored_rank   = rank;
     group.adapter_count = 1;
     group.site_count    = 1;
     group.sites[0]      = ops::LoraSite{
@@ -288,6 +290,7 @@ int run_group_routing_case(std::int32_t rank, std::int32_t tokens, std::int32_t 
 
     ops::LoraGroup group;
     group.rank          = rank;
+    group.stored_rank   = rank;
     group.adapter_count = adapter_count;
     group.site_count    = static_cast<std::int32_t>(shapes.size());
 
@@ -418,6 +421,7 @@ int run_base_column_is_untouched_case() {
 
     ops::LoraGroup group;
     group.rank          = kRank;
+    group.stored_rank   = kRank;
     group.adapter_count = 2;
     group.site_count    = 1;
     group.sites[0]      = ops::LoraSite{
@@ -463,6 +467,139 @@ int run_base_column_is_untouched_case() {
     return failures;
 }
 
+// A bank stored at rank 64 evaluated at a leading rank of 16. The trailing rows of A and
+// columns of B hold garbage, which the call must not read: the result follows the oracle over
+// the leading factors alone. With that remainder zeroed, the full-rank call must then produce
+// the same bits as the leading-rank call, which is what lets a caller that knows its adapter's
+// rank skip the zero padding.
+int run_leading_rank_case(std::int32_t tokens) {
+    constexpr std::int32_t kStored = 64, kRank = 16, kN = 1024, kK = 5120;
+    const std::vector<std::int32_t> adapters{1, -1, 0, 1};
+    const std::int32_t adapter_count = 2;
+    const std::size_t a_count        = static_cast<std::size_t>(adapter_count) * kStored * kK;
+    const std::size_t b_count        = static_cast<std::size_t>(adapter_count) * kN * kStored;
+    const std::size_t x_count        = static_cast<std::size_t>(kK) * tokens;
+    const std::size_t dest_count     = static_cast<std::size_t>(kN) * tokens;
+
+    std::vector<float> host_a(a_count), host_b(b_count), host_x(x_count), host_dest(dest_count);
+    fill_uniform(host_a, 71, -0.08f, 0.08f);
+    fill_uniform(host_b, 72, -0.08f, 0.08f);
+    fill_uniform(host_x, 73, -4.0f, 4.0f);
+    fill_uniform(host_dest, 74, -6.0f, 6.0f);
+    round_to_bf16(host_a);
+    round_to_bf16(host_b);
+    round_to_bf16(host_x);
+    round_to_bf16(host_dest);
+    // Negative zeros in every column, so the arms below see a zero correction meet a signed zero.
+    for (std::size_t index = 0; index < dest_count; index += 7) { host_dest[index] = -0.0f; }
+
+    // The leading factors, packed at rank 16, are what the oracle sees.
+    std::vector<float> lead_a(static_cast<std::size_t>(adapter_count) * kRank * kK);
+    std::vector<float> lead_b(static_cast<std::size_t>(adapter_count) * kN * kRank);
+    for (std::int32_t adapter = 0; adapter < adapter_count; ++adapter) {
+        for (std::int32_t r = 0; r < kRank; ++r) {
+            for (std::int32_t c = 0; c < kK; ++c) {
+                lead_a[(static_cast<std::size_t>(adapter) * kRank + r) * kK + c] =
+                    host_a[(static_cast<std::size_t>(adapter) * kStored + r) * kK + c];
+            }
+        }
+        for (std::int32_t row = 0; row < kN; ++row) {
+            for (std::int32_t r = 0; r < kRank; ++r) {
+                lead_b[(static_cast<std::size_t>(adapter) * kN + row) * kRank + r] =
+                    host_b[(static_cast<std::size_t>(adapter) * kN + row) * kStored + r];
+            }
+        }
+    }
+    const auto expected =
+        lora_oracle(host_dest, host_x, lead_a, lead_b, adapters, kN, kK, kRank, tokens);
+
+    const auto dest_bits = encode_bf16(host_dest);
+    GuardedDeviceBuffer device_a(a_count * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_b(b_count * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_x(x_count * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_dest(dest_count * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_index(adapters.size() * sizeof(std::int32_t));
+    device_a.copy_from_host(encode_bf16(host_a).data(), device_a.bytes());
+    device_b.copy_from_host(encode_bf16(host_b).data(), device_b.bytes());
+    device_x.copy_from_host(encode_bf16(host_x).data(), device_x.bytes());
+    device_dest.copy_from_host(dest_bits.data(), device_dest.bytes());
+    device_index.copy_from_host(adapters.data(), device_index.bytes());
+
+    ops::LoraGroup group;
+    group.rank          = kRank;
+    group.stored_rank   = kStored;
+    group.adapter_count = adapter_count;
+    group.site_count    = 1;
+    group.sites[0]      = ops::LoraSite{
+             .a                = device_a.data(),
+             .b                = device_b.data(),
+             .n                = kN,
+             .k                = kK,
+             .a_adapter_stride = static_cast<std::size_t>(kStored) * kK * sizeof(std::uint16_t),
+             .b_adapter_stride = static_cast<std::size_t>(kN) * kStored * sizeof(std::uint16_t),
+    };
+    Tensor x_tensor(device_x.data(), DType::BF16, {kK, tokens});
+    Tensor dest_tensor(device_dest.data(), DType::BF16, {kN, tokens});
+    Tensor index_tensor(device_index.data(), DType::I32,
+                        {static_cast<std::int32_t>(adapters.size())});
+    std::array<Tensor*, 1> destinations{&dest_tensor};
+    DeviceArena workspace(ops::lora_delta_add_workspace_capacity_bytes(kStored, 1, tokens, tokens) +
+                          4096);
+
+    const std::string label = "lora_delta_add leading rank T=" + std::to_string(tokens);
+    ops::lora_delta_add(x_tensor, group, index_tensor, destinations, workspace, nullptr);
+    cuda_synchronize();
+    const auto leading = from_device<std::uint16_t>(device_dest.data(), dest_count);
+    int failures = verify_pointwise(label.c_str(), from_device_bf16(device_dest.data(), dest_count),
+                                    expected, lora_bf16_criterion());
+
+    // Zero the remainder, as a bank stages a lower-rank adapter, and evaluate at full rank.
+    for (std::int32_t adapter = 0; adapter < adapter_count; ++adapter) {
+        for (std::int32_t r = kRank; r < kStored; ++r) {
+            for (std::int32_t c = 0; c < kK; ++c) {
+                host_a[(static_cast<std::size_t>(adapter) * kStored + r) * kK + c] = 0.0f;
+            }
+        }
+        for (std::int32_t row = 0; row < kN; ++row) {
+            for (std::int32_t r = kRank; r < kStored; ++r) {
+                host_b[(static_cast<std::size_t>(adapter) * kN + row) * kStored + r] = 0.0f;
+            }
+        }
+    }
+    device_a.copy_from_host(encode_bf16(host_a).data(), device_a.bytes());
+    device_b.copy_from_host(encode_bf16(host_b).data(), device_b.bytes());
+    device_dest.copy_from_host(dest_bits.data(), device_dest.bytes());
+    group.rank = kStored;
+    ops::lora_delta_add(x_tensor, group, index_tensor, destinations, workspace, nullptr);
+    cuda_synchronize();
+    failures += verify_exact((label + " equals zero-padded full rank").c_str(),
+                             from_device<std::uint16_t>(device_dest.data(), dest_count), leading);
+
+    // Adapter 1 never trained this site, so the union stages it as zeros. Its correction is then
+    // exactly zero, and its columns must keep the destination's bits, negative zeros included, as
+    // a call that skipped the site would.
+    for (std::size_t index = a_count / 2; index < a_count; ++index) { host_a[index] = 0.0f; }
+    for (std::size_t index = b_count / 2; index < b_count; ++index) { host_b[index] = 0.0f; }
+    device_a.copy_from_host(encode_bf16(host_a).data(), device_a.bytes());
+    device_b.copy_from_host(encode_bf16(host_b).data(), device_b.bytes());
+    device_dest.copy_from_host(dest_bits.data(), device_dest.bytes());
+    ops::lora_delta_add(x_tensor, group, index_tensor, destinations, workspace, nullptr);
+    cuda_synchronize();
+    std::vector<std::uint16_t> skipped = leading;
+    const std::int32_t span            = tokens / static_cast<std::int32_t>(adapters.size());
+    for (std::int32_t token = 0; token < tokens; ++token) {
+        if (adapters[static_cast<std::size_t>(token / span)] != 1) { continue; }
+        for (std::int32_t row = 0; row < kN; ++row) {
+            const std::size_t index = static_cast<std::size_t>(token) * kN + row;
+            skipped[index]          = dest_bits[index];
+        }
+    }
+    failures += verify_exact((label + " zero correction equals skipped site").c_str(),
+                             from_device<std::uint16_t>(device_dest.data(), dest_count), skipped);
+    failures += device_dest.verify_guards(label.c_str());
+    return failures;
+}
+
 int run_rejection_cases() {
     int failures = 0;
     GuardedDeviceBuffer buffer(1024);
@@ -474,6 +611,7 @@ int run_rejection_cases() {
 
     ops::LoraGroup valid;
     valid.rank          = 16;
+    valid.stored_rank   = 16;
     valid.adapter_count = 1;
     valid.site_count    = 1;
     valid.sites[0] = ops::LoraSite{.a                = buffer.data(),
@@ -498,6 +636,11 @@ int run_rejection_cases() {
     expect_throw("unregistered rank", [&] {
         ops::LoraGroup group = valid;
         group.rank           = 12;
+        ops::lora_delta_add(x, group, index, destinations, workspace, nullptr);
+    });
+    expect_throw("rank above stored rank", [&] {
+        ops::LoraGroup group = valid;
+        group.rank           = 32;
         ops::lora_delta_add(x, group, index, destinations, workspace, nullptr);
     });
     expect_throw("site count above bound", [&] {
@@ -596,6 +739,10 @@ int main() {
     failures += run_dense_case("lora_delta_add per-sequence routing",
                                SiteShape{"attention/key", 1024, 5120}, 16, 8, 4,
                                std::vector<std::int32_t>{3, -1, 1, 0}, 6161);
+
+    // Leading-rank evaluation of a wider bank, through both shrink kernels.
+    failures += run_leading_rank_case(4);
+    failures += run_leading_rank_case(32);
 
     failures += run_rejection_cases();
 

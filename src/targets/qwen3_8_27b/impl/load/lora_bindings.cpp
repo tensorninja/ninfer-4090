@@ -7,8 +7,10 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ninfer::targets::qwen3_8_27b::detail {
 namespace {
@@ -18,6 +20,7 @@ constexpr std::int32_t kQuerySize       = 6144;
 constexpr std::int32_t kKeyValueSize    = 1024;
 constexpr std::int32_t kAttentionValues = 6144;
 constexpr std::int32_t kGdnValues       = 6144;
+constexpr std::int32_t kGdnChannels     = 10240;
 constexpr std::int32_t kIntermediate    = 17408;
 static_assert(DecisionConfig::hidden == kHidden);
 
@@ -31,7 +34,10 @@ struct FullLayerSites {
     std::size_t down   = 0;
 };
 
+// The input-projection sites are absent from a profile that cannot serve them.
 struct GdnLayerSites {
+    std::optional<std::size_t> query_key_value;
+    std::optional<std::size_t> z;
     std::size_t output = 0;
     std::size_t down   = 0;
 };
@@ -40,13 +46,21 @@ struct QwenSiteTable {
     runtime::lora::SiteTable table;
     std::array<FullLayerSites, kFullAttentionLayers> full{};
     std::array<GdnLayerSites, kGdnLayers> gdn{};
+    // The GDN input-projection objects of a profile that does not serve them.
+    std::vector<runtime::lora::UnservedObject> unserved;
 };
+
+std::string layer_prefix(std::size_t layer) { return "text/layers/" + std::to_string(layer) + "/"; }
+
+bool is_full_layer(std::size_t layer) { return layer >= 3 && (layer - 3) % 4 == 0; }
 
 // Layers 3, 7, 11, ... are full attention; every other layer is Gated DeltaNet. Within a layer
 // the sites follow the projection order, and `query` and `gate` form one group: the attention
 // parent stores them as row selections of one module sharing one lora_a, so an adapter carries
-// both or neither.
-QwenSiteTable build_site_table() {
+// both or neither. The GDN input-projection sites follow every layer's original sites, so the
+// slab places them last; they exist only when the weights profile's GDN projection has a LoRA
+// form, which the groupwise-int split parents do and the NVFP4 single parent does not.
+QwenSiteTable build_site_table(bool gdn_input) {
     QwenSiteTable out;
     runtime::lora::SiteTable& table = out.table;
     const auto group                = [&](std::string label) {
@@ -69,8 +83,8 @@ QwenSiteTable build_site_table() {
     std::size_t full_index = 0;
     std::size_t gdn_index  = 0;
     for (std::size_t layer = 0; layer < kTextLayers; ++layer) {
-        const std::string prefix = "text/layers/" + std::to_string(layer) + "/";
-        if (layer >= 3 && (layer - 3) % 4 == 0) {
+        const std::string prefix = layer_prefix(layer);
+        if (is_full_layer(layer)) {
             FullLayerSites& sites          = out.full[full_index++];
             const std::uint32_t query_gate = group(prefix + "attention/query_gate");
             const std::string shared_a     = prefix + "attention/query_gate/lora_a";
@@ -88,20 +102,48 @@ QwenSiteTable build_site_table() {
             sites.down           = pair(prefix + "mlp/down", kIntermediate, kHidden);
         }
     }
+    gdn_index = 0;
+    for (std::size_t layer = 0; layer < kTextLayers; ++layer) {
+        if (is_full_layer(layer)) { continue; }
+        GdnLayerSites& sites     = out.gdn[gdn_index++];
+        const std::string prefix = layer_prefix(layer);
+        if (gdn_input) {
+            sites.query_key_value = pair(prefix + "gdn/query_key_value", kHidden, kGdnChannels);
+            sites.z               = pair(prefix + "gdn/z", kHidden, kGdnValues);
+            continue;
+        }
+        for (const char* path : {"gdn/query_key_value", "gdn/z"}) {
+            for (const char* factor : {"/lora_a", "/lora_b"}) {
+                out.unserved.push_back(runtime::lora::UnservedObject{
+                    .name   = prefix + path + factor,
+                    .reason = "the NVFP4 GDN input projection has no LoRA form; convert this "
+                              "adapter without in_proj_qkv and in_proj_z, or serve it on the "
+                              "groupwise-int artifact"});
+            }
+        }
+    }
     return out;
 }
 
-const QwenSiteTable& site_table() {
-    static const QwenSiteTable table = build_site_table();
-    return table;
+const QwenSiteTable& site_table(WeightsProfile weights_profile) {
+    static const QwenSiteTable split = build_site_table(true);
+    static const QwenSiteTable nvfp4 = build_site_table(false);
+    return weights_profile == WeightsProfile::Nvfp4 ? nvfp4 : split;
+}
+
+runtime::lora::SiteWeights optional_site(runtime::lora::Bank& bank,
+                                         std::optional<std::size_t> index) {
+    return index ? bank.site(*index) : runtime::lora::SiteWeights{};
 }
 
 } // namespace
 
-runtime::lora::PoolSpec lora_pool_spec() {
+runtime::lora::PoolSpec lora_pool_spec(WeightsProfile weights_profile) {
+    const QwenSiteTable& table = site_table(weights_profile);
     return runtime::lora::PoolSpec{
         .model_id = std::string(Package::model_id),
-        .sites    = site_table().table,
+        .sites    = table.table,
+        .unserved = table.unserved,
         .decision = runtime::lora::DecisionHeadSpec{.hidden      = DecisionConfig::hidden,
                                                     .pointer_dim = DecisionConfig::pointer_dim,
                                                     .delimiters = qwen3_8::kDecisionDelimiterNames},
@@ -112,8 +154,8 @@ runtime::lora::PoolSpec lora_pool_spec() {
     };
 }
 
-RuntimeModelView::Lora bind_lora_view(runtime::lora::Bank& bank) {
-    const QwenSiteTable& table = site_table();
+RuntimeModelView::Lora bind_lora_view(runtime::lora::Bank& bank, WeightsProfile weights_profile) {
+    const QwenSiteTable& table = site_table(weights_profile);
     RuntimeModelView::Lora view;
     static_cast<runtime::lora::BankView&>(view) = bank.view();
     for (std::size_t index = 0; index < kFullAttentionLayers; ++index) {
@@ -129,6 +171,8 @@ RuntimeModelView::Lora bind_lora_view(runtime::lora::Bank& bank) {
     for (std::size_t index = 0; index < kGdnLayers; ++index) {
         const GdnLayerSites& sites        = table.gdn[index];
         qwen3_8::LoraGdnLayerWeights& gdn = view.gdn_layers[index];
+        gdn.query_key_value               = optional_site(bank, sites.query_key_value);
+        gdn.z                             = optional_site(bank, sites.z);
         gdn.output                        = bank.site(sites.output);
         gdn.down                          = bank.site(sites.down);
     }

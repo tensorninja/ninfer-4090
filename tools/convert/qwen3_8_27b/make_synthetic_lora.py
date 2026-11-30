@@ -289,10 +289,18 @@ def write_adapter(
         raise ValueError(f"unknown kind {kind!r}; expected one of {list(KINDS)}")
     if variant not in VARIANTS:
         raise ValueError(f"unknown variant {variant!r}; expected one of {list(VARIANTS)}")
-    inventory.require_rank(rank)
+    # Any rank the converter accepts, so a sub-registered rank exercises its zero padding.
+    inventory.storage_rank(rank)
     inventory.require_sites(site_keys)
     if kind != "distinct" and variant != "a":
         raise ValueError("--variant applies only to --kind distinct")
+    if kind in ("canary", "distinct"):
+        needed = max(SITE_RANK_SLOT[key] for key in site_keys) + 1
+        if rank < needed:
+            raise ValueError(
+                f"a {kind} adapter over {sorted(site_keys)} needs rank {needed} or more: the "
+                "query and gate sites share one lora_A and take separate rank slots"
+            )
 
     state = build_state_dict(kind, rank, variant, seed, site_keys, sigma)
     config = build_adapter_config(rank, alpha, site_keys, use_rslora)

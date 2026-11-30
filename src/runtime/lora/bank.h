@@ -92,9 +92,19 @@ struct EmbeddingHeadSpec {
     std::string_view pooling_token;
 };
 
+// A registered object the package recognizes but this weights profile cannot serve, with the
+// reason the rejection names.
+struct UnservedObject {
+    std::string name;
+    std::string reason;
+};
+
 struct PoolSpec {
     std::string model_id;
     SiteTable sites;
+    // Objects of sites outside this weights profile. An artifact carrying one is rejected with its
+    // reason rather than as an unknown object.
+    std::vector<UnservedObject> unserved;
     // Absent for a package that serves no decisions: decision objects are then unregistered.
     std::optional<DecisionHeadSpec> decision;
     // Absent for a package that serves no embeddings: embedding objects are then unregistered.

@@ -172,7 +172,7 @@ schedule::PrefillContext ProgramImplCore::decision_prefill_context(SequenceState
                                     current_slot == checkpoint ? resident : checkpoint,
                                     0,
                                     nullptr,
-                                    lora_residency_.slot_of(sequence.adapter),
+                                    adapter_selection(sequence.adapter),
                                     qwen3_8::TextPhase::Decision,
                                     sequence.rope_delta};
 }

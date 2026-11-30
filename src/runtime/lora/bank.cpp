@@ -181,6 +181,12 @@ void read_inventory(const artifact::Reader& reader, const PoolSpec& spec,
     for (const artifact::ObjectDescriptor& object : reader.objects()) {
         const std::string_view name = artifact::object_name(object);
         if (!registered.contains(name)) {
+            for (const UnservedObject& unserved : spec.unserved) {
+                if (unserved.name == name) {
+                    throw artifact::ArtifactError("LoRA object '" + std::string(name) +
+                                                  "' is not served here: " + unserved.reason);
+                }
+            }
             throw artifact::ArtifactError("unregistered LoRA object '" + std::string(name) + "'");
         }
     }
@@ -594,6 +600,7 @@ SiteWeights bind_site(const SiteSpec& site, const SitePlan& plan, unsigned char*
     }
     view.a_adapter_stride = slab_bytes;
     view.b_adapter_stride = slab_bytes;
+    view.group            = site.group;
     return view;
 }
 

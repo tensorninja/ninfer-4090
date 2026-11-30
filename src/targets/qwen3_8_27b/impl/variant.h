@@ -1,6 +1,7 @@
 #pragma once
 
 #include "targets/qwen3_8_27b/impl/config.h"
+#include "ninfer/ops/gdn_input_proj.h"
 #include "targets/qwen3_8_27b/impl/load/bindings.h"
 #include <ninfer/targets/qwen3_8/runtime.h>
 
@@ -75,6 +76,21 @@ struct Variant {
         const Tensor& conv_states, const Tensor& valid_columns, const Tensor& initial_slots,
         Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value, Tensor& output_gate,
         qwen3_8::TextPhase phase, WorkspaceArena& workspace, cudaStream_t stream);
+    // The snapshot and record GDN projections with the registered q/k/value-channel and z
+    // corrections applied between the projection and the convolution. Only the groupwise-int
+    // split parents have this form; the NVFP4 profile registers neither site.
+    static void gdn_input_projection_snapshot_lora(
+        const Tensor& hidden, const GdnProjectionWeights& weights, const ops::GdnInputLora& lora,
+        const Tensor& conv_weight, Tensor& conv_states, const Tensor& valid_columns,
+        const Tensor& initial_slot, const Tensor& snapshot_base_slot, Tensor& query, Tensor& key,
+        Tensor& value, Tensor& output_gate, qwen3_8::TextPhase phase, WorkspaceArena& workspace,
+        cudaStream_t stream);
+    static void gdn_input_projection_record_lora(
+        const Tensor& hidden, const GdnProjectionWeights& weights, const ops::GdnInputLora& lora,
+        const Tensor& conv_weight, const Tensor& conv_states, const Tensor& valid_columns,
+        const Tensor& initial_slots, Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
+        Tensor& output_gate, qwen3_8::TextPhase phase, WorkspaceArena& workspace,
+        cudaStream_t stream);
     static void gdn_output_projection(const Tensor& hidden, const Weight& weight, Tensor& residual,
                                       qwen3_8::TextPhase phase, WorkspaceArena& workspace,
                                       cudaStream_t stream);
@@ -117,6 +133,12 @@ struct Variant {
     [[nodiscard]] static std::size_t gdn_input_projection_record_workspace_capacity_bytes(
         WeightsProfile weights_profile, qwen3_8::TextPhase phase, std::int32_t batch_size,
         std::int32_t first, std::int32_t last);
+    [[nodiscard]] static std::size_t gdn_input_projection_snapshot_lora_workspace_capacity_bytes(
+        WeightsProfile weights_profile, qwen3_8::TextPhase phase, std::int32_t rank,
+        std::int32_t batch_size, std::int32_t first, std::int32_t last);
+    [[nodiscard]] static std::size_t gdn_input_projection_record_lora_workspace_capacity_bytes(
+        WeightsProfile weights_profile, qwen3_8::TextPhase phase, std::int32_t rank,
+        std::int32_t batch_size, std::int32_t first, std::int32_t last);
     [[nodiscard]] static std::size_t
     gdn_output_projection_workspace_capacity_bytes(WeightsProfile weights_profile,
                                                    qwen3_8::TextPhase phase, std::int32_t first,

@@ -10,12 +10,14 @@
 
 namespace ninfer::targets::qwen3_8_27b::detail {
 
-// The registered sites, the identity adapters must carry, and the decision head geometry with
-// the family's delimiters.
-[[nodiscard]] runtime::lora::PoolSpec lora_pool_spec();
+// The sites `weights_profile` serves, the identity adapters must carry, and the decision and
+// embedding head geometry with the family's delimiters. The NVFP4 profile registers no GDN
+// input-projection site and names those objects as unserved.
+[[nodiscard]] runtime::lora::PoolSpec lora_pool_spec(WeightsProfile weights_profile);
 
-// The family view of a bank built from lora_pool_spec(): the shared view plus every layer's
-// site planes.
-[[nodiscard]] RuntimeModelView::Lora bind_lora_view(runtime::lora::Bank& bank);
+// The family view of a bank built from lora_pool_spec(weights_profile): the shared view plus
+// every layer's site planes.
+[[nodiscard]] RuntimeModelView::Lora bind_lora_view(runtime::lora::Bank& bank,
+                                                    WeightsProfile weights_profile);
 
 } // namespace ninfer::targets::qwen3_8_27b::detail

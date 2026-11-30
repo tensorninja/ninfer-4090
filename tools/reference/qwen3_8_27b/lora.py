@@ -33,6 +33,19 @@ _HF_HEAD_ROWS = 2 * CFG.head_dim
 
 _KEY = re.compile(r"layers\.(\d+)\.(.+)\.lora_([AB])\.weight$")
 
+_APPLIED_MODULES = frozenset(
+    {
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z",
+        "linear_attn.out_proj",
+        "mlp.down_proj",
+    }
+)
+
 
 class LoraAdapter:
     """Per-layer LoRA factors for the registered site table, applied in HF semantics."""
@@ -63,6 +76,10 @@ class LoraAdapter:
                 raise ValueError(f"adapter site {site} is missing an A or B factor")
             self.factors[site] = (pair["A"], pair["B"])
         self.modules = sorted({module for _, module in self.factors})
+        # A module this reference does not apply would silently drop the adapter's delta there.
+        unapplied = sorted(set(self.modules) - _APPLIED_MODULES)
+        if unapplied:
+            raise ValueError(f"the reference applies no LoRA delta at {unapplied}")
 
     def delta(self, layer: int, module: str, x: torch.Tensor) -> torch.Tensor | None:
         pair = self.factors.get((layer, module))
@@ -90,6 +107,15 @@ class LoraAdapter:
                                out: torch.Tensor) -> torch.Tensor:
         delta = self.delta(layer, "self_attn.o_proj", mixed)
         return out if delta is None else out + delta
+
+    def apply_gdn_input(self, layer: int, h: torch.Tensor, qkv: torch.Tensor) -> torch.Tensor:
+        """Correct the convolution input, in HF `in_proj_qkv` row order (query, key, value)."""
+        delta = self.delta(layer, "linear_attn.in_proj_qkv", h)
+        return qkv if delta is None else qkv + delta
+
+    def apply_gdn_z(self, layer: int, h: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        delta = self.delta(layer, "linear_attn.in_proj_z", h)
+        return z if delta is None else z + delta
 
     def apply_gdn_output(self, layer: int, mixed: torch.Tensor,
                          out: torch.Tensor) -> torch.Tensor:

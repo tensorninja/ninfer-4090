@@ -2691,6 +2691,7 @@ private:
     void lora_apply(std::initializer_list<LoraTarget> targets, const Tensor& adapters) {
         ops::LoraGroup group;
         group.rank          = model.lora->rank;
+        group.stored_rank   = model.lora->rank;
         group.adapter_count = static_cast<std::int32_t>(model.lora->slots);
         std::array<Tensor*, ops::kMaximumLoraSites> destinations{};
         std::array<Tensor, ops::kMaximumLoraSites> inputs{};

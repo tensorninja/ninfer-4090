@@ -116,7 +116,9 @@ struct Package {
                                             WeightsProfile weights_profile);
     [[nodiscard]] static std::unique_ptr<LoadedModel>
     construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&& materialized);
-    [[nodiscard]] static runtime::lora::Discovery discover_lora(const EngineOptions& options);
+    // The pool spec depends on the weights profile: NVFP4 serves no GDN input-projection site.
+    [[nodiscard]] static runtime::lora::Discovery discover_lora(const EngineOptions& options,
+                                                                WeightsProfile weights_profile);
     [[nodiscard]] static LoraAttachment
     attach_lora(LoadedModel& model, runtime::lora::Discovery discovery, DeviceContext& device);
     [[nodiscard]] static Frontend make_frontend(

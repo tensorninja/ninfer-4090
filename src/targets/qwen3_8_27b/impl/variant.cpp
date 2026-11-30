@@ -295,6 +295,49 @@ void Variant::gdn_input_projection_record(const Tensor& hidden, const GdnProject
                                     text_policy(fused), leaf_workspace, stream);
 }
 
+namespace {
+
+const SplitGdnInputProjectionPayload&
+split_gdn_input(const Variant::GdnProjectionWeights& weights) {
+    const auto* split = std::get_if<SplitGdnInputProjectionPayload>(&weights.input_projection);
+    if (split == nullptr) {
+        throw std::logic_error("the NVFP4 GDN input projection has no LoRA form");
+    }
+    return *split;
+}
+
+} // namespace
+
+void Variant::gdn_input_projection_snapshot_lora(
+    const Tensor& hidden, const GdnProjectionWeights& weights, const ops::GdnInputLora& lora,
+    const Tensor& conv_weight, Tensor& conv_states, const Tensor& valid_columns,
+    const Tensor& initial_slot, const Tensor& snapshot_base_slot, Tensor& query, Tensor& key,
+    Tensor& value, Tensor& output_gate, qwen3_8::TextPhase, WorkspaceArena& workspace,
+    cudaStream_t stream) {
+    const SplitGdnInputProjectionPayload& split = split_gdn_input(weights);
+    Tensor output_gate_view = output_gate.view({TextConfig::value_dim, hidden.ne[1], hidden.ne[2]});
+    ops::gdn_input_proj_conv_snapshot(hidden, split.query_key, split.value_z, lora, conv_weight,
+                                      conv_states, valid_columns, initial_slot, snapshot_base_slot,
+                                      query, key, value, output_gate_view, workspace, stream);
+}
+
+void Variant::gdn_input_projection_record_lora(
+    const Tensor& hidden, const GdnProjectionWeights& weights, const ops::GdnInputLora& lora,
+    const Tensor& conv_weight, const Tensor& conv_states, const Tensor& valid_columns,
+    const Tensor& initial_slots, Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
+    Tensor& output_gate, qwen3_8::TextPhase, WorkspaceArena& workspace, cudaStream_t stream) {
+    const SplitGdnInputProjectionPayload& split = split_gdn_input(weights);
+    auto workspace_scope                        = workspace.scope();
+    const DeviceSpan storage =
+        workspace.alloc_bytes(ops::gdn_input_proj_conv_record_lora_workspace_capacity_bytes(
+            lora.group.rank, hidden.ne[2], hidden.ne[1], hidden.ne[1]));
+    WorkspaceArena leaf_workspace(storage);
+    Tensor output_gate_view = output_gate.view({TextConfig::value_dim, hidden.ne[1], hidden.ne[2]});
+    ops::gdn_input_proj_conv_record(hidden, split.query_key, split.value_z, lora, conv_weight,
+                                    conv_states, valid_columns, initial_slots, conv_record, query,
+                                    key, value, output_gate_view, leaf_workspace, stream);
+}
+
 void Variant::gdn_output_projection(const Tensor& hidden, const Weight& weight, Tensor& residual,
                                     qwen3_8::TextPhase phase, WorkspaceArena& workspace,
                                     cudaStream_t stream) {
@@ -342,6 +385,7 @@ void Variant::post_mixer_lora(const Tensor& hidden, const PostMixerWeights& weig
 
     ops::LoraGroup group;
     group.rank          = lora.rank;
+    group.stored_rank   = lora.stored_rank;
     group.adapter_count = lora.slot_count;
     group.site_count    = 1;
     group.sites[0]      = ops::LoraSite{
@@ -501,6 +545,34 @@ std::size_t Variant::gdn_input_projection_record_workspace_capacity_bytes(
                             first, last));
     }
     throw std::logic_error("invalid 27B weights profile");
+}
+
+std::size_t Variant::gdn_input_projection_snapshot_lora_workspace_capacity_bytes(
+    WeightsProfile weights_profile, qwen3_8::TextPhase phase, std::int32_t rank,
+    std::int32_t batch_size, std::int32_t first, std::int32_t last) {
+    validate_token_interval(first, last);
+    // NVFP4 registers neither input-projection site, so its uncorrected leaf is the only one run.
+    if (weights_profile == WeightsProfile::Nvfp4) {
+        return gdn_input_projection_snapshot_workspace_capacity_bytes(weights_profile, phase,
+                                                                      batch_size, first, last);
+    }
+    return ops::gdn_input_proj_conv_snapshot_lora_workspace_capacity_bytes(rank, batch_size, first,
+                                                                           last);
+}
+
+std::size_t Variant::gdn_input_projection_record_lora_workspace_capacity_bytes(
+    WeightsProfile weights_profile, qwen3_8::TextPhase phase, std::int32_t rank,
+    std::int32_t batch_size, std::int32_t first, std::int32_t last) {
+    validate_token_interval(first, last);
+    if (weights_profile == WeightsProfile::Nvfp4) {
+        return gdn_input_projection_record_workspace_capacity_bytes(weights_profile, phase,
+                                                                    batch_size, first, last);
+    }
+    // The leaf allocates the call's exact capacity as one block, so reserve the widest call's.
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(ops::gdn_input_proj_conv_record_lora_workspace_capacity_bytes(
+        rank, batch_size, last, last));
+    return layout.peak_bytes(1);
 }
 
 std::size_t Variant::gdn_output_projection_workspace_capacity_bytes(WeightsProfile weights_profile,

@@ -502,6 +502,12 @@ bool ProgramImplCore::adapter_generating(std::int32_t adapter) const noexcept {
     return false;
 }
 
+schedule::AdapterSelection ProgramImplCore::adapter_selection(std::int32_t adapter) const {
+    if (adapter < 0) { return {}; }
+    return {.slot     = lora_residency_.slot_of(adapter),
+            .occupant = &model.lora->bank->pool()[static_cast<std::size_t>(adapter)]};
+}
+
 bool ProgramImplCore::ensure_adapter_resident(
     std::int32_t adapter, const std::function<void(std::uint32_t)>& release_retained) {
     if (adapter < 0) { return true; }
@@ -2943,7 +2949,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             LinearStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency),
             staged.initial_mtp_extent,
             dflash_host_ingress,
-            lora_residency_.slot_of(sequence.adapter),
+            adapter_selection(sequence.adapter),
             qwen3_8::TextPhase::Prefill,
             sequence.rope_delta};
 

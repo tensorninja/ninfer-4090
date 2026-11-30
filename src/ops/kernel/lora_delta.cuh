@@ -21,6 +21,7 @@ struct LoraLaunchParams {
     const int* adapters;
     float* temp; // [token, site, rank], complete FP32 A*x
     int site_count, adapter_stride;
+    int b_row; // stored rank: the row pitch of every B plane
 };
 
 __device__ __forceinline__ int adapter_of(const LoraLaunchParams& p, int token) {
@@ -141,7 +142,7 @@ __global__ void lora_expand(const __grid_constant__ LoraLaunchParams p, int firs
     const int slot = adapter_of(p, token);
     if (slot < 0) return;
     const int j   = (threadIdx.x % lanes) * 4;
-    const auto* b = s.b + slot * s.b_stride + static_cast<std::int64_t>(row) * Rank + j;
+    const auto* b = s.b + slot * s.b_stride + static_cast<std::int64_t>(row) * p.b_row + j;
     const auto t  = load_vec<float4>(
         p.temp + (static_cast<std::int64_t>(token) * p.site_count + site) * Rank + j);
     float v[4];
@@ -158,7 +159,9 @@ __global__ void lora_expand(const __grid_constant__ LoraLaunchParams p, int firs
     }
     float sum = fmaf(v[3], t.w, fmaf(v[2], t.z, fmaf(v[1], t.y, v[0] * t.x)));
     sum       = warp_reduce_sum<lanes>(sum, __activemask());
-    if (j == 0) {
+    // An exactly zero correction leaves y's bits alone. Rewriting bf16(y + 0) would turn -0 into
+    // +0, so a site evaluated against zero factors would differ from one that was skipped.
+    if (j == 0 && sum != 0.0F) {
         auto& y = s.dest[static_cast<std::int64_t>(token) * s.n + row];
         y       = __float2bfloat16_rn(float(y) + sum);
     }

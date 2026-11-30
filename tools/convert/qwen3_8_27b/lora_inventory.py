@@ -9,10 +9,14 @@ carries the pointer head and its ``decision/metadata`` resource (below).
 
 The registered site table below is the whole contract.  A site exists only
 where NInfer's schedule exposes a plain BF16 destination that a low-rank delta
-can accumulate into after the fused projection has run.  ``gate_proj``,
-``up_proj`` and the Gated DeltaNet input projections are deliberately absent:
-their deltas would have to land before ``silu(g) * u`` and before the fused
-causal convolution respectively, which no post-hoc additive pass can express.
+can accumulate into after the projection has run.  The Gated DeltaNet input
+projections qualify on the ``groupwise-int`` artifact because every one of its
+routes writes the BF16 pre-convolution plane and ``z`` before the convolution
+and the gated RMSNorm read them; the ``nvfp4`` artifact's fused routes do not,
+so its engine refuses those two sites at discovery.  ``gate_proj``,
+``up_proj``, ``in_proj_a`` and ``in_proj_b`` are not served yet.  Their deltas
+have to land inside ``ops::linear_swiglu`` before ``silu(g) * u`` and inside
+``ops::gdn_norm_gating_proj`` respectively.
 
 The vocabulary endpoints are absent for a different reason.  ``lm_head`` would
 satisfy that rule - its logits destination is already a plain contiguous BF16
@@ -58,8 +62,14 @@ QUERY_SIZE = QUERY_HEADS * QUERY_ROWS_PER_HEAD
 KV_SIZE = 1024
 ATTENTION_VALUE_DIM = 6144
 GDN_VALUE_DIM = 6144
+# The convolution input in HF `in_proj_qkv` row order: query 2048, key 2048, value 6144. The
+# artifact's Q4 `gdn/query_key` parent holds rows [0, 4096) and the value half of the Q5
+# `gdn/value_z` parent rows [4096, 10240), and every route concatenates them in that order.
+GDN_CONVOLUTION_DIM = 10240
 INTERMEDIATE = 17408
 
+# Bank ranks. A trained rank below a registered one is stored zero-padded to the next registered
+# rank, which leaves `B @ A` exactly unchanged.
 SUPPORTED_RANKS = (8, 16, 32, 64)
 MAXIMUM_RANK = 64
 
@@ -211,36 +221,94 @@ SITE_SPECS: tuple[LoraSiteSpec, ...] = (
         "mlp/down/lora_a",
         "mlp/down/lora_b",
     ),
+    # Appended after the original table so the per-site canary coordinates of the existing sites
+    # stay where they were.
+    _site(
+        "gdn/query_key_value",
+        "linear_attn.in_proj_qkv",
+        GDN,
+        HIDDEN,
+        GDN_CONVOLUTION_DIM,
+        "gdn/query_key_value/lora_a",
+        "gdn/query_key_value/lora_b",
+    ),
+    _site(
+        "gdn/z",
+        "linear_attn.in_proj_z",
+        GDN,
+        HIDDEN,
+        GDN_VALUE_DIM,
+        "gdn/z/lora_a",
+        "gdn/z/lora_b",
+    ),
 )
 
 SITE_BY_KEY: dict[str, LoraSiteSpec] = {spec.key: spec for spec in SITE_SPECS}
 SITE_KEYS: tuple[str, ...] = tuple(spec.key for spec in SITE_SPECS)
 
-# HF leaf module names a trained adapter may target, and the sites each one feeds.
-SUPPORTED_HF_MODULES: dict[str, tuple[str, ...]] = {}
-for _spec in SITE_SPECS:
-    _leaf = _spec.hf_module.rsplit(".", 1)[-1]
-    SUPPORTED_HF_MODULES.setdefault(_leaf, ())
-    SUPPORTED_HF_MODULES[_leaf] += (_spec.key,)
-
-# Rejected with an explicit message rather than silently dropped. These reasons define NInfer's
-# conversion boundary; training-side experiments are outside this repository.
-_SWIGLU_BLOCKER = (
-    "the delta must land before silu(gate) * up inside ops::linear_swiglu, which needs an "
-    "optional pre-activation addend in every schedule route"
+# The pinned decoder-layer linear inventory of the text model, by dotted module path inside one
+# layer. Every leaf name is unique across the three parents, so a leaf alone names one module.
+TEXT_LAYER_MODULES: tuple[str, ...] = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "linear_attn.in_proj_qkv",
+    "linear_attn.in_proj_z",
+    "linear_attn.in_proj_a",
+    "linear_attn.in_proj_b",
+    "linear_attn.out_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
 )
-REJECTED_HF_MODULES: dict[str, str] = {
-    "gate_proj": _SWIGLU_BLOCKER,
-    "up_proj": _SWIGLU_BLOCKER,
-    "in_proj_qkv": "the delta would have to land before the fused causal convolution and its SiLU",
-    "in_proj_z": "the delta would have to land before the fused causal convolution and its SiLU",
-    "in_proj_a": "fused into ops::gdn_norm_gating_proj",
-    "in_proj_b": "fused into ops::gdn_norm_gating_proj",
+TEXT_MODULE_BY_LEAF: dict[str, str] = {
+    module.rsplit(".", 1)[-1]: module for module in TEXT_LAYER_MODULES
+}
+
+# Served text modules and the sites each one feeds.
+SITES_BY_MODULE: dict[str, tuple[str, ...]] = {}
+for _spec in SITE_SPECS:
+    SITES_BY_MODULE.setdefault(_spec.hf_module, ())
+    SITES_BY_MODULE[_spec.hf_module] += (_spec.key,)
+
+# Text modules NInfer does not serve yet, and why. Rejected with this message rather than dropped.
+_SWIGLU_PENDING = (
+    "not served yet: its delta must land before silu(gate) * up inside ops::linear_swiglu"
+)
+_GATING_PENDING = "not served yet: its delta must land inside ops::gdn_norm_gating_proj"
+UNSERVED_MODULES: dict[str, str] = {
+    "mlp.gate_proj": _SWIGLU_PENDING,
+    "mlp.up_proj": _SWIGLU_PENDING,
+    "linear_attn.in_proj_a": _GATING_PENDING,
+    "linear_attn.in_proj_b": _GATING_PENDING,
+}
+
+# Modules outside the decoder layers, rejected with a reason.
+NON_LAYER_MODULES: dict[str, str] = {
     "lm_head": "the logits destination already satisfies the lora_delta_add contract, but this "
                "table and its object names are layer-indexed",
     "embed_tokens": "ops::embedding is a gather, so this needs a new Op computing "
                     "out[:, t] += B @ A[:, ids[t]]",
 }
+
+
+def storage_rank(rank: int) -> int:
+    """The registered bank rank an adapter trained at ``rank`` is stored at.
+
+    A rank below a registered one is zero-padded up to it: the added rows of ``A`` and columns of
+    ``B`` are zero, so ``B @ A`` is exactly the trained delta.
+    """
+
+    if rank < 1:
+        raise ValueError(f"LoRA rank {rank} must be positive")
+    for registered in SUPPORTED_RANKS:
+        if rank <= registered:
+            return registered
+    raise ValueError(
+        f"LoRA rank {rank} exceeds the served maximum {MAXIMUM_RANK}; retrain at rank "
+        f"{MAXIMUM_RANK} or lower"
+    )
 
 
 def require_rank(rank: int) -> int:
@@ -292,7 +360,16 @@ def build_tensor_specs(rank: int, site_keys: frozenset[str]) -> tuple[TensorSpec
 
 
 def parameter_count(rank: int, site_keys: frozenset[str]) -> int:
-    return sum(spec.shape[0] * spec.shape[1] for spec in build_tensor_specs(rank, site_keys))
+    """Factor parameters of ``site_keys`` at any positive ``rank``, trained or stored.
+
+    Every object has one rank extent, so the count is linear in the rank.
+    """
+
+    if rank < 1:
+        raise ValueError(f"LoRA rank {rank} must be positive")
+    unit = SUPPORTED_RANKS[0]
+    per_unit = sum(spec.shape[0] * spec.shape[1] for spec in build_tensor_specs(unit, site_keys))
+    return per_unit // unit * rank
 
 
 ALL_SITE_KEYS: frozenset[str] = frozenset(SITE_KEYS)
@@ -379,18 +456,22 @@ __all__ = [
     "DECISION_READOUT",
     "EMBEDDING_POOLING_TOKEN",
     "FULL_ATTENTION_LAYERS",
+    "GDN_CONVOLUTION_DIM",
     "GDN_LAYERS",
     "LAYERS",
     "LoraSiteSpec",
     "MAXIMUM_RANK",
     "MODEL_ID",
+    "NON_LAYER_MODULES",
     "RECIPE_ID",
-    "REJECTED_HF_MODULES",
     "SITE_BY_KEY",
     "SITE_KEYS",
     "SITE_SPECS",
-    "SUPPORTED_HF_MODULES",
+    "SITES_BY_MODULE",
     "SUPPORTED_RANKS",
+    "TEXT_LAYER_MODULES",
+    "TEXT_MODULE_BY_LEAF",
+    "UNSERVED_MODULES",
     "WEIGHTS_ID",
     "a_object_name",
     "b_object_name",
@@ -399,4 +480,5 @@ __all__ = [
     "parameter_count",
     "require_rank",
     "require_sites",
+    "storage_rank",
 ]

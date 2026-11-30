@@ -207,7 +207,8 @@ int main() {
 
 #if NINFER_BUILD_QWEN3_8_27B
     const PoolSpec inkling = lora_pool_spec();
-    const PoolSpec qwen    = ninfer::targets::qwen3_8_27b::detail::lora_pool_spec();
+    const PoolSpec qwen    = ninfer::targets::qwen3_8_27b::detail::lora_pool_spec(
+        ninfer::targets::qwen3_8_27b::detail::WeightsProfile::GroupwiseIntW8Endpoints);
     check_refused(attention, qwen, inkling.model_id, "a Qwen pool refuses an Inkling adapter");
     if (const char* qwen_adapter = env_or_null("NINFER_QWEN3_8_27B_LORA_ZERO")) {
         check_refused(qwen_adapter, inkling, qwen.model_id,

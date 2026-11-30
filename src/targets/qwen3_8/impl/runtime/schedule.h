@@ -56,8 +56,8 @@ struct PrefillContext {
     std::uint32_t mtp_proposal_extent                       = 0;
     const qwen3_8::DFlashDecodeIngress* dflash_host_ingress = nullptr;
     // A prefill chunk carries exactly one sequence, so its LoRA selection is a scalar rather than
-    // the per-row vector the batched decode paths bind. -1 selects the base weights.
-    std::int32_t adapter = -1;
+    // the per-row vector the batched decode paths bind. Slot -1 selects the base weights.
+    AdapterSelection adapter;
     // Decision for every unit of a System One decision, which admits no INT8 activations.
     qwen3_8::TextPhase phase = qwen3_8::TextPhase::Prefill;
     std::int32_t rope_delta  = 0;
@@ -137,8 +137,8 @@ struct TargetVerifyFrameView {
 
 void configure_text_card(TextContext& card, const ExecutionCore& execution,
                          const ops::SamplingConfig* sampling, std::int32_t current_state_slot,
-                         std::int32_t turn_checkpoint_state_slot,
-                         std::uint32_t mtp_proposal_extent, std::int32_t adapter);
+                         std::int32_t turn_checkpoint_state_slot, std::uint32_t mtp_proposal_extent,
+                         AdapterSelection adapter);
 void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
                           TextContext& card, TargetVerifyFrameView frame,
                           ops::GqaExecutionEnvelope envelope);

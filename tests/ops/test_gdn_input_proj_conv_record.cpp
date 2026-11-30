@@ -1,12 +1,15 @@
 #include "ninfer/ops/gdn_input_proj.h"
 
+#include "ops/gdn_input_lora_fixture.h"
 #include "ops/input_projection_test_common.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -20,6 +23,9 @@ namespace {
 
 constexpr std::int32_t kQueryRows = 2048;
 constexpr std::int32_t kKeyRows   = 2048;
+// The corrected record rounds the projected plane to BF16 twice, once as the base projection and
+// once after the correction is added, so each element carries up to one BF16 ulp.
+constexpr ReductionCriterion kGdnInputProjConvRecordLoraTolerance{4.5e-3, 4.0e-3, 4.5e-3};
 
 std::vector<std::uint16_t> make_bf16_bits(std::size_t elements, std::uint32_t seed, float low,
                                           float high) {
@@ -82,12 +88,42 @@ int verify_conv_record(std::string_view label, const std::vector<std::uint16_t>&
     return 0;
 }
 
+// The FP64 value of conv_record row `row` at aggregate column `flat_column`, whose activation
+// column is `x`.
+using RecordOracle =
+    std::function<double(std::int32_t row, std::int32_t flat_column, const float* x)>;
+
+// Checks the valid conv_record columns against the FP64 oracle on rows sampled across q, k and
+// value. The padded tail has no defined content and is not read.
+int verify_record_oracle(std::string_view label, const std::vector<double>& record,
+                         std::int32_t channels, std::int32_t hidden, std::int32_t width,
+                         std::int32_t batch, const std::vector<std::int32_t>& valid_columns,
+                         const std::vector<float>& activation, const RecordOracle& oracle) {
+    std::vector<double> actual;
+    std::vector<double> expected;
+    for (std::int32_t batch_row = 0; batch_row < batch; ++batch_row) {
+        for (std::int32_t token = 0; token < valid_columns[static_cast<std::size_t>(batch_row)];
+             ++token) {
+            const std::int32_t flat_column = batch_row * width + token;
+            const float* column =
+                activation.data() + static_cast<std::size_t>(flat_column) * hidden;
+            for (const std::int32_t row : sampled_rows(channels, 32)) {
+                actual.push_back(record[static_cast<std::size_t>(flat_column) * channels + row]);
+                expected.push_back(oracle(row, flat_column, column));
+            }
+        }
+    }
+    return compare(std::string(label) + " conv record", actual, expected,
+                   kGdnInputProjConvRecordLoraTolerance);
+}
+
 template <class SnapshotLaunch, class RecordLaunch>
 int run_case(std::string_view label, std::int32_t hidden, std::int32_t value_rows,
              std::int32_t z_rows, std::int32_t width, std::int32_t batch,
              std::vector<std::int32_t> valid_columns, std::size_t snapshot_workspace_bytes,
              std::size_t record_workspace_bytes, SnapshotLaunch&& snapshot_launch,
-             RecordLaunch&& record_launch, std::uint32_t seed) {
+             RecordLaunch&& record_launch, std::uint32_t seed,
+             const RecordOracle& record_oracle = {}) {
     const std::int32_t channels          = kQueryRows + kKeyRows + value_rows;
     const std::int32_t aggregate_columns = width * batch;
     const std::int32_t slots             = aggregate_columns + batch + 1;
@@ -172,6 +208,10 @@ int run_case(std::string_view label, std::int32_t hidden, std::int32_t value_row
         from_device<std::uint16_t>(record_state, state_before.size());
     failures += verify_conv_record(label, snapshot_state_after, conv_record.bits(), channels, width,
                                    batch, valid_columns, snapshot_bases);
+    if (record_oracle) {
+        failures += verify_record_oracle(label, conv_record.values(), channels, hidden, width,
+                                         batch, valid_columns, activation, record_oracle);
+    }
     failures +=
         verify_equal(std::string(label) + " source state", state_before, record_state_after);
 
@@ -237,6 +277,50 @@ int run_q4_q5() {
     failures += run(7, 1, {5}, 1431U);
     failures += run(16, 1, {}, 1441U);
     failures += run(6, 8, {6, 5, 4, 3, 2, 1, 6, 2}, 1451U);
+
+    // The corrected forms: the record must hold the corrected projection the snapshot's newest
+    // column holds, every output must match the corrected snapshot bit for bit, and the valid
+    // record columns must match the FP64 projection plus delta.
+    const auto run_lora = [&](std::int32_t width, std::int32_t batch,
+                              std::vector<std::int32_t> valid, std::vector<std::int32_t> selectors,
+                              std::array<bool, 2> active, std::uint32_t seed) {
+        const std::int32_t columns = width * batch;
+        const GdnInputLoraFixture fixture(2, 16, 16, std::move(selectors), seed + 7U, active);
+        const std::size_t snapshot_bytes =
+            ops::gdn_input_proj_conv_snapshot_lora_workspace_capacity_bytes(16, batch, width,
+                                                                            width);
+        const std::size_t record_bytes =
+            ops::gdn_input_proj_conv_record_lora_workspace_capacity_bytes(16, batch, width, width);
+        return run_case(
+            "Q4/Q5 LoRA B=" + std::to_string(batch) + " T=" + std::to_string(width), kHidden,
+            kValueRows, kZRows, width, batch, std::move(valid), snapshot_bytes, record_bytes,
+            [&](const Tensor& x, const Tensor& conv, Tensor& state, const Tensor& valid_columns,
+                const Tensor& initial, const Tensor& snapshot_base, Tensor& q, Tensor& k, Tensor& v,
+                Tensor& z, WorkspaceArena& workspace) {
+                ops::gdn_input_proj_conv_snapshot(x, qk.view(), value_z.view(), fixture.lora(),
+                                                  conv, state, valid_columns, initial,
+                                                  snapshot_base, q, k, v, z, workspace, nullptr);
+            },
+            [&](const Tensor& x, const Tensor& conv, const Tensor& state,
+                const Tensor& valid_columns, const Tensor& initial, Tensor& record, Tensor& q,
+                Tensor& k, Tensor& v, Tensor& z, WorkspaceArena& workspace) {
+                ops::gdn_input_proj_conv_record(x, qk.view(), value_z.view(), fixture.lora(), conv,
+                                                state, valid_columns, initial, record, q, k, v, z,
+                                                workspace, nullptr);
+            },
+            seed,
+            [&](std::int32_t row, std::int32_t flat_column, const float* column) {
+                const double base =
+                    row < kQueryRows + kKeyRows
+                        ? quantized_weight::dot_fp64(qk.host, row, column, kHidden)
+                        : quantized_weight::dot_fp64(value_z.host, row - kQueryRows - kKeyRows,
+                                                     column, kHidden);
+                return base + fixture.delta(0, row, flat_column, columns, column);
+            });
+    };
+    failures += run_lora(4, 1, {3}, {1}, {true, true}, 1461U);
+    failures += run_lora(5, 3, {5, 2, 4}, {0, -1, 1}, {true, true}, 1471U);
+    failures += run_lora(3, 2, {2, 3}, {1, 0}, {true, false}, 1481U);
     failures += qk.verify_preserved("Q4 record qk weight");
     failures += value_z.verify_preserved("Q5 record value/z weight");
     return failures;

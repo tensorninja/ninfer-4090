@@ -11,6 +11,7 @@
 #include "core/weight.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/gqa_attention.h"
+#include "ninfer/ops/lora.h"
 #include "runtime/decision/plan.h"
 #include <ninfer/targets/qwen3_8/decoder_state.h>
 #include <ninfer/targets/qwen3_8/prepared_prompt.h>
@@ -24,6 +25,10 @@
 #include <span>
 #include <stdexcept>
 #include <vector>
+
+namespace ninfer::runtime::lora {
+struct PoolEntry;
+}
 
 namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS::schedule {
 
@@ -82,6 +87,13 @@ struct DecisionImages {
     const Tensor* store = nullptr;
     std::span<const std::uint32_t> item_rows;
     std::span<const runtime::decision::ImageRun> runs;
+};
+
+// The LoRA selection of a call that carries one sequence: the bank slot it reads (-1 for the base
+// weights) and the pool entry resident there, which the Program resolves from its slot residency.
+struct AdapterSelection {
+    std::int32_t slot                        = -1;
+    const runtime::lora::PoolEntry* occupant = nullptr;
 };
 
 // One registered site paired with the destination it corrects.
@@ -219,8 +231,12 @@ public:
     // routes that carry one sequence (prefill and the single-sequence schedules); -1 keeps the
     // base weights and suppresses every LoRA launch. `set_active_adapters` binds a device-resident
     // per-sequence selector produced by a batched round's ingress.
-    void set_adapter(std::int32_t index) noexcept { uniform_adapter_ = index; }
-    void set_active_adapters(const Tensor* adapters) noexcept { active_adapters_ = adapters; }
+    void set_adapter(AdapterSelection selection) noexcept { uniform_adapter_ = selection; }
+
+    void set_active_adapters(const Tensor* adapters) noexcept {
+        active_adapters_  = adapters;
+        uniform_occupant_ = nullptr;
+    }
 
     void set_linear_state_slots(std::int32_t current_slot, std::int32_t turn_checkpoint_slot);
     void set_gdn_state_action(GdnStateAction action, const GdnReplayRecords* replay_records);
@@ -300,6 +316,16 @@ private:
     [[nodiscard]] const MtpW& mtp_weights() const;
     void lora_apply(std::initializer_list<LoraDestination> sites, const Tensor& input,
                     cudaStream_t stream);
+    // Whether the call in flight corrects `site`, and the leading rank it evaluates. A call
+    // routed to one resident slot evaluates only the sites its occupant trained, at the
+    // occupant's own rank; any other call evaluates the bank profile at the bank rank.
+    [[nodiscard]] bool lora_corrects(const runtime::lora::SiteWeights* site) const;
+    [[nodiscard]] std::int32_t lora_rank() const;
+    // The group of `sites` the call corrects, in order, with inactive entries for the others;
+    // empty (site_count zero) when it corrects none of them.
+    [[nodiscard]] ops::LoraGroup
+    lora_group(std::initializer_list<const runtime::lora::SiteWeights*> sites,
+               std::initializer_list<std::int32_t> rows, std::int32_t columns) const;
     // Materializes the uniform adapter choice into workspace-backed device storage and binds it
     // for the current call. A no-op when no bank is resident or the base weights are selected.
     void bind_uniform_adapter(cudaStream_t stream);
@@ -368,7 +394,9 @@ private:
     // call; B entries route per sequence. Null whenever the bank is unused.
     const Tensor* active_adapters_                        = nullptr;
     Tensor uniform_adapter_storage_;
-    std::int32_t uniform_adapter_                         = -1;
+    AdapterSelection uniform_adapter_;
+    // The uniform selection's occupant, bound with the selector; null for a batched or base call.
+    const runtime::lora::PoolEntry* uniform_occupant_     = nullptr;
     const Tensor* active_linear_state_slots_              = nullptr;
     const Tensor* active_valid_columns_                   = nullptr;
     const Tensor* active_backend_kv_table_rows_           = nullptr;

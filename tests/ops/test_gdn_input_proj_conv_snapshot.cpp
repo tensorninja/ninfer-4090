@@ -1,5 +1,6 @@
 #include "ninfer/ops/gdn_input_proj.h"
 
+#include "ops/gdn_input_lora_fixture.h"
 #include "ops/input_projection_test_common.h"
 
 #include <cuda_runtime.h>
@@ -22,6 +23,10 @@ namespace {
 // This criterion belongs to the complete A16 fused projection/conv/snapshot Op.
 constexpr ReductionCriterion kGdnInputProjConvSnapshotA16Tolerance{3.15e-3, 4.0e-3, 3.2e-3};
 constexpr ReductionCriterion kGdnInputProjConvSnapshotA4Tolerance{0.16, 4.0e-3, 0.16};
+// The LoRA form rounds the projected plane to BF16 twice, once as the base projection and once
+// after the correction is added, so each convolution input carries up to one BF16 ulp rather
+// than half of one.
+constexpr ReductionCriterion kGdnInputProjConvSnapshotLoraTolerance{4.5e-3, 4.0e-3, 4.5e-3};
 
 constexpr std::int32_t kQueryRows = 2048;
 constexpr std::int32_t kKeyRows   = 2048;
@@ -552,6 +557,63 @@ int run_q4_q5() {
         });
     failures += query_key.verify_preserved("batched Q4/Q5 query/key weight");
     failures += value_z_weight.verify_preserved("batched Q4/Q5 value/z weight");
+
+    // The banked correction of the projected channels and z, added before the convolution: the
+    // oracle convolves and snapshots projection + delta. Uniform, per-sequence (with a base row
+    // and a mixed-width batch) and per-column routing; the B=8 case evaluates a rank-8 leading
+    // slice of a rank-16 bank, and the last case corrects z alone.
+    struct LoraCase {
+        const char* label;
+        std::int32_t width;
+        std::int32_t batch;
+        std::vector<std::int32_t> valid;
+        std::vector<std::int32_t> selectors;
+        std::int32_t rank;
+        std::array<bool, 2> active;
+    };
+
+    const std::vector<LoraCase> lora_cases{
+        {"Q4/Q5 LoRA B=1 W=1", 1, 1, {}, {1}, 16, {true, true}},
+        {"Q4/Q5 LoRA B=1 W=5", 5, 1, {}, {0}, 16, {true, true}},
+        {"Q4/Q5 LoRA B=3 W=4", 4, 3, {4, 2, 1}, {1, -1, 0}, 16, {true, true}},
+        {"Q4/Q5 LoRA B=8 W=1", 1, 8, {}, {0, 1, -1, 1, 0, 0, -1, 1}, 8, {true, true}},
+        {"Q4/Q5 LoRA z only B=2 W=3", 3, 2, {3, 2}, {1, 0}, 16, {false, true}},
+    };
+    std::uint32_t seed = 701U;
+    for (const LoraCase& entry : lora_cases) {
+        const GdnInputLoraFixture fixture(2, entry.rank, 16, entry.selectors, seed, entry.active);
+        seed += 1000U;
+        const std::int32_t columns = entry.width * entry.batch;
+        const std::size_t bytes = ops::gdn_input_proj_conv_snapshot_lora_workspace_capacity_bytes(
+            entry.rank, entry.batch, entry.width, entry.width);
+        failures += run_batched_case(
+            entry.label, kHidden, kValueRows, kZRows, entry.width, entry.batch, entry.valid,
+            conv_weight, bytes, kGdnInputProjConvSnapshotLoraTolerance,
+            [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
+                const float* column =
+                    activation.data() + static_cast<std::size_t>(flat_column) * kHidden;
+                const double base =
+                    row < kQueryRows + kKeyRows
+                        ? quantized_weight::dot_fp64(query_key.host, row, column, kHidden)
+                        : quantized_weight::dot_fp64(value_z_weight.host,
+                                                     row - kQueryRows - kKeyRows, column, kHidden);
+                return base + fixture.delta(0, row, flat_column, columns, column);
+            },
+            [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
+                const float* column =
+                    activation.data() + static_cast<std::size_t>(flat_column) * kHidden;
+                return quantized_weight::dot_fp64(value_z_weight.host, kValueRows + row, column,
+                                                  kHidden) +
+                       fixture.delta(1, row, flat_column, columns, column);
+            },
+            [&](const Tensor& x, const Tensor& conv, Tensor& state, const Tensor& valid,
+                const Tensor& initial, const Tensor& snapshot_base, Tensor& q, Tensor& k, Tensor& v,
+                Tensor& z, WorkspaceArena& workspace) {
+                ops::gdn_input_proj_conv_snapshot(x, query_key.view(), value_z_weight.view(),
+                                                  fixture.lora(), conv, state, valid, initial,
+                                                  snapshot_base, q, k, v, z, workspace, nullptr);
+            });
+    }
     return failures;
 }
 

@@ -53,15 +53,29 @@ def test_registered_site_table_is_closed_and_consistent() -> None:
     assert (gate.hf_row_begin, gate.hf_row_end) == (256, 512)
     assert query.out_features + gate.out_features == query.hf_out_features
 
-    excluded = set(inventory.REJECTED_HF_MODULES)
-    assert {"gate_proj", "up_proj", "in_proj_qkv", "in_proj_z"} <= excluded
-    assert excluded.isdisjoint(inventory.SUPPORTED_HF_MODULES)
+    assert set(inventory.UNSERVED_MODULES) == {
+        "mlp.gate_proj", "mlp.up_proj", "linear_attn.in_proj_a", "linear_attn.in_proj_b",
+    }
+    assert set(inventory.UNSERVED_MODULES).isdisjoint(inventory.SITES_BY_MODULE)
+    assert set(inventory.UNSERVED_MODULES) | set(inventory.SITES_BY_MODULE) == set(
+        inventory.TEXT_LAYER_MODULES
+    )
+
+    # The GDN input sites correct the convolution input in HF `in_proj_qkv` row order, which is
+    # the order the artifact's Q4 query/key parent and Q5 value rows are concatenated in.
+    qkv = inventory.SITE_BY_KEY["gdn/query_key_value"]
+    z = inventory.SITE_BY_KEY["gdn/z"]
+    assert (qkv.hf_module, qkv.in_features, qkv.out_features) == (
+        "linear_attn.in_proj_qkv", 5120, 4096 + 6144,
+    )
+    assert (z.hf_module, z.in_features, z.out_features) == ("linear_attn.in_proj_z", 5120, 6144)
+    assert qkv.layers() == z.layers() == inventory.GDN_LAYERS
 
 
 def test_full_inventory_geometry() -> None:
     specs = inventory.build_tensor_specs(16, inventory.ALL_SITE_KEYS)
-    assert len(specs) == 368
-    assert inventory.parameter_count(16, inventory.ALL_SITE_KEYS) == 42_205_184
+    assert len(specs) == 368 + 4 * 48
+    assert inventory.parameter_count(16, inventory.ALL_SITE_KEYS) == 62_652_416
 
     names = [spec.name for spec in specs]
     assert len(names) == len(set(names))
@@ -148,7 +162,7 @@ def test_zero_adapter_produces_an_exactly_zero_delta(tmp_path: Path) -> None:
 def test_canary_delta_is_exactly_one_scaled_entry_per_site(tmp_path: Path) -> None:
     artifact, manifest, _report = _convert(tmp_path, "canary")
     expected = manifest["expected_delta_entries"]
-    assert len(expected) == 16 * 5 + 48 + 64
+    assert len(expected) == 16 * 5 + 48 * 3 + 64
 
     by_site: dict[tuple[int, str], dict] = {
         (entry["layer"], entry["site"]): entry for entry in expected
@@ -195,7 +209,7 @@ def test_query_gate_deinterleave_maps_every_head_boundary(tmp_path: Path) -> Non
 
         entries = convert_lora.parse_adapter_state(dict(state))
         config = convert_lora.AdapterConfig(
-            rank=RANK, alpha=ALPHA, scale=SCALE, use_rslora=False,
+            rank=RANK, storage_rank=RANK, alpha=ALPHA, scale=SCALE, use_rslora=False,
             target_modules=("q_proj",), base_model_name=None,
         )
         _a_q, b_q = convert_lora.build_site_tensors(entries, layer, query, config)
@@ -277,8 +291,8 @@ def test_report_records_the_adapter_contract(tmp_path: Path) -> None:
     sidecar = json.loads(out.with_suffix(out.suffix + ".conversion.json").read_text())
     assert sidecar == report
     assert report["identity"] == {"model_id": "qwen3.8-27b", "weights_id": "lora-bf16"}
-    assert report["objects"]["formats"] == {"BF16": 368}
-    assert report["objects"]["layouts"] == {"contiguous-le-v1": 368}
+    assert report["objects"]["formats"] == {"BF16": 560}
+    assert report["objects"]["layouts"] == {"contiguous-le-v1": 560}
     assert report["objects"]["resources"] == 0
     assert sorted(report["adapter"]["sites"]) == sorted(inventory.SITE_KEYS)
 
@@ -504,17 +518,27 @@ def _write_config(tmp_path: Path, **overrides) -> Path:
     ("overrides", "message"),
     [
         ({"peft_type": "IA3"}, "only 'LORA' converts"),
-        ({"use_dora": True}, "use_dora is set"),
+        ({"use_dora": True}, "use_dora is set: DoRA"),
         ({"lora_bias": True}, "lora_bias is set"),
         ({"bias": "all"}, "train with bias='none'"),
-        ({"modules_to_save": ["lm_head"]}, "modules_to_save is set"),
+        ({"modules_to_save": ["lm_head"]}, "modules_to_save is set to \\['lm_head'\\]"),
         ({"target_parameters": ["experts.gate_up_proj"]}, "target_parameters is set"),
         ({"rank_pattern": {"q_proj": 32}}, "rank_pattern is non-empty"),
         ({"alpha_pattern": {"q_proj": 64}}, "alpha_pattern is non-empty"),
         ({"layers_to_transform": [0, 1]}, "layers_to_transform is set"),
-        ({"r": 12}, "not registered"),
-        ({"target_modules": "re:.*proj"}, "target_modules is a regex"),
-        ({"target_modules": []}, "target_modules is empty"),
+        ({"r": 96}, "exceeds the served maximum 64"),
+        ({"r": 0}, "must be positive"),
+        ({"target_modules": {"q_proj": 1}}, "neither a string nor a list"),
+        ({"base_model_name_or_path": "Qwen/Qwen3.6-35B-A3B"}, "does not name a Qwen3.8-27B"),
+        ({"base_model_name_or_path": "meta-llama/Llama-3.1-8B"}, "does not name a Qwen3.8-27B"),
+        ({"base_model_name_or_path": "Qwen/Qwen3.8-27B0"}, "does not name a Qwen3.8-27B"),
+        ({"base_model_name_or_path": "Qwen/Qwen3.8-270B"}, "does not name a Qwen3.8-27B"),
+        ({"base_model_name_or_path": "Qwen/XQwen3.8-27B"}, "does not name a Qwen3.8-27B"),
+        ({"init_lora_weights": "pissa"}, "init_lora_weights='pissa' trains against base weights"),
+        ({"init_lora_weights": "pissa_niter_16"}, "init_lora_weights='pissa_niter_16'"),
+        ({"init_lora_weights": "olora"}, "init_lora_weights='olora'"),
+        ({"init_lora_weights": "corda"}, "init_lora_weights='corda'"),
+        ({"init_lora_weights": "loftq"}, "init_lora_weights='loftq'"),
     ],
 )
 def test_rejected_adapter_configurations(tmp_path: Path, overrides: dict, message: str) -> None:
@@ -523,22 +547,224 @@ def test_rejected_adapter_configurations(tmp_path: Path, overrides: dict, messag
         convert_lora.load_adapter_config(directory)
 
 
+def _resolution_state(prefix: str = "base_model.model.model.language_model") -> dict:
+    state = {}
+    for layer in inventory.GDN_LAYERS:
+        state |= _pair(layer, "linear_attn.in_proj_z", 6144, 5120, prefix=prefix)
+    for layer in inventory.FULL_ATTENTION_LAYERS:
+        state |= _pair(layer, "self_attn.q_proj", 12288, 5120, prefix=prefix)
+    return state
+
+
+def _fully_qualified(stack: str) -> list[str]:
+    return [f"{stack}.layers.{layer}.linear_attn.in_proj_z" for layer in inventory.GDN_LAYERS] + [
+        f"{stack}.layers.{layer}.self_attn.q_proj" for layer in inventory.FULL_ATTENTION_LAYERS
+    ]
+
+
 @pytest.mark.parametrize(
-    ("module", "fragment"),
+    ("target_modules", "prefix"),
     [
-        ("gate_proj", "silu(gate) * up"),
-        ("up_proj", "silu(gate) * up"),
-        ("in_proj_qkv", "fused causal convolution"),
-        ("in_proj_z", "fused causal convolution"),
-        ("lm_head", "logits destination"),
+        ("all-linear", "base_model.model.model.language_model"),
+        (r".*\.(q_proj|in_proj_z)", "base_model.model.model.language_model"),
+        (["in_proj_z", "self_attn.q_proj"], "base_model.model.model.language_model"),
+        (_fully_qualified("model.language_model"), "base_model.model.model.language_model"),
+        (_fully_qualified("model"), "base_model.model.model"),
+        (None, "base_model.model.model.language_model"),
     ],
 )
-def test_excluded_modules_are_rejected_by_name(tmp_path: Path, module: str, fragment: str) -> None:
-    directory = _write_config(tmp_path, target_modules=["q_proj", module])
+def test_target_module_forms_resolve_the_stored_sites(
+    tmp_path: Path, target_modules: object, prefix: str
+) -> None:
+    """A list entry names a module by its whole path in the base model or a dotted suffix of it."""
+
+    config = convert_lora.load_adapter_config(_write_config(tmp_path, target_modules=target_modules))
+    entries = convert_lora.parse_adapter_state(_resolution_state(prefix))
+    assert convert_lora.resolve_sites(entries, config) == {
+        "gdn/z", "attention/query", "attention/gate"
+    }
+
+
+@pytest.mark.parametrize(
+    "target_modules",
+    [
+        # One fully qualified module missing.
+        _fully_qualified("model.language_model")[1:],
+        # A whole path from the other wrapper, and a partial component that is not a dotted suffix.
+        _fully_qualified("model"),
+        ["proj_z", "q_proj"],
+    ],
+)
+def test_list_entries_that_miss_a_stored_module_are_rejected(
+    tmp_path: Path, target_modules: list[str]
+) -> None:
+    config = convert_lora.load_adapter_config(_write_config(tmp_path, target_modules=target_modules))
+    entries = convert_lora.parse_adapter_state(_resolution_state())
+    with pytest.raises(convert_lora.LoraConversionError, match="does not name"):
+        convert_lora.resolve_sites(entries, config)
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "Qwen/Qwen3.8-27B",
+        "/volume/models/Qwen3.8-27B-nf4-20261019/",
+        "models/qwen3_8_27b",
+        "models/qwen3_8_27b.ninfer",
+        "",
+    ],
+)
+def test_qwen3_8_27b_bases_are_accepted(tmp_path: Path, base: str) -> None:
+    directory = _write_config(tmp_path, base_model_name_or_path=base)
+    assert convert_lora.load_adapter_config(directory).base_model_name == (base or None)
+
+
+# A public exact-base adapter_config.json (PEFT 0.18.1, all twelve decoder linears), as published.
+_PUBLIC_ALL_LINEAR_CONFIG = {
+    "alpha_pattern": {}, "arrow_config": None, "auto_mapping": None,
+    "base_model_name_or_path": "Qwen/Qwen3.8-27B", "bias": "none", "corda_config": None,
+    "ensure_weight_tying": False, "eva_config": None, "exclude_modules": None,
+    "fan_in_fan_out": False, "inference_mode": True, "init_lora_weights": True,
+    "layer_replication": None, "layers_pattern": None, "layers_to_transform": None,
+    "loftq_config": {}, "lora_alpha": 32, "lora_bias": False, "lora_dropout": 0.0,
+    "megatron_config": None, "megatron_core": "megatron.core", "modules_to_save": None,
+    "peft_type": "LORA", "peft_version": "0.18.1", "qalora_group_size": 16, "r": 16,
+    "rank_pattern": {}, "revision": None,
+    "target_modules": [
+        "in_proj_b", "gate_proj", "o_proj", "in_proj_qkv", "v_proj", "up_proj", "in_proj_z",
+        "k_proj", "in_proj_a", "q_proj", "out_proj", "down_proj",
+    ],
+    "target_parameters": None, "task_type": "CAUSAL_LM", "trainable_token_indices": None,
+    "use_dora": False, "use_qalora": False, "use_rslora": False,
+}
+
+
+def test_public_all_linear_config_parses_and_its_unserved_modules_are_named(
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "public"
+    directory.mkdir()
+    (directory / "adapter_config.json").write_text(json.dumps(_PUBLIC_ALL_LINEAR_CONFIG))
+    config = convert_lora.load_adapter_config(directory)
+    assert (config.rank, config.storage_rank, config.scale) == (16, 16, 2.0)
+
+    gdn, full = inventory.GDN_LAYERS[0], inventory.FULL_ATTENTION_LAYERS[0]
+    state = {}
+    for layer, module, rows, columns in (
+        (gdn, "linear_attn.in_proj_qkv", 10240, 5120),
+        (gdn, "linear_attn.in_proj_a", 48, 5120),
+        (full, "mlp.gate_proj", 17408, 5120),
+        (full, "mlp.up_proj", 17408, 5120),
+    ):
+        stem = f"base_model.model.model.language_model.layers.{layer}.{module}"
+        state[f"{stem}.lora_A.weight"] = torch.zeros(16, columns)
+        state[f"{stem}.lora_B.weight"] = torch.zeros(rows, 16)
+    entries = convert_lora.parse_adapter_state(state)
     with pytest.raises(convert_lora.LoraConversionError) as error:
-        convert_lora.load_adapter_config(directory)
-    assert module in str(error.value)
-    assert fragment in str(error.value)
+        convert_lora.resolve_sites(entries, config)
+    message = str(error.value)
+    for module in ("mlp.gate_proj", "mlp.up_proj", "linear_attn.in_proj_a"):
+        assert module in message
+    assert "not served yet" in message
+
+
+def _pair(layer: int, module: str, rows: int, columns: int, rank: int = RANK,
+          prefix: str = "base_model.model.model.language_model") -> dict[str, torch.Tensor]:
+    stem = f"{prefix}.layers.{layer}.{module}" if prefix else f"layers.{layer}.{module}"
+    return {
+        f"{stem}.lora_A.weight": torch.zeros(rank, columns),
+        f"{stem}.lora_B.weight": torch.zeros(rows, rank),
+    }
+
+
+@pytest.mark.parametrize(
+    ("key", "message"),
+    [
+        ("base_model.model.model.visual.blocks.0.attn.qkv.lora_A.weight", "vision-tower"),
+        ("base_model.model.model.visual.merger.linear_fc1.lora_B.weight", "vision-tower"),
+        ("base_model.model.mtp.layers.0.self_attn.q_proj.lora_A.weight", "MTP"),
+        ("base_model.model.model.layers.3.self_attn.q_proj.lora_magnitude_vector", "DoRA"),
+        ("base_model.model.lm_head.lora_A.weight", "lm_head: the logits destination"),
+        ("base_model.model.model.embed_tokens.lora_embedding_A", "outside the decoder"),
+    ],
+)
+def test_non_text_and_dora_tensors_are_rejected(key: str, message: str) -> None:
+    state = _pair(3, "self_attn.k_proj", 1024, 5120)
+    state[key] = torch.zeros(RANK, 8)
+    with pytest.raises(convert_lora.LoraConversionError, match=message):
+        convert_lora.parse_adapter_state(state)
+
+
+def test_unknown_layer_module_paths_are_rejected(tmp_path: Path) -> None:
+    config = convert_lora.load_adapter_config(_write_config(tmp_path, target_modules="all-linear"))
+    entries = convert_lora.parse_adapter_state(_pair(0, "self_attn.in_proj_qkv", 10240, 5120))
+    with pytest.raises(convert_lora.LoraConversionError,
+                       match="text inventory names it 'linear_attn.in_proj_qkv'"):
+        convert_lora.resolve_sites(entries, config)
+
+
+def test_a_list_that_does_not_name_a_stored_pair_is_rejected(tmp_path: Path) -> None:
+    config = convert_lora.load_adapter_config(_write_config(tmp_path, target_modules=["q_proj"]))
+    state = {}
+    for layer in inventory.GDN_LAYERS:
+        state |= _pair(layer, "linear_attn.in_proj_z", 6144, 5120)
+    entries = convert_lora.parse_adapter_state(state)
+    with pytest.raises(convert_lora.LoraConversionError, match="does not name"):
+        convert_lora.resolve_sites(entries, config)
+
+
+@pytest.mark.parametrize(("trained", "stored"), [(1, 8), (3, 8), (12, 16), (16, 16), (40, 64)])
+def test_sub_registered_ranks_are_zero_padded_exactly(
+    tmp_path: Path, trained: int, stored: int
+) -> None:
+    """Padding adds zero rows to A and zero columns to B, so B @ A is the trained delta."""
+
+    site_keys = frozenset({"gdn/query_key_value", "attention/query", "attention/gate"})
+    source = tmp_path / f"rank{trained}"
+    synthetic.write_adapter(
+        out_dir=source, kind="random", rank=trained, alpha=ALPHA, variant="a",
+        seed=trained, site_keys=site_keys, sigma=0.05, use_rslora=False,
+    )
+    out = tmp_path / f"rank{trained}.lora.ninfer"
+    report = convert_lora.convert(source, out)
+    assert (report["adapter"]["rank"], report["adapter"]["trained_rank"]) == (stored, trained)
+    assert report["adapter"]["folded_scale"] == ALPHA / trained
+    # Per unit rank: 48 GDN layers x (5120 + 10240), and 16 attention layers x one shared 5120-wide
+    # lora_A plus the two 6144-row lora_B selections.
+    per_rank = 48 * (5120 + 10240) + 16 * (5120 + 2 * 6144)
+    assert report["adapter"]["stored_parameters"] == per_rank * stored
+    assert report["adapter"]["effective_parameters"] == per_rank * trained
+    artifact = Artifact.open(out)
+
+    from safetensors.torch import load_file
+
+    peft = load_file(str(source / "adapter_model.safetensors"))
+    for key in ("gdn/query_key_value", "attention/query"):
+        site = inventory.SITE_BY_KEY[key]
+        layer = site.layers()[1]
+        a = _decoded(artifact, inventory.a_object_name(layer, site))
+        b = _decoded(artifact, inventory.b_object_name(layer, site))
+        assert a.shape == (stored, site.in_features)
+        assert b.shape == (site.out_features, stored)
+        assert torch.count_nonzero(a[trained:]) == 0
+        assert torch.count_nonzero(b[:, trained:]) == 0
+
+        stem = f"base_model.model.model.language_model.layers.{layer}.{site.hf_module}"
+        # The registered fold: the FP32 scale product, rounded to BF16 once.
+        source_b = peft[f"{stem}.lora_B.weight"].to(torch.float32) * (ALPHA / trained)
+        if site.is_row_selection:
+            source_b = source_b.reshape(site.hf_heads, site.hf_head_rows, trained)[
+                :, site.hf_row_begin:site.hf_row_end, :
+            ].reshape(site.out_features, trained)
+        # The padding contributes exactly nothing, so the stored product equals the product of the
+        # trained BF16 factors (every partial sum here is exact in FP64).
+        trained_a = peft[f"{stem}.lora_A.weight"].to(torch.bfloat16).to(torch.float64)
+        trained_b = source_b.to(torch.bfloat16).to(torch.float64)
+        assert torch.equal(a[:trained].to(torch.float64), trained_a)
+        assert torch.equal(b[:, :trained].to(torch.float64), trained_b)
+        assert torch.equal(
+            b.to(torch.float64) @ a.to(torch.float64), trained_b @ trained_a
+        )
 
 
 def test_partial_layer_coverage_is_rejected(tmp_path: Path) -> None:
@@ -589,3 +815,16 @@ def test_text_only_key_prefix_is_accepted() -> None:
         }
         entries = convert_lora.parse_adapter_state(state)
         assert list(entries) == [(layer, "self_attn.k_proj")]
+
+
+@pytest.mark.parametrize(
+    "site_keys", [{"attention/query", "attention/gate"}, {"attention/gate"}]
+)
+def test_canary_rank_below_its_rank_slots_is_rejected(tmp_path: Path, site_keys: set[str]) -> None:
+    """The gate canary takes rank slot 1 of the lora_A it shares with the query."""
+
+    with pytest.raises(ValueError, match="needs rank 2 or more"):
+        synthetic.write_adapter(
+            out_dir=tmp_path / "canary", kind="canary", rank=1, alpha=ALPHA, variant="a",
+            seed=1, site_keys=frozenset(site_keys), sigma=0.02, use_rslora=False,
+        )

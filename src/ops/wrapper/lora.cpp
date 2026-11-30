@@ -31,8 +31,11 @@ void require_matrix(const Tensor& tensor, const char* role) {
 }
 
 void validate_group(const LoraGroup& group) {
-    if (!registered_rank(group.rank)) {
-        throw std::invalid_argument("lora_delta_add: rank must be 8, 16, 32, or 64");
+    if (!registered_rank(group.rank) || !registered_rank(group.stored_rank)) {
+        throw std::invalid_argument("lora_delta_add: ranks must be 8, 16, 32, or 64");
+    }
+    if (group.rank > group.stored_rank) {
+        throw std::invalid_argument("lora_delta_add: rank must not exceed stored_rank");
     }
     if (group.adapter_count <= 0) {
         throw std::invalid_argument("lora_delta_add: adapter_count must be positive");

@@ -616,6 +616,9 @@ private:
     // mid-request. A lane that merely retains state does not; ensure_adapter_resident demotes it
     // through the caller before the swap.
     [[nodiscard]] bool adapter_generating(std::int32_t adapter) const noexcept;
+    // The slot and pool entry a single-sequence call reads for pool adapter `adapter`, which must
+    // be resident; the base selection for -1.
+    [[nodiscard]] schedule::AdapterSelection adapter_selection(std::int32_t adapter) const;
 
     runtime::lora::SlotResidency lora_residency_;
 

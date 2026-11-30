@@ -21,7 +21,7 @@ inline constexpr std::int32_t kMaximumLoraSites = 6;
 /**
  * One banked low-rank factor pair.
  *
- * `a` addresses BF16 `[rank, k]` and `b` addresses BF16 `[n, rank]`, both
+ * `a` addresses BF16 `[stored_rank, k]` and `b` addresses BF16 `[n, stored_rank]`, both
  * row-major and contiguous, for adapter 0. Adapter `i` begins `i * stride`
  * bytes later in each plane. A pair whose `a` or `b` is null is inactive and
  * contributes nothing.
@@ -38,12 +38,16 @@ struct LoraSite {
 /**
  * A set of sites sharing a routing vector, applied by one call.
  *
- * `rank` is the bank rank, uniform across every adapter and site. An adapter
- * trained at a lower rank stores zeros in the trailing rows of `a` and the
- * trailing columns of `b`, which contribute nothing.
+ * `stored_rank` is the bank rank, uniform across every adapter and site: every
+ * `a` plane holds `stored_rank` rows and every `b` row holds `stored_rank`
+ * coefficients. `rank` is the leading rank the call evaluates, at most
+ * `stored_rank`; rows of `a` and columns of `b` beyond it are not read. An
+ * adapter trained at a lower rank stores zeros in that trailing remainder, so a
+ * caller that knows every selected adapter's rank may evaluate only that much.
  */
 struct LoraGroup {
     std::int32_t rank                             = 0;
+    std::int32_t stored_rank                      = 0;
     std::int32_t adapter_count                    = 0;
     std::int32_t site_count                       = 0;
     std::array<LoraSite, kMaximumLoraSites> sites = {};
@@ -63,14 +67,19 @@ struct LoraGroup {
  * Banked low-rank correction with per-token adapter selection:
  *
  *   a = adapter_index[t / (T / adapter_index.ne[0])]
- *   destination_s[:, t] += B_s[a] * (A_s[a] * x[:, t])   for every site s, when a >= 0.
+ *   r = group.rank
+ *   for every site s, when a >= 0:
+ *     destination_s[:, t] += B_s[a][:, :r] * (A_s[a][:r, :] * x[:, t])
  *
  * `x` is a contiguous BF16 `[K,T]` activation with T>0, shared by every site in
  * the group. Each `destination_s` is a contiguous BF16 `[N_s,T]` tensor updated
  * in place; its incoming value is the uncorrected projection result and its
  * outgoing value is that result plus the selected adapter's delta. A column
  * whose adapter index is negative is left exactly unchanged, so the base model
- * and any adapter may share one batch.
+ * and any adapter may share one batch. An element whose correction is exactly
+ * zero also keeps its bits, a negative zero included, so evaluating a site
+ * against zero factors is bit-identical to skipping it. That holds for finite
+ * `x`: an infinite or NaN activation makes `0 * x` NaN.
  *
  * `adapter_index` is a contiguous I32 tensor whose extent is 1 or an exact
  * divisor of T. One element selects uniformly for the whole call; T elements
