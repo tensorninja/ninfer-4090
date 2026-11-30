@@ -1,10 +1,10 @@
 // Transport to a running ninfer-serve, plus the equivalent offline path for a JSONL file.
 //
-// Two channels with different jobs. GET /events carries the schema-23 record stream, which is
-// append-only history: throughput samples, completed chat requests and completed System One
-// decisions. GET /telemetry is polled for instantaneous state - board sensors, scheduler
-// occupancy, lane work, the adapter bank, VRAM, cache fill - because those are levels rather than
-// events and a snapshot cannot be reconstructed by replaying deltas.
+// Two channels with different jobs. GET /events carries the record stream, which is append-only
+// history: throughput samples, completed chat requests, completed System One decisions and
+// completed embeddings. GET /telemetry is polled for instantaneous state - board sensors,
+// scheduler occupancy, lane work, the adapter bank, VRAM, cache fill - because those are levels
+// rather than events and a snapshot cannot be reconstructed by replaying deltas.
 //
 // Because the stream is lossy under backpressure, nothing derived from it is treated as
 // authoritative for current state; the poll always wins for levels.
@@ -15,6 +15,9 @@ import {
   type DecisionDoneRecord,
   type DecisionErrorRecord,
   type DecisionStartRecord,
+  type EmbeddingDoneRecord,
+  type EmbeddingErrorRecord,
+  type EmbeddingStartRecord,
   type EngineRecord,
   type RequestDoneRecord,
   type RequestStartRecord,
@@ -58,6 +61,12 @@ export interface EngineState {
    * cancelled by a disconnect, or faulted. A body kev would reject never gets this far.
    */
   decisionErrors: DecisionErrorRecord[]
+  /** Completed `/v1/embeddings` requests. */
+  embeddings: EmbeddingDoneRecord[]
+  /** Embeddings started and not yet answered. */
+  activeEmbeddings: EmbeddingStartRecord[]
+  /** Embeddings that started and then failed: refused at ingress, timed out, cancelled, faulted. */
+  embeddingErrors: EmbeddingErrorRecord[]
   gpu: GpuSample[]
   droppedRecords: number
 }
@@ -75,6 +84,9 @@ export const initialEngineState: EngineState = {
   decisions: [],
   activeDecisions: [],
   decisionErrors: [],
+  embeddings: [],
+  activeEmbeddings: [],
+  embeddingErrors: [],
   gpu: [],
   droppedRecords: 0,
 }
@@ -85,6 +97,8 @@ const MAX_THROUGHPUT = 720
 const MAX_REQUESTS = 500
 const MAX_DECISIONS = 500
 const MAX_DECISION_ERRORS = 100
+const MAX_EMBEDDINGS = 500
+const MAX_EMBEDDING_ERRORS = 100
 const MAX_GPU = 600
 const TELEMETRY_INTERVAL_MS = 1000
 
@@ -214,6 +228,9 @@ export class EngineClient {
             decisions: [],
             activeDecisions: [],
             decisionErrors: [],
+            embeddings: [],
+            activeEmbeddings: [],
+            embeddingErrors: [],
             gpu: [],
           })
           return
@@ -260,6 +277,25 @@ export class EngineClient {
           ),
         })
         return
+      case 'embedding_start':
+        this.update({ activeEmbeddings: [...this.state.activeEmbeddings, record] })
+        return
+      case 'embedding_done':
+        this.update({
+          embeddings: ring(this.state.embeddings, record, MAX_EMBEDDINGS),
+          activeEmbeddings: this.state.activeEmbeddings.filter(
+            (started) => started.request.request_id !== record.request.request_id,
+          ),
+        })
+        return
+      case 'embedding_error':
+        this.update({
+          embeddingErrors: ring(this.state.embeddingErrors, record, MAX_EMBEDDING_ERRORS),
+          activeEmbeddings: this.state.activeEmbeddings.filter(
+            (started) => started.request.request_id !== record.request.request_id,
+          ),
+        })
+        return
     }
   }
 
@@ -292,6 +328,10 @@ export class EngineClient {
       requests: scoped.filter((r): r is RequestDoneRecord => r.event === 'request_done'),
       decisions: scoped.filter((r): r is DecisionDoneRecord => r.event === 'decision_done'),
       decisionErrors: scoped.filter((r): r is DecisionErrorRecord => r.event === 'decision_error'),
+      embeddings: scoped.filter((r): r is EmbeddingDoneRecord => r.event === 'embedding_done'),
+      embeddingErrors: scoped.filter(
+        (r): r is EmbeddingErrorRecord => r.event === 'embedding_error',
+      ),
       droppedRecords: droppedInstances,
       // `lastInstance` is taken from a record that exists, so an empty scope means nothing parsed
       // at all rather than a run that was filtered out.

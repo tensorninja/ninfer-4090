@@ -1,0 +1,363 @@
+{
+  "adapters": {
+    "count": 17,
+    "device_bytes": 263211008,
+    "file_bytes": 1388805845,
+    "pool": [
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-abliterated-e01",
+        "name": "abliterated-e01",
+        "rank": 8
+      },
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-abliterated-e05",
+        "name": "abliterated-e05",
+        "rank": 8
+      },
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-caveman-1",
+        "name": "caveman-1",
+        "rank": 16
+      },
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-cyberstrike-1.5-6500-abl-v5",
+        "name": "cyberstrike-1.5-6500-abl-v5",
+        "rank": 16
+      },
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-cyberstrike-1.5-6500-abl",
+        "name": "cyberstrike-1.5-6500-abl",
+        "rank": 16
+      },
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-cyberstrike-1.5-6500",
+        "name": "cyberstrike-1.5-6500",
+        "rank": 16
+      },
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-cyberstrike-1.5-8500",
+        "name": "cyberstrike-1.5-8500",
+        "rank": 16
+      },
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-cyberstrike-1",
+        "name": "cyberstrike-1",
+        "rank": 16
+      },
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-deslop-assistant-1",
+        "name": "deslop-assistant-1",
+        "rank": 16
+      },
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-deslop-fiction-1",
+        "name": "deslop-fiction-1",
+        "rank": 16
+      },
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-deslop-rewrite-1",
+        "name": "deslop-rewrite-1",
+        "rank": 16
+      },
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-grpo_sudoku",
+        "name": "grpo_sudoku",
+        "rank": 16
+      },
+      {
+        "description": "Qwen3.8-27B System One decision adapter: rank-16 LoRA on six modules plus pointer head, one epoch on kev decision-v7 train (dev acc 0.876, T=1.41)",
+        "kind": "decision",
+        "model_id": "qwen3.8-27b-decision-1",
+        "name": "qwen3.8-27b-decision-1",
+        "pointer_dim": 256,
+        "rank": 16,
+        "release_date": "2026-09-29",
+        "temperature": 1.4142135
+      },
+      {
+        "description": "qwen3.8-27b-decision-2: qwen3.8-27b-decision-1 continued for one epoch on the decision-2 mix (kev round 18: documents-v1, hard-v1 and devtools-v1 train plus 10,000 decision-v7 replay), lr 2e-5; temperature fitted on kev's 648-question held-out pool",
+        "kind": "decision",
+        "model_id": "qwen3.8-27b-decision-2",
+        "name": "qwen3.8-27b-decision-2",
+        "pointer_dim": 256,
+        "rank": 16,
+        "release_date": "2026-11-23",
+        "temperature": 1.866066
+      },
+      {
+        "default_instruction": "Represent this document for retrieval.",
+        "description": "qwen3.8-27b-embedding-1: general and technical text retrieval embedder",
+        "embedding_dim": 4096,
+        "kind": "embedding",
+        "matryoshka_dims": [
+          64,
+          128,
+          256,
+          512,
+          1024,
+          2048,
+          4096
+        ],
+        "max_item_tokens": 8192,
+        "model_id": "qwen3.8-27b-embedding-1",
+        "name": "qwen3.8-27b-embedding-1",
+        "rank": 16,
+        "release_date": "2026-11-30"
+      },
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-random",
+        "name": "random",
+        "rank": 16
+      },
+      {
+        "kind": "generative",
+        "model_id": "qwen3.8-27b-zero",
+        "name": "zero",
+        "rank": 16
+      }
+    ],
+    "rank": 16,
+    "resident": [
+      {
+        "adapter": "qwen3.8-27b-embedding-1",
+        "pinned": true
+      },
+      {
+        "adapter": "qwen3.8-27b-decision-2",
+        "pinned": false
+      }
+    ],
+    "slot_waits": 0,
+    "slots": 2,
+    "stage_seconds": 1.162498644,
+    "stages": 3
+  },
+  "attached": true,
+  "cache": {
+    "kv_growth": {
+      "attempts": 2,
+      "curtailed": 0,
+      "forced_spills": 0
+    },
+    "kv_restore_reclaimed_lanes": 0,
+    "l1": {
+      "bytes": 468606976,
+      "capacity_bytes": 6442450944,
+      "demotions": 0,
+      "entries": 2,
+      "evictions": 0
+    },
+    "l2": {
+      "bytes": 778836905,
+      "capacity_bytes": 17179869184,
+      "entries": 4,
+      "evicted_bytes": 0,
+      "evictions": 0
+    },
+    "l3": {
+      "bytes": 0,
+      "capacity_bytes": 51539607552,
+      "entries": 0,
+      "evicted_bytes": 0,
+      "evictions": 0
+    },
+    "lookup_hits": 2,
+    "lookup_misses": 4,
+    "persistence_failures": 0,
+    "persistence_successes": 0,
+    "publication_failures": 0,
+    "publication_successes": 4,
+    "restore_deferrals": 0,
+    "restore_failures": 0,
+    "restore_successes": 2
+  },
+  "decisions": {
+    "by_adapter": [
+      {
+        "adapter": "qwen3.8-27b-decision-2",
+        "decisions": 4,
+        "errors": 0,
+        "questions": 7
+      }
+    ],
+    "errors": 0,
+    "images": 9,
+    "questions": 7,
+    "reused_state_tokens": 540,
+    "state_tokens": 833,
+    "total": 4,
+    "vision_tokens": 2304
+  },
+  "embeddings": {
+    "by_adapter": [
+      {
+        "adapter": "qwen3.8-27b-embedding-1",
+        "embeddings": 198,
+        "errors": 1,
+        "items": 11764
+      }
+    ],
+    "errors": 1,
+    "images": 2,
+    "input_tokens": 1216314,
+    "items": 11764,
+    "total": 198,
+    "vision_tokens": 128
+  },
+  "events": {
+    "jsonl_enabled": true,
+    "subscribers": 1
+  },
+  "gpu": {
+    "available": true,
+    "driver_version": "615.71.09",
+    "energy_available": true,
+    "energy_joules_total": 282188262.112,
+    "fan_percent": 51,
+    "idle_watts": 30.44058244273129,
+    "memory_clock_mhz": 10251,
+    "memory_total_bytes": 25757220864,
+    "memory_used_bytes": 25092489216,
+    "name": "NVIDIA GeForce RTX 4090",
+    "pcie_rx_bytes_per_second": 10009000,
+    "pcie_tx_bytes_per_second": 1660000,
+    "power_limit_watts": 480.0,
+    "power_watts": 477.559,
+    "server_energy_joules": 285583.2849999666,
+    "sm_clock_max_mhz": 3165,
+    "sm_clock_mhz": 2655,
+    "temperature_c": 61,
+    "throttle_reasons": [
+      "sw_power_cap"
+    ],
+    "utilization_gpu_percent": 100,
+    "utilization_memory_percent": 13,
+    "uuid": "GPU-65c23d5e-4d39-6abe-c78c-54c406e0fade"
+  },
+  "memory": {
+    "available_after_startup_bytes": 668925952,
+    "available_after_weights_bytes": 6744375296,
+    "cuda_graph_allowance_bytes": 270532608,
+    "cuda_graph_observed_bytes": 29360128,
+    "device": 0,
+    "dflash_kv_bytes": 0,
+    "gdn_state_bytes": 923664384,
+    "kv_capacity": 262144,
+    "kv_capacity_max_page_groups": 12288,
+    "kv_capacity_page_groups": 4096,
+    "kv_payload_bytes": 4848824320,
+    "lora_bank_bytes": 263211008,
+    "max_context": 262144,
+    "mtp_kv_bytes": 285421568,
+    "replay_records_bytes": 21454848,
+    "request_transient": {
+      "capacity_bytes": 0,
+      "peak_used_bytes": 0,
+      "used_bytes": 0
+    },
+    "sequence": {
+      "capacity_bytes": 5816649984,
+      "peak_used_bytes": 5816649984,
+      "used_bytes": 5816649984
+    },
+    "text_kv_bytes": 4563402752,
+    "weights": {
+      "capacity_bytes": 17901798400,
+      "peak_used_bytes": 17901798400,
+      "used_bytes": 17901798400
+    },
+    "workspace": {
+      "capacity_bytes": 228163840,
+      "peak_used_bytes": 228139776,
+      "used_bytes": 0
+    }
+  },
+  "model_id": "qwen3.8-27b",
+  "scheduler": {
+    "admitted_requests": 210,
+    "decode_ready": 0,
+    "decode_rounds": 2,
+    "decode_rounds_abandoned": 0,
+    "decode_row_rounds": 2,
+    "max_concurrency": 3,
+    "max_pending_requests": 16,
+    "prefilling": 1,
+    "queue_seconds_total": 1.6011176470000015,
+    "rejected_overloaded": 0,
+    "rejected_queue_timeout": 0,
+    "running": 1,
+    "waiting": 0,
+    "worker_admission": {
+      "calls": 407,
+      "commit_seconds": 5.252216515999999,
+      "plan_seconds": 1.167109602,
+      "restore_seconds": 0.0003932219999999999
+    },
+    "worker_decode_rounds": 2,
+    "worker_prefill_steps": 1356,
+    "worker_seconds": {
+      "admission": 6.420584930000001,
+      "decode": 0.04711333299999999,
+      "prefill": 550.6927754989993,
+      "publish": 3.8755e-05,
+      "upkeep": 0.07475443799999994
+    }
+  },
+  "server_instance_id": "serve-2366171-1796041568380932",
+  "slots": [
+    {
+      "adapter": "",
+      "cached_tokens": 57,
+      "checkpoints": 0,
+      "processing": false,
+      "prompt_tokens": 57,
+      "retained": true,
+      "session_digest": "6acbced6302413f9",
+      "work": "generation"
+    },
+    {
+      "adapter": "qwen3.8-27b-decision-2",
+      "cached_tokens": 270,
+      "checkpoints": 0,
+      "processing": false,
+      "prompt_tokens": 270,
+      "retained": true,
+      "session_digest": "b3e78bce3c1dcdfc",
+      "work": "decision"
+    },
+    {
+      "adapter": "qwen3.8-27b-embedding-1",
+      "cached_tokens": 0,
+      "checkpoints": 0,
+      "processing": true,
+      "prompt_tokens": 35994,
+      "retained": false,
+      "session_digest": "",
+      "work": "embedding"
+    }
+  ],
+  "systemone": {
+    "alias": "jev-latest",
+    "binding": "qwen3.8-27b-decision-2",
+    "kv_cache": "rk4v4",
+    "max_row_tokens": 73728,
+    "max_state_tokens": 65536,
+    "supported": true,
+    "target": "qwen3_8_27b"
+  },
+  "timestamp_unix_ms": 1796042651869,
+  "uptime_seconds": 1083.456583103
+}

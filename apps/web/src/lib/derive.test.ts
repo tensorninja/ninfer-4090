@@ -899,8 +899,22 @@ test('the adapter pool reads schema-22 kinds and older name lists alike', () => 
     ],
   }
   expect(adapterPool(current)).toEqual([
-    { name: 'math7', kind: 'generative', modelId: 'qwen3.8-27b-math7', temperature: null },
-    { name: 'decision-v7', kind: 'decision', modelId: 'decision-v7', temperature: 1.25 },
+    {
+      name: 'math7',
+      kind: 'generative',
+      modelId: 'qwen3.8-27b-math7',
+      temperature: null,
+      embedding: null,
+      description: '',
+    },
+    {
+      name: 'decision-v7',
+      kind: 'decision',
+      modelId: 'decision-v7',
+      temperature: 1.25,
+      embedding: null,
+      description: 'triage',
+    },
   ])
 
   // Schema 21 named the decision adapters separately and carried no served ids.
@@ -995,7 +1009,7 @@ test('schema-23 OpenAI and older TypeSafe records share the line reader and deci
   expect(parseRecordLine('{"event":"decision_progress"}')).toBeNull()
 })
 
-test('schema-24 image decision timing splits vision out of state without double counting or inflating rates', () => {
+test('schema-24 image decision timing keeps vision inside state and branch without double counting', () => {
   const record: DecisionDoneRecord = {
     ...DECISIONS[0]!,
     schema_version: 24,
@@ -1023,7 +1037,7 @@ test('schema-24 image decision timing splits vision out of state without double 
   expect(decisionPhases(record)).toEqual({
     wait: 0.3 - 0.1,
     restore: 0.1,
-    state: 1.5,
+    state: 2,
     vision: 0.5,
     branch: 0.4,
   })
@@ -1031,10 +1045,9 @@ test('schema-24 image decision timing splits vision out of state without double 
   expect(summary.images).toBe(2)
   expect(summary.visionTokens).toBe(512)
   expect(summary.phaseShare.vision).toBeCloseTo(0.5 / 2.7)
-  expect(summary.phaseShare.state).toBeCloseTo(1.5 / 2.7)
-  expect(Object.values(summary.phaseShare).reduce((total, value) => total + value, 0)).toBeCloseTo(
-    1,
-  )
+  expect(summary.phaseShare.state).toBeCloseTo(2 / 2.7)
+  const { vision: _included, ...parts } = summary.phaseShare
+  expect(Object.values(parts).reduce((total, value) => total + value, 0)).toBeCloseTo(1)
   expect(summary.stateTokensPerSecond).toBe(1000)
   const facts = renderToStaticMarkup(
     createElement(EngineFacts, { facts: { kind: 'done', record }, target: {}, onGoLive: () => {} }),

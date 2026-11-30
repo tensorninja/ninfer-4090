@@ -1,4 +1,4 @@
-// Record shapes, as emitted by src/serve/request_log.cpp (schema 26).
+// Record shapes, as emitted by src/serve/request_log.cpp (schema 28).
 //
 // GET /events streams these live and `--request-log-jsonl` appends the identical lines, so one
 // set of types serves both the live dashboard and file replay. Only the fields the dashboard
@@ -8,9 +8,11 @@
 // Records are discriminated on `event`, never on `schema_version`, so an older log still
 // replays: fields added by a later schema are declared optional and read as absent.
 //
-// One process serves two systems. Chat (OpenAI/Anthropic, `request_*`) generates text; decisions
-// (`/typesafe` and `/v1/decisions`, `decision_*`) answer multiple-choice questions over a state
-// with a prefill-only pass. Both run on the same weights, lanes, KV pool and adapter bank.
+// One process serves three kinds of work. Chat (OpenAI/Anthropic, `request_*`) generates text;
+// decisions (`/typesafe` and `/v1/decisions`, `decision_*`) answer multiple-choice questions over
+// a state with a prefill-only pass; embeddings (`/v1/embeddings`, `embedding_*`) turn items into
+// vectors with another prefill-only pass. All run on the same weights, lanes, KV pool and adapter
+// bank.
 
 export interface RequestContext {
   request_id: number
@@ -100,10 +102,11 @@ export interface SpeculativeStats {
 
 /**
  * A chat adapter corrects generation and is selected on `/v1` and the Anthropic route; a decision
- * adapter adds a System One pointer head and is selected on `/typesafe`. Both kinds share one
- * pool and one device bank.
+ * adapter adds a System One pointer head and is selected on `/typesafe` and `/v1/decisions`; an
+ * embedding adapter adds a linear embedding head and is selected on `/v1/embeddings`. All kinds
+ * share one pool and one device bank.
  */
-export type AdapterKind = 'generative' | 'decision'
+export type AdapterKind = 'generative' | 'decision' | 'embedding'
 
 /** One discovered adapter, schema 22. */
 export interface PooledAdapter {
@@ -112,12 +115,18 @@ export interface PooledAdapter {
   rank: number
   /**
    * The id a client selects it by: `<model>-<name>` for a chat adapter, the bare name for a
-   * decision adapter, which is a System One model in its own right.
+   * decision or embedding adapter, which is a model in its own right.
    */
   model_id: string
-  /** Decision adapters only: the head's calibration temperature and model-card fields. */
+  /** Decision adapters only: the head's calibration temperature and width. */
   temperature?: number
   pointer_dim?: number
+  /** Embedding adapters only: the head's width, its Matryoshka widths (ascending) and limits. */
+  embedding_dim?: number
+  matryoshka_dims?: number[]
+  max_item_tokens?: number
+  default_instruction?: string
+  /** Decision and embedding adapters: model-card fields. */
   description?: string
   release_date?: string
 }
@@ -343,6 +352,76 @@ export interface DecisionErrorRecord extends RecordEnvelope {
   error: { status: number; message: string }
 }
 
+/** An embedding as submitted (schema 28): its layout, before anything ran. */
+export interface EmbeddingContext {
+  request_id: number
+  /** The `x-request-id` the response carries. */
+  x_request_id: string
+  protocol: 'openai_embeddings'
+  /** The requested model, which is always the adapter's pool name. */
+  model: string
+  adapter: string
+  /** The requested Matryoshka width. */
+  dimensions: number
+  items: number
+  /** Image items, and those whose encoder ran rather than reusing a duplicate. */
+  images: number
+  encoded_images: number
+  vision_tokens: number
+  /** The instruction's system turn and the user-turn opener, shared by every item. */
+  state_tokens: number
+  /** Tokens summed over every item branch. */
+  item_tokens: number
+  longest_item: number
+  input_tokens: number
+}
+
+/**
+ * Embedding phases, in seconds.
+ *
+ * `queue` runs from submission to admission; an embedding never restores a cached state.
+ * `execution` runs from admission to the vectors and decomposes into `state` (the instruction
+ * prefill) and `item` (the item passes, image encoding included, and the head). `vision` is the
+ * image-encoding part of `item`. `total` is receipt to response, including `prepare` on the HTTP
+ * side.
+ */
+export interface EmbeddingTimings {
+  prepare: number
+  queue: number
+  state: number
+  vision: number
+  item: number
+  execution: number
+  total: number
+}
+
+export interface EmbeddingStartRecord extends RecordEnvelope {
+  event: 'embedding_start'
+  request: EmbeddingContext
+}
+
+export interface EmbeddingDoneRecord extends RecordEnvelope {
+  event: 'embedding_done'
+  request: EmbeddingContext
+  result: {
+    dimensions: number
+    item_passes: number
+    long_item_chunks: number
+    /** The lane that ran it. */
+    slot: number
+  }
+  timings_seconds: EmbeddingTimings
+  /** Null where the phase computed no tokens, or none measurably. */
+  rates: { state_tok_s: number | null; item_tok_s: number | null }
+}
+
+export interface EmbeddingErrorRecord extends RecordEnvelope {
+  event: 'embedding_error'
+  request: EmbeddingContext
+  /** `status` is the HTTP status the embedding answered with. */
+  error: { status: number; message: string }
+}
+
 /**
  * One reporting interval. The reporter only emits when the interval had activity, so samples are
  * irregularly spaced and `interval_seconds` — not the gap between timestamps — is the authority
@@ -377,10 +456,12 @@ export interface ThroughputRecord extends RecordEnvelope {
     }
   } | null
   tokens: {
-    /** Every prefilled token, chat and decisions together. */
+    /** Every prefilled token: chat, decisions and embeddings together. */
     computed_prefill: number
     /** Present from schema 22: the decision part of `computed_prefill`. */
     decision_prefill?: number
+    /** Present from schema 28: the embedding part of `computed_prefill`. */
+    embedding_prefill?: number
     committed_decode: number
   }
   /**
@@ -471,6 +552,9 @@ export type EngineRecord =
   | DecisionStartRecord
   | DecisionDoneRecord
   | DecisionErrorRecord
+  | EmbeddingStartRecord
+  | EmbeddingDoneRecord
+  | EmbeddingErrorRecord
   | ThroughputRecord
 
 export type RecordEvent = EngineRecord['event']
@@ -484,8 +568,56 @@ export const RECORD_EVENTS: readonly RecordEvent[] = [
   'decision_start',
   'decision_done',
   'decision_error',
+  'embedding_start',
+  'embedding_done',
+  'embedding_error',
   'throughput',
 ]
+
+/** A count the server emits as a non-negative integer. */
+const isCount = (value: unknown): value is number => Number.isInteger(value) && (value as number) >= 0
+
+/**
+ * Slack for comparing Vision time with the phases that contain it. The engine reads Vision from
+ * CUDA event timers and the phases from the host clock, so the two can disagree by a little.
+ */
+const VISION_SLACK_SECONDS = 1e-3
+
+/**
+ * An embedding record's layout must add up: encoded images are images, an image-free request has
+ * no vision tokens or image-encoding time, and its input is the state plus its items. The state is
+ * the instruction's text, so every image is an item and its encoding lies within `item`, the
+ * embedding's branch time (layout in src/runtime/embedding/embedding.h).
+ */
+function isEmbeddingRecord(record: Record<string, unknown>): boolean {
+  const request = record.request as Partial<EmbeddingContext> | undefined
+  if (
+    !request ||
+    typeof request.adapter !== 'string' ||
+    typeof request.x_request_id !== 'string' ||
+    !isCount(request.items) ||
+    !isCount(request.images) ||
+    !isCount(request.encoded_images) ||
+    !isCount(request.vision_tokens) ||
+    !isCount(request.state_tokens) ||
+    !isCount(request.item_tokens) ||
+    !isCount(request.input_tokens) ||
+    request.encoded_images > request.images ||
+    (request.images === 0 && request.vision_tokens !== 0) ||
+    request.input_tokens !== request.state_tokens + request.item_tokens
+  )
+    return false
+  if (record.event !== 'embedding_done') return true
+  const timings = record.timings_seconds as Partial<EmbeddingTimings> | undefined
+  return (
+    timings !== undefined &&
+    [timings.queue, timings.state, timings.vision, timings.item, timings.total].every(
+      (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0,
+    ) &&
+    timings.vision! <= timings.item! + VISION_SLACK_SECONDS &&
+    (request.images !== 0 || timings.vision === 0)
+  )
+}
 
 export function isEngineRecord(value: unknown): value is EngineRecord {
   if (typeof value !== 'object' || value === null) return false
@@ -510,6 +642,8 @@ export function isEngineRecord(value: unknown): value is EngineRecord {
       return false
     if (request.protocol === 'systemone' && request.images !== 0) return false
     if (event === 'decision_done') {
+      // Vision is the encoding of state images, within `state`, plus that of question images,
+      // within `branch`. The record does not say how it divides between them.
       const timings = record.timings_seconds as Partial<DecisionTimings> | undefined
       if (
         !timings ||
@@ -517,12 +651,18 @@ export function isEngineRecord(value: unknown): value is EngineRecord {
         !Number.isFinite(timings.vision) ||
         timings.vision < 0 ||
         typeof timings.state !== 'number' ||
-        timings.vision > timings.state
+        typeof timings.branch !== 'number' ||
+        timings.vision > timings.state + timings.branch + VISION_SLACK_SECONDS
       )
         return false
       if (request.images === 0 && timings.vision !== 0) return false
     }
   }
+  if (
+    (event === 'embedding_start' || event === 'embedding_done' || event === 'embedding_error') &&
+    !isEmbeddingRecord(record)
+  )
+    return false
   return RECORD_EVENTS.includes(event as RecordEvent)
 }
 

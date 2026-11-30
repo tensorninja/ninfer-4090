@@ -5,16 +5,20 @@ import {
   KIND_LABEL,
   summarizeByAdapter,
   summarizeDecisionsByAdapter,
+  summarizeEmbeddingsByAdapter,
   type DecisionCounts,
+  type EmbeddingCounts,
   type PoolEntry,
 } from '../lib/derive'
 import { bytes, count, percent, seconds } from '../lib/format'
 import type {
   AdapterInventory,
   DecisionDoneRecord,
+  EmbeddingDoneRecord,
   RequestDoneRecord,
   ThroughputRecord,
 } from '../lib/records'
+import { embeddingsWith, followRoute, ROUTE_PATH } from '../lib/route'
 import { latest } from '../lib/series'
 import type { AdapterTelemetry } from '../lib/telemetry'
 
@@ -67,14 +71,14 @@ function SlotStrip({ bank, pool }: { bank: AdapterTelemetry; pool: PoolEntry[] }
 }
 
 /**
- * The adapter bank: one pool and one set of device slots behind both systems.
+ * The adapter bank: one pool and one set of device slots behind every kind of work.
  *
- * Chat adapters and System One decision adapters are discovered from the same `--lora-dir` and
+ * Chat, System One decision and embedding adapters are discovered from the same `--lora-dir` and
  * staged through the same slots, so the panel shows them side by side over one residency strip.
  * The inventory comes from the engine, so an adapter that has taken no traffic still appears;
- * usage is derived from the chat and decision records, so it survives replay. Which adapter holds
- * which slot is a live reading and is never recorded; the swap and wait counters are, on every
- * throughput record.
+ * usage is derived from the chat, decision and embedding records, so it survives replay. Which
+ * adapter holds which slot is a live reading and is never recorded; the swap and wait counters
+ * are, on every throughput record.
  */
 export function AdaptersPanel({
   inventory,
@@ -84,6 +88,8 @@ export function AdaptersPanel({
   requests,
   decisions,
   decisionCounts,
+  embeddings,
+  embeddingCounts,
   records,
 }: {
   inventory: AdapterInventory | undefined
@@ -96,12 +102,17 @@ export function AdaptersPanel({
   decisions: DecisionDoneRecord[]
   /** Lifetime decision and question counts per adapter; latency and reuse stay windowed. */
   decisionCounts: DecisionCounts
+  embeddings: EmbeddingDoneRecord[]
+  /** Lifetime embedding and item counts per adapter; latency stays windowed. */
+  embeddingCounts: EmbeddingCounts
   records: ThroughputRecord[]
 }) {
   const chatUsage = summarizeByAdapter(requests)
   const chatUsed = new Map(chatUsage.map((entry) => [entry.name, entry]))
   const decisionUsage = summarizeDecisionsByAdapter(decisions)
   const decisionUsed = new Map(decisionUsage.map((entry) => [entry.name, entry]))
+  const embeddingUsage = summarizeEmbeddingsByAdapter(embeddings)
+  const embeddingUsed = new Map(embeddingUsage.map((entry) => [entry.name, entry]))
   const pooled = new Map(pool.map((entry) => [entry.name, entry]))
   // Membership can only be asserted when the engine actually reported its pool. Without an
   // inventory the correct statement is "unknown", not "not in pool".
@@ -115,8 +126,17 @@ export function AdaptersPanel({
     pool.filter((entry) => entry.kind === 'decision').map((entry) => entry.name),
     [...decisionCounts.byAdapter.keys(), ...decisionUsage.map((entry) => entry.name)],
   )
+  const embeddingRows = union(
+    pool.filter((entry) => entry.kind === 'embedding').map((entry) => entry.name),
+    [...embeddingCounts.byAdapter.keys(), ...embeddingUsage.map((entry) => entry.name)],
+  )
 
-  if (pool.length === 0 && chatRows.length === 1 && decisionRows.length === 0) {
+  if (
+    pool.length === 0 &&
+    chatRows.length === 1 &&
+    decisionRows.length === 0 &&
+    embeddingRows.length === 0
+  ) {
     return (
       <Panel title="Adapter bank" hint="adapterBank">
         <Empty>no adapters discovered — start with --lora-dir</Empty>
@@ -143,7 +163,7 @@ export function AdaptersPanel({
             {inventory.count} pooled · rank {inventory.rank} ·{' '}
             <Tooltip
               title="Adapter bank"
-              body={`${inventory.count} adapter(s) of both kinds are selectable; ${slots} slot(s) at ${bytes(
+              body={`${inventory.count} adapter(s) of every kind are selectable; ${slots} slot(s) at ${bytes(
                 perSlot,
               )} each are device-resident. The bank is committed at startup in its own device arena, before KV capacity is resolved, and the engine stages an adapter into an empty or least recently used unpinned slot when a request selects one that is not resident.`}
               className="tip--term"
@@ -309,12 +329,109 @@ export function AdaptersPanel({
         </>
       ) : null}
 
+      {embeddingRows.length > 0 ? (
+        <>
+          <div className="eyebrow" style={{ color: KIND_COLOR.embedding }}>
+            <Term k="embeddingAdapter">embeddings</Term>
+          </div>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>adapter</th>
+                <th className="numeric">requests</th>
+                <th className="numeric">items</th>
+                <th className="numeric">
+                  <Term k="embeddingLatency">latency p50</Term>
+                </th>
+                <th className="numeric">dims</th>
+                <th className="numeric">
+                  <Term k="embeddingAdapter">widths</Term>
+                </th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {embeddingRows.map((name) => {
+                const entry = embeddingUsed.get(name)
+                const lifetime = embeddingCounts.byAdapter.get(name)
+                const pooledEntry = pooled.get(name)
+                const head = pooledEntry?.embedding ?? null
+                return (
+                  <tr key={name}>
+                    <td className="emphasis">
+                      <Tooltip
+                        title={name}
+                        body={
+                          pooledEntry ? (
+                            <span className="tipwrap">
+                              {[
+                                pooledEntry.description ||
+                                  `Embedding model "${name}": a LoRA adapter plus an embedding head, in the same pool and slots as the other adapters.`,
+                                head
+                                  ? `Default instruction: ${head.defaultInstruction || '(none)'}`
+                                  : '',
+                                head ? `Up to ${count(head.maxItemTokens)} tokens per item.` : '',
+                              ]
+                                .filter(Boolean)
+                                .join('\n')}
+                            </span>
+                          ) : known ? (
+                            'Answered embeddings but is not in the pool of the engine now reporting.'
+                          ) : (
+                            'Answered embeddings. This source reports no adapter inventory, so pool membership is unknown.'
+                          )
+                        }
+                        className="tip--term"
+                      >
+                        {name}
+                      </Tooltip>
+                      {known && !pooledEntry ? <NotInPool /> : null}
+                    </td>
+                    <td className="numeric emphasis">
+                      {lifetime ? count(lifetime.embeddings) : '—'}
+                    </td>
+                    <td className="numeric">{lifetime ? count(lifetime.items) : '—'}</td>
+                    <td className="numeric">{entry ? seconds(entry.summary.latency.p50) : '—'}</td>
+                    <td className="numeric">{head ? count(head.dimensions) : '—'}</td>
+                    <td className="numeric">
+                      {head ? (
+                        <Tooltip
+                          title="Matryoshka widths"
+                          body={`A request may set dimensions to any width from ${head.widths[0]} to ${head.dimensions}. Trained widths: ${head.widths.join(', ')}.`}
+                          className="tip--term"
+                        >
+                          {head.widths.length === 1
+                            ? head.widths[0]
+                            : `${head.widths[0]}–${head.dimensions}`}
+                        </Tooltip>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                    <td className="numeric">
+                      {pooledEntry ? (
+                        <a
+                          href={ROUTE_PATH.embeddings + embeddingsWith(name)}
+                          onClick={followRoute('embeddings', embeddingsWith(name))}
+                        >
+                          try
+                        </a>
+                      ) : null}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </>
+      ) : null}
+
       <p className="panel__footnote">
-        One pool, one bank: chat and decision adapters come from the same --lora-dir and are swapped
-        through the same slots, each refused on the other&apos;s route. A pooled adapter costs disk,
-        not VRAM — only the slots are committed. Rows group by the resolved adapter, not the
-        requested model id: the Anthropic route falls back to the base weights on an unknown model,
-        and the SDK alias names whichever decision adapter it is bound to.
+        One pool, one bank: chat, decision and embedding adapters come from the same --lora-dir and
+        are swapped through the same slots, each refused on the others&apos; routes. A pooled
+        adapter costs disk, not VRAM; only the slots are committed. Rows group by the resolved
+        adapter, not the requested model id: the Anthropic route falls back to the base weights on
+        an unknown model, and the SDK alias names whichever decision adapter it is bound to.
       </p>
     </Panel>
   )

@@ -11,19 +11,27 @@ const STATE_HINT = {
   idle: 'Empty and immediately available to the next admitted request.',
 } as const
 
-/** Chat or System One, and under which adapter; a retained lane keeps the kind of its state. */
+const LANE_KIND: Record<Exclude<SlotTelemetry['work'], 'none'>, AdapterKind> = {
+  generation: 'generative',
+  decision: 'decision',
+  embedding: 'embedding',
+}
+
+/** Chat, System One or embeddings, and under which adapter; a retained lane keeps its kind. */
 function Work({ slot }: { slot: SlotTelemetry }) {
   if (slot.work === 'none') return <>—</>
-  const kind: AdapterKind = slot.work === 'decision' ? 'decision' : 'generative'
+  const kind = LANE_KIND[slot.work]
   const adapter = slot.adapter === '' ? 'base' : slot.adapter
   const body =
-    kind === 'decision'
-      ? slot.processing
-        ? `Answering a System One decision with ${adapter}.`
-        : `Holds a decision state computed with ${adapter}. A decision on the same adapter whose state extends it prefills only the new tokens.`
-      : slot.processing
-        ? `Running a chat generation on ${adapter === 'base' ? 'the base weights' : adapter}.`
-        : `Holds a chat session produced on ${adapter === 'base' ? 'the base weights' : adapter}. Only a chat request on the same adapter can reuse it.`
+    kind === 'embedding'
+      ? `Embedding items with ${adapter}. The lane keeps nothing once the vectors are out.`
+      : kind === 'decision'
+        ? slot.processing
+          ? `Answering a System One decision with ${adapter}.`
+          : `Holds a decision state computed with ${adapter}. A decision on the same adapter whose state extends it prefills only the new tokens.`
+        : slot.processing
+          ? `Running a chat generation on ${adapter === 'base' ? 'the base weights' : adapter}.`
+          : `Holds a chat session produced on ${adapter === 'base' ? 'the base weights' : adapter}. Only a chat request on the same adapter can reuse it.`
   return (
     <Tooltip title={KIND_LABEL[kind]} body={body} className="tip--term slots__work">
       <span style={{ color: KIND_COLOR[kind] }}>
@@ -54,6 +62,7 @@ export function SlotsPanel({
 
   const busy = slots.filter((slot) => slot.processing)
   const deciding = busy.filter((slot) => slot.work === 'decision').length
+  const embedding = busy.filter((slot) => slot.work === 'embedding').length
 
   return (
     <Panel
@@ -61,7 +70,9 @@ export function SlotsPanel({
       hint="lanes"
       className="panel--wide"
       note={`${busy.length} busy of ${slots.length}${
-        busy.length > 0 ? ` · ${busy.length - deciding} chat · ${deciding} System One` : ''
+        busy.length > 0
+          ? ` · ${busy.length - deciding - embedding} chat · ${deciding} System One · ${embedding} embedding`
+          : ''
       }`}
     >
       <table className="table">
@@ -134,10 +145,11 @@ export function SlotsPanel({
         </tbody>
       </table>
       <p className="panel__footnote">
-        Chat and System One share these lanes. A <Term k="retainedLane">retained lane</Term> holds a
-        resident chat session or decision state in VRAM (L1) that a matching request of the same
-        kind and adapter can reuse without any import. <Term k="slotReused">reused</Term> is the
-        share of the prompt served from resident prefix.
+        Chat, System One and embeddings share these lanes. A{' '}
+        <Term k="retainedLane">retained lane</Term> holds a resident chat session or decision state
+        in VRAM (L1) that a matching request of the same kind and adapter can reuse without any
+        import; an embedding retains nothing. <Term k="slotReused">reused</Term> is the share of
+        the prompt served from resident prefix.
       </p>
     </Panel>
   )

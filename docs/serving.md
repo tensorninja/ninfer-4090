@@ -1712,9 +1712,11 @@ also carry `x_request_id`, matching the client-visible HTTP response header for 
 | `embedding_error` | the submitted embedding and the status and message; a 500 logs the internal error the client does not see |
 | `throughput` | interval token deltas and rates with the decision and embedding shares of computed prefill (`tokens.decision_prefill`, `tokens.embedding_prefill`), board energy, scheduler occupancy, decode-round batch statistics, cumulative/delta LoRA bank `stages` and `slot_waits` (`adapters`), and cumulative/delta continuation tier and latency summaries |
 
-Decision `timings_seconds.vision` is a subset of `state`, not an additional phase to add to total
-execution time. It is zero for text-only requests and exact-state reuse; state throughput includes
-Vision time when an image is encoded. Image counts and visual tokens describe the prepared input,
+Decision `timings_seconds.vision` is the Vision time of state images plus question images. It is
+not an additional phase to add to total execution time: state-image encoding is part of `state`, and
+question-image encoding is part of `branch`. It is zero for text-only requests without question
+images, and a reused state adds no state-image Vision time. State throughput includes Vision time
+when a state image is encoded. Image counts and visual tokens describe the prepared input,
 not necessarily newly computed work. The log never stores image bytes or base64 data URLs.
 
 `request_done.timings_seconds` contains `prepare`, `ttft`, `vision`, `queue`, `restore`, `publish`,

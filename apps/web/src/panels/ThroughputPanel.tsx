@@ -12,6 +12,12 @@ function decisionPrefillRate(record: ThroughputRecord): number {
   return record.interval_seconds > 0 ? tokens / record.interval_seconds : 0
 }
 
+/** The embedding share of an interval's prefill rate; zero in a log that predates the split. */
+function embeddingPrefillRate(record: ThroughputRecord): number {
+  const tokens = record.tokens.embedding_prefill ?? 0
+  return record.interval_seconds > 0 ? tokens / record.interval_seconds : 0
+}
+
 export function ThroughputPanel({
   records,
   lanes,
@@ -20,15 +26,28 @@ export function ThroughputPanel({
   /** Configured lane count, used as the ceiling for the batch chart. */
   lanes: number | undefined
 }) {
-  // Prefill is one rate over both systems. A schema-22 record splits out the System One part, so
-  // the chart stacks chat under System One and their sum is the rate the engine reported.
+  // Prefill is one rate over every kind of work. A schema-22 record splits out the System One
+  // part and a schema-28 record the embedding part, so the chart stacks chat under System One and
+  // embeddings and their sum is the rate the engine reported.
   const split = records.some((record) => record.tokens.decision_prefill !== undefined)
+  const embeddingSplit = records.some((record) => record.tokens.embedding_prefill !== undefined)
   const decisionPrefill = bands(records, decisionPrefillRate)
+  const embeddingPrefill = bands(records, embeddingPrefillRate)
   const chatPrefill = bands(
     records,
-    (record) => record.throughput_tokens_per_second.prefill - decisionPrefillRate(record),
+    (record) =>
+      record.throughput_tokens_per_second.prefill -
+      decisionPrefillRate(record) -
+      embeddingPrefillRate(record),
   )
   const prefill = bands(records, (record) => record.throughput_tokens_per_second.prefill)
+  const splitSeries = [
+    { name: 'chat prefill', bands: chatPrefill, color: CHART.violet },
+    { name: 'System One prefill', bands: decisionPrefill, color: CHART.systemOne },
+    ...(embeddingSplit
+      ? [{ name: 'embedding prefill', bands: embeddingPrefill, color: CHART.embedding }]
+      : []),
+  ]
   const decode = bands(records, (record) => record.throughput_tokens_per_second.decode)
   const window = span(records)
 
@@ -50,17 +69,13 @@ export function ThroughputPanel({
   const batch = bands(records, (record) => record.decode_batch.average_size ?? 0)
 
   const report = [
-    ...(split
-      ? [
-          { name: 'chat prefill', bands: chatPrefill, color: CHART.violet },
-          { name: 'System One prefill', bands: decisionPrefill, color: CHART.systemOne },
-        ]
-      : [{ name: 'prefill', bands: prefill, color: CHART.violet }]),
+    ...(split ? splitSeries : [{ name: 'prefill', bands: prefill, color: CHART.violet }]),
     { name: 'decode (all lanes)', bands: decode, color: CHART.accent },
     { name: 'decode batch', bands: batch, color: CHART.blue },
   ]
   const meanPrefill = weightedRate(records, (r) => r.throughput_tokens_per_second.prefill)
   const meanDecisionPrefill = weightedRate(records, decisionPrefillRate)
+  const meanEmbeddingPrefill = weightedRate(records, embeddingPrefillRate)
 
   // Both decode figures are taken over the intervals that actually ran a decode round. A mean
   // across the whole window would divide by idle time and report a rate the engine never
@@ -97,6 +112,12 @@ export function ThroughputPanel({
                   · <Term k="decisionPrefill">{rate(meanDecisionPrefill)} System One</Term>
                 </>
               ) : null}
+              {embeddingSplit ? (
+                <>
+                  {' '}
+                  · <Term k="embeddingPrefill">{rate(meanEmbeddingPrefill)} embeddings</Term>
+                </>
+              ) : null}
             </span>
           </div>
           <BandChart
@@ -108,20 +129,7 @@ export function ThroughputPanel({
             stack={split}
             series={
               split
-                ? [
-                    {
-                      name: 'chat prefill',
-                      bands: chatPrefill,
-                      color: CHART.violet,
-                      opacity: 0.85,
-                    },
-                    {
-                      name: 'System One prefill',
-                      bands: decisionPrefill,
-                      color: CHART.systemOne,
-                      opacity: 0.85,
-                    },
-                  ]
+                ? splitSeries.map((series) => ({ ...series, opacity: 0.85 }))
                 : [{ name: 'prefill', bands: prefill, color: CHART.violet, opacity: 0.85 }]
             }
             legend={
@@ -134,6 +142,15 @@ export function ThroughputPanel({
                       color: CHART.systemOne,
                       hint: 'Decision state and branch prefill, stacked on chat prefill.',
                     },
+                    ...(embeddingSplit
+                      ? [
+                          {
+                            label: 'embeddings',
+                            color: CHART.embedding,
+                            hint: 'Embedding state and item prefill, stacked on System One.',
+                          },
+                        ]
+                      : []),
                   ]}
                 />
               ) : undefined

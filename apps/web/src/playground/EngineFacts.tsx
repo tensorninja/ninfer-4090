@@ -1,13 +1,14 @@
 // What the engine did for the decision a run made: state reuse, branch passes, the lane, and the
 // phase split, from the run's own records. See engine.ts for how a run finds them.
 
-import { DECISION_PHASES, DecisionWaterfall } from '../components/decision'
+import { DECISION_PHASES, DECISION_VISION, DecisionWaterfall } from '../components/decision'
 import { Info } from '../components/tooltip'
 import { Pill } from '../components/ui'
 import { decisionLatency, decisionPhases, SOURCE_COLOR } from '../lib/derive'
 import { count, rate, seconds, stateCutNote } from '../lib/format'
+import type { GlossaryKey } from '../lib/glossary'
 import type { DecisionContext } from '../lib/records'
-import type { DecisionTarget, Facts } from './engine'
+import type { DecisionTarget, Facts, RunFacts } from './engine'
 
 const plural = (n: number, word: string) => `${count(n)} ${word}${n === 1 ? '' : 's'}`
 
@@ -37,6 +38,11 @@ function Phases({ record }: { record: Extract<Facts, { kind: 'done' }>['record']
             {phase.label} {seconds(phases[phase.key])}
           </span>
         ))}
+        {phases.vision > 0 ? (
+          <span title={DECISION_VISION.hint}>
+            of which {DECISION_VISION.label} {seconds(phases.vision)}
+          </span>
+        ) : null}
       </div>
     </div>
   )
@@ -126,10 +132,10 @@ export function EngineFacts({
         <Layout request={request} />
       </dl>
     )
-  } else if (facts.kind === 'running') {
+  } else if (facts.kind === 'running' && facts.start) {
     tone = 'warning'
-    badge = facts.start ? 'admitted' : 'submitted'
-    body = facts.start ? (
+    badge = 'admitted'
+    body = (
       <dl className="pg-facts__list">
         <dt>state</dt>
         <dd>
@@ -138,61 +144,115 @@ export function EngineFacts({
         </dd>
         <Layout request={facts.start.request} />
       </dl>
-    ) : (
-      <p>Waiting for the engine to take the decision.</p>
-    )
-  } else if (facts.kind === 'waiting') {
-    badge = 'waiting'
-    body = <p>The response arrived; waiting for the decision&rsquo;s record on the event stream…</p>
-  } else if (facts.kind === 'rejected') {
-    tone = 'danger'
-    badge = 'no record'
-    body = (
-      <p>
-        Rejected before submission: the server refused the request while preparing it, before the
-        engine ran anything, and such a request is not logged.
-      </p>
-    )
-  } else if (facts.kind === 'missing') {
-    tone = 'warning'
-    badge = 'no record'
-    body = (
-      <p>
-        The decision was answered, but its record was not received: the event stream drops records
-        under backpressure and while it reconnects.
-      </p>
-    )
-  } else if (facts.kind === 'offline') {
-    tone = 'warning'
-    badge = facts.replay ? 'replay' : 'offline'
-    body = facts.replay ? (
-      <p>
-        The dashboard is replaying a log, so this run&rsquo;s records cannot arrive.{' '}
-        <button type="button" className="button" onClick={onGoLive}>
-          go live
-        </button>
-      </p>
-    ) : (
-      <p>
-        The live event stream is not connected, so this run&rsquo;s records cannot arrive. It
-        reconnects on its own.
-      </p>
     )
   } else {
-    tone = 'danger'
-    badge = 'no response'
-    body = <p>The server did not answer, so there is no decision to describe.</p>
+    const status = runStatus(facts, 'decision', onGoLive)
+    tone = status.tone
+    badge = status.badge
+    body = status.body
   }
 
+  return (
+    <FactsFrame tone={tone} badge={badge} info="engineFacts">
+      {body}
+    </FactsFrame>
+  )
+}
+
+export type FactsTone = 'neutral' | 'accent' | 'warning' | 'danger'
+
+/** The engine facts box: a heading with its badge, then what the records say. */
+export function FactsFrame({
+  tone,
+  badge,
+  info,
+  children,
+}: {
+  tone: FactsTone
+  badge: string
+  info: GlossaryKey
+  children: React.ReactNode
+}) {
   return (
     <section className="pg-facts" aria-label="Engine facts">
       <header className="pg-facts__head">
         <h3>
-          engine <Info k="engineFacts" />
+          engine <Info k={info} />
         </h3>
         <Pill tone={tone}>{badge}</Pill>
       </header>
-      {body}
+      {children}
     </section>
   )
+}
+
+/**
+ * A run with no final record, in words. `noun` names the request kind ("decision", "embedding").
+ * A running run with its start record is described by the caller, which knows its layout.
+ */
+export function runStatus(
+  facts: Exclude<RunFacts<unknown, unknown, unknown>, { kind: 'done' | 'error' }>,
+  noun: string,
+  onGoLive: () => void,
+): { tone: FactsTone; badge: string; body: React.ReactNode } {
+  switch (facts.kind) {
+    case 'running':
+      return {
+        tone: 'warning',
+        badge: facts.start ? 'admitted' : 'submitted',
+        body: <p>Waiting for the engine to take the {noun}.</p>,
+      }
+    case 'waiting':
+      return {
+        tone: 'neutral',
+        badge: 'waiting',
+        body: <p>The response arrived; waiting for the {noun}&rsquo;s record on the event stream…</p>,
+      }
+    case 'rejected':
+      return {
+        tone: 'danger',
+        badge: 'no record',
+        body: (
+          <p>
+            Rejected before submission: the server refused the request while preparing it, before
+            the engine ran anything, and such a request is not logged.
+          </p>
+        ),
+      }
+    case 'missing':
+      return {
+        tone: 'warning',
+        badge: 'no record',
+        body: (
+          <p>
+            The {noun} was answered, but its record was not received: the event stream drops
+            records under backpressure and while it reconnects.
+          </p>
+        ),
+      }
+    case 'offline':
+      return {
+        tone: 'warning',
+        badge: facts.replay ? 'replay' : 'offline',
+        body: facts.replay ? (
+          <p>
+            The dashboard is replaying a log, so this run&rsquo;s records cannot arrive.{' '}
+            <button type="button" className="button" onClick={onGoLive}>
+              go live
+            </button>
+          </p>
+        ) : (
+          <p>
+            The live event stream is not connected, so this run&rsquo;s records cannot arrive. It
+            reconnects on its own.
+          </p>
+        ),
+      }
+    case 'unreached':
+      return {
+        tone: 'danger',
+        badge: 'no response',
+        body: <p>The server did not answer, so there is no {noun} to describe.</p>,
+      }
+  }
 }

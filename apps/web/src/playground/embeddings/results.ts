@@ -63,11 +63,25 @@ export interface Result extends ReturnType<typeof readVectors> {
   ms: number
   text: string
 }
+
+/**
+ * How a run reached the server, for joining it to its records: the `x-request-id` the server
+ * returned (empty without a response), whether the status was 2xx, and whether it failed in the
+ * network instead.
+ */
+export interface RunMeta {
+  id: string
+  ok: boolean
+  net: boolean
+  /** performance.now() when the response arrived. */
+  doneAt: number
+}
+
 export async function runEmbeddings(
   request: EmbeddingRequest,
   text: string,
   dimensions: number,
-): Promise<{ result: Result } | { error: ErrorView }> {
+): Promise<({ result: Result } | { error: ErrorView }) & { meta: RunMeta }> {
   const start = performance.now()
   try {
     const response = await fetch(EMBEDDINGS, {
@@ -76,7 +90,14 @@ export async function runEmbeddings(
       body: text,
     })
     const raw = await response.text()
-    const ms = performance.now() - start
+    const doneAt = performance.now()
+    const ms = doneAt - start
+    const meta = {
+      id: response.headers.get('x-request-id') ?? '',
+      ok: response.ok,
+      net: false,
+      doneAt,
+    }
     let data: unknown
     try {
       data = JSON.parse(raw)
@@ -86,6 +107,7 @@ export async function runEmbeddings(
     if (response.ok) {
       try {
         return {
+          meta,
           result: {
             ...readVectors(data, itemsOf(request.input).length, dimensions),
             request,
@@ -95,6 +117,7 @@ export async function runEmbeddings(
         }
       } catch (err) {
         return {
+          meta,
           error: describeFailure(
             { status: response.status, text: String(err), data, odd: true },
             null,
@@ -105,6 +128,7 @@ export async function runEmbeddings(
       }
     }
     return {
+      meta,
       error: describeFailure(
         {
           status: response.status,
@@ -120,6 +144,7 @@ export async function runEmbeddings(
     }
   } catch (err) {
     return {
+      meta: { id: '', ok: false, net: true, doneAt: performance.now() },
       error: describeFailure(
         { text: '', data: null, odd: false, net: String(err) },
         null,

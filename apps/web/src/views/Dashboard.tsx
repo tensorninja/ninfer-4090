@@ -2,7 +2,9 @@ import { useMemo } from 'react'
 
 import {
   decisionCounts,
+  embeddingCounts,
   summarizeDecisions,
+  summarizeEmbeddings,
   summarizeRequests,
   type PoolEntry,
 } from '../lib/derive'
@@ -13,6 +15,7 @@ import { cacheFromRecords } from '../lib/telemetry'
 import { AdaptersPanel } from '../panels/AdaptersPanel'
 import { CachePanel } from '../panels/CachePanel'
 import { ChurnPanel } from '../panels/ChurnPanel'
+import { EmbeddingsPanel } from '../panels/EmbeddingsPanel'
 import { EnergyPanel } from '../panels/EnergyPanel'
 import { GpuPanel } from '../panels/GpuPanel'
 import { Headline } from '../panels/Headline'
@@ -30,17 +33,21 @@ export function Dashboard({
   pool,
   surface,
   systemOne,
+  embeddings,
 }: {
   state: EngineState
   adapters: AdapterInventory | undefined
   pool: PoolEntry[]
   surface: SystemOneSurface | undefined
   systemOne: boolean
+  /** Whether this server answers embeddings or a replayed log recorded one: headline stats. */
+  embeddings: boolean
 }) {
   // Summaries are pure over the retained record window; recomputing them on every 1 Hz telemetry
   // poll would be wasted work on a list that only changes when a request completes.
   const summary = useMemo(() => summarizeRequests(state.requests), [state.requests])
   const decisionSummary = useMemo(() => summarizeDecisions(state.decisions), [state.decisions])
+  const embeddingSummary = useMemo(() => summarizeEmbeddings(state.embeddings), [state.embeddings])
 
   const engine = state.serverStart?.engine
   const replay = state.source === 'file'
@@ -48,6 +55,11 @@ export function Dashboard({
   const counts = useMemo(
     () => decisionCounts(decisionTotals, state.decisions, state.decisionErrors),
     [decisionTotals, state.decisions, state.decisionErrors],
+  )
+  const embeddingTotals = replay ? undefined : state.telemetry?.embeddings
+  const embedded = useMemo(
+    () => embeddingCounts(embeddingTotals, state.embeddings, state.embeddingErrors),
+    [embeddingTotals, state.embeddings, state.embeddingErrors],
   )
   const lanes = state.telemetry?.scheduler.max_concurrency ?? engine?.max_concurrency
 
@@ -66,6 +78,9 @@ export function Dashboard({
         decisions={decisionSummary}
         decisionCounts={counts}
         systemOne={systemOne}
+        embeddings={embeddingSummary}
+        embeddingCounts={embedded}
+        embeddingsServed={embeddings}
         engine={engine}
       />
 
@@ -94,6 +109,15 @@ export function Dashboard({
           surface={surface}
           replay={replay}
         />
+        <EmbeddingsPanel
+          embeddings={state.embeddings}
+          summary={embeddingSummary}
+          counts={embedded}
+          active={state.activeEmbeddings}
+          errors={state.embeddingErrors}
+          pool={pool}
+          replay={replay}
+        />
         <AdaptersPanel
           inventory={adapters}
           bank={replay ? undefined : state.telemetry?.adapters}
@@ -102,6 +126,8 @@ export function Dashboard({
           requests={state.requests}
           decisions={state.decisions}
           decisionCounts={counts}
+          embeddings={state.embeddings}
+          embeddingCounts={embedded}
           records={state.throughput}
         />
       </main>

@@ -1,7 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import type { EmbeddingDoneRecord, EmbeddingErrorRecord } from '../../lib/records'
 import { copyText } from '../clipboard'
 import { CodeEditor } from '../CodeEditor'
 import { embeddingDraftStorage } from '../drafts'
+import { finalOf, joinFacts, RECORD_GRACE_MS, type EmbeddingEngineView, type RunRef } from '../engine'
 import type { ErrorView } from '../errors'
 import {
   EMBEDDINGS,
@@ -17,11 +19,14 @@ import { embeddingSnippets } from '../snippets'
 import { PaneDivider } from '../Splitter'
 import type { Toast } from '../store'
 import { LiveRegion, ToastView } from '../Toasts'
+import { EmbeddingFacts } from './EmbeddingFacts'
 import { presets } from './presets'
 import { parseEmbeddingRequest, requestProblem, type EmbeddingRequest } from './request'
 import { RequestForm } from './RequestForm'
 import { VectorResults } from './VectorResults'
 import { comparable, runEmbeddings, type Result } from './results'
+
+type Run = RunRef<EmbeddingDoneRecord | EmbeddingErrorRecord>
 
 type Mode = 'items' | 'json'
 interface Draft {
@@ -43,11 +48,29 @@ function consumeShare() {
     history.replaceState(history.state, '', location.pathname + location.search)
   return shared
 }
+/** The `?model=` the dashboard's adapter list opens the playground with, read once. */
+function consumeModel() {
+  const model = new URLSearchParams(location.search).get('model')
+  if (model !== null) history.replaceState(history.state, '', location.pathname + location.hash)
+  return model
+}
+/** `draft` asking `model` instead, or the first preset for it when the draft does not parse. */
+export function withModel(draft: Draft, model: string): Draft {
+  try {
+    const request = parseEmbeddingRequest(draft.text)
+    if (request.model === model) return draft
+    return { ...draft, text: pretty({ ...request, model, dimensions: undefined }) }
+  } catch {
+    return example(model)
+  }
+}
 
 export const EmbeddingsPlayground = memo(function EmbeddingsPlayground({
-  replay,
+  engine,
+  resumeLive,
 }: {
-  replay: boolean
+  engine: EmbeddingEngineView
+  resumeLive: () => void
 }) {
   const [loaded, setLoaded] = useState<{
     models: EmbeddingModel[]
@@ -65,12 +88,15 @@ export const EmbeddingsPlayground = memo(function EmbeddingsPlayground({
       const models = catalog.status === 'fulfilled' ? catalog.value : []
       const saved = draft.status === 'fulfilled' ? draft.value : null
       const shared = consumeShare()
+      const model = consumeModel()
       const notes: string[] = []
       if (catalog.status === 'rejected') notes.push(`Could not load /v1/models: ${catalog.reason}`)
       if (draft.status === 'rejected') notes.push(`Draft storage unavailable: ${draft.reason}`)
       if (shared === null) notes.push('The link does not contain a readable embeddings request.')
+      if (model !== null && catalog.status === 'fulfilled' && !models.some((m) => m.id === model))
+        notes.push(`${model} is not an embedding model on this server.`)
       setNotices(notes)
-      const initial =
+      const restored =
         typeof shared === 'string'
           ? fromShare(shared)
           : isRecord(saved) &&
@@ -79,6 +105,10 @@ export const EmbeddingsPlayground = memo(function EmbeddingsPlayground({
               typeof saved.preset === 'string'
             ? ({ text: saved.text, mode: saved.mode, preset: saved.preset } as Draft)
             : example(models[0]?.id ?? '')
+      const initial =
+        model !== null && models.some((m) => m.id === model)
+          ? withModel(restored, model)
+          : restored
       setLoaded({ models, initial, save: draft.status === 'fulfilled' })
     })
     return () => controller.abort()
@@ -89,29 +119,37 @@ export const EmbeddingsPlayground = memo(function EmbeddingsPlayground({
         <p>Loading embedding models and draft…</p>
       </main>
     )
-  return <EmbeddingWorkspace {...loaded} notices={notices} replay={replay} />
+  return (
+    <EmbeddingWorkspace {...loaded} notices={notices} engine={engine} onGoLive={resumeLive} />
+  )
 })
 
 export function EmbeddingWorkspace({
   models,
   initial,
   notices,
-  replay,
+  engine,
+  onGoLive,
   save,
 }: {
   models: EmbeddingModel[]
   initial: Draft
   notices: string[]
-  replay: boolean
+  /** The embedding records each run is joined against. */
+  engine: EmbeddingEngineView
+  onGoLive: () => void
   save: boolean
 }) {
+  const replay = engine.source === 'file'
   const [draft, setDraft] = useState(initial)
   const [split, setSplit] = useState(0.5),
     [view, setView] = useState<'results' | 'code'>('results')
   const [pending, setPending] = useState(false),
     [result, setResult] = useState<Result | null>(null),
     [previous, setPrevious] = useState<Result | null>(null),
-    [error, setError] = useState<ErrorView | null>(null)
+    [error, setError] = useState<ErrorView | null>(null),
+    [run, setRun] = useState<Run | null>(null),
+    [now, setNow] = useState(() => performance.now())
   const [toast, setToast] = useState<Toast | null>(null),
     [saveError, setSaveError] = useState(''),
     [link, setLink] = useState('')
@@ -175,13 +213,31 @@ export function EmbeddingWorkspace({
     setDraft({ ...draft, text: pretty(next) })
     setLink('')
   }
-  async function run() {
+  // Engine facts: the current run joined to its records. The final record is kept with the run,
+  // so it outlives the dashboard's bounded record window.
+  const facts = run && joinFacts(run, engine, now)
+  useEffect(() => {
+    if (!run || run.pinned || !run.id) return
+    const record = finalOf(engine, run.id)
+    if (record) setRun((current) => (current?.id === run.id ? { ...current, pinned: record } : current))
+  }, [engine, run])
+  // Once the grace for the record has passed, say whether it came.
+  const waiting = facts?.kind === 'waiting'
+  useEffect(() => {
+    if (!waiting || !run) return
+    const left = RECORD_GRACE_MS - (performance.now() - run.doneAt)
+    const timer = setTimeout(() => setNow(performance.now()), Math.max(0, left) + 50)
+    return () => clearTimeout(timer)
+  }, [waiting, run])
+  async function execute() {
     if (!request || !card || problem || pending || replay) return
     setPending(true)
     setView('results')
     setError(null)
+    setRun({ id: '', finished: false, ok: false, net: false, doneAt: 0 })
     const out = await runEmbeddings(request, draft.text, request.dimensions ?? card.dimensions)
     setPending(false)
+    setRun({ ...out.meta, finished: true })
     if ('error' in out) {
       setError(out.error)
       return
@@ -324,7 +380,7 @@ export function EmbeddingWorkspace({
               ref={runBtn}
               className="button button--primary pg-run"
               disabled={!!problem || pending || replay}
-              onClick={() => void run()}
+              onClick={() => void execute()}
             >
               {pending ? 'running…' : 'run request'}
             </button>
@@ -353,21 +409,28 @@ export function EmbeddingWorkspace({
               ) : (
                 <p className="pg-empty">Fix the request to see code.</p>
               )
-            ) : pending ? (
-              <p className="pg-empty" role="status">
-                Waiting for embeddings…
-              </p>
-            ) : error ? (
-              <ErrorBox view={error} />
-            ) : result ? (
-              <>
-                {result.text !== draft.text && (
-                  <p className="pg-note">Showing the last run. Run again to update the results.</p>
-                )}
-                <VectorResults result={result} previous={previous} />
-              </>
             ) : (
-              <p className="pg-empty">Run the request to compare vectors and rank matches.</p>
+              <>
+                {pending ? (
+                  <p className="pg-empty" role="status">
+                    Waiting for embeddings…
+                  </p>
+                ) : error ? (
+                  <ErrorBox view={error} />
+                ) : result ? (
+                  <>
+                    {result.text !== draft.text && (
+                      <p className="pg-note">
+                        Showing the last run. Run again to update the results.
+                      </p>
+                    )}
+                    <VectorResults result={result} previous={previous} />
+                  </>
+                ) : (
+                  <p className="pg-empty">Run the request to compare vectors and rank matches.</p>
+                )}
+                {facts && <EmbeddingFacts facts={facts} onGoLive={onGoLive} />}
+              </>
             )}
           </div>
         </section>

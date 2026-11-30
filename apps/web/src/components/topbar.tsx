@@ -22,6 +22,7 @@ export function TopBar({
   route,
   systemOne,
   binding,
+  embeddings,
 }: {
   engine: EngineHandle
   route: Route
@@ -29,6 +30,8 @@ export function TopBar({
   systemOne: boolean
   /** The decision adapter the SDK alias resolves to; empty when none is bound. */
   binding: string | undefined
+  /** Whether this server answers embeddings, or a replayed log recorded them. */
+  embeddings: boolean
 }) {
   const { state, loadFile, resumeLive } = engine
   const filePicker = useRef<HTMLInputElement>(null)
@@ -65,6 +68,15 @@ export function TopBar({
                       label: `System One /typesafe${binding ? ` → ${binding}` : ''}`,
                       color: KIND_COLOR.decision,
                       hint: GLOSSARY.systemOne.body,
+                    },
+                  ]
+                : []),
+              ...(embeddings
+                ? [
+                    {
+                      label: 'embeddings /v1/embeddings',
+                      color: KIND_COLOR.embedding,
+                      hint: GLOSSARY.embeddings.body,
                     },
                   ]
                 : []),

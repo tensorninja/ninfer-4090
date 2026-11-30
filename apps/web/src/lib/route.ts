@@ -38,19 +38,23 @@ export function useRoute(): Route {
   return useSyncExternalStore(subscribe, () => routeOf(window.location.pathname))
 }
 
-export function navigate(route: Route): void {
-  if (routeOf(window.location.pathname) === route) return
-  window.history.pushState(null, '', ROUTE_PATH[route])
+/** `search` is a query string such as `?model=x`, read once by the view it opens. */
+export function navigate(route: Route, search = ''): void {
+  if (routeOf(window.location.pathname) === route && !search) return
+  window.history.pushState(null, '', ROUTE_PATH[route] + search)
   window.dispatchEvent(new Event(NAVIGATE))
 }
 
+/** The embeddings playground with `model` selected. */
+export const embeddingsWith = (model: string) => `?model=${encodeURIComponent(model)}`
+
 /** Click handler for an in-app link: a modified click keeps the browser's new-tab behaviour. */
-export function followRoute(route: Route) {
+export function followRoute(route: Route, search = '') {
   return (event: MouseEvent<HTMLAnchorElement>) => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
       return
     }
     event.preventDefault()
-    navigate(route)
+    navigate(route, search)
   }
 }

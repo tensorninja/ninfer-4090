@@ -265,13 +265,43 @@ export const GLOSSARY = {
   },
   laneWork: {
     title: 'Lane work',
-    body: 'What a lane is running — a chat generation or a System One decision — and under which adapter. An idle lane keeps the kind of state it retains: a chat session or a decision state, reusable only by the next request of the same kind on the same adapter.',
+    body: 'What a lane is running (a chat generation, a System One decision or an embedding) and under which adapter. An idle lane keeps the kind of state it retains: a chat session or a decision state, reusable only by the next request of the same kind on the same adapter. An embedding leaves nothing in its lane.',
+  },
+
+  // --- embeddings --------------------------------------------------------------------------
+  embeddings: {
+    title: 'Embeddings',
+    body: 'Vectors from /v1/embeddings. The engine prefills the instruction state once, then each text or image item as a branch that continues the state alone, and the embedding head reads the hidden state at the pooling token. The server truncates to the requested Matryoshka width and normalizes. Embeddings never decode, reuse no cached prefix and leave nothing in the lane. They share the weights, lanes, KV pool and adapter bank with chat and decisions.',
+  },
+  embeddingLatency: {
+    title: 'Embedding latency',
+    body: 'Execution, from admission to the vectors. The wait for a lane is excluded. Total is receipt to response as the client saw it, including that wait and request preparation.',
+  },
+  embeddingPhases: {
+    title: 'Embedding phases',
+    body: 'Summed engine time split into waiting for a lane, the instruction state, image encoding, and the item passes with the head. Image encoding is part of the logged item time and is shown on its own rather than counted twice. Items usually dominate: the state is a few tokens shared by every item.',
+  },
+  itemPasses: {
+    title: 'Item passes',
+    body: 'Items are packed into passes of at most --prefill-chunk columns, and each pass streams the weights once. An item longer than one pass runs as long-item chunks. Item tokens per second is the rate of that phase, image encoding included, pooled over the window.',
+  },
+  embeddingAdapter: {
+    title: 'Embedding adapter',
+    body: 'A LoRA adapter plus a linear embedding head, converted with --embedding-head. It is named by its pool name on /v1/embeddings and refused on the chat and decision routes. A request may ask for any width from the smallest Matryoshka width to the full one; a request without an instruction uses the default instruction.',
+  },
+  embeddingPrefill: {
+    title: 'Embedding prefill',
+    body: 'Embedding state and item tokens evaluated over the interval: the embedding part of the prefill rate. It shares one execution thread with chat and decisions.',
+  },
+  embeddingFacts: {
+    title: 'Engine facts',
+    body: 'What the engine did for this exact request, read from its embedding_start and embedding_done or embedding_error records on /events. Every response carries an x-request-id and so do its records, so the match is exact. The stream drops records under backpressure and while it reconnects, and a request refused while it is prepared is never logged; the playground says which of those happened.',
   },
 
   // --- adapters ----------------------------------------------------------------------------
   adapterBank: {
     title: 'Adapter bank',
-    body: 'A fixed number of device slots in one arena, drawn from an unbounded pool discovered from --lora-dir. Chat and decision adapters share the pool and the slots. Every slot shares one rank and one site geometry, so both are kernel constants; a narrower or lower-rank adapter is zero-padded into them, which contributes nothing. Selection is a per-row index at execution time, and the engine stages an adapter into an empty or least recently used unpinned slot at admission — the slot address never moves, so a swap is invisible to the captured graph.',
+    body: 'A fixed number of device slots in one arena, drawn from an unbounded pool discovered from --lora-dir. Chat, decision and embedding adapters share the pool and the slots. Every slot shares one rank and one site geometry, so both are kernel constants; a narrower or lower-rank adapter is zero-padded into them, which contributes nothing. Selection is a per-row index at execution time, and the engine stages an adapter into an empty or least recently used unpinned slot at admission. The slot address never moves, so a swap is invisible to the captured graph.',
   },
   adapterVram: {
     title: 'Adapter VRAM',
@@ -411,7 +441,7 @@ export const GLOSSARY = {
   },
   replayMode: {
     title: 'Replay',
-    body: 'Showing a loaded request log instead of the live engine. Throughput, latency, per-request detail, System One decisions, and cache occupancy against configured capacity all come from the file. Board telemetry, live lane occupancy and bank residency are sampled, never recorded, so those readings stay empty.',
+    body: 'Showing a loaded request log instead of the live engine. Throughput, latency, per-request detail, System One decisions, embeddings, and cache occupancy against configured capacity all come from the file. Board telemetry, live lane occupancy and bank residency are sampled, never recorded, so those readings stay empty.',
   },
   eventStream: {
     title: 'Live data',

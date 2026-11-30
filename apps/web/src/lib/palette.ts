@@ -20,4 +20,6 @@ export const CHART = {
   danger: '#f35b64',
   /** System One, wherever the dashboard tells the two systems apart. */
   systemOne: '#f08bd0',
+  /** Embeddings, likewise. */
+  embedding: '#f2a06b',
 } as const

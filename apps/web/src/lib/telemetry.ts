@@ -143,7 +143,7 @@ export interface MemoryTelemetry {
 }
 
 /** What a lane is running, or the kind of state it retains once idle. */
-export type LaneWork = 'none' | 'generation' | 'decision'
+export type LaneWork = 'none' | 'generation' | 'decision' | 'embedding'
 
 export interface SlotTelemetry {
   processing: boolean
@@ -152,7 +152,10 @@ export interface SlotTelemetry {
   cached_tokens: number
   session_digest: string
   checkpoints: number
-  /** `generation` is chat; `decision` is System One. `none` for an empty lane. */
+  /**
+   * `generation` is chat; `decision` is System One; `embedding` is an embedding, which a lane
+   * never retains. `none` for an empty lane.
+   */
   work: LaneWork
   /** The adapter the lane runs or retains state under; empty for the base weights. */
   adapter: string
@@ -200,6 +203,25 @@ export interface DecisionTotalsTelemetry {
   by_adapter: DecisionAdapterTotals[]
 }
 
+/** Embeddings one adapter answered, and those that failed after starting, since server start. */
+export interface EmbeddingAdapterTotals {
+  adapter: string
+  embeddings: number
+  items: number
+  errors: number
+}
+
+/** Lifetime `/v1/embeddings` counts, for the same reason as the decision totals. */
+export interface EmbeddingTotalsTelemetry {
+  total: number
+  items: number
+  input_tokens: number
+  images: number
+  vision_tokens: number
+  errors: number
+  by_adapter: EmbeddingAdapterTotals[]
+}
+
 export interface Telemetry {
   timestamp_unix_ms: number
   server_instance_id: string
@@ -216,6 +238,8 @@ export interface Telemetry {
   systemone: SystemOneSurface
   /** Absent from an engine built before the field existed. */
   decisions?: DecisionTotalsTelemetry
+  /** Absent from an engine built before the field existed. */
+  embeddings?: EmbeddingTotalsTelemetry
 }
 
 /**

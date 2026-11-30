@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { renderToString } from 'react-dom/server'
+import type { EmbeddingEngineView } from '../engine'
 import { parseEmbeddingCatalog } from '../models'
 import { readEmbeddingHash, shareUrl } from '../share'
 import { embeddingSnippets } from '../snippets'
@@ -17,6 +18,13 @@ const card = {
   vision: true,
   instruction: 'Find matching passages.',
 }
+const liveFeed = (): EmbeddingEngineView => ({
+  connection: 'live',
+  source: 'live',
+  done: [],
+  errors: [],
+  active: [],
+})
 const remote = 'https://images.example/parcel.png'
 const content = { content: [{ type: 'text' as const, text: 'Colis' }, imagePart(remote)] }
 
@@ -209,7 +217,8 @@ test('a shared remote image is editable without loading it; an empty catalog exp
         initial={initial}
         save={false}
         notices={[]}
-        replay={false}
+        engine={liveFeed()}
+        onGoLive={() => {}}
       />,
     )
   const html = render([card])

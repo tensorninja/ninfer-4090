@@ -1,5 +1,9 @@
 import { Legend, StackedBar } from '../components/charts'
-import { DECISION_PHASES as PHASES, DecisionWaterfall } from '../components/decision'
+import {
+  DECISION_PHASES as PHASES,
+  DECISION_VISION,
+  DecisionWaterfall,
+} from '../components/decision'
 import { Term, Tooltip } from '../components/tooltip'
 import { Empty, Panel, Pill, Stat } from '../components/ui'
 import {
@@ -27,7 +31,7 @@ function detail(record: DecisionDoneRecord, stateLimit: number | undefined): str
       ? `${request.adapter} · request ${request.request_id}`
       : `${request.model} → ${request.adapter} · request ${request.request_id}`,
     `${request.protocol === 'openai_decisions' ? 'x-request-id' : 'x-typesafe-request-id'} ${request.x_request_id}`,
-    `${count(request.images ?? 0)} images · ${count(request.vision_tokens ?? 0)} vision tokens · ${seconds(timings.vision ?? 0)} image encoding (within state)`,
+    `${count(request.images ?? 0)} images · ${count(request.vision_tokens ?? 0)} vision tokens · ${seconds(timings.vision ?? 0)} image encoding (within state and branches)`,
     `${request.questions} questions · ${request.options} options · longest branch ${count(
       request.longest_branch,
     )} tokens`,
@@ -196,6 +200,20 @@ export function SystemOnePanel({
                 ? '—'
                 : `${rate(summary.branchTokensPerSecond)} tok/s`}{' '}
               over {count(summary.branchPasses)} passes
+              {summary.phaseShare.vision > 0 ? (
+                <>
+                  {' '}
+                  ·{' '}
+                  <Tooltip
+                    title="Vision"
+                    body={DECISION_VISION.hint}
+                    className="tip--term"
+                  >
+                    {percent(summary.phaseShare.vision, 1)} image encoding
+                  </Tooltip>{' '}
+                  within state and branches
+                </>
+              ) : null}
               {summary.truncatedStates > 0
                 ? ` · ${summary.truncatedStates} state(s)${stateCutNote(surface?.max_state_tokens)}`
                 : ''}

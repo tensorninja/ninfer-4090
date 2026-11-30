@@ -12,7 +12,7 @@ export const DECISION_PHASES = [
     key: 'wait',
     label: 'wait',
     color: CHART.warning,
-    hint: 'Waiting in the bounded FIFO for a lane. Chat and System One share the lanes, so this is where the two systems contend.',
+    hint: 'Waiting in the bounded FIFO for a lane. Chat, System One and embeddings share the lanes, so this is where they contend.',
   },
   {
     key: 'restore',
@@ -21,24 +21,26 @@ export const DECISION_PHASES = [
     hint: 'Importing a cached state from host memory (L2) or disk (L3).',
   },
   {
-    key: 'vision',
-    label: 'vision',
-    color: CHART.accent,
-    hint: 'Image encoding within state execution. Shown separately from the remaining state prefill, never counted twice.',
-  },
-  {
     key: 'state',
     label: 'state',
     color: CHART.violet,
-    hint: 'Prefilling state tokens, excluding image encoding shown as vision.',
+    hint: 'Prefilling state tokens, including the encoding of state images.',
   },
   {
     key: 'branch',
     label: 'branches',
     color: CHART.systemOne,
-    hint: 'The branch passes, one per packed group of questions, with their readout and the pointer head.',
+    hint: 'The branch passes, one per packed group of questions, with their readout and the pointer head, including the encoding of question images.',
   },
 ] as const
+
+/** Image encoding, which the record reports within state and branches without saying how it divides. */
+export const DECISION_VISION = {
+  key: 'vision',
+  label: 'vision',
+  color: CHART.accent,
+  hint: 'Image encoding: state images within state, question images within branches. Part of those phases, not added to them.',
+} as const
 
 /** Per-decision phase split, on the same colours as the summary bar. */
 export function DecisionWaterfall({
@@ -49,7 +51,7 @@ export function DecisionWaterfall({
   height?: number
 }) {
   const phases = decisionPhases(record)
-  const total = phases.wait + phases.restore + phases.vision + phases.state + phases.branch
+  const total = phases.wait + phases.restore + phases.state + phases.branch
   return (
     <StackedBar
       height={height}

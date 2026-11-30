@@ -3,6 +3,8 @@ import {
   summarizeEnergy,
   type DecisionCounts,
   type DecisionSummary,
+  type EmbeddingCounts,
+  type EmbeddingSummary,
   type RequestSummary,
 } from '../lib/derive'
 import { count, joulesPerToken, percent, rate, seconds } from '../lib/format'
@@ -14,7 +16,7 @@ import type { Telemetry } from '../lib/telemetry'
  * The glance row. Every reading here is one a maintainer would otherwise reconstruct by hand:
  * current rates, whether requests are queueing, whether the cache is doing its job, and whether
  * the board is the limit. With a decision adapter in the pool, System One's decisions and their
- * latency sit beside the chat readings.
+ * latency sit beside the chat readings, and likewise embeddings with an embedding adapter.
  */
 export function Headline({
   telemetry,
@@ -23,6 +25,9 @@ export function Headline({
   decisions,
   decisionCounts,
   systemOne,
+  embeddings,
+  embeddingCounts,
+  embeddingsServed,
   engine,
 }: {
   telemetry: Telemetry | null
@@ -33,6 +38,11 @@ export function Headline({
   decisionCounts: DecisionCounts
   /** Whether this server answers System One, so its stats earn a place in the row. */
   systemOne: boolean
+  /** Latency over the retained embedding window. */
+  embeddings: EmbeddingSummary
+  embeddingCounts: EmbeddingCounts
+  /** Whether this server answers embeddings, so their stats earn a place in the row. */
+  embeddingsServed: boolean
   engine: ServerStartRecord['engine'] | undefined
 }) {
   const sample = latest(records)
@@ -98,6 +108,16 @@ export function Headline({
             value={decisions.count > 0 ? seconds(decisions.latency.p50) : '—'}
             label="decision p50"
             hint="decisionLatency"
+          />
+        </>
+      ) : null}
+      {embeddingsServed ? (
+        <>
+          <Stat value={count(embeddingCounts.count)} label="embeddings" hint="embeddings" />
+          <Stat
+            value={embeddings.count > 0 ? seconds(embeddings.latency.p50) : '—'}
+            label="embedding p50"
+            hint="embeddingLatency"
           />
         </>
       ) : null}

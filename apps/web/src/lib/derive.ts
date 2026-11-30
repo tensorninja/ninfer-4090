@@ -14,10 +14,12 @@ import type {
   ContinuationSource,
   DecisionDoneRecord,
   DecisionErrorRecord,
+  EmbeddingDoneRecord,
+  EmbeddingErrorRecord,
   RequestDoneRecord,
   ThroughputRecord,
 } from './records'
-import type { DecisionTotalsTelemetry } from './telemetry'
+import type { DecisionTotalsTelemetry, EmbeddingTotalsTelemetry } from './telemetry'
 
 /**
  * Nearest-rank percentile with truncating index selection. Deliberately identical to the
@@ -297,6 +299,21 @@ export interface PoolEntry {
   modelId: string | null
   /** A decision adapter's calibration temperature, where reported. */
   temperature: number | null
+  /** An embedding adapter's head, where reported. */
+  embedding: EmbeddingHead | null
+  /** A decision or embedding adapter's model-card description; empty when not reported. */
+  description: string
+}
+
+/** What an embedding adapter's head offers a request. */
+export interface EmbeddingHead {
+  /** The full width, which is also the largest Matryoshka width. */
+  dimensions: number
+  /** Every width a request may ask for, ascending. */
+  widths: number[]
+  maxItemTokens: number
+  /** The instruction a request that names none is embedded under. */
+  defaultInstruction: string
 }
 
 export function adapterPool(inventory: AdapterInventory | undefined): PoolEntry[] {
@@ -307,6 +324,16 @@ export function adapterPool(inventory: AdapterInventory | undefined): PoolEntry[
       kind: entry.kind,
       modelId: entry.model_id,
       temperature: entry.temperature ?? null,
+      embedding:
+        entry.kind === 'embedding' && entry.embedding_dim !== undefined
+          ? {
+              dimensions: entry.embedding_dim,
+              widths: entry.matryoshka_dims ?? [entry.embedding_dim],
+              maxItemTokens: entry.max_item_tokens ?? 0,
+              defaultInstruction: entry.default_instruction ?? '',
+            }
+          : null,
+      description: entry.description ?? '',
     }))
   }
   const decisions = new Set(inventory.decision_names ?? [])
@@ -315,6 +342,8 @@ export function adapterPool(inventory: AdapterInventory | undefined): PoolEntry[
     kind: decisions.has(name) ? 'decision' : 'generative',
     modelId: null,
     temperature: null,
+    embedding: null,
+    description: '',
   }))
 }
 
@@ -325,7 +354,8 @@ export function adapterPool(inventory: AdapterInventory | undefined): PoolEntry[
  * engine's time on a decision without its wait for a lane. `total` is what the client saw, from
  * receipt to response. The phase shares divide summed engine time (queue plus execution) into
  * waiting for a lane, importing a cached state, prefilling the state, and the branch passes; the
- * record's `queue` includes the restore, so the wait is the difference.
+ * record's `queue` includes the restore, so the wait is the difference. `phaseShare.vision` is the
+ * image encoding within the state and branch shares, not a further part of the whole.
  */
 export interface DecisionSummary {
   images: number
@@ -356,22 +386,25 @@ function pooledRate(tokens: number, seconds: number): number | null {
   return tokens === 0 || !(seconds > 0) ? null : tokens / seconds
 }
 
-/** One decision's engine time by phase. The record's `queue` contains the restore. */
+/**
+ * One decision's engine time by phase. The record's `queue` contains the restore. `state` and
+ * `branch` are as logged; `vision` is not a further phase but the image encoding included in them,
+ * state images in `state` and question images in `branch`, in a split the record does not give.
+ */
 export function decisionPhases(record: DecisionDoneRecord): {
   wait: number
   restore: number
   state: number
-  vision: number
   branch: number
+  vision: number
 } {
   const timings = record.timings_seconds
-  const vision = timings.vision ?? 0
   return {
     wait: Math.max(0, timings.queue - timings.restore),
     restore: timings.restore,
-    state: Math.max(0, timings.state - vision),
-    vision,
+    state: timings.state,
     branch: timings.branch,
+    vision: timings.vision ?? 0,
   }
 }
 
@@ -437,7 +470,7 @@ export function summarizeDecisions(records: readonly DecisionDoneRecord[]): Deci
     bySource: tally(records.map((record) => record.result.state_source)),
     branchTokens,
     branchPasses,
-    stateTokensPerSecond: pooledRate(computedStateTokens, state + vision),
+    stateTokensPerSecond: pooledRate(computedStateTokens, state),
     branchTokensPerSecond: pooledRate(branchTokens, branch),
     truncatedStates,
   }
@@ -543,6 +576,199 @@ export function summarizeDecisionsByAdapter(
   }
   return [...groups.entries()]
     .map(([name, group]) => ({ name, summary: summarizeDecisions(group) }))
+    .sort((a, b) => b.summary.count - a.summary.count || a.name.localeCompare(b.name))
+}
+
+/**
+ * Embeddings over the retained window.
+ *
+ * `latency` is execution: admission to the vectors, without the wait for a lane. `total` is what
+ * the client saw, from receipt to response. The phase shares divide summed engine time (queue plus
+ * execution) into waiting for a lane, the instruction state, image encoding and the remaining item
+ * passes. An embedding never restores state, and its image encoding is part of its item time.
+ */
+export interface EmbeddingSummary {
+  count: number
+  items: number
+  images: number
+  visionTokens: number
+  latency: Spread
+  total: Spread
+  phaseShare: { wait: number; state: number; vision: number; item: number }
+  stateTokens: number
+  itemTokens: number
+  itemPasses: number
+  longItemChunks: number
+  /** State tokens over summed state seconds; null when no state ran measurably. */
+  stateTokensPerSecond: number | null
+  /** Item tokens over summed item seconds, image encoding included. */
+  itemTokensPerSecond: number | null
+  /** Requests by the Matryoshka width they asked for. */
+  byDimensions: Record<string, number>
+}
+
+/** One embedding's engine time by phase. Vision is carved out of the item time. */
+export function embeddingPhases(record: EmbeddingDoneRecord): {
+  wait: number
+  state: number
+  vision: number
+  item: number
+} {
+  const timings = record.timings_seconds
+  return {
+    wait: timings.queue,
+    state: timings.state,
+    vision: timings.vision,
+    item: Math.max(0, timings.item - timings.vision),
+  }
+}
+
+/** An embedding's engine time from admission to the vectors, without the lane wait. */
+export function embeddingLatency(record: EmbeddingDoneRecord): number {
+  return record.timings_seconds.execution
+}
+
+export function summarizeEmbeddings(records: readonly EmbeddingDoneRecord[]): EmbeddingSummary {
+  let items = 0
+  let images = 0
+  let visionTokens = 0
+  let wait = 0
+  let state = 0
+  let vision = 0
+  let item = 0
+  let engine = 0
+  let stateTokens = 0
+  let itemTokens = 0
+  let itemPasses = 0
+  let longItemChunks = 0
+  for (const record of records) {
+    const phases = embeddingPhases(record)
+    items += record.request.items
+    images += record.request.images
+    visionTokens += record.request.vision_tokens
+    wait += phases.wait
+    state += phases.state
+    vision += phases.vision
+    item += phases.item
+    engine += record.timings_seconds.queue + record.timings_seconds.execution
+    stateTokens += record.request.state_tokens
+    itemTokens += record.request.item_tokens
+    itemPasses += record.result.item_passes
+    longItemChunks += record.result.long_item_chunks
+  }
+  return {
+    count: records.length,
+    items,
+    images,
+    visionTokens,
+    latency: spread(records.map(embeddingLatency)),
+    total: spread(records.map((record) => record.timings_seconds.total)),
+    phaseShare: {
+      wait: engine === 0 ? 0 : wait / engine,
+      state: engine === 0 ? 0 : state / engine,
+      vision: engine === 0 ? 0 : vision / engine,
+      item: engine === 0 ? 0 : item / engine,
+    },
+    stateTokens,
+    itemTokens,
+    itemPasses,
+    longItemChunks,
+    stateTokensPerSecond: pooledRate(stateTokens, state),
+    itemTokensPerSecond: pooledRate(itemTokens, item + vision),
+    byDimensions: tally(records.map((record) => String(record.result.dimensions))),
+  }
+}
+
+/** Lifetime embedding counts for one adapter. */
+export interface AdapterEmbeddingCounts {
+  embeddings: number
+  items: number
+  errors: number
+}
+
+/**
+ * Embedding counts since the server started: from `/telemetry` when live, from the records in a
+ * replay or before the first poll, exactly as `decisionCounts`. `window` is the number of retained
+ * embeddings that latency and phase figures are computed over.
+ */
+export interface EmbeddingCounts {
+  count: number
+  items: number
+  inputTokens: number
+  images: number
+  visionTokens: number
+  errors: number
+  byAdapter: Map<string, AdapterEmbeddingCounts>
+  window: number
+}
+
+export function embeddingCounts(
+  totals: EmbeddingTotalsTelemetry | undefined,
+  records: readonly EmbeddingDoneRecord[],
+  errors: readonly EmbeddingErrorRecord[],
+): EmbeddingCounts {
+  if (totals !== undefined) {
+    return {
+      count: totals.total,
+      items: totals.items,
+      inputTokens: totals.input_tokens,
+      images: totals.images,
+      visionTokens: totals.vision_tokens,
+      errors: totals.errors,
+      byAdapter: new Map(
+        totals.by_adapter.map((entry) => [
+          entry.adapter,
+          { embeddings: entry.embeddings, items: entry.items, errors: entry.errors },
+        ]),
+      ),
+      window: records.length,
+    }
+  }
+  const byAdapter = new Map<string, AdapterEmbeddingCounts>()
+  const adapter = (name: string) => {
+    let entry = byAdapter.get(name)
+    if (entry === undefined) {
+      entry = { embeddings: 0, items: 0, errors: 0 }
+      byAdapter.set(name, entry)
+    }
+    return entry
+  }
+  for (const record of records) {
+    const entry = adapter(record.request.adapter)
+    entry.embeddings += 1
+    entry.items += record.request.items
+  }
+  for (const record of errors) adapter(record.request.adapter).errors += 1
+  return {
+    count: records.length,
+    items: sum(records.map((record) => record.request.items)),
+    inputTokens: sum(records.map((record) => record.request.input_tokens)),
+    images: sum(records.map((record) => record.request.images)),
+    visionTokens: sum(records.map((record) => record.request.vision_tokens)),
+    errors: errors.length,
+    byAdapter,
+    window: records.length,
+  }
+}
+
+/** Embeddings served by one embedding adapter. */
+export interface EmbeddingAdapterUsage {
+  name: string
+  summary: EmbeddingSummary
+}
+
+/** Groups embeddings by the adapter that answered them, busiest first. */
+export function summarizeEmbeddingsByAdapter(
+  records: readonly EmbeddingDoneRecord[],
+): EmbeddingAdapterUsage[] {
+  const groups = new Map<string, EmbeddingDoneRecord[]>()
+  for (const record of records) {
+    const bucket = groups.get(record.request.adapter)
+    if (bucket === undefined) groups.set(record.request.adapter, [record])
+    else bucket.push(record)
+  }
+  return [...groups.entries()]
+    .map(([name, group]) => ({ name, summary: summarizeEmbeddings(group) }))
     .sort((a, b) => b.summary.count - a.summary.count || a.name.localeCompare(b.name))
 }
 
@@ -702,15 +928,17 @@ export function summarizeEnergy(records: readonly ThroughputRecord[]): EnergySum
   }
 }
 
-/** The two systems, named and coloured the same way on every panel that tells them apart. */
+/** The three kinds of work, named and coloured the same way on every panel that tells them apart. */
 export const KIND_LABEL: Record<AdapterKind, string> = {
   generative: 'chat',
   decision: 'System One',
+  embedding: 'embeddings',
 }
 
 export const KIND_COLOR: Record<AdapterKind, string> = {
   generative: CHART.accent,
   decision: CHART.systemOne,
+  embedding: CHART.embedding,
 }
 
 export const SOURCE_ORDER: readonly ContinuationSource[] = ['l1', 'l2', 'l3', 'none']
