@@ -705,6 +705,79 @@ after selection, `inkling-2-mini-decision-2` fell 1.3 points [−2.5, −0.3] be
 `inkling-2-mini-decision-1`, while `qwen3.8-27b-decision-2` stayed level at +0.4 [−0.6, +1.3].
 The model cards give the full evaluation.
 
+## Embedding-1 adapters
+
+`qwen3.8-27b-embedding-1` is the first embedding adapter. It is a rank-16 LoRA on the attention
+projections, the GDN output projection, and the MLP down projection, plus a 4,096-wide linear
+head with Matryoshka widths 64, 128, 256, 512, 1024, 2048, and 4096. It was trained for one
+epoch on 50,000 retrieval records, about 81% general retrieval, NLI, and QA and 19% technical
+retrieval over code, technical Q&A, and documentation. Its loss combines
+contrastive training against mined hard negatives with distillation from Qwen3-Embedding-8B, and
+it was trained on the served groupwise-int weights. The converted file is 126.4 MB. The adapter is
+not published yet. `inkling-2-mini-embedding-1` is in training. Adapter training is outside this
+repository.
+
+The results below were measured on 2026-11-30 on one RTX 4090. The adapter ran through
+`/v1/embeddings` on the production server configuration, with `rk4v4` KV and MTP. The teacher ran
+locally in BF16 through the same scoring code. One full vector is requested per item, then
+truncated and normalized for each width.
+
+### Development retrieval
+
+The development split has 2,808 queries, each ranked against the split's whole pool of 14,561
+documents: every positive and every mined hard negative. The queries come from the same sources as
+the training data, so this split tracks training progress and is not a benchmark.
+
+| Width | MRR@10 | Recall@1 | Recall@10 |
+|---:|---:|---:|---:|
+| 64 | 0.903 | 0.868 | 0.960 |
+| 256 | 0.929 | 0.897 | 0.978 |
+| 1024 | 0.930 | 0.894 | 0.983 |
+| 4096 | 0.930 | 0.893 | 0.985 |
+
+The served adapter matches the trainer's own evaluation within 0.002 at every width, so `rk4v4` KV
+and the serving path cost nothing measurable here. Width 256 retrieves as well as 4096.
+
+### MTEB tasks against the teacher
+
+Seven MTEB tasks, as adapter / Qwen3-Embedding-8B. Retrieval reports nDCG@10, STS reports
+Spearman correlation, classification reports 8-shot accuracy, and clustering reports V-measure.
+
+| Task | Width 256 | Width 1024 | Width 4096 |
+|---|---:|---:|---:|
+| SciFact | 0.741 / 0.753 | 0.759 / 0.781 | 0.771 / 0.785 |
+| NFCorpus | 0.348 / 0.369 | 0.390 / 0.415 | 0.398 / 0.414 |
+| STSBenchmark | 0.851 / 0.935 | 0.860 / 0.936 | 0.859 / 0.935 |
+| STS12 | 0.764 / 0.860 | 0.765 / 0.863 | 0.772 / 0.862 |
+| Banking77 | 0.833 / 0.872 | 0.851 / 0.875 | 0.844 / 0.878 |
+| Emotion | 0.403 / 0.654 | 0.432 / 0.660 | 0.431 / 0.664 |
+| TwentyNewsgroups | 0.523 / 0.631 | 0.552 / 0.637 | 0.555 / 0.630 |
+| Average | 0.637 / 0.725 | 0.658 / 0.738 | 0.661 / 0.738 |
+
+On retrieval the adapter is 0.01 to 0.03 behind the teacher. The gap is larger on tasks the
+training mix barely covers: Emotion classification (about 0.23), sentence similarity (0.08 to
+0.10), and clustering (0.07 to 0.11).
+
+### Held-out technical queries
+
+The release panel has 1,000 synthetic technical queries, 250 each in keyword, question,
+paraphrase, and task style, over passages held out from training. It is scored once per release.
+
+| Width | 64 | 128 | 256 | 1024 | 4096 |
+|---|---:|---:|---:|---:|---:|
+| `qwen3.8-27b-embedding-1` nDCG@10 | 0.995 | 0.998 | 0.997 | 0.998 | 0.998 |
+| Qwen3-Embedding-8B nDCG@10 | 0.972 | 0.981 | 0.992 | 0.997 | 0.997 |
+
+Both models are close to the ceiling, because each query searches only about 316 passages. The
+adapter keeps its score at small widths, where the teacher drops. At width 256 no query misses the
+top 10. The misses that remain rank a sibling function from the same codebase first, such as
+`nanmedian` for a query about `nanargmax`.
+
+### Embedding throughput
+
+With one client sending 64 items per request, the server embedded 20.7 items/s, about 2,100
+tokens/s, on 17,369 development items averaging 100 tokens.
+
 ## Run it
 
 You need an RTX 4090, a recent NVIDIA driver, and Docker with the NVIDIA Container Toolkit for
