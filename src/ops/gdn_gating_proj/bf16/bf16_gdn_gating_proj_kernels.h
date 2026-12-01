@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "ops/common/lora_expand.h"
 
 #include <cuda_runtime.h>
 
@@ -14,20 +15,23 @@ enum class Bf16GdnGatingTokenVariant {
     Predicated,
 };
 
+// The 27B launchers of the plan's reachable routes take the call's LoRA correction, or null for the
+// uncorrected form. Split4 is unreachable on this target and has no LoRA form.
 void bf16_gdn_gating_proj_gemv_launch(const Tensor& x, const Weight& a_weight,
                                       const Weight& b_weight, const Tensor& A_log,
                                       const Tensor& dt_bias, Tensor& g, Tensor& beta,
-                                      cudaStream_t stream);
+                                      const LoraExpand* lora, cudaStream_t stream);
 void bf16_gdn_gating_proj_small_t_split10_launch(const Tensor& x, const Weight& a_weight,
                                                  const Weight& b_weight, const Tensor& A_log,
                                                  const Tensor& dt_bias, void* workspace,
                                                  std::size_t workspace_bytes, Tensor& g,
-                                                 Tensor& beta, cudaStream_t stream);
+                                                 Tensor& beta, const LoraExpand* lora,
+                                                 cudaStream_t stream);
 void bf16_gdn_gating_proj_mma_split8_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                                             const Weight& a_weight, const Weight& b_weight,
                                             const Tensor& A_log, const Tensor& dt_bias,
                                             void* workspace, Tensor& g, Tensor& beta,
-                                            cudaStream_t stream);
+                                            const LoraExpand* lora, cudaStream_t stream);
 void bf16_gdn_gating_proj_mma_split4_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                                             const Weight& a_weight, const Weight& b_weight,
                                             const Tensor& A_log, const Tensor& dt_bias,
@@ -37,11 +41,12 @@ void bf16_gdn_gating_proj_mma_split2_launch(Bf16GdnGatingTokenVariant variant, c
                                             const Weight& a_weight, const Weight& b_weight,
                                             const Tensor& A_log, const Tensor& dt_bias,
                                             void* workspace, Tensor& g, Tensor& beta,
-                                            cudaStream_t stream);
+                                            const LoraExpand* lora, cudaStream_t stream);
 void bf16_gdn_gating_proj_mma_unsplit_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                                              const Weight& a_weight, const Weight& b_weight,
                                              const Tensor& A_log, const Tensor& dt_bias, Tensor& g,
-                                             Tensor& beta, cudaStream_t stream);
+                                             Tensor& beta, const LoraExpand* lora,
+                                             cudaStream_t stream);
 
 void bf16_gdn_gating_proj_35_simt_c4_launch(const Tensor& x, const Weight& a_weight,
                                             const Weight& b_weight, const Tensor& A_log,

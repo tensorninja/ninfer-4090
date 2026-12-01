@@ -86,9 +86,12 @@ struct LoraFullLayerWeights {
 
 // The registered sites of one Gated DeltaNet layer. `query_key_value` corrects the concatenated
 // q/k/value convolution channels and `z` the output gate, both before the convolution reads them.
+// `a` and `b` correct the 48-row control projections before softplus and sigmoid.
 struct LoraGdnLayerWeights {
     runtime::lora::SiteWeights query_key_value;
     runtime::lora::SiteWeights z;
+    runtime::lora::SiteWeights a;
+    runtime::lora::SiteWeights b;
     runtime::lora::SiteWeights output;
     LoraMlpWeights mlp;
 };

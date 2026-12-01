@@ -108,10 +108,12 @@ void gdn_gating_proj(const Tensor& x, const Weight& ab_weight, const Tensor& A_l
     detail::bf16_gdn_gating_dispatch(x, a_weight, b_weight, A_log, dt_bias, ws, g, beta, stream);
 }
 
-void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
-                          const Weight& a_weight, const Weight& b_weight, const Tensor& A_log,
-                          const Tensor& dt_bias, WorkspaceArena& ws, Tensor& h, Tensor& g,
-                          Tensor& beta, cudaStream_t stream) {
+namespace {
+
+void validate_norm_gating_27(const Tensor& x, const Tensor& norm_weight, float eps,
+                             const Weight& a_weight, const Weight& b_weight, const Tensor& A_log,
+                             const Tensor& dt_bias, const Tensor& h, const Tensor& g,
+                             const Tensor& beta) {
     constexpr const char* op  = "gdn_norm_gating_proj";
     const std::int32_t tokens = x.ne[1];
     if (!(eps > 0.0F) || !std::isfinite(eps)) {
@@ -126,9 +128,43 @@ void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
     require_sequence_tensor(beta, DType::FP32, 48, tokens, op, "beta");
     require_bf16_weight(a_weight, 48, 5120, "a_weight");
     require_bf16_weight(b_weight, 48, 5120, "b_weight");
+}
 
+} // namespace
+
+void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
+                          const Weight& a_weight, const Weight& b_weight, const Tensor& A_log,
+                          const Tensor& dt_bias, WorkspaceArena& ws, Tensor& h, Tensor& g,
+                          Tensor& beta, cudaStream_t stream) {
+    validate_norm_gating_27(x, norm_weight, eps, a_weight, b_weight, A_log, dt_bias, h, g, beta);
     detail::bf16_gdn_norm_gating_dispatch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
                                           dt_bias, ws, g, beta, stream);
+}
+
+std::size_t gdn_norm_gating_proj_lora_workspace_capacity_bytes(std::int32_t heads,
+                                                               std::int32_t input_rows,
+                                                               std::int32_t lora_rank,
+                                                               std::int32_t min_tokens,
+                                                               std::int32_t max_tokens) {
+    return detail::bf16_gdn_norm_gating_lora_capacity_workspace_bytes(heads, input_rows, lora_rank,
+                                                                      min_tokens, max_tokens);
+}
+
+void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
+                          const Weight& a_weight, const Weight& b_weight, const GdnGatingLora& lora,
+                          const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws, Tensor& h,
+                          Tensor& g, Tensor& beta, cudaStream_t stream) {
+    validate_norm_gating_27(x, norm_weight, eps, a_weight, b_weight, A_log, dt_bias, h, g, beta);
+    if (!detail::validate_lora_expand(lora.group, lora.adapter_index,
+                                      detail::kBf16GdnGatingLoraSites, x.ne[0], x.ne[1],
+                                      "gdn_norm_gating_proj")) {
+        detail::bf16_gdn_norm_gating_dispatch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
+                                              dt_bias, ws, g, beta, stream);
+        return;
+    }
+    detail::bf16_gdn_norm_gating_lora_dispatch(x, norm_weight, eps, h, a_weight, b_weight,
+                                               lora.group, lora.adapter_index, A_log, dt_bias, ws,
+                                               g, beta, stream);
 }
 
 void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,

@@ -481,6 +481,16 @@ void Variant::gdn_norm_control_projection(const Tensor& residual, const Tensor& 
                               hidden, g, beta, stream);
 }
 
+void Variant::gdn_norm_control_projection_lora(const Tensor& residual, const Tensor& norm_weight,
+                                               float eps, const GdnProjectionWeights& weights,
+                                               const ops::GdnGatingLora& lora, Tensor& hidden,
+                                               Tensor& g, Tensor& beta, WorkspaceArena& workspace,
+                                               cudaStream_t stream) {
+    ops::gdn_norm_gating_proj(residual, norm_weight, eps, weights.a_projection,
+                              weights.b_projection, lora, weights.a_log, weights.dt_bias, workspace,
+                              hidden, g, beta, stream);
+}
+
 void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, Tensor& residual,
                          qwen3_8::TextPhase phase, WorkspaceArena& workspace, cudaStream_t stream) {
     auto scope        = workspace.scope();
@@ -765,6 +775,17 @@ std::size_t Variant::gdn_norm_control_projection_workspace_capacity_bytes(std::i
                                                                           std::int32_t last) {
     return ops::gdn_norm_gating_proj_workspace_capacity_bytes(TextConfig::gdn_value_heads,
                                                               TextConfig::hidden, first, last);
+}
+
+std::size_t Variant::gdn_norm_control_projection_lora_workspace_capacity_bytes(
+    WeightsProfile weights_profile, std::int32_t rank, std::int32_t first, std::int32_t last) {
+    validate_token_interval(first, last);
+    // NVFP4 registers neither control site, so its uncorrected leaf is the only one run.
+    if (weights_profile == WeightsProfile::Nvfp4) {
+        return gdn_norm_control_projection_workspace_capacity_bytes(first, last);
+    }
+    return ops::gdn_norm_gating_proj_lora_workspace_capacity_bytes(
+        TextConfig::gdn_value_heads, TextConfig::hidden, rank, first, last);
 }
 
 std::size_t Variant::post_mixer_workspace_capacity_bytes(WeightsProfile weights_profile,

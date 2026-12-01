@@ -53,11 +53,8 @@ def test_registered_site_table_is_closed_and_consistent() -> None:
     assert (gate.hf_row_begin, gate.hf_row_end) == (256, 512)
     assert query.out_features + gate.out_features == query.hf_out_features
 
-    assert set(inventory.UNSERVED_MODULES) == {"linear_attn.in_proj_a", "linear_attn.in_proj_b"}
-    assert set(inventory.UNSERVED_MODULES).isdisjoint(inventory.SITES_BY_MODULE)
-    assert set(inventory.UNSERVED_MODULES) | set(inventory.SITES_BY_MODULE) == set(
-        inventory.TEXT_LAYER_MODULES
-    )
+    # Every decoder linear of the text model is served.
+    assert set(inventory.SITES_BY_MODULE) == set(inventory.TEXT_LAYER_MODULES)
 
     # The GDN input sites correct the convolution input in HF `in_proj_qkv` row order, which is
     # the order the artifact's Q4 query/key parent and Q5 value rows are concatenated in.
@@ -77,13 +74,23 @@ def test_registered_site_table_is_closed_and_consistent() -> None:
     assert (up.hf_module, up.in_features, up.out_features) == ("mlp.up_proj", 5120, 17408)
     assert gate.a_object != up.a_object
     assert gate.layers() == up.layers() == tuple(range(inventory.LAYERS))
-    assert inventory.SITE_KEYS[-2:] == ("mlp/gate", "mlp/up")
+    assert inventory.SITE_KEYS[-4:-2] == ("mlp/gate", "mlp/up")
+
+    # The GDN control sites correct the BF16 `in_proj_a` and `in_proj_b` projections and follow
+    # every earlier site.
+    a = inventory.SITE_BY_KEY["gdn/a"]
+    b = inventory.SITE_BY_KEY["gdn/b"]
+    assert (a.hf_module, a.in_features, a.out_features) == ("linear_attn.in_proj_a", 5120, 48)
+    assert (b.hf_module, b.in_features, b.out_features) == ("linear_attn.in_proj_b", 5120, 48)
+    assert a.a_object != b.a_object
+    assert a.layers() == b.layers() == inventory.GDN_LAYERS
+    assert inventory.SITE_KEYS[-2:] == ("gdn/a", "gdn/b")
 
 
 def test_full_inventory_geometry() -> None:
     specs = inventory.build_tensor_specs(16, inventory.ALL_SITE_KEYS)
-    assert len(specs) == 368 + 4 * 48 + 4 * 64
-    assert inventory.parameter_count(16, inventory.ALL_SITE_KEYS) == 108_789_760
+    assert len(specs) == 368 + 4 * 48 + 4 * 64 + 4 * 48
+    assert inventory.parameter_count(16, inventory.ALL_SITE_KEYS) == 116_727_808
 
     names = [spec.name for spec in specs]
     assert len(names) == len(set(names))
@@ -170,7 +177,7 @@ def test_zero_adapter_produces_an_exactly_zero_delta(tmp_path: Path) -> None:
 def test_canary_delta_is_exactly_one_scaled_entry_per_site(tmp_path: Path) -> None:
     artifact, manifest, _report = _convert(tmp_path, "canary")
     expected = manifest["expected_delta_entries"]
-    assert len(expected) == 16 * 5 + 48 * 3 + 64 * 3
+    assert len(expected) == 16 * 5 + 48 * 5 + 64 * 3
 
     by_site: dict[tuple[int, str], dict] = {
         (entry["layer"], entry["site"]): entry for entry in expected
@@ -299,8 +306,8 @@ def test_report_records_the_adapter_contract(tmp_path: Path) -> None:
     sidecar = json.loads(out.with_suffix(out.suffix + ".conversion.json").read_text())
     assert sidecar == report
     assert report["identity"] == {"model_id": "qwen3.8-27b", "weights_id": "lora-bf16"}
-    assert report["objects"]["formats"] == {"BF16": 816}
-    assert report["objects"]["layouts"] == {"contiguous-le-v1": 816}
+    assert report["objects"]["formats"] == {"BF16": 1008}
+    assert report["objects"]["layouts"] == {"contiguous-le-v1": 1008}
     assert report["objects"]["resources"] == 0
     assert sorted(report["adapter"]["sites"]) == sorted(inventory.SITE_KEYS)
 
@@ -647,35 +654,54 @@ _PUBLIC_ALL_LINEAR_CONFIG = {
 }
 
 
-def test_public_all_linear_config_parses_and_its_unserved_modules_are_named(
-    tmp_path: Path,
-) -> None:
+def test_public_all_linear_config_converts_every_decoder_linear(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+
     directory = tmp_path / "public"
     directory.mkdir()
     (directory / "adapter_config.json").write_text(json.dumps(_PUBLIC_ALL_LINEAR_CONFIG))
     config = convert_lora.load_adapter_config(directory)
     assert (config.rank, config.storage_rank, config.scale) == (16, 16, 2.0)
 
-    gdn, full = inventory.GDN_LAYERS[0], inventory.FULL_ATTENTION_LAYERS[0]
-    state = {}
-    for layer, module, rows, columns in (
-        (gdn, "linear_attn.in_proj_qkv", 10240, 5120),
-        (gdn, "linear_attn.in_proj_a", 48, 5120),
-        (full, "mlp.gate_proj", 17408, 5120),
-        (full, "mlp.up_proj", 17408, 5120),
-    ):
-        stem = f"base_model.model.model.language_model.layers.{layer}.{module}"
-        state[f"{stem}.lora_A.weight"] = torch.zeros(16, columns)
-        state[f"{stem}.lora_B.weight"] = torch.zeros(rows, 16)
-    entries = convert_lora.parse_adapter_state(state)
-    with pytest.raises(convert_lora.LoraConversionError) as error:
-        convert_lora.resolve_sites(entries, config)
-    message = str(error.value)
-    assert "linear_attn.in_proj_a is not served yet" in message
-    # gate_proj and up_proj are served, so the refusal lists them among the served modules only.
-    for module in ("mlp.gate_proj", "mlp.up_proj"):
-        assert f"{module} is " not in message
-        assert f"'{module}'" in message.split("Served modules are", 1)[1]
+    # Zero factors at every module's real shape in every layer it exists in, with seeded control
+    # factors in one GDN layer so their objects can be checked against the source.
+    rank = 16
+    layer = inventory.GDN_LAYERS[0]
+    generator = torch.Generator().manual_seed(5)
+    control = {
+        module: (
+            torch.randn(rank, 5120, generator=generator).to(torch.bfloat16),
+            torch.randn(48, rank, generator=generator).to(torch.bfloat16),
+        )
+        for module in ("linear_attn.in_proj_a", "linear_attn.in_proj_b")
+    }
+    state: dict[str, torch.Tensor] = {}
+    for module in inventory.TEXT_LAYER_MODULES:
+        site = inventory.SITE_BY_KEY[inventory.SITES_BY_MODULE[module][0]]
+        for index in site.layers():
+            stem = f"base_model.model.model.language_model.layers.{index}.{module}"
+            if index == layer and module in control:
+                a, b = control[module]
+            else:
+                # Fresh tensors per key: safetensors refuses to save shared storage.
+                a = torch.zeros(rank, site.in_features, dtype=torch.bfloat16)
+                b = torch.zeros(site.hf_out_features, rank, dtype=torch.bfloat16)
+            state[f"{stem}.lora_A.weight"] = a
+            state[f"{stem}.lora_B.weight"] = b
+    save_file(state, str(directory / "adapter_model.safetensors"))
+
+    out = tmp_path / "public.lora.ninfer"
+    convert_lora.convert(directory, out)
+    artifact = Artifact.open(out)
+    assert len(artifact.objects) == len(inventory.build_tensor_specs(rank, inventory.ALL_SITE_KEYS))
+    for key, module in (("gdn/a", "linear_attn.in_proj_a"), ("gdn/b", "linear_attn.in_proj_b")):
+        site = inventory.SITE_BY_KEY[key]
+        a, b = control[module]
+        assert torch.equal(_decoded(artifact, inventory.a_object_name(layer, site)), a)
+        # The scale 2 folds into B exactly.
+        assert torch.equal(
+            _decoded(artifact, inventory.b_object_name(layer, site)), (2 * b.float()).bfloat16()
+        )
 
 
 def _pair(layer: int, module: str, rows: int, columns: int, rank: int = RANK,

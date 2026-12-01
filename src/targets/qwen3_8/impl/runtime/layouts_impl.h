@@ -328,7 +328,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                std::int32_t max_width) {
         auto stage = layout.scope();
         (void)workspace_recipe::gdn_control<TextConfig>(layout, last);
-        scratch(layout, Variant::gdn_norm_control_projection_workspace_capacity_bytes(first, last));
+        scratch(layout,
+                std::max(Variant::gdn_norm_control_projection_workspace_capacity_bytes(first, last),
+                         lora_scratch([&]<class V>(std::type_identity<V>, std::int32_t rank) {
+                             return V::gdn_norm_control_projection_lora_workspace_capacity_bytes(
+                                 plan.weights_profile, rank, first, last);
+                         })));
         (void)workspace_recipe::gdn_projection<TextConfig>(layout, last);
         if (path == GdnWorkspacePath::Snapshot) {
             scratch(

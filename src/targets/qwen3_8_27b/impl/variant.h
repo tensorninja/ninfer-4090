@@ -1,6 +1,7 @@
 #pragma once
 
 #include "targets/qwen3_8_27b/impl/config.h"
+#include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/lora.h"
 #include "targets/qwen3_8_27b/impl/load/bindings.h"
@@ -124,6 +125,14 @@ struct Variant {
                                             float eps, const GdnProjectionWeights& weights,
                                             Tensor& hidden, Tensor& g, Tensor& beta,
                                             WorkspaceArena& workspace, cudaStream_t stream);
+    // gdn_norm_control_projection with the registered a and b corrections, `lora` holding the two
+    // sites in that order (either may be inactive). The BF16 control projection adds them in FP32
+    // before the activations. Only the groupwise-int profile registers the sites.
+    static void gdn_norm_control_projection_lora(const Tensor& residual, const Tensor& norm_weight,
+                                                 float eps, const GdnProjectionWeights& weights,
+                                                 const ops::GdnGatingLora& lora, Tensor& hidden,
+                                                 Tensor& g, Tensor& beta, WorkspaceArena& workspace,
+                                                 cudaStream_t stream);
     static void post_mixer(const Tensor& hidden, const PostMixerWeights& weights, Tensor& residual,
                            qwen3_8::TextPhase phase, WorkspaceArena& workspace,
                            cudaStream_t stream);
@@ -192,6 +201,8 @@ struct Variant {
                                                    std::int32_t last);
     [[nodiscard]] static std::size_t
     gdn_norm_control_projection_workspace_capacity_bytes(std::int32_t first, std::int32_t last);
+    [[nodiscard]] static std::size_t gdn_norm_control_projection_lora_workspace_capacity_bytes(
+        WeightsProfile weights_profile, std::int32_t rank, std::int32_t first, std::int32_t last);
     [[nodiscard]] static std::size_t
     post_mixer_workspace_capacity_bytes(WeightsProfile weights_profile, qwen3_8::TextPhase phase,
                                         std::int32_t first, std::int32_t last);

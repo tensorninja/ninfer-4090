@@ -63,6 +63,8 @@ def gdn_mixer(model, layer, x, tap, context) -> torch.Tensor:
         qkv = model.lora.apply_gdn_input(layer, h, qkv)
     a = linear(h, model.weight(gdn_weights.a_projection))
     b = linear(h, model.weight(gdn_weights.b_projection))
+    if model.lora is not None:
+        a, b = model.lora.apply_gdn_control(layer, h, a, b)
     qkv, state.conv[index] = causal_conv1d(
         qkv,
         model.weight(gdn_weights.convolution),

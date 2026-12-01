@@ -12,6 +12,7 @@
 // eight warps for more independent MMA accumulators. Both preserve a single
 // kernel launch.
 
+#include "ops/common/lora_expand.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/rowsplit_mma.cuh"
 #include "ops/common/warp.cuh"
@@ -55,14 +56,35 @@ __device__ __forceinline__ int bf16_gdn_swizzle(int row, int col) {
     return (col & ~63) + gemm_swz64(row, col & 63);
 }
 
+// Correction a route adds to the FP32 a and b projections of head `row` at call token `token`,
+// after any split-K fold and before the activations. The uncorrected form adds nothing.
+struct Bf16GdnGatingUncorrected {
+    __device__ __forceinline__ void a(int, int, float&) const {}
+
+    __device__ __forceinline__ void b(int, int, float&) const {}
+};
+
+// Adds the LoRA correction of site 0 to a and of site 1 to b (lora_expand_add, an FP32 dot).
+struct Bf16GdnGatingLoraCorrection {
+    LoraExpand lora;
+
+    __device__ __forceinline__ void a(int row, int token, float& value) const {
+        lora_expand_add<0>(lora, row, token, value);
+    }
+
+    __device__ __forceinline__ void b(int row, int token, float& value) const {
+        lora_expand_add<1>(lora, row, token, value);
+    }
+};
+
 template <class Geometry, int SplitK, bool FullTokens, int Warps, bool NormalizeInput = false,
-          int NormTokenCapacity = 0>
+          int NormTokenCapacity = 0, class Correction = Bf16GdnGatingUncorrected>
 __global__ __launch_bounds__(Warps * 32, 1) void bf16_gdn_gating_proj_gemm_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ norm_weight,
     __nv_bfloat16* __restrict__ normalized_x, float norm_eps,
     const __nv_bfloat16* __restrict__ a_weight, const __nv_bfloat16* __restrict__ b_weight,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias, float* __restrict__ partial,
-    float* __restrict__ g, float* __restrict__ beta, std::int32_t t) {
+    float* __restrict__ g, float* __restrict__ beta, std::int32_t t, Correction correct) {
     constexpr int kBf16GdnHeads       = Geometry::kHeads;
     constexpr int kBf16GdnHidden      = Geometry::kHidden;
     constexpr int kBf16GdnBlockN      = Geometry::kBlockN;
@@ -263,6 +285,8 @@ __global__ __launch_bounds__(Warps * 32, 1) void bf16_gdn_gating_proj_gemm_mma_k
             const int col1 = col0 + 1;
             auto store     = [&](int token, int row, float av, float bv) {
                 if constexpr (SplitK == 1) {
+                    correct.a(row, token, av);
+                    correct.b(row, token, bv);
                     const std::int64_t out_i =
                         static_cast<std::int64_t>(token) * kBf16GdnHeads + row;
                     g[out_i]    = -expf(A_log[row]) * softplus(av + dt_bias[row]);
@@ -343,6 +367,8 @@ __global__ __launch_bounds__(Warps * 32, 1) void bf16_gdn_gating_proj_gemm_mma_k
                 av *= inv;
                 bv *= inv;
             }
+            correct.a(row, token, av);
+            correct.b(row, token, bv);
             g[i]    = -expf(A_log[row]) * softplus(av + dt_bias[row]);
             beta[i] = sigmoid(bv);
         }

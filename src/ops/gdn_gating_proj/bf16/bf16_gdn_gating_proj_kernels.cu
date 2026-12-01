@@ -113,12 +113,13 @@ __global__ void bf16_gdn_gating_proj_small_t_partial_kernel(
     }
 }
 
+template <class Correction>
 __global__ void bf16_gdn_gating_proj_small_t_reduce_kernel(const float* __restrict__ partial,
                                                            const float* __restrict__ A_log,
                                                            const float* __restrict__ dt_bias,
                                                            float* __restrict__ g,
-                                                           float* __restrict__ beta,
-                                                           std::int32_t t) {
+                                                           float* __restrict__ beta, std::int32_t t,
+                                                           Correction correct) {
     const int i =
         static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
     const int elems = kN * t;
@@ -134,6 +135,8 @@ __global__ void bf16_gdn_gating_proj_small_t_reduce_kernel(const float* __restri
         acc_a += partial[base + row];
         acc_b += partial[base + kN + row];
     }
+    correct.a(row, token, acc_a);
+    correct.b(row, token, acc_b);
 
     const std::int64_t out_index = static_cast<std::int64_t>(token) * kN + row;
     const float sp               = softplus(acc_a + dt_bias[row]);
@@ -141,10 +144,11 @@ __global__ void bf16_gdn_gating_proj_small_t_reduce_kernel(const float* __restri
     beta[out_index]              = sigmoid(acc_b);
 }
 
-__global__ void bf16_gdn_gating_proj_gemv_kernel(const __nv_bfloat16* x,
-                                                 const __nv_bfloat16* a_weight,
-                                                 const __nv_bfloat16* b_weight, const float* A_log,
-                                                 const float* dt_bias, float* g, float* beta) {
+template <class Correction>
+__global__ void
+bf16_gdn_gating_proj_gemv_kernel(const __nv_bfloat16* x, const __nv_bfloat16* a_weight,
+                                 const __nv_bfloat16* b_weight, const float* A_log,
+                                 const float* dt_bias, float* g, float* beta, Correction correct) {
     const int global_row = static_cast<int>(blockIdx.x);
     const bool is_b      = global_row >= kN;
     const int row        = is_b ? global_row - kN : global_row;
@@ -167,8 +171,10 @@ __global__ void bf16_gdn_gating_proj_gemv_kernel(const __nv_bfloat16* x,
     acc = block_reduce_sum<kThreads>(acc, warp_sums);
     if (threadIdx.x == 0) {
         if (is_b) {
+            correct.b(row, 0, acc);
             beta[row] = sigmoid(acc);
         } else {
+            correct.a(row, 0, acc);
             const float sp = softplus(acc + dt_bias[row]);
             g[row]         = -expf(A_log[row]) * sp;
         }
@@ -256,12 +262,12 @@ void require_shape35(const Weight& w, const char* name) {
 }
 
 template <class Geometry, int SplitK, int Warps = kBf16GdnWarps, bool NormalizeInput = false,
-          int NormTokenCapacity = 0>
+          int NormTokenCapacity = 0, class Correction = Bf16GdnGatingUncorrected>
 void launch_bf16_prefill_mma(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                              const Tensor* norm_weight, float norm_eps, Tensor* normalized_x,
                              const Weight& a_weight, const Weight& b_weight, const Tensor& A_log,
                              const Tensor& dt_bias, void* workspace, Tensor& g, Tensor& beta,
-                             cudaStream_t stream) {
+                             cudaStream_t stream, Correction correct = {}) {
     const std::int32_t t     = x.ne[1];
     constexpr int kBlockN    = Geometry::kBlockN;
     constexpr int kSmemBytes = kBf16GdnSmemBytes<kBlockN>;
@@ -273,7 +279,7 @@ void launch_bf16_prefill_mma(Bf16GdnGatingTokenVariant variant, const Tensor& x,
         constexpr bool FullTokens     = decltype(full_tokens)::value;
         static const cudaError_t attr = cudaFuncSetAttribute(
             bf16_gdn_gating_proj_gemm_mma_kernel<Geometry, SplitK, FullTokens, Warps,
-                                                 NormalizeInput, NormTokenCapacity>,
+                                                 NormalizeInput, NormTokenCapacity, Correction>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
         CUDA_CHECK(attr);
         if constexpr (SplitK > 1) {
@@ -290,7 +296,7 @@ void launch_bf16_prefill_mma(Bf16GdnGatingTokenVariant variant, const Tensor& x,
             CUDA_CHECK(cudaLaunchKernelEx(
                 &config,
                 bf16_gdn_gating_proj_gemm_mma_kernel<Geometry, SplitK, FullTokens, Warps,
-                                                     NormalizeInput, NormTokenCapacity>,
+                                                     NormalizeInput, NormTokenCapacity, Correction>,
                 static_cast<const __nv_bfloat16*>(x.data),
                 norm_weight != nullptr ? static_cast<const __nv_bfloat16*>(norm_weight->data)
                                        : static_cast<const __nv_bfloat16*>(nullptr),
@@ -300,10 +306,10 @@ void launch_bf16_prefill_mma(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                 static_cast<const __nv_bfloat16*>(b_weight.qdata),
                 static_cast<const float*>(A_log.data), static_cast<const float*>(dt_bias.data),
                 static_cast<float*>(workspace), static_cast<float*>(g.data),
-                static_cast<float*>(beta.data), t));
+                static_cast<float*>(beta.data), t, correct));
         } else {
             bf16_gdn_gating_proj_gemm_mma_kernel<Geometry, SplitK, FullTokens, Warps,
-                                                 NormalizeInput, NormTokenCapacity>
+                                                 NormalizeInput, NormTokenCapacity, Correction>
                 <<<grid, block, kSmemBytes, stream>>>(
                     static_cast<const __nv_bfloat16*>(x.data),
                     norm_weight != nullptr ? static_cast<const __nv_bfloat16*>(norm_weight->data)
@@ -314,7 +320,7 @@ void launch_bf16_prefill_mma(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                     static_cast<const __nv_bfloat16*>(b_weight.qdata),
                     static_cast<const float*>(A_log.data), static_cast<const float*>(dt_bias.data),
                     static_cast<float*>(workspace), static_cast<float*>(g.data),
-                    static_cast<float*>(beta.data), t);
+                    static_cast<float*>(beta.data), t, correct);
         }
     };
     if (variant == Bf16GdnGatingTokenVariant::Full) {
@@ -328,20 +334,32 @@ void launch_bf16_prefill_mma(Bf16GdnGatingTokenVariant variant, const Tensor& x,
     CUDA_CHECK(cudaGetLastError());
 }
 
+// Calls `launch` with the LoRA correction of `lora`, or with the uncorrected one when it is null.
+template <class Launch>
+void with_correction(const LoraExpand* lora, Launch&& launch) {
+    if (lora != nullptr) {
+        launch(Bf16GdnGatingLoraCorrection{*lora});
+    } else {
+        launch(Bf16GdnGatingUncorrected{});
+    }
+}
+
 } // namespace
 
 void bf16_gdn_gating_proj_gemv_launch(const Tensor& x, const Weight& a_weight,
                                       const Weight& b_weight, const Tensor& A_log,
                                       const Tensor& dt_bias, Tensor& g, Tensor& beta,
-                                      cudaStream_t stream) {
+                                      const LoraExpand* lora, cudaStream_t stream) {
     require_shape(a_weight, "a_weight");
     require_shape(b_weight, "b_weight");
-    bf16_gdn_gating_proj_gemv_kernel<<<2 * kN, kThreads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data),
-        static_cast<const __nv_bfloat16*>(a_weight.qdata),
-        static_cast<const __nv_bfloat16*>(b_weight.qdata), static_cast<const float*>(A_log.data),
-        static_cast<const float*>(dt_bias.data), static_cast<float*>(g.data),
-        static_cast<float*>(beta.data));
+    with_correction(lora, [&](auto correct) {
+        bf16_gdn_gating_proj_gemv_kernel<<<2 * kN, kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const __nv_bfloat16*>(a_weight.qdata),
+            static_cast<const __nv_bfloat16*>(b_weight.qdata),
+            static_cast<const float*>(A_log.data), static_cast<const float*>(dt_bias.data),
+            static_cast<float*>(g.data), static_cast<float*>(beta.data), correct);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -349,7 +367,8 @@ void bf16_gdn_gating_proj_small_t_split10_launch(const Tensor& x, const Weight& 
                                                  const Weight& b_weight, const Tensor& A_log,
                                                  const Tensor& dt_bias, void* workspace,
                                                  std::size_t workspace_bytes, Tensor& g,
-                                                 Tensor& beta, cudaStream_t stream) {
+                                                 Tensor& beta, const LoraExpand* lora,
+                                                 cudaStream_t stream) {
     require_shape(a_weight, "a_weight");
     require_shape(b_weight, "b_weight");
     const std::int32_t t       = x.ne[1];
@@ -373,10 +392,12 @@ void bf16_gdn_gating_proj_small_t_split10_launch(const Tensor& x, const Weight& 
     constexpr int kReduceThreads = 128;
     const int reduce_elems       = kN * t;
     const int reduce_blocks      = div_up(reduce_elems, kReduceThreads);
-    bf16_gdn_gating_proj_small_t_reduce_kernel<<<reduce_blocks, kReduceThreads, 0, stream>>>(
-        static_cast<const float*>(workspace), static_cast<const float*>(A_log.data),
-        static_cast<const float*>(dt_bias.data), static_cast<float*>(g.data),
-        static_cast<float*>(beta.data), t);
+    with_correction(lora, [&](auto correct) {
+        bf16_gdn_gating_proj_small_t_reduce_kernel<<<reduce_blocks, kReduceThreads, 0, stream>>>(
+            static_cast<const float*>(workspace), static_cast<const float*>(A_log.data),
+            static_cast<const float*>(dt_bias.data), static_cast<float*>(g.data),
+            static_cast<float*>(beta.data), t, correct);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -384,10 +405,12 @@ void bf16_gdn_gating_proj_mma_split8_launch(Bf16GdnGatingTokenVariant variant, c
                                             const Weight& a_weight, const Weight& b_weight,
                                             const Tensor& A_log, const Tensor& dt_bias,
                                             void* workspace, Tensor& g, Tensor& beta,
-                                            cudaStream_t stream) {
-    launch_bf16_prefill_mma<Bf16Gdn27Geometry, 8, 8>(variant, x, nullptr, 0.0F, nullptr, a_weight,
-                                                     b_weight, A_log, dt_bias, workspace, g, beta,
-                                                     stream);
+                                            const LoraExpand* lora, cudaStream_t stream) {
+    with_correction(lora, [&]<class Correction>(Correction correct) {
+        launch_bf16_prefill_mma<Bf16Gdn27Geometry, 8, 8, false, 0, Correction>(
+            variant, x, nullptr, 0.0F, nullptr, a_weight, b_weight, A_log, dt_bias, workspace, g,
+            beta, stream, correct);
+    });
 }
 
 void bf16_gdn_gating_proj_mma_split4_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
@@ -404,19 +427,24 @@ void bf16_gdn_gating_proj_mma_split2_launch(Bf16GdnGatingTokenVariant variant, c
                                             const Weight& a_weight, const Weight& b_weight,
                                             const Tensor& A_log, const Tensor& dt_bias,
                                             void* workspace, Tensor& g, Tensor& beta,
-                                            cudaStream_t stream) {
-    launch_bf16_prefill_mma<Bf16Gdn27Geometry, 2>(variant, x, nullptr, 0.0F, nullptr, a_weight,
-                                                  b_weight, A_log, dt_bias, workspace, g, beta,
-                                                  stream);
+                                            const LoraExpand* lora, cudaStream_t stream) {
+    with_correction(lora, [&]<class Correction>(Correction correct) {
+        launch_bf16_prefill_mma<Bf16Gdn27Geometry, 2, kBf16GdnWarps, false, 0, Correction>(
+            variant, x, nullptr, 0.0F, nullptr, a_weight, b_weight, A_log, dt_bias, workspace, g,
+            beta, stream, correct);
+    });
 }
 
 void bf16_gdn_gating_proj_mma_unsplit_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                                              const Weight& a_weight, const Weight& b_weight,
                                              const Tensor& A_log, const Tensor& dt_bias, Tensor& g,
-                                             Tensor& beta, cudaStream_t stream) {
-    launch_bf16_prefill_mma<Bf16Gdn27Geometry, 1, 8>(variant, x, nullptr, 0.0F, nullptr, a_weight,
-                                                     b_weight, A_log, dt_bias, nullptr, g, beta,
-                                                     stream);
+                                             Tensor& beta, const LoraExpand* lora,
+                                             cudaStream_t stream) {
+    with_correction(lora, [&]<class Correction>(Correction correct) {
+        launch_bf16_prefill_mma<Bf16Gdn27Geometry, 1, 8, false, 0, Correction>(
+            variant, x, nullptr, 0.0F, nullptr, a_weight, b_weight, A_log, dt_bias, nullptr, g,
+            beta, stream, correct);
+    });
 }
 
 template <int ColsPerTile>

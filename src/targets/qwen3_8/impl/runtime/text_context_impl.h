@@ -1005,8 +1005,24 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
     Tensor h           = control.hidden;
     Tensor g           = control.g;
     Tensor beta        = control.beta;
-    Variant::gdn_norm_control_projection(x, *w.input_norm, kCfg.rms_eps, *w.projection, h, g, beta,
-                                         work_, s);
+    // The a and b corrections land inside the control projection, before softplus and sigmoid, so
+    // a corrected call takes the leaf's LoRA form.
+    const bool corrected = w.lora != nullptr && active_adapters_ != nullptr;
+    const ops::LoraGroup control_lora =
+        corrected ? lora_group({&w.lora->a, &w.lora->b}, {kCfg.gdn_v_heads, kCfg.gdn_v_heads},
+                               kCfg.hidden)
+                  : ops::LoraGroup{};
+    if (control_lora.site_count != 0) {
+        lora_leaf<Variant>([&]<class V>(std::type_identity<V>) {
+            V::gdn_norm_control_projection_lora(
+                x, *w.input_norm, kCfg.rms_eps, *w.projection,
+                ops::GdnGatingLora{.group = control_lora, .adapter_index = *active_adapters_}, h, g,
+                beta, work_, s);
+        });
+    } else {
+        Variant::gdn_norm_control_projection(x, *w.input_norm, kCfg.rms_eps, *w.projection, h, g,
+                                             beta, work_, s);
+    }
 
     const auto projection = workspace_recipe::gdn_projection<TextConfig>(work_, T);
     Tensor z              = projection.output_gate.view({kCfg.gdn_v_dim, kCfg.gdn_v_heads, T});
@@ -1015,7 +1031,6 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
     Tensor vc             = projection.value;
     // The input-projection correction acts between the projection and the convolution, so every
     // corrected call takes the leaf's LoRA form, which adds B (A x) inside the projection.
-    const bool corrected = w.lora != nullptr && active_adapters_ != nullptr;
     std::optional<ops::GdnInputLora> input_lora;
     if (corrected) {
         const ops::LoraGroup group =

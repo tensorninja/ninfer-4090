@@ -375,12 +375,13 @@ How the pool behaves:
   embedding calls run for one adapter at a time, so they evaluate only the sites it trained, at its
   own rank.
 - **Small cost.** A rank-16 slot is 80.5 MiB on the GPU for the seven attention, GDN-output and
-  down-projection sites, 119.5 MiB when the pool also trains the GDN input projections, and
-  207.5 MiB when it also trains the MLP gate and up projections. A
-  pointer head adds 5 MiB when the pool holds a decision adapter, and a 4,096-wide embedding head
-  adds 40 MiB when it holds an embedding adapter. Each correction runs inside its projection
-  kernel. Kernel timings project a selected seven-site adapter at about 2% of prefill and an
-  adapter on all eleven sites at about 6%. The last end-to-end measurement predates that change.
+  down-projection sites, 119.5 MiB when the pool also trains the GDN input projections,
+  207.5 MiB when it also trains the MLP gate and up projections, and 222.6 MiB with the GDN
+  `in_proj_a` and `in_proj_b` as well. A pointer head adds 5 MiB when the pool holds a decision
+  adapter, and a 4,096-wide embedding head adds 40 MiB when it holds an embedding adapter. Each
+  correction runs inside its projection kernel. Kernel timings project a selected seven-site
+  adapter at about 2% of prefill and an adapter on all thirteen sites (every decoder linear) at
+  about 7%. The last end-to-end measurement predates that change.
   In it, a seven-site adapter cost 7 to 8% of prefill and 4 to 7.5% of decode. A resident adapter
   cost base requests nothing measurable.
 - **Cached state stays per adapter.** KV and recurrent state computed under one adapter is never
@@ -393,12 +394,12 @@ How the pool behaves:
 Adapters come from any standard PEFT LoRA directory, trained with SFT or reinforcement learning.
 A rank-16 GRPO adapter that moved held-out puzzle reward from 0.6029 to 0.8624 served through the
 same path as an SFT adapter. `tools/convert/qwen3_8_27b/convert_lora.py` converts a PEFT directory
-to `.ninfer`. It accepts every linear module of the text decoder layers except the GDN `in_proj_a`
-and `in_proj_b`, and rejects an adapter that trained either. The GDN input projections and the MLP
-`gate_proj` and `up_proj` need the groupwise-int artifact; the NVFP4 artifact refuses an adapter
-that trained them. `--decision-head` adds the pointer head of a decision adapter, and
-`--embedding-head` adds the embedding head of an embedding adapter. Supported modules,
-conversion, and the runtime design are in
+to `.ninfer`. It accepts every linear module of the text decoder layers, so a PEFT all-linear
+adapter converts as published. The GDN input and control projections (`in_proj_qkv`, `in_proj_z`,
+`in_proj_a`, `in_proj_b`) and the MLP `gate_proj` and `up_proj` need the groupwise-int artifact;
+the NVFP4 artifact refuses an adapter that trained them. `--decision-head` adds the pointer head
+of a decision adapter, and `--embedding-head` adds the embedding head of an embedding adapter.
+Supported modules, conversion, and the runtime design are in
 [Qwen3.8-27B LoRA adapters](docs/maintainer/qwen3.8-27b-lora-adapters.md).
 
 ## Get the Qwen3.8-27B adapters

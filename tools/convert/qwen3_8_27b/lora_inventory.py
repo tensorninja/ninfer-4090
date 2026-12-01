@@ -15,10 +15,11 @@ projections qualify on the ``groupwise-int`` artifact because every one of its
 routes writes the BF16 pre-convolution plane and ``z`` before the convolution
 and the gated RMSNorm read them.  ``gate_proj`` and ``up_proj`` qualify there
 because the Q4 ``ops::linear_swiglu`` adds both deltas to its FP32 gate and up
-before ``silu(g) * u``.  The ``nvfp4`` artifact's fused routes have neither
-form, so its engine refuses those four sites at discovery.  ``in_proj_a`` and
-``in_proj_b`` are not served yet, because their deltas have to land inside
-``ops::gdn_norm_gating_proj``.
+before ``silu(g) * u``.  ``in_proj_a`` and ``in_proj_b`` qualify because
+``ops::gdn_norm_gating_proj`` adds both deltas to its FP32 ``a`` and ``b``
+before softplus and sigmoid.  The ``nvfp4`` artifact's fused routes have no
+LoRA form, and its engine refuses those six sites at discovery.  The
+``groupwise-int`` artifact serves every decoder linear of the text model.
 
 The vocabulary endpoints are absent for a different reason.  ``lm_head`` would
 satisfy that rule - its logits destination is already a plain contiguous BF16
@@ -68,6 +69,8 @@ GDN_VALUE_DIM = 6144
 # artifact's Q4 `gdn/query_key` parent holds rows [0, 4096) and the value half of the Q5
 # `gdn/value_z` parent rows [4096, 10240), and every route concatenates them in that order.
 GDN_CONVOLUTION_DIM = 10240
+# Value heads: the rows of the `in_proj_a` and `in_proj_b` control projections.
+GDN_HEADS = 48
 INTERMEDIATE = 17408
 
 # Bank ranks. A trained rank below a registered one is stored zero-padded to the next registered
@@ -263,6 +266,26 @@ SITE_SPECS: tuple[LoraSiteSpec, ...] = (
         "mlp/up/lora_a",
         "mlp/up/lora_b",
     ),
+    # Appended after MLP gate/up for the same reason. They correct the BF16 `gdn/a_projection` and
+    # `gdn/b_projection` inside ops::gdn_norm_gating_proj, before softplus and sigmoid.
+    _site(
+        "gdn/a",
+        "linear_attn.in_proj_a",
+        GDN,
+        HIDDEN,
+        GDN_HEADS,
+        "gdn/a/lora_a",
+        "gdn/a/lora_b",
+    ),
+    _site(
+        "gdn/b",
+        "linear_attn.in_proj_b",
+        GDN,
+        HIDDEN,
+        GDN_HEADS,
+        "gdn/b/lora_a",
+        "gdn/b/lora_b",
+    ),
 )
 
 SITE_BY_KEY: dict[str, LoraSiteSpec] = {spec.key: spec for spec in SITE_SPECS}
@@ -293,13 +316,6 @@ SITES_BY_MODULE: dict[str, tuple[str, ...]] = {}
 for _spec in SITE_SPECS:
     SITES_BY_MODULE.setdefault(_spec.hf_module, ())
     SITES_BY_MODULE[_spec.hf_module] += (_spec.key,)
-
-# Text modules NInfer does not serve yet, and why. Rejected with this message rather than dropped.
-_GATING_PENDING = "not served yet: its delta must land inside ops::gdn_norm_gating_proj"
-UNSERVED_MODULES: dict[str, str] = {
-    "linear_attn.in_proj_a": _GATING_PENDING,
-    "linear_attn.in_proj_b": _GATING_PENDING,
-}
 
 # Modules outside the decoder layers, rejected with a reason.
 NON_LAYER_MODULES: dict[str, str] = {
@@ -474,6 +490,7 @@ __all__ = [
     "EMBEDDING_POOLING_TOKEN",
     "FULL_ATTENTION_LAYERS",
     "GDN_CONVOLUTION_DIM",
+    "GDN_HEADS",
     "GDN_LAYERS",
     "LAYERS",
     "LoraSiteSpec",
@@ -488,7 +505,6 @@ __all__ = [
     "SUPPORTED_RANKS",
     "TEXT_LAYER_MODULES",
     "TEXT_MODULE_BY_LEAF",
-    "UNSERVED_MODULES",
     "WEIGHTS_ID",
     "a_object_name",
     "b_object_name",

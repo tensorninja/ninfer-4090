@@ -347,7 +347,6 @@ def resolve_sites(
     """Determine the registered site set and verify per-layer completeness."""
 
     present: dict[str, set[int]] = {}
-    unserved: dict[str, str] = {}
     for (layer, module), _sides in entries.items():
         if module not in inventory.TEXT_LAYER_MODULES:
             expected = inventory.TEXT_MODULE_BY_LEAF.get(_module_leaf(module))
@@ -356,19 +355,10 @@ def resolve_sites(
                 f"adapter targets layer module {module!r}, which is not a decoder linear of "
                 f"Qwen3.8-27B{hint}"
             )
-        if module in inventory.UNSERVED_MODULES:
-            unserved[module] = inventory.UNSERVED_MODULES[module]
-            continue
         for site_key in inventory.SITES_BY_MODULE[module]:
             present.setdefault(site_key, set()).add(layer)
     if not entries:
         _reject("the weights file stores no lora_A/lora_B pair")
-    if unserved:
-        detail = "; ".join(f"{module} is {reason}" for module, reason in sorted(unserved.items()))
-        _reject(
-            f"adapter targets modules NInfer does not serve: {detail}. Served modules are "
-            f"{sorted(inventory.SITES_BY_MODULE)}"
-        )
 
     for site_key, layers in sorted(present.items()):
         expected = set(inventory.SITE_BY_KEY[site_key].layers())

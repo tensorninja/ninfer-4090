@@ -19,10 +19,12 @@
 // a decision adapter, verbatim head bytes for a decision occupant, zeros for a generative one.
 // With two embedding adapters (NINFER_QWEN3_8_27B_LORA_EMBEDDING and _EMBEDDING_NARROW) it gates
 // the embedding-head region the same way (tests/targets/lora_embedding_pool.h). With an adapter
-// that trained every served module (NINFER_QWEN3_8_27B_LORA_ALL_LINEAR) it gates the GDN input and
-// MLP gate/up sites: served and staged by the groupwise-int profile, refused with a reason by
-// NVFP4. With a gate/up-only adapter (NINFER_QWEN3_8_27B_LORA_GATE_UP) it checks that NVFP4 refuses
-// those sites on their own, and that staging refuses a copy holding a non-finite factor.
+// that trained every decoder linear (NINFER_QWEN3_8_27B_LORA_ALL_LINEAR) it gates the GDN input,
+// GDN control and MLP gate/up sites: served and staged by the groupwise-int profile, refused with a
+// reason by NVFP4. With a gate/up-only adapter (NINFER_QWEN3_8_27B_LORA_GATE_UP) it checks that
+// NVFP4 refuses those sites on their own, and that staging refuses a copy holding a non-finite
+// factor. With a GDN-control-only adapter (NINFER_QWEN3_8_27B_LORA_GDN_CONTROL) it checks that
+// NVFP4 refuses those sites on their own and that groupwise-int stages them exactly.
 #include "targets/qwen3_8_27b/impl/load/lora_bindings.h"
 
 #include "targets/lora_embedding_pool.h"
@@ -135,6 +137,10 @@ bool all_zero(const unsigned char* data, std::size_t count) {
         if (data[index] != 0) { return false; }
     }
     return true;
+}
+
+bool is_gdn_control(const SiteSpec& site) {
+    return site.a.ends_with("/gdn/a/lora_a") || site.a.ends_with("/gdn/b/lora_a");
 }
 
 // Walks the profile against one staged adapter and checks every site against the artifact.
@@ -285,10 +291,10 @@ void check_decision_pool(const char* generative, const char* decision) {
           "restaging the decision adapter leaves no residue of the generative occupant");
 }
 
-// An adapter that trained every served module, the GDN input projections and MLP gate/up
-// included. The groupwise-int profile serves those sites, so the adapter's whole inventory enters
-// the profile and stages exactly. The NVFP4 profile has no LoRA form of either projection and must
-// refuse the adapter by naming the object and the remedy, never as an unknown object.
+// An adapter that trained all twelve decoder linears, the GDN input and control projections and
+// MLP gate/up included. The groupwise-int profile serves every one, so the adapter's whole
+// inventory enters the profile and stages exactly. The NVFP4 profile does not serve those sites
+// and must refuse the adapter by naming the object and the remedy, never as an unknown object.
 void check_all_linear_pool(const char* all_linear) {
     PoolDirectory pool("all_linear");
     pool.add("all_linear", all_linear);
@@ -308,10 +314,13 @@ void check_all_linear_pool(const char* all_linear) {
                                message.find("/gdn/z/lora_") != std::string::npos;
         const bool gate_up = message.find("/mlp/gate/lora_") != std::string::npos ||
                              message.find("/mlp/up/lora_") != std::string::npos;
-        check(gdn_input || gate_up,
-              "the NVFP4 refusal names a GDN input or MLP gate/up object: " + message);
+        const bool gdn_control = message.find("/gdn/a/lora_") != std::string::npos ||
+                                 message.find("/gdn/b/lora_") != std::string::npos;
+        check(gdn_input || gate_up || gdn_control,
+              "the NVFP4 refusal names a GDN input, GDN control or MLP gate/up object: " + message);
+        const char* remedy = gdn_input ? "in_proj_qkv" : gate_up ? "gate_proj" : "in_proj_a";
         check(message.find("is not served here") != std::string::npos &&
-                  message.find(gdn_input ? "in_proj_qkv" : "gate_proj") != std::string::npos,
+                  message.find(remedy) != std::string::npos,
               "the NVFP4 refusal gives the reason and the remedy: " + message);
     }
 
@@ -321,6 +330,9 @@ void check_all_linear_pool(const char* all_linear) {
     const SiteTable& table = discovery.spec.sites;
     check(discovery.pool[0].inventory.site_count(table) == table.sites.size(),
           "the adapter trains every groupwise-int site");
+    std::size_t control_sites = 0;
+    for (const SiteSpec& site : table.sites) { control_sites += is_gdn_control(site) ? 1U : 0U; }
+    check(control_sites == 96, "the profile serves a and b in all 48 GDN layers");
 
     ninfer::DeviceContext device(0);
     Bank bank(std::move(discovery), device);
@@ -419,6 +431,56 @@ void check_gate_up_pool(const char* gate_up) {
     check(all_zero(slot.data(), slot.size()), "a refused adapter leaves the slot untouched");
 }
 
+// An adapter that trained only the GDN control projections a and b. The NVFP4 profile must refuse
+// it for those sites alone, so the refusal names a control object and the groupwise-int remedy
+// rather than an older site. The groupwise-int profile stages exactly its 96 sites.
+void check_gdn_control_pool(const char* control) {
+    PoolDirectory pool("gdn_control");
+    pool.add("gdn_control", control);
+
+    ninfer::LoraOptions options;
+    options.directory = pool.path();
+    options.slots     = 1;
+
+    try {
+        (void)discover_pool(
+            options, ninfer::targets::qwen3_8_27b::detail::lora_pool_spec(WeightsProfile::Nvfp4),
+            {});
+        check(false, "the NVFP4 profile refuses a GDN-control-only adapter");
+    } catch (const std::invalid_argument& error) {
+        const std::string message = error.what();
+        check(message.find("/gdn/a/lora_") != std::string::npos ||
+                  message.find("/gdn/b/lora_") != std::string::npos,
+              "the NVFP4 refusal names a GDN control object: " + message);
+        check(message.find("/gdn/query_key_value/") == std::string::npos &&
+                  message.find("/gdn/z/") == std::string::npos &&
+                  message.find("/mlp/") == std::string::npos,
+              "the NVFP4 refusal of a GDN-control-only adapter names no older site: " + message);
+        check(message.find("is not served here") != std::string::npos &&
+                  message.find("in_proj_a and in_proj_b") != std::string::npos &&
+                  message.find("groupwise-int") != std::string::npos,
+              "the NVFP4 refusal gives the reason and the groupwise-int remedy: " + message);
+    }
+
+    Discovery discovery = discover_pool(options, lora_pool_spec(), {});
+    check(discovery.pool.size() == 1, "the GDN control adapter entered the groupwise-int pool");
+    if (discovery.pool.size() != 1) { return; }
+    const SiteTable& table    = discovery.spec.sites;
+    std::size_t control_sites = 0;
+    for (const SiteSpec& site : table.sites) {
+        const bool present = discovery.pool[0].inventory.groups[site.group];
+        check(present == is_gdn_control(site),
+              "the adapter trains exactly the GDN control sites: " + site.a);
+        control_sites += present ? 1U : 0U;
+    }
+    check(control_sites == 96, "the adapter trains a and b in all 48 GDN layers");
+
+    ninfer::DeviceContext device(0);
+    Bank bank(std::move(discovery), device);
+    bank.stage(0, 0, device);
+    verify_staged_slab(bank, 0, read_slot(bank, 0));
+}
+
 } // namespace
 
 int main() {
@@ -429,11 +491,13 @@ int main() {
     const char* embedding_narrow = env_or_null("NINFER_QWEN3_8_27B_LORA_EMBEDDING_NARROW");
     const char* all_linear       = env_or_null("NINFER_QWEN3_8_27B_LORA_ALL_LINEAR");
     const char* gate_up          = env_or_null("NINFER_QWEN3_8_27B_LORA_GATE_UP");
+    const char* gdn_control      = env_or_null("NINFER_QWEN3_8_27B_LORA_GDN_CONTROL");
     const bool embeddings        = embedding != nullptr && embedding_narrow != nullptr;
     if (all_linear != nullptr) { check_all_linear_pool(all_linear); }
     if (gate_up != nullptr) { check_gate_up_pool(gate_up); }
+    if (gdn_control != nullptr) { check_gdn_control_pool(gdn_control); }
     if (wide == nullptr || (narrow == nullptr && decision == nullptr && !embeddings)) {
-        if (all_linear != nullptr || gate_up != nullptr) {
+        if (all_linear != nullptr || gate_up != nullptr || gdn_control != nullptr) {
             if (failures != 0) {
                 std::cerr << failures << " check(s) failed\n";
                 return 1;
@@ -441,7 +505,7 @@ int main() {
             std::cout << "ok\n";
             return 0;
         }
-        std::cout << "skip: NINFER_QWEN3_8_27B_LORA_ALL_LINEAR or _GATE_UP, or "
+        std::cout << "skip: NINFER_QWEN3_8_27B_LORA_ALL_LINEAR, _GATE_UP or _GDN_CONTROL, or "
                      "NINFER_QWEN3_8_27B_LORA_ZERO and "
                      "NINFER_QWEN3_8_27B_LORA_GDN_ONLY, NINFER_QWEN3_8_27B_LORA_DECISION or "
                      "NINFER_QWEN3_8_27B_LORA_EMBEDDING{,_NARROW} are required\n";

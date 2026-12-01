@@ -41,6 +41,8 @@ _APPLIED_MODULES = frozenset(
         "self_attn.o_proj",
         "linear_attn.in_proj_qkv",
         "linear_attn.in_proj_z",
+        "linear_attn.in_proj_a",
+        "linear_attn.in_proj_b",
         "linear_attn.out_proj",
         "mlp.gate_proj",
         "mlp.up_proj",
@@ -118,6 +120,14 @@ class LoraAdapter:
     def apply_gdn_z(self, layer: int, h: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
         delta = self.delta(layer, "linear_attn.in_proj_z", h)
         return z if delta is None else z + delta
+
+    def apply_gdn_control(self, layer: int, h: torch.Tensor, a: torch.Tensor,
+                          b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Correct the `in_proj_a` and `in_proj_b` projections before softplus and sigmoid."""
+        a_delta = self.delta(layer, "linear_attn.in_proj_a", h)
+        b_delta = self.delta(layer, "linear_attn.in_proj_b", h)
+        return (a if a_delta is None else a + a_delta,
+                b if b_delta is None else b + b_delta)
 
     def apply_gdn_output(self, layer: int, mixed: torch.Tensor,
                          out: torch.Tensor) -> torch.Tensor:
