@@ -106,7 +106,7 @@ separately at the foot of the table.
 | `o_proj` | `ops::linear_add` into `x` | yes | already accumulates into the residual |
 | `down_proj` | `ops::linear_add` into `x` | yes | same |
 | `linear_attn.out_proj` | `ops::linear_add` into `x` | yes | same |
-| `in_proj_qkv`, `in_proj_z` | `ops::gdn_input_proj_conv_snapshot` / `_record` (verify, decode); `Variant::gdn_input_projection` (prefill) | yes, groupwise-int only | the leaf writes the projection as BF16 before the causal conv and its SiLU read it, so the delta lands there (§3.1). The NVFP4 single-parent projection has no LoRA form, so that profile refuses these two sites at discovery |
+| `in_proj_qkv`, `in_proj_z` | LoRA forms of `ops::gdn_input_proj_conv_snapshot` / `_record` (verify, decode) and `ops::gdn_input_proj` (prefill) | yes, groupwise-int only | the leaf writes the projection as BF16 before the causal conv and its SiLU read it, so the delta lands there (§3.1). The NVFP4 single-parent projection has no LoRA form, so that profile refuses these two sites at discovery |
 | `gate_proj`, `up_proj` | LoRA form of `ops::linear_swiglu` | yes, groupwise-int only | the delta must land before `silu(g) * u`, and `silu(g+dg)*(u+du)` does not decompose into `silu(g)*u + f(dg,du)`. The fused routes never materialize `g` or `u`, so the Q4 Op adds both deltas to its FP32 gate and up itself (§3.1). NVFP4 `linear_swiglu` has no LoRA form, so that profile refuses these two sites at discovery |
 | `in_proj_a`, `in_proj_b` | `ops::gdn_norm_gating_proj` | **no** | `[48,5120]`, fused into the norm+gating leaf; negligible capacity |
 | `lm_head` | `ops::linear` into `logits` | **no** | **not structural.** The destination is already a plain contiguous BF16 `[248320,T]` and satisfies the `lora_delta_add` contract. Excluded because this site table and its object names are layer-indexed, and because `text/draft_head` is a row gather of `lm_head`. An unmirrored delta desynchronizes MTP proposals from the target |
@@ -168,11 +168,13 @@ slab offsets of the sites before it, and a 7-site adapter's offsets are the same
 The two GDN input sites read the layer's normed hidden state `h` and correct the BF16 projection
 before the causal conv reads it. `delta = B @ A` row-slices exactly like the base projection, so
 `gdn/query_key_value` keeps HF `in_proj_qkv` row order, which is also the conv channel order. Both
-sites form one correction group. Prefill runs it at family level on the projection's two
-destinations. Verify and decode take the LoRA forms of `ops::gdn_input_proj_conv_snapshot` and
-`ops::gdn_input_proj_conv_record`, which apply the group inside the leaf between the projection
-and the conv. The conv history, the speculative snapshots and the replay records therefore hold
-corrected values and are adapter-scoped like every other piece of lane state (§6.6).
+sites form one correction group, which the LoRA forms of the GDN input Ops add in the projection
+epilogue (§5.1). Prefill calls the `gdn_input_projection_lora` leaf (`ops::gdn_input_proj`).
+Verify and decode call the snapshot and record LoRA leaves (`ops::gdn_input_proj_conv_snapshot`
+and `ops::gdn_input_proj_conv_record`). In every form the correction joins the FP32 accumulators
+before the projected plane is rounded and stored, so the conv reads the corrected projection. The
+conv history, the speculative snapshots and the replay records therefore hold corrected values and
+are adapter-scoped like every other piece of lane state (§6.6).
 
 The two MLP input sites also read the post-attention normed `h`. They correct the halves of the
 fused Q4 `mlp/gate_up` parent, and no route materializes either half, so they form one
@@ -224,7 +226,7 @@ single adapted projection. The site was registered from the start but the traine
 until it was measured, which left trained adapters unable to share a bank with the project's own
 7-site fixtures.
 
-Adding it costs **+25.8 %** parameters (33,554,432 → 42,205,184), **+50 %** `lora_apply` calls per
+Adding it costs **+25.8 %** parameters (33,554,432 → 42,205,184), **+50 %** correction calls per
 step (96 → 144, because each GDN layer gains a second call), and the prefill throughput in §8.1.
 
 Two paired A/B runs measured what it buys. Each holds rank, alpha, steps, seed, schedule and data
@@ -559,6 +561,12 @@ BF16 destination `[N_s,T]` per site, in place. A group has one to six sites, one
 Each site reads either the shared BF16 input or its own `[K_s,T]` input.
 Sites may share an input or an A plane. The Op computes each site's projection separately.
 
+On the groupwise-int profile no Qwen3.8-27B projection calls this Op. Each projection Op has a LoRA
+form that adds the correction inside its own epilogue and reuses this Op's shrink (§5.1). The NVFP4
+profile still corrects its attention, attention-output, GDN-output and down sites with
+`lora_delta_add` after the projection, because its projections have no LoRA form, and Inkling 2
+Mini uses it for its attention sites.
+
 For token `t`, the slot is `adapter_index[t / (T / selector_count)]`. The I32 selector count
 must divide `T`. One selector covers a prefill, `T` selectors route individual columns, and
 one selector per sequence covers consecutive columns in a verify tile. A negative selector
@@ -608,30 +616,95 @@ and compares every output bit. It also calls `lora_shrink_launch`, the FP32 shri
 leading rank below the stored rank. It compares every FP32 word with one-column calls and checks
 that skipped columns and inactive sites keep a sentinel.
 
-### 5.1 LoRA form of `ops::linear_swiglu`
+### 5.1 LoRA forms of the projection Ops
 
-The [Op contract](../../include/ninfer/ops/linear_swiglu.h) adds an overload taking
-`ops::LinearSwiGluLora{group, adapter_index}`. The group carries exactly two sites over the
-5120-row input, `sites[0]` for gate and `sites[1]` for up, each with `N = 17408`; either may be
-inactive. Selectors route columns as in `lora_delta_add`, and a negative one leaves its columns
-uncorrected. Only the Q4 profile has this form, under `A16Only` or `AllowA8` with the same route
-catalog as the uncorrected Op. Its workspace query,
-`linear_swiglu_lora_workspace_capacity_bytes`, adds the FP32 `[T][2][r]` shrink plane to the
-route's own capacity.
+Four Ops have an overload that takes `{group, adapter_index}` and adds the correction to their own
+FP32 sums. Only the groupwise-int Q4/Q5 weights have these forms. The group carries the Op's
+registered sites in a fixed order, and any of them may be inactive:
 
-The oracle exact-decodes the Q4 weight and the BF16 factors and evaluates
-`silu(g + dg) * (u + du)` in FP64 from the represented BF16 `x`. Production adds the correction to
-the route's FP32 gate and up. The criterion is the uncorrected Op's A16 or A8 criterion, and a
-column with no correction, or an element whose computed correction is exactly zero, is
-bit-identical to the uncorrected Op. The contract requires finite factors (§3.1).
-`tests/ops/linear_swiglu/test_q4_lora.cpp` covers every route over a rank-64 bank at T = 1, 2, 7,
-33, 64, 65, 129 and 4100 under A16 and T = 257, 300, 513 and 4100 under A8, with mixed per-column
-selectors at call ranks 64 and 32, ranks below the stored rank, gate-only and up-only groups,
-all-negative selectors, and the exact workspace peak. T = 4100 crosses a token-slice boundary on
-the split-half and INT8 routes, so a slice that ignored its token offset would read the wrong
-selectors and shrink rows. The test also checks that the uncorrected formula fails the criterion,
-so a dropped correction cannot pass, and runs the controlled cancellation of §3.1 on each route
-against that route's own error model.
+| Op | Sites, in group order | Rows | Shrink slots |
+|---|---|---|---|
+| `ops::linear_swiglu` (Q4) | gate, up | 17408 each | gate 0, up 1 |
+| `ops::linear_add` (Q5) | the one residual site | 5120, over K = 6144 or 17408 | 0 |
+| `ops::attn_input_proj` (Q4 query/key, Q5 gate/value) | query, gate, key, value | 6144, 6144, 1024, 1024 | query and gate share slot 0, key 1, value 2 |
+| `ops::gdn_input_proj` (Q4 query/key, Q5 value/z) | qkv, z | 10240, 6144 | qkv 0, z 1 |
+
+Query and gate are two row selections of one `q_proj` factor pair, so they read one A plane and
+share one shrink. The qkv site spans both parents. Its query and key rows come from the Q4
+parent, and its value rows, from site row 4096 on, come from the Q5 parent.
+
+Each corrected call first runs the shrink of §5 into an FP32 `[T][slots][r]` workspace plane, one
+row per active slot, with the same reduction tree, so a column's shrink does not depend on the
+call width. The route's epilogue then evaluates `B[slot][rows, :r] @ shrink` for its output tile
+and adds it to the FP32 projection before any BF16 rounding. In `linear_swiglu` the correction
+lands before `silu(g) * u`, and in `linear_add` before the residual add, which then rounds once.
+The GEMV routes use FP32 dot products. The tensor-core routes split each FP32 shrink value into a
+BF16 high and low part and run two BF16 MMAs. The MMA GEMM and INT8 routes seed their
+accumulators with the correction before the K loop, and the small-T routes add it after the phase
+fold. Every route of each Op has the epilogue. A route that slices a long call into token blocks
+passes the block's token offset, so a slice reads its own selectors and shrink rows. The
+correction always reads the BF16 `x`. Under `AllowA8`, only the base projection sees the
+quantized activation. The shared device code is `src/ops/common/lora_expand.{h,cuh,cpp}`. Each
+Op's `<op>_lora_workspace_capacity_bytes` adds the shrink plane to the route's own capacity.
+
+The uncorrected `linear_add` R64C128 route (A16, T above 256 or 320) transposes its tile through
+shared memory as BF16 to read and write the residual in 16-byte column runs. Its residual add
+therefore rounds twice, once for the projection and once for the sum. That is the base route's
+existing profile, but a correction would make it worse. When the residual cancels most of the
+corrected projection, the first rounding erases the low bits the correction contributed. The
+LoRA instantiation stages FP32 instead. Its 32 KiB tile fits in the existing two-stage
+activation buffer, so shared memory, registers (158 and 150) and occupancy are unchanged and
+nothing spills. A corrected token keeps its projection in FP32 through the residual add, which
+rounds once. An uncorrected token's projection is rounded to BF16 first, which reproduces the
+base route bit for bit. Measured on RTX 4090 at rank 16 (minimum of 300 interleaved runs, cold
+L2), the LoRA call went from 576.5 to 577.5 µs at K = 6144 and stayed at 1573.9 µs at K = 17408
+for T = 1024. At T = 384 it went from 227.3 to 227.6 µs and from 605.2 to 606.2 µs. Every change
+is below 0.2%. `test_q5_lora.cpp` sets the residual to minus the BF16-rounded corrected output, so
+the exact result is the rounding residue. The double-rounding epilogue fails the A16 criterion
+there and returns 0 where the residue is nonzero. The FP32 epilogue passes it at relative L2
+0.0017, 0.46 of the limit. The GEMV, small-T and INT8 routes already add the residual in FP32
+and round once.
+
+A negative selector, an inactive site and an exactly zero correction leave the uncorrected sum's
+bits unchanged. The seeding routes map a zero correction to +0, the adding routes skip it, and a
+call whose group has no active site runs the uncorrected kernel. The one exception is a corrected
+token on the `linear_add` R64C128 route. Its single rounding can differ from the uncorrected
+route's double rounding by one BF16 ulp even when the correction is zero. The contract requires
+finite factors (§3.1).
+
+Each Op is checked against an FP64 oracle that exact-decodes the packed parents and the BF16
+factors and evaluates the corrected projection from the represented BF16 `x`, under the
+uncorrected Op's A16 or A8 criterion. `tests/ops/linear_swiglu/test_q4_lora.cpp` covers
+`silu(g + dg) * (u + du)` over a rank-64 bank at T = 1, 2, 7, 33, 64, 65, 129 and 4100 under A16
+and T = 257, 300, 513 and 4100 under A8, with mixed per-column selectors at call ranks 64 and 32,
+ranks below the stored rank, gate-only and up-only groups, all-negative selectors, and the exact
+workspace peak. It also runs the controlled cancellation of §3.1 on each route against that
+route's own error model. `tests/ops/linear_add/test_q5_lora.cpp`,
+`tests/ops/test_attn_input_proj_lora.cpp` and `tests/ops/test_gdn_input_proj_lora.cpp` share one
+harness (`tests/ops/lora/projection_lora_test_common.{h,cpp}`) over a rank-64 bank. At the real
+27B shapes each test reaches every route of its Op, up to T = 4100 under A8 and, for the two input
+projections, T = 4300 under A16. The wide A16 routes run in both their full-tile and tail-tile
+forms: `linear_add` R64C128 at T = 384 and at T = 300 or 1100, and the grouped input-projection
+GEMMs at T = 4224 and 4300. At each T the harness runs:
+
+- mixed selectors with negative columns at call rank 64, and at rank 32 below the stored 64;
+- runs of one adapter at rank 16, and each site alone at rank 8;
+- all-negative selectors and a call with no LoRA group, both bitwise equal to the uncorrected Op;
+- the exact workspace peak against the capacity query.
+
+`linear_add` also runs the cancellation case described above on its GEMV, small-T and R64C128
+routes. T = 4100 crosses the 4096-token INT8 activation staging tile. The grouped input-projection
+GEMMs own T above 4096 because the small-T route owns everything up to it. T = 4300 is still one
+launch, since `for_each_token_slice` splits a call only past 65,535 column blocks. Every test also
+checks that the uncorrected formula fails the criterion, so a dropped correction cannot pass.
+Disabling the epilogue's delta add and MMAs in `lora_expand.cuh` fails all four tests at every T.
+
+The snapshot and record LoRA forms of `gdn_input_proj` are held to the uncorrected A16 snapshot
+criterion (`tests/ops/test_gdn_input_proj_conv_snapshot.cpp`,
+`test_gdn_input_proj_conv_record.cpp`). The correction joins the FP32 accumulators before the one
+rounding of the projected plane, so no wider LoRA allowance is needed. The worst LoRA case reaches
+0.90 of the relative-L2 limit and 0.88 of the gross limit. The uncorrected A16 cases reach 0.99.
+With the delta disabled, every LoRA case of both tests fails.
 
 ### 5.2 Precedent
 
@@ -676,7 +749,7 @@ highest rank for scratch and reserves decision keys and workspace only if it fou
 | `impl/runtime/text_context.h:75-97` | `+ LoraSiteViews` on `FullLayerW`, `GdnLayerW`, `MlpW`; bind at `text_context_impl.h:262-318` |
 | `impl/runtime/text_context_impl.h` | Applies the selected adapter at the group's projection sites. |
 | `impl/runtime/layouts_impl.h` | Sizes scratch for attention, GDN and post-mixer groups. The loaded model owns the bank in a separate device arena. KV capacity uses free memory after bank allocation. |
-| `impl/runtime/layouts_impl.h` stages | `attention_stage` and `gdn_stage` reserve `ops::lora_delta_add_workspace_capacity_bytes` at the sizing rank for each correction call, and the GDN input leaf's LoRA capacity for a corrected snapshot or record. `post_mixer_stage` reserves `Variant::post_mixer_lora_workspace_capacity_bytes`, which covers the LoRA `linear_swiglu` and the down correction. `WorkspaceLayoutBuilder` sizes them for every phase, so prefill, decision, embedding, decode, verify and captured graphs share one plan |
+| `impl/runtime/layouts_impl.h` stages | Each projection scratch in `attention_stage`, `gdn_stage` and `post_mixer_stage` reserves the larger of the plain leaf's capacity and its LoRA leaf's capacity at the sizing rank (`Variant::*_lora_workspace_capacity_bytes`), because a corrected call takes the LoRA leaf in place of the plain one. `WorkspaceLayoutBuilder` sizes them for every phase, so prefill, decision, embedding, decode, verify and captured graphs share one plan |
 | `impl/runtime/program_impl.h:2640-2667` | fill `ordinary_host_ingress->adapters[row]` beside `lanes[row]`, translating the lane's pool index through `SlotResidency::slot_of`; the same translation at the MTP and DFlash ingress, and `adapter_selection` (the slot with its pool entry) for `PrefillContext::adapter` |
 | `impl/runtime/program_impl.h` residency policy | `ensure_adapter_resident` and `adapter_scope` over the shared `runtime::lora::SlotResidency` slot table (§6.8) |
 
@@ -685,41 +758,40 @@ untouched.
 
 ### 6.3 Package — `src/targets/qwen3_8_27b/`
 
-The attention and GDN-output corrections, and the GDN input correction in prefill, are ordinary
-family-level `ops::lora_delta_add` calls, because their input activation and their destinations
-are already materialized in the family text schedule next to `ops::rmsnorm` and `ops::rope`:
+Every corrected projection is a package leaf. The family builds the projection's group with
+`TextContext::lora_group`, which applies the eager narrowing (§5), and calls the leaf's LoRA form
+when the group has an active site. Otherwise it calls the plain leaf:
 
-| Correction | Sites | Input | Destinations |
+| Correction | Sites | Plain leaf | LoRA leaf |
 |---|---|---|---|
-| attention projection | 4 | `h[5120,T]` | `q_flat`, `gate_flat`, `k_flat`, `v_flat` |
-| attention output | 1 | `a[6144,T]` | `x[5120,T]` |
-| GDN output | 1 | `on[6144,T]` | `x[5120,T]` |
-| GDN input, prefill | 2 | `h[5120,T]` | projected conv input `[10240,T]`, `z[6144,T]` |
+| attention projection | query, gate, key, value | `attention_projection` | `attention_projection_lora` |
+| attention output | output | `attention_output_projection` | `attention_output_projection_lora` |
+| GDN input, prefill | qkv, z | `gdn_input_projection` | `gdn_input_projection_lora` |
+| GDN input, verify and decode | qkv, z | `gdn_input_projection_snapshot` / `_record` | `gdn_input_projection_snapshot_lora` / `_record_lora` |
+| GDN output | output | `gdn_output_projection` | `gdn_output_projection_lora` |
+| MLP | gate, up; down | `post_mixer` | `post_mixer_lora` |
 
-In verify and decode the GDN input projection, its conv and the conv-state update are one leaf
-call, so the GDN input group runs inside it: `Variant::gdn_input_projection_snapshot_lora` and
-`gdn_input_projection_record_lora` take an `ops::GdnInputLora` (the group and its selector) and
-reach the LoRA overloads of the two Ops, which only the groupwise-int split-parent layout has.
+On the groupwise-int profile each LoRA leaf calls the LoRA form of its Op (§5.1). The NVFP4
+profile has no LoRA form, so its attention projection, attention output, GDN output and down leaves
+run the plain projection and then `ops::lora_delta_add` over the active sites. That profile
+registers no GDN input or gate/up site, so it never reaches those LoRA leaves. In verify and decode
+the GDN input projection, its conv and the conv-state update are one leaf call, and its LoRA form
+reaches the LoRA overloads of the snapshot and record Ops.
 
-The MLP corrections are different and **must** live inside the package leaf. The gate/up deltas
-act inside `ops::linear_swiglu`, and the down delta acts on the SwiGLU activation, which
-`Variant::post_mixer` allocates from its own workspace scope between `ops::linear_swiglu` and
-`ops::linear_add` and never exposes. The package therefore has a peer leaf,
-`Variant::post_mixer_lora(hidden, weights, residual, gate_up, down, adapter_index, ...)`. It runs
-the LoRA form of `linear_swiglu` when the gate/up group is non-empty, the fused down/residual add,
-and then the down correction against the activation it still owns. The family builds both groups
-with `TextContext::lora_group`, which applies the eager narrowing (§5), and calls the leaf when
-either is non-empty. `post_mixer_lora_workspace_capacity_bytes` sizes the leaf. The activation
-stays live across the corrections, so its bytes are additive rather than shared with the
-projection scratch.
+The MLP group must live inside the package leaf. The gate/up deltas act inside `ops::linear_swiglu`,
+and the down projection reads the SwiGLU activation, which `Variant::post_mixer_lora` allocates
+from its own workspace scope and never exposes. It runs the LoRA form of `linear_swiglu` when the
+gate/up group is non-empty and the LoRA form of `linear_add` when the down group is. Each leaf has
+a `_lora_workspace_capacity_bytes` query at the sizing rank.
 
 LoRA support is a compile-time Variant trait, `static constexpr bool supports_lora`, in the same
 shape as the existing `supports_dflash`. The 27B package sets it true; Qwen3.6-35B-A3B sets it
 false, because its post-mixer is a sparse MoE whose down projection is per-expert and is not
 covered by the registered additive site contract. That package needs no LoRA leaf, no stub, and no
 runtime branch. Because `Variant` is a concrete typedef inside each instantiation rather than a
-template parameter, the family routes the call through a `post_mixer_with_lora<V>` helper so the
-discarded branch is genuinely dependent and never name-looked-up.
+template parameter, the family calls every LoRA leaf through `lora_leaf<V>`, and the layout queries
+their capacities through `lora_leaf_capacity<V>`. Both pass the package to a generic lambda as a
+type tag, so the discarded branch is dependent and never name-looked-up.
 
 Pool discovery, the bank and slot residency are target-independent and live in `src/runtime/lora`
 (`bank.{h,cpp}`, `slot_residency.{h,cpp}`, `bank_view.h`). The package's `impl/load/lora_bindings.{h,cpp}`
@@ -966,8 +1038,8 @@ embeddings, a head stored in the same slot. In the diagram:
  │  └───────────────────────────────────┘     └──────────────────────────────────────┘          │
  │                                                                                              │
  │  All three request types run these weights and Ops. An adapter adds only its own             │
- │  low-rank delta B·(A·x) at up to 11 sites, through ops::lora_delta_add or inside the         │
- │  GDN input and SwiGLU Ops. Chat prefill may take the INT8-activation routes; decision        │
+ │  low-rank delta B·(A·x) at up to 11 sites, inside each projection Op's epilogue (after       │
+ │  it, through ops::lora_delta_add, on NVFP4). Chat prefill may take the INT8 routes; decision │
  │  and embedding passes run BF16 activations only (TextPhase::Decision).                       │
  ├──────────────────────────────────────────────────────────────────────────────────────────────┤
  │ ███ final RMSNorm → h [5120, T]                     shared readout point                     │
@@ -1051,12 +1123,12 @@ At `r=16`, per adapter, for the seven original sites, the nine with the GDN inpu
 | VRAM **per slot** | 84.4 MB (169 MB at the default two slots) | 125.3 MB (251 MB at two slots) | 217.6 MB (435 MB at two slots) |
 | Tensor objects | 368 | 560 | 816 |
 | Correction calls per decode step | 144 (16 full-attention layers × 3, 48 GDN layers × 2) | 192 (16 full-attention layers × 3, 48 GDN layers × 3) | 256 (each of 64 layers adds the gate/up group) |
-| Kernel launches per decode step | 288 (one shrink and one expand per call) | 384 | 448 (the gate/up group launches only its shrink; the SwiGLU GEMM expands) |
+| Kernel launches per decode step | 144 (one shrink per call; the projection GEMM expands, §5.1) | 192 | 256 |
 | Extra bandwidth per decode step, against an 18.2 GB base weight read | 84.4 MB, **0.46 %** | 125.3 MB, **0.69 %** | 217.6 MB, **1.20 %** |
 
-The gate/up group is the only correction whose expansion runs inside a base GEMM rather than as a
-separate kernel, so its cost is measured at the Op. The table compares the LoRA form of
-`ops::linear_swiglu`, shrink included, with the uncorrected Op on the real `[34816,5120]` Q4 shape.
+Every correction's expansion runs inside its projection GEMM (§5.1), so its cost is measured at
+the Op. The first table compares the LoRA form of `ops::linear_swiglu`, shrink included, with the
+uncorrected Op on the real `[34816,5120]` Q4 shape.
 Every column selects one adapter at the evaluated rank. Each figure is the minimum of interleaved
 single-launch CUDA-event timings on a shared RTX 4090 `sm_89`, built with nvcc 13.4.92.
 
@@ -1106,22 +1178,97 @@ fragment left 40 bytes of stack in the partial-tile and 16 in the full-tile inst
 expanding straight into the accumulators left 168. Removing the spill needs a restructured INT8
 SwiGLU kernel.
 
-Scaled by 64 layers, these figures project 0.3 to 0.4 ms per decode step at T=1 and about 9.4 ms per
-1024-token A8 prefill chunk at r=16, roughly 3 % of that chunk. These are projections from the Op
-measurement, not end-to-end measurements.
+The other three Ops were measured on 2026-12-01 on the same card and toolchain in three forms:
+the uncorrected Op, the uncorrected Op followed by `lora_delta_add` (how those sites were
+corrected before their LoRA forms existed), and the LoRA form. The adapter is rank 16 and
+every column selects it. Each figure is the minimum of 300 interleaved single launches with a
+128 MiB L2 flush before each, so it includes about 3 µs of launch and event overhead. The SwiGLU
+row repeats the gate/up measurement under the same protocol. The GPU was idle at the start of the
+run, and a repeat under a concurrent training job reproduced the base and `lora_delta_add` columns
+within 1 %.
+
+| Op, shape | T | Profile | Base | + `lora_delta_add` | LoRA form |
+|---|---:|---|---:|---:|---:|
+| `linear_add` 5120×6144 (attention and GDN output) | 1 | A16 | 36.9 µs | +6.0 µs | +6.1 µs |
+| | 64 | A16 | 67.6 µs | +15.2 µs | +14.2 µs |
+| | 1024 | A16 | 546.8 µs | +91.1 µs (+16.7 %) | +27.6 µs (+5.0 %) |
+| | 1024 | A8 | 249.9 µs | +93.2 µs (+37.3 %) | +22.5 µs (+9.0 %) |
+| `linear_add` 5120×17408 (down) | 1 | A16 | 92.2 µs | +7.2 µs | +1.0 µs |
+| | 64 | A16 | 155.6 µs | +19.4 µs | +22.5 µs |
+| | 1024 | A16 | 1504 µs | +118.9 µs (+7.9 %) | +58.4 µs (+3.9 %) |
+| | 1024 | A8 | 593.9 µs | +129.9 µs (+21.9 %) | +52.2 µs (+8.8 %) |
+| `attn_input_proj` 2×7168×5120 | 1 | A16 | 67.7 µs | +7.9 µs | +7.0 µs |
+| | 64 | A16 | 110.6 µs | +33.6 µs | +28.7 µs |
+| | 1024 | A16 | 1132 µs | +397.3 µs (+35.1 %) | +264.2 µs (+23.3 %) |
+| | 1024 | A8 | 438.3 µs | +403.5 µs (+92.1 %) | +61.4 µs (+14.0 %) |
+| `gdn_input_proj` 4096 + 12288 rows × 5120 | 1 | A16 | 80.9 µs | +6.1 µs | +4.1 µs |
+| | 64 | A16 | 121.9 µs | +28.7 µs | +26.5 µs |
+| | 1024 | A16 | 1327 µs | +324.7 µs (+24.5 %) | +286.8 µs (+21.6 %) |
+| | 1024 | A8 | 466.9 µs | +330.8 µs (+70.9 %) | +47.1 µs (+10.1 %) |
+| `linear_swiglu` 34816×5120 | 1 | A16 | 137.2 µs | | +7.2 µs |
+| | 64 | A16 | 240.6 µs | | +15.4 µs |
+| | 1024 | A16 | 2654 µs | | +149.3 µs (+5.6 %) |
+| | 1024 | A8 | 877.6 µs | | +150.5 µs (+17.1 %) |
+
+Prefill takes the A8 routes. Summed over 64 layers, the A8 rows project the following cost per
+1024-token prefill chunk, against the 284 ms such a chunk takes at the 3,600 tok/s of §8.1:
+
+| Sites | `lora_delta_add` (gate/up already fused) | LoRA forms |
+|---|---:|---:|
+| Seven | 20.7 ms (7.3 %) | 5.8 ms (2.0 %) |
+| Nine | 36.6 ms (12.9 %) | 8.0 ms (2.8 %) |
+| Eleven | 46.1 ms (16.2 %) | 17.7 ms (6.2 %) |
+
+The seven-site projection of the old path, 7.3 %, agrees with the 7.1 to 8.2 % measured end to
+end in §8.1. Of the eleven-site 17.7 ms, the gate/up group's INT8 SwiGLU expansion is 9.6 ms
+(3.4 %). The same sums at T=1 give 0.57 ms per decode step for seven sites and 1.22 ms for eleven,
+against 0.97 and 1.65 ms with `lora_delta_add`; single-launch timings overstate what a captured
+graph pays for its launches. These are projections from the Op measurements, not end-to-end
+measurements.
+
+The A16 rows at T=1024 are the decision and embedding state passes, which take the small-T route
+up to T=4096. There the attention and GDN input projections keep most of their old cost. The
+LoRA instantiation of their 64-column small-T tile spills (below), so its accumulation loop
+reloads 13 values from local memory per stage.
+
+The table below lists the register use of the LoRA instantiations, from
+`cuobjdump --dump-resource-usage` on the `sm_89` build. Every uncorrected instantiation keeps its
+register count and stack except the grouped GDN input kernel, whose two codecs dropped from 98
+and 99 to 87 and 89 registers. None gained stack.
+
+| Kernel | Uncorrected | LoRA form |
+|---|---|---|
+| small-T MMA, attention and GDN input, 8 to 48 columns | 90 to 116 registers | 92 to 115 registers, no stack |
+| small-T MMA, attention and GDN input, 56 and 64 columns | 119 and 126 registers | 118 and 128 registers; 64 columns spill 56 bytes |
+| small-T MMA, `linear_add`, 8 to 56 columns | 90 to 119 registers | 90 to 128 registers, no stack |
+| small-T MMA, `linear_add`, 64 columns | 126 registers | 128 registers, 16 bytes of stack |
+| grouped MMA, attention input | 50 to 52 registers | 50 to 59 registers |
+| grouped MMA, GDN input | 87 and 89 registers | 100 and 102 registers |
+| MMA GEMM, `linear_add` | 151 and 152 registers | 158 and 150 registers |
+| GEMV, `linear_add` | 38 registers | 40 registers |
+| INT8, attention and GDN input, `linear_add` T≤4096 tile | 255 registers, no stack | 255 registers, 24 bytes of stack |
+| INT8, `linear_add` large tile | 255 registers, 0 and 88 bytes of stack (unchanged) | 255 registers, 80 and 96 bytes of stack |
+
+Moving the SwiGLU expansion into the shared code raised its small-T LoRA instantiations at 32, 40
+and 64 columns from 103, 120 and 126 registers to 106, 126 and 127, with no stack.
+
+Three experiments did not remove the small-T spill. Halving the expansion chunk to two column tiles
+moved it to the 56-column tile as well. Handing the expansion to the second-phase warps, which are
+idle after the phase fold, left the spill unchanged. One CTA per SM instead of two gave the
+64-column kernel 182 registers and no spill, but at T=1024 the attention projection's correction
+grew from +264 µs to +376 µs, while T=64 improved from +28.7 µs to +23.6 µs.
 
 A pool entry costs host memory only: its name, path, fingerprint, rank and site inventory. A swap
 of the seven-site slab without a fingerprint cache costs 46.8 ms. It verifies the artifact,
 assembles one slab and uploads it once.
 
-Launch overhead is the term to watch for the separate corrections, not bandwidth. Each
-`lora_delta_add` call is two kernels, a shrink and an expand, so the seven-site step adds 288 graph
-nodes and the nine-site step 384. At roughly 0.3 to 0.5 µs per node, that is about 86 to 144 µs for
-seven sites and 115 to 192 µs for nine, against a decode step of roughly 19 ms: an estimated
-**0.45 to 0.76 %** and **0.61 to 1.0 %**. The gate/up group adds 64 shrink nodes and the in-GEMM
-expansion measured above. These figures are decode projections and have not been measured. Decode
-remains the open half of this section; the published claim must come from
-`bench/targets/qwen3_8_27b` at `B=1` and `B=8` with 0, 1, and 8 adapters registered.
+Launch overhead is the term to watch in decode, not bandwidth. Each correction is now one shrink
+kernel ahead of its projection, so the seven-site step adds 144 graph nodes, the nine-site step 192
+and the eleven-site step 256. At roughly 0.3 to 0.5 µs per node, that is about 43 to 72 µs for
+seven sites and 77 to 128 µs for eleven, against a decode step of roughly 19 ms. These figures are
+decode projections and have not been measured. Decode remains the open half of this section; the
+published claim must come from `bench/targets/qwen3_8_27b` at `B=1` and `B=8` with 0, 1, and 8
+adapters registered.
 
 Base requests served by a LoRA-enabled process pay the launch cost with `adapter_index = -1`,
 because graph topology is fixed at capture. A process started without `--lora-dir` pays nothing.
@@ -1136,7 +1283,10 @@ avoids the decode tax; it is not worth a second graph topology.
 ### 8.1 Prefill, measured
 
 Prefill was outside the model above, and it is the larger term. These measurements predate the
-GDN input sites and the eager union-tax skip, and used seven-site adapters. RTX 4090 `sm_89`, one
+GDN input sites, the eager union-tax skip and the LoRA forms of §5.1. Every site then ran as a
+separate `lora_delta_add` after its projection. They used seven-site adapters. The Op timings in
+§8 project the seven-site cost of the LoRA forms at about 2 % of a prefill chunk, which has not
+been measured end to end. RTX 4090 `sm_89`, one
 lane, KV `rk4v4-e8`, `prefill_chunk` 1024, continuation cache off and prefix reuse disabled, one
 warm-up request discarded, three repeats, `prefill_tok_s` from the structured request log.
 SM clock held 2715–2730 MHz at 465–475 W throughout, so no arm was throttled.
@@ -1148,9 +1298,10 @@ SM clock held 2715–2730 MHz at 465–475 W throughout, so no arm was throttled
 
 Within-arm spread was ≤1 %, so both effects are outside the noise. These are the complete 7-site
 table. The same protocol against a 6-site adapter, which omits `gdn/output` and so issues 96
-`lora_apply` calls per step instead of 144, gives 3360 and 3054 tok/s, so the GDN correction across
-48 layers accounts for a further **1.2–1.6 %**. A 50 % increase in correction calls costing under
-2 % is consistent with launch overhead being amortized across a 1024-token chunk.
+calls of the former `lora_apply` per step instead of 144, gives 3360 and 3054 tok/s, so the GDN
+correction across 48 layers accounts for a further **1.2–1.6 %**. A 50 % increase in correction
+calls costing under 2 % is consistent with launch overhead being amortized across a 1024-token
+chunk.
 
 Two results. A resident but unselected bank costs nothing measurable in prefill: the 144 extra
 correction calls per chunk amortize over 1024 tokens instead of a single decode step. And
@@ -1293,7 +1444,7 @@ the feature as a whole, because per-column adapter routing is the one genuinely 
 |---|---|---|---|
 | 1 | Op unit test: tiers 1/2/3 against the FP32 oracle, bank built in memory, including `adapter_index < 0` and a leading rank below the stored rank | GPU only | `tests/ops/test_lora_delta_add.cpp` and `tests/ops/lora/`, following `tests/ops/op_check.h` and `op_tester.h` |
 | 1b | GDN input LoRA forms. The snapshot form is checked against an FP64 oracle of projection, delta, conv and SiLU at the real 27B GDN shapes, with mixed and negative selectors, multi-column verify tiles and a leading rank, and the record form bitwise against the snapshot form | GPU only | `tests/ops/test_gdn_input_proj_conv_snapshot.cpp`, `test_gdn_input_proj_conv_record.cpp` |
-| 1c | LoRA form of `ops::linear_swiglu` (§5.1). Every Q4 route against an FP64 oracle of `silu(g + dg) * (u + du)` under its A16 or A8 criterion, with mixed and negative selectors, a leading rank, gate-only and up-only groups and the exact workspace peak; uncorrected columns are bitwise equal to the uncorrected Op, and the uncorrected formula must fail the criterion | GPU only | `tests/ops/linear_swiglu/test_q4_lora.cpp` |
+| 1c | LoRA forms of the projection Ops (§5.1). Every route of `linear_swiglu`, `linear_add`, `attn_input_proj` and `gdn_input_proj` against an FP64 oracle of the corrected projection under its A16 or A8 criterion, with mixed and negative selectors, a leading rank, single-site groups and the exact workspace peak; uncorrected columns and calls are bitwise equal to the uncorrected Op, and the uncorrected formula must fail the criterion | GPU only | `tests/ops/linear_swiglu/test_q4_lora.cpp`, `tests/ops/linear_add/test_q5_lora.cpp`, `tests/ops/test_attn_input_proj_lora.cpp`, `tests/ops/test_gdn_input_proj_lora.cpp` |
 | 2 | Converter — synthetic PEFT → `.ninfer`, object inventory, decoded values, rejection of excluded modules; a decision head round-trips exactly and every head/metadata contract violation is rejected | nothing | `tests/targets/qwen3_8_27b/test_lora_convert.py` |
 | 2b | Pool and slab — union profile, rank padding, restaging without residue; with a decision adapter, the head region is planned, holds the artifact's head bytes for a decision occupant and zeros for a generative one | two adapters, one of them a decision adapter for the head arm | `tests/targets/qwen3_8_27b/test_lora_pool.cpp` |
 | 3 | Reference vs engine — a trained adapter, applied at the same sites, read from the PEFT directory so a converter fault cannot be inherited | BF16 checkpoint, a PEFT adapter | `tools/reference/qwen3_8_27b/lora.py`, `--lora` on `cli.py` |
@@ -1533,8 +1684,9 @@ not applying it.
 `TextContext::set_adapter` — the setter for the scalar bank selector that prefill reads through
 `bind_uniform_adapter` — **had no caller anywhere in the tree**. `uniform_adapter_` therefore kept
 its initializer of `-1`, `bind_uniform_adapter` returned early leaving `active_adapters_` null, and
-every `lora_apply` call on the prefill path was suppressed. The batched decode paths were unaffected
-because they bind a per-row adapter vector through `set_active_adapters`, which was wired correctly.
+every call of the former `lora_apply` on the prefill path was suppressed. The batched decode paths
+were unaffected because they bind a per-row adapter vector through `set_active_adapters`, which was
+wired correctly.
 
 Every prompt was thus encoded entirely on base weights, and only the committed decode steps carried
 the delta. That accounts for the whole observation: the first token — the argmax of logits the
@@ -1577,7 +1729,9 @@ behaviour transfers, not that downstream task quality is unaffected by the base 
    `gdn_norm_gating_proj`. The GDN input projections `in_proj_qkv` and `in_proj_z` and the MLP
    `gate_proj` and `up_proj` are served on the groupwise-int profile; the NVFP4 profile refuses
    them at discovery. The INT8 route of the LoRA `linear_swiglu` spills 32 bytes of stack per
-   thread (§8); removing that needs a restructured INT8 SwiGLU kernel.
+   thread, and the 64-column small-T LoRA instantiations of the attention and GDN input
+   projections spill 56 bytes (§8). The second keeps an A16 decision or embedding state pass at
+   about +22 % on those two projections.
 2. **Unbounded pool, bounded slots.** Resolved 2026-08-30. `kMaximumLoraAdapters` is gone. The pool
    is whatever `--lora-dir` contains; `--lora-slots` (default 2) bounds device residency and LRU
    swapping fills it. See §6.8.
@@ -1598,7 +1752,7 @@ behaviour transfers, not that downstream task quality is unaffected by the base 
 | Risk | Mitigation |
 |---|---|
 | Prefix-reuse leakage across adapters produces silently wrong output | §6.6 is a correctness requirement, covered in both directions by layer 4 with a live positive control, not an optimization |
-| 144 correction calls per decode step (192 with the GDN input sites, 256 with gate/up), each a shrink and, outside gate/up, an expand launch, erode decode throughput more than projected | measured before accepting the runtime path; the Op groups four attention sites into one call specifically to bound this |
+| 144 correction calls per decode step (192 with the GDN input sites, 256 with gate/up), each a shrink launch ahead of its projection, erode decode throughput more than projected | measured before accepting the runtime path; the attention projection's four sites share one shrink launch to bound this |
 | Adapter trained on excluded modules is silently ignored | `convert_lora.py` hard-rejects rather than dropping |
 | Base-model performance regresses for users who do not use adapters | topology is unchanged when `lora_slots == 0`; asserted by the base-route tests |
 | A slot swap corrupts a generating lane's state | a slot is pinned while any lane in `Prefilling`/`Active`/`Pending` names it, and admission refuses rather than displacing (§6.8) |

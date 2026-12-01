@@ -200,7 +200,7 @@ std::size_t q4_linear_swiglu_capacity_workspace_bytes(std::int32_t gate_up_rows,
 }
 
 void q4_linear_swiglu_execute_plan(const Q4LinearSwiGluPlan& plan, const Tensor& x, const Weight& w,
-                                   Tensor& out, LinearPolicy policy, const SwiGluLora* lora,
+                                   Tensor& out, LinearPolicy policy, const LoraExpand* lora,
                                    WorkspaceArena& ws, cudaStream_t stream) {
     const Q4LinearSwiGluProblem problem{w.n, out.ne[0], x.ne[0], w.padded_shape[1], x.ne[1]};
     const Q4LinearSwiGluPlan resolved = q4_linear_swiglu_resolve_plan(problem, policy);
@@ -234,7 +234,7 @@ void q4_linear_swiglu_execute_plan(const Q4LinearSwiGluPlan& plan, const Tensor&
 }
 
 void q4_linear_swiglu_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-                               const SwiGluLora* lora, WorkspaceArena& ws, cudaStream_t stream) {
+                               const LoraExpand* lora, WorkspaceArena& ws, cudaStream_t stream) {
     const Q4LinearSwiGluProblem problem{w.n, out.ne[0], x.ne[0], w.padded_shape[1], x.ne[1]};
     const Q4LinearSwiGluPlan plan = q4_linear_swiglu_resolve_plan(problem, policy);
     q4_linear_swiglu_execute_plan(plan, x, w, out, policy, lora, ws, stream);

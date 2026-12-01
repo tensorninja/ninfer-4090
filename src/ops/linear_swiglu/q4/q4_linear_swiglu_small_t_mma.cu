@@ -15,7 +15,7 @@ namespace {
 // so the route never materializes the gate/up projections.
 template <int TileCols>
 void launch_tile(const Tensor& x, const Weight& w, Tensor& out, const SmallTMmaWorkspace& scratch,
-                 const SmallTMmaSplitK& split_k, std::int32_t slices, const SwiGluLora* lora,
+                 const SmallTMmaSplitK& split_k, std::int32_t slices, const LoraExpand* lora,
                  cudaStream_t stream) {
     SmallTMmaParams p;
     p.x              = static_cast<const __nv_bfloat16*>(x.data);
@@ -53,7 +53,7 @@ void launch_tile(const Tensor& x, const Weight& w, Tensor& out, const SmallTMmaW
 } // namespace
 
 void q4_linear_swiglu_small_t_mma_launch(const Tensor& x, const Weight& w, Tensor& out,
-                                         const SmallTMmaWorkspace& scratch, const SwiGluLora* lora,
+                                         const SmallTMmaWorkspace& scratch, const LoraExpand* lora,
                                          cudaStream_t stream) {
     const std::int32_t cols = x.ne[1];
     if (cols < 1 || w.n != 2 * out.ne[0] || (out.ne[0] % (SmallTMmaShape::kRows / 2)) != 0 ||

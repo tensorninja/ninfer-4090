@@ -155,27 +155,61 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
                                   cudaStream_t stream);
 
 /**
- * Banked low-rank correction of the two-parent Q4/Q5 projections, for the snapshot and record
- * forms below that take it.
+ * Banked low-rank correction of the two-parent Q4/Q5 projections, for the projection, snapshot
+ * and record forms that take it.
  *
  * `group` carries exactly two sites over the [5120] input: sites[0] corrects the [10240]
- * concatenated q/k/value convolution channels and sites[1] the [6144] z rows. Either may be
- * inactive. `adapter_index` routes as ops::lora_delta_add does over the B*W aggregate columns in
- * batch-major order: one entry for the whole call, B entries per sequence, or B*W per column, and
- * a negative entry leaves its columns uncorrected. The math is
+ * concatenated q/k/value channels (qkv, or the projected convolution channels) and sites[1] the
+ * [6144] z rows. Either may be inactive. `adapter_index` routes over the T (or B*W aggregate,
+ * batch-major) columns: one entry for the whole call, or one per equal run of columns, and a
+ * negative entry leaves its columns uncorrected. The math is
  *
- *   p[:,j,b] += B_0[a] * (A_0[a] * x[:,j,b]),   z[:,j,b] += B_1[a] * (A_1[a] * x[:,j,b])
+ *   qkv[:,t] += B_0[a][:,:r] * (A_0[a][:r,:] * x[:,t])
+ *   z[:,t]   += B_1[a][:,:r] * (A_1[a][:r,:] * x[:,t])
  *
- * applied to the projection before the convolution reads it, so the convolution, SiLU, published
- * snapshots or conv_record, and z all carry the corrected values. The oracle adds the delta,
- * evaluated naively in FP64 from the represented factors, to the FP64 projection; the BF16
- * rounding of the projected channels between projection and correction is a private staging
- * choice, as in the uncorrected form.
+ * with r = group.rank. In the snapshot and record forms the correction applies to the projection
+ * before the convolution reads it, so the convolution, SiLU, published snapshots or conv_record,
+ * and z all carry the corrected values.
+ *
+ * Numeric:
+ *   The oracle exact-decodes both parents and the factors and adds the delta, evaluated naively in
+ *   FP64 from the represented BF16 x, to the FP64 projection. The correction always reads that
+ *   BF16 x: under AllowA8 only the base projection sees the group-64 quantized activation, and
+ *   the A8 criterion covers the call. Every route adds the correction to its FP32 projection
+ *   before the BF16 store, as a BF16 MMA over the FP32 shrink split into BF16 hi and lo halves,
+ *   seeded before the K loop or added after the phase fold; that is accepted reassociation. A
+ *   column whose adapter index is negative, an output whose site is inactive, and every column of
+ *   a call with no active site are bit-identical to the uncorrected form; so is an element whose
+ *   computed correction is exactly zero.
+ *
+ * Precondition:
+ *   Every factor value of every banked adapter is finite (ops::LoraGroup).
  */
 struct GdnInputLora {
     LoraGroup group;
     Tensor adapter_index;
 };
+
+/**
+ * Returns the transient capacity of the corrected two-parent projection for every T in the
+ * inclusive [min_tokens,max_tokens] interval, with `lora_rank` the largest leading rank any call
+ * evaluates.
+ */
+[[nodiscard]] std::size_t gdn_input_proj_lora_workspace_capacity_bytes(std::int32_t input_rows,
+                                                                       LinearPolicy policy,
+                                                                       std::int32_t lora_rank,
+                                                                       std::int32_t min_tokens,
+                                                                       std::int32_t max_tokens);
+
+/**
+ * gdn_input_proj over the two Q4/Q5 parents with a banked LoRA correction of qkv and z (see
+ * GdnInputLora). Shapes, policies and routes are those of the uncorrected policy-bearing form;
+ * the transient capacity is gdn_input_proj_lora_workspace_capacity_bytes(). The factors, the
+ * selectors and live workspace must not overlap any output.
+ */
+void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
+                    const GdnInputLora& lora, Tensor& qkv, Tensor& z, LinearPolicy policy,
+                    WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
  * Returns the complete transient capacity of the corrected Q4/Q5 snapshot form for an exact

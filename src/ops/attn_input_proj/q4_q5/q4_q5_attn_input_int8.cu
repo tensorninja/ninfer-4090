@@ -14,7 +14,7 @@ constexpr std::int32_t kQueryRows = 6144;
 constexpr std::int32_t kKvRows    = 1024;
 
 Int8ProjJob make_job(const Weight& weight, std::int32_t row_begin, std::int32_t row_count,
-                     Tensor& out) {
+                     Tensor& out, std::int32_t lora_site) {
     const std::int64_t groups = weight.padded_shape[1] / 64;
     const bool q5             = weight.qtype == QType::Q5G64_F16S;
     return Int8ProjJob{
@@ -29,6 +29,8 @@ Int8ProjJob make_job(const Weight& weight, std::int32_t row_begin, std::int32_t 
         row_count,
         out.ne[0],
         q5,
+        lora_site,
+        0,
     };
 }
 
@@ -37,14 +39,14 @@ Int8ProjJob make_job(const Weight& weight, std::int32_t row_begin, std::int32_t 
 void q4_q5_attn_input_int8_launch(const Tensor& x, const Weight& query_key_weight,
                                   const Weight& gate_value_weight, Tensor& q, Tensor& gate,
                                   Tensor& k, Tensor& v, const Int8ProjWorkspace& scratch,
-                                  cudaStream_t stream) {
+                                  const LoraExpand* lora, cudaStream_t stream) {
     const Int8ProjJob jobs[4] = {
-        make_job(query_key_weight, 0, kQueryRows, q),
-        make_job(gate_value_weight, 0, kQueryRows, gate),
-        make_job(query_key_weight, kQueryRows, kKvRows, k),
-        make_job(gate_value_weight, kQueryRows, kKvRows, v),
+        make_job(query_key_weight, 0, kQueryRows, q, kAttnInputLoraQuery),
+        make_job(gate_value_weight, 0, kQueryRows, gate, kAttnInputLoraGate),
+        make_job(query_key_weight, kQueryRows, kKvRows, k, kAttnInputLoraKey),
+        make_job(gate_value_weight, kQueryRows, kKvRows, v, kAttnInputLoraValue),
     };
-    int8_proj_launch(x, jobs, 4, scratch, stream);
+    int8_proj_launch(x, jobs, 4, scratch, lora, stream);
 }
 
 } // namespace ninfer::ops::detail

@@ -465,6 +465,10 @@ ninfer_add_op_test(ninfer_linear_bf16_a16_test
 ninfer_add_op_test(ninfer_attn_input_proj_test
   SOURCES ops/test_attn_input_proj.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_fused_linear_test(
+  ninfer_attn_input_proj_lora_test
+  ops/test_attn_input_proj_lora.cpp
+  ops/lora/projection_lora_test_common.cpp)
 ninfer_add_op_test(ninfer_direct_projection_test
   SOURCES ops/linear/test_direct_projection.cpp
   LIBRARIES ninfer_ops)
@@ -472,6 +476,10 @@ ninfer_add_op_test(ninfer_block_draft_test SOURCES ops/test_block_draft.cpp LIBR
 ninfer_add_op_test(ninfer_gdn_input_proj_test
   SOURCES ops/test_gdn_input_proj.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_fused_linear_test(
+  ninfer_gdn_input_proj_lora_test
+  ops/test_gdn_input_proj_lora.cpp
+  ops/lora/projection_lora_test_common.cpp)
 ninfer_add_op_test(ninfer_gdn_input_proj_conv_snapshot_test
   SOURCES ops/test_gdn_input_proj_conv_snapshot.cpp
   LIBRARIES ninfer_ops)
@@ -492,6 +500,10 @@ ninfer_add_fused_linear_test(
   ninfer_linear_add_q5_a8_test
   ops/linear_add/test_q5_a8.cpp
   ops/linear_add/linear_add_test_common.cpp)
+ninfer_add_fused_linear_test(
+  ninfer_linear_add_q5_lora_test
+  ops/linear_add/test_q5_lora.cpp
+  ops/lora/projection_lora_test_common.cpp)
 ninfer_add_fused_linear_test(
   ninfer_linear_add_bf16_a16_test
   ops/linear_add/test_bf16_a16.cpp

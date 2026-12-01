@@ -17,27 +17,42 @@ using Q4Cfg = Int8RowSplitGemmSchedule<Int8GemmCodec::Q4, 1, 4, 8, 4, 3, 2, Int8
 using Q5Cfg = Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 1, 4, 8, 4, 3, 2, Int8ScaleLoad::Single>;
 
 // Every job of one codec runs in one grid, so the narrow key/value ranges share waves with the
-// wide ones instead of leaving most of the machine idle in a launch of their own.
+// wide ones instead of leaving most of the machine idle in a launch of their own. A codec whose
+// jobs carry no active LoRA site takes the uncorrected epilogue.
 template <class Cfg>
 void launch_codec(const Int8ProjJob* jobs, int job_count, bool q5, std::int32_t offset,
                   const Int8ProjWorkspace& scratch, std::int32_t count, std::int32_t padded_k,
-                  cudaStream_t stream) {
+                  const LoraExpand* lora, cudaStream_t stream) {
     Int8GemmArgs args;
     args.xq       = scratch.codes;
     args.xs       = scratch.scales;
     args.cols     = count;
     args.padded_k = padded_k;
+    bool corrected = false;
     for (int i = 0; i < job_count; ++i) {
         if (jobs[i].q5 != q5) { continue; }
-        const Int8ProjJob& job      = jobs[i];
+        const Int8ProjJob& job = jobs[i];
+        const bool active =
+            lora != nullptr && job.lora_site >= 0 && lora->sites[job.lora_site].b != nullptr;
         args.jobs[args.job_count++] = Int8GemmJob{
-            job.codes,  job.high,
-            job.scales, job.out + static_cast<std::int64_t>(offset) * job.out_row_stride,
-            job.rows,   job.out_row_stride,
+            job.codes,
+            job.high,
+            job.scales,
+            job.out + static_cast<std::int64_t>(offset) * job.out_row_stride,
+            job.rows,
+            job.out_row_stride,
             0,
+            active ? job.lora_site : -1,
+            job.lora_row,
         };
+        corrected = corrected || active;
     }
-    if (args.job_count > 0) {
+    if (args.job_count == 0) { return; }
+    if (corrected) {
+        args.lora              = *lora;
+        args.lora.token_offset = lora->token_offset + offset;
+        launch_int8_rowsplit_gemm<Cfg, Int8GemmEpilogue::StoreLora>(args, stream);
+    } else {
         launch_int8_rowsplit_gemm<Cfg, Int8GemmEpilogue::Store>(args, stream);
     }
 }
@@ -45,7 +60,8 @@ void launch_codec(const Int8ProjJob* jobs, int job_count, bool q5, std::int32_t 
 } // namespace
 
 void int8_proj_launch(const Tensor& x, const Int8ProjJob* jobs, int job_count,
-                      const Int8ProjWorkspace& scratch, cudaStream_t stream) {
+                      const Int8ProjWorkspace& scratch, const LoraExpand* lora,
+                      cudaStream_t stream) {
     const std::int32_t k        = x.ne[0];
     const std::int32_t padded_k = int8_act_padded_k(k);
     const std::int32_t tile     = int8_proj_token_tile(x.ne[1]);
@@ -55,8 +71,8 @@ void int8_proj_launch(const Tensor& x, const Int8ProjJob* jobs, int job_count,
         const Tensor x_slice     = x.slice(1, offset, count);
         act_quant_g64_launch(static_cast<const __nv_bfloat16*>(x_slice.data), scratch.codes,
                              scratch.scales, k, count, padded_k, stream);
-        launch_codec<Q4Cfg>(jobs, job_count, false, offset, scratch, count, padded_k, stream);
-        launch_codec<Q5Cfg>(jobs, job_count, true, offset, scratch, count, padded_k, stream);
+        launch_codec<Q4Cfg>(jobs, job_count, false, offset, scratch, count, padded_k, lora, stream);
+        launch_codec<Q5Cfg>(jobs, job_count, true, offset, scratch, count, padded_k, lora, stream);
     }
 }
 

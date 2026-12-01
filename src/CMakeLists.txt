@@ -87,6 +87,7 @@ endif()
 add_library(ninfer_ops STATIC
   ops/common/act_quant_g64.cu
   ops/common/int8_proj_launch.cu
+  ops/common/lora_expand.cpp
   ops/launcher/add_bias.cu
   ops/launcher/argmax.cu
   ops/launcher/cast.cu

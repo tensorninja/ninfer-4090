@@ -4,6 +4,7 @@
 
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ops/common/lora_expand.h"
 
 #include <cuda_runtime.h>
 
@@ -45,9 +46,10 @@ std::size_t q4_q5_gdn_input_capacity_workspace_bytes(std::int32_t min_tokens,
 void q4_q5_gdn_input_execute_plan(const Q4Q5GdnInputPlan& plan, const Tensor& x,
                                   const Weight& qk_weight, const Weight& value_z_weight,
                                   Tensor& qkv, Tensor& z, WorkspaceArena* ws, LinearPolicy policy,
-                                  cudaStream_t stream);
+                                  const LoraExpand* lora, cudaStream_t stream);
 void q4_q5_gdn_input_dispatch(const Tensor& x, const Weight& qk_weight,
                               const Weight& value_z_weight, Tensor& qkv, Tensor& z,
-                              WorkspaceArena* ws, LinearPolicy policy, cudaStream_t stream);
+                              WorkspaceArena* ws, LinearPolicy policy, const LoraExpand* lora,
+                              cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

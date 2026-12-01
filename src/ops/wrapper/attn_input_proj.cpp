@@ -1,12 +1,15 @@
 #include "ninfer/ops/attn_input_proj.h"
 
+#include "core/layout.h"
 #include "ops/attn_input_proj/bf16/bf16_attn_input_plan.h"
+#include "ops/attn_input_proj/q4_q5/q4_q5_attn_input_kernels.h"
 #include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.h"
 #include "ops/attn_input_proj/q4_q5/q4_q5_attn_input_plan.h"
 #include "ops/attn_input_proj/w8/w8_attn_input_plan.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -188,10 +191,9 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
 
 namespace {
 
-void dispatch_split_parent(const Tensor& x, const Weight& query_key_weight,
-                           const Weight& gate_value_weight, Tensor& q, Tensor& gate, Tensor& k,
-                           Tensor& v, LinearPolicy policy, WorkspaceArena* workspace,
-                           cudaStream_t stream) {
+void validate_split_parent(const Tensor& x, const Weight& query_key_weight,
+                           const Weight& gate_value_weight, const Tensor& q, const Tensor& gate,
+                           const Tensor& k, const Tensor& v, LinearPolicy policy) {
     validate_policy(policy);
     if (policy == LinearPolicy::AllowA4) {
         throw std::invalid_argument("attn_input_proj: Q4/Q5 parents admit only A16 or A8");
@@ -207,10 +209,26 @@ void dispatch_split_parent(const Tensor& x, const Weight& query_key_weight,
     require_matrix(v, kKvRows, cols, "v");
     require_rowsplit(query_key_weight, QType::Q4G64_F16S, kQRows + kKvRows, "query/key weight");
     require_rowsplit(gate_value_weight, QType::Q5G64_F16S, kQRows + kKvRows, "gate/value weight");
-
-    detail::q4_q5_attn_input_dispatch(x, query_key_weight, gate_value_weight, q, gate, k, v,
-                                      workspace, policy, stream);
 }
+
+void dispatch_split_parent(const Tensor& x, const Weight& query_key_weight,
+                           const Weight& gate_value_weight, Tensor& q, Tensor& gate, Tensor& k,
+                           Tensor& v, LinearPolicy policy, WorkspaceArena* workspace,
+                           cudaStream_t stream) {
+    validate_split_parent(x, query_key_weight, gate_value_weight, q, gate, k, v, policy);
+    detail::q4_q5_attn_input_dispatch(x, query_key_weight, gate_value_weight, q, gate, k, v,
+                                      workspace, policy, nullptr, stream);
+}
+
+// The LoRA form's sites in LoraGroup order; query and gate share shrink slot 0.
+constexpr std::array<detail::LoraExpandSiteSpec, 4> kLoraSites{{
+    {6144, 0},
+    {6144, 0},
+    {1024, 1},
+    {1024, 2},
+}};
+static_assert(detail::kAttnInputLoraQuery == 0 && detail::kAttnInputLoraGate == 1 &&
+              detail::kAttnInputLoraKey == 2 && detail::kAttnInputLoraValue == 3);
 
 } // namespace
 
@@ -236,6 +254,40 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
                      cudaStream_t stream) {
     dispatch_split_parent(x, query_key_weight, gate_value_weight, q, gate, k, v,
                           LinearPolicy::A16Only, nullptr, stream);
+}
+
+std::size_t attn_input_proj_lora_workspace_capacity_bytes(std::int32_t input_rows,
+                                                          LinearPolicy policy,
+                                                          std::int32_t lora_rank,
+                                                          std::int32_t min_tokens,
+                                                          std::int32_t max_tokens) {
+    if (!detail::lora_expand_registered_rank(lora_rank)) {
+        throw std::invalid_argument("attn_input_proj LoRA workspace: rank must be 8, 16, 32 or 64");
+    }
+    const std::size_t route =
+        attn_input_proj_workspace_capacity_bytes(input_rows, policy, min_tokens, max_tokens);
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(detail::lora_expand_shrink_bytes(lora_rank, 3, max_tokens));
+    if (route != 0) { (void)layout.alloc_bytes(route); }
+    return layout.peak_bytes(1);
+}
+
+void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
+                     const Weight& gate_value_weight, const AttnInputLora& lora, Tensor& q,
+                     Tensor& gate, Tensor& k, Tensor& v, LinearPolicy policy,
+                     WorkspaceArena& workspace, cudaStream_t stream) {
+    validate_split_parent(x, query_key_weight, gate_value_weight, q, gate, k, v, policy);
+    if (!detail::validate_lora_expand(lora.group, lora.adapter_index, kLoraSites, x.ne[0], x.ne[1],
+                                      "attn_input_proj")) {
+        detail::q4_q5_attn_input_dispatch(x, query_key_weight, gate_value_weight, q, gate, k, v,
+                                          &workspace, policy, nullptr, stream);
+        return;
+    }
+    auto scope                      = workspace.scope();
+    const detail::LoraExpand params = detail::prepare_lora_expand(x, lora.group, lora.adapter_index,
+                                                                  kLoraSites, workspace, stream);
+    detail::q4_q5_attn_input_dispatch(x, query_key_weight, gate_value_weight, q, gate, k, v,
+                                      &workspace, policy, &params, stream);
 }
 
 void attn_input_proj(const Tensor& x, const Weight& query_key_gate_value_weight, Tensor& q,

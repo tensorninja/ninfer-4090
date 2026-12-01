@@ -3,6 +3,7 @@
 // Closed Q4/Q5 RowSplit grouped-MMA mechanism. Semantic Ops own the exact job
 // set, route plan, workspace, and fixed instantiations.
 
+#include "ops/common/lora_expand.cuh"
 #include "ops/common/math.h"
 #include "ops/common/rowsplit_mma.cuh"
 #include "ops/linear/q4/q4_rowsplit_storage.cuh"
@@ -24,6 +25,10 @@ struct RowSplitGroupedMmaJob {
     std::int32_t out_ld         = 0;
     std::int32_t out_row_offset = 0;
     bool q5                     = false;
+    // With a LoRA kernel: the site that corrects the job's rows, negative for none, and the site
+    // row of its first row.
+    std::int32_t lora_site = -1;
+    std::int32_t lora_row  = 0;
 };
 
 enum class RowSplitGroupedMmaCodec : std::uint8_t {
@@ -32,12 +37,14 @@ enum class RowSplitGroupedMmaCodec : std::uint8_t {
     Q5,
 };
 
+// With `Lora`, each job's accumulators are seeded by its site of `lora`, so the correction joins
+// the projection before the BF16 store.
 template <class Cfg, bool FullTiles, RowSplitGroupedMmaCodec Codec = RowSplitGroupedMmaCodec::Mixed,
-          int Jobs = 4>
+          int Jobs = 4, bool Lora = false>
 __global__ __launch_bounds__(Cfg::THREADS, Cfg::MIN_BLOCKS) void rowsplit_grouped_mma_kernel(
     const __nv_bfloat16* __restrict__ x, RowSplitGroupedMmaJob job0, RowSplitGroupedMmaJob job1,
     RowSplitGroupedMmaJob job2, RowSplitGroupedMmaJob job3, std::int32_t k, std::int32_t t,
-    std::int32_t padded_k) {
+    std::int32_t padded_k, const LoraExpand lora) {
     constexpr int BM   = Cfg::BM;
     constexpr int BN   = Cfg::BN;
     constexpr int BK   = Cfg::BK;
@@ -280,6 +287,25 @@ __global__ __launch_bounds__(Cfg::THREADS, Cfg::MIN_BLOCKS) void rowsplit_groupe
     for (int s = 0; s < S; ++s) {
         if (s < NKT) { stage_load(s, s); }
         ninfer::ops::cp_commit();
+    }
+
+    if constexpr (Lora) {
+        // Seeds the accumulators while the first stages land; the K loop accumulates on top.
+        if (job.lora_site >= 0) {
+            lora_expand_mma_rows_site<MT, NT>(
+                lora, job.lora_site, job.lora_row + m0 + wm * WM, job.lora_row + job.n,
+                t0 + wn * WN, t, [&](int mi, int ni) -> float(&)[4] { return acc[mi][ni]; });
+#pragma unroll
+            for (int mi = 0; mi < MT; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < NT; ++ni) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        acc[mi][ni][c] = lora_expand_seed(acc[mi][ni][c]);
+                    }
+                }
+            }
+        }
     }
 
     for (int it = 0; it < NKT; ++it) {

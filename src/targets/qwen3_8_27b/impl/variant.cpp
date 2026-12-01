@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <span>
 #include <stdexcept>
 
 #define NINFER_QWEN38_VARIANT    ::ninfer::targets::qwen3_8_27b::detail::Variant
@@ -139,6 +140,63 @@ std::size_t gdn_record_workspace_bytes(const Tensor& hidden,
             QType::NVFP4, 16384, TextConfig::hidden, kNvfp4TextPolicy, batch, width, width));
 }
 
+// The NVFP4 parents have no fused LoRA form: their correction adds B (A x) to the projected
+// outputs afterwards. Only the active sites are evaluated.
+template <std::size_t N>
+void add_lora_after(const Tensor& input, const ops::LoraGroup& lora, const Tensor& adapter_index,
+                    const std::array<Tensor*, N>& outputs, WorkspaceArena& workspace,
+                    cudaStream_t stream) {
+    ops::LoraGroup active = lora;
+    std::array<Tensor*, N> destinations{};
+    std::int32_t count = 0;
+    for (std::size_t site = 0; site < N; ++site) {
+        const ops::LoraSite& entry = lora.sites[site];
+        if (entry.a == nullptr || entry.b == nullptr) { continue; }
+        active.sites[static_cast<std::size_t>(count)] = entry;
+        destinations[static_cast<std::size_t>(count)] = outputs[site];
+        ++count;
+    }
+    if (count == 0) { return; }
+    active.site_count = count;
+    ops::lora_delta_add(
+        input, active, adapter_index,
+        std::span<Tensor* const>(destinations.data(), static_cast<std::size_t>(count)), workspace,
+        stream);
+}
+
+// A residual projection (attention output, GDN output, MLP down) with its one correction site.
+void linear_add_lora(const Tensor& input, const Weight& weight, const ops::LoraGroup& lora,
+                     const Tensor& adapter_index, Tensor& residual, qwen3_8::TextPhase phase,
+                     WorkspaceArena& workspace, cudaStream_t stream) {
+    const ops::LinearPolicy policy = text_linear_add_policy(weight, phase);
+    if (weight.qtype == QType::Q5G64_F16S) {
+        ops::linear_add(input, weight,
+                        ops::LinearAddLora{.group = lora, .adapter_index = adapter_index}, residual,
+                        policy, workspace, stream);
+        return;
+    }
+    ops::linear_add(input, weight, residual, policy, workspace, stream);
+    add_lora_after<1>(input, lora, adapter_index, {&residual}, workspace, stream);
+}
+
+std::size_t linear_add_lora_capacity(WeightsProfile weights_profile, qwen3_8::TextPhase phase,
+                                     std::int32_t input_rows, std::int32_t rank, std::int32_t first,
+                                     std::int32_t last) {
+    switch (weights_profile) {
+    case WeightsProfile::GroupwiseInt:
+    case WeightsProfile::GroupwiseIntW8Endpoints:
+        return ops::linear_add_lora_workspace_capacity_bytes(QType::Q5G64_F16S, TextConfig::hidden,
+                                                             input_rows, capacity_policy(phase),
+                                                             rank, first, last);
+    case WeightsProfile::Nvfp4:
+        return std::max(ops::linear_add_workspace_capacity_bytes(QType::NVFP4, TextConfig::hidden,
+                                                                 input_rows, kNvfp4TextPolicy,
+                                                                 first, last),
+                        ops::lora_delta_add_workspace_capacity_bytes(rank, 1, first, last));
+    }
+    throw std::logic_error("invalid 27B weights profile");
+}
+
 } // namespace
 
 std::vector<GraphExecutionProfile> Variant::ordinary_graph_profiles(std::uint32_t capacity) {
@@ -228,6 +286,32 @@ void Variant::attention_output_projection(const Tensor& attention, const Weight&
                                           WorkspaceArena& workspace, cudaStream_t stream) {
     ops::linear_add(attention, weight, residual, text_linear_add_policy(weight, phase), workspace,
                     stream);
+}
+
+void Variant::attention_projection_lora(const Tensor& hidden,
+                                        const FullAttentionProjectionWeights& weights,
+                                        const ops::LoraGroup& lora, const Tensor& adapter_index,
+                                        Tensor& query, Tensor& gate, Tensor& key, Tensor& value,
+                                        qwen3_8::TextPhase phase, WorkspaceArena& workspace,
+                                        cudaStream_t stream) {
+    if (const auto* split = std::get_if<SplitAttentionProjectionPayload>(&weights)) {
+        ops::attn_input_proj(hidden, split->query_key, split->gate_value,
+                             ops::AttnInputLora{.group = lora, .adapter_index = adapter_index},
+                             query, gate, key, value,
+                             text_proj_pair_policy(split->query_key, phase), workspace, stream);
+        return;
+    }
+    attention_projection(hidden, weights, query, gate, key, value, phase, workspace, stream);
+    add_lora_after<4>(hidden, lora, adapter_index, {&query, &gate, &key, &value}, workspace,
+                      stream);
+}
+
+void Variant::attention_output_projection_lora(const Tensor& attention, const Weight& weight,
+                                               const ops::LoraGroup& lora,
+                                               const Tensor& adapter_index, Tensor& residual,
+                                               qwen3_8::TextPhase phase, WorkspaceArena& workspace,
+                                               cudaStream_t stream) {
+    linear_add_lora(attention, weight, lora, adapter_index, residual, phase, workspace, stream);
 }
 
 void Variant::mtp_attention_projection(const Tensor& hidden,
@@ -333,6 +417,17 @@ split_gdn_input(const Variant::GdnProjectionWeights& weights) {
 
 } // namespace
 
+void Variant::gdn_input_projection_lora(const Tensor& hidden, const GdnProjectionWeights& weights,
+                                        const ops::GdnInputLora& lora, Tensor& qkv,
+                                        Tensor& output_gate, qwen3_8::TextPhase phase,
+                                        WorkspaceArena& workspace, cudaStream_t stream) {
+    const SplitGdnInputProjectionPayload& split = split_gdn_input(weights);
+    Tensor output_gate_flat =
+        output_gate.view({TextConfig::value_dim, static_cast<int>(hidden.ne[1])});
+    ops::gdn_input_proj(hidden, split.query_key, split.value_z, lora, qkv, output_gate_flat,
+                        text_proj_pair_policy(split.query_key, phase), workspace, stream);
+}
+
 void Variant::gdn_input_projection_snapshot_lora(
     const Tensor& hidden, const GdnProjectionWeights& weights, const ops::GdnInputLora& lora,
     const Tensor& conv_weight, Tensor& conv_states, const Tensor& valid_columns,
@@ -370,6 +465,13 @@ void Variant::gdn_output_projection(const Tensor& hidden, const Weight& weight, 
                     stream);
 }
 
+void Variant::gdn_output_projection_lora(const Tensor& hidden, const Weight& weight,
+                                         const ops::LoraGroup& lora, const Tensor& adapter_index,
+                                         Tensor& residual, qwen3_8::TextPhase phase,
+                                         WorkspaceArena& workspace, cudaStream_t stream) {
+    linear_add_lora(hidden, weight, lora, adapter_index, residual, phase, workspace, stream);
+}
+
 void Variant::gdn_norm_control_projection(const Tensor& residual, const Tensor& norm_weight,
                                           float eps, const GdnProjectionWeights& weights,
                                           Tensor& hidden, Tensor& g, Tensor& beta,
@@ -405,13 +507,12 @@ void Variant::post_mixer_lora(const Tensor& hidden, const PostMixerWeights& weig
         ops::linear_swiglu(hidden, weights.gate_up, activation, swiglu_policy, workspace, stream);
     }
 
-    // The fused op writes `down(activation) + residual` first, then the down correction adds
-    // `B * (A * activation)` to the same tensor.
-    ops::linear_add(activation, weights.down, residual, text_linear_add_policy(weights.down, phase),
-                    workspace, stream);
     if (down.site_count != 0) {
-        std::array<Tensor*, 1> destinations{&residual};
-        ops::lora_delta_add(activation, down, adapter_index, destinations, workspace, stream);
+        linear_add_lora(activation, weights.down, down, adapter_index, residual, phase, workspace,
+                        stream);
+    } else {
+        ops::linear_add(activation, weights.down, residual,
+                        text_linear_add_policy(weights.down, phase), workspace, stream);
     }
 }
 
@@ -439,14 +540,8 @@ std::size_t Variant::post_mixer_lora_workspace_capacity_bytes(WeightsProfile wei
     }
     {
         auto scope = layout.scope();
-        (void)layout.alloc_bytes(ops::linear_add_workspace_capacity_bytes(
-            routes.down_qtype, TextConfig::hidden, TextConfig::intermediate, routes.down_policy,
-            first, last));
-    }
-    {
-        auto scope = layout.scope();
-        (void)layout.alloc_bytes(
-            ops::lora_delta_add_workspace_capacity_bytes(rank, 1, first, last));
+        (void)layout.alloc_bytes(linear_add_lora_capacity(
+            weights_profile, phase, TextConfig::intermediate, rank, first, last));
     }
     return layout.peak_bytes(1);
 }
@@ -519,6 +614,51 @@ std::size_t Variant::attention_output_projection_workspace_capacity_bytes(
                                                         first, last);
     }
     throw std::logic_error("invalid 27B weights profile");
+}
+
+std::size_t Variant::attention_projection_lora_workspace_capacity_bytes(
+    WeightsProfile weights_profile, qwen3_8::TextPhase phase, std::int32_t rank, std::int32_t first,
+    std::int32_t last) {
+    validate_token_interval(first, last);
+    switch (weights_profile) {
+    case WeightsProfile::GroupwiseInt:
+    case WeightsProfile::GroupwiseIntW8Endpoints:
+        return ops::attn_input_proj_lora_workspace_capacity_bytes(
+            TextConfig::hidden, capacity_policy(phase), rank, first, last);
+    case WeightsProfile::Nvfp4:
+        return std::max(
+            attention_projection_workspace_capacity_bytes(weights_profile, phase, first, last),
+            ops::lora_delta_add_workspace_capacity_bytes(rank, 4, first, last));
+    }
+    throw std::logic_error("invalid 27B weights profile");
+}
+
+std::size_t Variant::attention_output_projection_lora_workspace_capacity_bytes(
+    WeightsProfile weights_profile, qwen3_8::TextPhase phase, std::int32_t rank, std::int32_t first,
+    std::int32_t last) {
+    validate_token_interval(first, last);
+    return linear_add_lora_capacity(weights_profile, phase, TextConfig::query_size, rank, first,
+                                    last);
+}
+
+std::size_t Variant::gdn_input_projection_lora_workspace_capacity_bytes(
+    WeightsProfile weights_profile, qwen3_8::TextPhase phase, std::int32_t rank, std::int32_t first,
+    std::int32_t last) {
+    validate_token_interval(first, last);
+    // NVFP4 registers neither input-projection site, so its uncorrected leaf is the only one run.
+    if (weights_profile == WeightsProfile::Nvfp4) {
+        return gdn_input_projection_workspace_capacity_bytes(weights_profile, phase, first, last);
+    }
+    return ops::gdn_input_proj_lora_workspace_capacity_bytes(
+        TextConfig::hidden, capacity_policy(phase), rank, first, last);
+}
+
+std::size_t Variant::gdn_output_projection_lora_workspace_capacity_bytes(
+    WeightsProfile weights_profile, qwen3_8::TextPhase phase, std::int32_t rank, std::int32_t first,
+    std::int32_t last) {
+    validate_token_interval(first, last);
+    return linear_add_lora_capacity(weights_profile, phase, TextConfig::value_dim, rank, first,
+                                    last);
 }
 
 std::size_t Variant::gdn_input_projection_workspace_capacity_bytes(WeightsProfile weights_profile,

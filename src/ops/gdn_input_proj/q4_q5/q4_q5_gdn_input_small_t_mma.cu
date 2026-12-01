@@ -27,7 +27,8 @@ std::int32_t leading_dim(const Tensor& t) {
 template <int TileCols>
 void launch_tile(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight, Tensor& qk,
                  Tensor& value, Tensor& z, const SmallTMmaWorkspace& scratch,
-                 const SmallTMmaSplitK& split_k, std::int32_t slices, cudaStream_t stream) {
+                 const SmallTMmaSplitK& split_k, std::int32_t slices, const LoraExpand* lora,
+                 cudaStream_t stream) {
     SmallTMmaParams p;
     p.x                = static_cast<const __nv_bfloat16*>(x.data);
     p.k                = kHidden;
@@ -60,8 +61,19 @@ void launch_tile(const Tensor& x, const Weight& qk_weight, const Weight& value_z
     // Tiles wider than 32 columns keep two CTAs on two stages: one CTA with four stages won
     // 5% on a single slice and lost 12% on two (T=72).
     constexpr int kStages = TileCols <= 32 ? 3 : 2;
-    small_t_rowsplit_mma_launch<TileCols, kStages, 2, SmallTMmaEpilogue::Store,
-                                SmallTMmaCodec::Mixed>(p, tiles, split_k.splits, stream);
+    if (lora != nullptr) {
+        // The value rows continue the channel site after the query/key rows.
+        p.lora            = *lora;
+        p.job0.lora_site0 = kGdnInputLoraChannels;
+        p.job1.lora_site0 = kGdnInputLoraChannels;
+        p.job1.lora_row0  = kQkRows;
+        p.job1.lora_site1 = kGdnInputLoraZ;
+        small_t_rowsplit_mma_launch<TileCols, kStages, 2, SmallTMmaEpilogue::StoreLora,
+                                    SmallTMmaCodec::Mixed>(p, tiles, split_k.splits, stream);
+    } else {
+        small_t_rowsplit_mma_launch<TileCols, kStages, 2, SmallTMmaEpilogue::Store,
+                                    SmallTMmaCodec::Mixed>(p, tiles, split_k.splits, stream);
+    }
 }
 
 } // namespace
@@ -69,7 +81,7 @@ void launch_tile(const Tensor& x, const Weight& qk_weight, const Weight& value_z
 void q4_q5_gdn_input_small_t_mma_launch(const Tensor& x, const Weight& qk_weight,
                                         const Weight& value_z_weight, Tensor& qk, Tensor& value,
                                         Tensor& z, const SmallTMmaWorkspace& scratch,
-                                        cudaStream_t stream) {
+                                        const LoraExpand* lora, cudaStream_t stream) {
     const std::int32_t cols = x.ne[1];
     if (cols < 1 || x.ne[0] != kHidden || qk_weight.n != kQkRows ||
         value_z_weight.n != kValueZRows || qk_weight.padded_shape[1] != kHidden ||
@@ -84,7 +96,7 @@ void q4_q5_gdn_input_small_t_mma_launch(const Tensor& x, const Weight& qk_weight
     const SmallTMmaColumns columns = small_t_mma_columns(cols);
     small_t_mma_dispatch_tile_cols(columns.tile_cols, [&]<int TileCols>() {
         launch_tile<TileCols>(x, qk_weight, value_z_weight, qk, value, z, scratch, split_k,
-                              columns.slices, stream);
+                              columns.slices, lora, stream);
     });
 }
 

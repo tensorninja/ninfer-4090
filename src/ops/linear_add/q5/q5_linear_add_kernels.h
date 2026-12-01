@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 #include "ops/common/act_quant_g64.h"
+#include "ops/common/lora_expand.h"
 #include "ops/common/small_t_rowsplit_mma.h"
 
 #include <cuda_runtime.h>
@@ -16,8 +17,10 @@ constexpr SmallTMmaSplitK q5_linear_add_small_t_split_k(std::int32_t k) noexcept
     return small_t_mma_split_k(k, 3);
 }
 
+// Every launcher takes the call's one-site LoRA correction, or null for the uncorrected form.
 void q5_linear_add_small_t_mma_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
-                                      const SmallTMmaWorkspace& scratch, cudaStream_t stream);
+                                      const SmallTMmaWorkspace& scratch, const LoraExpand* lora,
+                                      cudaStream_t stream);
 
 // Caller-owned staging for the INT8 prefill route: the group-64 quantized
 // activation codes and their FP32 group scales. Both live in the Op workspace
@@ -42,14 +45,14 @@ constexpr std::int32_t q5_linear_add_int8_token_tile(std::int32_t cols) noexcept
 // tiles (k = 17408, where 5120 / 160 row tiles fill whole waves).
 void q5_linear_add_int8_t128_r128_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                          const Q5LinearAddInt8Workspace& scratch,
-                                         cudaStream_t stream);
+                                         const LoraExpand* lora, cudaStream_t stream);
 void q5_linear_add_int8_t128_r160_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                          const Q5LinearAddInt8Workspace& scratch,
-                                         cudaStream_t stream);
+                                         const LoraExpand* lora, cudaStream_t stream);
 
 void q5_linear_add_gemv_residual_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
-                                        cudaStream_t stream);
+                                        const LoraExpand* lora, cudaStream_t stream);
 void q5_linear_add_mma_r64_c128_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
-                                       cudaStream_t stream);
+                                       const LoraExpand* lora, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

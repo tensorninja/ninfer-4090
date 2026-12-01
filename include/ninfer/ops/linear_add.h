@@ -5,6 +5,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/lora.h"
 
 #include <cuda_runtime.h>
 
@@ -65,5 +66,67 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual, WorkspaceAre
 
 void linear_add(const Tensor& x, const Weight& w, Tensor& residual, LinearPolicy policy,
                 WorkspaceArena& ws, cudaStream_t stream);
+
+/**
+ * Banked low-rank correction of the projection, for the LoRA form below.
+ *
+ * `group` carries exactly one site over the input rows with N equal to the residual rows; it may
+ * be inactive. `adapter_index` routes the T columns as ops::lora_delta_add does: one entry for
+ * the whole call, one per column, or one per equal run of columns, and a negative entry leaves
+ * its columns uncorrected.
+ */
+struct LinearAddLora {
+    LoraGroup group;
+    Tensor adapter_index;
+};
+
+/**
+ * Returns the transient capacity of the LoRA form for every T in the inclusive
+ * [min_tokens,max_tokens] interval, with `lora_rank` the largest leading rank any call evaluates.
+ * Only the Q5 profiles have a LoRA form; its policies and routes are those of the uncorrected form.
+ */
+[[nodiscard]] std::size_t linear_add_lora_workspace_capacity_bytes(
+    QType qtype, std::int32_t output_rows, std::int32_t input_rows, LinearPolicy policy,
+    std::int32_t lora_rank, std::int32_t min_tokens, std::int32_t max_tokens);
+
+/**
+ * Op: linear_add, LoRA form
+ *
+ * Math / indexing:
+ *   r = group.rank; a = adapter_index[t / (T / adapter_index.ne[0])];
+ *   ideal[:,t] = residual[:,t] + Linear(x,w)[:,t] + B[a][:,:r] * (A[a][:r,:] * x[:,t])
+ *   when a >= 0, and the uncorrected value otherwise.
+ *
+ * Logical shapes / supported domain:
+ *   The Q5G64_F16S RowSplit [5120,6144] and [5120,17408] profiles of the uncorrected form, any
+ *   positive T, under A16Only or AllowA8 with the same route catalog. Factors are the banked
+ *   BF16 planes of ops::LoraGroup with K equal to the input rows and N=5120. W8, BF16_CTRL and
+ *   NVFP4 have no LoRA form.
+ *
+ * Numeric:
+ *   The oracle exact-decodes the weight and the factors and evaluates `ideal` naively in FP64 from
+ *   the represented BF16 x and residual. The correction always reads that BF16 x: under AllowA8
+ *   only the base projection sees the group-64 quantized activation, and the A8 criterion covers
+ *   the call. Every route adds the correction to its FP32 projection before the residual add and
+ *   the BF16 store; A x is a private FP32 intermediate. The expansion is route-dependent: the
+ *   decode GEMV adds an FP32 dot, the tensor-core routes a BF16 MMA over the shrink split into
+ *   BF16 hi and lo halves, either seeded before the K loop or added after the split-K fold. That
+ *   is accepted reassociation; every route is held to the oracle criterion. A column whose adapter
+ *   index is negative, and every column of a call whose site is inactive, is bit-identical to the
+ *   uncorrected form; so is an element whose computed correction is exactly zero.
+ *
+ * Precondition:
+ *   Every factor value of every banked adapter is finite (ops::LoraGroup).
+ *
+ * Effects:
+ *   Updates the full residual in place. x, residual, the factors, the selectors and live workspace
+ *   must not overlap.
+ *
+ * Workspace:
+ *   Caller-owned transient storage reported by linear_add_lora_workspace_capacity_bytes(), scoped
+ *   to the call. The Op holds no persistent state.
+ */
+void linear_add(const Tensor& x, const Weight& w, const LinearAddLora& lora, Tensor& residual,
+                LinearPolicy policy, WorkspaceArena& ws, cudaStream_t stream);
 
 } // namespace ninfer::ops

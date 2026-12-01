@@ -1,6 +1,7 @@
 #include "ninfer/ops/gdn_input_proj.h"
 
 #include "core/layout.h"
+#include "ops/common/lora_expand.h"
 #include "ops/gdn_input_proj/gdn_projected_conv.h"
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.h"
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_snapshot_plan.h"
@@ -291,33 +292,10 @@ std::size_t composed_snapshot_capacity(std::int32_t channels, std::int32_t aggre
     return layout.peak_bytes(1);
 }
 
-// The registered Q4/Q5 correction sites: the concatenated q/k/value channels, then z.
-constexpr std::int32_t kLoraInputRows   = 5120;
-constexpr std::int32_t kLoraChannelRows = 10240;
-constexpr std::int32_t kLoraZRows       = 6144;
-
-void require_input_lora(const GdnInputLora& lora, const char* op) {
-    if (lora.group.site_count != 2) {
-        throw std::invalid_argument(std::string(op) +
-                                    ": LoRA group must carry the channel and z sites");
-    }
-    const std::array<std::int32_t, 2> rows{kLoraChannelRows, kLoraZRows};
-    for (std::size_t index = 0; index < rows.size(); ++index) {
-        const LoraSite& site = lora.group.sites[index];
-        if (site.a == nullptr || site.b == nullptr) { continue; }
-        if (site.n != rows[index] || site.k != kLoraInputRows) {
-            throw std::invalid_argument(std::string(op) + ": LoRA site geometry is unregistered");
-        }
-    }
-}
-
-// Adds the correction to the projected plane and z before the convolution reads them.
-void apply_input_lora(const GdnInputLora* lora, const Tensor& x_flat, Tensor& projected_flat,
-                      Tensor& z_flat, WorkspaceArena& workspace, cudaStream_t stream) {
-    if (lora == nullptr) { return; }
-    std::array<Tensor*, 2> destinations{&projected_flat, &z_flat};
-    lora_delta_add(x_flat, lora->group, lora->adapter_index, destinations, workspace, stream);
-}
+// The registered Q4/Q5 correction sites in LoraGroup order: the [10240] q/k/value channels, then
+// z, each expanding its own shrink.
+constexpr std::array<detail::LoraExpandSiteSpec, 2> kLoraSites{{{10240, 0}, {6144, 1}}};
+static_assert(detail::kGdnInputLoraChannels == 0 && detail::kGdnInputLoraZ == 1);
 
 template <class Project>
 void compose_batched_snapshot(const Tensor& x, const Tensor& conv_weight, Tensor& conv_states,
@@ -325,8 +303,7 @@ void compose_batched_snapshot(const Tensor& x, const Tensor& conv_weight, Tensor
                               const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                               Tensor& value, Tensor& z, std::int32_t query_rows,
                               std::int32_t key_rows, std::int32_t value_rows, ConvGeometry geometry,
-                              WorkspaceArena& workspace, cudaStream_t stream, Project&& project,
-                              const GdnInputLora* lora = nullptr) {
+                              WorkspaceArena& workspace, cudaStream_t stream, Project&& project) {
     const std::int32_t channels = query_rows + key_rows + value_rows;
     auto scope                  = workspace.scope();
     ProjectedWorkspace scratch =
@@ -335,7 +312,6 @@ void compose_batched_snapshot(const Tensor& x, const Tensor& conv_weight, Tensor
     Tensor x_flat = flatten_columns(x, x.ne[0], geometry);
     Tensor z_flat = flatten_columns(z, z.ne[0], geometry);
     project(x_flat, scratch.projected, z_flat);
-    apply_input_lora(lora, x_flat, scratch.projected, z_flat, workspace, stream);
 
     Tensor projected(scratch.projected.data, DType::BF16,
                      {channels, geometry.width, geometry.batch});
@@ -349,13 +325,12 @@ void compose_record(const Tensor& x, const Tensor& conv_weight, const Tensor& co
                     const Tensor& valid_columns, const Tensor& initial_state_slots,
                     Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                     ConvGeometry geometry, WorkspaceArena& workspace, cudaStream_t stream,
-                    Project&& project, const GdnInputLora* lora = nullptr) {
+                    Project&& project) {
     auto scope         = workspace.scope();
     Tensor x_flat      = flatten_columns(x, x.ne[0], geometry);
     Tensor record_flat = flatten_columns(conv_record, conv_record.ne[0], geometry);
     Tensor z_flat      = flatten_columns(z, z.ne[0], geometry);
     project(x_flat, record_flat, z_flat);
-    apply_input_lora(lora, x_flat, record_flat, z_flat, workspace, stream);
     detail::gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states, valid_columns,
                                              initial_state_slots, query, key, value, stream);
 }
@@ -578,9 +553,9 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
 
 namespace {
 
-void dispatch_split_parent(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
-                           Tensor& qkv, Tensor& z, LinearPolicy policy, WorkspaceArena* workspace,
-                           cudaStream_t stream) {
+void validate_split_parent(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
+                           const Tensor& qkv, const Tensor& z, LinearPolicy policy) {
+    validate_policy(policy);
     if (policy == LinearPolicy::AllowA4) {
         throw std::invalid_argument("gdn_input_proj: Q4/Q5 parents admit only A16 or A8");
     }
@@ -597,9 +572,35 @@ void dispatch_split_parent(const Tensor& x, const Weight& qk_weight, const Weigh
     require_matrix(z, kZRows, cols, "z");
     require_rowsplit(qk_weight, QType::Q4G64_F16S, kQkRows, "qk weight");
     require_rowsplit(value_z_weight, QType::Q5G64_F16S, kParentRows, "value/z weight");
+}
 
+void dispatch_split_parent(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
+                           Tensor& qkv, Tensor& z, LinearPolicy policy, WorkspaceArena* workspace,
+                           cudaStream_t stream) {
+    validate_split_parent(x, qk_weight, value_z_weight, qkv, z, policy);
     detail::q4_q5_gdn_input_dispatch(x, qk_weight, value_z_weight, qkv, z, workspace, policy,
-                                     stream);
+                                     nullptr, stream);
+}
+
+// The corrected split-parent projection: the shrink of each active site's A against the BF16 x,
+// then the projection whose epilogue adds the expand. A call with no active site is the
+// uncorrected projection.
+void dispatch_split_parent_lora(const Tensor& x, const Weight& qk_weight,
+                                const Weight& value_z_weight, const GdnInputLora& lora, Tensor& qkv,
+                                Tensor& z, LinearPolicy policy, WorkspaceArena& workspace,
+                                cudaStream_t stream) {
+    validate_split_parent(x, qk_weight, value_z_weight, qkv, z, policy);
+    if (!detail::validate_lora_expand(lora.group, lora.adapter_index, kLoraSites, x.ne[0], x.ne[1],
+                                      "gdn_input_proj")) {
+        detail::q4_q5_gdn_input_dispatch(x, qk_weight, value_z_weight, qkv, z, &workspace, policy,
+                                         nullptr, stream);
+        return;
+    }
+    auto scope                      = workspace.scope();
+    const detail::LoraExpand params = detail::prepare_lora_expand(x, lora.group, lora.adapter_index,
+                                                                  kLoraSites, workspace, stream);
+    detail::q4_q5_gdn_input_dispatch(x, qk_weight, value_z_weight, qkv, z, &workspace, policy,
+                                     &params, stream);
 }
 
 } // namespace
@@ -623,6 +624,29 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
                     Tensor& qkv, Tensor& z, cudaStream_t stream) {
     dispatch_split_parent(x, qk_weight, value_z_weight, qkv, z, LinearPolicy::A16Only, nullptr,
                           stream);
+}
+
+std::size_t gdn_input_proj_lora_workspace_capacity_bytes(std::int32_t input_rows,
+                                                         LinearPolicy policy,
+                                                         std::int32_t lora_rank,
+                                                         std::int32_t min_tokens,
+                                                         std::int32_t max_tokens) {
+    if (!detail::lora_expand_registered_rank(lora_rank)) {
+        throw std::invalid_argument("gdn_input_proj LoRA workspace: rank must be 8, 16, 32 or 64");
+    }
+    const std::size_t route =
+        gdn_input_proj_workspace_capacity_bytes(input_rows, policy, min_tokens, max_tokens);
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(detail::lora_expand_shrink_bytes(lora_rank, 2, max_tokens));
+    if (route != 0) { (void)layout.alloc_bytes(route); }
+    return layout.peak_bytes(1);
+}
+
+void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
+                    const GdnInputLora& lora, Tensor& qkv, Tensor& z, LinearPolicy policy,
+                    WorkspaceArena& workspace, cudaStream_t stream) {
+    dispatch_split_parent_lora(x, qk_weight, value_z_weight, lora, qkv, z, policy, workspace,
+                               stream);
 }
 
 std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int32_t parent_rows,
@@ -789,16 +813,20 @@ void split_parent_snapshot(const Tensor& x, const Weight& qk_weight, const Weigh
                         "gdn_input_proj_conv_snapshot", "value");
     require_conv_tensor(z, kZRows, geometry.width, geometry.batch, "gdn_input_proj_conv_snapshot",
                         "z");
-    if (lora != nullptr) { require_input_lora(*lora, "gdn_input_proj_conv_snapshot"); }
 
-    // B=1 and B>1 share one composition: project into a BF16 [C,B*W] plane, correct it, convolve.
+    // B=1 and B>1 share one composition: project (and correct) into a BF16 [C,B*W] plane, then
+    // convolve.
     compose_batched_snapshot(
         x, conv_weight, conv_states, valid_columns, initial_state_slots, snapshot_base_slots, query,
         key, value, z, kQueryRows, kKeyRows, kValueRows, geometry, ws, stream,
         [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
-            gdn_input_proj(x_flat, qk_weight, value_z_weight, projected, z_flat, stream);
-        },
-        lora);
+            if (lora != nullptr) {
+                dispatch_split_parent_lora(x_flat, qk_weight, value_z_weight, *lora, projected,
+                                           z_flat, LinearPolicy::A16Only, ws, stream);
+            } else {
+                gdn_input_proj(x_flat, qk_weight, value_z_weight, projected, z_flat, stream);
+            }
+        });
 }
 
 void split_parent_record(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
@@ -831,21 +859,24 @@ void split_parent_record(const Tensor& x, const Weight& qk_weight, const Weight&
                         "z");
     require_record_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                               conv_record, query, key, value, z, workspace);
-    if (lora != nullptr) { require_input_lora(*lora, "gdn_input_proj_conv_record"); }
 
     compose_record(
         x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record, query, key,
         value, z, geometry, workspace, stream,
         [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
-            gdn_input_proj(x_flat, qk_weight, value_z_weight, record_flat, z_flat, stream);
-        },
-        lora);
+            if (lora != nullptr) {
+                dispatch_split_parent_lora(x_flat, qk_weight, value_z_weight, *lora, record_flat,
+                                           z_flat, LinearPolicy::A16Only, workspace, stream);
+            } else {
+                gdn_input_proj(x_flat, qk_weight, value_z_weight, record_flat, z_flat, stream);
+            }
+        });
 }
 
 std::size_t input_lora_capacity(std::int32_t lora_rank, std::int32_t batch_size,
                                 std::int32_t min_width, std::int32_t max_width) {
-    return lora_delta_add_workspace_capacity_bytes(lora_rank, 2, batch_size * min_width,
-                                                   batch_size * max_width);
+    return gdn_input_proj_lora_workspace_capacity_bytes(
+        5120, LinearPolicy::A16Only, lora_rank, batch_size * min_width, batch_size * max_width);
 }
 
 } // namespace
@@ -856,7 +887,7 @@ std::size_t gdn_input_proj_conv_snapshot_lora_workspace_capacity_bytes(std::int3
                                                                        std::int32_t max_width) {
     require_snapshot_capacity_domain(batch_size, min_width, max_width);
     WorkspaceLayoutBuilder layout;
-    (void)allocate_projected_workspace(layout, kLoraChannelRows, batch_size * max_width);
+    (void)allocate_projected_workspace(layout, kLoraSites[0].rows, batch_size * max_width);
     (void)layout.alloc_bytes(input_lora_capacity(lora_rank, batch_size, min_width, max_width));
     return layout.peak_bytes(1);
 }

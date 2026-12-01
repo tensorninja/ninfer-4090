@@ -96,12 +96,6 @@ struct AdapterSelection {
     const runtime::lora::PoolEntry* occupant = nullptr;
 };
 
-// One registered site paired with the destination it corrects.
-struct LoraDestination {
-    const runtime::lora::SiteWeights* site = nullptr;
-    Tensor* destination                  = nullptr;
-};
-
 struct MlpW {
     const MlpWeights* payload = nullptr;
     // Registered gate, up and down sites. Their deltas act inside the fused gate/up SwiGLU and on
@@ -314,8 +308,6 @@ private:
     }
 
     [[nodiscard]] const MtpW& mtp_weights() const;
-    void lora_apply(std::initializer_list<LoraDestination> sites, const Tensor& input,
-                    cudaStream_t stream);
     // Whether the call in flight corrects `site`, and the leading rank it evaluates. A call
     // routed to one resident slot evaluates only the sites its occupant trained, at the
     // occupant's own rank; any other call evaluates the bank profile at the bank rank.

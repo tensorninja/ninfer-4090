@@ -19,6 +19,7 @@
 // loads, so the kernel runs DRAM-bound instead of L1/LSU- or latency-bound.
 
 #include "core/pdl.cuh"
+#include "ops/common/lora_expand.cuh"
 #include "ops/common/math.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
@@ -86,6 +87,9 @@ __device__ __forceinline__ float q5_gemv_consume_tile(const __nv_bfloat162* __re
 // kStages : cp.async pipeline depth (shared buffers; >=2 to overlap).
 // kStageX : stage the activation vector into shared (false when x is too large).
 struct Q5GemvStoreEpilogue {
+    // Correction added to a row's FP32 projection before any residual add; none here.
+    __device__ __forceinline__ void correct(int, float&) const {}
+
     template <bool SplitOutput, int SplitRow>
     __device__ __forceinline__ void operator()(__nv_bfloat16* out, __nv_bfloat16* out_tail, int row,
                                                float value) const {
@@ -190,10 +194,9 @@ q5_rowsplit_gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint8_t*
     }
 
     acc = warp_reduce_sum(acc);
-    if constexpr (kResidual) {
-        if (lane == 0) { acc = __bfloat162float(out[row]) + acc; }
-    }
     if (lane == 0) {
+        epilogue.correct(row, acc);
+        if constexpr (kResidual) { acc = __bfloat162float(out[row]) + acc; }
         epilogue.template operator()<kSplitOutput, kSplitRow>(out, out_tail, row, acc);
     }
     if constexpr (JoinPdl) { pdl::wait_for_dependencies(); }
@@ -220,6 +223,27 @@ q5_rowsplit_gemv_residual_launch_kernel(const __nv_bfloat16* x, const std::uint8
     const int grid              = kN / kRowsPerBlock;
     q5_rowsplit_gemv_kernel<kN, kK, kRowsPerBlock, kStages, kStageX, true>
         <<<grid, kBlockThreads, 0, stream>>>(x, codes, high_bits, scales, residual_out, nullptr);
+}
+
+// Stores like Q5GemvStoreEpilogue after adding site 0 of `lora` to the row's projection.
+struct Q5GemvLoraEpilogue : Q5GemvStoreEpilogue {
+    LoraExpand lora;
+
+    __device__ __forceinline__ void correct(int row, float& value) const {
+        lora_expand_add<0>(lora, row, 0, value);
+    }
+};
+
+template <int kN, int kK, int kRowsPerBlock, int kStages = 2, bool kStageX = true>
+inline void q5_rowsplit_gemv_residual_lora_launch_kernel(
+    const __nv_bfloat16* x, const std::uint8_t* codes, const std::uint8_t* high_bits,
+    const std::uint8_t* scales, __nv_bfloat16* residual_out, const LoraExpand& lora,
+    cudaStream_t stream) {
+    constexpr int kBlockThreads = kRowsPerBlock * 32;
+    const int grid              = kN / kRowsPerBlock;
+    q5_rowsplit_gemv_kernel<kN, kK, kRowsPerBlock, kStages, kStageX, true, false, 0,
+                            Q5GemvLoraEpilogue><<<grid, kBlockThreads, 0, stream>>>(
+        x, codes, high_bits, scales, residual_out, nullptr, Q5GemvLoraEpilogue{{}, lora});
 }
 
 

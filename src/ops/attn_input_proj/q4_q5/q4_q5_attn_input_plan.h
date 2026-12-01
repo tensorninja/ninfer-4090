@@ -4,6 +4,7 @@
 
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ops/common/lora_expand.h"
 
 #include <cuda_runtime.h>
 
@@ -43,10 +44,13 @@ std::size_t q4_q5_attn_input_capacity_workspace_bytes(std::int32_t min_tokens,
 void q4_q5_attn_input_execute_plan(const Q4Q5AttnInputPlan& plan, const Tensor& x,
                                    const Weight& query_key_weight, const Weight& gate_value_weight,
                                    Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
-                                   WorkspaceArena* ws, LinearPolicy policy, cudaStream_t stream);
+                                   WorkspaceArena* ws, LinearPolicy policy, const LoraExpand* lora,
+                                   cudaStream_t stream);
+// `lora` is the call's query/gate/key/value correction, or null for the uncorrected form; every
+// route has both.
 void q4_q5_attn_input_dispatch(const Tensor& x, const Weight& query_key_weight,
                                const Weight& gate_value_weight, Tensor& q, Tensor& gate, Tensor& k,
                                Tensor& v, WorkspaceArena* ws, LinearPolicy policy,
-                               cudaStream_t stream);
+                               const LoraExpand* lora, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

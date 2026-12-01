@@ -17,7 +17,7 @@ namespace {
 using GateUpC128Cfg = GemmCfg<64, 128, 64, 64, 32, 2, 1, false, true, true>;
 
 template <class Cfg, bool Full, bool Lora>
-void launch_folded(const Tensor& x, const Weight& weight, Tensor& out, const SwiGluLora& lora,
+void launch_folded(const Tensor& x, const Weight& weight, Tensor& out, const LoraExpand& lora,
                    cudaStream_t stream) {
     constexpr int PM = Cfg::BM / 2;
     const int t      = x.ne[1];
@@ -31,14 +31,14 @@ void launch_folded(const Tensor& x, const Weight& weight, Tensor& out, const Swi
 }
 
 template <class Cfg>
-void launch_route(const Tensor& x, const Weight& weight, Tensor& out, const SwiGluLora* lora,
+void launch_route(const Tensor& x, const Weight& weight, Tensor& out, const LoraExpand* lora,
                   cudaStream_t stream) {
     const bool full = (x.ne[1] % Cfg::BN) == 0;
     for_each_token_slice(x.ne[1], Cfg::BN, [&](std::int32_t offset, std::int32_t count) {
         const Tensor x_slice = x.slice(1, offset, count);
         Tensor out_slice     = out.slice(1, offset, count);
         if (lora != nullptr) {
-            SwiGluLora slice_lora   = *lora;
+            LoraExpand slice_lora   = *lora;
             slice_lora.token_offset = lora->token_offset + offset;
             if (full) {
                 launch_folded<Cfg, true, true>(x_slice, weight, out_slice, slice_lora, stream);
@@ -46,9 +46,9 @@ void launch_route(const Tensor& x, const Weight& weight, Tensor& out, const SwiG
                 launch_folded<Cfg, false, true>(x_slice, weight, out_slice, slice_lora, stream);
             }
         } else if (full) {
-            launch_folded<Cfg, true, false>(x_slice, weight, out_slice, SwiGluLora{}, stream);
+            launch_folded<Cfg, true, false>(x_slice, weight, out_slice, LoraExpand{}, stream);
         } else {
-            launch_folded<Cfg, false, false>(x_slice, weight, out_slice, SwiGluLora{}, stream);
+            launch_folded<Cfg, false, false>(x_slice, weight, out_slice, LoraExpand{}, stream);
         }
     });
 }
@@ -56,7 +56,7 @@ void launch_route(const Tensor& x, const Weight& weight, Tensor& out, const SwiG
 } // namespace
 
 void q4_linear_swiglu_mma_split_half_pair_r32_c128_launch(const Tensor& x, const Weight& weight,
-                                                          Tensor& out, const SwiGluLora* lora,
+                                                          Tensor& out, const LoraExpand* lora,
                                                           cudaStream_t stream) {
     launch_route<GateUpC128Cfg>(x, weight, out, lora, stream);
 }

@@ -37,7 +37,7 @@ void launch_kernel(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t s
                     static_cast<unsigned>(div_up(cols, Schedule::kBlockCols)), 1u);
 
     q5_rowsplit_gemm_mma_kernel<Schedule, Full, Epilogue><<<grid, Schedule::kThreads, 0, stream>>>(
-        xp, codes, high, scales, residual, outp, rows, k, cols, padded_k);
+        xp, codes, high, scales, residual, outp, rows, k, cols, padded_k, LoraExpand{});
     CUDA_CHECK(cudaGetLastError());
 }
 

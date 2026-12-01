@@ -20,13 +20,10 @@ using namespace ninfer::test::input_projection;
 
 namespace {
 
-// This criterion belongs to the complete A16 fused projection/conv/snapshot Op.
+// This criterion belongs to the complete A16 fused projection/conv/snapshot Op, corrected or not:
+// the LoRA form adds its correction to the FP32 accumulators before the projection is rounded.
 constexpr ReductionCriterion kGdnInputProjConvSnapshotA16Tolerance{3.15e-3, 4.0e-3, 3.2e-3};
 constexpr ReductionCriterion kGdnInputProjConvSnapshotA4Tolerance{0.16, 4.0e-3, 0.16};
-// The LoRA form rounds the projected plane to BF16 twice, once as the base projection and once
-// after the correction is added, so each convolution input carries up to one BF16 ulp rather
-// than half of one.
-constexpr ReductionCriterion kGdnInputProjConvSnapshotLoraTolerance{4.5e-3, 4.0e-3, 4.5e-3};
 
 constexpr std::int32_t kQueryRows = 2048;
 constexpr std::int32_t kKeyRows   = 2048;
@@ -588,7 +585,7 @@ int run_q4_q5() {
             entry.rank, entry.batch, entry.width, entry.width);
         failures += run_batched_case(
             entry.label, kHidden, kValueRows, kZRows, entry.width, entry.batch, entry.valid,
-            conv_weight, bytes, kGdnInputProjConvSnapshotLoraTolerance,
+            conv_weight, bytes, kGdnInputProjConvSnapshotA16Tolerance,
             [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
                 const float* column =
                     activation.data() + static_cast<std::size_t>(flat_column) * kHidden;

@@ -21,7 +21,8 @@ using Residual160Cfg =
 
 template <class Cfg>
 void launch_residual(const Tensor& x, const Weight& w, Tensor& residual_out,
-                     const Q5LinearAddInt8Workspace& scratch, cudaStream_t stream) {
+                     const Q5LinearAddInt8Workspace& scratch, const LoraExpand* lora,
+                     cudaStream_t stream) {
     const std::int32_t k        = x.ne[0];
     const std::int32_t padded_k = int8_act_padded_k(k);
 
@@ -51,7 +52,14 @@ void launch_residual(const Tensor& x, const Weight& w, Tensor& residual_out,
             residual_out.ne[0],
             0,
         };
-        launch_int8_rowsplit_gemm<Cfg, Int8GemmEpilogue::AddResidual>(args, stream);
+        if (lora != nullptr) {
+            args.jobs[0].lora_site = 0;
+            args.lora              = *lora;
+            args.lora.token_offset = lora->token_offset + offset;
+            launch_int8_rowsplit_gemm<Cfg, Int8GemmEpilogue::AddResidualLora>(args, stream);
+        } else {
+            launch_int8_rowsplit_gemm<Cfg, Int8GemmEpilogue::AddResidual>(args, stream);
+        }
     }
 }
 
@@ -59,14 +67,14 @@ void launch_residual(const Tensor& x, const Weight& w, Tensor& residual_out,
 
 void q5_linear_add_int8_t128_r128_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                          const Q5LinearAddInt8Workspace& scratch,
-                                         cudaStream_t stream) {
-    launch_residual<Residual128Cfg>(x, w, residual_out, scratch, stream);
+                                         const LoraExpand* lora, cudaStream_t stream) {
+    launch_residual<Residual128Cfg>(x, w, residual_out, scratch, lora, stream);
 }
 
 void q5_linear_add_int8_t128_r160_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                          const Q5LinearAddInt8Workspace& scratch,
-                                         cudaStream_t stream) {
-    launch_residual<Residual160Cfg>(x, w, residual_out, scratch, stream);
+                                         const LoraExpand* lora, cudaStream_t stream) {
+    launch_residual<Residual160Cfg>(x, w, residual_out, scratch, lora, stream);
 }
 
 } // namespace ninfer::ops::detail

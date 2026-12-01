@@ -2,7 +2,7 @@
 
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
-#include "ops/common/swiglu_lora.cuh"
+#include "ops/common/lora_expand.cuh"
 #include "ops/common/warp.cuh"
 #include "core/device.h" // CUDA_CHECK
 
@@ -60,7 +60,7 @@ __global__ void q4_linear_swiglu_gemv_pair_kernel(const __nv_bfloat16* __restric
                                                   const std::uint8_t* __restrict__ codes,
                                                   const std::uint8_t* __restrict__ scales,
                                                   __nv_bfloat16* __restrict__ out,
-                                                  const SwiGluLora lora) {
+                                                  const LoraExpand lora) {
     constexpr int kStages   = 3;
     constexpr int kPrefetch = kStages - 1;
     __shared__ __align__(16) __nv_bfloat16 x_sh[kK];
@@ -144,7 +144,10 @@ __global__ void q4_linear_swiglu_gemv_pair_kernel(const __nv_bfloat16* __restric
     gate_acc = warp_reduce_sum(gate_acc);
     up_acc   = warp_reduce_sum(up_acc);
     if (lane == 0) {
-        if constexpr (Lora) { swiglu_lora_add_both(lora, out_row, 0, gate_acc, up_acc); }
+        if constexpr (Lora) {
+            lora_expand_add<0>(lora, out_row, 0, gate_acc);
+            lora_expand_add<1>(lora, out_row, 0, up_acc);
+        }
         out[out_row] = __float2bfloat16(silu(gate_acc) * up_acc);
     }
 }
@@ -152,7 +155,7 @@ __global__ void q4_linear_swiglu_gemv_pair_kernel(const __nv_bfloat16* __restric
 } // namespace
 
 void q4_linear_swiglu_gemv_pair_launch(const Tensor& x, const Weight& w, Tensor& out,
-                                       const SwiGluLora* lora, cudaStream_t stream) {
+                                       const LoraExpand* lora, cudaStream_t stream) {
     if (w.n != kN || w.k != kK || w.padded_shape[1] != kK) {
         throw std::invalid_argument("q4 linear_swiglu GEMV requires weight [34816,5120]");
     }
@@ -166,7 +169,7 @@ void q4_linear_swiglu_gemv_pair_launch(const Tensor& x, const Weight& w, Tensor&
             <<<grid, kBlockThreads, 0, stream>>>(input, codes, scales, output, *lora);
     } else {
         q4_linear_swiglu_gemv_pair_kernel<false>
-            <<<grid, kBlockThreads, 0, stream>>>(input, codes, scales, output, SwiGluLora{});
+            <<<grid, kBlockThreads, 0, stream>>>(input, codes, scales, output, LoraExpand{});
     }
     CUDA_CHECK(cudaGetLastError());
 }

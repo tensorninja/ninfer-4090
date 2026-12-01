@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/lora.h"
 
 #include <cuda_runtime.h>
 
@@ -69,6 +70,68 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
 void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
                      const Weight& gate_value_weight, Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
                      LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
+ * Banked low-rank correction of the four projections, for the split-parent LoRA form below.
+ *
+ * `group` carries exactly four sites over the 5120 input rows: sites[0] corrects q (N=6144),
+ * sites[1] gate (N=6144), sites[2] k (N=1024) and sites[3] v (N=1024). Any may be inactive. The
+ * active query and gate sites read one A plane (the checkpoint's shared q_proj lora_a), so the
+ * form computes their shrink once; two different A planes there are rejected. `adapter_index`
+ * routes the T columns as ops::lora_delta_add does, a negative entry leaving its columns
+ * uncorrected.
+ */
+struct AttnInputLora {
+    LoraGroup group;
+    Tensor adapter_index;
+};
+
+/**
+ * Returns the transient capacity of the split-parent LoRA form for every T in the inclusive
+ * [min_tokens,max_tokens] interval, with `lora_rank` the largest leading rank any call evaluates.
+ */
+[[nodiscard]] std::size_t attn_input_proj_lora_workspace_capacity_bytes(std::int32_t input_rows,
+                                                                        LinearPolicy policy,
+                                                                        std::int32_t lora_rank,
+                                                                        std::int32_t min_tokens,
+                                                                        std::int32_t max_tokens);
+
+/**
+ * Op: attn_input_proj, split-parent LoRA form
+ *
+ * Math / indexing:
+ *   r = group.rank; a = adapter_index[t / (T / adapter_index.ne[0])];
+ *   each output o of q, gate, k, v with site s:
+ *   ideal_o[:,t] = linear(x[:,t], parent rows of o) + B_s[a][:,:r] * (A_s[a][:r,:] * x[:,t])
+ *   when a >= 0 and s is active, and the uncorrected projection otherwise.
+ *
+ * Domain:
+ *   The Q4/Q5 split parents and tensors of the uncorrected split form, any positive T, under
+ *   A16Only or AllowA8 with the same route catalog. Single-parent forms have no LoRA form.
+ *
+ * Numeric:
+ *   The oracle exact-decodes both parents and the factors and evaluates `ideal` naively in FP64
+ *   from the represented BF16 x. The correction always reads that BF16 x: under AllowA8 only the
+ *   base projection sees the group-64 quantized activation, and the A8 criterion covers the call.
+ *   Every route adds the correction to its FP32 projection before the BF16 store, as a BF16 MMA
+ *   over the FP32 shrink split into BF16 hi and lo halves, seeded before the K loop or added after
+ *   the phase fold. That is accepted reassociation; every route is held to the oracle criterion.
+ *   A column whose adapter index is negative, an output whose site is inactive, and every column
+ *   of a call with no active site are bit-identical to the uncorrected form; so is an element
+ *   whose computed correction is exactly zero.
+ *
+ * Precondition:
+ *   Every factor value of every banked adapter is finite (ops::LoraGroup).
+ *
+ * Effects and workspace:
+ *   As the uncorrected split form, with the transient capacity reported by
+ *   attn_input_proj_lora_workspace_capacity_bytes(). The factors, the selectors and live workspace
+ *   must not overlap any output.
+ */
+void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
+                     const Weight& gate_value_weight, const AttnInputLora& lora, Tensor& q,
+                     Tensor& gate, Tensor& k, Tensor& v, LinearPolicy policy,
+                     WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
  * Computes the single-parent Q/K/output-gate/V projection.

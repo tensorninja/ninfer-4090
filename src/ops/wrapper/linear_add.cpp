@@ -1,5 +1,7 @@
 #include "ninfer/ops/linear_add.h"
 
+#include "core/layout.h"
+#include "ops/common/lora_expand.h"
 #include "ops/linear_add/bf16/bf16_linear_add_plan.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
@@ -7,6 +9,7 @@
 #include "ops/linear_add/q5/q5_linear_add_plan.h"
 #include "ops/linear_add/w8/w8_linear_add_plan.h"
 
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -65,6 +68,34 @@ void validate_policy(LinearPolicy policy) {
     }
     throw std::invalid_argument("linear_add: invalid compute policy");
 }
+
+void validate_operands(const Tensor& x, const Weight& w, const Tensor& residual_out) {
+    const std::int32_t t = x.ne[1];
+    if (t <= 0) { throw std::invalid_argument("linear_add: T must be positive"); }
+    require_tensor(x, DType::BF16, w.k, t, "x");
+    require_tensor(residual_out, DType::BF16, w.n, t, "residual_out");
+    if (overlaps(x, residual_out)) {
+        throw std::invalid_argument("linear_add: x and residual_out must not overlap");
+    }
+}
+
+void validate_q5_call(const Tensor& x, const Weight& w, const Tensor& residual_out,
+                      LinearPolicy policy) {
+    if (policy == LinearPolicy::AllowA4) {
+        throw std::invalid_argument("Q5 linear_add admits only A16 or A8");
+    }
+    require_q5(w);
+    const bool supported_shape = (w.n == 5120 && w.k == 17408) || (w.n == 5120 && w.k == 6144);
+    if (!supported_shape) { throw std::invalid_argument("linear_add: unsupported Q5 shape"); }
+    if (!aligned_to(x.data, 16) || !aligned_to(residual_out.data, 16) || !aligned_to(w.qdata, 16) ||
+        !aligned_to(w.qhigh, 16) || !aligned_to(w.scales, 16)) {
+        throw std::invalid_argument(
+            "linear_add: Q5 requires 16-byte x/residual/code/high/scale alignment");
+    }
+}
+
+// The LoRA form's one site, over the residual rows.
+constexpr std::array<detail::LoraExpandSiteSpec, 1> kLoraSites{{{5120, 0}}};
 
 } // namespace
 
@@ -127,13 +158,8 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, Workspac
 void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPolicy policy,
                 WorkspaceArena& ws, cudaStream_t stream) {
     validate_policy(policy);
+    validate_operands(x, w, residual_out);
     const std::int32_t t = x.ne[1];
-    if (t <= 0) { throw std::invalid_argument("linear_add: T must be positive"); }
-    require_tensor(x, DType::BF16, w.k, t, "x");
-    require_tensor(residual_out, DType::BF16, w.n, t, "residual_out");
-    if (overlaps(x, residual_out)) {
-        throw std::invalid_argument("linear_add: x and residual_out must not overlap");
-    }
 
     if (w.qtype == QType::BF16_CTRL) {
         if (policy != LinearPolicy::A16Only) {
@@ -154,18 +180,8 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
     }
 
     if (w.qtype == QType::Q5G64_F16S) {
-        if (policy == LinearPolicy::AllowA4) {
-            throw std::invalid_argument("Q5 linear_add admits only A16 or A8");
-        }
-        require_q5(w);
-        const bool supported_shape = (w.n == 5120 && w.k == 17408) || (w.n == 5120 && w.k == 6144);
-        if (!supported_shape) { throw std::invalid_argument("linear_add: unsupported Q5 shape"); }
-        if (!aligned_to(x.data, 16) || !aligned_to(residual_out.data, 16) ||
-            !aligned_to(w.qdata, 16) || !aligned_to(w.qhigh, 16) || !aligned_to(w.scales, 16)) {
-            throw std::invalid_argument(
-                "linear_add: Q5 requires 16-byte x/residual/code/high/scale alignment");
-        }
-        detail::q5_linear_add_dispatch(x, w, residual_out, ws, policy, stream);
+        validate_q5_call(x, w, residual_out, policy);
+        detail::q5_linear_add_dispatch(x, w, residual_out, ws, policy, nullptr, stream);
         return;
     }
 
@@ -207,6 +223,44 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
     }
 
     throw std::invalid_argument("linear_add: unsupported weight format");
+}
+
+std::size_t linear_add_lora_workspace_capacity_bytes(QType qtype, std::int32_t output_rows,
+                                                     std::int32_t input_rows, LinearPolicy policy,
+                                                     std::int32_t lora_rank,
+                                                     std::int32_t min_tokens,
+                                                     std::int32_t max_tokens) {
+    if (qtype != QType::Q5G64_F16S) {
+        throw std::invalid_argument("linear_add LoRA workspace: only Q5 has a LoRA form");
+    }
+    if (!detail::lora_expand_registered_rank(lora_rank)) {
+        throw std::invalid_argument("linear_add LoRA workspace: rank must be 8, 16, 32 or 64");
+    }
+    const std::size_t route = linear_add_workspace_capacity_bytes(qtype, output_rows, input_rows,
+                                                                  policy, min_tokens, max_tokens);
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(detail::lora_expand_shrink_bytes(lora_rank, 1, max_tokens));
+    if (route != 0) { (void)layout.alloc_bytes(route); }
+    return layout.peak_bytes(1);
+}
+
+void linear_add(const Tensor& x, const Weight& w, const LinearAddLora& lora, Tensor& residual_out,
+                LinearPolicy policy, WorkspaceArena& ws, cudaStream_t stream) {
+    validate_policy(policy);
+    validate_operands(x, w, residual_out);
+    if (w.qtype != QType::Q5G64_F16S) {
+        throw std::invalid_argument("linear_add: only the Q5 profiles have a LoRA form");
+    }
+    validate_q5_call(x, w, residual_out, policy);
+    if (!detail::validate_lora_expand(lora.group, lora.adapter_index, kLoraSites, x.ne[0], x.ne[1],
+                                      "linear_add")) {
+        detail::q5_linear_add_dispatch(x, w, residual_out, ws, policy, nullptr, stream);
+        return;
+    }
+    auto scope = ws.scope();
+    const detail::LoraExpand params =
+        detail::prepare_lora_expand(x, lora.group, lora.adapter_index, kLoraSites, ws, stream);
+    detail::q5_linear_add_dispatch(x, w, residual_out, ws, policy, &params, stream);
 }
 
 } // namespace ninfer::ops

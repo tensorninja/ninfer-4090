@@ -12,7 +12,6 @@
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
-#include "ninfer/ops/lora.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/gqa_attention.h"
@@ -25,6 +24,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -67,45 +67,15 @@ std::uint32_t page_count(std::uint32_t capacity) {
 }
 
 // `Variant` is a concrete type in this instantiation, so an `if constexpr` on one of its traits
-// would still require the discarded branch to name a member that exists. Routing the query through
-// a template parameter makes the branch dependent, so a package that registers no LoRA site table
-// never has to declare the LoRA post-mixer leaf.
-template <class V>
-std::size_t post_mixer_lora_workspace(typename V::WeightsProfile weights_profile,
-                                      qwen3_8::TextPhase phase, std::int32_t rank,
-                                      std::int32_t first, std::int32_t last) {
+// would still require the discarded branch to name a member that exists. The query receives the
+// package as a deduced tag, which makes its body dependent, so a package that registers no LoRA
+// site table never has to declare the LoRA leaves' capacities.
+template <class V, class Query>
+std::size_t lora_leaf_capacity(Query&& query) {
     if constexpr (V::supports_lora) {
-        return V::post_mixer_lora_workspace_capacity_bytes(weights_profile, phase, rank, first,
-                                                           last);
+        return std::forward<Query>(query)(std::type_identity<V>{});
     } else {
-        (void)weights_profile;
-        (void)phase;
-        (void)rank;
-        (void)first;
-        (void)last;
-        throw std::logic_error("this target registers no LoRA site table");
-    }
-}
-
-// The corrected GDN snapshot and record leaves' capacities, routed like post_mixer_lora_workspace.
-template <class V>
-std::size_t gdn_input_lora_workspace(typename V::WeightsProfile weights_profile,
-                                     qwen3_8::TextPhase phase, bool record, std::int32_t rank,
-                                     std::int32_t batch_size, std::int32_t first,
-                                     std::int32_t last) {
-    if constexpr (V::supports_lora) {
-        return record ? V::gdn_input_projection_record_lora_workspace_capacity_bytes(
-                            weights_profile, phase, rank, batch_size, first, last)
-                      : V::gdn_input_projection_snapshot_lora_workspace_capacity_bytes(
-                            weights_profile, phase, rank, batch_size, first, last);
-    } else {
-        (void)weights_profile;
-        (void)phase;
-        (void)record;
-        (void)rank;
-        (void)batch_size;
-        (void)first;
-        (void)last;
+        (void)query;
         throw std::logic_error("this target registers no LoRA site table");
     }
 }
@@ -310,12 +280,14 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         (void)layout.alloc_bytes(bytes);
     };
     const auto finish = [](const WorkspaceLayoutBuilder& layout) { return layout.peak_bytes(1); };
-    // Zero unless a bank is resident, which keeps the workspace identical to a build without
-    // adapter support.
-    const auto lora_scratch = [&](std::int32_t sites, std::int32_t first, std::int32_t last) {
+    // A corrected projection takes its leaf's LoRA form in place of the plain leaf, so a stage
+    // reserves the larger of the two. Zero unless a bank is resident, which keeps the workspace
+    // identical to a build without adapter support.
+    const auto lora_scratch = [&](auto&& query) {
         if (plan.lora.slots == 0) { return std::size_t{0}; }
-        return ops::lora_delta_add_workspace_capacity_bytes(
-            static_cast<std::int32_t>(plan.lora.sizing_rank), sites, first, last);
+        return lora_leaf_capacity<Variant>([&]<class V>(std::type_identity<V> tag) {
+            return query(tag, static_cast<std::int32_t>(plan.lora.sizing_rank));
+        });
     };
 
     const auto text_common_root = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens) {
@@ -333,14 +305,22 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                      std::size_t attention_scratch) {
         auto stage = layout.scope();
         (void)workspace_recipe::text_attention_projection<TextConfig>(layout, last);
-        scratch(layout, Variant::attention_projection_workspace_capacity_bytes(plan.weights_profile,
-                                                                               phase, first, last));
-        scratch(layout, lora_scratch(4, first, last));
+        scratch(layout,
+                std::max(Variant::attention_projection_workspace_capacity_bytes(
+                             plan.weights_profile, phase, first, last),
+                         lora_scratch([&]<class V>(std::type_identity<V>, std::int32_t rank) {
+                             return V::attention_projection_lora_workspace_capacity_bytes(
+                                 plan.weights_profile, phase, rank, first, last);
+                         })));
         (void)workspace_recipe::text_attention_results<TextConfig>(layout, last);
         scratch(layout, attention_scratch);
-        scratch(layout, Variant::attention_output_projection_workspace_capacity_bytes(
-                            plan.weights_profile, phase, first, last));
-        scratch(layout, lora_scratch(1, first, last));
+        scratch(layout,
+                std::max(Variant::attention_output_projection_workspace_capacity_bytes(
+                             plan.weights_profile, phase, first, last),
+                         lora_scratch([&]<class V>(std::type_identity<V>, std::int32_t rank) {
+                             return V::attention_output_projection_lora_workspace_capacity_bytes(
+                                 plan.weights_profile, phase, rank, first, last);
+                         })));
     };
     const auto gdn_stage = [&](WorkspaceLayoutBuilder& layout, std::int32_t first,
                                std::int32_t last, qwen3_8::TextPhase phase, GdnWorkspacePath path,
@@ -350,34 +330,35 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         (void)workspace_recipe::gdn_control<TextConfig>(layout, last);
         scratch(layout, Variant::gdn_norm_control_projection_workspace_capacity_bytes(first, last));
         (void)workspace_recipe::gdn_projection<TextConfig>(layout, last);
-        // A corrected call takes the input-projection leaf's LoRA form instead of the plain one.
-        const auto input_lora = [&](bool record) {
-            if constexpr (Variant::supports_lora) {
-                if (plan.lora.slots != 0) {
-                    return gdn_input_lora_workspace<Variant>(
-                        plan.weights_profile, phase, record,
-                        static_cast<std::int32_t>(plan.lora.sizing_rank), batch_size, min_width,
-                        max_width);
-                }
-            }
-            (void)record;
-            return std::size_t{0};
-        };
         if (path == GdnWorkspacePath::Snapshot) {
-            scratch(layout,
-                    std::max(Variant::gdn_input_projection_snapshot_workspace_capacity_bytes(
-                                 plan.weights_profile, phase, batch_size, min_width, max_width),
-                             input_lora(false)));
+            scratch(
+                layout,
+                std::max(Variant::gdn_input_projection_snapshot_workspace_capacity_bytes(
+                             plan.weights_profile, phase, batch_size, min_width, max_width),
+                         lora_scratch([&]<class V>(std::type_identity<V>, std::int32_t rank) {
+                             return V::gdn_input_projection_snapshot_lora_workspace_capacity_bytes(
+                                 plan.weights_profile, phase, rank, batch_size, min_width,
+                                 max_width);
+                         })));
         } else if (path == GdnWorkspacePath::ReplayRecord) {
-            scratch(layout,
-                    std::max(Variant::gdn_input_projection_record_workspace_capacity_bytes(
-                                 plan.weights_profile, phase, batch_size, min_width, max_width),
-                             input_lora(true)));
+            scratch(
+                layout,
+                std::max(Variant::gdn_input_projection_record_workspace_capacity_bytes(
+                             plan.weights_profile, phase, batch_size, min_width, max_width),
+                         lora_scratch([&]<class V>(std::type_identity<V>, std::int32_t rank) {
+                             return V::gdn_input_projection_record_lora_workspace_capacity_bytes(
+                                 plan.weights_profile, phase, rank, batch_size, min_width,
+                                 max_width);
+                         })));
         } else {
             (void)workspace_recipe::gdn_prefill_conv<TextConfig>(layout, last);
-            scratch(layout, Variant::gdn_input_projection_workspace_capacity_bytes(
-                                plan.weights_profile, phase, first, last));
-            scratch(layout, lora_scratch(2, first, last));
+            scratch(layout,
+                    std::max(Variant::gdn_input_projection_workspace_capacity_bytes(
+                                 plan.weights_profile, phase, first, last),
+                             lora_scratch([&]<class V>(std::type_identity<V>, std::int32_t rank) {
+                                 return V::gdn_input_projection_lora_workspace_capacity_bytes(
+                                     plan.weights_profile, phase, rank, first, last);
+                             })));
         }
         (void)workspace_recipe::gdn_recurrent_output<TextConfig>(layout, last);
         if (path == GdnWorkspacePath::Prefill) {
@@ -389,24 +370,25 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                 TextConfig::gdn_key_heads, TextConfig::gdn_value_heads, true, last));
         }
         (void)workspace_recipe::gdn_normalized_output<TextConfig>(layout, last);
-        scratch(layout, Variant::gdn_output_projection_workspace_capacity_bytes(
-                            plan.weights_profile, phase, first, last));
-        scratch(layout, lora_scratch(1, first, last));
+        scratch(layout,
+                std::max(Variant::gdn_output_projection_workspace_capacity_bytes(
+                             plan.weights_profile, phase, first, last),
+                         lora_scratch([&]<class V>(std::type_identity<V>, std::int32_t rank) {
+                             return V::gdn_output_projection_lora_workspace_capacity_bytes(
+                                 plan.weights_profile, phase, rank, first, last);
+                         })));
     };
     const auto post_mixer_stage = [&](WorkspaceLayoutBuilder& layout, std::int32_t first,
                                       std::int32_t last, qwen3_8::TextPhase phase) {
         auto stage = layout.scope();
         (void)workspace_recipe::post_mixer_hidden<TextConfig>(layout, last);
-        if constexpr (Variant::supports_lora) {
-            if (plan.lora.slots != 0) {
-                scratch(layout, post_mixer_lora_workspace<Variant>(
-                                    plan.weights_profile, phase,
-                                    static_cast<std::int32_t>(plan.lora.sizing_rank), first, last));
-                return;
-            }
-        }
-        scratch(layout, Variant::post_mixer_workspace_capacity_bytes(plan.weights_profile, phase,
-                                                                     first, last));
+        scratch(layout,
+                std::max(Variant::post_mixer_workspace_capacity_bytes(plan.weights_profile, phase,
+                                                                      first, last),
+                         lora_scratch([&]<class V>(std::type_identity<V>, std::int32_t rank) {
+                             return V::post_mixer_lora_workspace_capacity_bytes(
+                                 plan.weights_profile, phase, rank, first, last);
+                         })));
     };
     const auto target_body = [&](WorkspaceLayoutBuilder& layout, std::int32_t first,
                                  std::int32_t last, qwen3_8::TextPhase phase, GdnWorkspacePath path,

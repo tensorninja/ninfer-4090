@@ -23,9 +23,9 @@ namespace {
 
 constexpr std::int32_t kQueryRows = 2048;
 constexpr std::int32_t kKeyRows   = 2048;
-// The corrected record rounds the projected plane to BF16 twice, once as the base projection and
-// once after the correction is added, so each element carries up to one BF16 ulp.
-constexpr ReductionCriterion kGdnInputProjConvRecordLoraTolerance{4.5e-3, 4.0e-3, 4.5e-3};
+// The A16 snapshot Op's criterion: the record holds the same projected convolution inputs, and
+// the LoRA form adds its correction to the FP32 accumulators before they are rounded.
+constexpr ReductionCriterion kGdnInputProjConvRecordA16Tolerance{3.15e-3, 4.0e-3, 3.2e-3};
 
 std::vector<std::uint16_t> make_bf16_bits(std::size_t elements, std::uint32_t seed, float low,
                                           float high) {
@@ -114,7 +114,7 @@ int verify_record_oracle(std::string_view label, const std::vector<double>& reco
         }
     }
     return compare(std::string(label) + " conv record", actual, expected,
-                   kGdnInputProjConvRecordLoraTolerance);
+                   kGdnInputProjConvRecordA16Tolerance);
 }
 
 template <class SnapshotLaunch, class RecordLaunch>

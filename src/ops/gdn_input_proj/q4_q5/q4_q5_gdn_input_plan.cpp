@@ -168,7 +168,7 @@ std::size_t q4_q5_gdn_input_capacity_workspace_bytes(std::int32_t min_tokens,
 void q4_q5_gdn_input_execute_plan(const Q4Q5GdnInputPlan& plan, const Tensor& x,
                                   const Weight& qk_weight, const Weight& value_z_weight,
                                   Tensor& qkv, Tensor& z, WorkspaceArena* ws, LinearPolicy policy,
-                                  cudaStream_t stream) {
+                                  const LoraExpand* lora, cudaStream_t stream) {
     const Q4Q5GdnInputProblem problem{x.ne[0],   qk_weight.n, value_z_weight.n,
                                       qkv.ne[0], z.ne[0],     qk_weight.padded_shape[1],
                                       x.ne[1]};
@@ -185,14 +185,14 @@ void q4_q5_gdn_input_execute_plan(const Q4Q5GdnInputPlan& plan, const Tensor& x,
         auto scratch_scope              = ws->scope();
         const Int8ProjWorkspace scratch = allocate_int8_workspace(*ws, problem.input_rows,
                                                                   problem.cols);
-        q4_q5_gdn_input_int8_launch(x, qk_weight, value_z_weight, qkv, z, scratch, stream);
+        q4_q5_gdn_input_int8_launch(x, qk_weight, value_z_weight, qkv, z, scratch, lora, stream);
         return;
     }
     case Q4Q5GdnInputScheduleId::SmallTMma: {
         Tensor qk    = qkv.slice(0, 0, problem.qk_rows);
         Tensor value = qkv.slice(0, problem.qk_rows, problem.z_rows);
         if (plan.workspace_bytes == 0) {
-            q4_q5_gdn_input_small_t_mma_launch(x, qk_weight, value_z_weight, qk, value, z, {},
+            q4_q5_gdn_input_small_t_mma_launch(x, qk_weight, value_z_weight, qk, value, z, {}, lora,
                                                stream);
             return;
         }
@@ -202,11 +202,11 @@ void q4_q5_gdn_input_execute_plan(const Q4Q5GdnInputPlan& plan, const Tensor& x,
         auto scratch_scope               = ws->scope();
         const SmallTMmaWorkspace scratch = allocate_small_t_workspace(*ws, problem.cols);
         q4_q5_gdn_input_small_t_mma_launch(x, qk_weight, value_z_weight, qk, value, z, scratch,
-                                           stream);
+                                           lora, stream);
         return;
     }
     case Q4Q5GdnInputScheduleId::GroupedMixedMmaR64C128:
-        q4_q5_gdn_input_grouped_mma_launch(x, qk_weight, value_z_weight, qkv, z, stream);
+        q4_q5_gdn_input_grouped_mma_launch(x, qk_weight, value_z_weight, qkv, z, lora, stream);
         return;
     }
     throw std::logic_error("Q4/Q5 GDN input: unknown schedule");
@@ -214,12 +214,14 @@ void q4_q5_gdn_input_execute_plan(const Q4Q5GdnInputPlan& plan, const Tensor& x,
 
 void q4_q5_gdn_input_dispatch(const Tensor& x, const Weight& qk_weight,
                               const Weight& value_z_weight, Tensor& qkv, Tensor& z,
-                              WorkspaceArena* ws, LinearPolicy policy, cudaStream_t stream) {
+                              WorkspaceArena* ws, LinearPolicy policy, const LoraExpand* lora,
+                              cudaStream_t stream) {
     const Q4Q5GdnInputProblem problem{x.ne[0],   qk_weight.n, value_z_weight.n,
                                       qkv.ne[0], z.ne[0],     qk_weight.padded_shape[1],
                                       x.ne[1]};
     const Q4Q5GdnInputPlan plan = q4_q5_gdn_input_resolve_plan(problem, policy);
-    q4_q5_gdn_input_execute_plan(plan, x, qk_weight, value_z_weight, qkv, z, ws, policy, stream);
+    q4_q5_gdn_input_execute_plan(plan, x, qk_weight, value_z_weight, qkv, z, ws, policy, lora,
+                                 stream);
 }
 
 } // namespace ninfer::ops::detail

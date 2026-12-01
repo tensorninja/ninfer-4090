@@ -14,6 +14,7 @@
 // remain runtime dimensions; registered shapes select a closed schedule and a
 // statically compiled boundary variant outside the kernel.
 
+#include "ops/common/lora_expand.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/bf16_vector.cuh"
 #include "ops/linear/q5/q5_rowsplit_storage.cuh"
@@ -22,6 +23,7 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 
@@ -39,6 +41,9 @@ enum class Q5MmaEpilogue {
     Store,
     AddResidual,
     CtaCollectiveResidual,
+    // CtaCollectiveResidual with the accumulators seeded by the kernel's one-site LoraExpand
+    // correction. A corrected token's projection stays FP32 through the residual add.
+    CtaCollectiveResidualLora,
 };
 
 union alignas(16) Q5Bf16x8Bits {
@@ -118,12 +123,16 @@ void q5_rowsplit_gemm_mma_kernel(
     std::int32_t rows,
     std::int32_t k,
     std::int32_t cols,
-    std::int32_t padded_k) {
+    std::int32_t padded_k,
+    const LoraExpand lora) {
     // clang-format on
     using Schedule = Schedule_;
     static_assert(Epilogue == Q5MmaEpilogue::Store || Epilogue == Q5MmaEpilogue::AddResidual ||
-                      Epilogue == Q5MmaEpilogue::CtaCollectiveResidual,
+                      Epilogue == Q5MmaEpilogue::CtaCollectiveResidual ||
+                      Epilogue == Q5MmaEpilogue::CtaCollectiveResidualLora,
                   "Q5 MMA requires a supported epilogue");
+    constexpr bool kCollective = Epilogue == Q5MmaEpilogue::CtaCollectiveResidual ||
+                                 Epilogue == Q5MmaEpilogue::CtaCollectiveResidualLora;
 
     constexpr bool kFull = Full;
     constexpr int BM     = Schedule::kBlockRows;
@@ -344,6 +353,24 @@ void q5_rowsplit_gemm_mma_kernel(
         cp_commit();
     }
 
+    if constexpr (Epilogue == Q5MmaEpilogue::CtaCollectiveResidualLora) {
+        // Seeds the accumulators with the correction while the first stages land; the K loop
+        // then accumulates the projection on top.
+        lora_expand_mma_rows_m<1, MT, NT>(
+            lora, 1u, row0 + warp_row * WM, rows, col0 + warp_col * WN, cols,
+            [&](int, int mi, int ni) -> float(&)[4] { return accum[mi][ni]; });
+#pragma unroll
+        for (int mi = 0; mi < MT; ++mi) {
+#pragma unroll
+            for (int ni = 0; ni < NT; ++ni) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    accum[mi][ni][c] = lora_expand_seed(accum[mi][ni][c]);
+                }
+            }
+        }
+    }
+
     for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
         const int stage = k_tile % S;
         cp_wait<S - 1>();
@@ -413,9 +440,25 @@ void q5_rowsplit_gemm_mma_kernel(
         cp_commit();
     }
 
-    if constexpr (Epilogue == Q5MmaEpilogue::CtaCollectiveResidual) {
+    if constexpr (kCollective) {
         static_assert(BM == BK, "Q5 collective residual reuses Bs and requires BM == BK");
-        __nv_bfloat16* projected_shared = Bs[0];
+        // The tile is transposed through Bs so the residual is read and written in 16-byte column
+        // runs. The base route stages its projection as BF16, so the residual add rounds twice.
+        // The LoRA form stages FP32 and keeps a corrected token's projection exact through the
+        // add, which rounds once; it rounds an uncorrected token's projection to BF16 first, which
+        // reproduces the base route bit for bit.
+        constexpr bool kLora = Epilogue == Q5MmaEpilogue::CtaCollectiveResidualLora;
+        using Staged         = std::conditional_t<kLora, float, __nv_bfloat16>;
+        static_assert(static_cast<int>(sizeof(Staged)) * BM * BN <= static_cast<int>(sizeof(Bs)),
+                      "Q5 collective residual staging must fit in Bs");
+        Staged* projected_shared = reinterpret_cast<Staged*>(&Bs[0][0]);
+        const auto to_staged     = [](float value) -> Staged {
+            if constexpr (kLora) {
+                return value;
+            } else {
+                return __float2bfloat16_rn(value);
+            }
+        };
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
             const int local_row0 = warp_row * WM + mi * 16 + mma_row;
@@ -425,10 +468,10 @@ void q5_rowsplit_gemm_mma_kernel(
                 const int local_col0 = warp_col * WN + ni * 8 + 2 * mma_col;
                 const int local_col1 = local_col0 + 1;
                 const float* values  = accum[mi][ni];
-                projected_shared[local_col0 * BM + local_row0] = __float2bfloat16_rn(values[0]);
-                projected_shared[local_col1 * BM + local_row0] = __float2bfloat16_rn(values[1]);
-                projected_shared[local_col0 * BM + local_row1] = __float2bfloat16_rn(values[2]);
-                projected_shared[local_col1 * BM + local_row1] = __float2bfloat16_rn(values[3]);
+                projected_shared[local_col0 * BM + local_row0] = to_staged(values[0]);
+                projected_shared[local_col1 * BM + local_row0] = to_staged(values[1]);
+                projected_shared[local_col0 * BM + local_row1] = to_staged(values[2]);
+                projected_shared[local_col1 * BM + local_row1] = to_staged(values[3]);
             }
         }
         __syncthreads();
@@ -436,6 +479,52 @@ void q5_rowsplit_gemm_mma_kernel(
         constexpr int kRowsPerPack = 8;
         constexpr int kPacksPerCol = BM / kRowsPerPack;
         static_assert(BM % kRowsPerPack == 0);
+        // The eight staged projections of one pack as FP32.
+        const auto load_projected = [&](int local_col, int local_row, float(&projected)[8]) {
+            const Staged* source = &projected_shared[local_col * BM + local_row];
+            if constexpr (kLora) {
+                const float4 low  = load_vec<float4>(source);
+                const float4 high = load_vec<float4>(source + 4);
+                projected[0]      = low.x;
+                projected[1]      = low.y;
+                projected[2]      = low.z;
+                projected[3]      = low.w;
+                projected[4]      = high.x;
+                projected[5]      = high.y;
+                projected[6]      = high.z;
+                projected[7]      = high.w;
+            } else {
+                Q5Bf16x8Bits bits;
+                bits.raw = load_vec<int4>(source);
+#pragma unroll
+                for (int pair = 0; pair < 4; ++pair) {
+                    projected[2 * pair]     = __low2float(bits.pack.pair[pair]);
+                    projected[2 * pair + 1] = __high2float(bits.pack.pair[pair]);
+                }
+            }
+        };
+        // Base-route rounding for a column the correction does not reach.
+        const auto round_uncorrected = [&](int col, float(&projected)[8]) {
+            if constexpr (kLora) {
+                if (lora.sites[0].b == nullptr || lora_expand_adapter(lora, col) < 0) {
+#pragma unroll
+                    for (int i = 0; i < kRowsPerPack; ++i) {
+                        projected[i] = __bfloat162float(__float2bfloat16_rn(projected[i]));
+                    }
+                }
+            }
+        };
+        const auto add_pack = [&](std::int64_t index, const float(&projected)[8]) {
+            Q5Bf16x8Bits residual_values;
+            residual_values.raw = load_vec<int4>(&out[index]);
+#pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+                residual_values.pack.pair[pair] = __floats2bfloat162_rn(
+                    __low2float(residual_values.pack.pair[pair]) + projected[2 * pair],
+                    __high2float(residual_values.pack.pair[pair]) + projected[2 * pair + 1]);
+            }
+            store_vec(&out[index], residual_values.raw);
+        };
         for (int pack = tid; pack < BN * kPacksPerCol; pack += Schedule::kThreads) {
             const int local_col = pack / kPacksPerCol;
             const int row_pack  = pack - local_col * kPacksPerCol;
@@ -443,46 +532,24 @@ void q5_rowsplit_gemm_mma_kernel(
             const int col       = col0 + local_col;
             const int row       = row0 + local_row;
             if constexpr (kFull) {
-                Q5Bf16x8Bits projected;
-                projected.raw = load_vec<int4>(&projected_shared[local_col * BM + local_row]);
-                Q5Bf16x8Bits residual_values;
-                residual_values.raw =
-                    load_vec<int4>(&out[static_cast<std::int64_t>(col) * rows + row]);
-#pragma unroll
-                for (int pair = 0; pair < 4; ++pair) {
-                    residual_values.pack.pair[pair] =
-                        __floats2bfloat162_rn(__low2float(residual_values.pack.pair[pair]) +
-                                                  __low2float(projected.pack.pair[pair]),
-                                              __high2float(residual_values.pack.pair[pair]) +
-                                                  __high2float(projected.pack.pair[pair]));
-                }
-                store_vec(&out[static_cast<std::int64_t>(col) * rows + row], residual_values.raw);
+                float projected[8];
+                load_projected(local_col, local_row, projected);
+                round_uncorrected(col, projected);
+                add_pack(static_cast<std::int64_t>(col) * rows + row, projected);
             } else if (col < cols && row < rows) {
+                float projected[8];
+                load_projected(local_col, local_row, projected);
+                round_uncorrected(col, projected);
                 if (row + kRowsPerPack <= rows) {
-                    Q5Bf16x8Bits projected;
-                    projected.raw = load_vec<int4>(&projected_shared[local_col * BM + local_row]);
-                    Q5Bf16x8Bits residual_values;
-                    residual_values.raw =
-                        load_vec<int4>(&out[static_cast<std::int64_t>(col) * rows + row]);
-#pragma unroll
-                    for (int pair = 0; pair < 4; ++pair) {
-                        residual_values.pack.pair[pair] =
-                            __floats2bfloat162_rn(__low2float(residual_values.pack.pair[pair]) +
-                                                      __low2float(projected.pack.pair[pair]),
-                                                  __high2float(residual_values.pack.pair[pair]) +
-                                                      __high2float(projected.pack.pair[pair]));
-                    }
-                    store_vec(&out[static_cast<std::int64_t>(col) * rows + row],
-                              residual_values.raw);
+                    add_pack(static_cast<std::int64_t>(col) * rows + row, projected);
                 } else {
 #pragma unroll
                     for (int i = 0; i < kRowsPerPack; ++i) {
                         if (row + i < rows) {
                             const std::int64_t index =
                                 static_cast<std::int64_t>(col) * rows + row + i;
-                            out[index] = __float2bfloat16_rn(
-                                __bfloat162float(out[index]) +
-                                __bfloat162float(projected_shared[local_col * BM + local_row + i]));
+                            out[index] =
+                                __float2bfloat16_rn(__bfloat162float(out[index]) + projected[i]);
                         }
                     }
                 }

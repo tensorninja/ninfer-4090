@@ -219,7 +219,7 @@ std::size_t q5_linear_add_capacity_workspace_bytes(std::int32_t rows, std::int32
 
 void q5_linear_add_execute_plan(const Q5LinearAddPlan& plan, const Tensor& x, const Weight& w,
                                 Tensor& residual_out, WorkspaceArena& ws, LinearPolicy policy,
-                                cudaStream_t stream) {
+                                const LoraExpand* lora, cudaStream_t stream) {
     const Q5LinearAddProblem problem{residual_out.ne[0], x.ne[0], w.padded_shape[1], x.ne[1]};
     const Q5LinearAddPlan resolved = q5_linear_add_resolve_plan(problem, policy);
     if (resolved.schedule != plan.schedule || resolved.workspace_bytes != plan.workspace_bytes) {
@@ -231,38 +231,39 @@ void q5_linear_add_execute_plan(const Q5LinearAddPlan& plan, const Tensor& x, co
         auto scratch_scope                     = ws.scope();
         const Q5LinearAddInt8Workspace scratch = allocate_int8_workspace(ws, problem.k,
                                                                         problem.cols);
-        q5_linear_add_int8_t128_r128_launch(x, w, residual_out, scratch, stream);
+        q5_linear_add_int8_t128_r128_launch(x, w, residual_out, scratch, lora, stream);
         return;
     }
     case Q5LinearAddScheduleId::Int8ResidualT128R160: {
         auto scratch_scope = ws.scope();
         const Q5LinearAddInt8Workspace scratch =
             allocate_int8_workspace(ws, problem.k, problem.cols);
-        q5_linear_add_int8_t128_r160_launch(x, w, residual_out, scratch, stream);
+        q5_linear_add_int8_t128_r160_launch(x, w, residual_out, scratch, lora, stream);
         return;
     }
     case Q5LinearAddScheduleId::GemvResidual:
-        q5_linear_add_gemv_residual_launch(x, w, residual_out, stream);
+        q5_linear_add_gemv_residual_launch(x, w, residual_out, lora, stream);
         return;
     case Q5LinearAddScheduleId::SmallTMmaResidual: {
         auto scratch_scope                = ws.scope();
         const SmallTMmaWorkspace scratch = allocate_small_t_workspace(ws, problem.rows,
                                                                       problem.k, problem.cols);
-        q5_linear_add_small_t_mma_launch(x, w, residual_out, scratch, stream);
+        q5_linear_add_small_t_mma_launch(x, w, residual_out, scratch, lora, stream);
         return;
     }
     case Q5LinearAddScheduleId::MmaResidualR64C128:
-        q5_linear_add_mma_r64_c128_launch(x, w, residual_out, stream);
+        q5_linear_add_mma_r64_c128_launch(x, w, residual_out, lora, stream);
         return;
     }
     throw std::logic_error("q5 linear_add: unknown schedule");
 }
 
 void q5_linear_add_dispatch(const Tensor& x, const Weight& w, Tensor& residual_out,
-                            WorkspaceArena& ws, LinearPolicy policy, cudaStream_t stream) {
+                            WorkspaceArena& ws, LinearPolicy policy, const LoraExpand* lora,
+                            cudaStream_t stream) {
     const Q5LinearAddProblem problem{residual_out.ne[0], x.ne[0], w.padded_shape[1], x.ne[1]};
     const Q5LinearAddPlan plan = q5_linear_add_resolve_plan(problem, policy);
-    q5_linear_add_execute_plan(plan, x, w, residual_out, ws, policy, stream);
+    q5_linear_add_execute_plan(plan, x, w, residual_out, ws, policy, lora, stream);
 }
 
 } // namespace ninfer::ops::detail

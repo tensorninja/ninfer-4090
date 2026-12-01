@@ -378,9 +378,11 @@ How the pool behaves:
   down-projection sites, 119.5 MiB when the pool also trains the GDN input projections, and
   207.5 MiB when it also trains the MLP gate and up projections. A
   pointer head adds 5 MiB when the pool holds a decision adapter, and a 4,096-wide embedding head
-  adds 40 MiB when it holds an embedding adapter. In measurements with seven-site adapters, which
-  have no GDN input sites, a selected adapter cost about 7 to 8% of prefill and 4 to 7.5% of
-  decode, and a resident adapter cost base requests nothing measurable.
+  adds 40 MiB when it holds an embedding adapter. Each correction runs inside its projection
+  kernel. Kernel timings project a selected seven-site adapter at about 2% of prefill and an
+  adapter on all eleven sites at about 6%. The last end-to-end measurement predates that change.
+  In it, a seven-site adapter cost 7 to 8% of prefill and 4 to 7.5% of decode. A resident adapter
+  cost base requests nothing measurable.
 - **Cached state stays per adapter.** KV and recurrent state computed under one adapter is never
   reused under another. Lanes, cache aliases, and saved slot images all record the adapter's
   identity.

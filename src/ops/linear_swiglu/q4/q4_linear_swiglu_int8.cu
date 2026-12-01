@@ -19,7 +19,7 @@ using Int8FoldedCfg =
 
 void q4_linear_swiglu_int8_folded_launch(const Tensor& x, const Weight& weight, Tensor& out,
                                          const Q4LinearSwiGluInt8Workspace& scratch,
-                                         const SwiGluLora* lora, cudaStream_t stream) {
+                                         const LoraExpand* lora, cudaStream_t stream) {
     const std::int32_t k        = x.ne[0];
     const std::int32_t padded_k = int8_act_padded_k(k);
 

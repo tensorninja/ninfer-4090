@@ -3,7 +3,7 @@
 #include "core/tensor.h"
 #include "ops/common/act_quant_g64.h"
 #include "ops/common/small_t_rowsplit_mma.h"
-#include "ops/common/swiglu_lora.h"
+#include "ops/common/lora_expand.h"
 
 #include <cuda_runtime.h>
 
@@ -35,12 +35,12 @@ constexpr std::int32_t q4_linear_swiglu_int8_token_tile(std::int32_t cols) noexc
 // the route adds it to the FP32 gate and up before silu(gate) * up.
 void q4_linear_swiglu_int8_folded_launch(const Tensor& x, const Weight& w, Tensor& out,
                                          const Q4LinearSwiGluInt8Workspace& scratch,
-                                         const SwiGluLora* lora, cudaStream_t stream);
+                                         const LoraExpand* lora, cudaStream_t stream);
 
 void q4_linear_swiglu_gemv_pair_launch(const Tensor& x, const Weight& w, Tensor& out,
-                                       const SwiGluLora* lora, cudaStream_t stream);
+                                       const LoraExpand* lora, cudaStream_t stream);
 void q4_linear_swiglu_mma_split_half_pair_r32_c128_launch(const Tensor& x, const Weight& w,
-                                                          Tensor& out, const SwiGluLora* lora,
+                                                          Tensor& out, const LoraExpand* lora,
                                                           cudaStream_t stream);
 // Split-K of the small-T tensor-core route over the 544 32+32-row tiles.
 constexpr SmallTMmaSplitK q4_linear_swiglu_small_t_split_k(std::int32_t k) noexcept {
@@ -48,7 +48,7 @@ constexpr SmallTMmaSplitK q4_linear_swiglu_small_t_split_k(std::int32_t k) noexc
 }
 
 void q4_linear_swiglu_small_t_mma_launch(const Tensor& x, const Weight& w, Tensor& out,
-                                         const SmallTMmaWorkspace& scratch, const SwiGluLora* lora,
+                                         const SmallTMmaWorkspace& scratch, const LoraExpand* lora,
                                          cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

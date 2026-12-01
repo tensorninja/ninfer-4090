@@ -5,8 +5,9 @@
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/w8/w8_linear_swiglu_plan.h"
-#include "ops/launcher/lora_delta.h"
+#include "ops/common/lora_expand.h"
 
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 
@@ -129,60 +130,9 @@ SwiGluWeight validate_call(const Tensor& x, const Weight& gate_up_weight, const 
     return w8_weight ? SwiGluWeight::W8 : SwiGluWeight::Q4;
 }
 
-constexpr std::int32_t kLoraSites = 2;
-
-bool registered_lora_rank(std::int32_t rank) {
-    return rank == 8 || rank == 16 || rank == 32 || rank == 64;
-}
-
-// FP32 [T][2][rank] shrink of the gate and up sites, live across the route.
-std::size_t shrink_bytes(std::int32_t rank, std::int32_t tokens) {
-    return sizeof(float) * static_cast<std::size_t>(kLoraSites) * static_cast<std::size_t>(rank) *
-           static_cast<std::size_t>(tokens);
-}
-
-// Returns whether either site is active; throws on a malformed group or selector.
-bool validate_lora(const LinearSwiGluLora& lora, std::int32_t input_rows, std::int32_t output_rows,
-                   std::int32_t tokens) {
-    const LoraGroup& group = lora.group;
-    if (group.site_count != kLoraSites) {
-        throw std::invalid_argument(
-            "linear_swiglu: the LoRA group must carry the gate and up sites");
-    }
-    if (!registered_lora_rank(group.rank) || !registered_lora_rank(group.stored_rank) ||
-        group.rank > group.stored_rank) {
-        throw std::invalid_argument(
-            "linear_swiglu: LoRA ranks must be 8, 16, 32 or 64 with rank <= stored_rank");
-    }
-    if (group.adapter_count <= 0) {
-        throw std::invalid_argument("linear_swiglu: LoRA adapter_count must be positive");
-    }
-    const Tensor& index = lora.adapter_index;
-    if (index.dtype != DType::I32 || !index.is_contiguous() || index.data == nullptr ||
-        index.ne[1] != 1 || index.ne[2] != 1 || index.ne[3] != 1 || index.ne[0] < 1 ||
-        index.ne[0] > tokens || tokens % index.ne[0] != 0) {
-        throw std::invalid_argument(
-            "linear_swiglu: adapter_index must be contiguous rank-one I32 whose extent is 1 or an "
-            "exact divisor of T");
-    }
-    bool active = false;
-    for (std::int32_t site_index = 0; site_index < kLoraSites; ++site_index) {
-        const LoraSite& site = group.sites[site_index];
-        if (site.a == nullptr || site.b == nullptr) { continue; }
-        active = true;
-        if (site.n != output_rows || site.k != input_rows) {
-            throw std::invalid_argument("linear_swiglu: LoRA site geometry is unregistered");
-        }
-        if (!aligned_to(site.a, 16) || !aligned_to(site.b, 16) || site.a_adapter_stride % 16 != 0 ||
-            site.b_adapter_stride % 16 != 0 ||
-            (group.adapter_count > 1 &&
-             (site.a_adapter_stride == 0 || site.b_adapter_stride == 0))) {
-            throw std::invalid_argument(
-                "linear_swiglu: LoRA planes and adapter strides must be 16-byte aligned");
-        }
-    }
-    return active;
-}
+// The LoRA form's sites: gate (sites[0]) and up (sites[1]) over the intermediate rows, each with
+// its own A.
+constexpr std::array<detail::LoraExpandSiteSpec, 2> kLoraSites{{{17408, 0}, {17408, 1}}};
 
 } // namespace
 
@@ -194,13 +144,13 @@ std::size_t linear_swiglu_lora_workspace_capacity_bytes(QType qtype, std::int32_
     if (qtype != QType::Q4G64_F16S) {
         throw std::invalid_argument("linear_swiglu LoRA workspace: only Q4 has a LoRA form");
     }
-    if (!registered_lora_rank(lora_rank)) {
+    if (!detail::lora_expand_registered_rank(lora_rank)) {
         throw std::invalid_argument("linear_swiglu LoRA workspace: rank must be 8, 16, 32 or 64");
     }
     const std::size_t route = linear_swiglu_workspace_capacity_bytes(
         qtype, gate_up_rows, input_rows, policy, min_tokens, max_tokens);
     WorkspaceLayoutBuilder layout;
-    (void)layout.alloc_bytes(shrink_bytes(lora_rank, max_tokens));
+    (void)layout.alloc_bytes(detail::lora_expand_shrink_bytes(lora_rank, 2, max_tokens));
     if (route != 0) { (void)layout.alloc_bytes(route); }
     return layout.peak_bytes(1);
 }
@@ -230,32 +180,14 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, const LinearSw
     if (validate_call(x, gate_up_weight, out, policy) != SwiGluWeight::Q4) {
         throw std::invalid_argument("linear_swiglu: only the Q4 profile has a LoRA form");
     }
-    const std::int32_t tokens = x.ne[1];
-    if (!validate_lora(lora, x.ne[0], out.ne[0], tokens)) {
+    if (!detail::validate_lora_expand(lora.group, lora.adapter_index, kLoraSites, x.ne[0], x.ne[1],
+                                      "linear_swiglu")) {
         detail::q4_linear_swiglu_dispatch(x, gate_up_weight, out, policy, nullptr, ws, stream);
         return;
     }
-
-    const LoraGroup& group  = lora.group;
-    auto scope              = ws.scope();
-    const DeviceSpan shrink = ws.alloc_bytes(shrink_bytes(group.rank, tokens));
-    detail::lora_shrink_launch({&x, 1}, group, lora.adapter_index, static_cast<float*>(shrink.data),
-                               stream);
-
-    const auto plane = [](const LoraSite& site) {
-        return site.a != nullptr && site.b != nullptr ? static_cast<const __nv_bfloat16*>(site.b)
-                                                      : nullptr;
-    };
-    detail::SwiGluLora params;
-    params.gate_b        = plane(group.sites[0]);
-    params.up_b          = plane(group.sites[1]);
-    params.gate_b_stride = static_cast<std::int64_t>(group.sites[0].b_adapter_stride / 2);
-    params.up_b_stride   = static_cast<std::int64_t>(group.sites[1].b_adapter_stride / 2);
-    params.shrink        = static_cast<const float*>(shrink.data);
-    params.adapters      = static_cast<const std::int32_t*>(lora.adapter_index.data);
-    params.adapter_span  = lora.adapter_index.ne[0] == 1 ? 0 : tokens / lora.adapter_index.ne[0];
-    params.rank          = group.rank;
-    params.b_pitch       = group.stored_rank;
+    auto scope = ws.scope();
+    const detail::LoraExpand params =
+        detail::prepare_lora_expand(x, lora.group, lora.adapter_index, kLoraSites, ws, stream);
     detail::q4_linear_swiglu_dispatch(x, gate_up_weight, out, policy, &params, ws, stream);
 }
 

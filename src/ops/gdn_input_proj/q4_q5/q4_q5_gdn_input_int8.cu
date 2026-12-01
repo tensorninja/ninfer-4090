@@ -14,7 +14,8 @@ namespace {
 constexpr std::int32_t kValueRows = 6144;
 
 Int8ProjJob make_job(const Weight& weight, std::int32_t weight_row_begin, std::int32_t row_count,
-                     Tensor& out, std::int32_t out_row_begin) {
+                     Tensor& out, std::int32_t out_row_begin, std::int32_t lora_site,
+                     std::int32_t lora_row) {
     const std::int64_t groups = weight.padded_shape[1] / weight.group;
     const bool q5             = weight.qtype == QType::Q5G64_F16S;
     return Int8ProjJob{
@@ -29,6 +30,8 @@ Int8ProjJob make_job(const Weight& weight, std::int32_t weight_row_begin, std::i
         row_count,
         out.ne[0],
         q5,
+        lora_site,
+        lora_row,
     };
 }
 
@@ -36,13 +39,15 @@ Int8ProjJob make_job(const Weight& weight, std::int32_t weight_row_begin, std::i
 
 void q4_q5_gdn_input_int8_launch(const Tensor& x, const Weight& qk_weight,
                                  const Weight& value_z_weight, Tensor& qkv, Tensor& z,
-                                 const Int8ProjWorkspace& scratch, cudaStream_t stream) {
+                                 const Int8ProjWorkspace& scratch, const LoraExpand* lora,
+                                 cudaStream_t stream) {
     const Int8ProjJob jobs[3] = {
-        make_job(qk_weight, 0, qk_weight.n, qkv, 0),
-        make_job(value_z_weight, 0, kValueRows, qkv, qk_weight.n),
-        make_job(value_z_weight, kValueRows, kValueRows, z, 0),
+        make_job(qk_weight, 0, qk_weight.n, qkv, 0, kGdnInputLoraChannels, 0),
+        make_job(value_z_weight, 0, kValueRows, qkv, qk_weight.n, kGdnInputLoraChannels,
+                 qk_weight.n),
+        make_job(value_z_weight, kValueRows, kValueRows, z, 0, kGdnInputLoraZ, 0),
     };
-    int8_proj_launch(x, jobs, 3, scratch, stream);
+    int8_proj_launch(x, jobs, 3, scratch, lora, stream);
 }
 
 } // namespace ninfer::ops::detail

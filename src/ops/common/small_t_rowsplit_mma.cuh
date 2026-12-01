@@ -31,7 +31,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/small_t_rowsplit_mma.h"
-#include "ops/common/swiglu_lora.cuh"
+#include "ops/common/lora_expand.cuh"
 #include "ops/linear/q4/q4_rowsplit_storage.cuh"
 #include "ops/linear/q5/q5_rowsplit_storage.cuh"
 
@@ -54,6 +54,12 @@ struct SmallTMmaJob {
     std::int32_t ld0           = 0;
     std::int32_t ld1           = 0;
     bool q5                    = false;
+    // StoreLora/ResidualLora: the LoRA site that corrects out0 (out1), negative for none, and
+    // the site row of out0's (out1's) first row.
+    std::int32_t lora_site0 = -1;
+    std::int32_t lora_site1 = -1;
+    std::int32_t lora_row0  = 0;
+    std::int32_t lora_row1  = 0;
 };
 
 struct SmallTMmaParams {
@@ -71,8 +77,8 @@ struct SmallTMmaParams {
     // counters one int per blockIdx.x, zero at launch.
     float* partials = nullptr;
     int* counters   = nullptr;
-    // Read by the SwiGluLora epilogue only.
-    SwiGluLora lora;
+    // Read by the SwiGluLora, StoreLora and ResidualLora epilogues only.
+    LoraExpand lora;
 };
 
 namespace small_t_mma {
@@ -382,9 +388,9 @@ __device__ __forceinline__ void small_t_mma_run(const SmallTMmaParams& p, const 
 #pragma unroll
                 for (int c = 0; c < 4; ++c) { d[nt][c] = 0.0f; }
             }
-            swiglu_lora_mma_rows_m<1, kNt>(p.lora, rg < 2 ? 1u : 2u, tile * 32 + (rg & 1) * 16,
-                                           job.n / 2, col_base, col_base + cols,
-                                           [&](int, int, int nt) -> float(&)[4] { return d[nt]; });
+            lora_expand_mma_rows_m<2, 1, kNt>(
+                p.lora, rg < 2 ? 1u : 2u, tile * 32 + (rg & 1) * 16, job.n / 2, col_base,
+                col_base + cols, [&](int, int, int nt) -> float(&)[4] { return d[nt]; });
 #pragma unroll
             for (int nt = 0; nt < kNt; ++nt) {
                 if (d[nt][0] != 0.0f) { sum[nt].x += d[nt][0]; }
@@ -419,27 +425,60 @@ __device__ __forceinline__ void small_t_mma_run(const SmallTMmaParams& p, const 
         }
         return;
     } else {
+        constexpr bool kStore =
+            Epi == SmallTMmaEpilogue::Store || Epi == SmallTMmaEpilogue::StoreLora;
+        constexpr bool kResidual =
+            Epi == SmallTMmaEpilogue::Residual || Epi == SmallTMmaEpilogue::ResidualLora;
         const std::int32_t row_a_global = weight_row(row_a);
         const std::int32_t row_b_global = row_a_global + 8;
         __nv_bfloat16* out;
         std::int64_t ld;
         std::int32_t base;
-        if constexpr (Epi == SmallTMmaEpilogue::Store) {
-            const bool tail = row_a_global >= job.split_row;
-            out             = tail ? job.out1 : job.out0;
-            ld              = tail ? job.ld1 : job.ld0;
-            base            = tail ? job.split_row : 0;
+        // The warp's 16 rows lie on one side of split_row, a multiple of 64.
+        [[maybe_unused]] bool tail = false;
+        if constexpr (kStore) {
+            tail = row_a_global >= job.split_row;
+            out  = tail ? job.out1 : job.out0;
+            ld   = tail ? job.ld1 : job.ld0;
+            base = tail ? job.split_row : 0;
         } else {
             out  = job.out0;
             ld   = job.ld0;
             base = 0;
         }
+        if constexpr (Epi == SmallTMmaEpilogue::StoreLora ||
+                      Epi == SmallTMmaEpilogue::ResidualLora) {
+            // An unselected or exactly uncorrected element keeps its folded bits.
+            const int site = tail ? job.lora_site1 : job.lora_site0;
+            if (site >= 0) {
+                const int site_row0 =
+                    (tail ? job.lora_row1 : job.lora_row0) + (row_a_global - gid) - base;
+                // Four column tiles at a time, each folded into its sums before the next.
+                lora_expand_chunks<kNt, 4>([&]<int C0, int N>() {
+                    float d[N][4];
+#pragma unroll
+                    for (int nt = 0; nt < N; ++nt) {
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) { d[nt][c] = 0.0f; }
+                    }
+                    lora_expand_mma_rows_site<1, N>(
+                        p.lora, site, site_row0, site_row0 + 16, col_base + 8 * C0, col_base + cols,
+                        [&](int, int nt) -> float(&)[4] { return d[nt]; });
+#pragma unroll
+                    for (int nt = 0; nt < N; ++nt) {
+                        float4& total = sum[C0 + nt];
+                        if (d[nt][0] != 0.0f) { total.x += d[nt][0]; }
+                        if (d[nt][1] != 0.0f) { total.y += d[nt][1]; }
+                        if (d[nt][2] != 0.0f) { total.z += d[nt][2]; }
+                        if (d[nt][3] != 0.0f) { total.w += d[nt][3]; }
+                    }
+                });
+            }
+        }
         const auto emit = [&](std::int32_t col, std::int32_t row, float value) {
             __nv_bfloat16* dst =
                 out + static_cast<std::int64_t>(col_base + col) * ld + (row - base);
-            if constexpr (Epi == SmallTMmaEpilogue::Residual) {
-                value += __bfloat162float(*dst);
-            }
+            if constexpr (kResidual) { value += __bfloat162float(*dst); }
             *dst = __float2bfloat16_rn(value);
         };
 #pragma unroll
