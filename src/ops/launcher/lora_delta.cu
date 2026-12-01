@@ -9,8 +9,10 @@ namespace {
 
 struct Plan {
     LoraLaunchParams params{};
-    int rows    = 0;
-    bool packed = true;
+    int rows             = 0;
+    int active           = 0; // sites with both planes
+    std::int64_t columns = 0; // sum of the active sites' K
+    bool packed          = true;
 };
 
 Plan make_plan(std::span<const Tensor> inputs, const LoraGroup& group, const Tensor& adapter_index,
@@ -38,6 +40,8 @@ Plan make_plan(std::span<const Tensor> inputs, const LoraGroup& group, const Ten
                       s.n,
                       s.k};
         plan.rows  = std::max(plan.rows, s.n);
+        ++plan.active;
+        plan.columns += s.k;
         plan.packed &= s.k % 8 == 0 && reinterpret_cast<std::uintptr_t>(x) % 16 == 0 &&
                        reinterpret_cast<std::uintptr_t>(s.a) % 16 == 0 &&
                        reinterpret_cast<std::uintptr_t>(s.b) % 8 == 0 &&
@@ -47,22 +51,36 @@ Plan make_plan(std::span<const Tensor> inputs, const LoraGroup& group, const Ten
     return plan;
 }
 
+template <int Rank, int Groups, int Warps>
+void shrink_block(const LoraLaunchParams& p, int first, int count, cudaStream_t stream) {
+    using Shape = ShrinkBlockShape<Rank, Groups, Warps>;
+    const dim3 grid((count + Shape::columns - 1) / Shape::columns, Shape::grid_ranks, p.site_count);
+    lora_shrink_block<Rank, Groups, Warps>
+        <<<grid, Shape::threads, 0, stream>>>(p, first, first + count);
+}
+
+// Every kernel evaluates the same reduction tree, so the choice below changes only the speed. The
+// narrow kernel suits little work and unaligned planes. The blocked kernel covers fewer K-lane
+// groups per warp, and so more warps, while the call has few outputs, and widens its CTA tile as
+// they grow to cut the L2 traffic that limits it.
 template <int Rank>
-void shrink(const LoraLaunchParams& p, int tokens, bool packed, int first, int count,
-            cudaStream_t stream) {
-    if (tokens >= 16) {
-        const dim3 grid(1, (count + kShrinkTokens - 1) / kShrinkTokens, p.site_count);
-        const dim3 block(kShrinkThreads, kShrinkTokens);
-        if (packed)
-            lora_shrink_tile<Rank, true><<<grid, block, 0, stream>>>(p, first, first + count);
-        else
-            lora_shrink_tile<Rank, false><<<grid, block, 0, stream>>>(p, first, first + count);
-    } else {
+void shrink(const Plan& plan, int tokens, int first, int count, cudaStream_t stream) {
+    const LoraLaunchParams& p  = plan.params;
+    const std::int64_t outputs = static_cast<std::int64_t>(tokens) * Rank * plan.active;
+    if (!plan.packed || static_cast<std::int64_t>(tokens) * Rank * plan.columns <= 1024 * 5120) {
         const dim3 down(Rank, count, p.site_count);
-        if (packed)
+        if (plan.packed)
             lora_shrink<Rank, true><<<down, kShrinkThreads, 0, stream>>>(p, first);
         else
             lora_shrink<Rank, false><<<down, kShrinkThreads, 0, stream>>>(p, first);
+    } else if (outputs <= 8192) {
+        shrink_block<Rank, 1, 8>(p, first, count, stream);
+    } else if (outputs <= 16384) {
+        shrink_block<Rank, 2, 8>(p, first, count, stream);
+    } else if (outputs <= 32768) {
+        shrink_block<Rank, 4, 8>(p, first, count, stream);
+    } else {
+        shrink_block<Rank, 8, 16>(p, first, count, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -72,7 +90,7 @@ void launch(const Plan& plan, int tokens, bool expand, cudaStream_t stream) {
     constexpr int rows_per_cta = kExpandThreads / (Rank / 4);
     const LoraLaunchParams& p  = plan.params;
     for_each_token_slice(tokens, 1, [&](int first, int count) {
-        shrink<Rank>(p, tokens, plan.packed, first, count, stream);
+        shrink<Rank>(plan, tokens, first, count, stream);
         if (!expand) return;
         const dim3 up((plan.rows - 1) / rows_per_cta + 1, count, p.site_count);
         if (plan.packed)

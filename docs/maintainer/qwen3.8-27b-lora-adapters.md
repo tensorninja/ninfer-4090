@@ -581,6 +581,33 @@ finite activations evaluating a site against zero factors is bit-identical to sk
 infinite or NaN activation turns the zero product into NaN on the union path. The test checks the
 full expression against an independent FP64 oracle on the represented inputs.
 
+A column's shrink values do not depend on the call width, because prefix reuse and continuation
+restore evaluate a token at a different column of a different call. Both shrink kernels
+(`src/ops/kernel/lora_delta.cuh`) therefore evaluate one reduction tree. Each dot product is split
+across 256 K lanes. Lane `L` accumulates columns `8L + 2048i + j` with `fmaf` from +0, `j` ascending
+within ascending `i`. The lanes of each group of 32 are added pairwise at lane offsets 16, 8, 4, 2
+and 1, and the eight group sums at offsets 4, 2 and 1. Floating-point addition is commutative, so
+any kernel that adds the same pairs at the same levels gives the same bits.
+
+- `lora_shrink` gives each column and rank row its own CTA of 256 threads. The launcher picks it
+  when `T * r * sum(K)` is at most `1024 * 5120`, which includes single-sequence decode and verify,
+  and for planes that are not 16-byte aligned.
+- `lora_shrink_block` gives each warp a tile of 4 columns by 8 rank rows. A lane holds the tile's 32
+  accumulators for one K lane, so each A slice it loads serves four columns and each activation
+  slice serves eight rank rows. A transposed shuffle fold adds the 32 lanes in the tree's order with
+  31 shuffles per tile. Columns of one tile that select different adapters take one pass per
+  adapter. Up to 8,192 outputs (`T * r * active sites`) each warp takes one of the eight K-lane
+  groups. Up to 16,384 and 32,768 outputs each warp takes two and four groups, and above that all
+  eight in a CTA of 16 warps, so the CTA's warps share more A and activation rows through L1. Every
+  configuration fits in at most 128 registers per thread with no spill.
+
+`tests/ops/test_lora_delta_add.cpp` replays grouped calls that select every blocked configuration,
+with selectors that mix adapters and skips inside a tile, as singleton calls through `lora_shrink`,
+and compares every output bit. It also calls `lora_shrink_launch`, the FP32 shrink
+`ops::linear_swiglu` uses, at each blocked configuration with partial four-column tiles and a
+leading rank below the stored rank. It compares every FP32 word with one-column calls and checks
+that skipped columns and inactive sites keep a sentinel.
+
 ### 5.1 LoRA form of `ops::linear_swiglu`
 
 The [Op contract](../../include/ninfer/ops/linear_swiglu.h) adds an overload taking
@@ -1035,15 +1062,42 @@ single-launch CUDA-event timings on a shared RTX 4090 `sm_89`, built with nvcc 1
 
 | T | Profile | Base | r=16 | r=32 | All selectors negative, r=32 |
 |---:|---|---:|---:|---:|---:|
-| 1 | A16 | 105.5 µs | 110.7 µs (+4.9 %) | 112.6 µs (+6.8 %) | 108.5 µs |
-| 64 | A16 | 214.0 µs | 242.7 µs (+13.4 %) | 261.1 µs (+22.0 %) | 223.2 µs |
-| 1024 | A16 | 2873 µs | 3084 µs (+7.3 %) | 3175 µs (+10.5 %) | 2960 µs |
-| 1024 | A8 | 842.8 µs | 1029 µs (+22.1 %) | 1116 µs (+32.5 %) | 926.7 µs |
+| 1 | A16 | 104.4 µs | 110.6 µs (+5.9 %) | 112.6 µs (+7.9 %) | 107.5 µs |
+| 64 | A16 | 213.0 µs | 232.4 µs (+9.1 %) | 236.5 µs (+11.0 %) | 219.1 µs |
+| 1024 | A16 | 2613 µs | 2777 µs (+6.3 %) | 2859 µs (+9.4 %) | 2685 µs |
+| 1024 | A8 | 843.8 µs | 991.2 µs (+17.5 %) | 1048 µs (+24.2 %) | 924.7 µs |
 
-The r=32 shrink alone, both sites together (64 FP32 values per token), takes 5.1, 28.7, 102.5
-and 107.5 µs in those rows. At T=1024 the r=32 correction costs about 200 µs beyond the shrink
-under A16 and about 166 µs under A8, so its larger relative cost under A8 comes from the faster
-base GEMM.
+The r=32 shrink alone, both sites together (64 FP32 values per token), takes 5.0, 8.4, 33.8 and
+34.8 µs in those rows. Before the blocked shrink it took 5.1, 28.7, 103 and 107 µs, and the r=16
+correction cost +12.3 % at T=64, +7.9 % at T=1024 under A16 and +21.9 % under A8. At T=1024 the
+r=32 correction now costs about 212 µs beyond the shrink under A16 and about 170 µs under A8, so
+its larger relative cost under A8 comes from the faster base GEMM.
+
+The shrink is the same kernel at every `lora_delta_add` site. The next table times
+`lora_shrink_launch` alone, before and after the blocked kernel, on the same GPU and toolchain.
+These are shrink-only times, not the cost of a corrected Op or of inference end to end. The
+GPU was shared with a training job at full utilization, so event timings run up to about twice
+their uncontended value. Each figure is the minimum of 300 interleaved single launches and
+includes about 3 µs of launch and event overhead. Sites in one call share one BF16 input.
+
+| K | r | Sites | T=1 | T=64 | T=1024 | T=4096 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 5120 | 16 | 1 | 4.1 → 4.1 µs | 10.2 → 7.2 µs | 26.6 → 13.3 µs | 93.2 → 32.8 µs |
+| 5120 | 16 | 2 | 5.1 → 4.1 µs | 12.3 → 7.2 µs | 49.2 → 22.5 µs | 180 → 60.4 µs |
+| 5120 | 32 | 1 | 4.1 → 4.1 µs | 17.4 → 8.2 µs | 48.1 → 22.5 µs | 176 → 60.4 µs |
+| 5120 | 32 | 2 | 4.1 → 4.1 µs | 17.4 → 8.2 µs | 90.1 → 32.8 µs | 348 → 116 µs |
+| 17408 | 16 | 1 | 5.1 → 5.1 µs | 22.5 → 11.3 µs | 67.6 → 33.8 µs | 266 → 132 µs |
+
+Reading the activation alone, with the same overhead, takes 5.1 µs at T=1024 and K=5120, 11.3 µs at
+K=17408, and 126 µs at T=4096 and K=17408, where the 143 MB activation no longer fits in L2. Only
+that last shrink reaches the floor. At T=1024 the single-site rank-16 shrinks take 2.6 to 3 times
+the activation read and the two-site rank-32 shrink 6.4 times, for a reason the reduction tree
+sets. Every output keeps 32 K-lane partial sums live until the lane fold, so one SM holds at most
+about 1,024 outputs at a time. With 65,536 outputs at T=1024 spread over 128 SMs, each CTA tile of
+512 outputs reads its A rows and its activation columns from L2, about 60 MB in all, and the FP32
+FMAs alone take about 8 µs. Reaching
+the activation floor would need a tensor-core shrink, whose different reduction order would still
+have to be fixed per column, or a K split across CTAs with an eightfold FP32 workspace.
 
 The INT8 route's LoRA instantiation uses 254 registers and 32 bytes of stack per thread, where the
 uncorrected kernel uses none. Several schedules failed to remove the spill, and so did adding the
@@ -1052,8 +1106,8 @@ fragment left 40 bytes of stack in the partial-tile and 16 in the full-tile inst
 expanding straight into the accumulators left 168. Removing the spill needs a restructured INT8
 SwiGLU kernel.
 
-Scaled by 64 layers, these figures project about 0.3 ms per decode step at T=1 and about 12 ms per
-1024-token A8 prefill chunk at r=16, roughly 4 % of that chunk. These are projections from the Op
+Scaled by 64 layers, these figures project 0.3 to 0.4 ms per decode step at T=1 and about 9.4 ms per
+1024-token A8 prefill chunk at r=16, roughly 3 % of that chunk. These are projections from the Op
 measurement, not end-to-end measurements.
 
 A pool entry costs host memory only: its name, path, fingerprint, rank and site inventory. A swap

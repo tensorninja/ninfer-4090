@@ -67,66 +67,140 @@ __global__ void lora_shrink(const __grid_constant__ LoraLaunchParams p, int firs
     }
 }
 
-inline constexpr int kShrinkTokens = 2;
+// lora_shrink_block evaluates lora_shrink's reduction tree bit for bit. Thread l of lora_shrink's
+// warp g is K lane L = 32 g + l. It accumulates the products of columns 8 L + 2048 i + j, j = 0..7
+// within i and i ascending, with fmaf from +0. Each warp then adds its 32 lanes pairwise at lane
+// offsets 16, 8, 4, 2, 1, and the eight warp sums are added at warp offsets 4, 2, 1. Floating-point
+// addition is commutative, so any evaluation that adds the same pairs at the same levels gives the
+// same bits, whatever the tiling.
+inline constexpr int kShrinkGroups = kShrinkThreads / 32; // K-lane groups of 32
+inline constexpr int kShrinkTokens = 4;                   // columns per warp tile
+inline constexpr int kShrinkRanks  = 8;                   // rank rows per warp tile
+inline constexpr int kShrinkTile   = kShrinkTokens * kShrinkRanks;
+static_assert(kShrinkTile == 32);
 
-// Each token keeps the narrow kernel's 256 K lanes. Each lane loads its eight
-// activations once per K step and reuses them across the bank rank.
-template <int Rank, bool Packed>
-__global__ __launch_bounds__(kShrinkTokens* kShrinkThreads) void lora_shrink_tile(
+// Folds one partial sum per tile output, held by every lane, across the warp's 32 lanes in
+// warp_reduce_sum's order. Each level sends the partner the half of the outputs it keeps, so the
+// warp folds its 32 outputs with 31 shuffles. Lane l ends holding output l in v[0].
+template <int Offset = 16>
+__device__ __forceinline__ void shrink_fold_lanes(float (&v)[kShrinkTile], int lane) {
+    const bool upper = (lane & Offset) != 0;
+#pragma unroll
+    for (int k = 0; k < Offset; ++k) {
+        const float send = upper ? v[k] : v[k + Offset];
+        const float keep = upper ? v[k + Offset] : v[k];
+        v[k]             = keep + __shfl_xor_sync(kFullWarpMask, send, Offset);
+    }
+    if constexpr (Offset > 1) shrink_fold_lanes<Offset / 2>(v, lane);
+}
+
+// A CTA of Warps warps covers `tiles` warp tiles, token_tiles by rank_tiles. Each tile is
+// evaluated by kShrinkGroups / Groups warps that each take Groups of the eight K-lane groups.
+// gridDim.x walks the columns and gridDim.y the bank's remaining rank tiles.
+template <int Rank, int Groups, int Warps>
+struct ShrinkBlockShape {
+    static_assert(kShrinkGroups % Groups == 0);
+    static constexpr int tiles       = Warps * Groups / kShrinkGroups;
+    static constexpr int rank_tiles  = tiles < Rank / kShrinkRanks ? tiles : Rank / kShrinkRanks;
+    static constexpr int token_tiles = tiles / rank_tiles;
+    static constexpr int grid_ranks  = Rank / kShrinkRanks / rank_tiles;
+    static constexpr int columns     = token_tiles * kShrinkTokens;
+    static constexpr int threads     = Warps * 32;
+    static_assert(tiles > 0 && tiles % rank_tiles == 0 && (Rank / kShrinkRanks) % rank_tiles == 0);
+};
+
+// The blocked shrink for 16-byte-aligned planes whose K is a multiple of eight. A lane of a warp is
+// one K lane of the warp's tile and holds its 4 x 8 accumulators, so every A slice it loads serves
+// four columns and every activation slice eight rank rows. Warps whose tiles share columns or rank
+// rows read the same rows, so most of their loads hit L1. A tile whose columns select several
+// adapters takes one pass per adapter and keeps each column's sums from its own pass.
+template <int Rank, int Groups, int Warps>
+__global__ __launch_bounds__(ShrinkBlockShape<Rank, Groups, Warps>::threads) void lora_shrink_block(
     const __grid_constant__ LoraLaunchParams p, int first, int end) {
-    constexpr int warps = kShrinkThreads / 32;
-    const int site = blockIdx.z, t = threadIdx.y;
-    const int token = first + blockIdx.y * kShrinkTokens + t;
-    const auto& s   = p.sites[site];
+    using Shape          = ShrinkBlockShape<Rank, Groups, Warps>;
+    constexpr int stride = kShrinkGroups / Groups; // warps per tile
+    const int site       = blockIdx.z;
+    const auto& s        = p.sites[site];
     if (!s.a || !s.b) return;
-    const int slot = token < end ? adapter_of(p, token) : -1;
-    __shared__ float partial[kShrinkTokens][Rank][warps];
-    if (slot >= 0) {
-        const auto* a = s.a + slot * s.a_stride;
-        const auto* x = s.x + static_cast<std::int64_t>(token) * s.k;
-        float sums[Rank]{};
-        for (std::int64_t col = 8 * threadIdx.x; col < s.k; col += 8 * kShrinkThreads) {
-            if constexpr (Packed) {
-                const auto xv = load_vec<Bf16x8Pack>(x + col);
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int tile = warp / stride, part = warp % stride;
+    const int rank_tile = blockIdx.y * Shape::rank_tiles + tile % Shape::rank_tiles;
+    const int token0 =
+        first + (blockIdx.x * Shape::token_tiles + tile / Shape::rank_tiles) * kShrinkTokens;
+    __shared__ float sums[Shape::tiles][kShrinkGroups][kShrinkTile];
+
+    int adapter[kShrinkTokens];
+    const __nv_bfloat16* x[kShrinkTokens];
+    unsigned pending = 0;
 #pragma unroll
-                for (int r = 0; r < Rank; ++r) {
-                    const auto av =
-                        load_vec<Bf16x8Pack>(a + static_cast<std::int64_t>(r) * s.k + col);
+    for (int t = 0; t < kShrinkTokens; ++t) {
+        const int token = token0 + t;
+        adapter[t]      = token < end ? adapter_of(p, token) : -1;
+        pending |= adapter[t] >= 0 ? 1u << t : 0u;
+        x[t] = s.x + static_cast<std::int64_t>(token < end ? token : first) * s.k;
+    }
+    while (pending != 0) {
+        int selected = -1;
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float2 w = __bfloat1622float2(av.pair[j]);
-                        const float2 v = __bfloat1622float2(xv.pair[j]);
-                        sums[r]        = fmaf(w.x, v.x, sums[r]);
-                        sums[r]        = fmaf(w.y, v.y, sums[r]);
-                    }
+        for (int t = kShrinkTokens - 1; t >= 0; --t) {
+            if ((pending >> t) & 1u) selected = adapter[t];
+        }
+        unsigned mine = 0;
+#pragma unroll
+        for (int t = 0; t < kShrinkTokens; ++t) {
+            mine |= ((pending >> t) & 1u) && adapter[t] == selected ? 1u << t : 0u;
+        }
+        pending &= ~mine;
+        const auto* a =
+            s.a + selected * s.a_stride + static_cast<std::int64_t>(rank_tile * kShrinkRanks) * s.k;
+#pragma unroll
+        for (int n = 0; n < Groups; ++n) {
+            const int group = part + n * stride;
+            float acc[kShrinkTile]{};
+            for (std::int64_t col = 8 * (32 * group + lane); col < s.k; col += 8 * kShrinkThreads) {
+                Bf16x8Pack xv[kShrinkTokens], av[kShrinkRanks];
+#pragma unroll
+                for (int t = 0; t < kShrinkTokens; ++t) xv[t] = load_vec<Bf16x8Pack>(x[t] + col);
+#pragma unroll
+                for (int r = 0; r < kShrinkRanks; ++r) {
+                    av[r] = load_vec<Bf16x8Pack>(a + static_cast<std::int64_t>(r) * s.k + col);
                 }
-            } else {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    if (col + j >= s.k) break;
-                    const float v = float(x[col + j]);
+                for (int j = 0; j < 4; ++j) {
+                    float2 v[kShrinkTokens];
 #pragma unroll
-                    for (int r = 0; r < Rank; ++r) {
-                        sums[r] = fmaf(float(a[static_cast<std::int64_t>(r) * s.k + col + j]), v,
-                                       sums[r]);
+                    for (int t = 0; t < kShrinkTokens; ++t)
+                        v[t] = __bfloat1622float2(xv[t].pair[j]);
+#pragma unroll
+                    for (int r = 0; r < kShrinkRanks; ++r) {
+                        const float2 w = __bfloat1622float2(av[r].pair[j]);
+#pragma unroll
+                        for (int t = 0; t < kShrinkTokens; ++t) {
+                            float& sum = acc[t * kShrinkRanks + r];
+                            sum        = fmaf(w.x, v[t].x, sum);
+                            sum        = fmaf(w.y, v[t].y, sum);
+                        }
                     }
                 }
             }
-        }
-#pragma unroll
-        for (int r = 0; r < Rank; ++r) {
-            const float sum = warp_reduce_sum(sums[r]);
-            if (threadIdx.x % 32 == 0) partial[t][r][threadIdx.x / 32] = sum;
+            shrink_fold_lanes(acc, lane);
+            if ((mine >> (lane / kShrinkRanks)) & 1u) sums[tile][group][lane] = acc[0];
         }
     }
     __syncthreads();
-    if (slot < 0) return;
-    for (int i = threadIdx.x; i < Rank * warps; i += kShrinkThreads) {
-        const int r     = i / warps;
-        const float sum = warp_reduce_sum<warps>(partial[t][r][i % warps]);
-        if (i % warps == 0) {
-            p.temp[(static_cast<std::int64_t>(token) * p.site_count + site) * Rank + r] = sum;
-        }
+    for (int i = threadIdx.x; i < Shape::tiles * kShrinkTile; i += Shape::threads) {
+        const int o = i % kShrinkTile, tl = i / kShrinkTile;
+        const int token =
+            first + (blockIdx.x * Shape::token_tiles + tl / Shape::rank_tiles) * kShrinkTokens +
+            o / kShrinkRanks;
+        if (token >= end || adapter_of(p, token) < 0) continue;
+        const auto& g = sums[tl];
+        // The warp-offset level: ((g0 + g4) + (g2 + g6)) + ((g1 + g5) + (g3 + g7)).
+        const float sum = ((g[0][o] + g[4][o]) + (g[2][o] + g[6][o])) +
+                          ((g[1][o] + g[5][o]) + (g[3][o] + g[7][o]));
+        const int rank = (blockIdx.y * Shape::rank_tiles + tl % Shape::rank_tiles) * kShrinkRanks +
+                         o % kShrinkRanks;
+        p.temp[(static_cast<std::int64_t>(token) * p.site_count + site) * Rank + rank] = sum;
     }
 }
 

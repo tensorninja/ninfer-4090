@@ -12,10 +12,12 @@
 //   * routing, including a negative index that must leave a column untouched.
 
 #include "ninfer/ops/lora.h"
+#include "ops/launcher/lora_delta.h"
 #include "ops/op_tester.h"
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -600,6 +602,105 @@ int run_leading_rank_case(std::int32_t tokens) {
     return failures;
 }
 
+// lora_shrink_launch, the FP32 shrink linear_swiglu calls, at every blocked dispatch shape. Four
+// active sites of distinct K with their own inputs and one inactive site; three adapters stored at
+// `stored` rank, mixed within the four-column tiles with skips; T leaves 0 to 3 columns in the last
+// tile. Each selected column must equal, word for word, a one-column call of the narrow kernel
+// over the same column. Every entry of a skipped column or of the inactive site keeps its sentinel.
+int run_shrink_route_case(std::int32_t rank, std::int32_t stored, std::int32_t tokens) {
+    constexpr std::int32_t kAdapters = 3, kRows = 8;
+    constexpr std::array<std::int32_t, 5> kColumns{5120, 2056, 0, 1024, 4104};
+    constexpr std::int32_t kSites = static_cast<std::int32_t>(kColumns.size());
+    constexpr int kSentinel       = 0x7b; // every temp word starts as 0x7b7b7b7b
+
+    std::vector<std::int32_t> adapters(static_cast<std::size_t>(tokens));
+    for (std::int32_t t = 0; t < tokens; ++t) { adapters[t] = t % 5 == 3 ? -1 : (t / 3) % 3; }
+    GuardedDeviceBuffer device_index(adapters.size() * sizeof(std::int32_t));
+    device_index.copy_from_host(adapters.data(), device_index.bytes());
+    Tensor index_tensor(device_index.data(), DType::I32, {tokens});
+
+    std::size_t x_count = 0;
+    for (const std::int32_t k : kColumns) { x_count += static_cast<std::size_t>(k) * tokens; }
+    std::vector<float> host_x(x_count);
+    fill_uniform(host_x, 4001, -4.0f, 4.0f);
+    round_to_bf16(host_x);
+    GuardedDeviceBuffer device_x(x_count * sizeof(std::uint16_t));
+    device_x.copy_from_host(encode_bf16(host_x).data(), device_x.bytes());
+
+    ops::LoraGroup group;
+    group.rank          = rank;
+    group.stored_rank   = stored;
+    group.adapter_count = kAdapters;
+    group.site_count    = kSites;
+    std::vector<std::unique_ptr<SiteBuffers>> buffers;
+    std::vector<Tensor> inputs;
+    std::size_t offset = 0;
+    for (std::int32_t i = 0; i < kSites; ++i) {
+        const std::int32_t k = kColumns[i];
+        auto* x              = static_cast<std::uint16_t*>(device_x.data()) + offset;
+        inputs.emplace_back(x, DType::BF16, std::initializer_list<int>{k == 0 ? 8 : k, tokens});
+        if (k == 0) continue;
+        offset += static_cast<std::size_t>(k) * tokens;
+        const std::size_t a_count = static_cast<std::size_t>(kAdapters) * stored * k;
+        const std::size_t b_count = static_cast<std::size_t>(kAdapters) * kRows * stored;
+        auto site                 = std::make_unique<SiteBuffers>(a_count * sizeof(std::uint16_t),
+                                                                  b_count * sizeof(std::uint16_t), 16);
+        site->host_a.resize(a_count);
+        fill_uniform(site->host_a, 4100 + static_cast<std::uint32_t>(i), -0.08f, 0.08f);
+        round_to_bf16(site->host_a);
+        site->a.copy_from_host(encode_bf16(site->host_a).data(), site->a.bytes());
+        site->b.fill(0);
+        group.sites[i] = ops::LoraSite{
+            .a                = site->a.data(),
+            .b                = site->b.data(),
+            .n                = kRows,
+            .k                = k,
+            .a_adapter_stride = static_cast<std::size_t>(stored) * k * sizeof(std::uint16_t),
+            .b_adapter_stride = static_cast<std::size_t>(kRows) * stored * sizeof(std::uint16_t),
+        };
+        buffers.push_back(std::move(site));
+    }
+
+    const std::size_t per_column = static_cast<std::size_t>(kSites) * rank;
+    const std::size_t words      = per_column * tokens;
+    GuardedDeviceBuffer blocked(words * sizeof(float)), narrow(words * sizeof(float));
+    blocked.fill(kSentinel);
+    narrow.fill(kSentinel);
+    ops::detail::lora_shrink_launch(inputs, group, index_tensor,
+                                    static_cast<float*>(blocked.data()), nullptr);
+    std::vector<Tensor> column(inputs.size());
+    for (std::int32_t t = 0; t < tokens; ++t) {
+        if (adapters[t] < 0) continue;
+        for (std::size_t i = 0; i < inputs.size(); ++i) column[i] = inputs[i].slice(1, t, 1);
+        ops::detail::lora_shrink_launch(column, group, index_tensor.slice(0, t, 1),
+                                        static_cast<float*>(narrow.data()) + t * per_column,
+                                        nullptr);
+    }
+    cuda_synchronize();
+
+    const std::string label = "lora_shrink_launch r" + std::to_string(rank) + "/" +
+                              std::to_string(stored) + " T=" + std::to_string(tokens);
+    const auto observed = from_device<std::uint32_t>(blocked.data(), words);
+    int failures =
+        verify_exact(label.c_str(), observed, from_device<std::uint32_t>(narrow.data(), words));
+    std::uint32_t sentinel = 0;
+    std::memset(&sentinel, kSentinel, sizeof(sentinel));
+    for (std::int32_t t = 0; t < tokens; ++t) {
+        for (std::int32_t s = 0; s < kSites; ++s) {
+            const bool selected = adapters[t] >= 0 && kColumns[s] != 0;
+            for (std::int32_t r = 0; r < rank; ++r) {
+                if ((observed[t * per_column + s * rank + r] == sentinel) != selected) continue;
+                std::cerr << label << ": entry t=" << t << " site " << s << " rank " << r
+                          << (selected ? " was not written\n" : " was written\n");
+                return failures + 1;
+            }
+        }
+    }
+    failures += blocked.verify_guards(label.c_str());
+    failures += narrow.verify_guards(label.c_str());
+    return failures;
+}
+
 int run_rejection_cases() {
     int failures = 0;
     GuardedDeviceBuffer buffer(1024);
@@ -729,6 +830,23 @@ int main() {
     failures += run_base_column_is_untouched_case();
     failures += run_group_routing_case(16, 12, 2, {1, -1, 0}, true);
     failures += run_group_routing_case(16, 21, 2, {1, -1, 0}, true);
+    // Wide enough for every tile of the blocked shrink at several ranks, with columns that mix
+    // adapters and skips inside a tile. The singleton replays take the narrow shrink, so a column's
+    // bits must not depend on the call width or on the kernel that evaluates it.
+    for (const auto& [rank, tokens] :
+         std::initializer_list<std::pair<std::int32_t, std::int32_t>>{{16, 40},
+                                                                      {16, 128},
+                                                                      {16, 256},
+                                                                      {32, 520},
+                                                                      {32, 64},
+                                                                      {8, 128},
+                                                                      {8, 520},
+                                                                      {64, 64},
+                                                                      {64, 128}}) {
+        std::vector<std::int32_t> adapters(static_cast<std::size_t>(tokens));
+        for (std::int32_t t = 0; t < tokens; ++t) { adapters[t] = t % 5 == 3 ? -1 : (t / 3) % 2; }
+        failures += run_group_routing_case(rank, tokens, 2, adapters, true);
+    }
     failures += run_dense_case("Inkling output", {"output", 2304, 3072}, 16, 3, 1, {0}, 303);
     failures += run_dense_case("BF16-aligned tails", {"tail", 39, 257}, 16, 21, 2, {1, -1, 0}, 305);
 
@@ -740,9 +858,25 @@ int main() {
                                SiteShape{"attention/key", 1024, 5120}, 16, 8, 4,
                                std::vector<std::int32_t>{3, -1, 1, 0}, 6161);
 
-    // Leading-rank evaluation of a wider bank, through both shrink kernels.
+    // Leading-rank evaluation of a wider bank, through the narrow and blocked shrinks.
     failures += run_leading_rank_case(4);
     failures += run_leading_rank_case(32);
+    failures += run_leading_rank_case(256);
+
+    // The FP32 shrink at each blocked shape: four active sites hold sum K = 12304, so the narrow
+    // kernel stops at T * rank = 426 and outputs = 4 T rank pick <1,8>, <2,8>, <4,8> and <8,16>.
+    for (const auto& [rank, stored, tokens] :
+         std::initializer_list<std::array<std::int32_t, 3>>{{16, 16, 66},
+                                                            {8, 32, 101},
+                                                            {16, 32, 130},
+                                                            {64, 64, 50},
+                                                            {32, 64, 203},
+                                                            {64, 64, 67},
+                                                            {8, 8, 1100},
+                                                            {16, 64, 601},
+                                                            {64, 64, 130}}) {
+        failures += run_shrink_route_case(rank, stored, tokens);
+    }
 
     failures += run_rejection_cases();
 
