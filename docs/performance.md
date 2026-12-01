@@ -937,8 +937,9 @@ observable in generated tokens.
 
 ### Prompt-length characteristics
 
-The INT8 routes are registered over every prefill token count, so short prompts take them where the
-tuned small-`T` BF16 routes were faster:
+The INT8 routes are registered over every prefill token count, including `T=1`. When the
+projections first moved to INT8, short prompts took them where the tuned small-`T` BF16 routes were
+faster. This end-to-end table is from that build, with 128-token INT8 tiles only:
 
 | Prompt tokens | BF16 projections | INT8 projections |
 |---:|---:|---:|
@@ -951,6 +952,25 @@ tuned small-`T` BF16 routes were faster:
 Break-even is near 770 tokens and the worst case is about 15 ms on a 229-token prompt. A token-count
 threshold would recover it, but it would also make a token's projection output depend on the width
 of the call that produced it, which widens rather than narrows how far prefix reuse can drift.
+
+The INT8 kernel now picks narrower tiles for narrow token slices and prefetches weight rows into
+L2. Every tile computes the same value bit for bit. The `linear_add` and SwiGLU A8 catalogs, which
+had kept their BF16 routes up to 128 and 256 tokens respectively, are now one INT8 route over
+every width as well. Per Op, INT8 costs up to 11% at `T ≤ 8`, breaks even near `T=16`, and wins
+from `T=32` ([per-Op table](maintainer/linear-benchmark.md)). Each layer runs four of these Ops:
+its input projection pair, its K=6144 output projection, the gate/up SwiGLU and the K=17408 down
+projection. Summed over the 64 layers, they take:
+
+| Prefill call width | Old A8 catalogs | One INT8 route |
+|---:|---:|---:|
+| 1 token | 30.5 ms | 23.4 ms |
+| 128 tokens | 60.7 ms | 32.9 ms |
+| 1,024 tokens | 139.9 ms | 138.3 ms |
+
+These are sums of isolated cold-L2 Op timings on an RTX 4090 shared with another workload, not an
+end-to-end measurement. The `T=1` gain comes from the input projections. The three other Ops are
+together 8% slower there than the BF16 routes they replaced. Decode and speculative verify are
+unchanged.
 
 ### Concurrent agent serving: closed-loop clients bound TTFT
 
@@ -1127,11 +1147,11 @@ decode kernels unchanged.
 The A16 catalogs now give the route these intervals: Q4 gate/up + SwiGLU T = 2..4096, Q5
 residual projections T = 2..256 (K = 6144) and T = 2..320 (K = 17408), and both input
 projections T = 1..4096. The Q4 C40/C48 and materialized SwiGLU routes and the Q5 C24/C64
-residual routes are gone. The A8 catalogs share the A16 route below their unchanged INT8
-crossovers (Q4 SwiGLU T ≤ 256, Q5 T ≤ 128). Past T = 4096 the activations outgrow L2 and the
-route collapses, because every 64-row tile re-reads the whole activation matrix. At T = 8192 the
-Q4 SwiGLU took 30.7 ms against 21.6 ms for the C128 GEMM. Op benchmarks (`bench/ops`, cold L2,
-RTX 4090 at 2730 MHz, medians in µs, previous route → small-T):
+residual routes are gone. The A8 catalogs do not use this route: each is one INT8 route over
+every width ([Prompt-length characteristics](#prompt-length-characteristics)). Past T = 4096 the
+activations outgrow L2 and the route collapses, because every 64-row tile re-reads the whole
+activation matrix. At T = 8192 the Q4 SwiGLU took 30.7 ms against 21.6 ms for the C128 GEMM. Op
+benchmarks (`bench/ops`, cold L2, RTX 4090 at 2730 MHz, medians in µs, previous route → small-T):
 
 | T | Q4 gate/up + SwiGLU | Q5 + residual K=6144 | Q5 + residual K=17408 | attention input Q4/Q5 | GDN input Q4/Q5 |
 |---:|---:|---:|---:|---:|---:|

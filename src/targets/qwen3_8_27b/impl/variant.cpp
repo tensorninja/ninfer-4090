@@ -58,11 +58,11 @@ ops::LinearPolicy text_policy(const Weight& weight) {
 
 // The permitted activation-compute profile is per-Op and per phase: an Op admits AllowA8 only
 // where it has a qualified INT8 route (docs/maintainer/op-development.md section 2.1), and only
-// in Prefill. Verify carries the committed decode path, whose numerics stay bit-identical to the
-// A16 catalog, and is the phase that CUDA Graphs capture; its widths (at most 8 x 6 columns) never
-// reach an INT8-only route either. Every unit of a System One decision, state chunks and branch
-// passes alike, runs in Decision: its probabilities are held to kev's serving tolerance against the
-// BF16 evaluation path, which group-64 activation quantization alone exceeds.
+// in Prefill, where each A8 catalog is one INT8 route over every width. Verify carries the
+// committed decode path, whose numerics stay bit-identical to the A16 catalog, and is the phase
+// that CUDA Graphs capture. Every unit of a System One decision, state chunks and branch passes
+// alike, runs in Decision: its probabilities are held to kev's serving tolerance against the BF16
+// evaluation path, which group-64 activation quantization alone exceeds.
 //
 // The projection pairs feed the attention scores and the FP32 GDN recurrence, so A8 there does
 // move greedy output. That is an accepted property of the Prefill profile, not a defect: prefix
@@ -71,11 +71,9 @@ bool admits_a8(qwen3_8::TextPhase phase) {
     return phase == qwen3_8::TextPhase::Prefill;
 }
 
-// The capacity a phase's routes need. Verify sizes against the A8 catalog, which coincides with
-// the A16 one over every Verify width and so covers it.
+// A phase sizes its groupwise-int workspace from the catalog of the profile it runs.
 ops::LinearPolicy capacity_policy(qwen3_8::TextPhase phase) {
-    return phase == qwen3_8::TextPhase::Decision ? ops::LinearPolicy::A16Only
-                                                 : ops::LinearPolicy::AllowA8;
+    return admits_a8(phase) ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::A16Only;
 }
 
 ops::LinearPolicy text_swiglu_policy(const Weight& weight, qwen3_8::TextPhase phase) {

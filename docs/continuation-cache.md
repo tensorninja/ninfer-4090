@@ -133,6 +133,10 @@ Responses pass the string to the Engine as a session alias. On every candidate, 
 - exact `.ninfer` artifact bytes, `model_id`, and `weights_id`;
 - capacity, KV layout/codec, speculative backend and draft configuration, proposal head, and Vision
   profile;
+- for Qwen, the prefill numerics revision. A build bumps it when it moves the prefill arithmetic
+  that produces cached state, so images from an older build miss even when the artifact and
+  format match. Revision 2 made every A8 activation catalog one INT8 route over every width. The
+  decision-state key, stable-prefix aliases and decision-state aliases all derive from this key;
 - exact token, token-type, three-axis position, media-ledger, and boundary identity through the
   deepest planner-usable frontier: either the saved execution frontier or its rolling turn
   checkpoint;

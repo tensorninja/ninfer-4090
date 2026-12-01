@@ -2,13 +2,16 @@
 
 #include "core/arena.h"
 #include "ops/input_projection_test_common.h"
+#include "ops/lora/projection_lora_test_common.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -86,21 +89,49 @@ int run_q4_q5_case(DevicePackedWeight& query_key, DevicePackedWeight& value_z_we
     return failures;
 }
 
+// Bitwise call invariance of the A8 route over both destinations (qkv, z) and both codecs,
+// across each tile change and the 4096-token staging slice.
+int verify_call_invariance() {
+    projection_lora::OpSpec op;
+    op.name       = "GdnInputProj Q4/Q5 A8";
+    op.input_rows = 5120;
+    op.residual   = false;
+    op.outputs    = {10240, 6144};
+    op.run        = [](const Tensor& x, std::span<const Weight> parents, const ops::LoraGroup*,
+                const Tensor&, std::span<Tensor> outputs, ops::LinearPolicy policy,
+                WorkspaceArena& workspace) {
+        ops::gdn_input_proj(x, parents[0], parents[1], outputs[0], outputs[1], policy, workspace,
+                                   nullptr);
+    };
+    op.capacity = [](ops::LinearPolicy policy, std::int32_t, std::int32_t min_tokens,
+                     std::int32_t max_tokens) {
+        return ops::gdn_input_proj_workspace_capacity_bytes(5120, policy, min_tokens, max_tokens);
+    };
+    const std::array<projection_lora::ParentSpec, 2> parents{{
+        {QType::Q4G64_F16S, 4096, 409U},
+        {QType::Q5G64_F16S, 12288, 419U},
+    }};
+    return projection_lora::run_call_invariance(op, parents, ops::LinearPolicy::AllowA8,
+                                                projection_lora::kInvarianceWidth,
+                                                projection_lora::kInvarianceWindows, false, 9U);
+}
+
 int run_q4_q5() {
     constexpr std::int32_t kHidden = 5120;
     DevicePackedWeight query_key(
         quantized_weight::make_patterned_weight(QType::Q4G64_F16S, 4096, kHidden, 409U));
     DevicePackedWeight value_z_weight(
         quantized_weight::make_patterned_weight(QType::Q5G64_F16S, 12288, kHidden, 419U));
-    int failures = 0;
+    int failures = verify_call_invariance();
     // A16: the small-T tensor-core route over T <= 4096 (every n-tile width with a masked
     // column, and each column-slice count), then the grouped mixed schedule.
     for (const std::int32_t tokens : {1,  2,  3,  8,  12, 16, 17, 24,  25,  32,   33,  40,
                                       41, 48, 49, 56, 57, 64, 65, 128, 129, 4096, 4097}) {
         failures += run_q4_q5_case(query_key, value_z_weight, tokens);
     }
-    // AllowA8 is one INT8 route over every T.
-    for (const std::int32_t tokens : {1, 16, 17, 48, 64, 128, 257}) {
+    // AllowA8 is one INT8 route over every T, in private tiles that change at 33, 193 and 385
+    // columns.
+    for (const std::int32_t tokens : {1, 16, 17, 32, 33, 48, 64, 128, 192, 193, 257, 385}) {
         failures += run_q4_q5_case(query_key, value_z_weight, tokens, ops::LinearPolicy::AllowA8);
     }
     return failures;

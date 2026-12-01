@@ -57,26 +57,21 @@ constexpr std::array<RouteSpec, 3> kK17408Routes{{
     {{321, kAnyCols}, Q5LinearAddScheduleId::MmaResidualR64C128},
 }};
 
-// AllowA8 replaces everything above T = 128 with the INT8 prefill route. Measured
-// on RTX 4090 / sm_89 against MmaResidualR64C128, activation quantization
-// included: 1.50x at T=256 and 1.62x/1.49x at T=1024 for k=6144/17408. Every
-// narrower interval is shared with A16 and stays bit-identical.
+// AllowA8 is one INT8 route over every T. A token's group-64 activation scale depends only on that
+// token and the route's tiles all evaluate one value bit for bit, so this Op's output for a token
+// is call-width invariant. Leaving small T on the BF16 routes would break that: the same token
+// would see INT8 activations inside a full-prompt chunk and BF16 ones in a short suffix.
+// Measured with cold L2 on RTX 4090 / sm_89 against the routes it replaced (GEMV, small-T MMA,
+// then INT8 from T = 129), new vs old in us: k = 6144 takes 38 vs 37 at T = 1, 47 vs 69 at T = 64
+// and 83 vs 111 at T = 256; k = 17408 takes 95 vs 87, 112 vs 153 and 214 vs 351.
 //
 // Group-64 activation quantization is a semantic boundary, not a private
 // implementation choice: it costs roughly 5x the BF16 route's error against the
 // FP64 oracle on dense activations. It is therefore reachable only through
 // AllowA8, exactly as NVFP4's W4A4 routes are reachable only through AllowA4.
 // See docs/maintainer/op-development.md section 2.1.
-constexpr std::array<RouteSpec, 3> kK6144A8Routes{{
-    {{1, 1}, Q5LinearAddScheduleId::GemvResidual},
-    {{2, 128}, Q5LinearAddScheduleId::SmallTMmaResidual},
-    {{129, kAnyCols}, Q5LinearAddScheduleId::Int8ResidualT128R128},
-}};
-
-constexpr std::array<RouteSpec, 3> kK17408A8Routes{{
-    {{1, 1}, Q5LinearAddScheduleId::GemvResidual},
-    {{2, 128}, Q5LinearAddScheduleId::SmallTMmaResidual},
-    {{129, kAnyCols}, Q5LinearAddScheduleId::Int8ResidualT128R160},
+constexpr std::array<RouteSpec, 1> kA8Routes{{
+    {{1, kAnyCols}, Q5LinearAddScheduleId::Int8Residual},
 }};
 
 template <std::size_t N>
@@ -91,16 +86,14 @@ constexpr bool catalog_is_closed(const std::array<RouteSpec, N>& routes) noexcep
 }
 
 static_assert(catalog_is_closed(kK6144Routes) && catalog_is_closed(kK17408Routes) &&
-                  catalog_is_closed(kK6144A8Routes) && catalog_is_closed(kK17408A8Routes),
+                  catalog_is_closed(kA8Routes),
               "Q5 LinearAdd routes must be exact, contiguous, and closed");
 
 // Both catalogs for a given K are iterated through this, so a policy never sees
 // a partial view.
 template <class Visit>
 auto visit_routes(std::int32_t k, LinearPolicy policy, Visit&& visit) {
-    if (policy == LinearPolicy::AllowA8) {
-        return k == 6144 ? visit(kK6144A8Routes) : visit(kK17408A8Routes);
-    }
+    if (policy == LinearPolicy::AllowA8) { return visit(kA8Routes); }
     return k == 6144 ? visit(kK6144Routes) : visit(kK17408Routes);
 }
 
@@ -157,10 +150,8 @@ const char* q5_linear_add_schedule_name(Q5LinearAddScheduleId schedule) noexcept
         return "linear_add.q5.small_t.mma.r64.splitk.residual";
     case Q5LinearAddScheduleId::MmaResidualR64C128:
         return "linear_add.q5.mma.r64.c128.cta_collective_residual";
-    case Q5LinearAddScheduleId::Int8ResidualT128R128:
-        return "linear_add.q5.int8.t128.r128.residual";
-    case Q5LinearAddScheduleId::Int8ResidualT128R160:
-        return "linear_add.q5.int8.t128.r160.residual";
+    case Q5LinearAddScheduleId::Int8Residual:
+        return "linear_add.q5.int8.residual";
     }
     return "linear_add.q5.unknown";
 }
@@ -177,8 +168,7 @@ Q5LinearAddPlan q5_linear_add_resolve_plan(const Q5LinearAddProblem& problem, Li
     return visit_routes(problem.k, policy, [&](const auto& routes) -> Q5LinearAddPlan {
         for (const RouteSpec& route : routes) {
             if (!route.cols.contains(problem.cols)) { continue; }
-            if (route.schedule == Q5LinearAddScheduleId::Int8ResidualT128R128 ||
-                route.schedule == Q5LinearAddScheduleId::Int8ResidualT128R160) {
+            if (route.schedule == Q5LinearAddScheduleId::Int8Residual) {
                 return {route.schedule, int8_workspace_bytes(problem.k, problem.cols)};
             }
             if (route.schedule == Q5LinearAddScheduleId::SmallTMmaResidual) {
@@ -227,18 +217,11 @@ void q5_linear_add_execute_plan(const Q5LinearAddPlan& plan, const Tensor& x, co
     }
 
     switch (plan.schedule) {
-    case Q5LinearAddScheduleId::Int8ResidualT128R128: {
+    case Q5LinearAddScheduleId::Int8Residual: {
         auto scratch_scope                     = ws.scope();
         const Q5LinearAddInt8Workspace scratch = allocate_int8_workspace(ws, problem.k,
                                                                         problem.cols);
-        q5_linear_add_int8_t128_r128_launch(x, w, residual_out, scratch, lora, stream);
-        return;
-    }
-    case Q5LinearAddScheduleId::Int8ResidualT128R160: {
-        auto scratch_scope = ws.scope();
-        const Q5LinearAddInt8Workspace scratch =
-            allocate_int8_workspace(ws, problem.k, problem.cols);
-        q5_linear_add_int8_t128_r160_launch(x, w, residual_out, scratch, lora, stream);
+        q5_linear_add_int8_launch(x, w, residual_out, scratch, lora, stream);
         return;
     }
     case Q5LinearAddScheduleId::GemvResidual:

@@ -42,21 +42,20 @@ constexpr std::array<RouteSpec, 3> kA16Routes{{
     {{4097, kAnyCols}, Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128},
 }};
 
-// AllowA8 replaces every route above the crossover with the INT8 prefill route.
-// Measured on RTX 4090 / sm_89 against the BF16 fused route, activation
-// quantization included: 1.59x at T=256, 1.68x at T=512, 1.78x at T=1024, 1.87x
-// at T=2048. INT8 loses below the crossover (0.94x at T=128), so the decode and
-// small-T intervals are shared with A16 and stay bit-identical. See
+// AllowA8 is one INT8 route over every T, for the reason the Q5 linear_add catalog gives: a
+// token's output must not depend on the width of the call that produced it. Measured with cold L2
+// on RTX 4090 / sm_89 against the routes it replaced (GEMV, small-T MMA, then INT8 from T = 257),
+// new vs old in us: 148 vs 135 at T = 1, 158 vs 174 at T = 32, 176 vs 242 at T = 64 and 271 vs 687
+// at T = 256. Against the BF16 fused route at large T, activation quantization included, it is
+// 1.68x faster at T=512, 1.78x at T=1024 and 1.87x at T=2048. See
 // docs/maintainer/linear-benchmark.md section 10.
 //
 // Group-64 activation quantization is a semantic boundary, not a private
 // implementation choice: it costs roughly 8x the BF16 route's error against the
 // FP64 oracle on dense activations. It is therefore reachable only through
 // AllowA8, exactly as NVFP4's W4A4 routes are reachable only through AllowA4.
-constexpr std::array<RouteSpec, 3> kA8Routes{{
-    {{1, 1}, Q4LinearSwiGluScheduleId::GemvPair},
-    {{2, 256}, Q4LinearSwiGluScheduleId::SmallTMma},
-    {{257, kAnyCols}, Q4LinearSwiGluScheduleId::Int8FoldedT128R64},
+constexpr std::array<RouteSpec, 1> kA8Routes{{
+    {{1, kAnyCols}, Q4LinearSwiGluScheduleId::Int8Folded},
 }};
 
 template <std::size_t N>
@@ -133,8 +132,8 @@ const char* q4_linear_swiglu_schedule_name(Q4LinearSwiGluScheduleId schedule) no
         return "linear_swiglu.q4.small_t.mma.r32x2.swiglu";
     case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128:
         return "linear_swiglu.q4.mma.split_half_pair.r32.c128";
-    case Q4LinearSwiGluScheduleId::Int8FoldedT128R64:
-        return "linear_swiglu.q4.int8.folded.t128.r64";
+    case Q4LinearSwiGluScheduleId::Int8Folded:
+        return "linear_swiglu.q4.int8.folded";
     }
     return "linear_swiglu.q4.unknown";
 }
@@ -165,7 +164,7 @@ Q4LinearSwiGluPlan q4_linear_swiglu_resolve_plan(const Q4LinearSwiGluProblem& pr
                 plan.workspace_bytes =
                     small_t_workspace_bytes(problem.output_rows, problem.k, problem.cols);
                 return plan;
-            case Q4LinearSwiGluScheduleId::Int8FoldedT128R64:
+            case Q4LinearSwiGluScheduleId::Int8Folded:
                 plan.workspace_bytes = int8_workspace_bytes(problem.k, problem.cols);
                 return plan;
             }
@@ -222,11 +221,11 @@ void q4_linear_swiglu_execute_plan(const Q4LinearSwiGluPlan& plan, const Tensor&
     case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128:
         q4_linear_swiglu_mma_split_half_pair_r32_c128_launch(x, w, out, lora, stream);
         return;
-    case Q4LinearSwiGluScheduleId::Int8FoldedT128R64: {
+    case Q4LinearSwiGluScheduleId::Int8Folded: {
         auto scratch_scope = ws.scope();
         const Q4LinearSwiGluInt8Workspace scratch =
             allocate_int8_workspace(ws, problem.k, problem.cols);
-        q4_linear_swiglu_int8_folded_launch(x, w, out, scratch, lora, stream);
+        q4_linear_swiglu_int8_launch(x, w, out, scratch, lora, stream);
         return;
     }
     }

@@ -46,13 +46,11 @@ constexpr std::array<RouteSpec, 2> kA16Routes{{
 // 234.5/212.5 TFLOP/s on the 6144-row halves. Group-64 activation quantization
 // is a declared semantic boundary and is reachable only through AllowA8. See
 // docs/maintainer/op-development.md section 2.1.
-// A8 is a single route over every T. A token's group-64 activation scale
-// depends only on that token, and the schedule is selected by output rows
-// alone, so a token's outputs do not depend on the width of the call that
-// produced it. Prefix reuse therefore replays a cached prefix exactly. Splitting
-// the interval and leaving small T on a BF16 route would break that invariance:
-// a reused prefix computed at T=4 would disagree with the same tokens computed
-// inside a full-prompt chunk.
+// A8 is a single route over every T. A token's group-64 activation scale depends only on that
+// token, and every tile the route picks for a token slice evaluates one value bit for bit, so this
+// Op's output for a token is call-width invariant. Leaving small T on a BF16 route would break
+// that: the same token would see BF16 activations in a short call and INT8 ones inside a
+// full-prompt chunk.
 constexpr std::array<RouteSpec, 1> kA8Routes{{
     {{1, kAnyCols}, Q4Q5AttnInputScheduleId::Int8Pairs},
 }};

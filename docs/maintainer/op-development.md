@@ -187,7 +187,10 @@ Two rules constrain where such a route may be registered.
   count. A token's output must not depend on the width of the call that produced it or on the
   column it occupied, because prefix reuse re-indexes the first uncached token to column 0 and
   replays a cached prefix against a differently sized call. Register one route across the whole
-  token range of the profile, and assert the invariance in the Op test rather than assuming it.
+  token range of the profile, from `T=1`, and assert the invariance in the Op test rather than
+  assuming it. The route may still pick its tile schedule from the call width, as long as every
+  schedule computes the same value bit for bit. The Qwen INT8 routes do this
+  (`docs/maintainer/linear-benchmark.md` section 10).
 
 A profile that moves observable model output requires a stated accuracy gate and a stated
 limitation where that gate was not run. Route-level oracle agreement is not by itself evidence that

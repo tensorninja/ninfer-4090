@@ -41,14 +41,11 @@ constexpr std::int32_t q5_linear_add_int8_token_tile(std::int32_t cols) noexcept
     return cols < kQ5LinearAddInt8MaxTokenTile ? cols : kQ5LinearAddInt8MaxTokenTile;
 }
 
-// INT8 prefill residual routes: 128-token x 128-row tiles (k = 6144) and 128-token x 160-row
-// tiles (k = 17408, where 5120 / 160 row tiles fill whole waves).
-void q5_linear_add_int8_t128_r128_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
-                                         const Q5LinearAddInt8Workspace& scratch,
-                                         const LoraExpand* lora, cudaStream_t stream);
-void q5_linear_add_int8_t128_r160_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
-                                         const Q5LinearAddInt8Workspace& scratch,
-                                         const LoraExpand* lora, cudaStream_t stream);
+// The INT8 residual route over every T. Its tile follows the width of each token slice; the
+// result does not.
+void q5_linear_add_int8_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
+                               const Q5LinearAddInt8Workspace& scratch, const LoraExpand* lora,
+                               cudaStream_t stream);
 
 void q5_linear_add_gemv_residual_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                         const LoraExpand* lora, cudaStream_t stream);

@@ -632,4 +632,121 @@ int run(const OpSpec& op, std::span<const ParentSpec> parent_specs,
     return failures;
 }
 
+int run_call_invariance(const OpSpec& op, std::span<const ParentSpec> parent_specs,
+                        ops::LinearPolicy policy, std::int32_t width,
+                        std::span<const Window> windows, bool corrected, std::uint32_t seed) {
+    if (op.residual) { throw std::invalid_argument(op.name + ": invariance needs a store Op"); }
+    constexpr std::int32_t kRank = 16;
+    const std::int32_t k         = op.input_rows;
+
+    std::vector<GuardedDeviceBuffer> parent_buffers;
+    std::vector<Weight> parents;
+    parent_buffers.reserve(parent_specs.size());
+    for (const ParentSpec& spec : parent_specs) {
+        const auto packed =
+            quantized_weight::make_patterned_weight(spec.qtype, spec.rows, k, spec.seed);
+        parent_buffers.emplace_back(packed.payload.size());
+        parent_buffers.back().copy_from_host(packed.payload.data(), packed.payload.size());
+        parents.push_back(packed.device_weight(parent_buffers.back().data()));
+    }
+
+    std::vector<float> x(static_cast<std::size_t>(k) * width);
+    fill_uniform(x, seed, -1.0F, 1.0F);
+    const DeviceBuffer device_x = to_device_bf16(x);
+
+    // Factors scaled so a correction is a visible fraction of the projection.
+    std::vector<DeviceBuffer> device_a;
+    std::vector<DeviceBuffer> device_b;
+    for (std::int32_t slot = 0; slot < slot_count(op); ++slot) {
+        std::vector<float> a(static_cast<std::size_t>(kAdapters) * kStoredRank * k);
+        fill_uniform(a, seed + 1U + static_cast<std::uint32_t>(slot), -0.02F, 0.02F);
+        device_a.push_back(to_device_bf16(a));
+    }
+    for (std::size_t site = 0; site < op.sites.size(); ++site) {
+        std::vector<float> b(static_cast<std::size_t>(kAdapters) * op.sites[site].rows *
+                             kStoredRank);
+        fill_uniform(b, seed + 17U + static_cast<std::uint32_t>(site), -0.5F, 0.5F);
+        device_b.push_back(to_device_bf16(b));
+    }
+    ops::LoraGroup group;
+    group.rank          = kRank;
+    group.stored_rank   = kStoredRank;
+    group.adapter_count = kAdapters;
+    group.site_count    = static_cast<std::int32_t>(op.sites.size());
+    for (std::size_t site = 0; site < op.sites.size(); ++site) {
+        const SiteSpec& spec = op.sites[site];
+        group.sites[site]    = ops::LoraSite{
+               .a                = device_a[static_cast<std::size_t>(spec.shrink_slot)].p,
+               .b                = device_b[site].p,
+               .n                = spec.rows,
+               .k                = k,
+               .a_adapter_stride = static_cast<std::size_t>(kStoredRank) * k * 2U,
+               .b_adapter_stride = static_cast<std::size_t>(spec.rows) * kStoredRank * 2U,
+        };
+    }
+    const DeviceBuffer device_selectors = to_device(make_selectors(Selectors::PerColumn, width));
+
+    WorkspaceArena workspace(
+        std::max<std::size_t>(op.capacity(policy, corrected ? kRank : 0, 1, width), 256));
+    std::vector<GuardedDeviceBuffer> buffers;
+    buffers.reserve(op.outputs.size());
+    for (const std::int32_t rows : op.outputs) {
+        buffers.emplace_back(static_cast<std::size_t>(rows) * width * sizeof(std::uint16_t));
+    }
+
+    // Runs tokens [offset, offset + count) as one call; returns every output's bits.
+    const auto run_window = [&](std::int32_t offset, std::int32_t count) {
+        std::vector<Tensor> outputs;
+        for (std::size_t index = 0; index < op.outputs.size(); ++index) {
+            buffers[index].fill(0xff);
+            outputs.push_back(
+                Tensor(buffers[index].data(), DType::BF16, {op.outputs[index], count}));
+        }
+        const Tensor input(static_cast<std::uint8_t*>(device_x.p) +
+                               static_cast<std::size_t>(k) * offset * 2U,
+                           DType::BF16, {k, count});
+        const Tensor adapter_index(static_cast<std::int32_t*>(device_selectors.p) + offset,
+                                   DType::I32, {count});
+        workspace.reset();
+        op.run(input, parents, corrected ? &group : nullptr, adapter_index, outputs, policy,
+               workspace);
+        cuda_check(cudaDeviceSynchronize(), "invariance Op");
+        std::vector<std::vector<std::uint16_t>> bits;
+        for (std::size_t index = 0; index < op.outputs.size(); ++index) {
+            bits.push_back(
+                read_bits(buffers[index], static_cast<std::size_t>(op.outputs[index]) * count));
+        }
+        return bits;
+    };
+
+    const std::string label = op.name + (corrected ? " corrected" : "") + " call invariance";
+    const std::vector<std::vector<std::uint16_t>> full = run_window(0, width);
+    int failures                                       = 0;
+    for (const Window& window : windows) {
+        const std::vector<std::vector<std::uint16_t>> part =
+            run_window(window.offset, window.width);
+        for (std::size_t index = 0; index < op.outputs.size(); ++index) {
+            const std::size_t rows = static_cast<std::size_t>(op.outputs[index]);
+            const std::uint16_t* expected =
+                full[index].data() + rows * static_cast<std::size_t>(window.offset);
+            std::size_t differing = 0;
+            for (std::size_t element = 0; element < part[index].size(); ++element) {
+                differing += part[index][element] != expected[element] ? 1U : 0U;
+            }
+            if (differing != 0) {
+                std::cerr << label << ": output " << index << " tokens " << window.offset << ".."
+                          << window.offset + window.width - 1 << " as a " << window.width
+                          << "-token call differ from the " << width << "-token call in "
+                          << differing << " of " << part[index].size() << " values\n";
+                ++failures;
+            }
+        }
+    }
+    for (std::size_t index = 0; index < buffers.size(); ++index) {
+        failures += buffers[index].verify_guards(label + " output");
+    }
+    std::cout << label << ": " << (failures == 0 ? "OK" : "FAIL") << '\n';
+    return failures;
+}
+
 } // namespace ninfer::test::projection_lora

@@ -9,20 +9,59 @@
 namespace ninfer::ops::detail {
 namespace {
 
-// Measured on RTX 4090 / sm_89 at T = 1024 and 2048 (GEMM only). k = 6144: four 128-token x
-// 32-row warp tiles, 8% faster than eight 32 x 64. k = 17408: every CTA contracts 272 groups, so
-// wave quantization dominates; 160-row tiles give 5120 / 160 = 32 row tiles, whole waves at two
-// CTAs per SM, and win at the default 1024-token prefill chunk. The paired scale load keeps its
-// 64 x 80 warp tile out of local memory (+5%).
-using Residual128Cfg =
-    Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 1, 4, 8, 4, 3, 2, Int8ScaleLoad::Single>;
-using Residual160Cfg =
-    Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 2, 2, 4, 10, 3, 2, Int8ScaleLoad::Paired>;
+// Every schedule evaluates the kernel's one defined value bit for bit (int8_rowsplit_gemm.cuh), so
+// the tile is chosen per token slice by its width alone and a token's output never depends on the
+// width of the call or the column it occupies.
+//
+// Below about 128 tokens the contraction streams weights, and the narrow tiles put enough CTAs on
+// the machine to do it; up to 384 they still win because 128-token tiles leave SMs idle. Measured
+// on RTX 4090 / sm_89, cold L2, against the 128-token tiles below: k = 6144 38 vs 84 us at T = 1,
+// 46 vs 95 at T = 64, 83 vs 98 at T = 256; k = 17408 99 vs 215 us at T = 1, 110 vs 225 at T = 64,
+// 213 vs 237 at T = 256.
+using ResidualC32     = Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 1, 2, 2, 2, 8, 8,
+                                                 Int8ScaleLoad::Single, L2Prefetch::B256>;
+using ResidualC64     = Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 2, 2, 2, 4, 6, 4,
+                                                 Int8ScaleLoad::Single, L2Prefetch::B256>;
+using ResidualC128R64 = Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 2, 2, 4, 4, 4, 2,
+                                                 Int8ScaleLoad::Single, L2Prefetch::B256>;
+// Past T = 384 the contraction is compute bound. Measured at T = 1024 and 2048 (GEMM only).
+// k = 6144: four 128-token x 32-row warp tiles, 8% faster than eight 32 x 64. k = 17408: every CTA
+// contracts 272 groups, so wave quantization dominates; 160-row tiles give 5120 / 160 = 32 row
+// tiles, whole waves at two CTAs per SM, and win at the default 1024-token prefill chunk. The
+// paired scale load keeps its 64 x 80 warp tile out of local memory (+5%).
+using ResidualC128R128 = Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 1, 4, 8, 4, 3, 2,
+                                                  Int8ScaleLoad::Single, L2Prefetch::B256>;
+using ResidualC128R160 = Int8RowSplitGemmSchedule<Int8GemmCodec::Q5, 2, 2, 4, 10, 3, 2,
+                                                  Int8ScaleLoad::Paired, L2Prefetch::B256>;
 
 template <class Cfg>
-void launch_residual(const Tensor& x, const Weight& w, Tensor& residual_out,
-                     const Q5LinearAddInt8Workspace& scratch, const LoraExpand* lora,
-                     cudaStream_t stream) {
+void launch_schedule(const Int8GemmArgs& args, bool corrected, cudaStream_t stream) {
+    if (corrected) {
+        launch_int8_rowsplit_gemm<Cfg, Int8GemmEpilogue::AddResidualLora>(args, stream);
+    } else {
+        launch_int8_rowsplit_gemm<Cfg, Int8GemmEpilogue::AddResidual>(args, stream);
+    }
+}
+
+void launch_slice(const Int8GemmArgs& args, std::int32_t k, bool corrected, cudaStream_t stream) {
+    if (args.cols <= 32) {
+        launch_schedule<ResidualC32>(args, corrected, stream);
+    } else if (args.cols <= 192) {
+        launch_schedule<ResidualC64>(args, corrected, stream);
+    } else if (args.cols <= 384) {
+        launch_schedule<ResidualC128R64>(args, corrected, stream);
+    } else if (k == 6144) {
+        launch_schedule<ResidualC128R128>(args, corrected, stream);
+    } else {
+        launch_schedule<ResidualC128R160>(args, corrected, stream);
+    }
+}
+
+} // namespace
+
+void q5_linear_add_int8_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
+                               const Q5LinearAddInt8Workspace& scratch, const LoraExpand* lora,
+                               cudaStream_t stream) {
     const std::int32_t k        = x.ne[0];
     const std::int32_t padded_k = int8_act_padded_k(k);
 
@@ -56,25 +95,9 @@ void launch_residual(const Tensor& x, const Weight& w, Tensor& residual_out,
             args.jobs[0].lora_site = 0;
             args.lora              = *lora;
             args.lora.token_offset = lora->token_offset + offset;
-            launch_int8_rowsplit_gemm<Cfg, Int8GemmEpilogue::AddResidualLora>(args, stream);
-        } else {
-            launch_int8_rowsplit_gemm<Cfg, Int8GemmEpilogue::AddResidual>(args, stream);
         }
+        launch_slice(args, k, lora != nullptr, stream);
     }
-}
-
-} // namespace
-
-void q5_linear_add_int8_t128_r128_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
-                                         const Q5LinearAddInt8Workspace& scratch,
-                                         const LoraExpand* lora, cudaStream_t stream) {
-    launch_residual<Residual128Cfg>(x, w, residual_out, scratch, lora, stream);
-}
-
-void q5_linear_add_int8_t128_r160_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
-                                         const Q5LinearAddInt8Workspace& scratch,
-                                         const LoraExpand* lora, cudaStream_t stream) {
-    launch_residual<Residual160Cfg>(x, w, residual_out, scratch, lora, stream);
 }
 
 } // namespace ninfer::ops::detail

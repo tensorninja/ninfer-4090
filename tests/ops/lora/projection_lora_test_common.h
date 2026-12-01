@@ -20,6 +20,7 @@
 #include "ops/op_check.h"
 #include "ops/quantized_weight.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -82,5 +83,40 @@ struct ProfileCase {
 // Runs every scenario of every case. Returns the failure count.
 int run(const OpSpec& op, std::span<const ParentSpec> parents, std::span<const ProfileCase> cases,
         std::uint32_t seed);
+
+struct Window {
+    std::int32_t offset;
+    std::int32_t width;
+};
+
+// Call invariance of a non-residual Op: runs dense random BF16 activations [0, width) as one call,
+// then each window's tokens as a call of their own, and compares every output column bit for bit.
+// Prefix reuse and continuation restore re-run tokens through calls of other widths, with the first
+// uncached token at column 0, so a token's output must not depend on either. With `corrected`, a
+// rank-16 correction over two adapters covers every site, with per-column selectors cycling 1, 0
+// and -1. Returns the failure count.
+int run_call_invariance(const OpSpec& op, std::span<const ParentSpec> parents,
+                        ops::LinearPolicy policy, std::int32_t width,
+                        std::span<const Window> windows, bool corrected, std::uint32_t seed);
+
+// Windows of a 4100-token call for the Q4/Q5 INT8 projections: both sides of each tile change
+// (32/33, 192/193, 384/385 columns), single tokens at the first, middle and last column, and a
+// 4097-token window that crosses the 4096-token staging slice at another offset.
+inline constexpr std::int32_t kInvarianceWidth = 4100;
+inline constexpr std::array<Window, 13> kInvarianceWindows{{
+    {0, 1},
+    {2047, 1},
+    {4099, 1},
+    {3, 2},
+    {10, 17},
+    {100, 32},
+    {101, 33},
+    {1000, 192},
+    {1500, 193},
+    {2000, 384},
+    {2001, 385},
+    {511, 512},
+    {3, 4097},
+}};
 
 } // namespace ninfer::test::projection_lora

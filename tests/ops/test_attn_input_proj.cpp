@@ -3,10 +3,12 @@
 #include "core/arena.h"
 #include "ops/direct_bf16_weight.h"
 #include "ops/input_projection_test_common.h"
+#include "ops/lora/projection_lora_test_common.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -97,50 +99,31 @@ int run_q4_q5_case(DevicePackedWeight& query_key, DevicePackedWeight& gate_value
     return failures;
 }
 
-// Prefix reuse replays a cached prefix by re-indexing the first uncached token
-// to column 0, so the A8 route must be bitwise independent of both the width of
-// the call and the column a token lands in. A route catalog that split A8 by
-// token count, or a schedule chosen from T, would break this.
-int verify_call_invariance(DevicePackedWeight& query_key, DevicePackedWeight& gate_value) {
-    constexpr std::int32_t kHidden = 5120;
-    constexpr std::int32_t kQRows = 6144, kKvRows = 1024;
-    constexpr std::int32_t kWide = 260, kNarrow = 128;
-    const std::vector<float> activation = make_bf16_activation(kHidden, kWide, 7U);
-    const std::vector<std::uint16_t> bits = bf16_bits(activation);
-    DeviceBuffer dev = to_device(bits);
-    std::vector<std::vector<std::uint16_t>> captured;
-    // Arm A: tokens 4..131 sitting at columns 4..131 of a 260-wide call.
-    // Arm B: the same tokens re-indexed to columns 0..127 of a 128-wide call,
-    // exactly as prefix reuse re-indexes the first uncached token to column 0.
-    constexpr std::int32_t kShift = 4;
-    std::vector<std::uint16_t> shifted(
-        bits.begin() + static_cast<std::ptrdiff_t>(kShift) * kHidden, bits.end());
-    DeviceBuffer dev_shifted = to_device(shifted);
-    for (int arm = 0; arm < 2; ++arm) {
-        const std::int32_t T = arm == 0 ? kWide : kNarrow;
-        GuardedBf16Tensor query(kQRows, T), gate(kQRows, T), key(kKvRows, T), value(kKvRows, T);
-        Tensor x(arm == 0 ? dev.p : dev_shifted.p, DType::BF16, {kHidden, T});
-        Tensor q = query.tensor(), g = gate.tensor(), k = key.tensor(), v = value.tensor();
-        const std::size_t bytes = ops::attn_input_proj_workspace_capacity_bytes(
-            kHidden, ops::LinearPolicy::AllowA8, T, T);
-        WorkspaceArena ws(std::max<std::size_t>(bytes, 256));
-        ops::attn_input_proj(x, query_key.view(), gate_value.view(), q, g, k, v,
-                             ops::LinearPolicy::AllowA8, ws, nullptr);
-        cuda_synchronize();
-        captured.push_back(query.bits());
-    }
-    std::size_t diff = 0;
-    const std::size_t n = static_cast<std::size_t>(kQRows) * kNarrow;
-    for (std::size_t i = 0; i < n; ++i) {
-        const std::size_t a = static_cast<std::size_t>(kQRows) * kShift + i;
-        if (captured[0][a] != captured[1][i]) { ++diff; }
-    }
-    if (diff != 0) {
-        std::cerr << "attn Q4/Q5 A8: " << diff << " of " << n
-                  << " outputs changed when the same tokens were re-indexed\n";
-        return 1;
-    }
-    return 0;
+// Bitwise call invariance of the A8 route over every destination (query, gate, key, value) and
+// both codecs, across each tile change and the 4096-token staging slice.
+int verify_call_invariance() {
+    projection_lora::OpSpec op;
+    op.name       = "AttnInputProj Q4/Q5 A8";
+    op.input_rows = 5120;
+    op.residual   = false;
+    op.outputs    = {6144, 6144, 1024, 1024};
+    op.run        = [](const Tensor& x, std::span<const Weight> parents, const ops::LoraGroup*,
+                const Tensor&, std::span<Tensor> outputs, ops::LinearPolicy policy,
+                WorkspaceArena& workspace) {
+        ops::attn_input_proj(x, parents[0], parents[1], outputs[0], outputs[1], outputs[2],
+                                    outputs[3], policy, workspace, nullptr);
+    };
+    op.capacity = [](ops::LinearPolicy policy, std::int32_t, std::int32_t min_tokens,
+                     std::int32_t max_tokens) {
+        return ops::attn_input_proj_workspace_capacity_bytes(5120, policy, min_tokens, max_tokens);
+    };
+    const std::array<projection_lora::ParentSpec, 2> parents{{
+        {QType::Q4G64_F16S, 7168, 103U},
+        {QType::Q5G64_F16S, 7168, 107U},
+    }};
+    return projection_lora::run_call_invariance(op, parents, ops::LinearPolicy::AllowA8,
+                                                projection_lora::kInvarianceWidth,
+                                                projection_lora::kInvarianceWindows, false, 7U);
 }
 
 int run_q4_q5() {
@@ -151,16 +134,16 @@ int run_q4_q5() {
     DevicePackedWeight gate_value(
         quantized_weight::make_patterned_weight(QType::Q5G64_F16S, kParent, kHidden, 107U));
 
-    int failures = verify_call_invariance(query_key, gate_value);
+    int failures = verify_call_invariance();
     // A16: the small-T tensor-core route over T <= 4096 (every n-tile width with a masked
     // column, and each column-slice count), then the grouped r32 schedule.
     for (const std::int32_t tokens : {1,  2,  3,  8,  12, 16, 17, 24,  25,  32,   33,  40,
                                       41, 48, 49, 56, 57, 64, 65, 128, 129, 4096, 4097}) {
         failures += run_q4_q5_case(query_key, gate_value, tokens);
     }
-    // AllowA8 is one INT8 route over every T; both the exact (64-row/64-column) and
-    // masked tile shapes are covered.
-    for (const std::int32_t tokens : {1, 16, 17, 21, 48, 64, 128, 257}) {
+    // AllowA8 is one INT8 route over every T; each of its private tiles (changing at 33, 193
+    // and 385 columns) is covered in exact and masked shapes.
+    for (const std::int32_t tokens : {1, 16, 17, 21, 32, 33, 48, 64, 128, 192, 193, 257, 385}) {
         failures += run_q4_q5_case(query_key, gate_value, tokens, ops::LinearPolicy::AllowA8);
     }
     return failures;

@@ -36,6 +36,18 @@
 // pipeline keeps S - 1 groups in flight and needs one barrier per group: the prefetch issued after
 // iteration g's barrier targets the slot iteration g - 1 read.
 //
+// Weight streaming. A stage reads 32 code bytes per row (plus 8 high-plane and 2 scale bytes), and
+// rows lie a whole K apart, so at small T, where the contraction streams weights, those short runs
+// reach DRAM at a fraction of its bandwidth. A schedule's WeightPrefetch puts the L2::256B prefetch
+// hint on every weight copy, which pulls the next groups of the row into L2 with it: at T = 1 the
+// Q5 [5120, 17408] residual contraction takes 96 instead of 564 us on RTX 4090. On the 128-token
+// schedules, toggling only the hint at T = 1024 to 4096 measured it never slower and up to 4%
+// faster (docs/maintainer/linear-benchmark.md section 10.4), so every schedule sets it.
+//
+// Schedules. Since every schedule produces the value above bit for bit, a launcher picks the tile
+// per token slice from its width alone and a token's output still does not depend on the call
+// width.
+//
 // Shared-memory layouts per stage:
 //   X[BM][64]     INT8 activation codes, lane order; 16-byte chunk c of token row r is stored at
 //                 chunk c ^ ((r >> 1) & 3), so each 8-row ldmatrix phase hits 8 bank groups
@@ -76,7 +88,7 @@ struct Int8RowSplitStorage {
 };
 
 template <Int8GemmCodec Codec_, int WarpsM_, int WarpsN_, int MmaM_, int MmaN_, int Stages_,
-          int MinBlocks_, Int8ScaleLoad ScaleLoad_>
+          int MinBlocks_, Int8ScaleLoad ScaleLoad_, L2Prefetch WeightPrefetch_>
 struct Int8RowSplitGemmSchedule {
     static constexpr Int8GemmCodec kCodec = Codec_;
     static constexpr bool kQ5             = Codec_ == Int8GemmCodec::Q5;
@@ -88,6 +100,7 @@ struct Int8RowSplitGemmSchedule {
     static constexpr int kStages    = Stages_;
     static constexpr int kMinBlocks = MinBlocks_;
     static constexpr bool kPairedScaleLoad = ScaleLoad_ == Int8ScaleLoad::Paired;
+    static constexpr L2Prefetch kWeightPrefetch = WeightPrefetch_;
 
     static constexpr int kWarps     = kWarpsM * kWarpsN;
     static constexpr int kThreads   = kWarps * 32;
@@ -264,7 +277,7 @@ void int8_rowsplit_gemm_kernel(const __grid_constant__ Int8GemmArgs args) {
                 std::uint8_t* dst = wdst + r * 32 + c * 16;
                 if (Full || row_valid(r)) {
                     const std::int64_t gi = static_cast<std::int64_t>(weight_row(r)) * n_groups + g;
-                    cp_async<16, Cache::cg>(dst, wc + gi * 32 + c * 16);
+                    cp_async<16, Cache::cg, S::kWeightPrefetch>(dst, wc + gi * 32 + c * 16);
                 } else {
                     cp_async_zfill<16, Cache::cg>(dst, wc, 0);
                 }
@@ -294,14 +307,14 @@ void int8_rowsplit_gemm_kernel(const __grid_constant__ Int8GemmArgs args) {
                     const bool valid      = Full || row_valid(r);
                     const std::int64_t gi = static_cast<std::int64_t>(weight_row(r)) * n_groups + g;
                     if (valid) {
-                        cp_async<4>(pbase + r * 4, wsc + gi * 2);
+                        cp_async<4, Cache::ca, S::kWeightPrefetch>(pbase + r * 4, wsc + gi * 2);
                     } else {
                         cp_async_zfill<4>(pbase + r * 4, wsc, 0);
                     }
                     if constexpr (kQ5) {
                         std::uint8_t* hdst = pbase + S::kWsBytes + r * 16;
                         if (valid) {
-                            cp_async<16, Cache::cg>(hdst, wh + gi * 8);
+                            cp_async<16, Cache::cg, S::kWeightPrefetch>(hdst, wh + gi * 8);
                         } else {
                             cp_async_zfill<16, Cache::cg>(hdst, wh, 0);
                         }

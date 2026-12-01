@@ -33,9 +33,10 @@ constexpr std::int32_t q4_linear_swiglu_int8_token_tile(std::int32_t cols) noexc
 
 // Every route takes an optional gate/up correction: null runs the uncorrected epilogue, otherwise
 // the route adds it to the FP32 gate and up before silu(gate) * up.
-void q4_linear_swiglu_int8_folded_launch(const Tensor& x, const Weight& w, Tensor& out,
-                                         const Q4LinearSwiGluInt8Workspace& scratch,
-                                         const LoraExpand* lora, cudaStream_t stream);
+// The INT8 route over every T. Its tile follows the width of each token slice; the result does not.
+void q4_linear_swiglu_int8_launch(const Tensor& x, const Weight& w, Tensor& out,
+                                  const Q4LinearSwiGluInt8Workspace& scratch,
+                                  const LoraExpand* lora, cudaStream_t stream);
 
 void q4_linear_swiglu_gemv_pair_launch(const Tensor& x, const Weight& w, Tensor& out,
                                        const LoraExpand* lora, cudaStream_t stream);

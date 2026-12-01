@@ -1,7 +1,7 @@
 // LinearSwiGLU's LoRA form on the registered Q4 profile against the FP64 oracle: the exact-decoded
 // weight and BF16 factors evaluate SiLU(g + B_g A_g x) * (u + B_u A_u x) from the represented x.
 // Every route of both catalogs is covered (GEMV at T=1, the small-T MMA through T=4096, the split-
-// half MMA above it, and the INT8 route above 256 under AllowA8, each across a token-slice
+// half MMA above it, and the INT8 route over every T under AllowA8, each across a token-slice
 // boundary at T=4100) at every registered call rank over a rank-64 bank. Columns whose selector is
 // negative, and calls without an active site, must equal the uncorrected Op bit for bit. A
 // controlled cancellation holds each route to its own expansion error model.
@@ -511,20 +511,22 @@ int main() {
                               ops::LinearPolicy::A16Only,
                               1501U,
                               {1, 2, 7, 33, 64, 65, 129, 4100}});
-        // AllowA8 replaces the routes above 256 with INT8 (128-column tiles, partial ones here).
-        // T=4100 runs as two token slices, so the second slice's selectors and shrink rows are
-        // found only through its token offset.
+        // AllowA8 is one INT8 route over every T, in 32-, 64- and 128-column tiles (partial ones
+        // here). T=4100 runs as two token slices, so the second slice's selectors and shrink rows
+        // are found only through its token offset.
         failures += run_case({"LinearSwiGLU Q4 LoRA A8",
                               ActivationCompute::A8,
                               ops::LinearPolicy::AllowA8,
                               1601U,
-                              {257, 300, 513, 4100}});
-        // Cancellation on each route: GEMV, small-T MMA, split-half MMA and INT8.
+                              {1, 2, 33, 129, 300, 513, 4100}});
+        // Cancellation on each route: GEMV, small-T MMA, split-half MMA and INT8 (at a narrow and
+        // a wide tile).
         failures += run_cancellation("LoRA cancellation GEMV T=1", ops::LinearPolicy::A16Only, 1);
         failures +=
             run_cancellation("LoRA cancellation small-T T=64", ops::LinearPolicy::A16Only, 64);
         failures += run_cancellation("LoRA cancellation split-half T=4100",
                                      ops::LinearPolicy::A16Only, 4100);
+        failures += run_cancellation("LoRA cancellation INT8 T=17", ops::LinearPolicy::AllowA8, 17);
         failures +=
             run_cancellation("LoRA cancellation INT8 T=300", ops::LinearPolicy::AllowA8, 300);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " LinearSwiGLU Q4 LoRA correctness\n";

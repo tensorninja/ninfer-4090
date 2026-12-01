@@ -29,6 +29,14 @@
 namespace ninfer::targets::qwen3_8::detail::continuation {
 
 inline constexpr std::uint32_t kTargetImageVersion = 5;
+
+// The arithmetic that produced a continuation image's KV and GDN state, separate from its format.
+// It is folded into the runtime compatibility key, and through it into the decision-state key and
+// both alias kinds, so state from a build whose prefill numerics differ misses instead of
+// restoring. Bump it whenever a change moves the prefill output of an Op that writes cached state.
+// Revision 2: every A8 activation catalog is one INT8 route over every width.
+inline constexpr std::uint32_t kPrefillNumericsRevision = 2;
+
 class Writer {
 public:
     void u8(std::uint8_t value) { bytes_.push_back(value); }

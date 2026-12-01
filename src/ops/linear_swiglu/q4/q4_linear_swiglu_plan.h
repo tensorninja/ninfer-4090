@@ -16,7 +16,7 @@ enum class Q4LinearSwiGluScheduleId {
     GemvPair,
     SmallTMma,
     MmaSplitHalfPairR32C128,
-    Int8FoldedT128R64,
+    Int8Folded,
 };
 
 struct Q4LinearSwiGluProblem {

@@ -1,9 +1,10 @@
 // LinearAdd's LoRA form on the registered Q5 residual profiles ([5120,6144] and [5120,17408])
 // against the FP64 oracle: residual + exact-decoded W x + B (A x) from the represented BF16 x and
 // residual. Every route of both catalogs is covered: the GEMV at T=1, the small-T MMA, the
-// R64C128 MMA in its full-tile (T=384) and tail-tile forms, and under AllowA8 the INT8 routes
-// across the 4096-token staging tile at T=4100. A cancellation case on every A16 route holds the
-// corrected output to the criterion when the residual cancels the corrected projection.
+// R64C128 MMA in its full-tile (T=384) and tail-tile forms, and under AllowA8 the one INT8 route
+// in each of its tiles and across the 4096-token staging tile at T=4100. A cancellation case on
+// every A16 route holds the corrected output to the criterion when the residual cancels the
+// corrected projection.
 
 #include "ninfer/ops/linear_add.h"
 #include "ops/lora/projection_lora_test_common.h"
@@ -62,22 +63,23 @@ int main() {
         }
         int failures = 0;
         // K=6144: GEMV 1, small-T 2..256, MMA from 257 (full tiles at multiples of 128); A8:
-        // small-T 2..128, INT8 from 129.
+        // INT8 at every T, in 32-, 64-, 128x64- and 128x128-tiles.
         {
             const std::array<ParentSpec, 1> parents{{{QType::Q5G64_F16S, 5120, 401U}}};
             const std::vector<ProfileCase> cases{
                 {"A16", ops::LinearPolicy::A16Only, kA16, {1, 2, 33, 64, 256, 257, 300, 384}},
-                {"A8", ops::LinearPolicy::AllowA8, kA8, {1, 128, 129, 300, 4100}},
+                {"A8", ops::LinearPolicy::AllowA8, kA8, {1, 17, 33, 193, 385, 4100}},
                 {"A16 cancellation", ops::LinearPolicy::A16Only, kA16, {1, 33, 300, 384}, true},
             };
             failures += run(linear_add_op(6144), parents, cases, 4101U);
         }
-        // K=17408: GEMV 1, small-T 2..320, MMA from 321; A8: INT8 from 129 (160-row tiles).
+        // K=17408: GEMV 1, small-T 2..320, MMA from 321; A8: INT8 at every T (160-row tiles from
+        // 385).
         {
             const std::array<ParentSpec, 1> parents{{{QType::Q5G64_F16S, 5120, 409U}}};
             const std::vector<ProfileCase> cases{
                 {"A16", ops::LinearPolicy::A16Only, kA16, {1, 7, 65, 320, 321, 384, 1100}},
-                {"A8", ops::LinearPolicy::AllowA8, kA8, {129, 300, 4100}},
+                {"A8", ops::LinearPolicy::AllowA8, kA8, {1, 64, 300, 4100}},
                 {"A16 cancellation", ops::LinearPolicy::A16Only, kA16, {1, 65, 384, 1100}, true},
             };
             failures += run(linear_add_op(17408), parents, cases, 4201U);

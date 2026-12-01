@@ -536,14 +536,28 @@ weights are read as stored in `row-split-k128-v1`.
   stores per lane. Consecutive units walk tokens while the BF16 input fits in 48 MiB, which is
   L2-resident on this card, and walk groups above that, so the input streams in address order. The
   arithmetic is unchanged: FP32 `m = max|x|`, `scale = m/127`, `inv = 127/m`, RNE, saturate.
-- **Pipeline.** One cp.async stage per quant group, three stages, one barrier per group, and
+- **Pipeline.** One cp.async stage per quant group, one barrier per group, and
   `cp_wait<Stages-2>`. FP16 scales and the Q5 high plane are staged per pair of groups. Every
-  schedule targets 2 CTAs/SM.
+  weight copy carries the `L2::256B` prefetch hint (section 10.4).
+- **One route over every T.** Each A8 catalog registers this kernel for every width from `T=1`.
+  The launcher picks the schedule for each token slice from its width alone. Every schedule
+  computes the same value bit for bit, so a token's output does not depend on the call width or
+  its column (`docs/maintainer/op-development.md` section 2.1).
 
-| Users | Schedule `<codec,warpsM,warpsN,mmaM,mmaN,stages,CTAs/SM,scale load>` | CTA tile tok×rows | Warps | Regs / stack |
-|---|---|---|---:|---|
-| proj Q4/Q5, SwiGLU Q4, `linear_add` K=6144 | `<Q·,1,4,8,4,3,2,Single>` | 128×128 (SwiGLU: 64 gate + 64 up) | 4 | 255 / 0 |
-| `linear_add` K=17408 | `<Q5,2,2,4,10,3,2,Paired>` | 128×160 | 4 | 255 / 0 (ragged T: 88 B) |
+| Users | Width | Schedule `<codec,warpsM,warpsN,mmaM,mmaN,stages,minBlocks,scale load>` | CTA tile tok×rows | Resident CTAs/SM | Regs / stack |
+|---|---|---|---|---:|---|
+| proj Q4/Q5, `linear_add` Q5 | T ≤ 32 | `<Q·,1,2,2,2,8,8,Single>` | 32×32 | 3 | 99 / 0 |
+| proj Q4/Q5, `linear_add` Q5 | 33 to 192 | `<Q·,2,2,2,4,6,4,Single>` | 64×64 | 2 | 128 / 0 |
+| proj Q4/Q5, `linear_add` Q5 | 193 to 384 | `<Q·,2,2,4,4,4,2,Single>` | 128×64 | 2 | 221 / 0 |
+| proj Q4/Q5, `linear_add` K=6144 | > 384 | `<Q·,1,4,8,4,3,2,Single>` | 128×128 | 2 | 255 / 0 (LoRA: 24 B) |
+| `linear_add` K=17408 | > 384 | `<Q5,2,2,4,10,3,2,Paired>` | 128×160 | 2 | 255 / 0 (ragged T: 88 B) |
+| SwiGLU Q4 | T ≤ 32 | `<Q4,1,4,2,2,6,4,Single>` | 32×64 (32 gate + 32 up) | 3 | 96 / 0 |
+| SwiGLU Q4 | 33 to 128 | `<Q4,2,2,2,4,6,4,Single>` | 64×64 (32 gate + 32 up) | 2 | 128 / 0 |
+| SwiGLU Q4 | > 128 | `<Q4,1,4,8,4,3,2,Single>` | 128×128 (64 gate + 64 up) | 2 | 255 / 0 (LoRA: 32 B) |
+
+`minBlocks` is the `__launch_bounds__` minimum, which only caps registers per thread. Shared memory
+sets the resident count: the 100 KiB of an SM divided by the schedule's `kSharedBytes` plus the
+1 KiB the driver reserves per CTA. The narrow schedules therefore run below their `minBlocks`.
 
 A 128-token × 32-row warp tile feeds each lifted weight register to eight token tiles, which keeps
 the Q5 high-plane lift off the critical path. GEMM-only at `T=1024`, it is 14 to 17% faster than
@@ -592,3 +606,90 @@ quantizer raised Qwen3.8-27B prefill from 5,552 / 5,457 / 4,453 / 3,875 to
 5,989 / 5,884 / 4,723 / 4,080 tok/s at 4.8k / 19k / 76k / 118k prompt tokens (+5 to 8%). Both runs
 used `rk4v4` KV and 1024-token chunks, with prefix reuse and the continuation cache off, and
 averaged about 2,520 MHz SM under sustained load.
+
+### 10.4 Small T
+
+Below about 128 tokens the contraction is bound by the weight stream. A stage reads only 32 code
+bytes, 8 high-plane bytes and 2 scale bytes per row, and rows lie a whole K apart, so those short
+runs reach DRAM at a fraction of its bandwidth. The weight copies of every schedule carry the
+`L2::256B` prefetch hint (`Int8RowSplitGemmSchedule`'s `L2Prefetch` parameter), which pulls the
+next groups of the row into L2 with it. At `T=1` the Q5 `[5120,17408]` residual contraction takes
+96 instead of 564 µs. The narrow schedules of section 10.2 then put enough CTAs on the machine to
+keep the weight stream busy. For `linear_add` and the projections they still win up to 384 tokens,
+after the weight stream stops dominating, because a 128-token tile leaves SMs idle. At `T=256` the
+`[5120,6144]` residual launches 80 CTAs of 128 × 128 on 128 SMs.
+
+A separate run measured the hint alone on the 128-token schedules. The two builds differed only in
+the hint, and their launches alternated. Each figure is the minimum over 300 rounds at 2550 to
+2715 MHz SM, and a 150-round run gave the same picture. The ratio is the whole Op's time with the
+hint over its time without it. The LoRA columns use one rank-32 adapter on every token.
+
+| Op | T | without µs | with µs | ratio | LoRA without µs | LoRA with µs | ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `linear_add` Q5 `[5120,6144]` | 1024 | 223.2 | 215.0 | 0.963 | 255.0 | 250.9 | 0.984 |
+| | 2048 | 369.7 | 363.5 | 0.983 | 411.6 | 407.6 | 0.990 |
+| | 4096 | 722.9 | 716.9 | 0.992 | 792.6 | 789.5 | 0.996 |
+| `linear_add` Q5 `[5120,17408]` | 1024 | 528.4 | 517.1 | 0.979 | 576.5 | 559.1 | 0.970 |
+| | 2048 | 1017.9 | 1009.7 | 0.992 | 1104.9 | 1095.7 | 0.992 |
+| | 4096 | 2019.3 | 2010.1 | 0.995 | 2178.0 | 2166.8 | 0.995 |
+| `linear_swiglu` Q4 `[34816,5120]` | 1024 | 853.0 | 843.8 | 0.989 | 1055.7 | 1039.4 | 0.984 |
+| | 2048 | 1663.0 | 1649.7 | 0.992 | 2046.0 | 2029.4 | 0.992 |
+| | 4096 | 3293.2 | 3276.8 | 0.995 | 4043.8 | 4022.4 | 0.995 |
+| proj Q4 `[7168,5120]` | 1024 | 199.9 | 195.6 | 0.979 | 240.6 | 238.6 | 0.991 |
+| | 2048 | 353.3 | 349.0 | 0.988 | 414.7 | 409.6 | 0.988 |
+| | 4096 | 688.1 | 683.0 | 0.993 | 801.7 | 797.7 | 0.995 |
+| proj Q5 `[7168,5120]` | 1024 | 217.1 | 213.0 | 0.981 | 245.8 | 245.7 | 1.000 |
+| | 2048 | 388.1 | 384.0 | 0.989 | 433.2 | 430.1 | 0.993 |
+| | 4096 | 766.0 | 759.8 | 0.992 | 843.8 | 840.7 | 0.996 |
+
+The hint is never slower. It saves up to 4%, or 3% with LoRA, most at `T=1024`, and under 1% at
+`T=4096`. Every schedule keeps it.
+
+The next table compares the A8 catalog before and after it became one INT8 route. The old catalog
+ran GEMV at `T=1`, the BF16 small-T MMA route up to `T=128` (`linear_add`) or `T=256` (SwiGLU),
+and the 128-token INT8 schedules without the prefetch hint above that. All runs used an RTX 4090
+shared with another workload, at 2550 to 2715 MHz SM. A 160 MiB L2 flush preceded each launch,
+and old and new launches alternated. Each figure is the whole Op's time in µs, including
+`act_quant_g64`, as the minimum over 300 rounds, or over 100 to 300 rounds at `T ≥ 1024`. The
+LoRA columns use one rank-32 adapter on every token.
+
+| Op | T | old | new | old + LoRA | new + LoRA |
+|---|---:|---:|---:|---:|---:|
+| `linear_add` Q5 `[5120,6144]` | 1 | 36.9 | 37.9 | 44.0 | 45.1 |
+| | 8 | 35.8 | 39.9 | 45.1 | 45.1 |
+| | 32 | 52.2 | 43.0 | 61.4 | 51.2 |
+| | 64 | 68.6 | 47.1 | 84.0 | 54.3 |
+| | 128 | 105.5 | 58.4 | 118.7 | 66.6 |
+| | 256 | 110.6 | 82.9 | 127.9 | 93.2 |
+| | 1024 | 247.8 | 243.7 | 281.6 | 279.6 |
+| | 4096 | 819.2 | 816.1 | 926.7 | 922.6 |
+| `linear_add` Q5 `[5120,17408]` | 1 | 87.0 | 95.2 | 96.3 | 103.4 |
+| | 8 | 95.3 | 95.2 | 104.4 | 106.5 |
+| | 32 | 117.8 | 98.3 | 133.0 | 113.7 |
+| | 64 | 152.6 | 111.6 | 177.2 | 122.9 |
+| | 128 | 237.6 | 145.4 | 270.3 | 156.7 |
+| | 256 | 351.2 | 214.0 | 435.2 | 221.0 |
+| | 1024 | 594.0 | 585.7 | 650.2 | 640.0 |
+| | 4096 | 2504.7 | 2497.5 | 2625.5 | 2820.1 |
+| `linear_swiglu` Q4 `[34816,5120]` | 1 | 135.3 | 147.5 | 145.4 | 154.6 |
+| | 8 | 151.6 | 153.6 | 159.5 | 162.8 |
+| | 32 | 174.1 | 158.7 | 186.6 | 166.9 |
+| | 64 | 241.7 | 176.1 | 263.0 | 181.2 |
+| | 128 | 379.9 | 192.5 | 414.7 | 216.0 |
+| | 256 | 687.1 | 269.3 | 747.5 | 352.3 |
+| | 1024 | 879.5 | 872.4 | 1085.4 | 1071.1 |
+| | 4096 | 3392.5 | 3382.3 | 4193.3 | 4181.0 |
+
+INT8 costs up to 11% at `T ≤ 8`, where the old catalog ran BF16 GEMV or the small-T MMA route,
+breaks even near `T=16` and wins from `T=32`. From `T=1024` old and new are within 2%, except the
+K=17408 residual with LoRA at `T=4096`, which this run shows 7% slower. That slowdown did not
+reproduce. A 900-round rerun with alternating launches measured 2593.8 µs old and 2584.4 µs new,
+and the hint-only comparison above shows no loss there either. The SwiGLU LoRA epilogue of the
+128-token schedule spills 32 bytes and costs 23 to 31% over the uncorrected Op from `T=256`, as it
+did in the old catalog.
+
+The attention and GDN input projections were already one INT8 route over every T and take the
+same width-selected schedules. With cold L2 under A8, the attention pair `[14336,5120]` takes 73.7
+instead of 177.2 µs at `T=1` and 99.4 instead of 184.3 at `T=128`. The GDN pair `[16384,5120]`
+takes 89.1 instead of 231.4 and 122.9 instead of 239.6. At `T=1024` both are within 2% of the old
+figures.

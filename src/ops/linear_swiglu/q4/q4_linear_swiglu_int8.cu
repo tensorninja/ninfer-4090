@@ -9,17 +9,46 @@
 namespace ninfer::ops::detail {
 namespace {
 
-// A CTA stages 64 gate rows and their 64 up rows, so one contraction yields both projections and
-// the SiLU product pairs them in registers. Four 128-token x 32-row warp tiles measured 7% faster
-// than four 64 x 64 on RTX 4090 at T = 1024 and 2048.
-using Int8FoldedCfg =
-    Int8RowSplitGemmSchedule<Int8GemmCodec::Q4, 1, 4, 8, 4, 3, 2, Int8ScaleLoad::Single>;
+// Every schedule evaluates the kernel's one defined value bit for bit (int8_rowsplit_gemm.cuh), so
+// the tile is chosen per token slice by its width alone and a token's output never depends on the
+// width of the call or the column it occupies. A CTA stages its gate rows with the matching up
+// rows, so one contraction yields both projections and the SiLU product pairs them in registers.
+//
+// At small T the contraction streams weights, and the narrow tiles put more CTAs on the machine:
+// cold L2 on RTX 4090 / sm_89, 148 vs 189 us at T = 1, 175 vs 202 at T = 64 and 194 vs 207 at
+// T = 128 against the 128-token tiles. Past T = 128, four 128-token x 32-row warp tiles measured 7%
+// faster than four 64 x 64 at T = 1024 and 2048.
+using FoldedC32  = Int8RowSplitGemmSchedule<Int8GemmCodec::Q4, 1, 4, 2, 2, 6, 4,
+                                            Int8ScaleLoad::Single, L2Prefetch::B256>;
+using FoldedC64  = Int8RowSplitGemmSchedule<Int8GemmCodec::Q4, 2, 2, 2, 4, 6, 4,
+                                            Int8ScaleLoad::Single, L2Prefetch::B256>;
+using FoldedC128 = Int8RowSplitGemmSchedule<Int8GemmCodec::Q4, 1, 4, 8, 4, 3, 2,
+                                            Int8ScaleLoad::Single, L2Prefetch::B256>;
+
+template <class Cfg>
+void launch_schedule(const Int8GemmArgs& args, bool corrected, cudaStream_t stream) {
+    if (corrected) {
+        launch_int8_rowsplit_gemm<Cfg, Int8GemmEpilogue::SwiGluLora>(args, stream);
+    } else {
+        launch_int8_rowsplit_gemm<Cfg, Int8GemmEpilogue::SwiGlu>(args, stream);
+    }
+}
+
+void launch_slice(const Int8GemmArgs& args, bool corrected, cudaStream_t stream) {
+    if (args.cols <= 32) {
+        launch_schedule<FoldedC32>(args, corrected, stream);
+    } else if (args.cols <= 128) {
+        launch_schedule<FoldedC64>(args, corrected, stream);
+    } else {
+        launch_schedule<FoldedC128>(args, corrected, stream);
+    }
+}
 
 } // namespace
 
-void q4_linear_swiglu_int8_folded_launch(const Tensor& x, const Weight& weight, Tensor& out,
-                                         const Q4LinearSwiGluInt8Workspace& scratch,
-                                         const LoraExpand* lora, cudaStream_t stream) {
+void q4_linear_swiglu_int8_launch(const Tensor& x, const Weight& weight, Tensor& out,
+                                  const Q4LinearSwiGluInt8Workspace& scratch,
+                                  const LoraExpand* lora, cudaStream_t stream) {
     const std::int32_t k        = x.ne[0];
     const std::int32_t padded_k = int8_act_padded_k(k);
 
@@ -51,10 +80,8 @@ void q4_linear_swiglu_int8_folded_launch(const Tensor& x, const Weight& weight, 
         if (lora != nullptr) {
             args.lora              = *lora;
             args.lora.token_offset = lora->token_offset + offset;
-            launch_int8_rowsplit_gemm<Int8FoldedCfg, Int8GemmEpilogue::SwiGluLora>(args, stream);
-        } else {
-            launch_int8_rowsplit_gemm<Int8FoldedCfg, Int8GemmEpilogue::SwiGlu>(args, stream);
         }
+        launch_slice(args, lora != nullptr, stream);
     }
 }
 

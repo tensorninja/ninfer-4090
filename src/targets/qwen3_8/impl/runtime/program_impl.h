@@ -57,6 +57,7 @@ cache::Bytes make_compatibility_key(const SequencePlanImpl& plan, std::string_vi
     }
     image::Writer out;
     image::write_header(out, "qwen-continuation-abi");
+    out.u32(image::kPrefillNumericsRevision);
     out.string(model_id);
     out.string(weights_id);
     out.raw(artifact_fingerprint);

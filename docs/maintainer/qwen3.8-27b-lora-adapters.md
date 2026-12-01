@@ -197,10 +197,10 @@ FP32 gate and up before the product. The routes differ in where and how:
 
 | Route | Expansion | Where it enters |
 |---|---|---|
-| GEMV (T=1) | FP32 dot of the stored BF16 `B` row with the FP32 shrink | added to the reduced gate and up |
-| small-T MMA (2 ≤ T ≤ 4096; T ≤ 256 under `AllowA8`) | BF16 MMA, the FP32 shrink split into a BF16 high and low pair | added after the split-K fold |
-| split-half MMA (T > 4096) | the same BF16 high/low MMA | seeds the accumulators before the K loop |
-| INT8 row-split (`AllowA8`, T > 256) | the same BF16 high/low MMA | seeds the accumulators before the K loop |
+| GEMV (`A16Only`, T=1) | FP32 dot of the stored BF16 `B` row with the FP32 shrink | added to the reduced gate and up |
+| small-T MMA (`A16Only`, 2 ≤ T ≤ 4096) | BF16 MMA, the FP32 shrink split into a BF16 high and low pair | added after the split-K fold |
+| split-half MMA (`A16Only`, T > 4096) | the same BF16 high/low MMA | seeds the accumulators before the K loop |
+| INT8 row-split (`AllowA8`, every T) | the same BF16 high/low MMA | seeds the accumulators before the K loop |
 
 The high/low pair keeps about 16 significand bits of each shrink value, so the routes round the
 addend differently and add it at different points of the base reduction. This is accepted
@@ -709,10 +709,10 @@ Each Op is checked against an FP64 oracle that exact-decodes the packed parents 
 factors and evaluates the corrected projection from the represented BF16 `x`, under the
 uncorrected Op's A16 or A8 criterion. `tests/ops/linear_swiglu/test_q4_lora.cpp` covers
 `silu(g + dg) * (u + du)` over a rank-64 bank at T = 1, 2, 7, 33, 64, 65, 129 and 4100 under A16
-and T = 257, 300, 513 and 4100 under A8, with mixed per-column selectors at call ranks 64 and 32,
-ranks below the stored rank, gate-only and up-only groups, all-negative selectors, and the exact
-workspace peak. It also runs the controlled cancellation of §3.1 on each route against that
-route's own error model. `tests/ops/linear_add/test_q5_lora.cpp`,
+and T = 1, 2, 33, 129, 300, 513 and 4100 under A8, with mixed per-column selectors at call ranks
+64 and 32, ranks below the stored rank, gate-only and up-only groups, all-negative selectors, and
+the exact workspace peak. It also runs the controlled cancellation of §3.1 on each route against
+that route's own error model. `tests/ops/linear_add/test_q5_lora.cpp`,
 `tests/ops/test_attn_input_proj_lora.cpp` and `tests/ops/test_gdn_input_proj_lora.cpp` share one
 harness (`tests/ops/lora/projection_lora_test_common.{h,cpp}`) over a rank-64 bank. At the real
 27B shapes each test reaches every route of its Op, up to T = 4100 under A8 and, for the two input

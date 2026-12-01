@@ -71,7 +71,9 @@ int main() {
             {"A16", ops::LinearPolicy::A16Only, kA16, {1, 2, 33, 64, 65, 4097, 4224, 4300}},
             {"A8", ops::LinearPolicy::AllowA8, kA8, {1, 300, 4100}},
         };
-        const int failures = run(gdn_op(), parents, cases, 4401U);
+        int failures = run(gdn_op(), parents, cases, 4401U);
+        failures += run_call_invariance(gdn_op(), parents, ops::LinearPolicy::AllowA8,
+                                        kInvarianceWidth, kInvarianceWindows, true, 4411U);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " GdnInputProj LoRA correctness\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
