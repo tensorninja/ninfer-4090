@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/ops/lora.h"
 
 #include <cuda_runtime.h>
 
@@ -114,6 +115,70 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
  * @param[in] stream CUDA stream on which execution is enqueued.
  */
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
+
+/**
+ * Banked low-rank correction of the projection, for the LoRA form below.
+ *
+ * `group` carries exactly one site whose A is `[stored_rank, K]`; it may be inactive.
+ * `adapter_index` routes the T columns as ops::lora_delta_add does: one entry for the whole call,
+ * one per column, or one per equal run of columns, and a negative entry leaves its columns
+ * uncorrected. `b_rows` is empty or a contiguous I32 `[N]` row map: output row n reads B row
+ * `b_rows[n]`, each in `[0, site.n)`. Without a map, output row n reads B row n and `site.n` is N.
+ */
+struct LinearLora {
+    LoraGroup group;
+    Tensor adapter_index;
+    Tensor b_rows;
+};
+
+/**
+ * Returns the transient capacity of the LoRA form for every T in the inclusive
+ * [min_tokens,max_tokens] interval, with `lora_rank` the largest leading rank any call evaluates.
+ * Invalid profiles, ranks or intervals throw.
+ */
+[[nodiscard]] std::size_t
+linear_lora_workspace_capacity_bytes(QType qtype, std::int32_t output_rows, std::int32_t input_rows,
+                                     std::int32_t lora_rank, std::int32_t min_tokens,
+                                     std::int32_t max_tokens);
+
+/**
+ * @brief The A16 projection with a banked low-rank correction.
+ *
+ * @details With `r = group.rank`, `a = adapter_index[t / (T / adapter_index.ne[0])]` and
+ * `m(n)` the B row of output row n,
+ *
+ *   ideal[n,t] = Linear(x,w)[n,t] + B[a][m(n), :r] . (A[a][:r, :] x[:,t])
+ *
+ * when a >= 0, and the uncorrected value otherwise.
+ *
+ * @par Supported execution domain
+ * The output head: W8G32_F16S RowSplit `[248320,5120]` at every positive T, without a row map.
+ * The MTP draft head: Q4G64_F16S RowSplit `[131072,5120]` at T in 1..8, whose rows are a
+ * shortlist of the vocabulary; it requires the row map onto the vocabulary-wide site
+ * (`site.n` = 248320). Every other weight has no LoRA form.
+ *
+ * @par Numerical contract
+ * The oracle exact-decodes the weight and the factors and evaluates `ideal` naively in FP64 from
+ * the represented BF16 x. Every route adds the correction to its FP32 projection before the one
+ * BF16 store, and each route is the base route Linear selects at the same T. `A x` is a private
+ * FP32 intermediate computed with the reduction tree of ops::lora_delta_add, so it does not depend
+ * on the call width. The W8 small-T and MMA routes expand it with BF16 MMAs over its BF16 hi and
+ * lo halves after the base K loop; the Q4 routes add one FP32 dot per element. That is accepted
+ * reassociation held to the A16 criterion. A column whose adapter index is negative, and every
+ * column of a call whose site is inactive, is value-identical to the uncorrected Linear; so is an
+ * element whose computed correction is exactly zero. Value-identical is bit-identical, except that
+ * the W8 MMA route (T >= 34) adds exact zeros to such an element, and to a negative-index column
+ * that shares a warp tile with corrected columns, so a negative zero may become a positive zero.
+ *
+ * @par Precondition
+ * Every factor value of every banked adapter is finite (ops::LoraGroup).
+ *
+ * @par Workspace
+ * Caller-owned transient storage reported by linear_lora_workspace_capacity_bytes(), scoped to
+ * the call. x, out, the factors, the selectors, the row map and live workspace must not overlap.
+ */
+void linear(const Tensor& x, const Weight& w, const LinearLora& lora, Tensor& out,
+            WorkspaceArena& workspace, cudaStream_t stream);
 
 /** Affine projection: out[n,t] = bias[n] + sum_k w[n,k] * x[k,t]. Same BF16 A16
  * matrix/layout contract as linear; contiguous, non-overlapping BF16 bias [N].

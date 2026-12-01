@@ -339,7 +339,7 @@ int run_cancellation(const OpSpec& op, std::span<const Weight> device_parents,
                 const std::size_t index = static_cast<std::size_t>(t) * plane.rows + row;
                 double value            = base[p][index];
                 if (adapter_of(t) >= 0) {
-                    value += factors.delta(op, plane.site, adapter_of(t), plane.site_row + row, t,
+                    value += factors.delta(op, plane.site, adapter_of(t), plane.site_row_of(row), t,
                                            kRank);
                 }
                 exact[p][index] = value;
@@ -401,6 +401,95 @@ int run_cancellation(const OpSpec& op, std::span<const Weight> device_parents,
         std::cerr << label << ": the uncorrected formula also passes the criterion\n";
         ++failures;
     }
+    return failures;
+}
+
+// A captured decode or verify graph replays across slot occupants: its selectors are device
+// resident. Capture the corrected Op at the bank rank with every column on adapter 0, rewrite the
+// selectors between replays (mixed adapters and skips, then all negative), and check each replay:
+// corrected columns against the oracle, negative columns against the uncorrected Op bit for bit.
+int run_graph_replay(const OpSpec& op, std::span<const Weight> device_parents,
+                     const ProfileCase& profile, const Tensor& x, std::int32_t tokens,
+                     const std::vector<std::vector<double>>& base, const Factors& factors,
+                     const std::vector<std::vector<std::uint16_t>>& base_bits,
+                     WorkspaceArena& workspace) {
+    const std::string label = profile.label + " graph replay T=" + std::to_string(tokens);
+    std::vector<std::int32_t> selectors(static_cast<std::size_t>(tokens), 0);
+    const DeviceBuffer device_selectors = to_device(selectors);
+    const ops::LoraGroup group =
+        make_group(op, factors, kStoredRank, std::vector<bool>(op.sites.size(), true));
+    const Tensor adapter_index(device_selectors.p, DType::I32, {tokens});
+    Outputs out = make_outputs(op, tokens, {});
+
+    cudaStream_t stream  = nullptr;
+    cudaGraph_t graph    = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate");
+    workspace.reset();
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+               "cudaStreamBeginCapture");
+    op.graph_run(x, device_parents, group, adapter_index, out.tensors, workspace, stream);
+    cuda_check(cudaStreamEndCapture(stream, &graph), "cudaStreamEndCapture");
+    cuda_check(cudaGraphInstantiate(&exec, graph, 0), "cudaGraphInstantiate");
+
+    int failures = 0;
+    const std::array<std::array<std::int32_t, 3>, 3> cycles{{{0, 0, 0}, {1, 0, -1}, {-1, -1, -1}}};
+    for (const auto& cycle : cycles) {
+        for (std::int32_t t = 0; t < tokens; ++t) {
+            selectors[static_cast<std::size_t>(t)] = cycle[static_cast<std::size_t>(t % 3)];
+        }
+        cuda_check(cudaMemcpy(device_selectors.p, selectors.data(),
+                              selectors.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice),
+                   "selector rewrite");
+        cuda_check(cudaGraphLaunch(exec, stream), "cudaGraphLaunch");
+        cuda_check(cudaStreamSynchronize(stream), "graph replay");
+        const std::string replay = label + " selectors {" + std::to_string(cycle[0]) + "," +
+                                   std::to_string(cycle[1]) + "," + std::to_string(cycle[2]) + "}";
+        std::vector<std::vector<std::uint16_t>> bits;
+        for (std::size_t index = 0; index < op.outputs.size(); ++index) {
+            failures += out.buffers[index].verify_guards(replay);
+            bits.push_back(read_bits(out.buffers[index],
+                                     static_cast<std::size_t>(op.outputs[index]) * tokens));
+        }
+        std::vector<double> actual;
+        std::vector<double> reference;
+        std::vector<double> uncorrected;
+        for (std::size_t p = 0; p < op.planes.size(); ++p) {
+            const PlaneSpec& plane           = op.planes[p];
+            const auto output                = static_cast<std::size_t>(plane.output);
+            const std::vector<double> values = plane_values(op, plane, bits[output], tokens);
+            for (std::int32_t t = 0; t < tokens; ++t) {
+                const std::int32_t adapter = selectors[static_cast<std::size_t>(t)];
+                if (adapter < 0) {
+                    if (!plane_column_equal(op, plane, bits[output], base_bits[output], t)) {
+                        std::cerr << replay << ": uncorrected column " << t
+                                  << " differs from the uncorrected Op\n";
+                        ++failures;
+                    }
+                    continue;
+                }
+                for (std::int32_t row = 0; row < plane.rows; ++row) {
+                    const std::size_t index = static_cast<std::size_t>(t) * plane.rows + row;
+                    actual.push_back(values[index]);
+                    uncorrected.push_back(base[p][index]);
+                    reference.push_back(base[p][index] + factors.delta(op, plane.site, adapter,
+                                                                       plane.site_row_of(row), t,
+                                                                       kStoredRank));
+                }
+            }
+        }
+        if (actual.empty()) { continue; }
+        failures += verify_reduction(replay, actual, reference, profile.criterion);
+        const ReductionStats stats = compute_reduction_stats(
+            actual.data(), uncorrected.data(), static_cast<std::int64_t>(actual.size()));
+        if (reduction_passes(stats, static_cast<std::int64_t>(actual.size()), profile.criterion)) {
+            std::cerr << replay << ": the uncorrected formula also passes the criterion\n";
+            ++failures;
+        }
+    }
+    cuda_check(cudaGraphExecDestroy(exec), "cudaGraphExecDestroy");
+    cuda_check(cudaGraphDestroy(graph), "cudaGraphDestroy");
+    cuda_check(cudaStreamDestroy(stream), "cudaStreamDestroy");
     return failures;
 }
 
@@ -524,8 +613,8 @@ int run_case(const OpSpec& op, std::span<const Weight> device_parents, const Pro
                         uncorrected[index]         = value;
                         const std::int32_t adapter = adapter_of(t);
                         if (adapter >= 0) {
-                            value += factors.delta(op, plane.site, adapter, plane.site_row + row, t,
-                                                   scenario.rank);
+                            value += factors.delta(op, plane.site, adapter, plane.site_row_of(row),
+                                                   t, scenario.rank);
                         }
                         reference[index] = value;
                     }
@@ -547,6 +636,10 @@ int run_case(const OpSpec& op, std::span<const Weight> device_parents, const Pro
                 std::cerr << label << ": the uncorrected formula also passes the criterion\n";
                 ++failures;
             }
+        }
+        if (op.graph_run && !op.residual) {
+            failures += run_graph_replay(op, device_parents, profile, x, tokens, base, factors,
+                                         base_bits, workspace);
         }
     }
     std::cout << profile.label << ": " << (failures == 0 ? "OK" : "FAIL") << '\n';
@@ -592,7 +685,7 @@ int run(const OpSpec& op, std::span<const ParentSpec> parent_specs,
             for (std::int32_t row = 0; row < plane.rows; row += 61) {
                 base_sample.push_back(base[p][static_cast<std::size_t>(t) * plane.rows + row]);
                 delta_sample.push_back(
-                    factors.delta(op, 0, 0, plane.site_row + row, t, kStoredRank));
+                    factors.delta(op, 0, 0, plane.site_row_of(row), t, kStoredRank));
             }
         }
     }

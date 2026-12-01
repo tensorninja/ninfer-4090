@@ -171,6 +171,12 @@ int main() {
     } catch (const std::invalid_argument&) { dflash_dynamic_vision_rejected = true; }
     failures +=
         check(dflash_dynamic_vision_rejected, "DFlash and dynamic Vision were accepted together");
+    bool dflash_lora_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens", "7",
+                     "--lora-dir", "adapters"});
+    } catch (const std::invalid_argument&) { dflash_lora_rejected = true; }
+    failures += check(dflash_lora_rejected, "DFlash and a LoRA directory were accepted together");
 
     const ServeOptions dspark =
         parse({"ninfer-serve", "model.ninfer", "--spec", "dspark", "--draft-tokens", "7"});

@@ -1,5 +1,7 @@
 #include "ninfer/ops/linear.h"
 
+#include "core/layout.h"
+#include "ops/common/lora_expand.h"
 #include "ops/linear/bf16/bf16_config.h"
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
@@ -9,6 +11,7 @@
 #include "ops/linear/q6/q6_dispatch.h"
 #include "ops/linear/w8/w8_dispatch.h"
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -102,7 +105,89 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
     throw std::invalid_argument("linear: unsupported weight qtype");
 }
 
+// The LoRA form's registered problems.
+constexpr std::int32_t kVocabulary    = 248320;
+constexpr std::int32_t kHidden        = 5120;
+constexpr std::int32_t kDraftHeadRows = 131072;
+constexpr std::int32_t kDraftHeadMaxT = 8;
+
+constexpr std::array<detail::LoraExpandSiteSpec, 1> kLoraSites{{{kVocabulary, 0}}};
+
+bool is_output_head(QType qtype, std::int32_t n, std::int32_t k) {
+    return qtype == QType::W8G32_F16S && n == kVocabulary && k == kHidden;
+}
+
+bool is_draft_head(QType qtype, std::int32_t n, std::int32_t k) {
+    return qtype == QType::Q4G64_F16S && n == kDraftHeadRows && k == kHidden;
+}
+
+void validate_lora_problem(QType qtype, std::int32_t n, std::int32_t k, std::int32_t min_tokens,
+                           std::int32_t max_tokens) {
+    if (min_tokens <= 0 || max_tokens < min_tokens) {
+        throw std::invalid_argument("linear LoRA: invalid token interval");
+    }
+    if (is_output_head(qtype, n, k)) { return; }
+    if (is_draft_head(qtype, n, k)) {
+        if (max_tokens > kDraftHeadMaxT) {
+            throw std::invalid_argument("linear LoRA: the draft head registers T 1..8");
+        }
+        return;
+    }
+    throw std::invalid_argument("linear LoRA: only the output head [248320,5120] W8 and the draft "
+                                "head [131072,5120] Q4 have a LoRA form");
+}
+
+void validate_row_map(const Weight& w, const Tensor& b_rows) {
+    if (!is_draft_head(w.qtype, w.n, w.k)) {
+        if (b_rows.data != nullptr) {
+            throw std::invalid_argument("linear LoRA: the output head takes no row map");
+        }
+        return;
+    }
+    if (b_rows.dtype != DType::I32 || !b_rows.is_contiguous() || b_rows.data == nullptr ||
+        b_rows.ne[0] != w.n || b_rows.ne[1] != 1 || b_rows.ne[2] != 1 || b_rows.ne[3] != 1) {
+        throw std::invalid_argument("linear LoRA: the draft head needs a contiguous I32 [N] row "
+                                    "map");
+    }
+}
+
 } // namespace
+
+std::size_t linear_lora_workspace_capacity_bytes(QType qtype, std::int32_t output_rows,
+                                                 std::int32_t input_rows, std::int32_t lora_rank,
+                                                 std::int32_t min_tokens, std::int32_t max_tokens) {
+    validate_lora_problem(qtype, output_rows, input_rows, min_tokens, max_tokens);
+    if (!detail::lora_expand_registered_rank(lora_rank)) {
+        throw std::invalid_argument("linear LoRA workspace: rank must be 8, 16, 32 or 64");
+    }
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(detail::lora_expand_shrink_bytes(lora_rank, 1, max_tokens));
+    return layout.peak_bytes(1);
+}
+
+void linear(const Tensor& x, const Weight& w, const LinearLora& lora, Tensor& out,
+            WorkspaceArena& workspace, cudaStream_t stream) {
+    validate_linear_semantics(x, w, out, LinearPolicy::A16Only);
+    validate_lora_problem(w.qtype, w.n, w.k, x.ne[1], x.ne[1]);
+    validate_row_map(w, lora.b_rows);
+    if (!detail::validate_lora_expand(lora.group, lora.adapter_index, kLoraSites, x.ne[0], x.ne[1],
+                                      "linear")) {
+        dispatch_linear(x, w, out, LinearPolicy::A16Only, nullptr, stream);
+        return;
+    }
+    auto scope                      = workspace.scope();
+    const detail::LoraExpand params = detail::prepare_lora_expand(x, lora.group, lora.adapter_index,
+                                                                  kLoraSites, workspace, stream);
+    if (is_output_head(w.qtype, w.n, w.k)) {
+        if (w.padded_shape[1] != w.k) {
+            throw std::invalid_argument("linear LoRA: the output head must not be K-padded");
+        }
+        detail::select_w8_vocabulary_lora_launch(x.ne[1])(x, w, out, params, stream);
+        return;
+    }
+    detail::launch_q4_draft_head_lora(x, w, out, params,
+                                      static_cast<const std::int32_t*>(lora.b_rows.data), stream);
+}
 
 std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_rows,
                                             std::int32_t input_rows, LinearPolicy policy,

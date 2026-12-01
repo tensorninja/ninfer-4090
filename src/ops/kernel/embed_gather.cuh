@@ -179,4 +179,105 @@ __launch_bounds__(256) __global__
     }
 }
 
+inline constexpr std::int32_t kEmbedGatherW8LoraD         = 5120;
+inline constexpr std::int32_t kEmbedGatherW8LoraBlock     = 128;
+inline constexpr std::int32_t kEmbedGatherW8LoraPerThread = 8;
+inline constexpr std::int32_t kEmbedGatherW8LoraMaxRank   = 64;
+inline constexpr std::int32_t kEmbedGatherW8LoraRowBlocks =
+    kEmbedGatherW8LoraD / (kEmbedGatherW8LoraBlock * kEmbedGatherW8LoraPerThread);
+
+struct EmbedGatherW8Lora {
+    const __nv_bfloat16* a; // adapter 0's [stored_rank, vocab]
+    const __nv_bfloat16* b; // adapter 0's [D, stored_rank]
+    std::int64_t a_stride;  // elements between adapters
+    std::int64_t b_stride;
+    const std::int32_t* adapters;
+    std::int32_t adapter_span; // 0: entry 0 routes every token
+    std::int32_t rank;         // leading rank evaluated, a multiple of 8
+    std::int32_t stored_rank;  // B row pitch
+    std::int32_t vocab;        // A row pitch
+};
+
+// One CTA per (token, D slice of 1024): each thread decodes eight consecutive values of one W8
+// group and adds, where its token's selector is non-negative, the FP32 dot of each value's BF16 B
+// row with the token's A column, rounding once. A correction of exactly zero keeps the base bits.
+__launch_bounds__(kEmbedGatherW8LoraBlock) __global__
+    void embed_gather_w8_lora_kernel(const std::int32_t* __restrict__ ids,
+                                     const std::uint8_t* __restrict__ codes,
+                                     const std::uint8_t* __restrict__ scales,
+                                     __nv_bfloat16* __restrict__ out, std::int32_t padded_d,
+                                     EmbedGatherW8Lora lora) {
+    __shared__ __align__(16) float column[kEmbedGatherW8LoraMaxRank];
+    const int t       = static_cast<int>(blockIdx.x) / kEmbedGatherW8LoraRowBlocks;
+    const int slice   = static_cast<int>(blockIdx.x) - t * kEmbedGatherW8LoraRowBlocks;
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int row     = __ldg(ids + t);
+    const int adapter = __ldg(lora.adapters + (lora.adapter_span == 0 ? 0 : t / lora.adapter_span));
+    if (adapter >= 0) {
+        if (tid < lora.rank) {
+            column[tid] =
+                __bfloat162float(lora.a[adapter * lora.a_stride +
+                                        static_cast<std::int64_t>(tid) * lora.vocab + row]);
+        }
+        __syncthreads();
+    }
+
+    const int d           = (slice * kEmbedGatherW8LoraBlock + tid) * kEmbedGatherW8LoraPerThread;
+    const std::int32_t kg = padded_d / kEmbedGatherW8Group;
+    const std::int64_t group_index = static_cast<std::int64_t>(row) * kg + d / kEmbedGatherW8Group;
+    const std::uint16_t scale_bits =
+        static_cast<std::uint16_t>(scales[group_index * 2]) |
+        static_cast<std::uint16_t>(static_cast<std::uint16_t>(scales[group_index * 2 + 1]) << 8);
+    const float scale  = __half2float(__ushort_as_half(scale_bits));
+    const uint2 packed = *reinterpret_cast<const uint2*>(codes + group_index * kEmbedGatherW8Group +
+                                                         d % kEmbedGatherW8Group);
+    float values[kEmbedGatherW8LoraPerThread];
+#pragma unroll
+    for (int i = 0; i < kEmbedGatherW8LoraPerThread; ++i) {
+        const std::uint32_t word = i < 4 ? packed.x : packed.y;
+        const auto code          = static_cast<std::int8_t>((word >> ((i & 3) * 8)) & 0xffu);
+        values[i]                = static_cast<float>(code) * scale;
+    }
+    if (adapter >= 0) {
+        const __nv_bfloat16* b_rows =
+            lora.b + adapter * lora.b_stride + static_cast<std::int64_t>(d) * lora.stored_rank;
+#pragma unroll
+        for (int i = 0; i < kEmbedGatherW8LoraPerThread; ++i) {
+            const __nv_bfloat16* b_row = b_rows + static_cast<std::int64_t>(i) * lora.stored_rank;
+            float delta                = 0.0f;
+            for (int j = 0; j < lora.rank; j += 8) {
+                const uint4 bits    = __ldg(reinterpret_cast<const uint4*>(b_row + j));
+                const auto* weights = reinterpret_cast<const __nv_bfloat162*>(&bits);
+                const float4 low    = *reinterpret_cast<const float4*>(column + j);
+                const float4 high   = *reinterpret_cast<const float4*>(column + j + 4);
+                const float2 w0     = __bfloat1622float2(weights[0]);
+                const float2 w1     = __bfloat1622float2(weights[1]);
+                const float2 w2     = __bfloat1622float2(weights[2]);
+                const float2 w3     = __bfloat1622float2(weights[3]);
+                delta               = fmaf(w0.x, low.x, delta);
+                delta               = fmaf(w0.y, low.y, delta);
+                delta               = fmaf(w1.x, low.z, delta);
+                delta               = fmaf(w1.y, low.w, delta);
+                delta               = fmaf(w2.x, high.x, delta);
+                delta               = fmaf(w2.y, high.y, delta);
+                delta               = fmaf(w3.x, high.z, delta);
+                delta               = fmaf(w3.y, high.w, delta);
+            }
+            if (delta != 0.0f) { values[i] += delta; }
+        }
+    }
+
+    union {
+        uint4 raw;
+        __nv_bfloat162 pairs[4];
+    } result;
+
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        result.pairs[pair] = __floats2bfloat162_rn(values[2 * pair], values[2 * pair + 1]);
+    }
+    *reinterpret_cast<uint4*>(out + static_cast<std::int64_t>(t) * kEmbedGatherW8LoraD + d) =
+        result.raw;
+}
+
 } // namespace ninfer::ops

@@ -28,21 +28,29 @@ void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
     configure_text_card(card, state.execution, state.sampling, state.current_state_slot,
                         state.turn_checkpoint_state_slot, state.mtp_proposal_extent,
                         state.adapter);
+    card.bind_uniform_adapter(state.execution.device.stream);
 
     Tensor position_view = state.execution.io.mtp->target_positions.slice(0, 0, 1);
     ops::set_i32_scalar(position_view, position, state.execution.device.stream);
     Tensor mtp_hidden         = state.execution.io.mtp->ar_hidden;
     Tensor logits             = state.execution.io.logits.slice(1, 0, 1);
     Tensor draft0             = state.execution.io.mtp->draft_tokens.slice(0, 0, 1);
-    Tensor rope_position_view = state.execution.work.alloc(DType::I32, {1, 3});
-    CUDA_CHECK(cudaMemcpyAsync(rope_position_view.data, rope_position.data(),
-                               rope_position.size_bytes(), cudaMemcpyHostToDevice,
-                               state.execution.device.stream));
-    const auto bridge_visible = static_cast<std::uint32_t>(position + 1);
-    const ops::GqaExecutionEnvelope bridge_envelope{bridge_visible, bridge_visible};
-    card.mtp_forward_batch(next_token, previous_hidden, position_view, bridge_envelope, mtp_hidden,
-                           build_proposal ? 0 : -1, build_proposal ? &logits : nullptr,
-                           build_proposal ? &draft0 : nullptr, &rope_position_view, next_embedding);
+    {
+        // The explicit three-axis position lives only for the bridge call; each later proposal
+        // step allocates its own position in the same place, which is what the workspace plan
+        // reserves (one position after the selector).
+        auto bridge_scope         = state.execution.work.scope();
+        Tensor rope_position_view = state.execution.work.alloc(DType::I32, {1, 3});
+        CUDA_CHECK(cudaMemcpyAsync(rope_position_view.data, rope_position.data(),
+                                   rope_position.size_bytes(), cudaMemcpyHostToDevice,
+                                   state.execution.device.stream));
+        const auto bridge_visible = static_cast<std::uint32_t>(position + 1);
+        const ops::GqaExecutionEnvelope bridge_envelope{bridge_visible, bridge_visible};
+        card.mtp_forward_batch(
+            next_token, previous_hidden, position_view, bridge_envelope, mtp_hidden,
+            build_proposal ? 0 : -1, build_proposal ? &logits : nullptr,
+            build_proposal ? &draft0 : nullptr, &rope_position_view, next_embedding);
+    }
     if (!build_proposal) { return; }
 
     if (state.mtp_proposal_extent == 0 ||
@@ -120,6 +128,9 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
         ops::speculative_prepare_verify_inputs(anchors, current_drafts, frontiers, current_extents,
                                                verify_ids, target_positions,
                                                state.execution.device.stream);
+        // Every target and draft call of the round reads each lane's corrections through this
+        // one device selector, which outlives them all.
+        if (adapters.data != nullptr) { card.set_active_adapters(&adapters); }
         target_verify_accept(state.execution, state.continuation_hidden_store, card,
                              TargetVerifyFrameView{
                                  .ids             = verify_ids,
@@ -128,7 +139,6 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                                  .valid_columns   = target_valid,
                                  .kv_table_rows   = text_rows,
                                  .lanes           = lanes,
-                                 .adapters        = adapters,
                                  .target_hidden   = target_hidden,
                                  .target_logits   = target_logits,
                                  .target_tokens   = target_tokens,

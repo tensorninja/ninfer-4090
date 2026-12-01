@@ -191,7 +191,8 @@ class RefModel:
             ids = torch.tensor(list(ids), device=self.device, dtype=torch.long)
         else:
             ids = ids.to(device=self.device, dtype=torch.long)
-        return weights.rows(self.binding.text.token_embedding, ids)
+        rows = weights.rows(self.binding.text.token_embedding, ids)
+        return rows if self.lora is None else self.lora.apply_token_embedding(ids, rows)
 
     @staticmethod
     def _tap(tap, name, value, *, phase, step, chunk, position):
@@ -235,17 +236,21 @@ class RefModel:
             head = self.binding.text.draft_head
             logits = linear(last, weights.tensor(head.weight))[0]
             ids = weights.tensor(head.token_ids).long()
+            if self.lora is not None:
+                # The shortlist rows are rows of lm_head, so they carry its delta.
+                logits = self.lora.apply_output_head(last, logits, ids)
             full = torch.full((CFG.vocab,), -torch.inf, device=self.device, dtype=torch.float32)
             full[ids] = logits.float()
             return full
 
         head = self.binding.text.output_head
         if weights.representation(head) == "decoded":
-            return (last @ weights.tensor(head).t())[0]
-        logits = torch.empty(CFG.vocab, device=self.device, dtype=torch.bfloat16)
-        for row0, row1, weight in weights.chunks(head):
-            logits[row0:row1] = (last @ weight.t())[0]
-        return logits
+            logits = (last @ weights.tensor(head).t())[0]
+        else:
+            logits = torch.empty(CFG.vocab, device=self.device, dtype=torch.bfloat16)
+            for row0, row1, weight in weights.chunks(head):
+                logits[row0:row1] = (last @ weight.t())[0]
+        return logits if self.lora is None else self.lora.apply_output_head(last, logits)
 
     def _prefill_text_chunk(
         self, part: list[int], chunk: int, tap

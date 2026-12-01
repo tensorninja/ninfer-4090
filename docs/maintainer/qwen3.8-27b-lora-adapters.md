@@ -96,8 +96,8 @@ From `transformers/models/qwen3_5/modeling_qwen3_5.py`:
 A LoRA delta is an additive correction to a projection's output, so a site is servable wherever
 the engine materializes that output before anything nonlinear reads it, or where the Op that fuses
 the projection with its nonlinearity takes the correction itself. Every linear of the text decoder
-layers meets one of the two on the groupwise-int artifact. The two vocabulary endpoints are
-unregistered for different reasons and are listed separately at the foot of the table.
+layers meets one of the two on the groupwise-int artifact. The two vocabulary endpoints at the
+foot of the table meet it on every artifact whose endpoints are W8.
 
 | HF module | NInfer call site | Served | Reason |
 |---|---|:--:|---|
@@ -109,27 +109,31 @@ unregistered for different reasons and are listed separately at the foot of the 
 | `in_proj_qkv`, `in_proj_z` | LoRA forms of `ops::gdn_input_proj_conv_snapshot` / `_record` (verify, decode) and `ops::gdn_input_proj` (prefill) | yes, groupwise-int only | the leaf writes the projection as BF16 before the causal conv and its SiLU read it, so the delta lands there (§3.1). The NVFP4 single-parent projection has no LoRA form, so that profile refuses these two sites at discovery |
 | `gate_proj`, `up_proj` | LoRA form of `ops::linear_swiglu` | yes, groupwise-int only | the delta must land before `silu(g) * u`, and `silu(g+dg)*(u+du)` does not decompose into `silu(g)*u + f(dg,du)`. The fused routes never materialize `g` or `u`, so the Q4 Op adds both deltas to its FP32 gate and up itself (§3.1). NVFP4 `linear_swiglu` has no LoRA form, so that profile refuses these two sites at discovery |
 | `in_proj_a`, `in_proj_b` | LoRA form of `ops::gdn_norm_gating_proj` | yes, groupwise-int only | `[48,5120]` each. The control projection feeds `-exp(A_log) * softplus(a + dt_bias)` and `sigmoid(b)` without storing `a` or `b`, so the Op adds both deltas to its FP32 projection before the activations (§3.1, §5.1). The NVFP4 profile refuses these two sites at discovery with the other four |
-| `lm_head` | `ops::linear` into `logits` | **no** | **not structural.** The destination is already a plain contiguous BF16 `[248320,T]` and satisfies the `lora_delta_add` contract. Excluded because this site table and its object names are layer-indexed, and because `text/draft_head` is a row gather of `lm_head`. An unmirrored delta desynchronizes MTP proposals from the target |
-| `embed_tokens` | `ops::embedding` | **no** | a gather, not a matmul: no `[N,T]` destination exists for `B @ (A @ x)`. Needs a new Op computing `out[:,t] += B @ A[:,ids[t]]` |
+| `lm_head` | LoRA form of `ops::linear` into `logits`, and of the MTP draft head | yes, W8 endpoints | the W8 routes add `B (A h)` to their FP32 logits before the one BF16 rounding. `text/draft_head` is a row gather of `lm_head`, so the draft head takes the same correction through its row map and MTP proposals stay in step with the target (§3.4) |
+| `embed_tokens` | LoRA form of `ops::embedding` | yes, W8 endpoints | a gather, so the correction is a gather too: `B A[:, id]` joins the decoded FP32 row before its one rounding (§3.4) |
 
-The vocabulary endpoints are a different case: `lm_head` is a policy exclusion rather than a
-structural one, and `embed_tokens` needs a new Op rather than a modified epilogue. Training-side
-module roles and experimental modules are owned by the training pipeline's Qwen3.8-27B target
-profile, outside this repository; `convert_lora.py` remains authoritative at the handoff and rejects every
-unsupported module by name.
+The vocabulary endpoints are model-level sites, one instance each rather than one per layer. Both
+registered artifacts bind them as W8 (`groupwise-int` with `GroupwiseIntW8Endpoints`, and
+`nvfp4`), so both profiles serve them. A Q6-endpoint groupwise-int artifact has no LoRA form for
+either and refuses them at discovery. Training-side module roles and experimental modules are owned
+by the training pipeline's Qwen3.8-27B target profile, outside this repository; `convert_lora.py`
+remains authoritative at the handoff and rejects every unsupported module by name.
 
 **Served target-module set:**
 
 ```
 ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj", "out_proj",
- "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"]
+ "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "lm_head", "embed_tokens"]
 ```
 
 `out_proj` is `linear_attn.out_proj`; PEFT matches on the leaf name and it does not collide with
 `self_attn.o_proj`. Together these cover the complete attention block in all 16 full-attention
-layers, the whole MLP in all 64 layers, and every projection of all 48 GDN layers. These twelve
+layers, the whole MLP in all 64 layers, and every projection of all 48 GDN layers. The first twelve
 leaf names are what a PEFT all-linear adapter for this model records as its `target_modules`, so
-such an adapter converts as published.
+such an adapter converts as published. `all-linear` never includes the last two. PEFT drops the
+output embedding from it, and `embed_tokens` is an `nn.Embedding`, not a `Linear`. An adapter trains
+them only when its `target_modules` names them, and the converter refuses an `all-linear` config
+whose weights file holds vocabulary factors.
 
 `convert_lora.py` **hard-rejects** an adapter that trained any excluded module rather than
 silently dropping it, and derives the site set from the factor pairs actually present. Supported
@@ -153,22 +157,28 @@ into its union profile at the pool's maximum rank (§6.8).
 | `mlp/up` | 64 | `[r,5120]` | `[17408,r]` | FP32 up inside `ops::linear_swiglu`, before the product |
 | `gdn/a` | 48 | `[r,5120]` | `[48,r]` | FP32 `a` inside `ops::gdn_norm_gating_proj`, before `softplus(a + dt_bias)` |
 | `gdn/b` | 48 | `[r,5120]` | `[48,r]` | FP32 `b` inside `ops::gdn_norm_gating_proj`, before `sigmoid(b)` |
+| `output_head` | model | `[r,5120]` | `[248320,r]` | FP32 logits inside `ops::linear`, and the draft head's FP32 logits through its row map |
+| `token_embedding` | model | `[r,248320]` | `[5120,r]` | FP32 decoded row inside `ops::embedding` |
 
 At `r=16` with every site: **116,727,808 parameters**, **233.5 MB** BF16, **1,008 tensor objects**
 per adapter. The eleven sites without the GDN control projections are 108,789,760 parameters,
 217.6 MB and 816 objects, so `gdn/a` and `gdn/b` add 7,938,048 parameters (7.3 %). The nine sites
 without gate/up or the control projections are 62,652,416 parameters, 125.3 MB and 560 objects.
 The seven sites without the GDN inputs or gate/up are 42,205,184 parameters, 84.4 MB and 368
-objects.
+objects. The two vocabulary sites add 4,055,040 parameters each, 8,110,080 (16.2 MB) and four
+objects together, so all fifteen are 124,837,888 parameters, 249.7 MB and 1,012 objects.
 
 `lora_pool_spec(WeightsProfile)` in `src/targets/qwen3_8_27b/impl/load/lora_bindings.cpp`
-chooses the site table per weights profile. The groupwise-int profile registers all thirteen. The
-NVFP4 profile registers seven and lists the GDN input, MLP gate/up and GDN control objects as
-unserved. Discovery rejects an adapter that carries one with an error that names the object and
-tells the user to convert without those modules or to serve on the groupwise-int artifact. The table
-appends each addition after the sites it already held: the GDN input sites follow the original
-sites, gate/up follow them, and the GDN control sites come last. Adding a site never moves the slab
-offsets of the sites before it, and a 7-site adapter's offsets are the same in either profile.
+chooses the site table per weights profile. The groupwise-int W8-endpoint profile registers all
+fifteen. The NVFP4 profile registers nine, the seven original sites and the two vocabulary sites,
+and lists the GDN input, MLP gate/up and GDN control objects as unserved. Discovery rejects an
+adapter that carries one with an error that names the object and tells the user to convert without
+those modules or to serve on the groupwise-int artifact. A Q6-endpoint groupwise-int profile
+registers the thirteen layer sites and lists the vocabulary objects as unserved, with the remedy to
+convert without `lm_head` and `embed_tokens`. The table appends each addition after the sites it
+already held: the GDN input sites follow the original sites, gate/up follow them, the GDN control
+sites follow those, and the vocabulary sites come last. Adding a site never moves the slab offsets
+of the sites before it, and a 7-site adapter's offsets are the same in every profile.
 
 The two GDN input sites read the layer's normed hidden state `h` and correct the BF16 projection
 before the causal conv reads it. `delta = B @ A` row-slices exactly like the base projection, so
@@ -331,6 +341,48 @@ target-profile change. At rank 16 per slot, the GDN inputs cost about 41 MB more
 92 MB (369 MB at rank 64) and the GDN control projections about 16 MB, plus the adapted
 `linear_swiglu` and `gdn_norm_gating_proj` time in §8.
 
+### 3.4 The vocabulary sites
+
+`output_head` corrects the logits of the output projection:
+
+```
+logits[n, t] = bf16(fp32(lm_head h)[n, t] + B_head[n, :] (A_head h[:, t]))
+```
+
+`token_embedding` corrects every gathered row:
+
+```
+x[:, t] = bf16(decode(embed_tokens)[ids[t], :] + B_embed A_embed[:, ids[t]])
+```
+
+That is PEFT's embedding LoRA: `lora_embedding_A [r, vocab]` is the `A [r, K]` of the linear form
+applied to a one-hot input, and `lora_embedding_B [hidden, r]` its `B`. The converter stores both in
+PEFT orientation with no transpose.
+
+The 27B checkpoint does not tie its embeddings (`tie_word_embeddings = false`), and the artifact
+binds `text/token_embedding` and `text/output_head` as separate W8 tables. So the two sites are
+independent, and an adapter may train either alone.
+
+Every head call takes the correction: the prefill's last token, `schedule::sample_from_hidden`
+after a zero-suffix reuse, ordinary decode, target verify, and the MTP proposals. Every embedding
+call takes it too: prefill chunks, decision and embedding state and branch passes, decode, verify,
+the MTP stem and the pre-embedded MTP prompt of a multimodal prefill. Decision and embedding
+requests never run the head, but their states read the corrected embedding.
+
+The MTP draft reuses the target's embedding and output head. With `--lm-head-draft` its proposal
+head is `text/draft_head`, the Q4 rows of `lm_head` listed by `text/draft_head_token_ids`. Its LoRA
+form reads B row `draft_head_token_ids[n]` for output row n, so the draft scores each shortlisted
+token with the same adapted head the target uses. The MTP decoder layer itself carries no adapter
+(§6.7). The single-sequence MTP bridge binds the request's adapter the way a prefill chunk does, and
+the batched MTP round binds one per-lane selector for its verify and draft calls. The DFlash
+drafter reads the base embedding and output head and has no LoRA form, so the Engine, the CLI and
+the server refuse `--spec dflash` with a LoRA directory at startup.
+
+A Vision placeholder column first gathers its placeholder token's corrected row and then
+`ops::scatter` overwrites the whole column with the Vision embedding. HF computes
+`inputs_embeds = embed_tokens(ids)`, with PEFT adding its delta inside that call, and then
+`masked_scatter`, so the placeholder columns end as exactly the Vision embedding in both.
+
 ## 4. Adapter artifact contract
 
 ### 4.1 Container
@@ -384,6 +436,10 @@ text/layers/{l}/gdn/a/lora_a                    [r,5120]     l in GDN layers
 text/layers/{l}/gdn/a/lora_b                    [48,r]
 text/layers/{l}/gdn/b/lora_a                    [r,5120]
 text/layers/{l}/gdn/b/lora_b                    [48,r]
+text/output_head/lora_a                         [r,5120]     model level, once
+text/output_head/lora_b                         [248320,r]
+text/token_embedding/lora_a                     [r,248320]   model level, once
+text/token_embedding/lora_b                     [5120,r]
 ```
 
 A site absent from the adapter is absent from the artifact; the binder plans a null site and the Op
@@ -424,9 +480,11 @@ Requires no base checkpoint. Validates `peft_type == "LORA"` and, when the confi
 `base_model_name_or_path` names Qwen3.8-27B. Rejects, each with its reason: DoRA (`use_dora` or
 stored magnitude vectors), QALoRA, LoRA bias terms, `bias != "none"`, `modules_to_save`, trainable
 token indices, per-module `rank_pattern`/`alpha_pattern`, layer subsets, a rank above 64, any
-vision-tower or MTP tensor, a module outside the text decoder layers, every module §3 does not
-serve, and a factor holding an Inf or NaN after the scale fold and BF16 cast. A site must cover
-every layer of its group.
+vision-tower or MTP tensor, a module outside the text decoder layers other than `lm_head` and
+`embed_tokens`, every module §3 does not serve, and a factor holding an Inf or NaN after the scale
+fold and BF16 cast. A site must cover every layer of its group. The `modules_to_save` and
+`trainable_token_indices` refusals name the remedy: list `lm_head` or `embed_tokens` in
+`target_modules` so the module trains as LoRA.
 
 The site set comes from the `lora_A`/`lora_B` pairs stored in the weights file, matched by dotted
 module path against the pinned text-layer inventory. `target_modules` may be a list of leaf or
@@ -440,6 +498,12 @@ base_model.model.model.layers.{l}.self_attn.q_proj.lora_A.weight
 ```
 
 PEFT convention: `lora_A.weight` is `[r, in_features]`, `lora_B.weight` is `[out_features, r]`.
+The vocabulary modules sit outside the layer stack. `lm_head` stores
+`base_model.model.lm_head.lora_{A,B}.weight`; `embed_tokens` stores
+`...embed_tokens.lora_embedding_A` `[r, 248320]` and `lora_embedding_B` `[5120, r]`, with no
+`.weight` suffix. When either module is targeted, PEFT's `save_embedding_layers="auto"` also saves
+the frozen `<module>.base_layer.weight`. The converter checks that its shape is `[248320, 5120]`,
+which refuses a resized vocabulary, and skips it.
 Writes a `<out>.conversion.json` report mirroring `tools/convert/qwen3_8/common/conversion.py:187-243`.
 
 ### 4.6 Decision adapters
@@ -645,8 +709,9 @@ that skipped columns and inactive sites keep a sentinel.
 
 ### 5.1 LoRA forms of the projection Ops
 
-Five Ops have an overload that takes `{group, adapter_index}` and adds the correction to their own
-FP32 sums. Four of them have the form only for the groupwise-int Q4/Q5 weights. The fifth,
+Five projection Ops have an overload that takes `{group, adapter_index}` and adds the correction to
+their own FP32 sums. `linear` and `embedding` have one for the two vocabulary sites, described after
+them. Four of them have the form only for the groupwise-int Q4/Q5 weights. The fifth,
 `gdn_norm_gating_proj`, is BF16 in both profiles and has the form only at the 27B geometry; only
 the groupwise-int site table registers its sites. The group carries the Op's registered sites in a
 fixed order, and any of them may be inactive:
@@ -815,6 +880,78 @@ each figure the minimum of 300 interleaved single launches with a 128 MiB L2 flu
 The added time includes the separate shrink launch and its second read of `h`. Across 48 layers it
 is about 0.20 ms per decode step and 1.0 ms per 1024-token prefill chunk.
 
+**`linear` on the two heads.** `ops::linear` has a LoRA form
+(`include/ninfer/ops/linear.h`, `ops::LinearLora`) registered for two problems. The output head is
+W8 `[248320,5120]` at every T. The MTP draft head is Q4 `[131072,5120]` at T = 1 to 8, with a
+required I32 row map: output row n reads B row `b_rows[n]` of the vocabulary-wide `output_head`
+site, and the runtime passes `draft_head_token_ids`. Each call runs the shrink of §5 into an FP32
+`[T][1][r]` plane, then the base route Linear selects at the same T with a correction:
+
+| Weight | T | Route | Where the correction enters |
+|---|---|---|---|
+| W8 head | 1 to 33 | small-T MMA | after the split-K fold, before the BF16 store, as a BF16 high/low MMA |
+| W8 head | 34 to 48 | MMA r64×16 c48 | at the store, after the K loop, as a BF16 high/low MMA |
+| W8 head | 49 to 64 | MMA r32 c64 | the same |
+| W8 head | 65 and up | MMA r64 c128, sliced into token blocks | the same, each slice reading its own selectors and shrink rows |
+| Q4 draft head | 1 | GEMV | one FP32 dot of the B row with the shrink, after the reduction |
+| Q4 draft head | 2 to 8 | small-T MMA | one FP32 dot per element, after the fold |
+
+The correction joins the FP32 logit before its one BF16 rounding, so the head keeps one rounding.
+The routes are the base routes, so a token's logits depend on T exactly as the uncorrected head's
+do. The logits are not state, and only the shrink has to be width invariant, which it is. A
+column whose selector is -1 keeps the uncorrected value. On the MMA routes (T >= 34) a mixed warp
+tile adds exact zero products to such a column, which can turn a negative zero into a positive zero
+and changes no other bit.
+`linear_lora_workspace_capacity_bytes` reports the shrink plane, and the family reserves it at every
+head call in the workspace plan.
+
+**`embedding`.** `ops::embedding` has a LoRA form (`include/ninfer/ops/embedding.h`,
+`ops::EmbeddingLora`) for the W8 table at D = 5120 and any vocabulary. A CTA of 128 threads owns
+1,024 rows of one token, 8 per thread, and stages the token's A column (at most 64 values) in
+shared memory. Each thread adds the FP32 dot of its BF16 B row with that column to the decoded FP32
+value and rounds once. There is no workspace and no shrink launch, and a token's bits depend only on
+its id and its selector, never on the call width or its column. A negative selector, an inactive
+site and an exactly zero correction keep the uncorrected bits. The W8 gathers load codes 8 bytes
+at a time and this form stores 16 bytes of output per thread, so `ops::embedding` requires a
+16-byte aligned code plane and output for a W8 table and refuses others before launch.
+
+`tests/ops/linear/test_head_lora.cpp` runs the W8 head at T = 1, 2, 8, 33, 34, 48, 49, 64, 65 and
+130, which reaches both edges of every route and a sliced tail, and the Q4 draft head at T = 1, 2,
+3, 5 and 8 with the row map `(7n + 3) mod 248320`. It uses the harness of the other projection
+tests: mixed selectors at rank 64, rank 32 below the stored 64, runs of one adapter at rank 16, rank
+8, all-negative selectors and a call with no group, the exact workspace peak, and CUDA Graph replay
+with rewritten selectors (the capture-time adapter, mixed adapters with -1 columns, all -1). The
+corrected outputs meet the A16 criterion against the FP64 oracle, and the uncorrected formula fails
+it. `tests/ops/test_embedding_lora.cpp` runs T = 1, 5, 48 and 300 at ranks 64, 32, 16 and 8,
+all-negative selectors and no bank. It checks every token bit for bit against a one-token call with
+the same id and selector, and replays a captured graph at T = 8 and 48 with rewritten selectors.
+Its criterion is `1e-4` of the row RMS in absolute terms plus one BF16 ulp in relative terms
+against the FP64 oracle. With the correction removed from `w8_lora.cuh`, `q4_draft_head_lora.cu`
+and `embed_gather.cuh`, both tests fail at every T, and the all -1 replay still passes.
+
+Measured on RTX 4090 while a training job held the GPU at full utilization, so the figures are
+indicative. Each is the minimum of 300 interleaved single launches, every column selecting one
+adapter:
+
+| Call | T | Uncorrected | r=16 | r=64 | All selectors -1, r=64 |
+|---|---:|---:|---:|---:|---:|
+| W8 output head | 1 | 1421 µs | +13 µs (+0.9 %) | +40 µs (+2.8 %) | +3 µs |
+| | 8 | 1446 µs | +12 µs (+0.8 %) | +39 µs (+2.7 %) | +3 µs |
+| | 33 | 1700 µs | +88 µs (+5.2 %) | +190 µs (+11.1 %) | -18 µs |
+| | 48 | 1731 µs | +19 µs (+1.1 %) | +88 µs (+5.1 %) | 0 µs |
+| | 64 | 3150 µs | +12 µs (+0.4 %) | +54 µs (+1.7 %) | +6 µs |
+| Q4 draft head | 1 | 381 µs | +9 µs (+2.4 %) | +29 µs (+7.5 %) | +3 µs |
+| | 8 | 399 µs | +13 µs (+3.3 %) | +33 µs (+8.2 %) | +5 µs |
+| `embedding` | 1 | 3.1 µs | +3.0 µs | +5.1 µs | 0 µs |
+| | 48 | 4.1 µs | +3.1 µs | +13.3 µs | -1.0 µs |
+| | 512 | 12.5 µs | +26.4 µs | +99.1 µs | -7.3 µs |
+
+The head reads 1.3 GB of W8 weights per call, and the correction adds 0.4 to 1.1 % at rank 16 and
+1.7 to 5.1 % at rank 64. The widest small-T tile, T = 33, pays the most, 5.2 % and 11.1 %. The
+embedding gathers 5 KiB of W8 codes per token, while its correction reads the whole B plane per
+token from L2, 160 KiB at rank 16 and 640 KiB at rank 64. That multiplies the time of a call that
+takes a few microseconds, still under 0.1 % of a decode step or a prefill chunk (§8).
+
 ### 5.2 Precedent
 
 `sparse_moe` is the closest existing analogue: "expert `e` directly selects its stored row spans;
@@ -853,13 +990,15 @@ highest rank for scratch and reserves decision keys and workspace only if it fou
 
 | File:line | Change |
 |---|---|
-| `export/ninfer/targets/qwen3_8/round_state.h:31-38` | `+ std::array<std::int32_t, kMaximumConcurrency> adapters{};` in `OrdinaryDecodeIngress`; same in `MtpDecodeIngress` (`:46`) and `DFlashDecodeIngress` (`:72`) |
+| `export/ninfer/targets/qwen3_8/round_state.h:31-38` | `+ std::array<std::int32_t, kMaximumConcurrency> adapters{};` in `OrdinaryDecodeIngress`; same in `MtpDecodeIngress` (`:46`); `DFlashDecodeIngress` has none, since DFlash refuses LoRA |
 | `impl/state/round_state.cpp:81-110` | `+ adapters = ingress_tensor(offsetof(OrdinaryDecodeIngress, adapters), DType::I32);` |
 | `impl/runtime/text_context.h:75-97` | `+ LoraSiteViews` on `FullLayerW`, `GdnLayerW`, `MlpW`; bind at `text_context_impl.h:262-318` |
-| `impl/runtime/text_context_impl.h` | Applies the selected adapter at the group's projection sites. |
+| `impl/runtime/text_context_impl.h` | Applies the selected adapter at the group's projection sites. `embed_tokens` and `project_vocabulary` take the `token_embedding` and `output_head` corrections at every embedding and head call, the draft head through `draft_head_token_ids` (§3.4) |
+| `impl/runtime/text_prefill_impl.h`, `mtp_impl.h` | `sample_from_hidden` and the single-sequence MTP bridge bind the request's adapter through `TextContext::bind_uniform_adapter`; the batched MTP round binds its per-lane selectors once, for the verify and every draft call |
 | `impl/runtime/layouts_impl.h` | Sizes scratch for attention, GDN and post-mixer groups. The loaded model owns the bank in a separate device arena. KV capacity uses free memory after bank allocation. |
+| `impl/runtime/layouts_impl.h` heads | With a bank resident, every head call reserves the shrink plane of Linear's LoRA form at its column count: the prefill's last token, ordinary decode, verify, and each proposal of the output or draft head. The MTP bridge reserves its uniform selector |
 | `impl/runtime/layouts_impl.h` stages | Each projection scratch in `attention_stage`, `gdn_stage` (the control projection and the input projection) and `post_mixer_stage` reserves the larger of the plain leaf's capacity and its LoRA leaf's capacity at the sizing rank (`Variant::*_lora_workspace_capacity_bytes`), because a corrected call takes the LoRA leaf in place of the plain one. `WorkspaceLayoutBuilder` sizes them for every phase, so prefill, decision, embedding, decode, verify and captured graphs share one plan |
-| `impl/runtime/program_impl.h:2640-2667` | fill `ordinary_host_ingress->adapters[row]` beside `lanes[row]`, translating the lane's pool index through `SlotResidency::slot_of`; the same translation at the MTP and DFlash ingress, and `adapter_selection` (the slot with its pool entry) for `PrefillContext::adapter` |
+| `impl/runtime/program_impl.h:2640-2667` | fill `ordinary_host_ingress->adapters[row]` beside `lanes[row]`, translating the lane's pool index through `SlotResidency::slot_of`; the same translation at the MTP ingress, and `adapter_selection` (the slot with its pool entry) for `PrefillContext::adapter` |
 | `impl/runtime/program_impl.h` residency policy | `ensure_adapter_resident` and `adapter_scope` over the shared `runtime::lora::SlotResidency` slot table (§6.8) |
 
 No new graph profiles. `ordinary_graph_profiles` (`variant.cpp:108-146`) and `topology_class` are
@@ -880,6 +1019,9 @@ when the group has an active site. Otherwise it calls the plain leaf:
 | GDN input, verify and decode | qkv, z | `gdn_input_projection_snapshot` / `_record` | `gdn_input_projection_snapshot_lora` / `_record_lora` |
 | GDN output | output | `gdn_output_projection` | `gdn_output_projection_lora` |
 | MLP | gate, up; down | `post_mixer` | `post_mixer_lora` |
+
+The two vocabulary sites are not leaves. The family already calls `ops::embedding` and
+`ops::linear` on the endpoints directly, and it calls their LoRA forms the same way (§3.4).
 
 On the groupwise-int profile each LoRA leaf calls the LoRA form of its Op (§5.1). The NVFP4
 profile has no LoRA form, so its attention projection, attention output, GDN output and down leaves
@@ -1028,9 +1170,15 @@ correctness requirement, not an optimization. Three mechanisms enforce it:
 ### 6.7 Speculative decoding
 
 MTP weights are separate (`mtp/*`) and carry no adapter. Target verify runs the adapted layers;
-the draft does not. Acceptance rate therefore degrades on an adapted model by an amount
+the MTP decoder layer does not. Acceptance rate therefore degrades on an adapted model by an amount
 proportional to the adapter's effect. `MtpDecodeIngress` still needs `adapters[B]` because the
 **target** pass is adapted. This is accepted and documented, not fixed, in v1.
+
+The draft shares the target's two vocabulary endpoints, and those carry the adapter. An adapter
+that trained `embed_tokens` or `lm_head` corrects the MTP stem's embedding of the shifted ids and
+every proposal head, the full output head or the `--lm-head-draft` shortlist through its row map
+(§3.4). The draft never scores tokens with a head the target does not use. The measurement below
+predates the vocabulary sites and used an adapter without them.
 
 Measured, with `--spec mtp --draft-tokens 3` on the 120-step math adapter over 8 held-out prompts
 at a 96-token budget:
@@ -1131,7 +1279,7 @@ embeddings, a head stored in the same slot. In the diagram:
  │     modes off / on / dynamic lease; reads chat media, decision state and                     │
  │     question images, and embedding image items                                               │
  ├──────────────────────────────────────────────────────────────────────────────────────────────┤
- │ ███ embed_tokens [248320,5120]                      frozen, no LoRA, used by all three       │
+ │ ███ embed_tokens [248320,5120] ░L░                  token_embedding site, used by all three  │
  ├──────────────────────────────────────────────────────────────────────────────────────────────┤
  │ 64 decoder layers, pattern (GDN, GDN, GDN, FullAttn) × 16                                    │
  │                                                                                              │
@@ -1150,7 +1298,7 @@ embeddings, a head stored in the same slot. In the diagram:
  │  └───────────────────────────────────┘     └──────────────────────────────────────┘          │
  │                                                                                              │
  │  All three request types run these weights and Ops. An adapter adds only its own             │
- │  low-rank delta B·(A·x) at up to 13 sites, inside each projection Op's epilogue (after       │
+ │  low-rank delta B·(A·x) at up to 15 sites, inside each projection Op's epilogue (after       │
  │  it, through ops::lora_delta_add, on NVFP4). Chat prefill may take the INT8 routes; decision │
  │  and embedding passes run BF16 activations only (TextPhase::Decision).                       │
  ├──────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -1159,7 +1307,7 @@ embeddings, a head stored in the same slot. In the diagram:
                │                                │                                 │
                ▼                                ▼                                 ▼
  ┌───────────────────────────┐   ┌─────────────────────────────┐   ┌─────────────────────────────┐
- │ ███ lm_head [248320,5120] │   │ [H] pointer head, 256×5120  │   │ [H] embedding head, D×5120  │
+ │ ███ lm_head ░L░ [248320]  │   │ [H] pointer head, 256×5120  │   │ [H] embedding head, D×5120  │
  │ ███ MTP layer or DFlash   │   │ q = Wq·h[decide] + bq       │   │ v = W·h[pooling] + b        │
  │     drafter (decode only) │   │ k = Wk·h[option_close] + bk │   │ (40 MiB per slot, D = 4096) │
  │ sample → decode loop      │   │ softmax(q·k / 16T) → probs  │   │ truncate to d (Matryoshka)  │
@@ -1175,12 +1323,12 @@ What each request type reuses:
 | Component | Generation | Decision | Embedding |
 |---|:-:|:-:|:-:|
 | Vision tower, `embed_tokens`, 64 decoder layers, final norm | ✔ | ✔ | ✔ |
-| LoRA sites (up to 13, from a slot) | optional | ✔ | ✔ |
+| LoRA sites (up to 15, from a slot) | optional | ✔ | ✔ |
 | Activation profile | INT8 routes allowed in prefill, BF16 in decode | BF16 only (`TextPhase::Decision`) | BF16 only (`TextPhase::Decision`) |
 | Chunked state prefill | ✔ | ✔ | ✔ |
 | Packed segmented branch passes (`src/runtime/branch_pack`) | – | ✔ | ✔ |
 | Readout from the final-RMSNorm hidden state | last column → `lm_head` | `decide` and `option_close` columns | pooling-token column |
-| Head | `lm_head` (frozen) | pointer head (in slot) | embedding head (in slot) |
+| Head | `lm_head`, adapted when the adapter trains it (`output_head`) | pointer head (in slot) | embedding head (in slot) |
 | Decode, MTP or DFlash, sampling | ✔ | – | – |
 | State after the request | retained lane, continuation cache | state retained, continuation cache under decision aliases | none; the lane retains nothing |
 | Admission merging | – | queued decisions on the same state | queued text embeddings with the same adapter and instruction |
@@ -1243,6 +1391,16 @@ twelve HF decoder linears:
 
 `ninfer_qwen3_8_27b_lora_pool_test` stages a thirteen-site zero adapter at rank 16 into one slot of
 222 MiB (512 per-layer sites).
+
+The two vocabulary sites add 8,110,080 parameters, 16.2 MB per slot at rank 16 (64.9 MB at rank
+64), and two correction calls per decode step: one shrink ahead of the head and one embedding
+gather that carries its own correction. A rank-16 adapter on the vocabulary sites alone stages into
+a 15 MiB slot, and beside the thirteen-site adapter the union slot is 238 MiB. From the Op timings
+in §5.1, at rank 16 they add about 16 µs to a decode step (13 µs on the head, 3 µs on the
+embedding), under 0.1 % of a 19 ms step, and about 40 µs at rank 64. An MTP3 round adds about
+12 µs on the verify head and 9 to 13 µs per draft-head proposal. A 1024-token prefill chunk adds
+about 50 µs on the embedding at rank 16 and the head's 13 µs for its last token, under 0.03 % of the
+284 ms chunk. These are projections from the Op measurements, not end-to-end measurements.
 
 Every correction's expansion runs inside its projection GEMM (§5.1), so its cost is measured at
 the Op. The first table compares the LoRA form of `ops::linear_swiglu`, shrink included, with the
@@ -1465,13 +1623,17 @@ python3 -m tools.convert.qwen3_8_27b.make_synthetic_lora \
     --rank 16 --alpha 32 --seed 3407 --out out/synthetic/<name>
 ```
 
+Without `--sites` the generator trains the thirteen decoder-layer sites, the set PEFT's
+`all-linear` wraps. It writes `lm_head` and `embed_tokens` factors only when `--sites` lists
+`output_head` or `token_embedding`.
+
 `alpha != r` is deliberate: `scale = alpha / r = 2.0` exercises the fold of §4.3. A canary carrying
 `c = 1.0` must produce a delta of exactly `2.0` — never `1.0` (fold omitted) and never `4.0` (fold
 applied twice).
 
 Fixtures are generated at test time and are not committed. At `r=16` a seven-site adapter is 84 MB
-and one with every site is 218 MB. The Op unit tests build their banks in memory and need no
-artifact at all.
+and one with every decoder site is 218 MB; the two vocabulary sites add 16 MB. The Op unit tests
+build their banks in memory and need no artifact at all.
 
 ### 9.2 Tier 0 — `zero` (no-op)
 
@@ -1567,7 +1729,8 @@ the feature as a whole, because per-column adapter routing is the one genuinely 
 | 1b | GDN input LoRA forms. The snapshot form is checked against an FP64 oracle of projection, delta, conv and SiLU at the real 27B GDN shapes, with mixed and negative selectors, multi-column verify tiles and a leading rank, and the record form bitwise against the snapshot form | GPU only | `tests/ops/test_gdn_input_proj_conv_snapshot.cpp`, `test_gdn_input_proj_conv_record.cpp` |
 | 1c | LoRA forms of the projection Ops (§5.1). Every route of `linear_swiglu`, `linear_add`, `attn_input_proj` and `gdn_input_proj` against an FP64 oracle of the corrected projection under its A16 or A8 criterion, with mixed and negative selectors, a leading rank, single-site groups and the exact workspace peak; uncorrected columns and calls are bitwise equal to the uncorrected Op, and the uncorrected formula must fail the criterion | GPU only | `tests/ops/linear_swiglu/test_q4_lora.cpp`, `tests/ops/linear_add/test_q5_lora.cpp`, `tests/ops/test_attn_input_proj_lora.cpp`, `tests/ops/test_gdn_input_proj_lora.cpp` |
 | 1d | LoRA form of `gdn_norm_gating_proj` (§5.1). Every 27B route and both edges of each band against an FP64 oracle of `g` and `beta`, from the ideal normalization and from the stored BF16 `h`, with mixed and negative selectors, a leading rank, `a`-only and `b`-only groups, the exact workspace peak, the interval capacity and CUDA Graph replay with rewritten selectors; `h`, uncorrected columns and calls are bitwise equal to the uncorrected Op, and the output must fail the criterion against the uncorrected formula | GPU only | `tests/ops/test_gdn_gating_proj_lora.cpp` |
-| 2 | Converter: synthetic PEFT → `.ninfer`, object inventory, decoded values, rejection of excluded modules, and a published all-linear config converting every decoder linear; a decision head round-trips exactly and every head/metadata contract violation is rejected | nothing | `tests/targets/qwen3_8_27b/test_lora_convert.py` |
+| 1e | LoRA forms of `linear` on the W8 output head and the Q4 draft head with its row map, and of `embedding` (§5.1). Every route edge against an FP64 oracle, mixed and negative selectors, leading ranks, the exact workspace peak and CUDA Graph replay with rewritten selectors; each embedding token bitwise equal to its one-token call | GPU only | `tests/ops/linear/test_head_lora.cpp`, `tests/ops/test_embedding_lora.cpp` |
+| 2 | Converter: synthetic PEFT → `.ninfer`, object inventory, decoded values, rejection of excluded modules, and a published all-linear config converting every decoder linear; `lm_head` and `embed_tokens` factors convert in PEFT orientation, their `base_layer.weight` copies are skipped, and an `all-linear` config holding vocabulary factors is refused; a decision head round-trips exactly and every head/metadata contract violation is rejected | nothing | `tests/targets/qwen3_8_27b/test_lora_convert.py` |
 | 2b | Pool and slab — union profile, rank padding, restaging without residue; with a decision adapter, the head region is planned, holds the artifact's head bytes for a decision occupant and zeros for a generative one | two adapters, one of them a decision adapter for the head arm | `tests/targets/qwen3_8_27b/test_lora_pool.cpp` |
 | 3 | Reference vs engine — a trained adapter, applied at the same sites, read from the PEFT directory so a converter fault cannot be inherited | BF16 checkpoint, a PEFT adapter | `tools/reference/qwen3_8_27b/lora.py`, `--lora` on `cli.py` |
 | 4 | Engine — a trained adapter moves the **first** greedy token; a zero adapter does not, and does not leak; a mixed-adapter decode batch matches sequential runs; prefix reuse is isolated in both directions; multimodal prefill applies the adapter; a saved slot keeps its adapter identity; an adapted long prefill fits the workspace; a `gdn/output`-only adapter moves the output, isolating the correction on the 48 GDN layers | `models/qwen3_8_27b.ninfer`, two co-registerable adapters, and a one-site GDN fixture | `tests/targets/qwen3_8_27b/test_engine_lora_real.cpp` |
@@ -1579,23 +1742,29 @@ real-artifact tests in `tests/targets/qwen3_8_27b/` read `NINFER_QWEN3_8_27B_WEI
 exit 77 without it; layer 4 additionally needs `NINFER_QWEN3_8_27B_LORA_ZERO`,
 `NINFER_QWEN3_8_27B_LORA_TRAINED` and `NINFER_QWEN3_8_27B_LORA_GDN_ONLY`. The first two use the same
 inventory so the test isolates adapter application from union-profile normalization; the third is a
-one-site fixture built with
-`make_synthetic_lora.py --kind random --sigma 0.2 --sites gdn/output` and gets its own Engine.
-Layer 2b reads `NINFER_QWEN3_8_27B_LORA_ZERO` with `NINFER_QWEN3_8_27B_LORA_GDN_ONLY` for the union
-arm and with `NINFER_QWEN3_8_27B_LORA_DECISION` for the head arm; the decision fixture is any
-adapter converted with `--decision-head`, for example a synthetic one from
-`make_synthetic_lora.py --decision-head`. `NINFER_QWEN3_8_27B_LORA_ALL_LINEAR` names an adapter
-that trains all thirteen served sites, for example `make_synthetic_lora.py --kind zero` converted as
-usual. With it, layer 2b checks that the groupwise-int profile stages the GDN input, MLP gate/up and
-GDN control sites exactly and that the NVFP4 profile refuses them with the reason.
-`NINFER_QWEN3_8_27B_LORA_GATE_UP` names an adapter that trains only `mlp/gate` and `mlp/up`, for
-example `make_synthetic_lora.py --kind random --sites mlp/gate mlp/up`. With it, layer 2b checks
-that NVFP4 refuses those two sites on their own, and that staging refuses a copy holding one Inf in
-a B factor and leaves the slot zero. `NINFER_QWEN3_8_27B_LORA_GDN_CONTROL` names an adapter that
-trains only `gdn/a` and `gdn/b`, for example `make_synthetic_lora.py --kind random --sites gdn/a
-gdn/b`. With it, layer 2b checks that the NVFP4 refusal names a control object and the
-groupwise-int remedy and no older site, and that the groupwise-int profile stages its 96 sites
-exactly.
+one-site fixture built with `make_synthetic_lora.py --kind random --sigma 0.2 --sites gdn/output`
+and gets its own Engine. Layer 2b reads `NINFER_QWEN3_8_27B_LORA_ZERO` with
+`NINFER_QWEN3_8_27B_LORA_GDN_ONLY` for the union arm and with `NINFER_QWEN3_8_27B_LORA_DECISION` for
+the head arm; the decision fixture is any adapter converted with `--decision-head`, for example a
+synthetic one from `make_synthetic_lora.py --decision-head`. `NINFER_QWEN3_8_27B_LORA_ALL_LINEAR`
+names an adapter that trains all thirteen decoder-layer sites, for example `make_synthetic_lora.py
+--kind zero` (the default site set) converted as usual. With it, layer 2b checks that the
+groupwise-int profile stages the GDN input, MLP gate/up and GDN control sites exactly and that the
+NVFP4 profile refuses them with the reason. `NINFER_QWEN3_8_27B_LORA_GATE_UP` names an adapter that
+trains only `mlp/gate` and `mlp/up`, for example `make_synthetic_lora.py --kind random --sites
+mlp/gate mlp/up`. With it, layer 2b checks that NVFP4 refuses those two sites on their own, and that
+staging refuses a copy holding one Inf in a B factor and leaves the slot zero.
+`NINFER_QWEN3_8_27B_LORA_GDN_CONTROL` names an adapter that trains only `gdn/a` and `gdn/b`, for
+example `make_synthetic_lora.py --kind random --sites gdn/a gdn/b`. With it, layer 2b checks that
+the NVFP4 refusal names a control object and the groupwise-int remedy and no older site, and that
+the groupwise-int profile stages its 96 sites exactly. `NINFER_QWEN3_8_27B_LORA_VOCABULARY` names an
+adapter that trains only `lm_head` and `embed_tokens`, for example `make_synthetic_lora.py --kind
+random --rank 12 --sites output_head token_embedding`, which the converter pads to rank 16. With it,
+layer 2b checks that the Q6-endpoint profile refuses a vocabulary object with the remedy, that both
+W8-endpoint profiles stage exactly the two sites, padding included, and, beside the all-linear
+adapter, that the union profile holds every served site and restaging leaves no residue. Layer 3
+applies both vocabulary deltas in `tools/reference/qwen3_8_27b`
+(`tests/targets/qwen3_8_27b/test_lora_reference.py`).
 
 Layer 4 exists because the coverage claim that used to stand here was false. It read: a zero adapter
 reproduces the base byte-identically while a dense adapter diverges, therefore "the correction is
@@ -1666,8 +1835,9 @@ validation, rejection of unsupported modules, query/gate de-interleave, scale fo
 
 An adapter trained against the BF16 checkpoint or another quantization of it corrects weights
 the engine does not serve. `tools/convert/qwen3_8_27b/export_training_base.py` therefore writes
-the artifact's text backbone (token embedding, 64 decoder layers, final norm) as a quantized
-checkpoint under Hugging Face names. It holds the integer codes and FP16 group scales of every
+the artifact's text model (token embedding, 64 decoder layers, final norm and `lm_head`) as a
+quantized checkpoint under Hugging Face names, so an adapter that trains `embed_tokens` or `lm_head`
+corrects the tables the engine serves. It holds the integer codes and FP16 group scales of every
 linear, the directly stored tensors in their stored dtype, the checkpoint's `config.json`, the
 artifact's frontend resources, and a `groupwise_int.json` manifest that records the source
 artifact's SHA-256. The module docstring specifies the code planes and the decode
@@ -1851,12 +2021,13 @@ behaviour transfers, not that downstream task quality is unaffected by the base 
 
 ## 13. Open decisions
 
-1. **NVFP4-only exclusions (§3).** The groupwise-int profile serves every text decoder linear.
-   The NVFP4 profile refuses `in_proj_qkv`, `in_proj_z`, `gate_proj`, `up_proj`, `in_proj_a` and
-   `in_proj_b` at discovery. The INT8 route of the LoRA `linear_swiglu` spills 32 bytes of stack
-   per thread, and the 64-column small-T LoRA instantiations of the attention and GDN input
-   projections spill 56 bytes (§8). The second keeps an A16 decision or embedding state pass at
-   about +22 % on those two projections.
+1. **NVFP4-only exclusions (§3).** The groupwise-int profiles serve every text decoder linear, and
+   the W8-endpoint profiles (groupwise-int and NVFP4) serve both vocabulary endpoints. The NVFP4
+   profile refuses `in_proj_qkv`, `in_proj_z`, `gate_proj`, `up_proj`, `in_proj_a` and `in_proj_b`
+   at discovery. The INT8 route of the LoRA `linear_swiglu` spills 32 bytes of stack per thread, and
+   the 64-column small-T LoRA instantiations of the attention and GDN input projections spill 56
+   bytes (§8). The second keeps an A16 decision or embedding state pass at about +22 % on those two
+   projections.
 2. **Unbounded pool, bounded slots.** Resolved 2026-08-30. `kMaximumLoraAdapters` is gone. The pool
    is whatever `--lora-dir` contains; `--lora-slots` (default 2) bounds device residency and LRU
    swapping fills it. See §6.8.
@@ -1866,7 +2037,8 @@ behaviour transfers, not that downstream task quality is unaffected by the base 
    kernel constants either way, and rejection would have made a directory of independently trained
    adapters unusable. Both the slabs and the workspace use the widest rank in the pool (§8).
    `--lora-rank` caps the ceiling for anyone who would rather reject an outlier than pay for it.
-4. **MTP acceptance-rate degradation (§6.7)** is accepted and documented rather than fixed.
+4. **MTP acceptance-rate degradation (§6.7)** is accepted and documented rather than fixed. The
+   draft does read the adapted embedding and output head when an adapter trains them.
 5. **Anthropic endpoint (§7)** resolves registered adapter names and otherwise falls through to
    base, preserving its documented permissive contract.
 6. **Synthetic fixture rank**: `r=16, alpha=32` for realism and scale-fold coverage, with a fast

@@ -96,11 +96,17 @@ struct LoraGdnLayerWeights {
     LoraMlpWeights mlp;
 };
 
-// The shared bank view plus this family's per-layer site planes.
+// The shared bank view plus this family's per-layer site planes and its two vocabulary sites.
+// `output_head` corrects the output projection's logits: a [rank, hidden] A and a [vocab, rank] B,
+// which a draft head reading a vocabulary shortlist addresses through its token ids.
+// `token_embedding` corrects every gathered embedding row: a [rank, vocab] A, whose column is the
+// token's shrink, and a [hidden, rank] B.
 template <std::size_t FullAttentionLayers, std::size_t GdnLayers>
 struct LoraWeights : runtime::lora::BankView {
     std::array<LoraFullLayerWeights, FullAttentionLayers> full_layers;
     std::array<LoraGdnLayerWeights, GdnLayers> gdn_layers;
+    runtime::lora::SiteWeights output_head;
+    runtime::lora::SiteWeights token_embedding;
 };
 
 // A DFlash 2 block convolution: `projection` maps the normalized input to the packed

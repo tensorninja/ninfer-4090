@@ -117,11 +117,16 @@ def test_export_decodes_bitwise_to_the_artifact(artifact: Path, exported: Path) 
             planes = _load(exported, manifest, spec["tensors"])
             planes = {key.rsplit(".", 1)[1]: tensor for key, tensor in planes.items()}
             codecs.add(spec["source_format"])
-            if name.endswith("embed_tokens"):
+            table = {
+                "model.language_model.embed_tokens": "text/token_embedding",
+                "lm_head": "text/output_head",
+            }.get(name)
+            if table is not None:
+                assert spec["source"] == table, name
                 for begin, count in EMBEDDING_ROWS:
                     window = {key: t[begin : begin + count] for key, t in planes.items()}
                     actual = _decode(window, spec["bits"], spec["group_size"])
-                    expected = _artifact_rows(binding, "text/token_embedding", begin, count)
+                    expected = _artifact_rows(binding, table, begin, count)
                     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), name
                 continue
             actual = _decode(planes, spec["bits"], spec["group_size"])
@@ -139,4 +144,5 @@ def test_export_decodes_bitwise_to_the_artifact(artifact: Path, exported: Path) 
                 stored = stored.T.reshape(10240, 1, 4)
             assert tensor.dtype == stored.dtype and torch.equal(tensor, stored), name
     assert codecs == {"Q4G64_F16S", "Q5G64_F16S", "W8G32_F16S"}
-    assert len(manifest["linears"]) == 1 + 6 + 7  # embedding, GDN layer, attention layer
+    # embedding, output head, GDN layer, attention layer
+    assert len(manifest["linears"]) == 2 + 6 + 7

@@ -410,6 +410,10 @@ Options parse_options(int argc, char** argv) {
         throw std::invalid_argument(
             "--spec dflash cannot be combined with --vision on or --vision dynamic");
     }
+    if (options.speculative.backend == SpeculativeBackend::DFlash &&
+        !options.lora.directory.empty()) {
+        throw std::invalid_argument("--spec dflash cannot be combined with --lora-dir");
+    }
     if (!options.enable_thinking && options.reasoning_effort) {
         throw std::invalid_argument("--reasoning-effort cannot be combined with --no-thinking");
     }

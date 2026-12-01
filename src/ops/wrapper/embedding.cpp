@@ -1,10 +1,12 @@
 // ninfer::ops - embedding wrapper: public api validation and qtype dispatch.
 #include "ninfer/ops/embedding.h"
 
+#include "ops/common/lora_expand.h"
 #include "ops/common/math.h"
 #include "ops/launcher/embed_gather.h" // detail::embed_gather_*_launch
 #include "core/weight.h"
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -178,6 +180,16 @@ void require_non_empty_tensors(const Tensor& ids, const Tensor& out) {
     }
 }
 
+// The W8 gathers load codes eight bytes at a time and the LoRA form stores sixteen bytes of
+// output per thread.
+void require_w8_alignment(const Weight& table, const Tensor& out) {
+    if ((reinterpret_cast<std::uintptr_t>(table.qdata) & 15u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(out.data) & 15u) != 0) {
+        throw std::invalid_argument(
+            "embedding: W8G32_F16S code plane and out must be 16-byte aligned");
+    }
+}
+
 } // namespace
 
 void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
@@ -210,11 +222,39 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t
         require_w8_metadata(table, out);
         if (is_empty_T(ids, out)) { return; }
         require_non_empty_tensors(ids, out);
+        require_w8_alignment(table, out);
         detail::embed_gather_w8_launch(ids, table, out, stream);
         break;
     default:
         throw std::invalid_argument("embedding: unsupported table qtype");
     }
+}
+
+void embedding(const Tensor& ids, const Weight& table, const EmbeddingLora& lora, Tensor& out,
+               cudaStream_t stream) {
+    if (ids.dtype != DType::I32) { throw std::invalid_argument("embedding: ids must be I32"); }
+    if (out.dtype != DType::BF16) { throw std::invalid_argument("embedding: out must be BF16"); }
+    (void)numel_allow_zero(ids, "ids");
+    (void)numel_allow_zero(out, "out");
+    require_ids_shape(ids);
+    require_out_shape(ids, out);
+    if (table.qtype != QType::W8G32_F16S) {
+        throw std::invalid_argument("embedding: only the W8G32_F16S table has a LoRA form");
+    }
+    require_w8_metadata(table, out);
+    if (out.ne[0] != 5120) {
+        throw std::invalid_argument("embedding: the LoRA form registers D=5120");
+    }
+    if (is_empty_T(ids, out)) { return; }
+    require_non_empty_tensors(ids, out);
+    require_w8_alignment(table, out);
+    const std::array<detail::LoraExpandSiteSpec, 1> sites{{{out.ne[0], 0}}};
+    if (!detail::validate_lora_expand(lora.group, lora.adapter_index, sites, table.shape[0],
+                                      ids.ne[0], "embedding")) {
+        detail::embed_gather_w8_launch(ids, table, out, stream);
+        return;
+    }
+    detail::embed_gather_w8_lora_launch(ids, table, lora.group, lora.adapter_index, out, stream);
 }
 
 } // namespace ninfer::ops

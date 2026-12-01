@@ -24,7 +24,11 @@
 // reason by NVFP4. With a gate/up-only adapter (NINFER_QWEN3_8_27B_LORA_GATE_UP) it checks that
 // NVFP4 refuses those sites on their own, and that staging refuses a copy holding a non-finite
 // factor. With a GDN-control-only adapter (NINFER_QWEN3_8_27B_LORA_GDN_CONTROL) it checks that
-// NVFP4 refuses those sites on their own and that groupwise-int stages them exactly.
+// NVFP4 refuses those sites on their own and that groupwise-int stages them exactly. With an
+// adapter that trained only lm_head and embed_tokens (NINFER_QWEN3_8_27B_LORA_VOCABULARY) it checks
+// that the Q6-endpoint profile refuses the two vocabulary sites with the remedy, that both W8
+// endpoint profiles stage them exactly, and, beside the all-linear adapter, that one bank serves
+// the union of every site.
 #include "targets/qwen3_8_27b/impl/load/lora_bindings.h"
 
 #include "targets/lora_embedding_pool.h"
@@ -141,6 +145,10 @@ bool all_zero(const unsigned char* data, std::size_t count) {
 
 bool is_gdn_control(const SiteSpec& site) {
     return site.a.ends_with("/gdn/a/lora_a") || site.a.ends_with("/gdn/b/lora_a");
+}
+
+bool is_vocabulary(const SiteSpec& site) {
+    return site.a == "text/output_head/lora_a" || site.a == "text/token_embedding/lora_a";
 }
 
 // Walks the profile against one staged adapter and checks every site against the artifact.
@@ -328,10 +336,13 @@ void check_all_linear_pool(const char* all_linear) {
     check(discovery.pool.size() == 1, "the all-linear adapter entered the groupwise-int pool");
     if (discovery.pool.size() != 1) { return; }
     const SiteTable& table = discovery.spec.sites;
-    check(discovery.pool[0].inventory.site_count(table) == table.sites.size(),
-          "the adapter trains every groupwise-int site");
+    // all-linear names the decoder linears only; lm_head and embed_tokens are never implied.
     std::size_t control_sites = 0;
-    for (const SiteSpec& site : table.sites) { control_sites += is_gdn_control(site) ? 1U : 0U; }
+    for (const SiteSpec& site : table.sites) {
+        check(discovery.pool[0].inventory.groups[site.group] != is_vocabulary(site),
+              "the adapter trains every decoder-layer site and no vocabulary site: " + site.a);
+        control_sites += is_gdn_control(site) ? 1U : 0U;
+    }
     check(control_sites == 96, "the profile serves a and b in all 48 GDN layers");
 
     ninfer::DeviceContext device(0);
@@ -481,6 +492,81 @@ void check_gdn_control_pool(const char* control) {
     verify_staged_slab(bank, 0, read_slot(bank, 0));
 }
 
+// An adapter that trained only lm_head and embed_tokens, at a rank the converter zero-padded. The
+// groupwise-int artifact binds Q6 endpoints, which have no LoRA form, so that profile must refuse
+// it by naming a vocabulary object and the remedy. Both W8-endpoint profiles serve the two sites
+// and stage them exactly, including the padded rank tail. Beside the all-linear adapter, the bank
+// profile is the union of every site the target serves.
+void check_vocabulary_pool(const char* vocabulary, const char* all_linear) {
+    PoolDirectory pool("vocabulary");
+    pool.add("vocabulary", vocabulary);
+
+    ninfer::LoraOptions options;
+    options.directory = pool.path();
+    options.slots     = 1;
+
+    try {
+        (void)discover_pool(
+            options,
+            ninfer::targets::qwen3_8_27b::detail::lora_pool_spec(WeightsProfile::GroupwiseInt), {});
+        check(false, "the Q6-endpoint profile refuses a vocabulary adapter");
+    } catch (const std::invalid_argument& error) {
+        const std::string message = error.what();
+        check(message.find("text/output_head/lora_") != std::string::npos ||
+                  message.find("text/token_embedding/lora_") != std::string::npos,
+              "the Q6-endpoint refusal names a vocabulary object: " + message);
+        check(message.find("is not served here") != std::string::npos &&
+                  message.find("lm_head and embed_tokens") != std::string::npos,
+              "the Q6-endpoint refusal gives the reason and the remedy: " + message);
+    }
+
+    ninfer::DeviceContext device(0);
+    for (const WeightsProfile profile :
+         {WeightsProfile::GroupwiseIntW8Endpoints, WeightsProfile::Nvfp4}) {
+        Discovery discovery = discover_pool(
+            options, ninfer::targets::qwen3_8_27b::detail::lora_pool_spec(profile), {});
+        check(discovery.pool.size() == 1, "the vocabulary adapter entered a W8-endpoint pool");
+        if (discovery.pool.size() != 1) { return; }
+        std::size_t vocabulary_sites = 0;
+        for (const SiteSpec& site : discovery.spec.sites.sites) {
+            const bool present = discovery.pool[0].inventory.groups[site.group];
+            check(present == is_vocabulary(site),
+                  "the adapter trains exactly the vocabulary sites: " + site.a);
+            vocabulary_sites += present ? 1U : 0U;
+        }
+        check(vocabulary_sites == 2, "the adapter trains output_head and token_embedding");
+        Bank bank(std::move(discovery), device);
+        bank.stage(0, 0, device);
+        verify_staged_slab(bank, 0, read_slot(bank, 0));
+        std::cout << "  vocabulary pool: rank " << bank.profile().rank << ", "
+                  << bank.profile().slab_bytes / (1024 * 1024) << " MiB slot\n";
+    }
+
+    if (all_linear == nullptr) { return; }
+    PoolDirectory both("vocabulary_all_linear");
+    both.add("all_linear", all_linear).add("vocabulary", vocabulary);
+    ninfer::LoraOptions both_options;
+    both_options.directory = both.path();
+    both_options.slots     = 1;
+    Discovery discovery    = discover_pool(both_options, lora_pool_spec(), {});
+    check(discovery.pool.size() == 2, "both adapters entered the groupwise-int W8 pool");
+    if (discovery.pool.size() != 2) { return; }
+    const SiteTable& table = discovery.spec.sites;
+    check(discovery.profile.inventory.site_count(table) == table.sites.size(),
+          "the profile is the union of every served site");
+    Bank bank(std::move(discovery), device);
+    bank.stage(0, 1, device);
+    const std::vector<unsigned char> vocabulary_first = read_slot(bank, 0);
+    verify_staged_slab(bank, 1, vocabulary_first);
+    bank.stage(0, 0, device);
+    verify_staged_slab(bank, 0, read_slot(bank, 0));
+    bank.stage(0, 1, device);
+    check(read_slot(bank, 0) == vocabulary_first,
+          "restaging the vocabulary adapter leaves no residue of the all-linear one");
+    std::cout << "  all-linear + vocabulary pool: " << bank.spec().sites.sites.size()
+              << " sites in a " << bank.profile().slab_bytes / (1024 * 1024) << " MiB slot\n";
+}
+
 } // namespace
 
 int main() {
@@ -492,12 +578,15 @@ int main() {
     const char* all_linear       = env_or_null("NINFER_QWEN3_8_27B_LORA_ALL_LINEAR");
     const char* gate_up          = env_or_null("NINFER_QWEN3_8_27B_LORA_GATE_UP");
     const char* gdn_control      = env_or_null("NINFER_QWEN3_8_27B_LORA_GDN_CONTROL");
+    const char* vocabulary       = env_or_null("NINFER_QWEN3_8_27B_LORA_VOCABULARY");
     const bool embeddings        = embedding != nullptr && embedding_narrow != nullptr;
     if (all_linear != nullptr) { check_all_linear_pool(all_linear); }
     if (gate_up != nullptr) { check_gate_up_pool(gate_up); }
     if (gdn_control != nullptr) { check_gdn_control_pool(gdn_control); }
+    if (vocabulary != nullptr) { check_vocabulary_pool(vocabulary, all_linear); }
     if (wide == nullptr || (narrow == nullptr && decision == nullptr && !embeddings)) {
-        if (all_linear != nullptr || gate_up != nullptr || gdn_control != nullptr) {
+        if (all_linear != nullptr || gate_up != nullptr || gdn_control != nullptr ||
+            vocabulary != nullptr) {
             if (failures != 0) {
                 std::cerr << failures << " check(s) failed\n";
                 return 1;
@@ -505,7 +594,8 @@ int main() {
             std::cout << "ok\n";
             return 0;
         }
-        std::cout << "skip: NINFER_QWEN3_8_27B_LORA_ALL_LINEAR, _GATE_UP or _GDN_CONTROL, or "
+        std::cout << "skip: NINFER_QWEN3_8_27B_LORA_ALL_LINEAR, _GATE_UP, _GDN_CONTROL or "
+                     "_VOCABULARY, or "
                      "NINFER_QWEN3_8_27B_LORA_ZERO and "
                      "NINFER_QWEN3_8_27B_LORA_GDN_ONLY, NINFER_QWEN3_8_27B_LORA_DECISION or "
                      "NINFER_QWEN3_8_27B_LORA_EMBEDDING{,_NARROW} are required\n";

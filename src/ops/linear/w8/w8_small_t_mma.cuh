@@ -24,6 +24,13 @@ struct W8SmallTMmaStoreEpilogue {};
 
 struct W8SmallTMmaResidualEpilogue {};
 
+// An epilogue declaring kCorrectsTile adds a correction to warp 0's reduced FP32 tile through
+// correct<ActiveCols>(row0, sums), where sums[ni] holds rows row0 + gid, + 8 at columns
+// ni * 8 + 2 * lid, + 1 in m16n8 accumulator order; the kernel then rounds and stores the tile as
+// the store epilogue does.
+template <class Epilogue>
+concept W8SmallTMmaTileCorrection = requires { Epilogue::kCorrectsTile; };
+
 struct W8SmallTMmaIdentityRows {
     static constexpr int kOutputRowsPerCta = 16;
 
@@ -285,6 +292,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void w8_small_t
     if (k_split == 0) {
         const W8OutputTile output_tile = output.tile(cta_row0);
         float* projected               = partial;
+        constexpr bool kCorrected      = W8SmallTMmaTileCorrection<Epilogue>;
+        float corrected[kCorrected ? kNt : 1][4];
 #pragma unroll
         for (int ni = 0; ni < kNt; ++ni) {
             float4 sum = make_float4(acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3]);
@@ -298,8 +307,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void w8_small_t
                 sum.w += value.w;
             }
             const int col0 = ni * 8 + 2 * lid;
-            if constexpr (std::is_same_v<Epilogue, W8SmallTMmaStoreEpilogue> ||
-                          std::is_same_v<Epilogue, W8SmallTMmaResidualEpilogue>) {
+            if constexpr (kCorrected) {
+                corrected[ni][0] = sum.x;
+                corrected[ni][1] = sum.y;
+                corrected[ni][2] = sum.z;
+                corrected[ni][3] = sum.w;
+            } else if constexpr (std::is_same_v<Epilogue, W8SmallTMmaStoreEpilogue> ||
+                                 std::is_same_v<Epilogue, W8SmallTMmaResidualEpilogue>) {
                 const auto store = [&](int row, int col, float value) {
                     __nv_bfloat16* destination = output_tile.at(row, col);
                     if constexpr (std::is_same_v<Epilogue, W8SmallTMmaResidualEpilogue>) {
@@ -328,9 +342,26 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void w8_small_t
                 }
             }
         }
-        if constexpr (!std::is_same_v<Epilogue, W8SmallTMmaStoreEpilogue> &&
-                      !std::is_same_v<Epilogue, W8SmallTMmaResidualEpilogue> &&
-                      !DirectPairEpilogue) {
+        if constexpr (kCorrected) {
+            epilogue.template correct<ActiveCols>(cta_row0, corrected);
+#pragma unroll
+            for (int ni = 0; ni < kNt; ++ni) {
+                const int col0 = ni * 8 + 2 * lid;
+                if (col0 < ActiveCols) {
+                    *output_tile.at(cta_row0 + gid, col0) = __float2bfloat16_rn(corrected[ni][0]);
+                    *output_tile.at(cta_row0 + gid + 8, col0) =
+                        __float2bfloat16_rn(corrected[ni][2]);
+                }
+                if (col0 + 1 < ActiveCols) {
+                    *output_tile.at(cta_row0 + gid, col0 + 1) =
+                        __float2bfloat16_rn(corrected[ni][1]);
+                    *output_tile.at(cta_row0 + gid + 8, col0 + 1) =
+                        __float2bfloat16_rn(corrected[ni][3]);
+                }
+            }
+        } else if constexpr (!std::is_same_v<Epilogue, W8SmallTMmaStoreEpilogue> &&
+                             !std::is_same_v<Epilogue, W8SmallTMmaResidualEpilogue> &&
+                             !DirectPairEpilogue) {
             __syncwarp();
             if (lane < kRowsPerCta) {
                 float row_values[ActiveCols];

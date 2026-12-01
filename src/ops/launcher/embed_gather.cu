@@ -112,4 +112,27 @@ void embed_gather_w8_launch(const Tensor& ids, const Weight& table, Tensor& out,
     CUDA_CHECK(cudaGetLastError());
 }
 
+void embed_gather_w8_lora_launch(const Tensor& ids, const Weight& table, const LoraGroup& group,
+                                 const Tensor& adapter_index, Tensor& out, cudaStream_t stream) {
+    const std::int32_t T = ids.ne[0];
+    const LoraSite& site = group.sites[0];
+    EmbedGatherW8Lora lora{};
+    lora.a            = static_cast<const __nv_bfloat16*>(site.a);
+    lora.b            = static_cast<const __nv_bfloat16*>(site.b);
+    lora.a_stride     = static_cast<std::int64_t>(site.a_adapter_stride / 2);
+    lora.b_stride     = static_cast<std::int64_t>(site.b_adapter_stride / 2);
+    lora.adapters     = static_cast<const std::int32_t*>(adapter_index.data);
+    lora.adapter_span = adapter_index.ne[0] == 1 ? 0 : T / adapter_index.ne[0];
+    lora.rank         = group.rank;
+    lora.stored_rank  = group.stored_rank;
+    lora.vocab        = site.k;
+    const auto grid =
+        static_cast<unsigned>(static_cast<std::int64_t>(T) * kEmbedGatherW8LoraRowBlocks);
+    embed_gather_w8_lora_kernel<<<grid, kEmbedGatherW8LoraBlock, 0, stream>>>(
+        static_cast<const std::int32_t*>(ids.data), static_cast<const std::uint8_t*>(table.qdata),
+        static_cast<const std::uint8_t*>(table.scales), static_cast<__nv_bfloat16*>(out.data),
+        table.padded_shape[1], lora);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::detail

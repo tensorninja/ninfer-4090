@@ -21,13 +21,17 @@ before softplus and sigmoid.  The ``nvfp4`` artifact's fused routes have no
 LoRA form, and its engine refuses those six sites at discovery.  The
 ``groupwise-int`` artifact serves every decoder linear of the text model.
 
-The vocabulary endpoints are absent for a different reason.  ``lm_head`` would
-satisfy that rule - its logits destination is already a plain contiguous BF16
-matrix - but this table and its object names are layer-indexed and have no slot
-for a site outside the decoder stack.  ``embed_tokens`` has no matmul
-destination at all, because ``ops::embedding`` is a gather.  The serving policy
-is documented in ``docs/maintainer/qwen3.8-27b-lora-adapters.md``; training-side
-module roles and experiments are outside this repository.
+The vocabulary endpoints are two model-level sites outside the layer stack,
+stored once under ``text/`` rather than per layer.  ``lm_head`` qualifies
+because ``ops::linear`` adds the delta to its FP32 logit accumulators before
+the BF16 rounding; ``embed_tokens`` because ``ops::embedding`` adds
+``B @ A[:, id]`` to the decoded row before its one rounding.  Their factors keep
+PEFT's orientation: ``lora_A [r, 5120]``/``lora_B [248320, r]`` for the head and
+``lora_embedding_A [r, 248320]``/``lora_embedding_B [5120, r]`` for the table,
+which is the head's form applied to a one-hot input.  ``all-linear`` never
+selects either, as in PEFT.  The serving policy is documented in
+``docs/maintainer/qwen3.8-27b-lora-adapters.md``; training-side module roles and
+experiments are outside this repository.
 
 Every site is described in *stored* terms.  ``hf_heads`` and ``hf_head_rows``
 describe the source ``lora_B`` row space, and ``hf_row_begin``/``hf_row_end``
@@ -72,6 +76,7 @@ GDN_CONVOLUTION_DIM = 10240
 # Value heads: the rows of the `in_proj_a` and `in_proj_b` control projections.
 GDN_HEADS = 48
 INTERMEDIATE = 17408
+VOCAB = 248320
 
 # Bank ranks. A trained rank below a registered one is stored zero-padded to the next registered
 # rank, which leaves `B @ A` exactly unchanged.
@@ -81,6 +86,8 @@ MAXIMUM_RANK = 64
 FULL = "full"
 GDN = "gdn"
 ALL = "all"
+# One model-level instance outside the layer stack; its "layer" is None.
+MODEL = "model"
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,11 +117,19 @@ class LoraSiteSpec:
     def is_row_selection(self) -> bool:
         return self.hf_heads != 1 or self.hf_row_begin != 0 or self.hf_row_end != self.hf_head_rows
 
-    def layers(self) -> tuple[int, ...]:
+    @property
+    def is_model_level(self) -> bool:
+        return self.layer_group == MODEL
+
+    def layers(self) -> tuple[int | None, ...]:
+        """The layers holding this site; ``(None,)`` for the one model-level instance."""
+
         if self.layer_group == FULL:
             return FULL_ATTENTION_LAYERS
         if self.layer_group == GDN:
             return GDN_LAYERS
+        if self.layer_group == MODEL:
+            return (None,)
         return tuple(range(LAYERS))
 
 
@@ -286,6 +301,26 @@ SITE_SPECS: tuple[LoraSiteSpec, ...] = (
         "gdn/b/lora_a",
         "gdn/b/lora_b",
     ),
+    # The vocabulary endpoints, appended last. Each is one model-level instance stored after every
+    # layer's objects.
+    _site(
+        "output_head",
+        "lm_head",
+        MODEL,
+        HIDDEN,
+        VOCAB,
+        "output_head/lora_a",
+        "output_head/lora_b",
+    ),
+    _site(
+        "token_embedding",
+        "embed_tokens",
+        MODEL,
+        VOCAB,
+        HIDDEN,
+        "token_embedding/lora_a",
+        "token_embedding/lora_b",
+    ),
 )
 
 SITE_BY_KEY: dict[str, LoraSiteSpec] = {spec.key: spec for spec in SITE_SPECS}
@@ -311,19 +346,17 @@ TEXT_MODULE_BY_LEAF: dict[str, str] = {
     module.rsplit(".", 1)[-1]: module for module in TEXT_LAYER_MODULES
 }
 
+# The model-level vocabulary modules, by leaf name.
+VOCAB_MODULES: tuple[str, ...] = ("lm_head", "embed_tokens")
+
 # Served text modules and the sites each one feeds.
 SITES_BY_MODULE: dict[str, tuple[str, ...]] = {}
 for _spec in SITE_SPECS:
     SITES_BY_MODULE.setdefault(_spec.hf_module, ())
     SITES_BY_MODULE[_spec.hf_module] += (_spec.key,)
 
-# Modules outside the decoder layers, rejected with a reason.
-NON_LAYER_MODULES: dict[str, str] = {
-    "lm_head": "the logits destination already satisfies the lora_delta_add contract, but this "
-               "table and its object names are layer-indexed",
-    "embed_tokens": "ops::embedding is a gather, so this needs a new Op computing "
-                    "out[:, t] += B @ A[:, ids[t]]",
-}
+# Object layers in artifact order: the decoder stack, then the model-level sites.
+OBJECT_LAYERS: tuple[int | None, ...] = (*range(LAYERS), None)
 
 
 def storage_rank(rank: int) -> int:
@@ -361,26 +394,31 @@ def require_sites(site_keys: frozenset[str]) -> frozenset[str]:
     return site_keys
 
 
-def a_object_name(layer: int, spec: LoraSiteSpec) -> str:
-    return f"text/layers/{layer}/{spec.a_object}"
+def _object_prefix(layer: int | None) -> str:
+    return "text/" if layer is None else f"text/layers/{layer}/"
 
 
-def b_object_name(layer: int, spec: LoraSiteSpec) -> str:
-    return f"text/layers/{layer}/{spec.b_object}"
+def a_object_name(layer: int | None, spec: LoraSiteSpec) -> str:
+    return _object_prefix(layer) + spec.a_object
+
+
+def b_object_name(layer: int | None, spec: LoraSiteSpec) -> str:
+    return _object_prefix(layer) + spec.b_object
 
 
 def build_tensor_specs(rank: int, site_keys: frozenset[str]) -> tuple[TensorSpec, ...]:
     """Ordered complete tensor inventory for one adapter.
 
-    Objects are layer-major, and inside a layer follow ``SITE_SPECS`` order.  A
-    shared ``lora_A`` (query and gate) is emitted once, at its first use.
+    Objects are layer-major, and inside a layer follow ``SITE_SPECS`` order; the
+    model-level sites follow the last layer.  A shared ``lora_A`` (query and
+    gate) is emitted once, at its first use.
     """
 
     require_rank(rank)
     require_sites(site_keys)
     specs: list[TensorSpec] = []
     emitted: set[str] = set()
-    for layer in range(LAYERS):
+    for layer in OBJECT_LAYERS:
         for site in SITE_SPECS:
             if site.key not in site_keys or layer not in site.layers():
                 continue
@@ -406,6 +444,10 @@ def parameter_count(rank: int, site_keys: frozenset[str]) -> int:
 
 
 ALL_SITE_KEYS: frozenset[str] = frozenset(SITE_KEYS)
+# The sites PEFT's all-linear wraps: every decoder-layer site, never the vocabulary endpoints.
+DECODER_SITE_KEYS: frozenset[str] = frozenset(
+    spec.key for spec in SITE_SPECS if not spec.is_model_level
+)
 
 
 # System One decision adapters.  A decision adapter is a generative adapter's
@@ -487,6 +529,7 @@ __all__ = [
     "DECISION_METADATA_OBJECT",
     "DECISION_POINTER_DIM",
     "DECISION_READOUT",
+    "DECODER_SITE_KEYS",
     "EMBEDDING_POOLING_TOKEN",
     "FULL_ATTENTION_LAYERS",
     "GDN_CONVOLUTION_DIM",
@@ -496,7 +539,7 @@ __all__ = [
     "LoraSiteSpec",
     "MAXIMUM_RANK",
     "MODEL_ID",
-    "NON_LAYER_MODULES",
+    "OBJECT_LAYERS",
     "RECIPE_ID",
     "SITE_BY_KEY",
     "SITE_KEYS",
@@ -505,6 +548,8 @@ __all__ = [
     "SUPPORTED_RANKS",
     "TEXT_LAYER_MODULES",
     "TEXT_MODULE_BY_LEAF",
+    "VOCAB",
+    "VOCAB_MODULES",
     "WEIGHTS_ID",
     "a_object_name",
     "b_object_name",

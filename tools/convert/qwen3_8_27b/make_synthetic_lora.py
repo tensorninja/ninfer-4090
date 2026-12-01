@@ -59,6 +59,7 @@ _VARIANT_CONSTANT = {"a": 1.0, "b": -3.0}
 _VARIANT_OFFSET = {"a": 0, "b": 1}
 
 _MODULE_PREFIX = "base_model.model.model.language_model"
+_LM_HEAD_PREFIX = "base_model.model"
 
 
 def _rank_slots() -> dict[str, int]:
@@ -83,11 +84,17 @@ SITE_RANK_SLOT: dict[str, int] = _rank_slots()
 MINIMUM_CANARY_RANK = max(SITE_RANK_SLOT.values()) + 1
 
 
-def _canary_indices(layer: int, site_index: int, site: inventory.LoraSiteSpec, offset: int) -> tuple[int, int]:
-    """Per-(layer, site) one-hot coordinates, distinct across the whole model."""
+def _canary_indices(
+    layer: int | None, site_index: int, site: inventory.LoraSiteSpec, offset: int
+) -> tuple[int, int]:
+    """Per-(layer, site) one-hot coordinates, distinct across the whole model.
 
-    k0 = (layer * 7 + site_index * 31 + offset * 3) % site.in_features
-    n0 = (layer * 13 + site_index * 101 + offset * 5) % site.out_features
+    A model-level site (``layer`` None) takes the coordinates of a layer past the last one.
+    """
+
+    index = inventory.LAYERS if layer is None else layer
+    k0 = (index * 7 + site_index * 31 + offset * 3) % site.in_features
+    n0 = (index * 13 + site_index * 101 + offset * 5) % site.out_features
     return n0, k0
 
 
@@ -123,7 +130,7 @@ def build_state_dict(
 
     # One source module can feed several sites (the fused query/gate parent),
     # so build in source space and let the converter perform the row selection.
-    modules: dict[tuple[int, str], dict[str, torch.Tensor]] = {}
+    modules: dict[tuple[int | None, str], dict[str, torch.Tensor]] = {}
 
     for site_index, site in enumerate(inventory.SITE_SPECS):
         if site.key not in site_keys:
@@ -158,11 +165,26 @@ def build_state_dict(
             entry["B"][_hf_row(site, n0), slot] = constant
 
     state: dict[str, torch.Tensor] = {}
-    for (layer, module), sides in sorted(modules.items()):
-        stem = f"{_MODULE_PREFIX}.layers.{layer}.{module}"
-        state[f"{stem}.lora_A.weight"] = sides["A"].contiguous()
-        state[f"{stem}.lora_B.weight"] = sides["B"].contiguous()
+    for (layer, module), sides in sorted(modules.items(), key=_module_order):
+        for side in ("A", "B"):
+            state[_peft_key(layer, module, side)] = sides[side].contiguous()
     return state
+
+
+def _module_order(item: tuple[tuple[int | None, str], object]) -> tuple[int, str]:
+    (layer, module), _sides = item
+    return (inventory.LAYERS if layer is None else layer, module)
+
+
+def _peft_key(layer: int | None, module: str, side: str) -> str:
+    """The key PEFT saves one factor under: a Linear's ``lora_X.weight``, or an Embedding's
+    ``lora_embedding_X`` for ``embed_tokens``. ``lm_head`` sits at the top of the model."""
+
+    if layer is not None:
+        return f"{_MODULE_PREFIX}.layers.{layer}.{module}.lora_{side}.weight"
+    if module == "embed_tokens":
+        return f"{_MODULE_PREFIX}.{module}.lora_embedding_{side}"
+    return f"{_LM_HEAD_PREFIX}.{module}.lora_{side}.weight"
 
 
 def expected_canary_entries(
@@ -345,7 +367,10 @@ def main() -> None:
         "--sites",
         nargs="*",
         default=None,
-        help=f"registered site keys, default all: {list(inventory.SITE_KEYS)}",
+        help=(
+            f"registered site keys from {list(inventory.SITE_KEYS)}; default every decoder site "
+            "(PEFT's all-linear). output_head and token_embedding are generated only when listed"
+        ),
     )
     parser.add_argument(
         "--decision-head",
@@ -365,7 +390,7 @@ def main() -> None:
     if args.decision_head and args.embedding_head is not None:
         parser.error("--decision-head and --embedding-head are mutually exclusive")
 
-    site_keys = frozenset(args.sites) if args.sites else inventory.ALL_SITE_KEYS
+    site_keys = frozenset(args.sites) if args.sites else inventory.DECODER_SITE_KEYS
     manifest = write_adapter(
         out_dir=args.out,
         kind=args.kind,

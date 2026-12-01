@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <initializer_list>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +25,7 @@ constexpr std::int32_t kGdnValues       = 6144;
 constexpr std::int32_t kGdnChannels     = 10240;
 constexpr std::int32_t kGdnHeads        = 48;
 constexpr std::int32_t kIntermediate    = 17408;
+constexpr std::int32_t kVocabulary      = 248320;
 static_assert(DecisionConfig::hidden == kHidden);
 
 // Site indices of one layer in the site table. A site a profile cannot serve is absent.
@@ -55,6 +57,8 @@ struct QwenSiteTable {
     runtime::lora::SiteTable table;
     std::array<FullLayerSites, kFullAttentionLayers> full{};
     std::array<GdnLayerSites, kGdnLayers> gdn{};
+    std::optional<std::size_t> output_head;
+    std::optional<std::size_t> token_embedding;
     // The objects of the sites this profile does not serve.
     std::vector<runtime::lora::UnservedObject> unserved;
 };
@@ -71,8 +75,10 @@ bool is_full_layer(std::size_t layer) { return layer >= 3 && (layer - 3) % 4 == 
 // addition after the sites it already held. Only the groupwise-int profile registers the three
 // additions, because its split GDN parents, Q4 gate/up and BF16 control projection take the
 // correction. The NVFP4 fused parents have no LoRA form, and that profile does not register the
-// control sites either.
-QwenSiteTable build_site_table(bool groupwise_int) {
+// control sites either. The vocabulary sites, output_head then token_embedding, come after every
+// layer's sites; both registered profiles bind W8 endpoints, whose Linear and Embedding take the
+// correction, so both serve them. A Q6 endpoint has no LoRA form.
+QwenSiteTable build_site_table(bool groupwise_int, bool w8_endpoints) {
     QwenSiteTable out;
     runtime::lora::SiteTable& table = out.table;
     const auto group                = [&](std::string label) {
@@ -166,13 +172,30 @@ QwenSiteTable build_site_table(bool groupwise_int) {
                  "the NVFP4 profile does not serve the GDN control sites; convert this adapter "
                  "without in_proj_a and in_proj_b, or serve it on the groupwise-int artifact");
     }
+    if (w8_endpoints) {
+        out.output_head     = pair("text/output_head", kHidden, kVocabulary);
+        out.token_embedding = pair("text/token_embedding", kVocabulary, kHidden);
+    } else {
+        unserved("text/", {"output_head", "token_embedding"},
+                 "Q6 vocabulary endpoints have no LoRA form; convert this adapter without lm_head "
+                 "and embed_tokens");
+    }
     return out;
 }
 
 const QwenSiteTable& site_table(WeightsProfile weights_profile) {
-    static const QwenSiteTable split = build_site_table(true);
-    static const QwenSiteTable nvfp4 = build_site_table(false);
-    return weights_profile == WeightsProfile::Nvfp4 ? nvfp4 : split;
+    static const QwenSiteTable split    = build_site_table(true, true);
+    static const QwenSiteTable split_q6 = build_site_table(true, false);
+    static const QwenSiteTable nvfp4    = build_site_table(false, true);
+    switch (weights_profile) {
+    case WeightsProfile::GroupwiseInt:
+        return split_q6;
+    case WeightsProfile::GroupwiseIntW8Endpoints:
+        return split;
+    case WeightsProfile::Nvfp4:
+        return nvfp4;
+    }
+    throw std::invalid_argument("qwen3_8_27b: invalid weights profile");
 }
 
 runtime::lora::SiteWeights optional_site(runtime::lora::Bank& bank,
@@ -228,6 +251,8 @@ RuntimeModelView::Lora bind_lora_view(runtime::lora::Bank& bank, WeightsProfile 
         gdn.output                        = bank.site(sites.output);
         gdn.mlp                           = bind_mlp(bank, sites.mlp);
     }
+    view.output_head     = optional_site(bank, table.output_head);
+    view.token_embedding = optional_site(bank, table.token_embedding);
     return view;
 }
 

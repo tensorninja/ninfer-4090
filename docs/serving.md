@@ -56,9 +56,9 @@ are not allocated, and media requests and token-count requests fail with HTTP 40
 `vision_disabled`. Speculative residency is likewise frozen by
 `--spec mtp|dflash|dspark` and `--draft-tokens`; omitting `--spec` loads no drafter.
 `--lm-head-draft` additionally loads the optimized proposal head. DFlash is text-only and
-cannot be combined with `--vision on` or `--vision dynamic`. On Qwen3.8-27B it is opt-in and needs
-an artifact converted with `--dflash`. DSpark is Inkling 2 Mini's only drafter and has no optimized
-proposal head. A later request cannot enable a capability omitted at startup.
+cannot be combined with `--vision on`, `--vision dynamic` or `--lora-dir`. On Qwen3.8-27B it is
+opt-in and needs an artifact converted with `--dflash`. DSpark is Inkling 2 Mini's only drafter
+and has no optimized proposal head. A later request cannot enable a capability omitted at startup.
 
 ## Endpoints
 

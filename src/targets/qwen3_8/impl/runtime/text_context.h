@@ -300,6 +300,14 @@ public:
     void mtp_forward_ar_step(const Tensor& token, const Tensor& previous_hidden,
                              const Tensor& position, ops::GqaExecutionEnvelope envelope,
                              Tensor& mtp_hidden, Tensor& logits, Tensor& draft_token);
+    // Materializes the uniform adapter choice into workspace-backed device storage and binds it
+    // for the calls that follow, until the workspace is reset. A no-op when no bank is resident
+    // or the base weights are selected. Prefill chunks and decision passes bind it themselves; a
+    // schedule that drives single-sequence MTP or output calls directly binds it first.
+    void bind_uniform_adapter(cudaStream_t stream);
+    // The output head's logits of a final-norm `hidden`, with the bound adapter's output_head
+    // correction.
+    void project_output(const Tensor& hidden, Tensor& logits);
 private:
     void bind();
 
@@ -318,9 +326,13 @@ private:
     [[nodiscard]] ops::LoraGroup
     lora_group(std::initializer_list<const runtime::lora::SiteWeights*> sites,
                std::initializer_list<std::int32_t> rows, std::int32_t columns) const;
-    // Materializes the uniform adapter choice into workspace-backed device storage and binds it
-    // for the current call. A no-op when no bank is resident or the base weights are selected.
-    void bind_uniform_adapter(cudaStream_t stream);
+    // The two vocabulary endpoints, each with the token_embedding or output_head correction when
+    // the call corrects that site. `head` is the output head or the draft head, whose output row n
+    // is vocabulary row `vocabulary_rows[n]`; the output head passes no row map.
+    void embed_tokens(const Tensor& ids, Tensor& out, cudaStream_t stream);
+    void project_vocabulary(const Tensor& hidden, const Weight& head,
+                            const std::int32_t* vocabulary_rows, Tensor& logits,
+                            cudaStream_t stream);
     void attn_mix(const FullLayerW& weights, Tensor& x, int index, Phase phase);
     void gdn_mix(const GdnLayerW& weights, Tensor& x, int index, Phase phase);
     void mlp_tail(const Tensor* post_norm, const MlpW& weights, Tensor& x, Phase phase);

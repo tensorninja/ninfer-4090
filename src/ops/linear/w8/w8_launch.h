@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "ops/common/lora_expand.h"
 
 #include <cuda_runtime.h>
 
@@ -41,5 +42,19 @@ void launch_w8_exact_mma_r64_c96(const Tensor&, const Weight&, Tensor&, cudaStre
 void launch_w8_exact_mma_r64_c128(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_w8_exact_mma_r96_c96(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_w8_exact_mma_r128_c80(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+
+// LoRA form of the vocabulary projection [248320,5120]: each launcher runs its base route with the
+// correction in the epilogue, so a call whose selectors are all negative reproduces the base bits.
+using W8LoraLaunch = void (*)(const Tensor&, const Weight&, Tensor&, const LoraExpand&,
+                              cudaStream_t);
+
+void launch_w8_vocabulary_small_t_lora(const Tensor&, const Weight&, Tensor&, const LoraExpand&,
+                                       cudaStream_t);
+void launch_w8_mma_r64x16_c48_k128_a1_lora(const Tensor&, const Weight&, Tensor&, const LoraExpand&,
+                                           cudaStream_t);
+void launch_w8_mma_r32_c64_lora(const Tensor&, const Weight&, Tensor&, const LoraExpand&,
+                                cudaStream_t);
+void launch_w8_mma_r64_c128_lora(const Tensor&, const Weight&, Tensor&, const LoraExpand&,
+                                 cudaStream_t);
 
 } // namespace ninfer::ops::detail

@@ -18,13 +18,16 @@ The output directory holds:
 * ``groupwise_int.json``: the format, the source artifact's identity, byte size and SHA-256, every
   tensor with its source object, the weight map, and each shard's SHA-256.
 
-Only the text backbone is exported: the token embedding, the 64 decoder layers and the final norm.
-There is no ``lm_head``, MTP or Vision tower.
+The export holds the text model: the token embedding, the 64 decoder layers, the final norm and the
+output head (``lm_head``). The embedding and the head are the artifact's own tables, so an adapter
+that trains ``embed_tokens`` or ``lm_head`` corrects the tables the engine serves. There is no MTP
+layer or Vision tower.
 
-Tensor names are the Hugging Face names under ``model.language_model``. A parameter the artifact
-stores directly (norms, ``linear_attn.A_log``/``dt_bias``, ``conv1d``, ``in_proj_a``/``in_proj_b``)
-keeps its name and the artifact's dtype: BF16, or FP32 for ``A_log`` and ``dt_bias``. ``conv1d``
-returns to the checkpoint's ``[10240, 1, 4]`` shape.
+Tensor names are the Hugging Face names under ``model.language_model``, with ``lm_head`` at the top
+level as in the checkpoint. A parameter the artifact stores directly (norms,
+``linear_attn.A_log``/``dt_bias``, ``conv1d``, ``in_proj_a``/``in_proj_b``) keeps its name and the
+artifact's dtype: BF16, or FP32 for ``A_log`` and ``dt_bias``. ``conv1d`` returns to the
+checkpoint's ``[10240, 1, 4]`` shape.
 
 A quantized linear ``P.weight`` of logical shape ``[N, K]`` is replaced by integer codes and
 scales under ``P``:
@@ -42,7 +45,8 @@ The unsigned code ``u = low | (high << 4)`` is a ``bits``-bit two's-complement i
 ``u - 2**bits`` when ``u >= 2**(bits - 1)``. The weight is
 ``W[n, k] = bf16(fp32(code[n, k]) * fp32(scales[n, k // G]))``. That product is exact in FP32,
 so a decoder agrees with the reference decode bit for bit. The token embedding
-(``embed_tokens``) is a quantized table in the same form; look up rows, then decode them.
+(``embed_tokens``) is a quantized table in the same form; look up rows, then decode them. The output
+head (``lm_head``) is a quantized linear like any other.
 
 ``groupwise_int.json`` gives ``bits``, ``group_size`` and the code range of every quantized tensor.
 The artifact stores the Q4 and Q5 codecs with ``G = 64`` and W8 with ``G = 32``. The artifact's
@@ -180,7 +184,11 @@ def _concat(first: Quantized, second: Quantized) -> Quantized:
 
 
 def text_tensors(
-    binding: ArtifactBinding, layers: Iterable[int] | None = None, *, embedding: bool = True
+    binding: ArtifactBinding,
+    layers: Iterable[int] | None = None,
+    *,
+    embedding: bool = True,
+    output_head: bool = True,
 ) -> Iterator[tuple[str, Quantized | Direct]]:
     """Every exported parameter as ``(name, value)``. A quantized linear is named by its module
     prefix, a direct tensor by its parameter name."""
@@ -189,6 +197,8 @@ def text_tensors(
     root = "model.language_model."
     if embedding:
         yield root + "embed_tokens", _quantized(binding, text.token_embedding)
+    if output_head:
+        yield "lm_head", _quantized(binding, text.output_head)
     for index in range(64) if layers is None else layers:
         layer = text.layers[index]
         prefix = f"{root}layers.{index}."
@@ -246,9 +256,11 @@ def export(
     *,
     layers: Iterable[int] | None = None,
     embedding: bool = True,
+    output_head: bool = True,
 ) -> dict:
-    """Write the export into the new directory ``out``; returns its manifest. ``layers`` and
-    ``embedding`` select a partial export (the final norm comes only with every layer)."""
+    """Write the export into the new directory ``out``; returns its manifest. ``layers``,
+    ``embedding`` and ``output_head`` select a partial export (the final norm comes only with every
+    layer)."""
 
     out.mkdir(parents=True, exist_ok=False)
     shutil.copyfile(checkpoint / "config.json", out / "config.json")
@@ -270,7 +282,9 @@ def export(
 
     with ArtifactBinding.open(artifact) as binding:
         identity = binding.identity
-        for name, value in text_tensors(binding, layers, embedding=embedding):
+        for name, value in text_tensors(
+            binding, layers, embedding=embedding, output_head=output_head
+        ):
             if isinstance(value, Quantized):
                 planes = pack(value)
                 spec = value.format
@@ -316,7 +330,7 @@ def export(
             "bytes": artifact.stat().st_size,
             "sha256": _sha256(artifact),
         },
-        "complete": layers is None and embedding,
+        "complete": layers is None and embedding and output_head,
         "decode": "W[n, k] = bf16(fp32(code[n, k]) * fp32(scales[n, k // group_size])); "
         "see tools/convert/qwen3_8_27b/export_training_base.py",
         "linears": linears,

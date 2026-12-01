@@ -11,7 +11,10 @@
 // - columns whose selector is negative, planes whose site is inactive, and calls with no active
 //   site against the uncorrected Op, bit for bit;
 // - the workspace high-water mark against the exact capacity query;
-// - for a cancellation case, corrected columns whose residual cancels the corrected projection.
+// - for a cancellation case, corrected columns whose residual cancels the corrected projection;
+// - for an Op that supplies `graph_run`, one CUDA Graph captured at the bank rank with every column
+//   on adapter 0 and replayed after rewriting its device selectors (mixed, then all negative)
+//   against the same oracle and the uncorrected Op.
 
 #include "core/arena.h"
 #include "core/tensor.h"
@@ -19,6 +22,8 @@
 #include "ninfer/ops/lora.h"
 #include "ops/op_check.h"
 #include "ops/quantized_weight.h"
+
+#include <cuda_runtime.h>
 
 #include <array>
 #include <cstddef>
@@ -43,6 +48,12 @@ struct PlaneSpec {
     std::int32_t output_row; // first output row of the plane
     std::int32_t site;       // LoRA site correcting the plane
     std::int32_t site_row;   // site row of the plane's first row
+    // When non-empty, plane row r reads site row site_row_map[r] instead of site_row + r.
+    std::vector<std::int32_t> site_row_map;
+
+    [[nodiscard]] std::int32_t site_row_of(std::int32_t row) const {
+        return site_row_map.empty() ? site_row + row : site_row_map[static_cast<std::size_t>(row)];
+    }
 };
 
 struct OpSpec {
@@ -61,6 +72,11 @@ struct OpSpec {
     std::function<std::size_t(ops::LinearPolicy policy, std::int32_t rank, std::int32_t min_tokens,
                               std::int32_t max_tokens)>
         capacity;
+    // Optional: the corrected form on `stream`, for the graph-replay scenario.
+    std::function<void(const Tensor& x, std::span<const Weight> parents, const ops::LoraGroup& lora,
+                       const Tensor& adapter_index, std::span<Tensor> outputs,
+                       WorkspaceArena& workspace, cudaStream_t stream)>
+        graph_run;
 };
 
 struct ParentSpec {

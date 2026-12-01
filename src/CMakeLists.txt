@@ -190,6 +190,7 @@ add_library(ninfer_ops STATIC
   ops/linear/nvfp4/nvfp4_w4a4.cu
   ops/linear/nvfp4/nvfp4_dispatch.cpp
   ops/linear/q4/q4_small_t_mma.cu
+  ops/linear/q4/q4_draft_head_lora.cu
   ops/linear/q4/q4_rowsplit_gemm_mma.cu
   ops/linear/q4/q4_rowsplit_gemm_simt.cu
   ops/linear/q4/q4_rowsplit_gemv.cu
@@ -324,10 +325,10 @@ foreach(token RANGE 1 6)
     $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
   target_link_libraries(ninfer_ops PRIVATE ninfer_gqa_decode_t${token})
 endforeach()
-# W8 small-T covers seven independent exact model geometries. Keep each
-# instantiation family in its own object so ptxas does not process them as one
-# multi-minute module.
-foreach(profile RANGE 1 7)
+# W8 small-T covers seven independent exact model geometries, plus the
+# vocabulary projection's LoRA form (profile 8). Keep each instantiation family
+# in its own object so ptxas does not process them as one multi-minute module.
+foreach(profile RANGE 1 8)
   add_library(ninfer_w8_small_t_p${profile} STATIC
     ops/linear/w8/w8_small_t.cu)
   ninfer_internal_includes(ninfer_w8_small_t_p${profile})

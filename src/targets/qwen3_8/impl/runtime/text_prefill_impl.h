@@ -185,8 +185,15 @@ void sample_from_hidden(PrefillContext& state, const Tensor& hidden, std::int32_
         throw std::invalid_argument("sample_from_hidden requires BF16 [hidden,1]");
     }
     state.execution.work.reset();
+    TextContext card(state.execution.device, state.execution.model, state.execution.work,
+                     state.text_kv, state.execution.linear_attention, state.execution.io,
+                     state.execution.prefill_hidden, state.execution.prefill_chunk,
+                     state.text_kv_base, state.mtp_kv, &state.text_cache, state.mtp_cache);
+    configure_text_card(card, state.execution, state.sampling, state.current_state_slot,
+                        state.turn_checkpoint_state_slot, state.mtp_proposal_extent, state.adapter);
+    card.bind_uniform_adapter(state.execution.device.stream);
     Tensor logits = state.execution.io.logits.slice(1, 0, 1);
-    ops::linear(hidden, state.execution.model.output_head, logits, state.execution.device.stream);
+    card.project_output(hidden, logits);
     CUDA_CHECK(cudaMemcpyAsync(state.execution.io.pos.data, &absolute_position,
                                sizeof(absolute_position), cudaMemcpyHostToDevice,
                                state.execution.device.stream));

@@ -433,6 +433,47 @@ TextContext::lora_group(std::initializer_list<const runtime::lora::SiteWeights*>
     return group;
 }
 
+void TextContext::embed_tokens(const Tensor& ids, Tensor& out, cudaStream_t stream) {
+    if (active_adapters_ != nullptr && weights_.lora) {
+        const ops::LoraGroup group =
+            lora_group({&weights_.lora->token_embedding}, {kCfg.hidden}, kCfg.vocab);
+        if (group.site_count != 0) {
+            ops::embedding(ids, *embed_,
+                           ops::EmbeddingLora{.group = group, .adapter_index = *active_adapters_},
+                           out, stream);
+            return;
+        }
+    }
+    ops::embedding(ids, *embed_, out, stream);
+}
+
+void TextContext::project_vocabulary(const Tensor& hidden, const Weight& head,
+                                     const std::int32_t* vocabulary_rows, Tensor& logits,
+                                     cudaStream_t stream) {
+    if (active_adapters_ != nullptr && weights_.lora) {
+        const ops::LoraGroup group =
+            lora_group({&weights_.lora->output_head}, {kCfg.vocab}, kCfg.hidden);
+        if (group.site_count != 0) {
+            // The draft head's rows are a vocabulary shortlist, so its correction reads the B rows
+            // of the tokens it scores.
+            Tensor b_rows;
+            if (vocabulary_rows != nullptr) {
+                b_rows = Tensor(const_cast<std::int32_t*>(vocabulary_rows), DType::I32, {head.n});
+            }
+            ops::linear(hidden, head,
+                        ops::LinearLora{
+                            .group = group, .adapter_index = *active_adapters_, .b_rows = b_rows},
+                        logits, work_, stream);
+            return;
+        }
+    }
+    ops::linear(hidden, head, logits, stream);
+}
+
+void TextContext::project_output(const Tensor& hidden, Tensor& logits) {
+    project_vocabulary(hidden, *lm_head_, nullptr, logits, ctx_.stream);
+}
+
 const MtpW& TextContext::mtp_weights() const {
     if (!mtp_enabled()) { throw std::runtime_error("MTP draft weights are not enabled"); }
     return mtp_;
@@ -456,7 +497,7 @@ void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
         emb = input_embeddings->view({kCfg.hidden, T});
     } else {
         emb = roots.embedding;
-        ops::embedding(flat_ids, *embed_, emb, s);
+        embed_tokens(flat_ids, emb, s);
     }
 
     Tensor e = roots.normalized_embedding;
@@ -671,13 +712,14 @@ void TextContext::proposal_argmax(const Tensor& hidden, Tensor& logits, Tensor& 
     require_tensor_window(logits, DType::BF16, kCfg.vocab, T, "proposal logits");
     if (proposal_head_ != nullptr) {
         Tensor proposal_logits = work_.alloc(DType::BF16, {proposal_head_n_, T});
-        ops::linear(hidden, *proposal_head_, proposal_logits, ctx_.stream);
+        project_vocabulary(hidden, *proposal_head_, proposal_head_ids_, proposal_logits,
+                           ctx_.stream);
         ops::argmax(proposal_logits, proposal_tokens, proposal_head_n_, ctx_.stream);
         ops::proposal_remap_token_ids(proposal_tokens, proposal_head_ids_, proposal_head_n_,
                                       ctx_.stream);
     } else {
         Tensor output_logits = matrix_window(logits, T);
-        ops::linear(hidden, *lm_head_, output_logits, ctx_.stream);
+        project_vocabulary(hidden, *lm_head_, nullptr, output_logits, ctx_.stream);
         ops::argmax(output_logits, proposal_tokens, kCfg.token_domain, ctx_.stream);
     }
 }
@@ -778,11 +820,11 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
         ScopedValue<std::int32_t> width_binding(active_sequence_width_, 1);
 
         Tensor x = work_.alloc(DType::BF16, {kCfg.hidden, batch});
-        ops::embedding(ids, *embed_, x, stream);
+        embed_tokens(ids, x, stream);
         NullTap tap;
         run_layers(x, Phase::Verify, tap);
         ops::rmsnorm(x, *final_norm_, kCfg.rms_eps, true, hidden, stream);
-        ops::linear(hidden, *lm_head_, logits, stream);
+        project_vocabulary(hidden, *lm_head_, nullptr, logits, stream);
     }
     work_.reset();
 }
@@ -830,7 +872,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
 
         Tensor x        = work_.alloc(DType::BF16, {kCfg.hidden, columns});
         Tensor flat_ids = ids.view({columns});
-        ops::embedding(flat_ids, *embed_, x, stream);
+        embed_tokens(flat_ids, x, stream);
         if constexpr (Tap::enabled) { tap.begin(x); }
         run_layers(x, Phase::Verify, tap);
         if constexpr (requires { tap.capture_positions(cache_positions, stream); }) {
@@ -840,7 +882,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         Tensor flat_logits = logits.view({kCfg.vocab, columns});
         Tensor flat_tokens = target_tokens.view({columns});
         ops::rmsnorm(x, *final_norm_, kCfg.rms_eps, true, flat_hidden, stream);
-        ops::linear(flat_hidden, *lm_head_, flat_logits, stream);
+        project_vocabulary(flat_hidden, *lm_head_, nullptr, flat_logits, stream);
         ops::argmax(flat_logits, flat_tokens, kCfg.token_domain, stream);
     }
     work_.reset();
@@ -1382,7 +1424,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             ScopedEnvelope scoped_envelope(active_gqa_envelope_, chunk_envelope);
 
             Tensor x = roots.residual;
-            ops::embedding(ids_device, *embed_, x, s);
+            embed_tokens(ids_device, x, s);
             if (!local_scatter_indices.empty()) {
                 Tensor indices_device = roots.scatter_indices;
                 copy_i32(local_scatter_indices.data(), indices_device, s);
@@ -1407,7 +1449,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             if (is_last) {
                 Tensor last_xf = xf.slice(1, len - 1, 1);
                 Tensor logits  = matrix_window(io_.logits, 1);
-                ops::linear(last_xf, *lm_head_, logits, s);
+                project_vocabulary(last_xf, *lm_head_, nullptr, logits, s);
                 // Set io_.pos to the bonus token's absolute position (base + T) before picking so
                 // the sampler RNG is keyed by it (prefill purpose keeps it distinct from the first
                 // decode step, which reuses the same io_.pos).
@@ -1459,7 +1501,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 const Tensor* mtp_input_embeddings_ptr = nullptr;
                 if (multimodal != nullptr) {
                     mtp_input_embeddings = work_.alloc(DType::BF16, {kCfg.hidden, len});
-                    ops::embedding(mtp_ids, *embed_, mtp_input_embeddings, s);
+                    embed_tokens(mtp_ids, mtp_input_embeddings, s);
                     if (vision_chunk.control != nullptr) {
                         const qwen3_8::MtpVisualOverlap overlap = qwen3_8::shifted_visual_overlap(
                             vision_chunk.control->scatter_indices, alignment_tokens, mtp_window);
@@ -1659,7 +1701,7 @@ void TextContext::decision_pass(std::span<const int> ids,
         ScopedValue<std::uint32_t> scoped_prefix(segment_prefix_, prefix);
 
         Tensor x = roots.residual;
-        ops::embedding(ids_device, *embed_, x, s);
+        embed_tokens(ids_device, x, s);
         if (images != nullptr) { scatter_decision_images(*images, x, 0, T, s); }
         run_layers(x, Phase::Decision);
         Tensor xf = matrix_window(prefill_hidden_, T);

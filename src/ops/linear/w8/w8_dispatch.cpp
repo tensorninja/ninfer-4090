@@ -144,6 +144,14 @@ W8Launch select_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     throw std::invalid_argument("w8 linear: unsupported shape or T");
 }
 
+W8LoraLaunch select_w8_vocabulary_lora_launch(std::int32_t t) {
+    if (t <= 0) { throw std::invalid_argument("w8 linear LoRA: unsupported T"); }
+    if (t <= 33) { return launch_w8_vocabulary_small_t_lora; }
+    if (t <= 48) { return launch_w8_mma_r64x16_c48_k128_a1_lora; }
+    if (t <= 64) { return launch_w8_mma_r32_c64_lora; }
+    return launch_w8_mma_r64_c128_lora;
+}
+
 W8Launch select_w8_launch(std::int32_t n, std::int32_t k, std::int32_t t, LinearPolicy policy) {
     switch (policy) {
     case LinearPolicy::A16Only:

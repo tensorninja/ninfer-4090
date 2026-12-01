@@ -1,8 +1,11 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "ops/common/lora_expand.h"
 
 #include <cuda_runtime.h>
+
+#include <cstdint>
 
 namespace ninfer::ops::detail {
 
@@ -34,5 +37,11 @@ void launch_q4_mma_r64_c120_partial(const Tensor& x, const Weight& w, Tensor& ou
                                     cudaStream_t stream);
 void launch_q4_mma_r64_c120(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 void launch_q4_mma_r64_c128(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
+
+// LoRA form of the draft head [131072,5120] at T 1..8, on the base routes (GEMV at T=1, small-T MMA
+// above). Output row n reads B row b_rows[n] of the vocabulary-wide site.
+void launch_q4_draft_head_lora(const Tensor& x, const Weight& w, Tensor& out,
+                               const LoraExpand& lora, const std::int32_t* b_rows,
+                               cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

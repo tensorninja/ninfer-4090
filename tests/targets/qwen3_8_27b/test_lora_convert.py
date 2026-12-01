@@ -53,8 +53,10 @@ def test_registered_site_table_is_closed_and_consistent() -> None:
     assert (gate.hf_row_begin, gate.hf_row_end) == (256, 512)
     assert query.out_features + gate.out_features == query.hf_out_features
 
-    # Every decoder linear of the text model is served.
-    assert set(inventory.SITES_BY_MODULE) == set(inventory.TEXT_LAYER_MODULES)
+    # Every decoder linear of the text model is served, and so are both vocabulary modules.
+    assert set(inventory.SITES_BY_MODULE) == (
+        set(inventory.TEXT_LAYER_MODULES) | set(inventory.VOCAB_MODULES)
+    )
 
     # The GDN input sites correct the convolution input in HF `in_proj_qkv` row order, which is
     # the order the artifact's Q4 query/key parent and Q5 value rows are concatenated in.
@@ -74,7 +76,7 @@ def test_registered_site_table_is_closed_and_consistent() -> None:
     assert (up.hf_module, up.in_features, up.out_features) == ("mlp.up_proj", 5120, 17408)
     assert gate.a_object != up.a_object
     assert gate.layers() == up.layers() == tuple(range(inventory.LAYERS))
-    assert inventory.SITE_KEYS[-4:-2] == ("mlp/gate", "mlp/up")
+    assert inventory.SITE_KEYS[-6:-4] == ("mlp/gate", "mlp/up")
 
     # The GDN control sites correct the BF16 `in_proj_a` and `in_proj_b` projections and follow
     # every earlier site.
@@ -84,13 +86,28 @@ def test_registered_site_table_is_closed_and_consistent() -> None:
     assert (b.hf_module, b.in_features, b.out_features) == ("linear_attn.in_proj_b", 5120, 48)
     assert a.a_object != b.a_object
     assert a.layers() == b.layers() == inventory.GDN_LAYERS
-    assert inventory.SITE_KEYS[-2:] == ("gdn/a", "gdn/b")
+    assert inventory.SITE_KEYS[-4:-2] == ("gdn/a", "gdn/b")
+
+    # The vocabulary sites are model-level, in PEFT orientation, and come last: the head maps
+    # hidden to vocabulary rows, and the table's factor maps a one-hot token to hidden.
+    head = inventory.SITE_BY_KEY["output_head"]
+    table = inventory.SITE_BY_KEY["token_embedding"]
+    assert (head.hf_module, head.in_features, head.out_features) == ("lm_head", 5120, 248320)
+    assert (table.hf_module, table.in_features, table.out_features) == (
+        "embed_tokens", 248320, 5120,
+    )
+    assert head.layers() == table.layers() == (None,)
+    assert head.is_model_level and table.is_model_level
+    assert inventory.a_object_name(None, head) == "text/output_head/lora_a"
+    assert inventory.b_object_name(None, table) == "text/token_embedding/lora_b"
+    assert inventory.SITE_KEYS[-2:] == ("output_head", "token_embedding")
 
 
 def test_full_inventory_geometry() -> None:
     specs = inventory.build_tensor_specs(16, inventory.ALL_SITE_KEYS)
-    assert len(specs) == 368 + 4 * 48 + 4 * 64 + 4 * 48
-    assert inventory.parameter_count(16, inventory.ALL_SITE_KEYS) == 116_727_808
+    assert len(specs) == 368 + 4 * 48 + 4 * 64 + 4 * 48 + 4
+    # The two vocabulary sites add 16 x (5120 + 248320) twice.
+    assert inventory.parameter_count(16, inventory.ALL_SITE_KEYS) == 116_727_808 + 8_110_080
 
     names = [spec.name for spec in specs]
     assert len(names) == len(set(names))
@@ -104,6 +121,17 @@ def test_full_inventory_geometry() -> None:
     assert layer3[1] == "text/layers/3/attention/query/lora_b"
     assert layer3[2] == "text/layers/3/attention/gate/lora_b"
     assert sum(1 for name in layer3 if name.endswith("query_gate/lora_a")) == 1
+
+    # The model-level objects follow the last layer.
+    assert names[-4:] == [
+        "text/output_head/lora_a",
+        "text/output_head/lora_b",
+        "text/token_embedding/lora_a",
+        "text/token_embedding/lora_b",
+    ]
+    assert [spec.shape for spec in specs[-4:]] == [
+        (16, 5120), (248320, 16), (16, 248320), (5120, 16),
+    ]
 
 
 def test_partial_site_sets_are_valid() -> None:
@@ -149,12 +177,34 @@ def _decoded(artifact: Artifact, name: str) -> torch.Tensor:
     return decode_direct(artifact.payload(obj), obj.format, tuple(obj.shape))
 
 
-def _site_delta(artifact: Artifact, layer: int, site: inventory.LoraSiteSpec) -> torch.Tensor:
+def _site_delta(
+    artifact: Artifact, layer: int | None, site: inventory.LoraSiteSpec
+) -> torch.Tensor:
     a = _decoded(artifact, inventory.a_object_name(layer, site)).to(torch.float32)
     b = _decoded(artifact, inventory.b_object_name(layer, site)).to(torch.float32)
     assert a.shape == (RANK, site.in_features)
     assert b.shape == (site.out_features, RANK)
     return b @ a
+
+
+def _site_delta_support(
+    artifact: Artifact, layer: int | None, site: inventory.LoraSiteSpec
+) -> dict[tuple[int, int], float]:
+    """The nonzero entries of ``B @ A``, without materialising a vocabulary-sized delta.
+
+    Only rows where ``B`` is nonzero and columns where ``A`` is nonzero can hold a nonzero entry,
+    so the product over those is exact and small for a sparse canary.
+    """
+
+    a = _decoded(artifact, inventory.a_object_name(layer, site)).to(torch.float32)
+    b = _decoded(artifact, inventory.b_object_name(layer, site)).to(torch.float32)
+    rows = torch.nonzero(b.abs().sum(dim=1)).flatten()
+    columns = torch.nonzero(a.abs().sum(dim=0)).flatten()
+    product = b[rows] @ a[:, columns]
+    return {
+        (int(rows[i]), int(columns[j])): float(product[i, j])
+        for i, j in torch.nonzero(product).tolist()
+    }
 
 
 def test_zero_adapter_produces_an_exactly_zero_delta(tmp_path: Path) -> None:
@@ -177,22 +227,19 @@ def test_zero_adapter_produces_an_exactly_zero_delta(tmp_path: Path) -> None:
 def test_canary_delta_is_exactly_one_scaled_entry_per_site(tmp_path: Path) -> None:
     artifact, manifest, _report = _convert(tmp_path, "canary")
     expected = manifest["expected_delta_entries"]
-    assert len(expected) == 16 * 5 + 48 * 5 + 64 * 3
+    assert len(expected) == 16 * 5 + 48 * 5 + 64 * 3 + 2
 
-    by_site: dict[tuple[int, str], dict] = {
+    by_site: dict[tuple[int | None, str], dict] = {
         (entry["layer"], entry["site"]): entry for entry in expected
     }
     for site in inventory.SITE_SPECS:
         for layer in site.layers():
             entry = by_site[(layer, site.key)]
-            delta = _site_delta(artifact, layer, site)
-            nonzero = torch.nonzero(delta)
-            assert nonzero.shape[0] == 1, (
-                f"layer {layer} site {site.key}: {nonzero.shape[0]} nonzero entries"
-            )
-            row, column = int(nonzero[0, 0]), int(nonzero[0, 1])
+            support = _site_delta_support(artifact, layer, site)
+            assert len(support) == 1, f"layer {layer} site {site.key}: {len(support)} entries"
+            ((row, column), value), = support.items()
             assert (row, column) == (entry["row"], entry["column"])
-            assert delta[row, column] == pytest.approx(entry["value"] * SCALE, rel=1e-2)
+            assert value == pytest.approx(entry["value"] * SCALE, rel=1e-2)
 
 
 def test_query_gate_deinterleave_maps_every_head_boundary(tmp_path: Path) -> None:
@@ -306,8 +353,8 @@ def test_report_records_the_adapter_contract(tmp_path: Path) -> None:
     sidecar = json.loads(out.with_suffix(out.suffix + ".conversion.json").read_text())
     assert sidecar == report
     assert report["identity"] == {"model_id": "qwen3.8-27b", "weights_id": "lora-bf16"}
-    assert report["objects"]["formats"] == {"BF16": 1008}
-    assert report["objects"]["layouts"] == {"contiguous-le-v1": 1008}
+    assert report["objects"]["formats"] == {"BF16": 1012}
+    assert report["objects"]["layouts"] == {"contiguous-le-v1": 1012}
     assert report["objects"]["resources"] == 0
     assert sorted(report["adapter"]["sites"]) == sorted(inventory.SITE_KEYS)
 
@@ -536,7 +583,14 @@ def _write_config(tmp_path: Path, **overrides) -> Path:
         ({"use_dora": True}, "use_dora is set: DoRA"),
         ({"lora_bias": True}, "lora_bias is set"),
         ({"bias": "all"}, "train with bias='none'"),
-        ({"modules_to_save": ["lm_head"]}, "modules_to_save is set to \\['lm_head'\\]"),
+        (
+            {"modules_to_save": ["lm_head"]},
+            "modules_to_save is set to \\['lm_head'\\].*list them in target_modules",
+        ),
+        (
+            {"trainable_token_indices": [248044, 248045]},
+            "trainable_token_indices is set to \\[248044, 248045\\].*list it in target_modules",
+        ),
         ({"target_parameters": ["experts.gate_up_proj"]}, "target_parameters is set"),
         ({"rank_pattern": {"q_proj": 32}}, "rank_pattern is non-empty"),
         ({"alpha_pattern": {"q_proj": 64}}, "alpha_pattern is non-empty"),
@@ -693,7 +747,10 @@ def test_public_all_linear_config_converts_every_decoder_linear(tmp_path: Path) 
     out = tmp_path / "public.lora.ninfer"
     convert_lora.convert(directory, out)
     artifact = Artifact.open(out)
-    assert len(artifact.objects) == len(inventory.build_tensor_specs(rank, inventory.ALL_SITE_KEYS))
+    decoder_sites = frozenset(
+        key for key in inventory.SITE_KEYS if not inventory.SITE_BY_KEY[key].is_model_level
+    )
+    assert len(artifact.objects) == len(inventory.build_tensor_specs(rank, decoder_sites))
     for key, module in (("gdn/a", "linear_attn.in_proj_a"), ("gdn/b", "linear_attn.in_proj_b")):
         site = inventory.SITE_BY_KEY[key]
         a, b = control[module]
@@ -702,6 +759,130 @@ def test_public_all_linear_config_converts_every_decoder_linear(tmp_path: Path) 
         assert torch.equal(
             _decoded(artifact, inventory.b_object_name(layer, site)), (2 * b.float()).bfloat16()
         )
+
+
+_HEAD_STEM = "base_model.model.lm_head"
+_TABLE_STEM = "base_model.model.model.language_model.embed_tokens"
+
+
+def _vocab_factors() -> dict[str, torch.Tensor]:
+    """PEFT's keys for both vocabulary modules (a Linear head and an Embedding table); the parse
+    and site resolution under test never read the shapes."""
+
+    return {
+        f"{_HEAD_STEM}.lora_A.weight": torch.zeros(RANK, 8),
+        f"{_HEAD_STEM}.lora_B.weight": torch.zeros(8, RANK),
+        f"{_TABLE_STEM}.lora_embedding_A": torch.zeros(RANK, 8),
+        f"{_TABLE_STEM}.lora_embedding_B": torch.zeros(8, RANK),
+    }
+
+
+def test_vocabulary_factors_convert_in_peft_orientation(tmp_path: Path) -> None:
+    """The head stores PEFT's lora_A/lora_B and the table its lora_embedding_A/B unchanged but for
+    the scale fold, so delta(id) = B @ A[:, id] is the table's correction of token `id`."""
+
+    site_keys = frozenset({"output_head", "token_embedding"})
+    source = tmp_path / "vocab"
+    synthetic.write_adapter(
+        out_dir=source, kind="random", rank=RANK, alpha=ALPHA, variant="a",
+        seed=7, site_keys=site_keys, sigma=0.05, use_rslora=False,
+    )
+    config = json.loads((source / "adapter_config.json").read_text())
+    assert config["target_modules"] == ["embed_tokens", "lm_head"]
+    out = tmp_path / "vocab.lora.ninfer"
+    report = convert_lora.convert(source, out)
+    assert sorted(report["adapter"]["sites"]) == sorted(site_keys)
+    assert report["adapter"]["stored_parameters"] == 2 * RANK * (5120 + 248320)
+    artifact = Artifact.open(out)
+    assert [obj.name for obj in artifact.objects] == [
+        "text/output_head/lora_a",
+        "text/output_head/lora_b",
+        "text/token_embedding/lora_a",
+        "text/token_embedding/lora_b",
+    ]
+
+    from safetensors.torch import load_file
+
+    peft = load_file(str(source / "adapter_model.safetensors"))
+    for key, a_key, b_key in (
+        ("output_head", f"{_HEAD_STEM}.lora_A.weight", f"{_HEAD_STEM}.lora_B.weight"),
+        ("token_embedding", f"{_TABLE_STEM}.lora_embedding_A", f"{_TABLE_STEM}.lora_embedding_B"),
+    ):
+        site = inventory.SITE_BY_KEY[key]
+        a = _decoded(artifact, inventory.a_object_name(None, site))
+        b = _decoded(artifact, inventory.b_object_name(None, site))
+        assert torch.equal(a, peft[a_key].to(torch.bfloat16))
+        assert torch.equal(b, (peft[b_key].to(torch.float32) * SCALE).to(torch.bfloat16))
+
+    # The table's correction of a token is column `id` of A through B, PEFT's Embedding form.
+    site = inventory.SITE_BY_KEY["token_embedding"]
+    a = _decoded(artifact, inventory.a_object_name(None, site)).to(torch.float64)
+    b = _decoded(artifact, inventory.b_object_name(None, site)).to(torch.float64)
+    ids = torch.tensor([0, 151643, 248319])
+    one_hot = torch.zeros(248320, ids.numel(), dtype=torch.float64)
+    one_hot[ids, torch.arange(ids.numel())] = 1.0
+    assert torch.equal(b @ (a @ one_hot), b @ a[:, ids])
+
+
+@pytest.mark.parametrize(
+    "table_stem",
+    [_TABLE_STEM, "base_model.model.model.embed_tokens"],
+)
+def test_vocabulary_base_layer_copies_are_skipped(table_stem: str) -> None:
+    """PEFT's save_embedding_layers stores each targeted module's frozen base table."""
+
+    frozen = torch.zeros(1, 1, dtype=torch.bfloat16).expand(248320, 5120)
+    state = _pair(3, "self_attn.k_proj", 1024, 5120)
+    state |= {
+        f"{_HEAD_STEM}.lora_A.weight": torch.zeros(RANK, 5120),
+        f"{_HEAD_STEM}.lora_B.weight": torch.zeros(248320, RANK),
+        f"{_HEAD_STEM}.base_layer.weight": frozen,
+        f"{table_stem}.lora_embedding_A": torch.zeros(RANK, 248320),
+        f"{table_stem}.lora_embedding_B": torch.zeros(5120, RANK),
+        f"{table_stem}.base_layer.weight": frozen,
+    }
+    entries = convert_lora.parse_adapter_state(state)
+    assert {key: factors.path for key, factors in entries.items()} == {
+        (3, "self_attn.k_proj"): "model.language_model.layers.3.self_attn.k_proj",
+        (None, "lm_head"): "lm_head",
+        (None, "embed_tokens"): table_stem.removeprefix("base_model.model."),
+    }
+    assert all(set(factors.sides) == {"A", "B"} for factors in entries.values())
+
+
+def test_all_linear_never_implies_the_vocabulary_sites(tmp_path: Path) -> None:
+    state = _resolution_state() | _vocab_factors()
+    entries = convert_lora.parse_adapter_state(state)
+
+    config = convert_lora.load_adapter_config(_write_config(tmp_path, target_modules="all-linear"))
+    with pytest.raises(convert_lora.LoraConversionError, match="never wraps lm_head or embed_tokens"):
+        convert_lora.resolve_sites(entries, config)
+
+    # A list must name the vocabulary modules like any other stored module.
+    config = convert_lora.load_adapter_config(
+        _write_config(tmp_path, target_modules=["in_proj_z", "q_proj"])
+    )
+    with pytest.raises(convert_lora.LoraConversionError, match="does not name"):
+        convert_lora.resolve_sites(entries, config)
+    config = convert_lora.load_adapter_config(
+        _write_config(tmp_path, target_modules=["in_proj_z", "q_proj", "lm_head", "embed_tokens"])
+    )
+    assert convert_lora.resolve_sites(entries, config) == {
+        "gdn/z", "attention/query", "attention/gate", "output_head", "token_embedding"
+    }
+
+    # all-linear over the decoder stack alone still converts.
+    config = convert_lora.load_adapter_config(_write_config(tmp_path, target_modules="all-linear"))
+    entries = convert_lora.parse_adapter_state(_resolution_state())
+    assert "output_head" not in convert_lora.resolve_sites(entries, config)
+
+
+def test_a_vocabulary_module_missing_a_factor_is_rejected() -> None:
+    state = _vocab_factors()
+    del state[f"{_TABLE_STEM}.lora_embedding_B"]
+    with pytest.raises(convert_lora.LoraConversionError,
+                       match="module embed_tokens is missing lora_B"):
+        convert_lora.parse_adapter_state(state)
 
 
 def _pair(layer: int, module: str, rows: int, columns: int, rank: int = RANK,
@@ -720,8 +901,11 @@ def _pair(layer: int, module: str, rows: int, columns: int, rank: int = RANK,
         ("base_model.model.model.visual.merger.linear_fc1.lora_B.weight", "vision-tower"),
         ("base_model.model.mtp.layers.0.self_attn.q_proj.lora_A.weight", "MTP"),
         ("base_model.model.model.layers.3.self_attn.q_proj.lora_magnitude_vector", "DoRA"),
-        ("base_model.model.lm_head.lora_A.weight", "lm_head: the logits destination"),
-        ("base_model.model.model.embed_tokens.lora_embedding_A", "outside the decoder"),
+        ("base_model.model.model.lm_head.lora_A.weight", "name neither a decoder layer"),
+        ("base_model.model.lm_head.lora_embedding_A", "not a LoRA factor of lm_head"),
+        ("base_model.model.model.embed_tokens.lora_A.weight", "not a LoRA factor of embed_tokens"),
+        ("base_model.model.model.embed_tokens.weight", "resized copy of the vocabulary module"),
+        ("base_model.model.lm_head.base_layer.weight", "the vocabulary was resized"),
     ],
 )
 def test_non_text_and_dora_tensors_are_rejected(key: str, message: str) -> None:
@@ -861,8 +1045,8 @@ def test_non_finite_factors_are_rejected(
 
 
 def test_unmatched_adapter_tensors_are_rejected() -> None:
-    state = {"base_model.model.lm_head.lora_A.weight": torch.zeros(RANK, 8)}
-    with pytest.raises(convert_lora.LoraConversionError, match="outside the decoder layer stack"):
+    state = {"base_model.model.model.norm.lora_A.weight": torch.zeros(RANK, 8)}
+    with pytest.raises(convert_lora.LoraConversionError, match="name neither a decoder layer"):
         convert_lora.parse_adapter_state(state)
 
 
@@ -870,6 +1054,55 @@ def test_missing_pair_side_is_rejected() -> None:
     stem = "base_model.model.model.layers.3.self_attn.k_proj"
     state = {f"{stem}.lora_A.weight": torch.zeros(RANK, 5120)}
     with pytest.raises(convert_lora.LoraConversionError, match="missing lora_B"):
+        convert_lora.parse_adapter_state(state)
+
+
+def test_a_consistent_peft_adapter_name_is_accepted() -> None:
+    stem = "base_model.model.model.layers.3.self_attn.k_proj"
+    state = {
+        f"{stem}.lora_A.red.weight": torch.zeros(RANK, 5120),
+        f"{stem}.lora_B.red.weight": torch.zeros(1024, RANK),
+        f"{_HEAD_STEM}.lora_A.red.weight": torch.zeros(RANK, 5120),
+        f"{_HEAD_STEM}.lora_B.red.weight": torch.zeros(248320, RANK),
+        f"{_TABLE_STEM}.lora_embedding_A.red": torch.zeros(RANK, 248320),
+        f"{_TABLE_STEM}.lora_embedding_B.red": torch.zeros(5120, RANK),
+    }
+    entries = convert_lora.parse_adapter_state(state)
+    assert set(entries) == {(3, "self_attn.k_proj"), (None, "lm_head"), (None, "embed_tokens")}
+
+
+@pytest.mark.parametrize(
+    ("a_key", "b_key"),
+    [
+        ("{layer}.lora_A.red.weight", "{layer}.lora_B.blue.weight"),
+        ("{layer}.lora_A.weight", "{layer}.lora_B.blue.weight"),
+        ("{head}.lora_A.red.weight", "{head}.lora_B.blue.weight"),
+        ("{table}.lora_embedding_A.red", "{table}.lora_embedding_B"),
+    ],
+)
+def test_mixed_peft_adapter_names_are_rejected(a_key: str, b_key: str) -> None:
+    stems = {
+        "layer": "base_model.model.model.layers.3.self_attn.k_proj",
+        "head": _HEAD_STEM,
+        "table": _TABLE_STEM,
+    }
+    state = {
+        a_key.format(**stems): torch.zeros(RANK, 8),
+        b_key.format(**stems): torch.zeros(8, RANK),
+    }
+    with pytest.raises(convert_lora.LoraConversionError, match="mixes PEFT adapter names"):
+        convert_lora.parse_adapter_state(state)
+
+
+def test_a_side_stored_twice_is_rejected() -> None:
+    # Two spellings of one module path: with and without PEFT's wrapper prefix.
+    state = {
+        "base_model.model.model.layers.3.self_attn.k_proj.lora_A.weight": torch.zeros(RANK, 5120),
+        "model.layers.3.self_attn.k_proj.lora_A.weight": torch.zeros(RANK, 5120),
+        "model.layers.3.self_attn.k_proj.lora_B.weight": torch.zeros(1024, RANK),
+    }
+    with pytest.raises(convert_lora.LoraConversionError,
+                       match="layer 3 module self_attn.k_proj stores its A factor twice"):
         convert_lora.parse_adapter_state(state)
 
 

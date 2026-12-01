@@ -9,9 +9,12 @@ constant in :mod:`tools.convert.qwen3_8_27b.lora_inventory`.
 
 The site set comes from the complete ``lora_A``/``lora_B`` pairs the weights
 file holds, matched by their dotted module path against the pinned text-layer
-inventory.  ``target_modules`` may be a list of leaf or dotted names, a regex
-string or ``"all-linear"``.  The converter records it and cross-checks a list
-against the stored pairs, but its form never decides the site set.
+inventory and the two vocabulary modules ``lm_head`` and ``embed_tokens``.
+``target_modules`` may be a list of leaf or dotted names, a regex string or
+``"all-linear"``.  The converter records it and cross-checks a list against the
+stored pairs, and ``"all-linear"`` against the absence of vocabulary factors,
+but its form never decides the site set.  The frozen ``base_layer.weight`` copy
+PEFT saves beside a targeted vocabulary module is shape-checked and skipped.
 
 Four transforms happen here and nowhere else:
 
@@ -59,7 +62,7 @@ import math
 import re
 import struct
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -97,11 +100,28 @@ _HEAD_OBJECTS = {
 # (`model.language_model.layers` or `model.layers`), so the prefix is checked separately.
 _KEY_PATTERN = re.compile(
     r"^(?P<prefix>(?:[A-Za-z0-9_]+\.)*?)layers\.(?P<layer>\d+)\.(?P<module>[A-Za-z0-9_.]+?)"
-    r"\.lora_(?P<side>[AB])(?:\.[A-Za-z0-9_]+)?\.weight$"
+    r"\.lora_(?P<side>[AB])(?:\.(?P<adapter>[A-Za-z0-9_]+))?\.weight$"
 )
 # The decoder stack is the only one whose layers are served. The Vision tower and the MTP draft
 # layer carry no adapter sites, and a leaf-name match must never carry their tensors into text.
 _TEXT_PREFIXES = re.compile(r"^(?:base_model\.model\.)?(?:model\.)?(?:language_model\.)?$")
+# The vocabulary endpoints sit outside the layer stack: `lm_head` at the top of the model and
+# `embed_tokens` beside the decoder layers. PEFT wraps the head as a Linear
+# (`lora_{A,B}[.<adapter>].weight`) and the table as an Embedding
+# (`lora_embedding_{A,B}[.<adapter>]`), and with `save_embedding_layers` it also stores the frozen
+# `<module>.base_layer.weight`.
+_VOCAB_KEY_PATTERN = re.compile(
+    r"^(?P<prefix>(?:[A-Za-z0-9_]+\.)*?)(?P<module>lm_head|embed_tokens)\.(?P<tail>[A-Za-z0-9_.]+)$"
+)
+_VOCAB_PREFIXES = {
+    "lm_head": re.compile(r"^(?:base_model\.model\.)?$"),
+    "embed_tokens": _TEXT_PREFIXES,
+}
+_VOCAB_FACTOR_PATTERNS = {
+    "lm_head": re.compile(r"^lora_(?P<side>[AB])(?:\.(?P<adapter>[A-Za-z0-9_]+))?\.weight$"),
+    "embed_tokens": re.compile(r"^lora_embedding_(?P<side>[AB])(?:\.(?P<adapter>[A-Za-z0-9_]+))?$"),
+}
+_BASE_LAYER_TAIL = "base_layer.weight"
 _VISION_PARTS = ("visual", "vision_tower", "vision_model", "vision")
 _MTP_PARTS = ("mtp",)
 
@@ -191,11 +211,18 @@ def load_adapter_config(adapter_dir: Path) -> AdapterConfig:
         _reject(
             f"modules_to_save is set to {raw['modules_to_save']!r}: those modules were trained "
             "in full, and an adapter carries only low-rank factors, so NInfer would serve the "
-            "frozen base copy instead. Retrain without modules_to_save"
+            "frozen base copy instead. Retrain without modules_to_save; to adapt lm_head or "
+            "embed_tokens, list them in target_modules so they train as LoRA"
         )
-    for field in ("trainable_token_indices", "target_parameters"):
-        if raw.get(field):
-            _reject(f"{field} is set; only plain low-rank linear sites convert")
+    if raw.get("trainable_token_indices"):
+        _reject(
+            f"trainable_token_indices is set to {raw['trainable_token_indices']!r}: those "
+            "embedding rows were trained in full, and an adapter carries only low-rank factors. "
+            "Retrain without trainable_token_indices; to adapt embed_tokens, list it in "
+            "target_modules so it trains as LoRA"
+        )
+    if raw.get("target_parameters"):
+        _reject("target_parameters is set; only plain low-rank linear sites convert")
 
     for field in ("rank_pattern", "alpha_pattern"):
         if raw.get(field):
@@ -262,16 +289,94 @@ class ModuleFactors:
     # example ``model.language_model.layers.3.self_attn.q_proj``.
     path: str
     sides: dict[str, torch.Tensor]
+    # The key each side was read from, for diagnostics.
+    keys: dict[str, str] = field(default_factory=dict)
 
 
 # The PEFT wrapper adds this prefix to every key; the base model's module names do not carry it.
 _PEFT_WRAPPER_PREFIX = "base_model.model."
 
 
+def _add_side(
+    where: str,
+    factors: ModuleFactors,
+    side: str,
+    adapter: str | None,
+    key: str,
+    value: torch.Tensor,
+    adapter_names: dict[str | None, str],
+) -> None:
+    """File one factor. Every key carries the same PEFT adapter name, or none, and each side once."""
+
+    if adapter not in adapter_names and adapter_names:
+        other, other_key = next(iter(adapter_names.items()))
+        _reject(
+            f"the adapter mixes PEFT adapter names ({_adapter_label(other)} in {other_key}, "
+            f"{_adapter_label(adapter)} in {key}); factors of different adapters cannot pair. "
+            "Save one adapter per file"
+        )
+    adapter_names.setdefault(adapter, key)
+    if side in factors.sides:
+        _reject(f"{where} stores its {side} factor twice, as {factors.keys[side]} and {key}")
+    factors.sides[side] = value
+    factors.keys[side] = key
+
+
+def _adapter_label(name: str | None) -> str:
+    return "no name" if name is None else repr(name)
+
+
+def _parse_vocab_key(
+    key: str,
+    value: torch.Tensor,
+    entries: dict[tuple[int | None, str], ModuleFactors],
+    adapter_names: dict[str | None, str],
+) -> bool:
+    """File one ``lm_head``/``embed_tokens`` tensor; False when ``key`` names neither module."""
+
+    match = _VOCAB_KEY_PATTERN.match(key)
+    if match is None:
+        return False
+    module = match.group("module")
+    if _VOCAB_PREFIXES[module].match(match.group("prefix")) is None:
+        return False
+    tail = match.group("tail")
+    if tail == _BASE_LAYER_TAIL:
+        # PEFT's save_embedding_layers copy of the frozen table or head. It is the base the
+        # factors correct, so it carries nothing to serve; a resized vocabulary is still refused.
+        expected = (inventory.VOCAB, inventory.HIDDEN)
+        if tuple(value.shape) != expected:
+            _reject(
+                f"{key} has shape {tuple(value.shape)}, expected {expected}: the vocabulary was "
+                "resized during training, which Qwen3.8-27B's tokenizer and tables do not serve"
+            )
+        return True
+    side = _VOCAB_FACTOR_PATTERNS[module].match(tail)
+    if side is None:
+        stored = "lora_A/lora_B" if module == "lm_head" else "lora_embedding_A/lora_embedding_B"
+        _reject(
+            f"{key} is not a LoRA factor of {module}, which carries only {stored}; a full or "
+            "resized copy of the vocabulary module is not a registered adapter form"
+        )
+    path = match.group("prefix").removeprefix(_PEFT_WRAPPER_PREFIX) + module
+    factors = entries.setdefault((None, module), ModuleFactors(path=path, sides={}))
+    if factors.path != path:
+        _reject(f"{module} is stored under {factors.path} and {path}")
+    _add_side(
+        f"module {module}", factors, side.group("side"), side.group("adapter"), key, value,
+        adapter_names,
+    )
+    return True
+
+
 def parse_adapter_state(
     state: dict[str, torch.Tensor],
-) -> dict[tuple[int, str], ModuleFactors]:
-    """Group ``lora_A``/``lora_B`` pairs of the text decoder by ``(layer, dotted module path)``."""
+) -> dict[tuple[int | None, str], ModuleFactors]:
+    """Group ``lora_A``/``lora_B`` pairs by ``(layer, dotted module path)``.
+
+    Decoder modules carry their layer index; the model-level ``lm_head`` and ``embed_tokens``
+    carry ``None``.
+    """
 
     magnitudes = sorted(key for key in state if "lora_magnitude_vector" in key)
     if magnitudes:
@@ -296,12 +401,15 @@ def parse_adapter_state(
             "layer carries no adapter sites"
         )
 
-    entries: dict[tuple[int, str], ModuleFactors] = {}
+    entries: dict[tuple[int | None, str], ModuleFactors] = {}
+    # PEFT adapter name (None when the keys carry none) -> the first key that used it.
+    adapter_names: dict[str | None, str] = {}
     unmatched: list[str] = []
     for key, value in state.items():
         match = _KEY_PATTERN.match(key)
         if match is None or _TEXT_PREFIXES.match(match.group("prefix")) is None:
-            unmatched.append(key)
+            if not _parse_vocab_key(key, value, entries, adapter_names):
+                unmatched.append(key)
             continue
         layer = int(match.group("layer"))
         if layer >= inventory.LAYERS:
@@ -312,22 +420,24 @@ def parse_adapter_state(
         factors = entries.setdefault((layer, module), ModuleFactors(path=path, sides={}))
         if factors.path != path:
             _reject(f"layer {layer} module {module} is stored under {factors.path} and {path}")
-        factors.sides[match.group("side")] = value
+        _add_side(
+            f"layer {layer} module {module}", factors, match.group("side"),
+            match.group("adapter"), key, value, adapter_names,
+        )
     if unmatched:
-        reasons = []
-        for name, reason in inventory.NON_LAYER_MODULES.items():
-            if any(name in key.split(".") for key in unmatched):
-                reasons.append(f"{name}: {reason}")
-        detail = f" ({'; '.join(reasons)})" if reasons else ""
         _reject(
-            f"{len(unmatched)} adapter tensors are outside the decoder layer stack, "
-            f"for example {sorted(unmatched)[:3]}{detail}"
+            f"{len(unmatched)} adapter tensors name neither a decoder layer module nor lm_head or "
+            f"embed_tokens, for example {sorted(unmatched)[:3]}"
         )
     for (layer, module), factors in entries.items():
         missing = {"A", "B"} - set(factors.sides)
         if missing:
-            _reject(f"layer {layer} module {module} is missing lora_{sorted(missing)[0]}")
+            _reject(f"{_where(layer)}module {module} is missing lora_{sorted(missing)[0]}")
     return entries
+
+
+def _where(layer: int | None) -> str:
+    return "" if layer is None else f"layer {layer} "
 
 
 def _module_leaf(module: str) -> str:
@@ -341,14 +451,14 @@ def _targets(entry: str, path: str) -> bool:
 
 
 def resolve_sites(
-    entries: dict[tuple[int, str], ModuleFactors],
+    entries: dict[tuple[int | None, str], ModuleFactors],
     config: AdapterConfig,
 ) -> frozenset[str]:
     """Determine the registered site set and verify per-layer completeness."""
 
-    present: dict[str, set[int]] = {}
+    present: dict[str, set[int | None]] = {}
     for (layer, module), _sides in entries.items():
-        if module not in inventory.TEXT_LAYER_MODULES:
+        if layer is not None and module not in inventory.TEXT_LAYER_MODULES:
             expected = inventory.TEXT_MODULE_BY_LEAF.get(_module_leaf(module))
             hint = f"; the text inventory names it {expected!r}" if expected else ""
             _reject(
@@ -371,7 +481,19 @@ def resolve_sites(
             )
 
     # A list names every module PEFT wrapped, so a stored pair it does not name means the config
-    # and the weights file belong to different adapters. A regex or "all-linear" is not checked.
+    # and the weights file belong to different adapters. "all-linear" never wraps the vocabulary
+    # modules: PEFT excludes the output embedding, and the input embedding is not a Linear. A regex
+    # is not checked.
+    if config.target_modules == "all-linear":
+        vocab = sorted(
+            factors.path for (layer, _module), factors in entries.items() if layer is None
+        )
+        if vocab:
+            _reject(
+                f"target_modules is 'all-linear', which never wraps lm_head or embed_tokens, but "
+                f"the weights file stores factors of {vocab}; the config and the weights belong "
+                "to different adapters. Name the vocabulary modules in target_modules explicitly"
+            )
     if isinstance(config.target_modules, tuple):
         stray = sorted(
             {
@@ -390,12 +512,17 @@ def resolve_sites(
 
 
 def build_site_tensors(
-    entries: dict[tuple[int, str], ModuleFactors],
-    layer: int,
+    entries: dict[tuple[int | None, str], ModuleFactors],
+    layer: int | None,
     site: inventory.LoraSiteSpec,
     config: AdapterConfig,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(A, B)`` for one site: storage-rank shapes, scale folded, BF16."""
+    """Return ``(A, B)`` for one site: storage-rank shapes, scale folded, BF16.
+
+    ``embed_tokens`` needs no transform beyond the others: PEFT's ``lora_embedding_A [r, vocab]``
+    and ``lora_embedding_B [hidden, r]`` already are the ``A [r, K]`` and ``B [N, r]`` of the
+    linear form, applied to a one-hot input.
+    """
 
     sides = entries[(layer, site.hf_module)].sides
     a = sides["A"].to(torch.float32)
@@ -404,13 +531,13 @@ def build_site_tensors(
     expected_a = (config.rank, site.in_features)
     if tuple(a.shape) != expected_a:
         _reject(
-            f"layer {layer} site {site.key}: lora_A has shape {tuple(a.shape)}, "
+            f"{_where(layer)}site {site.key}: lora_A has shape {tuple(a.shape)}, "
             f"expected {expected_a}"
         )
     expected_b = (site.hf_out_features, config.rank)
     if tuple(b.shape) != expected_b:
         _reject(
-            f"layer {layer} site {site.key}: lora_B has shape {tuple(b.shape)}, "
+            f"{_where(layer)}site {site.key}: lora_B has shape {tuple(b.shape)}, "
             f"expected {expected_b}"
         )
 
@@ -430,7 +557,7 @@ def build_site_tensors(
     for side, factor in (("lora_A", padded_a), ("lora_B", padded_b)):
         if not bool(torch.isfinite(factor).all()):
             _reject(
-                f"layer {layer} site {site.key}: {side} holds a non-finite value after the "
+                f"{_where(layer)}site {site.key}: {side} holds a non-finite value after the "
                 "scale fold and BF16 cast"
             )
     return padded_a, padded_b
@@ -597,7 +724,7 @@ def convert(
     writer = ArtifactWriter(out_path, identity, container_specs)
 
     emitted: set[str] = set()
-    for layer in range(inventory.LAYERS):
+    for layer in inventory.OBJECT_LAYERS:
         for site in inventory.SITE_SPECS:
             if site.key not in site_keys or layer not in site.layers():
                 continue

@@ -16,6 +16,7 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 
@@ -62,12 +63,19 @@ __device__ __forceinline__ int w8g32_swz64(int row, int col) {
     return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
 }
 
+// The store epilogue's optional correction: correct<MT, NT>(row0, rows, col0, cols, acc) adds to
+// a warp's finished FP32 accumulators, whose fragment [mi][ni] covers rows row0 + 16 mi + gid, + 8
+// at columns col0 + 8 ni + 2 lid, + 1, before they are rounded. W8NoCorrection adds nothing.
+struct W8NoCorrection {};
+
 template <class Cfg, bool Full, W8Epilogue Epilogue = W8Epilogue::Store,
-          class Output = W8ContiguousOutput>
+          class Output = W8ContiguousOutput, class Correction = W8NoCorrection>
 __global__ __launch_bounds__(Cfg::THREADS, Cfg::MIN_BLOCKS) void w8_rowsplit_gemm_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, Output output, std::int32_t m, std::int32_t k,
-    std::int32_t n, std::int32_t padded_k) {
+    std::int32_t n, std::int32_t padded_k, Correction correction = {}) {
+    static_assert(std::is_same_v<Correction, W8NoCorrection> || Epilogue == W8Epilogue::Store,
+                  "only the store epilogue takes a correction");
     constexpr int BM                = Cfg::BM;
     constexpr int BN                = Cfg::BN;
     constexpr int BK                = Cfg::BK;
@@ -470,6 +478,9 @@ __global__ __launch_bounds__(Cfg::THREADS, Cfg::MIN_BLOCKS) void w8_rowsplit_gem
             }
         }
     } else {
+        if constexpr (!std::is_same_v<Correction, W8NoCorrection>) {
+            correction.template correct<MT, NT>(m0 + wm * WM, m, n0 + wn * WN, n, acc);
+        }
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
             const int r0 = m0 + wm * WM + mi * 16 + gid;

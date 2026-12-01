@@ -388,6 +388,7 @@ set(ninfer_op_tests
   causal_conv1d_silu
   layer_norm
   embedding
+  embedding_lora
   argmax
   gdn_gating
   gdn_gating_proj
@@ -458,6 +459,10 @@ ninfer_add_linear_test(ninfer_linear_q4_a16_test ops/linear/test_q4_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_q5_a16_test ops/linear/test_q5_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_q6_a16_test ops/linear/test_q6_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_w8_a16_test ops/linear/test_w8_a16.cpp)
+ninfer_add_fused_linear_test(
+  ninfer_linear_head_lora_test
+  ops/linear/test_head_lora.cpp
+  ops/lora/projection_lora_test_common.cpp)
 ninfer_add_linear_test(ninfer_linear_nvfp4_a16_test ops/linear/test_nvfp4_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_nvfp4_a4_test ops/linear/test_nvfp4_a4.cpp)
 ninfer_add_op_test(ninfer_linear_bf16_a16_test

@@ -2577,7 +2577,6 @@ void ProgramImplCore::prepare_graphs() {
                 dflash_host_ingress->text_kv_table_rows[row]   = static_cast<std::int32_t>(row);
                 dflash_host_ingress->dflash_kv_table_rows[row] = static_cast<std::int32_t>(row);
                 dflash_host_ingress->lanes[row]                = static_cast<std::int32_t>(row);
-                dflash_host_ingress->adapters[row]             = -1;
                 dflash_host_ingress->sampling[row]             = {};
             }
         }
@@ -3529,7 +3528,6 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             dflash_host_ingress->dflash_kv_table_rows[row] =
                 sequence.kv->backend ? sequence.kv->backend->bound_row() : 0;
             dflash_host_ingress->lanes[row]    = static_cast<std::int32_t>(sequence.lane);
-            dflash_host_ingress->adapters[row] = lora_residency_.slot_of(sequence.adapter);
             dflash_host_ingress->sampling[row] = request.sampling_host;
             materialize_sequence_kv(sequence, frontier + extent + 1U,
                                     kDFlashFullContext ? frontier : 0U);

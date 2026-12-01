@@ -14,6 +14,12 @@ For a HuggingFace `nn.Linear(in, out)` carrying weight `W` of shape `[out, in]`,
 output is 24 heads of 512 rows, the first 256 of each head being query rows and the last 256 being
 output-gate rows, so its delta is split across the query half of `query_key` and the gate half of
 `gate_value`.
+
+The vocabulary modules sit outside the layer stack.  `lm_head` is a Linear of the same form, so the
+logits gain `(alpha / r) * (h @ A^T) @ B^T`, and the draft head's shortlist rows gain the same delta
+gathered at their token ids.  `embed_tokens` is a PEFT Embedding, whose delta for token `id` is
+`(alpha / r) * A[:, id]^T @ B^T` with `lora_embedding_A: [r, vocab]` and `lora_embedding_B:
+[hidden, r]`; Vision placeholder rows are then overwritten by the scatter exactly as in HF.
 """
 
 from __future__ import annotations
@@ -32,6 +38,13 @@ from .config import CFG
 _HF_HEAD_ROWS = 2 * CFG.head_dim
 
 _KEY = re.compile(r"layers\.(\d+)\.(.+)\.lora_([AB])\.weight$")
+# The vocabulary modules: a Linear head and an Embedding table. `save_embedding_layers` stores
+# each one's frozen `base_layer.weight` beside its factors, which this reference does not need.
+_VOCAB_KEY = re.compile(
+    r"(?:^|\.)(?:(lm_head)\.lora_([AB])|(embed_tokens)\.lora_embedding_([AB]))(?:\.[A-Za-z0-9_]+)?"
+    r"(?:\.weight)?$"
+)
+_BASE_LAYER_KEY = re.compile(r"(?:^|\.)(?:lm_head|embed_tokens)\.base_layer\.weight$")
 
 _APPLIED_MODULES = frozenset(
     {
@@ -47,6 +60,8 @@ _APPLIED_MODULES = frozenset(
         "mlp.gate_proj",
         "mlp.up_proj",
         "mlp.down_proj",
+        "lm_head",
+        "embed_tokens",
     }
 )
 
@@ -63,18 +78,25 @@ class LoraAdapter:
         # must be reproduced here rather than assumed to be 1.
         self.scale = alpha / (math.sqrt(self.rank) if config.get("use_rslora") else self.rank)
 
-        factors: dict[tuple[int, str], dict[str, torch.Tensor]] = {}
+        # The vocabulary modules are keyed by layer None.
+        factors: dict[tuple[int | None, str], dict[str, torch.Tensor]] = {}
         weights = path / "adapter_model.safetensors"
         with safe_open(str(weights), framework="pt", device="cpu") as source:
             for key in source.keys():
-                match = _KEY.search(key)
-                if match is None:
+                if _BASE_LAYER_KEY.search(key):
+                    continue
+                if (match := _KEY.search(key)) is not None:
+                    site = (int(match.group(1)), match.group(2))
+                    side = match.group(3)
+                elif (vocab := _VOCAB_KEY.search(key)) is not None:
+                    site = (None, vocab.group(1) or vocab.group(3))
+                    side = vocab.group(2) or vocab.group(4)
+                else:
                     raise ValueError(f"unrecognized adapter key: {key}")
-                layer, module, side = int(match.group(1)), match.group(2), match.group(3)
                 tensor = source.get_tensor(key).to(device=device, dtype=torch.bfloat16)
-                factors.setdefault((layer, module), {})[side] = tensor
+                factors.setdefault(site, {})[side] = tensor
 
-        self.factors: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+        self.factors: dict[tuple[int | None, str], tuple[torch.Tensor, torch.Tensor]] = {}
         for site, pair in factors.items():
             if set(pair) != {"A", "B"}:
                 raise ValueError(f"adapter site {site} is missing an A or B factor")
@@ -85,7 +107,7 @@ class LoraAdapter:
         if unapplied:
             raise ValueError(f"the reference applies no LoRA delta at {unapplied}")
 
-    def delta(self, layer: int, module: str, x: torch.Tensor) -> torch.Tensor | None:
+    def delta(self, layer: int | None, module: str, x: torch.Tensor) -> torch.Tensor | None:
         pair = self.factors.get((layer, module))
         if pair is None:
             return None
@@ -146,3 +168,24 @@ class LoraAdapter:
                        out: torch.Tensor) -> torch.Tensor:
         delta = self.delta(layer, "mlp.down_proj", activated)
         return out if delta is None else out + delta
+
+    def apply_output_head(self, hidden: torch.Tensor, logits: torch.Tensor,
+                          token_ids: torch.Tensor | None = None) -> torch.Tensor:
+        """Correct logits of `hidden` [T, hidden]; `token_ids` selects the draft head's rows."""
+        pair = self.factors.get((None, "lm_head"))
+        if pair is None:
+            return logits
+        a, b = pair
+        if token_ids is not None:
+            b = b[token_ids]
+        delta = (self.scale * ((hidden.to(torch.bfloat16) @ a.t()) @ b.t())).to(torch.bfloat16)
+        return logits + delta.reshape(logits.shape)
+
+    def apply_token_embedding(self, ids: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+        """Correct embedded `rows` [T, hidden] of token `ids` [T] (PEFT's Embedding form)."""
+        pair = self.factors.get((None, "embed_tokens"))
+        if pair is None:
+            return rows
+        a, b = pair
+        delta = (self.scale * (a.t()[ids] @ b.t())).to(torch.bfloat16)
+        return rows + delta

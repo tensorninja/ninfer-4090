@@ -155,10 +155,11 @@ Inkling 2 Mini answers the same bodies with its own decision adapter:
 
 `--lora-dir DIR` loads an adapter pool on Qwen3.8-27B and Inkling 2 Mini, and `--adapter NAME`
 generates with the pool's generative adapter `NAME` instead of the base weights.
-`--lora-slots N` sets the device slots, as on the [server](serving.md#server-options). With
-DSpark on Inkling, the drafter proposes from the base weights and the target verifies with the
-adapter. Only the target commits tokens, so speculation stays exact. Each target's adapter
-authority covers the files and sites: [Qwen](maintainer/qwen3.8-27b-lora-adapters.md) and
+`--lora-slots N` sets the device slots, as on the [server](serving.md#server-options).
+`--spec dflash` cannot be combined with `--lora-dir`. With DSpark on Inkling, the drafter proposes
+from the base weights and the target verifies with the adapter. Only the target commits tokens, so
+speculation stays exact. Each target's adapter authority covers the files and sites:
+[Qwen](maintainer/qwen3.8-27b-lora-adapters.md) and
 [Inkling](maintainer/inkling-2-mini-lora-adapters.md).
 
 ## Speculative decoding

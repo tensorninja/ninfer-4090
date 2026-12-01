@@ -3,6 +3,9 @@
 #include "core/device.h"
 #include "ops/linear/w8/w8_config.h"
 #include "ops/linear/w8/w8_small_t_mma.cuh"
+#if NINFER_W8_SMALL_T_PROFILE == 8
+#    include "ops/linear/w8/w8_lora.cuh"
+#endif
 
 #include <array>
 #include <cstddef>
@@ -63,11 +66,47 @@ constexpr auto kMtpDownLaunchers =
 constexpr auto k35bMtpProjectionLaunchers = make_launchers<W835bMtpProjectionGeometry,
                                                            kW835bMtpProjectionFirstSmallT>(
     std::make_index_sequence<kW835bMtpProjectionLastSmallT - kW835bMtpProjectionFirstSmallT + 1>{});
+#elif NINFER_W8_SMALL_T_PROFILE == 8
+template <int ActiveTokens>
+void launch_vocabulary_lora(const Tensor& x, const Weight& weight, Tensor& out,
+                            const LoraExpand& lora, cudaStream_t stream) {
+    using Geometry = W8VocabularyProjectionGeometry;
+    using Schedule = typename W8LinearSmallTProductionSchedule<Geometry, ActiveTokens>::Type;
+    const W8ContiguousOutput output{static_cast<__nv_bfloat16*>(out.data), Geometry::kOutputRows};
+    constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
+    w8_small_t_mma_kernel<Geometry, ActiveTokens, Schedule, W8ContiguousOutput,
+                          W8SmallTLoraEpilogue><<<kBlocks, Schedule::kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
+        static_cast<const std::uint8_t*>(weight.scales), output,
+        W8SmallTLoraEpilogue{lora, Geometry::kOutputRows});
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <std::size_t... Offsets>
+constexpr auto make_lora_launchers(std::index_sequence<Offsets...>) {
+    return std::array<W8LoraLaunch, sizeof...(Offsets)>{
+        &launch_vocabulary_lora<kW8VocabularyFirstSmallT + static_cast<int>(Offsets)>...};
+}
+
+constexpr auto kVocabularyLoraLaunchers = make_lora_launchers(
+    std::make_index_sequence<kW8VocabularyLastSmallT - kW8VocabularyFirstSmallT + 1>{});
 #endif
 
 } // namespace
 
-#if NINFER_W8_SMALL_T_PROFILE == 1
+#if NINFER_W8_SMALL_T_PROFILE == 8
+void launch_w8_vocabulary_small_t_lora(const Tensor& x, const Weight& weight, Tensor& out,
+                                       const LoraExpand& lora, cudaStream_t stream) {
+    if (weight.n != W8VocabularyProjectionGeometry::kOutputRows ||
+        weight.k != W8VocabularyProjectionGeometry::kInputRows ||
+        weight.padded_shape[1] != W8VocabularyProjectionGeometry::kInputRows ||
+        x.ne[1] < kW8VocabularyFirstSmallT || x.ne[1] > kW8VocabularyLastSmallT) {
+        throw std::invalid_argument("W8 Linear small-T LoRA: unsupported exact problem");
+    }
+    kVocabularyLoraLaunchers[static_cast<std::size_t>(x.ne[1] - kW8VocabularyFirstSmallT)](
+        x, weight, out, lora, stream);
+}
+#elif NINFER_W8_SMALL_T_PROFILE == 1
 void launch_w8_small_t_profile_1(const Tensor& x, const Weight& weight, Tensor& out,
                                  cudaStream_t stream) {
     kVocabularyLaunchers[static_cast<std::size_t>(x.ne[1] - kW8VocabularyFirstSmallT)](x, weight,

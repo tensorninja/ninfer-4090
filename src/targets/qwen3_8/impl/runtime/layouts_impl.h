@@ -10,6 +10,7 @@
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
+#include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/sampling.h"
@@ -289,6 +290,18 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             return query(tag, static_cast<std::int32_t>(plan.lora.sizing_rank));
         });
     };
+    // A vocabulary head called with a resident bank takes Linear's LoRA form, whose transient
+    // scratch is the FP32 shrink of its columns. The output head and the draft head share it.
+    const auto head_lora_scratch = [&](WorkspaceLayoutBuilder& layout, QType qtype,
+                                       std::int32_t rows, std::int32_t columns) {
+        if (plan.lora.slots == 0) { return; }
+        scratch(layout, ops::linear_lora_workspace_capacity_bytes(
+                            qtype, rows, TextConfig::hidden,
+                            static_cast<std::int32_t>(plan.lora.sizing_rank), columns, columns));
+    };
+    const auto output_head_scratch = [&](WorkspaceLayoutBuilder& layout, std::int32_t columns) {
+        head_lora_scratch(layout, QType::W8G32_F16S, TextConfig::output_rows, columns);
+    };
 
     const auto text_common_root = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens) {
         // `TextContext::bind_uniform_adapter` takes the per-chunk bank selector from this arena
@@ -410,6 +423,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const auto proposal_scratch = [&](WorkspaceLayoutBuilder& layout, std::int32_t columns) {
         if (plan.proposal_head == ProposalHead::Optimized) {
             matrix(layout, DType::BF16, Variant::draft_head_rows, columns);
+            head_lora_scratch(layout, QType::Q4G64_F16S, Variant::draft_head_rows, columns);
+        } else {
+            output_head_scratch(layout, columns);
         }
     };
     const auto mtp_stem = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens,
@@ -431,6 +447,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const auto mtp_full_call = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens,
                                    ops::GqaExecutionEnvelope envelope, bool build_proposal) {
         auto call = layout.scope();
+        // The single-sequence bridge binds its uniform bank selector first and holds it for every
+        // call; each call then scopes one position allocation (the bridge's three-axis position,
+        // or a proposal step's offset position).
+        if (plan.lora.slots != 0) { (void)layout.alloc(DType::I32, {1}); }
         matrix(layout, DType::I32, 1, tokens);
         mtp_full_core(layout, tokens, envelope);
         if (build_proposal) {
@@ -470,6 +490,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     text_common_root(text_prefill, chunk);
     target_body(text_prefill, 1, chunk, qwen3_8::TextPhase::Prefill, GdnWorkspacePath::Prefill, 1,
                 1, chunk, text_envelope);
+    output_head_scratch(text_prefill, 1);
     scratch(text_prefill, ops::sampling_workspace_capacity_bytes(TextConfig::token_domain, 1, 1));
     out.text_prefill = finish(text_prefill);
 
@@ -479,6 +500,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         matrix(ordinary, DType::BF16, TextConfig::hidden, batch);
         target_body(ordinary, batch, batch, qwen3_8::TextPhase::Verify, GdnWorkspacePath::Snapshot,
                     batch, 1, 1, text_envelope);
+        output_head_scratch(ordinary, batch);
         scratch(ordinary,
                 ops::sampling_workspace_capacity_bytes(TextConfig::token_domain, batch, batch));
         out.ordinary_round = std::max(out.ordinary_round, finish(ordinary));
@@ -489,6 +511,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         text_common_root(mtp_prefill, chunk);
         target_body(mtp_prefill, 1, chunk, qwen3_8::TextPhase::Prefill, GdnWorkspacePath::Prefill,
                     1, 1, chunk, text_envelope);
+        output_head_scratch(mtp_prefill, 1);
         matrix(mtp_prefill, DType::I32, 1, chunk);
         if (plan.features.vision) {
             matrix(mtp_prefill, DType::BF16, TextConfig::hidden, chunk);
@@ -521,6 +544,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             matrix(target, DType::BF16, TextConfig::hidden, aggregate);
             target_body(target, aggregate, aggregate, qwen3_8::TextPhase::Verify,
                         GdnWorkspacePath::ReplayRecord, batch, verify, verify, text_envelope);
+            output_head_scratch(target, aggregate);
 
             const auto mtp_decode_core = [&](WorkspaceLayoutBuilder& layout, std::int32_t width) {
                 const std::int32_t tokens = batch * width;
@@ -757,6 +781,11 @@ void validate_target_options(DeviceContext& device, const EngineOptions& options
         }
         if ((options.vision_mode != ninfer::VisionMode::Off)) {
             throw std::invalid_argument("DFlash and Vision cannot be enabled together");
+        }
+        // The DFlash drafter reads the base embedding and output head, so it cannot propose for an
+        // adapter that corrects either.
+        if (!options.lora.directory.empty()) {
+            throw std::invalid_argument("DFlash and LoRA adapters cannot be enabled together");
         }
         break;
     case SpeculativeBackend::DSpark:
