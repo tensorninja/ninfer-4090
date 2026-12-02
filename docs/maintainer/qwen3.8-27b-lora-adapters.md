@@ -1503,7 +1503,7 @@ layer at T=1024 or about 0.98 ms over the 48 GDN layers. That Op is BF16 in ever
 A8 route. The same sums at T=1 give 0.57 ms per decode step for seven sites, 1.22 ms for eleven
 and 1.42 ms for thirteen, against 0.97 and 1.65 ms with `lora_delta_add`; single-launch timings
 overstate what a captured graph pays for its launches. These are projections from the Op
-measurements, not end-to-end measurements.
+measurements; §8.2 measures about twice the projected prefill cost end to end.
 
 The A16 rows at T=1024 are the decision and embedding state passes, which take the small-T route
 up to T=4096. There the attention and GDN input projections keep most of their old cost. The
@@ -1545,9 +1545,9 @@ Launch overhead is the term to watch in decode, not bandwidth. Each correction i
 kernel ahead of its projection, so the seven-site step adds 144 graph nodes, the nine-site step 192,
 the eleven-site step 256 and the thirteen-site step 304. At roughly 0.3 to 0.5 µs per node, that is
 about 43 to 72 µs for seven sites, 77 to 128 µs for eleven and 91 to 152 µs for thirteen, against a
-decode step of roughly 19 ms. These figures are decode projections and have not been measured.
-Decode remains the open half of this section; the published claim must come from
-`bench/targets/qwen3_8_27b` at `B=1` and `B=8` with 0, 1, and 8 adapters registered.
+decode step of roughly 19 ms. §8.2 measures `B=1` decode end to end: a resident pool with no
+adapter selected costs 1 to 2 %, a selected seven-site adapter 4 % and a thirteen-site adapter 6 to
+12 %. `B=8` has not been measured.
 
 Base requests served by a LoRA-enabled process pay the launch cost with `adapter_index = -1`,
 because graph topology is fixed at capture. A process started without `--lora-dir` pays nothing.
@@ -1563,9 +1563,8 @@ avoids the decode tax; it is not worth a second graph topology.
 
 Prefill was outside the model above, and it is the larger term. These measurements predate the
 GDN input sites, the eager union-tax skip and the LoRA forms of §5.1. Every site then ran as a
-separate `lora_delta_add` after its projection. They used seven-site adapters. The Op timings in
-§8 project the seven-site cost of the LoRA forms at about 2 % of a prefill chunk, which has not
-been measured end to end. RTX 4090 `sm_89`, one
+separate `lora_delta_add` after its projection. They used seven-site adapters. §8.2 measures the
+LoRA forms. RTX 4090 `sm_89`, one
 lane, KV `rk4v4-e8`, `prefill_chunk` 1024, continuation cache off and prefix reuse disabled, one
 warm-up request discarded, three repeats, `prefill_tok_s` from the structured request log.
 SM clock held 2715–2730 MHz at 465–475 W throughout, so no arm was throttled.
@@ -1593,6 +1592,28 @@ shape: a rank-16 GEMM is extremely skinny, so both halves are dominated by strea
 activation in and the `[T, out]` result out rather than by the multiply, and the prefill base GEMMs
 they are compared against are the fast A8 route. Anyone trying to close this gap should attack
 activation traffic — fusing the correction into the base epilogue — not the FLOPs.
+
+### 8.2 LoRA forms, measured
+
+The LoRA forms of §5.1 were measured end to end at `cdce082e` with zero-valued adapters, which
+take every correction path. RTX 4090 `sm_89`, `ninfer-serve`, one lane, KV `rk4v4`,
+`prefill_chunk` 1024, continuation cache off, prefix reuse disabled, Vision off, two seeds,
+`prefill_tok_s` and decode tok/s from the structured request log. Decode is 384 greedy tokens at
+`B=1` without speculative decoding. Each pool held only the adapter of its row. SM clock held about
+2730 MHz at about 370 W, so no arm was throttled.
+
+| Arm | Prefill, ~4k tokens | Decode, `B=1` |
+|---|---:|---:|
+| No `--lora-dir` | 6237 / 6260 tok/s | 51.18 / 51.15 tok/s |
+| Seven-site pool, base request | 6236 / 6272 tok/s | 50.47 / 50.65 tok/s |
+| Seven sites selected | 5843 / 5902 tok/s (**−6 %**) | 49.12 / 49.14 tok/s (**−4 %**) |
+| Thirteen-site pool, base request | 6229 / 6261 tok/s | 50.10 / 49.69 tok/s |
+| Thirteen sites selected | 5505 / 5525 tok/s (**−12 %**) | 45.13 / 48.13 tok/s (**−6 to −12 %**) |
+
+A selected adapter costs about twice what the Op sums of §8 project: 6 % against 2.0 % for seven
+sites and 12 % against 6.6 % for thirteen. A resident pool with no adapter selected still costs
+nothing measurable in prefill and 1 to 2 % in decode, the launch cost of the captured graph's
+correction nodes. The thirteen-site decode figure is noisy between seeds.
 
 ## 9. Synthetic adapter ladder
 
