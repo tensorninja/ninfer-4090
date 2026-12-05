@@ -117,6 +117,7 @@ void decision_pass(PrefillContext& state, std::span<const TokenId> ids,
                      state.text_kv_base, qwen3_8::PagedKVCacheView(), &state.text_cache, nullptr);
     configure_text_card(card, state.execution, nullptr, state.current_state_slot,
                         state.turn_checkpoint_state_slot, 0, state.adapter);
+    card.set_prefill_phase(state.phase);
     card.set_rope_delta(state.rope_delta);
     card.decision_pass(std::span<const int>(ids.data(), ids.size()), segments, state.text_kv_base,
                        rope_positions, images);

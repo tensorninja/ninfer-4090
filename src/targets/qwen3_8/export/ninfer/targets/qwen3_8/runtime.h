@@ -28,13 +28,15 @@ namespace ninfer::targets::qwen3_8 {
 struct DecodedContinuation;
 
 // The pass kind a target leaf runs in. It selects the activation-compute profile a leaf may admit:
-// INT8 activations are admitted in Prefill only. Decision is a System One pass (state chunk,
-// packed branch pass or long-branch chunk): prefill-shaped, but held to the A16 profile so that
-// decision probabilities stay within the serving tolerance of the BF16 evaluation path.
+// INT8 activations are admitted in Prefill and Embedding. Decision is a decision pass (state
+// chunk, packed branch pass or long-branch chunk): prefill-shaped, but held to the A16 profile so
+// that decision probabilities stay within the serving tolerance of the BF16 evaluation path.
+// Embedding is the same pass shape on the embedding route, which takes the Prefill profile.
 enum class TextPhase {
     Prefill,
     Verify,
     Decision,
+    Embedding,
 };
 
 struct GraphExecutionProfile {

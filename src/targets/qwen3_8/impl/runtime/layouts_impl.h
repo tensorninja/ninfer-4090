@@ -667,21 +667,24 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
 
     if constexpr (Variant::supports_decisions) {
         if (plan.lora.has_decision_head || plan.lora.embedding_head_dim != 0) {
-            // State chunks and long-branch chunks are Decision-phase prefill chunks. A branch pass
-            // holds its segment table after the roots and takes the segmented mixers.
-            WorkspaceLayoutBuilder chunked;
-            text_common_root(chunked, chunk);
-            target_body(chunked, 1, chunk, qwen3_8::TextPhase::Decision, GdnWorkspacePath::Prefill,
-                        1, 1, chunk, text_envelope);
-            WorkspaceLayoutBuilder pass;
-            text_common_root(pass, chunk);
-            (void)workspace_recipe::decision_segment_table(pass, chunk);
-            attention_stage(pass, 1, chunk, qwen3_8::TextPhase::Decision,
-                            ops::gqa_attention_segmented_workspace_capacity_bytes(chunk));
-            gdn_stage(pass, 1, chunk, qwen3_8::TextPhase::Decision, GdnWorkspacePath::Segmented, 1,
-                      1, chunk);
-            post_mixer_stage(pass, 1, chunk, qwen3_8::TextPhase::Decision);
-            out.decision_pass = std::max(finish(chunked), finish(pass));
+            // State chunks and long-branch chunks are prefill chunks in the readout's phase. A
+            // branch pass holds its segment table after the roots and takes the segmented mixers.
+            const auto size_phase = [&](qwen3_8::TextPhase phase) {
+                WorkspaceLayoutBuilder chunked;
+                text_common_root(chunked, chunk);
+                target_body(chunked, 1, chunk, phase, GdnWorkspacePath::Prefill, 1, 1, chunk,
+                            text_envelope);
+                WorkspaceLayoutBuilder pass;
+                text_common_root(pass, chunk);
+                (void)workspace_recipe::decision_segment_table(pass, chunk);
+                attention_stage(pass, 1, chunk, phase,
+                                ops::gqa_attention_segmented_workspace_capacity_bytes(chunk));
+                gdn_stage(pass, 1, chunk, phase, GdnWorkspacePath::Segmented, 1, 1, chunk);
+                post_mixer_stage(pass, 1, chunk, phase);
+                out.decision_pass = std::max({out.decision_pass, finish(chunked), finish(pass)});
+            };
+            if (plan.lora.has_decision_head) { size_phase(qwen3_8::TextPhase::Decision); }
+            if (plan.lora.embedding_head_dim != 0) { size_phase(qwen3_8::TextPhase::Embedding); }
         }
         if (plan.lora.has_decision_head) {
             // In ProgramImplCore::decision_head's allocation order. A pass holds at most `chunk`

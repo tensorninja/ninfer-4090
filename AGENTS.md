@@ -183,10 +183,11 @@ the decision route. The state is the family's system turn holding the instructio
 item is a branch that continues the state alone and ends with end-of-turn and the pooling token
 (Qwen `<|endoftext|>`, Inkling EOS 200006). The head reads the final-norm hidden state there, and
 the host truncates to the requested Matryoshka width and L2-normalizes in FP64. Qwen runs embedding
-passes in `TextPhase::Decision`; Inkling keeps its native A4/A8 experts. Image items follow the
-Decisions image policy. Embeddings use no prefix reuse or continuation cache, the lane retains
-nothing, and limits reject rather than truncate. There is no CLI embedding command, and
-`qwen3.6-35b-a3b` serves no embeddings. Embedding training lives outside this repository.
+passes in `TextPhase::Embedding`, which admits the INT8 activation routes of prefill; Inkling keeps
+its native A4/A8 experts. Image items follow the Decisions image policy. Embeddings use no prefix
+reuse or continuation cache, the lane retains nothing, and limits reject rather than truncate. There
+is no CLI embedding command, and `qwen3.6-35b-a3b` serves no embeddings. Embedding training lives
+outside this repository.
 
 KV storage is selected at startup from BF16, INT8, and the Hadamard-rotated codecs (`rk8v4`,
 `rk4v4`, and `rk2v4-e8` with E8-root keys); every packed 4-bit plane uses one midrise codec.
@@ -442,15 +443,18 @@ boundary, not a free implementation choice. Group-64 symmetric INT8 activation q
 reachable only through `LinearPolicy::AllowA8` and is checked against the same independent oracle
 as its A16 peer under its own A8 criterion, never a widened A16 one; `A16Only` catalogs stay
 bit-identical. Two invariants constrain any such profile. It must be admitted from an explicit
-phase — the Qwen A8 catalogs are admitted from `TextPhase::Prefill` only, so committed decode
-and speculative-verify numerics are unchanged and CUDA Graph capture is unaffected. And it must be
-registered as one route over the whole token domain, so a token's output never depends on the
-width of the call or the column it occupied; that call invariance is what lets prefix reuse and
-continuation restore replay a cached prefix, and a token-count threshold that broke it would not be
-admissible even if it were faster. Every Qwen decision or embedding state chunk and branch
-pass runs in `TextPhase::Decision`, which admits only A16: decision probabilities are held to
-kev's serving tolerance against the BF16 evaluation path, and group-64 activation quantization
-alone exceeds it. Inkling keeps native A4/A8 experts for state and branches; it has no A16 expert path.
+phase — the Qwen A8 catalogs are admitted from `TextPhase::Prefill` and `TextPhase::Embedding`
+only, so committed decode and speculative-verify numerics are unchanged and CUDA Graph capture is
+unaffected. And it must be registered as one route over the whole token domain, so a token's
+output never depends on the width of the call or the column it occupied; that call invariance is
+what lets prefix reuse and continuation restore replay a cached prefix, and a token-count threshold
+that broke it would not be admissible even if it were faster. Every Qwen decision state chunk and
+branch pass runs in `TextPhase::Decision`, which admits only A16: decision probabilities are held
+to kev's serving tolerance against the BF16 evaluation path, and group-64 activation quantization
+alone exceeds it. Every Qwen embedding state chunk and item pass runs in `TextPhase::Embedding`,
+which admits A8. Its retrieval was qualified against A16, with served development MRR@10 within
+0.002 at every Matryoshka width. Inkling keeps native A4/A8 experts for state and branches; it has
+no A16 expert path.
 
 Prefix reuse and continuation restore reproduce the input semantics of full prefill, not its
 arithmetic. They decompose a prompt into different prefill calls, so Qwen's FP32 GDN recurrence

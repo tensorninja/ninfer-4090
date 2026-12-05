@@ -86,7 +86,7 @@ size of a gap, not exact ratios. [Speed](#speed-on-one-rtx-4090) and
 | Decision adapter | `qwen3.8-27b-decision-2`, 0.881 accuracy on decision-v7 dev | `inkling-2-mini-decision-2`, 0.854 accuracy on decision-v7 dev |
 | Decision latency, six questions, cached 8K state | 101 ms | 70 ms |
 | Decision fidelity | meets kev's per-question tolerance on `bf16` and `int8` KV | looser: one question's probability can move by up to about 0.5 |
-| Embeddings | `/v1/embeddings` with an embedding adapter, BF16 activations | `/v1/embeddings` with an embedding adapter, native 4-bit and 8-bit experts |
+| Embeddings | `/v1/embeddings` with an embedding adapter, INT8 activations | `/v1/embeddings` with an embedding adapter, native 4-bit and 8-bit experts |
 
 NInfer has not run a chat-quality benchmark that compares the two models. The decision panels in
 [Decision-2 adapters](#decision-2-adapters) are the only measured quality comparison.
@@ -804,8 +804,10 @@ paraphrase- and task-style queries. Embedding-2 stays ahead of the teacher at wi
 
 ### Embedding throughput
 
-With three clients each sending 64 items per request, the server embedded 22.0 items/s, about
-2,200 tokens/s, on 17,369 development items averaging 101 tokens.
+With three clients each sending 64 items per request, the server embedded 52.6 items/s, about
+5,300 tokens/s, on 17,369 development items averaging 101 tokens. Embedding passes use INT8
+activations. Against BF16 activations, which ran at 22.0 items/s, development MRR@10 moved by at
+most 0.002 at every width. The retrieval scores above were measured with BF16 activations.
 
 ## Run it
 

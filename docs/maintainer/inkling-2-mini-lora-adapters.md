@@ -346,7 +346,8 @@ How it differs from Qwen:
   acts on three visits.
 - There are no GDN layers and no dense MLP. The LoRA set instead includes the routed per-expert
   `w13` and `w2` sites.
-- Decisions and embeddings keep the native A4/A8 experts. Qwen runs them with BF16 activations.
+- Decisions and embeddings keep the native A4/A8 experts. Qwen runs decisions with BF16
+  activations and embeddings with the INT8 activation routes of prefill.
 - The hidden size is 2304, so the embedding head takes about 10 MiB per slot at D = 2304, against
   about 40 MiB on Qwen at D = 4096. A pool with an embedding adapter also reserves the 161.8 MiB
   long-branch save region per lane that a decision adapter needs.

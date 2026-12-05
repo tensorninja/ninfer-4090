@@ -1128,6 +1128,12 @@ turn, and the pooling token. The adapter's head reads the final hidden state at 
 The server truncates the head output to `dimensions` and divides it by its Euclidean norm, in FP64,
 then rounds to FP32. A zero vector stays zero.
 
+On Qwen3.8-27B, embedding passes use the INT8 activation routes of chat prefill, unlike decisions,
+which stay on BF16 activations. Against BF16 activations, served development MRR@10 moved by at
+most 0.002 at every width, and throughput rose from 2,215 to 5,300 tokens/s
+([performance](performance.md#embedding-passes-on-the-a8-route)). Inkling 2 Mini runs its native
+4-bit and 8-bit experts for embeddings, as it does for everything else.
+
 The instruction state is at most 8,192 tokens. An item is at most 32,768 tokens and the adapter's
 `max_item_tokens`. The state plus all items is at most 262,144 tokens. The state plus the longest
 item must also fit the configured lane context. Image tokens count toward these limits.

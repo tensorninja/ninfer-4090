@@ -920,8 +920,9 @@ global-to-shared load path, not the Tensor Cores.
 ### Activation-compute profile
 
 The INT8 routes quantize the activation to group-64 symmetric INT8, which is a declared semantic
-boundary rather than a bit-exact transform of the BF16 route. It is admitted in prefill only:
-decode and speculative verify keep the BF16 catalog and are bit-identical to the previous build.
+boundary rather than a bit-exact transform of the BF16 route. It is admitted in chat prefill and
+embedding passes. Decode, speculative verify and decision passes keep the BF16 catalog, and decode
+and verify are bit-identical to the previous build.
 
 Because the projections feed the attention scores and the FP32 GDN recurrence, the profile does
 move greedy output. Screening against a BF16-projection build on the same configuration: 7 of 12
@@ -1134,9 +1135,10 @@ projections for that token. See the [grouped Op contract](../include/ninfer/ops/
 
 ### Short prefill passes: wide small-T tiles
 
-Decision branches and embedding items are single A16 prefill passes of 33 to a few hundred
-columns. Above T = 32 they used to fall onto GEMM routes that ran at 120–220 GB/s, so a 36-token
-branch cost 2.5× a 32-token one. The small-T mechanism now registers tile widths up to 64 columns
+Decision branches are single A16 prefill passes of 33 to a few hundred columns, and embedding
+items were too until they moved to the A8 route ([below](#embedding-passes-on-the-a8-route)).
+Above T = 32 they used to fall onto GEMM routes that ran at 120–220 GB/s, so a 36-token branch cost
+2.5× a 32-token one. The small-T mechanism now registers tile widths up to 64 columns
 (two stages at two CTAs per SM, still inside 48 KiB of static shared memory; the Q4 SwiGLU tile
 of 40 columns keeps three). A call wider than 64 columns is cut into even column slices, each a
 multiple of 8. The slices of one row tile are adjacent in `blockIdx.x`, so the second weight read
@@ -1361,10 +1363,38 @@ A single short embedding takes 59 ms. The 14-token state pass takes 22 ms and th
 Before the wide small-T tiles, the item pass took 73 ms and the request 97 ms, because every pass
 wider than 32 columns fell onto slower GEMM routes. A decision branch of 21 tokens takes 27 ms.
 
+The merging runs and the single-request timings above predate the A8 embedding route below and
+used the A16 route.
+
 Before the merged runs above, shortest-remaining-first ordering starved a merged lane. In a run
 with window 0, it was admitted with 18 items and waited 14.6 s while slightly smaller lanes were
 admitted beside it and served first. The chunk order now subtracts the tokens other lanes computed
 while a lane waited ([architecture](maintainer/concurrent-inference-architecture.md) §7.3).
+
+### Embedding passes on the A8 route
+
+Qwen embedding state chunks and item passes run in `TextPhase::Embedding`, which admits the INT8
+activation routes of chat prefill. Decision passes stay on the A16 route. Measured on an RTX 4090,
+2026-12-05, with `qwen3.8-27b-embedding-2`, `rk4v4` KV, `--max-concurrency 3`,
+`--prefill-chunk 1024` and the default merging window and cap. The SM clock median was 2,655 MHz
+on both routes. The load was the 17,369 development items, three clients sending 64 items per
+request:
+
+| Route | Items/s | Tokens/s | Item pass (846 tokens on average) | State pass |
+|---|---:|---:|---:|---:|
+| A16 | 22.0 | 2,215 | 386 ms | 23.3 ms |
+| A8 | 52.6 | 5,300 | 160 ms | 22.9 ms |
+
+An nsys trace of 40 such requests, with the continuation cache off and no prefix reuse, shows why.
+On A16, the small-T and Q5 row-split BF16 routes take 88 % of the GPU kernel time. On A8, the INT8
+row-split GEMM takes 74 %. The state pass is too short for the route to matter. A cold chat
+prefill of about 10,000 tokens runs at about 5,900 tok/s on both builds. An 846-token item pass in
+160 ms is about 5,300 tok/s, 90 % of that rate.
+
+On the same served development set, A8 changes MRR@10 by between −0.0015 and +0.0006 at each
+Matryoshka width from 64 to 4,096. The release panel scores nDCG@10 for four query styles at widths
+64, 256, 1,024 and 4,096. There, 15 of 16 cells move by at most 0.002, and task-style queries at
+width 64 drop from 0.986 to 0.982.
 
 ### Energy measurement
 

@@ -1703,7 +1703,7 @@ void TextContext::decision_pass(std::span<const int> ids,
         Tensor x = roots.residual;
         embed_tokens(ids_device, x, s);
         if (images != nullptr) { scatter_decision_images(*images, x, 0, T, s); }
-        run_layers(x, Phase::Decision);
+        run_layers(x, prefill_phase_);
         Tensor xf = matrix_window(prefill_hidden_, T);
         ops::rmsnorm(x, *final_norm_, kCfg.rms_eps, true, xf, s);
     }

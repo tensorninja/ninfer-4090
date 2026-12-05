@@ -655,6 +655,7 @@ private:
     [[nodiscard]] runtime::PrefillStepResult advance_decision(SequenceState& sequence,
                                                               RequestControl& request);
     [[nodiscard]] schedule::PrefillContext decision_prefill_context(SequenceState& sequence,
+                                                                    const DecisionPlan& plan,
                                                                     std::uint32_t base,
                                                                     std::int32_t current_slot);
     void decision_pass_unit(SequenceState& sequence, RequestControl::Decision& decision,

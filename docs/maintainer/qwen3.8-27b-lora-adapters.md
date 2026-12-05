@@ -630,10 +630,11 @@ branch that continues the state alone: its escaped text and image placeholders i
 `<|im_end|>` and the pooling token `<|endoftext|>`. Text and image items pack together into
 segmented branch passes (`src/runtime/branch_pack`) of at most 512 readouts each, and Vision
 encodes each distinct image once per request. An item longer than a pass runs alone in chunks, as
-a long decision branch does. Every unit runs in `TextPhase::Decision`, so the passes use BF16
-activations only. `ops::pointer_head_project` applies the head to the gathered pooling columns
-into FP32 `[D, n]`, and the host truncates and normalizes each vector in FP64. Embeddings use no
-prefix reuse or continuation cache, and the lane retains nothing after the request.
+a long decision branch does. Every unit runs in `TextPhase::Embedding`, which admits the INT8
+activation routes of prefill (the A8 profile); decision units stay A16. `ops::pointer_head_project`
+applies the head to the gathered pooling columns into FP32 `[D, n]`, and the host truncates and
+normalizes each vector in FP64. Embeddings use no prefix reuse or continuation cache, and the lane
+retains nothing after the request.
 `src/runtime/embedding` owns the limits: 8,192 state tokens, 32,768 tokens per item (lowered by
 `max_item_tokens`), and 262,144 tokens for the state plus every item.
 [Serving](../serving.md#openai-embeddings) owns the wire contract.
@@ -1299,8 +1300,8 @@ embeddings, a head stored in the same slot. In the diagram:
  │                                                                                              │
  │  All three request types run these weights and Ops. An adapter adds only its own             │
  │  low-rank delta B·(A·x) at up to 15 sites, inside each projection Op's epilogue (after       │
- │  it, through ops::lora_delta_add, on NVFP4). Chat prefill may take the INT8 routes; decision │
- │  and embedding passes run BF16 activations only (TextPhase::Decision).                       │
+ │  it, through ops::lora_delta_add, on NVFP4). Chat prefill and embedding passes may take the  │
+ │  INT8 routes; decision passes run BF16 activations only (TextPhase::Decision).               │
  ├──────────────────────────────────────────────────────────────────────────────────────────────┤
  │ ███ final RMSNorm → h [5120, T]                     shared readout point                     │
  └─────────────┬────────────────────────────────┬─────────────────────────────────┬─────────────┘
@@ -1324,7 +1325,7 @@ What each request type reuses:
 |---|:-:|:-:|:-:|
 | Vision tower, `embed_tokens`, 64 decoder layers, final norm | ✔ | ✔ | ✔ |
 | LoRA sites (up to 15, from a slot) | optional | ✔ | ✔ |
-| Activation profile | INT8 routes allowed in prefill, BF16 in decode | BF16 only (`TextPhase::Decision`) | BF16 only (`TextPhase::Decision`) |
+| Activation profile | INT8 routes allowed in prefill, BF16 in decode | BF16 only (`TextPhase::Decision`) | INT8 routes allowed (`TextPhase::Embedding`) |
 | Chunked state prefill | ✔ | ✔ | ✔ |
 | Packed segmented branch passes (`src/runtime/branch_pack`) | – | ✔ | ✔ |
 | Readout from the final-RMSNorm hidden state | last column → `lm_head` | `decide` and `option_close` columns | pooling-token column |
@@ -1505,7 +1506,7 @@ and 1.42 ms for thirteen, against 0.97 and 1.65 ms with `lora_delta_add`; single
 overstate what a captured graph pays for its launches. These are projections from the Op
 measurements; §8.2 measures about twice the projected prefill cost end to end.
 
-The A16 rows at T=1024 are the decision and embedding state passes, which take the small-T route
+The A16 rows at T=1024 are the decision state passes, which take the small-T route
 up to T=4096. There the attention and GDN input projections keep most of their old cost. The
 LoRA instantiation of their 64-column small-T tile spills (below), so its accumulation loop
 reloads 13 values from local memory per stage.
@@ -2047,7 +2048,7 @@ behaviour transfers, not that downstream task quality is unaffected by the base 
    profile refuses `in_proj_qkv`, `in_proj_z`, `gate_proj`, `up_proj`, `in_proj_a` and `in_proj_b`
    at discovery. The INT8 route of the LoRA `linear_swiglu` spills 32 bytes of stack per thread, and
    the 64-column small-T LoRA instantiations of the attention and GDN input projections spill 56
-   bytes (§8). The second keeps an A16 decision or embedding state pass at about +22 % on those two
+   bytes (§8). The second keeps an A16 decision state pass at about +22 % on those two
    projections.
 2. **Unbounded pool, bounded slots.** Resolved 2026-08-30. `kMaximumLoraAdapters` is gone. The pool
    is whatever `--lora-dir` contains; `--lora-slots` (default 2) bounds device residency and LRU

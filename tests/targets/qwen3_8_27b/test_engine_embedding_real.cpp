@@ -37,9 +37,10 @@ constexpr std::uint32_t kMaxContext   = 4096;
 constexpr std::uint32_t kConcurrency  = 4;
 constexpr std::uint32_t kChatTokens   = 16;
 // Cosine bar between the same item computed in different branch packings or chunkings. A branch
-// whose GDN chunks or attention tiles fall differently accumulates in a different order; on a
-// synthetic adapter the engine sits at cosine 0.994 to 0.998 from the reference
-// (tools/reference/qwen3_8_27b/embedding.py), and packings stay inside that.
+// whose GDN chunks or attention tiles fall differently accumulates in a different order. On a
+// synthetic adapter the A16 route sat at cosine 0.994 to 0.998 from the reference
+// (tools/reference/qwen3_8_27b/embedding.py). On the A8 route the worst packing pair of
+// qwen3.8-27b-embedding-2 is 0.9998.
 constexpr double kPackingBar = 0.99;
 // Kev's served-vs-reference bar for decisions, max |dp| of any option.
 constexpr float kDecisionBar = 0.03F;

@@ -148,6 +148,7 @@ void project_readouts(const Tensor& prefill_hidden, const std::vector<std::int32
 } // namespace
 
 schedule::PrefillContext ProgramImplCore::decision_prefill_context(SequenceState& sequence,
+                                                                   const DecisionPlan& plan,
                                                                    std::uint32_t base,
                                                                    std::int32_t current_slot) {
     // A decision lane holds no MTP or DFlash state, samples nothing and never captures a turn
@@ -173,7 +174,9 @@ schedule::PrefillContext ProgramImplCore::decision_prefill_context(SequenceState
                                     0,
                                     nullptr,
                                     adapter_selection(sequence.adapter),
-                                    qwen3_8::TextPhase::Decision,
+                                    plan.readout == runtime::BranchReadout::Embedding
+                                        ? qwen3_8::TextPhase::Embedding
+                                        : qwen3_8::TextPhase::Decision,
                                     sequence.rope_delta};
 }
 
@@ -602,7 +605,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
                               ? plan.state_tokens
                               : decision.capture_frontiers.front() - decision.state_cursor});
             schedule::PrefillContext context = decision_prefill_context(
-                sequence, decision.state_cursor,
+                sequence, plan, decision.state_cursor,
                 LinearStateSlots::current_state_slot(sequence.lane, max_concurrency));
             mark_workspace_usage(workspace_plan.decision_pass);
             schedule::PrefillChunkResult result;
@@ -707,7 +710,7 @@ void ProgramImplCore::decision_pass_unit(SequenceState& sequence,
     const runtime::decision::PassReadouts readouts =
         runtime::decision::pass_readouts(decision.prompt, pass);
     schedule::PrefillContext context = decision_prefill_context(
-        sequence, plan.state_tokens,
+        sequence, plan, plan.state_tokens,
         LinearStateSlots::current_state_slot(sequence.lane, max_concurrency));
     mark_workspace_usage(workspace_plan.decision_pass);
     if (readouts.images.empty()) {
@@ -813,7 +816,7 @@ std::uint32_t ProgramImplCore::decision_long_unit(SequenceState& sequence,
     const std::uint32_t begin   = decision.long_cursor;
     const std::uint32_t nominal = std::min(plan.pass_columns, branch.length - begin);
     schedule::PrefillContext context =
-        decision_prefill_context(sequence, plan.state_tokens + begin, branch_slot);
+        decision_prefill_context(sequence, plan, plan.state_tokens + begin, branch_slot);
     mark_workspace_usage(workspace_plan.decision_pass);
     const std::vector<runtime::decision::ImageRun> runs =
         runtime::decision::chunk_image_runs(branch, begin, begin + nominal);
