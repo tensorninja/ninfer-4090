@@ -721,58 +721,71 @@ after selection, `inkling-2-mini-decision-2` fell 1.3 points [−2.5, −0.3] be
 `inkling-2-mini-decision-1`, while `qwen3.8-27b-decision-2` stayed level at +0.4 [−0.6, +1.3].
 The model cards give the full evaluation.
 
-## Embedding-1 adapters
+## Embedding-2 adapters
 
-`qwen3.8-27b-embedding-1` is the first embedding adapter. It is a rank-16 LoRA on the attention
-projections, the GDN output projection, and the MLP down projection, plus a 4,096-wide linear
-head with Matryoshka widths 64, 128, 256, 512, 1024, 2048, and 4096. It was trained for one
-epoch on 50,000 retrieval records, about 81% general retrieval, NLI, and QA and 19% technical
-retrieval over code, technical Q&A, and documentation. Its loss combines
-contrastive training against mined hard negatives with distillation from Qwen3-Embedding-8B, and
-it was trained on the served groupwise-int weights. The converted file is 126.4 MB. The adapter is
-not published yet. `inkling-2-mini-embedding-1` is in training. Adapter training is outside this
-repository.
+`qwen3.8-27b-embedding-2` replaces `qwen3.8-27b-embedding-1` as the Qwen3.8-27B embedding adapter.
+It has the same shape: a rank-16 LoRA on the attention projections, the GDN output projection, and
+the MLP down projection, plus a 4,096-wide linear head with Matryoshka widths 64, 128, 256, 512,
+1024, 2048, and 4096. The converted file is 126.4 MB. Neither adapter is published yet.
+`inkling-2-mini-embedding-1` is in training. Adapter training is outside this repository.
 
-The results below were measured on 2026-11-30 on one RTX 4090. The adapter ran through
-`/v1/embeddings` on the production server configuration, with `rk4v4` KV and MTP. The teacher ran
-locally in BF16 through the same scoring code. One full vector is requested per item, then
-truncated and normalized for each width.
+Embedding-1 trained on retrieval data only. Embedding-2 trained for one epoch on 68,000 records:
+64.5% retrieval (50.9% general retrieval, NLI and QA, 13.6% technical retrieval over code,
+technical Q&A, and documentation), 13% classification, 9% clustering, 9% NLI with contradictions
+as hard negatives, and 4.5% graded sentence similarity. The classification, clustering, NLI and
+similarity records each carry an instruction that names their task.
+The loss is the same as embedding-1's: contrastive training against mined hard negatives plus
+distillation from Qwen3-Embedding-8B, on the served groupwise-int weights.
+
+Embedding-2 was measured on 2026-12-04 and 2026-12-05 on one RTX 4090, and embedding-1's development
+retrieval was rerun with it. The other embedding-1 and teacher scores are from 2026-11-30, on the
+same hardware and setup. Both adapters ran through `/v1/embeddings` on the production server
+configuration, with `rk4v4` KV and MTP. The teacher ran locally in BF16 through the same scoring
+code. One full vector is requested per item, then truncated and normalized for each width.
 
 ### Development retrieval
 
-The development split has 2,808 queries, each ranked against the split's whole pool of 14,561
-documents: every positive and every mined hard negative. The queries come from the same sources as
-the training data, so this split tracks training progress and is not a benchmark.
+The development split is embedding-1's: 2,808 queries, each ranked against the split's whole pool
+of 14,561 documents, which holds every positive and every mined hard negative. The queries come
+from the same sources as the retrieval training data, so this split tracks training progress and
+is not a benchmark.
 
-| Width | MRR@10 | Recall@1 | Recall@10 |
-|---:|---:|---:|---:|
-| 64 | 0.903 | 0.868 | 0.960 |
-| 256 | 0.929 | 0.897 | 0.978 |
-| 1024 | 0.930 | 0.894 | 0.983 |
-| 4096 | 0.930 | 0.893 | 0.985 |
+| Width | MRR@10 emb-2 | MRR@10 emb-1 | Recall@1 emb-2 | Recall@10 emb-2 |
+|---:|---:|---:|---:|---:|
+| 64 | 0.900 | 0.902 | 0.863 | 0.964 |
+| 256 | 0.935 | 0.929 | 0.910 | 0.977 |
+| 1024 | 0.942 | 0.930 | 0.916 | 0.983 |
+| 4096 | 0.941 | 0.930 | 0.915 | 0.983 |
 
-The served adapter matches the trainer's own evaluation within 0.002 at every width, so `rk4v4` KV
-and the serving path cost nothing measurable here. Width 256 retrieves as well as 4096.
+Embedding-2 leads from width 128 up and trails by 0.002 at width 64. The gain comes from the
+synthetic technical queries, where MRR@10 at width 4096 rises from 0.944 to 0.999. On general
+queries the two adapters are level (0.921 and 0.922), and on the public technical queries
+embedding-2 is 0.004 lower (0.967 against 0.972). The served adapter matches the trainer's own
+evaluation within 0.001.
 
-### MTEB tasks against the teacher
+### MTEB tasks against embedding-1 and the teacher
 
-Seven MTEB tasks, as adapter / Qwen3-Embedding-8B. Retrieval reports nDCG@10, STS reports
-Spearman correlation, classification reports 8-shot accuracy, and clustering reports V-measure.
+Seven MTEB tasks, as embedding-2 / embedding-1 / Qwen3-Embedding-8B. Retrieval reports nDCG@10, STS
+reports Spearman correlation, classification reports 8-shot accuracy, and clustering reports
+V-measure.
 
 | Task | Width 256 | Width 1024 | Width 4096 |
 |---|---:|---:|---:|
-| SciFact | 0.741 / 0.753 | 0.759 / 0.781 | 0.771 / 0.785 |
-| NFCorpus | 0.348 / 0.369 | 0.390 / 0.415 | 0.398 / 0.414 |
-| STSBenchmark | 0.851 / 0.935 | 0.860 / 0.936 | 0.859 / 0.935 |
-| STS12 | 0.764 / 0.860 | 0.765 / 0.863 | 0.772 / 0.862 |
-| Banking77 | 0.833 / 0.872 | 0.851 / 0.875 | 0.844 / 0.878 |
-| Emotion | 0.403 / 0.654 | 0.432 / 0.660 | 0.431 / 0.664 |
-| TwentyNewsgroups | 0.523 / 0.631 | 0.552 / 0.637 | 0.555 / 0.630 |
-| Average | 0.637 / 0.725 | 0.658 / 0.738 | 0.661 / 0.738 |
+| SciFact | 0.738 / 0.741 / 0.753 | 0.768 / 0.759 / 0.781 | 0.784 / 0.771 / 0.785 |
+| NFCorpus | 0.350 / 0.348 / 0.369 | 0.387 / 0.390 / 0.415 | 0.395 / 0.398 / 0.414 |
+| STSBenchmark | 0.864 / 0.851 / 0.935 | 0.870 / 0.860 / 0.936 | 0.867 / 0.859 / 0.935 |
+| STS12 | 0.758 / 0.764 / 0.860 | 0.762 / 0.765 / 0.863 | 0.772 / 0.772 / 0.862 |
+| Banking77 | 0.816 / 0.832 / 0.872 | 0.819 / 0.851 / 0.875 | 0.812 / 0.844 / 0.878 |
+| Emotion | 0.597 / 0.403 / 0.654 | 0.599 / 0.432 / 0.660 | 0.598 / 0.431 / 0.664 |
+| TwentyNewsgroups | 0.511 / 0.523 / 0.631 | 0.517 / 0.552 / 0.637 | 0.517 / 0.555 / 0.630 |
+| Average | 0.662 / 0.637 / 0.725 | 0.674 / 0.658 / 0.738 | 0.678 / 0.661 / 0.738 |
 
-On retrieval the adapter is 0.01 to 0.03 behind the teacher. The gap is larger on tasks the
-training mix barely covers: Emotion classification (about 0.23), sentence similarity (0.08 to
-0.10), and clustering (0.07 to 0.11).
+At the widths shown, the average rises by 0.016 to 0.024 over embedding-1; at width 64 it rises by
+0.041 (0.626 against 0.585). Emotion classification gains 0.17 to 0.19, and the gap to the teacher
+there shrinks from 0.23 to 0.25 down to about 0.06. SciFact at width 4096 is within 0.001 of the
+teacher, and STSBenchmark gains about 0.01. Two tasks drop at the widths shown: Banking77
+drops 0.017 to 0.032 and TwentyNewsgroups clustering drops 0.012 to 0.038. STS12 and NFCorpus stay
+within 0.007.
 
 ### Held-out technical queries
 
@@ -781,18 +794,18 @@ paraphrase, and task style, over passages held out from training. It is scored o
 
 | Width | 64 | 128 | 256 | 1024 | 4096 |
 |---|---:|---:|---:|---:|---:|
+| `qwen3.8-27b-embedding-2` nDCG@10 | 0.991 | 0.995 | 0.995 | 0.998 | 0.997 |
 | `qwen3.8-27b-embedding-1` nDCG@10 | 0.995 | 0.998 | 0.997 | 0.998 | 0.998 |
 | Qwen3-Embedding-8B nDCG@10 | 0.972 | 0.981 | 0.992 | 0.997 | 0.997 |
 
-Both models are close to the ceiling, because each query searches only about 316 passages. The
-adapter keeps its score at small widths, where the teacher drops. At width 256 no query misses the
-top 10. The misses that remain rank a sibling function from the same codebase first, such as
-`nanmedian` for a query about `nanargmax`.
+All three models are close to the ceiling, because each query searches only about 316 passages.
+Embedding-2 scores up to 0.004 below embedding-1 and is level at width 1024. The loss is mostly on
+paraphrase- and task-style queries. Embedding-2 stays ahead of the teacher at widths 64 to 256.
 
 ### Embedding throughput
 
-With one client sending 64 items per request, the server embedded 20.7 items/s, about 2,100
-tokens/s, on 17,369 development items averaging 100 tokens.
+With three clients each sending 64 items per request, the server embedded 22.0 items/s, about
+2,200 tokens/s, on 17,369 development items averaging 101 tokens.
 
 ## Run it
 
