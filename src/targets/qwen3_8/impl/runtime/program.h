@@ -654,10 +654,9 @@ private:
     void select_prefill_kv_rows(const SequenceState& sequence);
     [[nodiscard]] runtime::PrefillStepResult advance_decision(SequenceState& sequence,
                                                               RequestControl& request);
-    [[nodiscard]] schedule::PrefillContext decision_prefill_context(SequenceState& sequence,
-                                                                    const DecisionPlan& plan,
-                                                                    std::uint32_t base,
-                                                                    std::int32_t current_slot);
+    [[nodiscard]] schedule::PrefillContext
+    decision_prefill_context(SequenceState& sequence, const DecisionPlan& plan, std::uint32_t base,
+                             std::int32_t current_slot, bool state_unit);
     void decision_pass_unit(SequenceState& sequence, RequestControl::Decision& decision,
                             const runtime::branch_pack::Pass& pass);
     // One chunk of the current long branch; returns the branch tokens it computed.

@@ -252,7 +252,9 @@ checkpoint, because a decision never samples, decodes, or drafts.
   inside the state is continued by the rest of the state, whose positions its identity fixes.
 - **Identity.** The decision-state compatibility key is derived from the chat continuation key, so
   it carries the same artifact, KV codec, model-binding, and runtime-profile identity, and a chat
-  image and a decision image reject each other at the first comparison. Preflight also requires
+  image and a decision image reject each other at the first comparison. On Qwen3.8-27B the key
+  also names the activation profile the state chunks ran (INT8 since 2026-12-06), so a state
+  published under the earlier BF16 profile misses instead of restoring. Preflight also requires
   the exact state row, token types, all three position axes, image content and effective
   preprocessing digests, grids and consumer spans, the adapter's content fingerprint, and the
   exact segment inventory. A resize and an edge-pad of the same source into the same grid are

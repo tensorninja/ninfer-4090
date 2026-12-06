@@ -96,7 +96,8 @@ The change was +1.2 pp [−0.7, +3.0]. Its upper bound exceeded the allowed incr
 
 Decision-2 has the same inference cost as decision-1 on each base. With the decision-1 adapters,
 six questions on a cached 8K-token state took 70 ms on Inkling and 101 ms on Qwen. One question
-on a cold 8K-token state took 2.09 s on Inkling and 3.78 s on Qwen.
+on a cold 8K-token state took 2.09 s on Inkling and 3.78 s on Qwen. Since Qwen state chunks moved
+to INT8 activations (2026-12-06), the cold Qwen figure is 1.41 s.
 
 ### Locked tests
 

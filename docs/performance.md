@@ -801,7 +801,7 @@ python3 scripts/decision_probe.py --url http://127.0.0.1:8080 --model inkling-2-
 
 Cold state prefill runs at 3,870 tok/s for 301 tokens, 4,000 / 3,990 for 8,219, and
 2,860 / 2,960 for 62,611. Inkling decisions run the same native A4/A8 expert routes as chat
-prefill, so unlike Qwen's decisions they keep chat's prefill rate. The KV codec moves cached
+prefill, so they keep chat's prefill rate. The KV codec moves cached
 latency by at most 3%.
 
 ## RTX 4090 (`sm_89`) long-context prefill
@@ -920,9 +920,10 @@ global-to-shared load path, not the Tensor Cores.
 ### Activation-compute profile
 
 The INT8 routes quantize the activation to group-64 symmetric INT8, which is a declared semantic
-boundary rather than a bit-exact transform of the BF16 route. It is admitted in chat prefill and
-embedding passes. Decode, speculative verify and decision passes keep the BF16 catalog, and decode
-and verify are bit-identical to the previous build.
+boundary rather than a bit-exact transform of the BF16 route. It is admitted in chat prefill,
+decision state chunks and embedding passes. Decode, speculative verify, decision question passes
+and long-branch chunks keep the BF16 catalog, and decode and verify are bit-identical to the
+previous build.
 
 Because the projections feed the attention scores and the FP32 GDN recurrence, the profile does
 move greedy output. Screening against a BF16-projection build on the same configuration: 7 of 12
@@ -1173,7 +1174,7 @@ Embedding items moved the same way: 75.5 → 29.6 ms at 34 tokens and 134.6 → 
 
 ### System One decision latency
 
-Decisions were measured on the same card and toolchain with the decision adapter
+Decisions on a cached state were measured on the same card and toolchain with the decision adapter
 `qwen3.8-27b-decision-1` (rank 16 on the six registered modules, plus its pointer head). The KV
 cache was BF16, the configuration decisions are qualified on
 ([System One fidelity](serving.md#system-one-fidelity)), with one lane and a 73,728-token context.
@@ -1183,8 +1184,7 @@ any, plus execution, which splits into state and branch time. A point is a state
 calibrated to a token count, and Q questions that cycle `noul`, a four-option `choice`, and a
 three-option `score`. Q = 1, 6 and 16 give 2, 18 and 47 options over 17, 126 and 334 branch tokens,
 each in one pass. Each point is warmed once and measured five times. The tables give medians; p90
-is within 1% of the median except where noted. The SM clock held 2,625-2,715 MHz. The cold 8k and
-65k states reached the 480 W power limit.
+is within 1% of the median except where noted. The SM clock held 2,625-2,715 MHz.
 
 ```bash
 ./build-sm89/apps/ninfer-serve models/qwen3_8_27b.ninfer --lora-dir lora --kv-dtype bf16 \
@@ -1220,19 +1220,25 @@ the verification every import performs, and adds the same branch time. That give
 3.20 s for Q = 1, 6 and 16, with a p90 of 3.35 s at Q = 1. Size the L1 budget to the decision
 states that should stay resident.
 
-A cold state (`--continuation-cache off --no-prefix-reuse`), with Q = 1:
+A cold state (`--continuation-cache off --no-prefix-reuse`) runs its state chunks on the INT8
+activation routes of chat prefill (`TextPhase::DecisionState`); the question passes stay on BF16
+activations. Measured on 2026-12-06 with `qwen3.8-27b-decision-2`, BF16 KV, one lane and a
+98,304-token context, Q = 1, three repeats per point. The BF16 columns are the previous build,
+whose state chunks ran BF16 activations:
 
-| State tokens | Latency | State prefill | State rate |
-|---:|---:|---:|---:|
-| 301 | 206.9 ms | 181.7 ms | 1,657 tok/s |
-| 8,205 | 3.78 s | 3.75 s | 2,186 tok/s |
-| 65,006 | 34.77 s | 34.74 s | 1,871 tok/s |
+| State tokens | Latency, INT8 state | State rate | Latency, BF16 state | State rate |
+|---:|---:|---:|---:|---:|
+| 301 | 92.3 ms | 4,393 tok/s | 166.0 ms | 2,123 tok/s |
+| 4,106 | 0.70 s | 6,051 tok/s | 1.83 s | 2,272 tok/s |
+| 8,221 | 1.41 s | 5,921 tok/s | 3.68 s | 2,249 tok/s |
+| 16,363 | 2.95 s | 5,587 tok/s | 7.49 s | 2,193 tok/s |
+| 61,969 | 14.93 s | 4,159 tok/s | 32.23 s | 1,925 tok/s |
 
-With more questions, a cold decision adds the cached branch time from the first table. Its state
-prefill uses the BF16-activation routes, because `TextPhase::Decision` admits no INT8 activation
-route. Those are the routes the prefill ladder above starts from (1,739 tok/s at 115k tokens),
-not the INT8 routes that take chat prefill to 2,496 tok/s. Decisions give up that throughput to
-stay within kev's per-question tolerance.
+In the same run, six questions instead of one added 39-51 ms up to 16,363 tokens and 71 ms at
+61,969. On `rk4v4` KV the 61,969-token state took 12.82 s against 30.00 s. Both
+builds reached the 480 W board limit from 4K tokens up. With INT8 state activations the SM clock
+fell to 2,535-2,565 MHz, against 2,655-2,715 MHz with BF16. The INT8 state's probabilities are
+qualified to kev's tolerance in [System One fidelity](serving.md#system-one-fidelity).
 
 ### Chat and System One together
 
@@ -1290,7 +1296,8 @@ This is the default balance of 0. `--prefill-decode-balance` also gates admissio
 balance above 0 gives the chat rows decode time in proportion to the decision units even though a
 decision on a retained state completes within the unit that admits it.
 
-A cold decision prefills its state first (3 per condition, six questions):
+A cold decision prefills its state first (3 per condition, six questions). These were measured
+with BF16 state activations, before 2026-12-06:
 
 | Cold 8K decision | Latency | State prefill | State rate | Branches |
 |---|---:|---:|---:|---:|
@@ -1374,11 +1381,10 @@ while a lane waited ([architecture](maintainer/concurrent-inference-architecture
 ### Embedding passes on the A8 route
 
 Qwen embedding state chunks and item passes run in `TextPhase::Embedding`, which admits the INT8
-activation routes of chat prefill. Decision passes stay on the A16 route. Measured on an RTX 4090,
-2026-12-05, with `qwen3.8-27b-embedding-2`, `rk4v4` KV, `--max-concurrency 3`,
-`--prefill-chunk 1024` and the default merging window and cap. The SM clock median was 2,655 MHz
-on both routes. The load was the 17,369 development items, three clients sending 64 items per
-request:
+activation routes of chat prefill. Decision question passes stay on the A16 route. Measured on an
+RTX 4090, 2026-12-05, with `qwen3.8-27b-embedding-2`, `rk4v4` KV, `--max-concurrency 3`,
+`--prefill-chunk 1024` and the default merging window and cap. The SM clock median was 2,655 MHz on
+both routes. The load was the 17,369 development items, three clients sending 64 items per request:
 
 | Route | Items/s | Tokens/s | Item pass (846 tokens on average) | State pass |
 |---|---:|---:|---:|---:|

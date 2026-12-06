@@ -1128,9 +1128,9 @@ turn, and the pooling token. The adapter's head reads the final hidden state at 
 The server truncates the head output to `dimensions` and divides it by its Euclidean norm, in FP64,
 then rounds to FP32. A zero vector stays zero.
 
-On Qwen3.8-27B, embedding passes use the INT8 activation routes of chat prefill, unlike decisions,
-which stay on BF16 activations. Against BF16 activations, served development MRR@10 moved by at
-most 0.002 at every width, and throughput rose from 2,215 to 5,300 tokens/s
+On Qwen3.8-27B, embedding passes use the INT8 activation routes of chat prefill, unlike decision
+question passes, which stay on BF16 activations. Against BF16 activations, served development
+MRR@10 moved by at most 0.002 at every width, and throughput rose from 2,215 to 5,300 tokens/s
 ([performance](performance.md#embedding-passes-on-the-a8-route)). Inkling 2 Mini runs its native
 4-bit and 8-bit experts for embeddings, as it does for everything else.
 
@@ -1356,11 +1356,30 @@ branches longer than a pass: 290 questions, every state computed cold. Its evalu
 PyTorch row-form reference: the trainer's PEFT adapter and head over the served artifact's own base
 weights, with BF16 KV.
 
-Every unit of a decision, state chunks and branch passes alike, runs BF16 activations: the INT8
-activation routes of chat prefill are never admitted. The KV codec is therefore the one lossy choice
-left to the operator, and it touches only the state: a branch pass attends its own question tokens
-from their BF16 values and writes no KV, so only a branch longer than one pass stores its tokens
-through the codec. Measured on an RTX 4090, 2026-09-30, with `qwen3.8-27b-decision-1`:
+A decision's state chunks run the INT8 activation routes of chat prefill. Its question passes and
+long-branch chunks run BF16 activations. The KV codec is the one lossy choice left to the operator,
+and it touches only the state: a branch pass attends its own question tokens from their BF16 values
+and writes no KV, so only a branch longer than one pass stores its tokens through the codec.
+
+The INT8 state was qualified on an RTX 4090, 2026-12-06, with `qwen3.8-27b-decision-2`, on kev's
+sample and on 78 cold states from kev's longdoc-v1 development split: 13 CUAD contract files and 13
+synthetic documents at each of about 4K, 8K and 16K tokens, with 307 questions. BF16 state
+activations are shown for comparison. The alone-vs-full column is the larger of the two sets.
+
+| `--kv-dtype` | State activations | kev sample, max \|Δp\| (mean), changed / 280 | longdoc-v1, max \|Δp\| (mean), changed / 307 | Alone vs full request, max \|Δp\| | kev's bars |
+|---|---|---:|---:|---:|---|
+| `bf16` | INT8 (served) | 0.020 (0.0022), 0 | 0.024 (0.0011), 0 | 0.011 | met |
+| `bf16` | BF16 | 0.020 (0.0017), 0 | 0.020 (0.0009), 0 | 0.018 | met |
+| `rk4v4` | INT8 (served) | 0.051 (0.0047), 3 | 0.060 (0.0028), 0 | 0.013 | missed |
+| `rk4v4` | BF16 | 0.055 (0.0045), 3 | 0.098 (0.0030), 0 | 0.017 | missed |
+
+The gates tool's three synthetic long cases are not in the table. On one of them, a state of about
+4,000 tokens built from repeated template sentences, one question moves by up to 0.033 with INT8
+state activations against 0.003 with BF16, so `decision.py gates` reports a failure on `bf16` KV.
+The 78 longdoc-v1 states, of that length and longer, stay within 0.024. A cold 4K- to 16K-token
+state is about 2.5 times faster ([performance](performance.md#system-one-decision-latency)).
+
+The codecs, measured on 2026-09-30 with `qwen3.8-27b-decision-1` and BF16 state activations:
 
 | `--kv-dtype` | Served vs reference, max \|Δp\| (mean) | Changed answers / 290 | Alone vs full request, max \|Δp\| | kev's bars |
 |---|---:|---:|---:|---|
@@ -1369,18 +1388,20 @@ through the codec. Measured on an RTX 4090, 2026-09-30, with `qwen3.8-27b-decisi
 | `rk8v4` | 0.041 (0.0042) | 0 | 0.007 | missed |
 | `rk4v4` | 0.048 (0.0048) | 1 | 0.004 | missed |
 
-A repeated cold decision is bit-identical on every codec. The rotated codecs miss only the
-probability bar, and only on a few questions: 5 of kev's 280 exceed 0.03 on `rk8v4` and 6 on
-`rk4v4`, none by more than 0.018, while their changed answers stay within kev's one per 280. At the
-task level the codec made no measurable difference even before the current 4-bit codec: over the
-development partition's 1,264 clean questions, probed before the segmented branch Ops, accuracy was
-0.870–0.872, Brier 0.184–0.185 and ECE 0.024–0.031 for `bf16`, `int8`, `rk8v4` and the since-removed
-`rk4v4-e8`, whose largest deviation (0.205) was four times the current `rk4v4`'s, against an
-accuracy standard error of about 0.009.
+A repeated cold decision is bit-identical on every codec. In that measurement the rotated codecs
+missed only the probability bar, and only on a few questions: 5 of kev's 280 exceeded 0.03 on
+`rk8v4` and 6 on `rk4v4`, none by more than 0.018, while their changed answers stayed within kev's
+one per 280. With `qwen3.8-27b-decision-2`, `rk4v4` also changes 3 of the 280 answers, so it misses
+both bars. At the task level the codec made no measurable difference even before the current 4-bit
+codec: over the development partition's 1,264 clean questions, probed before the segmented branch
+Ops, accuracy was 0.870–0.872, Brier 0.184–0.185 and ECE 0.024–0.031 for `bf16`, `int8`, `rk8v4` and
+the since-removed `rk4v4-e8`, whose largest deviation (0.205) was four times the current `rk4v4`'s,
+against an accuracy standard error of about 0.009.
 
 `bf16`, the `ninfer-serve` default, is the qualified configuration for decisions. `int8` met both
-bars here, but measured 0.031 before the segmented branch Ops, so it sits near the bar rather than
-well inside it. Choose a rotated codec for chat context capacity (`rk4v4` stores about 3.8 times as
+bars with BF16 state activations, but measured 0.031 before the segmented branch Ops, so it sits
+near the bar rather than well inside it, and it has not been measured with INT8 state activations.
+Choose a rotated codec for chat context capacity (`rk4v4` stores about 3.8 times as
 many tokens per GiB as `bf16`) knowing that decisions served beside chat on it keep task-level
 quality but are not qualified to kev's bar. A trainer on another quantization of the
 base, such as the NF4 QLoRA base the adapters were trained on, differs from any served codec by more than

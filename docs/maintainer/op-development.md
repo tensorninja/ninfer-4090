@@ -181,9 +181,9 @@ route; give the A8 profile its own.
 Two rules constrain where such a route may be registered.
 
 - **Phase.** Admit a lossy activation profile only where the product tolerates it. The 27B target
-  admits `AllowA8` in prefill and embedding passes and keeps `A16Only` for decode, speculative
-  verify and decision passes, so committed decode numerics are bit-identical to the A16 catalog and
-  CUDA Graph capture is unaffected.
+  admits `AllowA8` in prefill, decision state chunks and embedding passes and keeps `A16Only` for
+  decode, speculative verify and decision question passes, so committed decode numerics are
+  bit-identical to the A16 catalog and CUDA Graph capture is unaffected.
 - **Call invariance.** Within an admitted profile, the route catalog must not be split by token
   count. A token's output must not depend on the width of the call that produced it or on the
   column it occupied, because prefix reuse re-indexes the first uncached token to column 0 and

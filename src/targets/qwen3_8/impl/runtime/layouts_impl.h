@@ -667,13 +667,18 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
 
     if constexpr (Variant::supports_decisions) {
         if (plan.lora.has_decision_head || plan.lora.embedding_head_dim != 0) {
-            // State chunks and long-branch chunks are prefill chunks in the readout's phase. A
-            // branch pass holds its segment table after the roots and takes the segmented mixers.
-            const auto size_phase = [&](qwen3_8::TextPhase phase) {
+            // State chunks and long-branch chunks are prefill chunks; a decision's state chunks
+            // run in DecisionState and its long-branch chunks in Decision. A branch pass holds its
+            // segment table after the roots and takes the segmented mixers.
+            const auto size_chunked = [&](qwen3_8::TextPhase phase) {
                 WorkspaceLayoutBuilder chunked;
                 text_common_root(chunked, chunk);
                 target_body(chunked, 1, chunk, phase, GdnWorkspacePath::Prefill, 1, 1, chunk,
                             text_envelope);
+                out.decision_pass = std::max(out.decision_pass, finish(chunked));
+            };
+            const auto size_phase = [&](qwen3_8::TextPhase phase) {
+                size_chunked(phase);
                 WorkspaceLayoutBuilder pass;
                 text_common_root(pass, chunk);
                 (void)workspace_recipe::decision_segment_table(pass, chunk);
@@ -681,9 +686,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                 ops::gqa_attention_segmented_workspace_capacity_bytes(chunk));
                 gdn_stage(pass, 1, chunk, phase, GdnWorkspacePath::Segmented, 1, 1, chunk);
                 post_mixer_stage(pass, 1, chunk, phase);
-                out.decision_pass = std::max({out.decision_pass, finish(chunked), finish(pass)});
+                out.decision_pass = std::max(out.decision_pass, finish(pass));
             };
-            if (plan.lora.has_decision_head) { size_phase(qwen3_8::TextPhase::Decision); }
+            if (plan.lora.has_decision_head) {
+                size_chunked(qwen3_8::TextPhase::DecisionState);
+                size_phase(qwen3_8::TextPhase::Decision);
+            }
             if (plan.lora.embedding_head_dim != 0) { size_phase(qwen3_8::TextPhase::Embedding); }
         }
         if (plan.lora.has_decision_head) {

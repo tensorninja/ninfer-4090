@@ -256,8 +256,8 @@ export const GLOSSARY = {
     body: 'This server did not report its target, so the dashboard cannot tell whether decisions are qualified on this KV codec. docs/serving.md, System One fidelity, lists the qualified codecs for each target.',
   },
   kvCodecCautionQwen: {
-    title: 'Rotated KV codec',
-    body: 'Qwen3.8-27B decisions meet kev’s bar (every probability within 0.03 of the evaluation path) on bf16 and int8 KV. The Hadamard-rotated codecs keep task-level quality but miss that bar on a few questions, by at most 0.018 beyond it. The fidelity table is in docs/serving.md, System One fidelity.',
+    title: 'Unqualified KV codec',
+    body: 'Qwen3.8-27B decisions meet kev’s bar (every probability within 0.03 of the evaluation path, at most one changed answer per 280 questions) on bf16 KV. int8 met it before decision states moved to INT8 activations and has not been measured since. rk4v4 misses both parts of the bar on a few questions, and rk8v4 missed the probability part. Task-level accuracy stayed the same on every codec measured. The fidelity tables are in docs/serving.md, System One fidelity.',
   },
   kvCodecCautionInkling: {
     title: 'Unqualified KV codec',

@@ -58,7 +58,8 @@ struct PrefillContext {
     // A prefill chunk carries exactly one sequence, so its LoRA selection is a scalar rather than
     // the per-row vector the batched decode paths bind. Slot -1 selects the base weights.
     AdapterSelection adapter;
-    // Decision for every unit of a System One decision, which admits no INT8 activations.
+    // DecisionState for a decision's state chunks (A8), Decision for its question passes and
+    // long-branch chunks (A16), Embedding for every unit of an embedding.
     qwen3_8::TextPhase phase = qwen3_8::TextPhase::Prefill;
     std::int32_t rope_delta  = 0;
 };

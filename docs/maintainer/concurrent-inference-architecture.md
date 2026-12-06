@@ -369,7 +369,8 @@ RECEIVED → WAITING → PREFILL(state chunks, branch units) → MODEL_FINISHED
 - Units：未复用的 state suffix 按 `prefill_chunk` 切成普通 prefill chunks；之后每个 packed branch pass
   （按 first-fit 把若干短 branch 装进至多 `prefill_chunk` 列）和每个长 branch 的每个 chunk 各是一个
   `PrefillChunk(request)` unit。Image item 边界可以缩短 state chunk，admission work 计数必须包含这些
-  分界。所有 decoder units 都显式使用 `TextPhase::Decision`，不因视觉输入落回 A8 prefill。
+  分界。State chunks 显式使用 `TextPhase::DecisionState`（A8），branch passes 与长 branch chunks
+  显式使用 `TextPhase::Decision`（A16），视觉输入不改变这一分配。
 - OpenAI decision state 可包含图片，条件是启动时启用 Vision；TypeSafe state rendering 不变。图片
   复用 generation 的 processor、VisionControl、单个 shared transient 与 admission 仲裁，不使用 chat
   template。state 保有完整 MRoPE geometry，未缓存的图片只在 state prefill 编码一次；question branches

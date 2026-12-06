@@ -150,7 +150,8 @@ void project_readouts(const Tensor& prefill_hidden, const std::vector<std::int32
 schedule::PrefillContext ProgramImplCore::decision_prefill_context(SequenceState& sequence,
                                                                    const DecisionPlan& plan,
                                                                    std::uint32_t base,
-                                                                   std::int32_t current_slot) {
+                                                                   std::int32_t current_slot,
+                                                                   bool state_unit) {
     // A decision lane holds no MTP or DFlash state, samples nothing and never captures a turn
     // checkpoint, so the card's checkpoint slot is only a second slot of the lane that differs
     // from the one it runs in. A long branch runs in the checkpoint slot and names the resident
@@ -176,7 +177,8 @@ schedule::PrefillContext ProgramImplCore::decision_prefill_context(SequenceState
                                     adapter_selection(sequence.adapter),
                                     plan.readout == runtime::BranchReadout::Embedding
                                         ? qwen3_8::TextPhase::Embedding
-                                        : qwen3_8::TextPhase::Decision,
+                                    : state_unit ? qwen3_8::TextPhase::DecisionState
+                                                 : qwen3_8::TextPhase::Decision,
                                     sequence.rope_delta};
 }
 
@@ -606,7 +608,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
                               : decision.capture_frontiers.front() - decision.state_cursor});
             schedule::PrefillContext context = decision_prefill_context(
                 sequence, plan, decision.state_cursor,
-                LinearStateSlots::current_state_slot(sequence.lane, max_concurrency));
+                LinearStateSlots::current_state_slot(sequence.lane, max_concurrency), true);
             mark_workspace_usage(workspace_plan.decision_pass);
             schedule::PrefillChunkResult result;
             if (decision.prompt.state.has_media()) {
@@ -711,7 +713,7 @@ void ProgramImplCore::decision_pass_unit(SequenceState& sequence,
         runtime::decision::pass_readouts(decision.prompt, pass);
     schedule::PrefillContext context = decision_prefill_context(
         sequence, plan, plan.state_tokens,
-        LinearStateSlots::current_state_slot(sequence.lane, max_concurrency));
+        LinearStateSlots::current_state_slot(sequence.lane, max_concurrency), false);
     mark_workspace_usage(workspace_plan.decision_pass);
     if (readouts.images.empty()) {
         schedule::decision_pass(context, readouts.ids, readouts.segments);
@@ -816,7 +818,7 @@ std::uint32_t ProgramImplCore::decision_long_unit(SequenceState& sequence,
     const std::uint32_t begin   = decision.long_cursor;
     const std::uint32_t nominal = std::min(plan.pass_columns, branch.length - begin);
     schedule::PrefillContext context =
-        decision_prefill_context(sequence, plan, plan.state_tokens + begin, branch_slot);
+        decision_prefill_context(sequence, plan, plan.state_tokens + begin, branch_slot, false);
     mark_workspace_usage(workspace_plan.decision_pass);
     const std::vector<runtime::decision::ImageRun> runs =
         runtime::decision::chunk_image_runs(branch, begin, begin + nominal);

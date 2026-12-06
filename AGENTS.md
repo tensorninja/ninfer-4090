@@ -443,18 +443,22 @@ boundary, not a free implementation choice. Group-64 symmetric INT8 activation q
 reachable only through `LinearPolicy::AllowA8` and is checked against the same independent oracle
 as its A16 peer under its own A8 criterion, never a widened A16 one; `A16Only` catalogs stay
 bit-identical. Two invariants constrain any such profile. It must be admitted from an explicit
-phase — the Qwen A8 catalogs are admitted from `TextPhase::Prefill` and `TextPhase::Embedding`
-only, so committed decode and speculative-verify numerics are unchanged and CUDA Graph capture is
-unaffected. And it must be registered as one route over the whole token domain, so a token's
-output never depends on the width of the call or the column it occupied; that call invariance is
-what lets prefix reuse and continuation restore replay a cached prefix, and a token-count threshold
-that broke it would not be admissible even if it were faster. Every Qwen decision state chunk and
-branch pass runs in `TextPhase::Decision`, which admits only A16: decision probabilities are held
-to kev's serving tolerance against the BF16 evaluation path, and group-64 activation quantization
-alone exceeds it. Every Qwen embedding state chunk and item pass runs in `TextPhase::Embedding`,
-which admits A8. Its retrieval was qualified against A16, with served development MRR@10 within
-0.002 at every Matryoshka width. Inkling keeps native A4/A8 experts for state and branches; it has
-no A16 expert path.
+phase: the Qwen A8 catalogs are admitted from `TextPhase::Prefill`, `TextPhase::DecisionState`
+and `TextPhase::Embedding` only, so committed decode and speculative-verify numerics are unchanged
+and CUDA Graph capture is unaffected. And it must be registered as one route over the whole token
+domain, so a token's output never depends on the width of the call or the column it occupied; that
+call invariance is what lets prefix reuse and continuation restore replay a cached prefix, and a
+token-count threshold that broke it would not be admissible even if it were faster. Qwen decision
+probabilities are held to kev's serving tolerance against the BF16 evaluation path. Every Qwen
+decision state chunk runs in `TextPhase::DecisionState`, which admits A8 and was qualified to that
+tolerance on BF16 KV over decision-v7 and 4k-16k longdoc-v1 states (one synthetic template case
+in `decision.py gates` reaches 0.033; `docs/serving.md` owns the figures). Published L2/L3
+decision-state images and aliases carry that profile in their key, and an L1 lane never crosses
+profiles because its Program runs one. Every branch pass and long-branch chunk runs in
+`TextPhase::Decision`, which admits only A16. Every Qwen embedding state chunk and item pass runs
+in `TextPhase::Embedding`, which admits A8. Its retrieval was qualified against A16, with served
+development MRR@10 within 0.002 at every Matryoshka width. Inkling keeps native A4/A8 experts for
+state and branches; it has no A16 expert path.
 
 Prefix reuse and continuation restore reproduce the input semantics of full prefill, not its
 arithmetic. They decompose a prompt into different prefill calls, so Qwen's FP32 GDN recurrence

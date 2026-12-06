@@ -116,7 +116,9 @@ training splits with 10,000 decision-v7 replay records. kev also supplied the ro
 ## Limits
 
 - Use BF16 KV for the reported scores. In the [decision-1 fidelity check](https://github.com/tensorninja/ninfer-4090/blob/tensorninja/docs/serving.md#system-one-fidelity),
-  BF16 and INT8 KV met kev's per-question tolerance. Rotated modes, including `rk4v4`, missed it.
+  run with BF16 state activations, BF16 and INT8 KV met kev's per-question tolerance. Rotated
+  modes, including `rk4v4`, missed it. With today's INT8 state activations, only BF16 KV is
+  qualified.
 - High confidence does not establish that the state contains an answer. The adapter missed the
   unknowable-record limit and the short-state Brier limit described above.
 - Training used text. OpenAI Decisions accepts images when Vision is enabled, but no evaluation here

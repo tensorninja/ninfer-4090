@@ -303,7 +303,8 @@ test('the prior OpenAI response retains its protocol, token/cache usage and answ
 })
 
 test('the codec caution and state cut follow the served target', () => {
-  expect(codecCaution('qwen3_8_27b', 'int8-group64')).toBeNull()
+  expect(codecCaution('qwen3_8_27b', 'bf16')).toBeNull()
+  expect(codecCaution('qwen3_8_27b', 'int8-group64')).toBe(GLOSSARY.kvCodecCautionQwen)
   expect(codecCaution('qwen3_8_27b', 'rk4v4')).toBe(GLOSSARY.kvCodecCautionQwen)
   expect(codecCaution('inkling2_mini', 'rk4v4')).toBeNull()
   expect(codecCaution('inkling2_mini', 'bf16')).toBeNull()

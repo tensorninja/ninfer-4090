@@ -213,7 +213,8 @@ public:
     void set_rope_delta(std::int32_t delta) noexcept { rope_delta_ = delta; }
 
     // The phase prefill-shaped calls (prefill chunks and decision passes) run their leaves in:
-    // Prefill, Decision for every unit of a decision, or Embedding for every unit of an embedding.
+    // Prefill, DecisionState for a decision's state chunks, Decision for its question passes and
+    // long-branch chunks, or Embedding for every unit of an embedding.
     void set_prefill_phase(Phase phase) {
         if (phase == Phase::Verify) {
             throw std::invalid_argument("a prefill-shaped call cannot run in the Verify phase");

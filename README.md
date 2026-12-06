@@ -85,7 +85,7 @@ size of a gap, not exact ratios. [Speed](#speed-on-one-rtx-4090) and
 | LoRA adapters | yes, 80.5 MiB per rank-16 slot | yes, 20.4 MiB per rank-16 attention slot, 776 MiB with expert sites |
 | Decision adapter | `qwen3.8-27b-decision-2`, 0.881 accuracy on decision-v7 dev | `inkling-2-mini-decision-2`, 0.854 accuracy on decision-v7 dev |
 | Decision latency, six questions, cached 8K state | 101 ms | 70 ms |
-| Decision fidelity | meets kev's per-question tolerance on `bf16` and `int8` KV | looser: one question's probability can move by up to about 0.5 |
+| Decision fidelity | meets kev's per-question tolerance on `bf16` KV | looser: one question's probability can move by up to about 0.5 |
 | Embeddings | `/v1/embeddings` with an embedding adapter, INT8 activations | `/v1/embeddings` with an embedding adapter, native 4-bit and 8-bit experts |
 
 NInfer has not run a chat-quality benchmark that compares the two models. The decision panels in
@@ -100,15 +100,15 @@ Choose Qwen3.8-27B for:
   For Inkling 2 Mini you download the 18.80 GiB artifact yourself and mount it.
 - **Prefill speed.** Qwen3.8-27B prefills 4,795 tokens at 5,989 tok/s and 118,242 at 4,080.
   Inkling 2 Mini prefills 4,096 tokens at 5,699 tok/s and 131,072 at 2,797.
-- **KV mode choice.** Decisions meet kev's tolerance on `int8` as well as `bf16`, and three more
-  codecs trade precision for context.
+- **Cold decisions.** One question on a cold 8K-token state takes 1.41 s against 2.09 s.
+- **KV mode choice.** Decisions meet kev's tolerance on `bf16` KV, and four more codecs trade
+  precision for context.
 
 Choose Inkling 2 Mini for:
 
 - **Decode speed without a drafter.** 130.7 tok/s against 50.5. At 128K depth it decodes at 108.2
   tok/s without a drafter, faster than Qwen3.8-27B's 77.5 with MTP on prose.
-- **Decision latency.** 70 ms against 101 ms for six questions on a cached 8K state, and 2.09 s
-  against 3.78 s for one question on a cold one.
+- **Cached decision latency.** 70 ms against 101 ms for six questions on a cached 8K state.
 - **Abstention.** `inkling-2-mini-decision-2` answered none of 110 unknowable questions at 0.9
   confidence or more. `qwen3.8-27b-decision-2` answered 25.5% of them that way.
 
@@ -579,12 +579,13 @@ same rank, sites, and pointer head, so they cost the same.
 | Inkling 2 Mini | 8,219 | 28.5 ms | 70.0 ms | 107.6 ms |
 | Inkling 2 Mini | 62,611 | 31.3 ms | 90.8 ms | 160.5 ms |
 
-A cold state adds its prefill: 3.78 s for 8,205 tokens on Qwen3.8-27B and 2.09 s for 8,219 on
-Inkling 2 Mini. Qwen3.8-27B decisions prefill with BF16 activations, not the INT8 routes of chat
-prefill, because INT8 activations alone exceed kev's per-question tolerance. Inkling 2 Mini
-decisions run the same native 4-bit and 8-bit expert routes as its chat prefill, so they keep
-chat's prefill rate. On Qwen3.8-27B, a 65K-token BF16 state stays on the GPU between decisions
-only with `--continuation-cache-l1-mib 8192`. At the default budget each repeat restores it from
+A cold state adds its prefill: 1.41 s for 8,221 tokens on Qwen3.8-27B and 2.09 s for 8,219 on
+Inkling 2 Mini. Qwen3.8-27B prefills a decision state on the INT8 activation routes of chat
+prefill, about 2.5 times faster than BF16 activations from 4K to 16K tokens, and its probabilities
+still meet kev's per-question tolerance on BF16 KV. The question passes stay on BF16 activations.
+Inkling 2 Mini decisions run the same native 4-bit and 8-bit expert routes as its chat prefill.
+On Qwen3.8-27B, a 65K-token BF16 state stays on the GPU between decisions only with
+`--continuation-cache-l1-mib 8192`. At the default budget each repeat restores it from
 host memory in about 3 s.
 
 ### Decisions and chat share the card
@@ -608,13 +609,14 @@ lighter decision load takes proportionally less from chat.
 
 ### Decision fidelity depends on the KV mode
 
-Qwen3.8-27B decisions are qualified on BF16 KV, where they meet kev's per-question tolerance
-against a PyTorch reference (max |Δp| 0.018, no changed answers in 290 questions). `int8` meets
-it too. The rotated 4-bit and 8-bit modes miss the probability bar on a few questions (`rk4v4`:
-max |Δp| 0.048, one changed answer in 290). On 1,264 development questions, `rk8v4` and the
-earlier 4-bit codec made no measurable difference to accuracy, Brier score, or calibration.
-Nothing enforces a KV mode, so choose it per server: BF16 for decision-grade probabilities,
-`rk4v4` for the full chat context.
+Qwen3.8-27B decisions are qualified on BF16 KV, where they meet kev's per-question tolerance against
+a PyTorch reference (max |Δp| 0.020 on kev's 280 questions and 0.024 on 307 questions over 4K- to
+16K-token documents, no changed answers). With BF16 state activations, `int8` met it too. The
+rotated 4-bit and 8-bit modes miss it: `rk4v4` exceeds 0.03 on a few questions (max |Δp| 0.060 on
+the long documents) and changes three answers in 280. On 1,264 development questions,
+`rk8v4` and the earlier 4-bit codec made no measurable difference to accuracy, Brier score, or
+calibration. Nothing enforces a KV mode, so choose it per server: BF16 for decision-grade
+probabilities, `rk4v4` for the full chat context.
 [System One fidelity](docs/serving.md#system-one-fidelity)
 
 Inkling 2 Mini's per-question probabilities are looser. The experts of 20 layers run 4-bit
@@ -689,11 +691,12 @@ Which one to use:
 
 - **Use `qwen3.8-27b-decision-2` when accuracy matters.** It is more accurate on every panel. The
   gap is significant everywhere except short states, where the interval reaches 0. Its
-  probabilities also meet kev's per-question tolerance on BF16 and `int8` KV.
-- **Use `inkling-2-mini-decision-2` when latency or abstention matters.** Six questions on a cached
-  8K-token state take 70 ms against 101 ms, and one question on a cold 8K-token state 2.09 s
-  against 3.78 s. It is better calibrated on decision-v7 and devtools-v1 and gives no unknowable
-  question a confident answer. Its probabilities are looser, as
+  probabilities also meet kev's per-question tolerance on BF16 KV, and one question on a cold
+  8K-token state takes 1.41 s against 2.09 s.
+- **Use `inkling-2-mini-decision-2` when cached-state latency or abstention matters.** Six
+  questions on a cached 8K-token state take 70 ms against 101 ms. It is better calibrated on
+  decision-v7 and devtools-v1 and gives no unknowable question a confident answer. Its
+  probabilities are looser, as
   [Decision fidelity](#decision-fidelity-depends-on-the-kv-mode) describes.
 
 ### Against decision-1

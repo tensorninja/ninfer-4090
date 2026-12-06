@@ -308,7 +308,7 @@ a separate tape with branch-relative origins. Each uncached image is encoded onc
 prefill, not per question. Reusing the exact state needs no Vision encode. A reused image prefix
 followed by new text retains its MRoPE geometry even when no new image needs encoding.
 
-All decoder state chunks remain in `TextPhase::Decision`, including chunks containing visual
+All decoder state chunks run in `TextPhase::DecisionState`, including chunks containing visual
 embeddings. Image boundaries can shorten a nominal prefill chunk. Questions use the existing
 segmented attention/GDN branches and unchanged pointer-head mathematics. This execution contract
 does not establish image-task accuracy or calibration for text-trained adapters.
@@ -319,24 +319,27 @@ adapter's L2/L3 image of exactly this state
 ([decision states](../continuation-cache.md#system-one-decision-states)). Branches that fit a
 pass are packed first-fit, in request order, into passes of at most `prefill_chunk` columns. A pass
 streams the weights once over all its columns, with a host-built RoPE position vector. Only the
-sequence mixers are segment-aware: branch K/V go through the lane's KV codec into scratch positions
-`[Ls + c_s, Ls + c_s + T_s)` above the state, attention streams the state's keys once per tile of
+sequence mixers are segment-aware: attention streams the state's cached keys once per tile of
 branch columns, whichever segments the tile spans, before each column attends to its own segment's
-earlier keys, and the GDN convolution and recurrence run each segment from the resident read-only
-state. A branch
-longer than a pass runs chunk by chunk from a copy of the state's GDN slot, with its K/V at
-`[Ls, Ls + T_b)`. Completion drops every position above `Ls`, which is a host page-map update, and
-the lane keeps `[0, Ls)` as a retained decision state.
+earlier keys from the pass's BF16 K/V, which are never written to KV pages, and the GDN
+convolution and recurrence run each segment from the resident read-only state. A branch longer
+than a pass runs chunk by chunk from a copy of the state's GDN slot, with its K/V stored through
+the lane's KV codec at `[Ls, Ls + T_b)`. Completion drops every position above `Ls`, which is a
+host page-map update, and the lane keeps `[0, Ls)` as a retained decision state.
 
-Every unit of a decision, state chunks and branch passes alike, runs in `TextPhase::Decision`: its
-GEMMs take BF16 activations and never the group-64 INT8 activation profile that chat prefill
-admits, because that profile alone moves decision probabilities past kev's serving tolerance. A
-pass still selects its A16 routes by width, so a question's probabilities vary, at BF16 accumulation
-scale, with the other questions that share its request. State and branch K/V pass through the
-server's KV codec like chat K/V, so the codec is part of a decision's numerics
-([serving fidelity](../serving.md#system-one-fidelity)). A repeated cold request is bit-identical,
-and a restored state is behaviorally equivalent to a cold one. An imported image is a byte copy of
-the state that published it, so a decision on it is bit-identical to one continuing that state.
+A decision's state chunks run in `TextPhase::DecisionState`, which admits the group-64 INT8
+activation profile of chat prefill; that profile was qualified on the state against kev's serving
+tolerance ([serving fidelity](../serving.md#system-one-fidelity)). Its branch passes and
+long-branch chunks run in `TextPhase::Decision`, whose GEMMs take BF16 activations only. A
+published decision-state image or alias is keyed by the state's activation profile, so an image
+computed under another profile is never restored; a retained L1 lane holds only states its own
+Program computed. A pass still selects its A16 routes by width, so a question's
+probabilities vary, at BF16 accumulation scale, with the other questions that share its request.
+State K/V and long-branch K/V pass through the server's KV codec like chat K/V, so the codec is
+part of a decision's numerics ([serving fidelity](../serving.md#system-one-fidelity)). A repeated
+cold request is bit-identical, and a restored state is behaviorally equivalent to a cold one. An
+imported image is a byte copy of the state that published it, so a decision on it is bit-identical
+to one continuing that state.
 
 ## 7. MTP draft model
 

@@ -194,14 +194,14 @@ export function modelOptions(
 /**
  * The caution a decision on KV codec `kv` carries under the fidelity docs/serving.md publishes for
  * the loaded `target`, or null on a codec that target qualifies. Each target has its own bar:
- * Qwen3.8-27B meets kev's on bf16 and int8, and Inkling 2 Mini qualifies bf16 and rk4v4 against
- * its FP32 reference. An unreported target is cautioned on every codec but bf16.
+ * Qwen3.8-27B meets kev's on bf16, and Inkling 2 Mini qualifies bf16 and rk4v4 against its FP32
+ * reference. An unreported target is cautioned on every codec but bf16.
  */
 export function codecCaution(target: string | undefined, kv: string): Definition | null {
   if (!kv) return null
   switch (target) {
     case 'qwen3_8_27b':
-      return /^rk/i.test(kv) ? GLOSSARY.kvCodecCautionQwen : null
+      return kv === 'bf16' ? null : GLOSSARY.kvCodecCautionQwen
     case 'inkling2_mini':
       return kv === 'bf16' || kv === 'rk4v4' ? null : GLOSSARY.kvCodecCautionInkling
     default:

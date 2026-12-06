@@ -376,11 +376,16 @@ inline std::vector<PromptBoundaryAlias> boundary_aliases(
 // the main-text KV [0, d) and the GDN state at d. It carries no MTP or
 // DFlash state, tail hidden state, sampled token or turn checkpoint, so it is a different state ABI
 // from a chat continuation over the same engine identity: its key extends the chat key and an image
-// of either kind fails the other kind's first identity comparison.
+// of either kind fails the other kind's first identity comparison. kDecisionStateNumericsRevision
+// names the activation profile its state chunks ran, so a state computed under another profile
+// misses instead of restoring.
+inline constexpr std::uint32_t kDecisionStateNumericsRevision = 2;
+
 inline cache::Bytes
 decision_state_compatibility_key(std::span<const std::uint8_t> continuation_key) {
     Writer out;
     write_header(out, "qwen-decision-state-abi");
+    out.u32(kDecisionStateNumericsRevision);
     out.blob(continuation_key);
     return std::move(out).finish();
 }

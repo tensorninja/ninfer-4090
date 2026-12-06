@@ -58,18 +58,19 @@ ops::LinearPolicy text_policy(const Weight& weight) {
 
 // The permitted activation-compute profile is per-Op and per phase: an Op admits AllowA8 only
 // where it has a qualified INT8 route (docs/maintainer/op-development.md section 2.1), and only
-// in Prefill and Embedding, where each A8 catalog is one INT8 route over every width. Verify
-// carries the committed decode path, whose numerics stay bit-identical to the A16 catalog, and is
-// the phase that CUDA Graphs capture. Every unit of a decision, state chunks and branch passes
-// alike, runs in Decision: its probabilities are held to kev's serving tolerance against the BF16
-// evaluation path, which group-64 activation quantization alone exceeds. Every unit of an
-// embedding runs in Embedding, whose retrieval quality was qualified on the A8 profile.
+// in Prefill, DecisionState and Embedding, where each A8 catalog is one INT8 route over every
+// width. Verify carries the committed decode path, whose numerics stay bit-identical to the A16
+// catalog, and is the phase that CUDA Graphs capture. A decision's probabilities are held to
+// kev's serving tolerance against the BF16 evaluation path. Its state chunks run in DecisionState,
+// whose A8 profile was qualified against that tolerance; its question passes and long-branch
+// chunks run in Decision on the A16 profile. Every unit of an embedding runs in Embedding.
 //
 // The projection pairs feed the attention scores and the FP32 GDN recurrence, so A8 there does
 // move greedy output. That is an accepted property of the Prefill profile, not a defect: prefix
 // reuse reproduces the input semantics of full prefill, not its arithmetic.
 bool admits_a8(qwen3_8::TextPhase phase) {
-    return phase == qwen3_8::TextPhase::Prefill || phase == qwen3_8::TextPhase::Embedding;
+    return phase == qwen3_8::TextPhase::Prefill || phase == qwen3_8::TextPhase::DecisionState ||
+           phase == qwen3_8::TextPhase::Embedding;
 }
 
 // A phase sizes its groupwise-int workspace from the catalog of the profile it runs.

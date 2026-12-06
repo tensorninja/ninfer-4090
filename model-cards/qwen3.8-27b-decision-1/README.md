@@ -131,8 +131,10 @@ to `.ninfer`.
 
 ## Limits
 
-- Decisions meet kev's per-question tolerance on `bf16` and `int8` KV. The rotated KV modes,
-  including the 262K-context `rk4v4`, miss the probability bar on a few questions.
+- With BF16 state activations, decisions met kev's per-question tolerance on `bf16` and `int8`
+  KV. The rotated KV modes, including the 262K-context `rk4v4`, missed the probability bar on a
+  few questions. The current engine runs state chunks on INT8 activations, qualified on `bf16` KV
+  with decision-2.
 - The adapter was trained on text. NInfer accepts images in OpenAI Decisions, but no image-task
   accuracy or calibration is established for this adapter.
 - There is no refusal detection, and the adapter does not reproduce the outputs or calibration of
