@@ -56,8 +56,9 @@ the live prefill rate that NInfer streams while it reads the prompt.
   are the current decision adapters. On the hard and devtools panels they are 11.4 and 14.1
   points more accurate than their decision-1 predecessors.
   [Decision-2 adapters](#decision-2-adapters)
-- **Six adapters on Hugging Face.** Each model has a caveman chat style adapter and its decision-1
-  and decision-2 adapters. The Docker image serves the three Qwen3.8-27B adapters.
+- **Eight adapters on Hugging Face.** Each model has a caveman chat style adapter, its decision-1
+  and decision-2 adapters, and an embedding adapter. The Docker image serves the four Qwen3.8-27B
+  adapters.
   [Qwen3.8-27B adapters](#get-the-qwen38-27b-adapters) and
   [Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions)
 
@@ -132,11 +133,12 @@ RTX 4090, NVIDIA driver 580 or newer, and Docker with the
    On first start the container downloads the 17 GB
    [model](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer) and the
    [`qwen3.8-27b-caveman-1`](https://huggingface.co/tensorninja2/qwen3.8-27b-caveman-1),
-   [`qwen3.8-27b-decision-2`](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-2), and
-   [`qwen3.8-27b-decision-1`](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-1) adapters into the
-   `ninfer-assets` volume and checks their SHA-256. Later starts reuse them. The server checks GPU
-   memory before it listens on port 8080. `docker logs --follow ninfer` shows the download and
-   startup.
+   [`qwen3.8-27b-decision-2`](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-2),
+   [`qwen3.8-27b-decision-1`](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-1), and
+   [`qwen3.8-27b-embedding-2`](https://huggingface.co/tensorninja2/qwen3.8-27b-embedding-2)
+   adapters into the `ninfer-assets` volume and checks their SHA-256. Later starts reuse them. The
+   server checks GPU memory before it listens on port 8080. `docker logs --follow ninfer` shows the
+   download and startup.
 
 2. Send a request:
 
@@ -408,7 +410,7 @@ and the runtime design are in
 
 ## Get the Qwen3.8-27B adapters
 
-These four Qwen3.8-27B adapters are on Hugging Face, and the Docker image serves the first three.
+These four Qwen3.8-27B adapters are on Hugging Face, and the Docker image serves all four.
 `qwen3.8-27b-decision-2` is the current decision adapter, and `qwen3.8-27b-decision-1` is its
 predecessor. `qwen3.8-27b-embedding-2` answers `/v1/embeddings`. The Inkling 2 Mini adapters are
 under [Inkling 2 Mini adapters and decisions](#inkling-2-mini-adapters-and-decisions).
@@ -442,7 +444,7 @@ qualified on, so it trades context for decision fidelity:
   --lora-dir lora --lora-slots 2
 ```
 
-The Docker image downloads the three adapters and serves them without extra flags. Its System One
+The Docker image downloads the four adapters and serves them without extra flags. Its System One
 default, `jev-latest`, answers with `qwen3.8-27b-decision-2`. For this BF16
 profile, append `--kv-dtype bf16 --max-context 32768 --kv-capacity 32768` to the `docker run`
 command, as [Docker](#docker) shows.
@@ -948,16 +950,18 @@ docker run --rm --volume ninfer-assets:/var/lib/ninfer \
 ```
 
 The default profile is the full 262,144-token context on 4-bit KV, MTP with three draft tokens,
-four lanes, a three-tier continuation cache, and the three adapters with two device slots, with
-`qwen3.8-27b-decision-2` as the System One default. The API is
-at `http://127.0.0.1:8080/v1` and the [dashboard](docs/dashboard.md) at `http://127.0.0.1:8080/`.
+three lanes, a three-tier continuation cache, and the four adapters with two device slots, with
+`qwen3.8-27b-decision-2` as the System One default. The profile runs three lanes because each
+device slot also holds the embedding adapter's 4,096 × 5,120 head; with four lanes, startup is
+13.5 MB short of GPU memory on a 24 GB RTX 4090. The API is at `http://127.0.0.1:8080/v1` and
+the [dashboard](docs/dashboard.md) at `http://127.0.0.1:8080/`.
 [`docker/entrypoint.sh`](docker/entrypoint.sh) holds the default command:
 
 ```bash
 ninfer-serve /var/lib/ninfer/models/qwen3_8_27b.ninfer \
   --model-id qwen3.8-27b --host 0.0.0.0 --port 8080 \
   --max-context 262144 --kv-capacity 262144 \
-  --max-concurrency 4 --max-pending-requests 16 \
+  --max-concurrency 3 --max-pending-requests 16 \
   --prefill-chunk 1024 --kv-dtype rk4v4 \
   --spec mtp --draft-tokens 3 --lm-head-draft \
   --prefix-checkpoint-policy rolling-tool \
@@ -1080,7 +1084,7 @@ same profile as the Docker image:
 
 ```bash
 ./build-sm89/apps/ninfer-serve models/qwen3_8_27b.ninfer \
-  --max-context 262144 --kv-capacity 262144 --max-concurrency 4 \
+  --max-context 262144 --kv-capacity 262144 --max-concurrency 3 \
   --kv-dtype rk4v4 --spec mtp --draft-tokens 3 --lm-head-draft \
   --prefix-checkpoint-policy rolling-tool
 ```
