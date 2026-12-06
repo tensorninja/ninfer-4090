@@ -103,6 +103,14 @@ def served_target(url, api_key):
             "state_cap": min(surface["max_state_tokens"], max_context)}
 
 
+class DecisionRejected(RuntimeError):
+    """A non-200 answer. The server writes no request-log record for a state over its cap."""
+
+    def __init__(self, status, body):
+        super().__init__(f"decision failed with HTTP {status}: {json.dumps(body)[:400]}")
+        self.status = status
+
+
 class RequestLog:
     """Reads decision_done records appended to the server's JSONL request log."""
 
@@ -172,9 +180,11 @@ def decide(args, log, state, questions, sample):
     else:
         status, body = post(args.endpoint, args.api_key, payload, args.timeout)
         gpu = None
+    if status != 200:
+        raise DecisionRejected(status, body)
     record = log.next_decision()
-    if status != 200 or record.get("event") != "decision_done":
-        raise RuntimeError(f"decision failed with HTTP {status}: {json.dumps(body)[:400]}")
+    if record.get("event") != "decision_done":
+        raise RuntimeError(f"decision failed: {json.dumps(record)[:400]}")
     return record, gpu
 
 
@@ -183,7 +193,13 @@ def calibrate(args, log, words, target, seed):
     count = max(1, int(target * args.words_per_token))
     for _ in range(4):
         state = make_state(words, count, seed)
-        record, _ = decide(args, log, state, make_questions(1), sample=False)
+        try:
+            record, _ = decide(args, log, state, make_questions(1), sample=False)
+        except DecisionRejected as rejected:
+            if rejected.status != 422:
+                raise
+            count = int(count * 0.9)
+            continue
         tokens = record["request"]["state_tokens"]
         if record["request"]["state_truncated"]:
             count = int(count * 0.95)
