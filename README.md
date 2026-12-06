@@ -727,7 +727,8 @@ The model cards give the full evaluation.
 It has the same shape: a rank-16 LoRA on the attention projections, the GDN output projection, and
 the MLP down projection, plus a 4,096-wide linear head with Matryoshka widths 64, 128, 256, 512,
 1024, 2048, and 4096. The converted file is 126.4 MB. Neither adapter is published yet.
-`inkling-2-mini-embedding-1` is in training. Adapter training is outside this repository.
+Inkling 2 Mini has its own adapter, [`inkling-2-mini-embedding-1`](#inkling-2-mini-embedding-1).
+Adapter training is outside this repository.
 
 Embedding-1 trained on retrieval data only. Embedding-2 trained for one epoch on 68,000 records:
 64.5% retrieval (50.9% general retrieval, NLI and QA, 13.6% technical retrieval over code,
@@ -802,12 +803,43 @@ All three models are close to the ceiling, because each query searches only abou
 Embedding-2 scores up to 0.004 below embedding-1 and is level at width 1024. The loss is mostly on
 paraphrase- and task-style queries. Embedding-2 stays ahead of the teacher at widths 64 to 256.
 
+### Inkling 2 Mini embedding-1
+
+`inkling-2-mini-embedding-1` is a rank-16 LoRA on Inkling 2 Mini's seven attention sites, plus a
+2,304-wide linear head with Matryoshka widths 64, 128, 256, 512, 1024, 2048, and 2304. The experts
+carry no LoRA. The converted file is 32.0 MB, and it is not published yet. It trained on the same
+50,000 records as `qwen3.8-27b-embedding-1`, with the same loss and teacher, on the served NVFP4
+and MXFP8 experts. Serve it from an Inkling 2 Mini server's `--lora-dir`; a Qwen3.8-27B server
+cannot load it.
+
+It was measured on 2026-12-06 on one RTX 4090 through `/v1/embeddings`, with `rk4v4` KV and the
+same scoring code, development split, MTEB tasks, and release panel as the Qwen adapters. Each cell
+is Inkling embedding-1 / Qwen embedding-1 / Qwen embedding-2. The full width is 2,304 for Inkling
+and 4,096 for Qwen.
+
+| Width | Development MRR@10 | MTEB average | Release panel nDCG@10 |
+|---:|---:|---:|---:|
+| 64 | 0.865 / 0.903 / 0.900 | 0.577 / 0.585 / 0.626 | 0.987 / 0.995 / 0.991 |
+| 256 | 0.916 / 0.929 / 0.935 | 0.630 / 0.637 / 0.662 | 0.995 / 0.997 / 0.995 |
+| 1024 | 0.924 / 0.930 / 0.942 | 0.649 / 0.658 / 0.674 | 0.996 / 0.998 / 0.998 |
+| Full | 0.924 / 0.930 / 0.941 | 0.654 / 0.661 / 0.678 | 0.996 / 0.998 / 0.997 |
+
+From width 256 up, Inkling trails Qwen embedding-1 by 0.006 to 0.013 in development MRR@10 and by
+0.007 to 0.009 in the MTEB average. At width 64 the development gap grows to 0.038. On the
+synthetic technical development queries Inkling scores higher, 0.960 against 0.944 at full width.
+Of the MTEB tasks, Inkling leads Qwen embedding-1 on Emotion classification (0.464 against 0.431)
+and matches it on STSBenchmark; SciFact is 0.025 lower and STS12 0.028 lower. On the release
+panel it stays ahead of the teacher at widths 64 to 256. Use the adapter of the model the server
+already runs. When both are possible, `qwen3.8-27b-embedding-2` scores higher at every width.
+
 ### Embedding throughput
 
 With three clients each sending 64 items per request, the server embedded 52.6 items/s, about
 5,300 tokens/s, on 17,369 development items averaging 101 tokens. Embedding passes use INT8
 activations. Against BF16 activations, which ran at 22.0 items/s, development MRR@10 moved by at
-most 0.002 at every width. The retrieval scores above were measured with BF16 activations.
+most 0.002 at every width. The Qwen retrieval scores above were measured with BF16 activations.
+Inkling 2 Mini, which keeps its native 4-bit and 8-bit expert activations, embedded the same items
+at 52.0 items/s, about 5,500 tokens/s; its tokenizer gives 106 tokens per item.
 
 ## Run it
 
