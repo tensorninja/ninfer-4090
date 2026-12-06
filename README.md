@@ -1,5 +1,12 @@
 # NInfer-4090
 
+GPU memory is expensive, and a 24 GB card fills up fast. NInfer-4090 gets as much speed as it can
+out of one RTX 4090 and keeps one resident copy of the model weights. Chat, decisions, and
+embeddings all run on that copy. Each task adds a small LoRA adapter instead of a second model, so
+the memory a separate model would take goes to KV cache and context. It is for people who run their
+own models on a single 24 GB card and want one server for chat, decisions, embeddings, or any mix
+of them.
+
 <table>
 <tr><td>
 <p><b>A local model fixes the bug</b><br>
@@ -61,6 +68,47 @@ the live prefill rate that NInfer streams while it reads the prompt.
   adapters.
   [Qwen3.8-27B adapters](#get-the-qwen38-27b-adapters) and
   [Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions)
+
+## Changelog
+
+Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
+
+- 2026-12-06: `qwen3.8-27b-embedding-2` and `inkling-2-mini-embedding-1` are on Hugging Face.
+  Embedding-2 adds 0.016 to 0.024 to embedding-1's MTEB average at widths 256 to 4096. The Docker
+  image downloads it and runs three lanes instead of four to make room for its head.
+- 2026-12-06: Qwen3.8-27B decision states and embedding passes run on INT8 activations. A cold
+  8,221-token decision state takes 1.41 s instead of 3.68 s, and embeddings run at 52.6 items/s
+  instead of 22.0. Decision probabilities and retrieval scores stay within their tolerances.
+- 2026-12-01: Qwen3.8-27B LoRA adds GDN input, MLP gate/up, `lm_head` and `embed_tokens` sites and
+  converts third-party adapters. A selected seven-site adapter costs 6% of prefill, 4% of decode.
+- 2026-11-28: OpenAI `POST /v1/embeddings` on both models, through an embedding adapter: a LoRA
+  plus a linear head with Matryoshka widths. Admission merging packs queued embeddings and
+  same-state decisions into one lane, for 3.8x the embedding and 4.5x the decision throughput.
+- 2026-11-28: OpenAI Decisions accept the GA schema: conversation and tool states, `input_json`,
+  question images and prompt-cache breakpoints. A 36-token branch takes 29.9 ms instead of 75.7.
+- 2026-11-24: Qwen3.8-27B prefill from 3,696 to 5,989 tok/s at 4,795 tokens and from 2,580 to
+  4,080 at 118,242, with identical output. Inkling 2 Mini prefill from 4,349 to 5,582 at 4.9K.
+- 2026-11-24: `--vision dynamic` keeps the Vision encoder in host RAM and borrows KV pages only
+  while it encodes. Opt-in DFlash 2 decodes sampled text at 137.2 tok/s against 114.1 for MTP3.
+- 2026-11-23: `qwen3.8-27b-decision-2` and `inkling-2-mini-decision-2` are 11.4 and 14.1 points
+  more accurate than decision-1 on the hard and devtools panels. Both models build by default.
+- 2026-11-21: Inkling 2 Mini runs its native NVFP4 and MXFP8 experts on INT8 and FP16 tensor
+  cores, with images, 262,144 tokens and DSpark: 190.9 tok/s on code against 130.7 without it.
+  LoRA adapters and both decision APIs followed on 2026-11-22.
+- 2026-11-17: The L2 continuation cache now expires idle images and frees their host memory.
+- 2026-11-13: The Docker image is on GHCR and downloads the pinned model into a volume. Recipe v2
+  quantizes with importance weights: mean KLD from 0.2117 to 0.1552, top-1 from 93.04% to 94.38%.
+- 2026-10-07: OpenAI `POST /v1/decisions` beside TypeSafe System One, with image inputs.
+- 2026-09-30: TypeSafe System One decisions on Qwen3.8-27B through a decision adapter, a LoRA plus
+  a pointer head. Six questions on a 65K-token state take 124 ms instead of 520 ms.
+- 2026-09-17: Tensor-core small-batch routes take three-stream MTP3 decode from 172 to 299 tok/s.
+  An 8K prompt queued behind a 131K one now prefills beside it and starts in 2.4 s.
+- 2026-09-10: A faulted round no longer retires the engine, and output stuck in a cycle now ends.
+- 2026-08-30: LoRA adapters per request load from a directory into a fixed set of GPU slots.
+- 2026-08-23: Built-in web dashboard over new telemetry and event endpoints.
+- 2026-08-19: INT8 tensor-core prefill routes: 2,409 instead of 1,701 tok/s at 115,125 tokens.
+- 2026-08-18: Tiered continuation cache moves model state between GPU, host RAM and disk.
+- 2026-08-17: `sm_89` port with a 262,144-token default on rotated 4-bit KV, and a Docker image.
 
 ## Which model?
 
