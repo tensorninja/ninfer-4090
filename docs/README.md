@@ -37,9 +37,11 @@ artifact with the opt-in DFlash 2 drafter.
 | `qwen3.8-27b-caveman-1` | Qwen3.8-27B | [Hugging Face](https://huggingface.co/tensorninja2/qwen3.8-27b-caveman-1) | [model card](../model-cards/qwen3.8-27b-caveman-1/README.md) |
 | `qwen3.8-27b-decision-2` | Qwen3.8-27B | [Hugging Face](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-2) | [model card](../model-cards/qwen3.8-27b-decision-2/README.md) |
 | `qwen3.8-27b-decision-1` | Qwen3.8-27B | [Hugging Face](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-1) | [model card](../model-cards/qwen3.8-27b-decision-1/README.md) |
+| `qwen3.8-27b-embedding-2` | Qwen3.8-27B | [Hugging Face](https://huggingface.co/tensorninja2/qwen3.8-27b-embedding-2) | [model card](../model-cards/qwen3.8-27b-embedding-2/README.md) |
 | `inkling-2-mini-caveman-1` | Inkling 2 Mini | [Hugging Face](https://huggingface.co/tensorninja2/inkling-2-mini-caveman-1) | [model card](../model-cards/inkling-2-mini-caveman-1/README.md) |
 | `inkling-2-mini-decision-2` | Inkling 2 Mini | [Hugging Face](https://huggingface.co/tensorninja2/inkling-2-mini-decision-2) | [model card](../model-cards/inkling-2-mini-decision-2/README.md) |
 | `inkling-2-mini-decision-1` | Inkling 2 Mini | [Hugging Face](https://huggingface.co/tensorninja2/inkling-2-mini-decision-1) | [model card](../model-cards/inkling-2-mini-decision-1/README.md) |
+| `inkling-2-mini-embedding-1` | Inkling 2 Mini | [Hugging Face](https://huggingface.co/tensorninja2/inkling-2-mini-embedding-1) | [model card](../model-cards/inkling-2-mini-embedding-1/README.md) |
 
 ## Repository-local guides
 

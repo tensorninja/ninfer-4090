@@ -408,26 +408,29 @@ and the runtime design are in
 
 ## Get the Qwen3.8-27B adapters
 
-These three Qwen3.8-27B adapters are on Hugging Face, and the Docker image serves all three.
+These four Qwen3.8-27B adapters are on Hugging Face, and the Docker image serves the first three.
 `qwen3.8-27b-decision-2` is the current decision adapter, and `qwen3.8-27b-decision-1` is its
-predecessor. The Inkling 2 Mini adapters are under
-[Inkling 2 Mini adapters and decisions](#inkling-2-mini-adapters-and-decisions).
+predecessor. `qwen3.8-27b-embedding-2` answers `/v1/embeddings`. The Inkling 2 Mini adapters are
+under [Inkling 2 Mini adapters and decisions](#inkling-2-mini-adapters-and-decisions).
 
 | Adapter | What it does | File |
 |---|---|---|
 | [`qwen3.8-27b-caveman-1`](https://huggingface.co/tensorninja2/qwen3.8-27b-caveman-1) | Chat style adapter. The model answers in terse caveman speech with a pirate accent. Rank 16 on seven sites. | `caveman-1.lora.ninfer`, 84 MB |
 | [`qwen3.8-27b-decision-2`](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-2) | Current decision adapter for both decision APIs. Rank-16 LoRA on six modules plus a pointer head, temperature 1.866. | `qwen3.8-27b-decision-2.lora.ninfer`, 90 MB |
 | [`qwen3.8-27b-decision-1`](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-1) | Previous decision adapter. Same sites and head, temperature 1.414. | `qwen3.8-27b-decision-1.lora.ninfer`, 90 MB |
+| [`qwen3.8-27b-embedding-2`](https://huggingface.co/tensorninja2/qwen3.8-27b-embedding-2) | Embedding adapter. Rank-16 LoRA on the same sites plus a 4,096-wide head with Matryoshka widths down to 64. | `qwen3.8-27b-embedding-2.lora.ninfer`, 126 MB |
 
-All three run on top of the base model, so first follow
+All four run on top of the base model, so first follow
 [Download the base model](#download-the-base-model). An adapter's name is its file name without
-`.lora.ninfer`. NInfer serves a generative adapter as `qwen3.8-27b-<name>` and a decision adapter
-as `<name>`:
+`.lora.ninfer`. NInfer serves a generative adapter as `qwen3.8-27b-<name>` and a decision or
+embedding adapter as `<name>`:
 
 ```bash
 hf download tensorninja2/qwen3.8-27b-caveman-1 caveman-1.lora.ninfer --local-dir lora
 hf download tensorninja2/qwen3.8-27b-decision-2 qwen3.8-27b-decision-2.lora.ninfer --local-dir lora
 hf download tensorninja2/qwen3.8-27b-decision-1 qwen3.8-27b-decision-1.lora.ninfer --local-dir lora
+hf download tensorninja2/qwen3.8-27b-embedding-2 qwen3.8-27b-embedding-2.lora.ninfer \
+  --local-dir lora
 ```
 
 Start the server with that directory. This profile uses BF16 KV, the configuration decisions are
@@ -729,9 +732,12 @@ The model cards give the full evaluation.
 `qwen3.8-27b-embedding-2` replaces `qwen3.8-27b-embedding-1` as the Qwen3.8-27B embedding adapter.
 It has the same shape: a rank-16 LoRA on the attention projections, the GDN output projection, and
 the MLP down projection, plus a 4,096-wide linear head with Matryoshka widths 64, 128, 256, 512,
-1024, 2048, and 4096. The converted file is 126.4 MB. Neither adapter is published yet.
-Inkling 2 Mini has its own adapter, [`inkling-2-mini-embedding-1`](#inkling-2-mini-embedding-1).
-Adapter training is outside this repository.
+1024, 2048, and 4096. The converted file is 126.4 MB.
+[`qwen3.8-27b-embedding-2`](https://huggingface.co/tensorninja2/qwen3.8-27b-embedding-2) is on
+Hugging Face with its [model card](model-cards/qwen3.8-27b-embedding-2/README.md); embedding-1 is
+not published. Inkling 2 Mini has its own adapter,
+[`inkling-2-mini-embedding-1`](#inkling-2-mini-embedding-1). Adapter training is outside this
+repository.
 
 Embedding-1 trained on retrieval data only. Embedding-2 trained for one epoch on 68,000 records:
 64.5% retrieval (50.9% general retrieval, NLI and QA, 13.6% technical retrieval over code,
@@ -810,7 +816,9 @@ paraphrase- and task-style queries. Embedding-2 stays ahead of the teacher at wi
 
 `inkling-2-mini-embedding-1` is a rank-16 LoRA on Inkling 2 Mini's seven attention sites, plus a
 2,304-wide linear head with Matryoshka widths 64, 128, 256, 512, 1024, 2048, and 2304. The experts
-carry no LoRA. The converted file is 32.0 MB, and it is not published yet. It trained on the same
+carry no LoRA. The converted 32.0 MB file is on
+[Hugging Face](https://huggingface.co/tensorninja2/inkling-2-mini-embedding-1) with its
+[model card](model-cards/inkling-2-mini-embedding-1/README.md). It trained on the same
 50,000 records as `qwen3.8-27b-embedding-1`, with the same loss and teacher, on the served NVFP4
 and MXFP8 experts. Serve it from an Inkling 2 Mini server's `--lora-dir`; a Qwen3.8-27B server
 cannot load it.
@@ -833,7 +841,8 @@ synthetic technical development queries Inkling scores higher, 0.960 against 0.9
 Of the MTEB tasks, Inkling leads Qwen embedding-1 on Emotion classification (0.464 against 0.431)
 and matches it on STSBenchmark; SciFact is 0.025 lower and STS12 0.028 lower. On the release
 panel it stays ahead of the teacher at widths 64 to 256. Use the adapter of the model the server
-already runs. When both are possible, `qwen3.8-27b-embedding-2` scores higher at every width.
+already runs. When both are possible, prefer `qwen3.8-27b-embedding-2`: its development MRR@10 and
+MTEB average are higher at every width shown.
 
 ### Embedding throughput
 
@@ -1159,11 +1168,14 @@ own adapter directory. A pool rejects adapters converted for another model, so k
 | [`inkling-2-mini-caveman-1`](https://huggingface.co/tensorninja2/inkling-2-mini-caveman-1) | Chat style adapter. The model answers in terse caveman speech with a pirate accent. Rank 16 on the seven attention projections. | `caveman-1.lora.ninfer`, 21 MB |
 | [`inkling-2-mini-decision-2`](https://huggingface.co/tensorninja2/inkling-2-mini-decision-2) | Current decision adapter. Rank-16 LoRA on the seven attention projections plus a pointer head, temperature 1.701. | `inkling-2-mini-decision-2.lora.ninfer`, 24 MB |
 | [`inkling-2-mini-decision-1`](https://huggingface.co/tensorninja2/inkling-2-mini-decision-1) | Previous decision adapter. Same sites and head, temperature 1.289. | `inkling-2-mini-decision-1.lora.ninfer`, 24 MB |
+| [`inkling-2-mini-embedding-1`](https://huggingface.co/tensorninja2/inkling-2-mini-embedding-1) | Embedding adapter. Rank-16 LoRA on the seven attention projections plus a 2,304-wide head with Matryoshka widths down to 64. | `inkling-2-mini-embedding-1.lora.ninfer`, 32 MB |
 
 ```bash
 hf download tensorninja2/inkling-2-mini-caveman-1 caveman-1.lora.ninfer \
   --local-dir lora/inkling-2-mini
 hf download tensorninja2/inkling-2-mini-decision-2 inkling-2-mini-decision-2.lora.ninfer \
+  --local-dir lora/inkling-2-mini
+hf download tensorninja2/inkling-2-mini-embedding-1 inkling-2-mini-embedding-1.lora.ninfer \
   --local-dir lora/inkling-2-mini
 ./build-sm89/apps/ninfer-serve models/inkling2_mini.ninfer --kv-dtype bf16 \
   --max-context 32768 --lora-dir lora/inkling-2-mini --lora-slots 2

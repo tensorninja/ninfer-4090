@@ -1078,7 +1078,7 @@ from openai import OpenAI
 
 client = OpenAI(api_key="local", base_url="http://127.0.0.1:8080/v1")
 result = client.embeddings.create(
-    model="qwen3.8-27b-embedding",
+    model="qwen3.8-27b-embedding-2",
     input=["A refund request for a duplicate charge.", "Photosynthesis in plants."],
     dimensions=256,
     extra_body={"instruction": "Represent the customer message for retrieval."},
@@ -1128,6 +1128,9 @@ turn, and the pooling token. The adapter's head reads the final hidden state at 
 The server truncates the head output to `dimensions` and divides it by its Euclidean norm, in FP64,
 then rounds to FP32. A zero vector stays zero.
 
+Similarity scores rank candidates but are not calibrated confidences, so clients should not apply
+fixed score or gap cutoffs to decide whether a top result answers a query.
+
 On Qwen3.8-27B, embedding passes use the INT8 activation routes of chat prefill, unlike decision
 question passes, which stay on BF16 activations. Against BF16 activations, served development
 MRR@10 moved by at most 0.002 at every width, and throughput rose from 2,215 to 5,300 tokens/s
@@ -1143,7 +1146,7 @@ item must also fit the configured lane context. Image tokens count toward these 
 ```json
 {"object": "list",
  "data": [{"object": "embedding", "index": 0, "embedding": [0.0123, -0.0456]}],
- "model": "qwen3.8-27b-embedding",
+ "model": "qwen3.8-27b-embedding-2",
  "usage": {"prompt_tokens": 42, "total_tokens": 42}}
 ```
 
@@ -1608,7 +1611,7 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--draft-tokens N` | MTP `1..5`; DFlash `1..7` on 27B, `1..15` on 35B-A3B; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--default-max-tokens N` | output limit when omitted by a request | `8192` |
-| `--lora-dir DIR` | discover the adapter pool: each `NAME.lora.ninfer` is chat model `<model id>-NAME`, or decision model `NAME` on OpenAI Decisions and TypeSafe. Startup fails on an adapter converted for another model, naming both models | unset |
+| `--lora-dir DIR` | discover the adapter pool: each `NAME.lora.ninfer` is chat model `<model id>-NAME`, decision model `NAME` on OpenAI Decisions and TypeSafe, or embedding model `NAME` on `/v1/embeddings`. Startup fails on an adapter converted for another model, naming both models | unset |
 | `--lora-slots N` | device-resident adapter slabs; the rest swap in on admission | `2` |
 | `--systemone-default NAME` | decision adapter the System One default model `jev-latest` answers with | the only decision adapter |
 | `--systemone-truncate-states` | read only the first 65,536 state tokens on TypeSafe requests; same as `KEV_TRUNCATE_STATES=1` | reject longer states |
