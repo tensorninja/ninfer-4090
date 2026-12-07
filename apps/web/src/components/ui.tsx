@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import type { GlossaryKey } from '../lib/glossary'
+import { cssVar, type PaletteKey } from '../lib/palette'
 import { Info, Term } from './tooltip'
 
 export const cx = (...classes: Array<string | false | null | undefined>) =>
@@ -60,7 +61,7 @@ export function Stat({
   )
 }
 
-export function Meter({ fraction, color = 'var(--accent)' }: { fraction: number; color?: string }) {
+export function Meter({ fraction, color = 'accent' }: { fraction: number; color?: PaletteKey }) {
   const clamped = Math.max(0, Math.min(1, Number.isFinite(fraction) ? fraction : 0))
   return (
     <span
@@ -70,7 +71,7 @@ export function Meter({ fraction, color = 'var(--accent)' }: { fraction: number;
       aria-valuemin={0}
       aria-valuemax={100}
     >
-      <span style={{ width: `${clamped * 100}%`, background: color }} />
+      <span style={{ width: `${clamped * 100}%`, background: cssVar(color) }} />
     </span>
   )
 }

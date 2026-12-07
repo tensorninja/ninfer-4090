@@ -5,31 +5,30 @@ import type { EmbeddingDoneRecord } from '../lib/records'
 import { embeddingPhases } from '../lib/derive'
 import { seconds } from '../lib/format'
 import { StackedBar } from './charts'
-import { CHART } from './echart'
 
 export const EMBEDDING_PHASES = [
   {
     key: 'wait',
     label: 'wait',
-    color: CHART.warning,
+    color: 'warning',
     hint: 'Waiting in the bounded FIFO for a lane, which chat, decisions and embeddings share.',
   },
   {
     key: 'state',
     label: 'state',
-    color: CHART.violet,
+    color: 'violet',
     hint: 'Prefilling the instruction state that every item continues.',
   },
   {
     key: 'vision',
     label: 'vision',
-    color: CHART.accent,
+    color: 'accent',
     hint: 'Encoding image items. Part of the item time, shown on its own and never counted twice.',
   },
   {
     key: 'item',
     label: 'items',
-    color: CHART.embedding,
+    color: 'embedding',
     hint: 'The item passes, each item continuing the state alone, with the embedding head.',
   },
 ] as const

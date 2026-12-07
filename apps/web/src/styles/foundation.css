@@ -1,11 +1,50 @@
+/*
+ * Two themes, selected by <html data-theme> (set before first paint by index.html and kept in
+ * step by lib/theme.ts). lib/palette.ts mirrors these values for canvas and must match them.
+ * Light is also the default when no theme attribute is present.
+ */
 :root {
-  color-scheme: dark;
   font-family:
     ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+  --radius: 3px;
+}
+
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f3f5f6;
+  --panel: #ffffff;
+  --raised: #ffffff;
+  --line: #d3dade;
+  --line-soft: #e6eaec;
+  --line-strong: #b4bec4;
+  --text: #13191c;
+  --muted: #56626a;
+  --dim: #667178;
+  --accent: #08805a;
+  --blue: #1d62d4;
+  --violet: #7a44d6;
+  --warning: #8c6100;
+  --danger: #c42a35;
+  --system-one: #b03384;
+  --embedding: #a9541a;
+  --focus: #9a7b00;
+  --accent-line: #93cdb7;
+  --warning-line: #d8bf85;
+  --danger-line: #e9a7ac;
+  --danger-surface: #fcf0f1;
+  --overlay: rgba(255, 255, 255, 0.97);
+  --shadow: rgba(19, 25, 28, 0.16);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
   --bg: #080a0b;
   --panel: #0d1012;
+  --raised: #151a1d;
   --line: #252c31;
   --line-soft: #1a2024;
+  --line-strong: #353e44;
   --text: #e9eef0;
   --muted: #859197;
   --dim: #5e686d;
@@ -17,7 +56,12 @@
   --system-one: #f08bd0;
   --embedding: #f2a06b;
   --focus: #ecdc76;
-  --radius: 3px;
+  --accent-line: #2f6a55;
+  --warning-line: #6b5a2c;
+  --danger-line: #6c353a;
+  --danger-surface: #1c1214;
+  --overlay: rgba(8, 10, 11, 0.97);
+  --shadow: rgba(0, 0, 0, 0.6);
 }
 
 *,

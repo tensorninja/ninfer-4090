@@ -229,7 +229,7 @@ export function EditorSection<M extends string>({
               format
             </button>
           ) : null}
-          <span className="pg-seg" role="group" aria-label={`${title} editor`}>
+          <span className="seg" role="group" aria-label={`${title} editor`}>
             {modes.map((m) => (
               <button
                 key={m.value}

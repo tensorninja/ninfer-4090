@@ -1,5 +1,4 @@
 import { Legend, SampleChart, StackedBar } from '../components/charts'
-import { CHART } from '../components/echart'
 import { Info, Term } from '../components/tooltip'
 import { Empty, Meter, Panel, Stat } from '../components/ui'
 import { count, percent, seconds } from '../lib/format'
@@ -9,11 +8,11 @@ import { latest, samples } from '../lib/series'
 import type { Telemetry } from '../lib/telemetry'
 
 const WORKER_UNITS = [
-  { key: 'decode', label: 'decode', color: CHART.accent, hint: GLOSSARY.workerDecode.body },
-  { key: 'prefill', label: 'prefill', color: CHART.violet, hint: GLOSSARY.workerPrefill.body },
-  { key: 'admission', label: 'admission', color: CHART.blue, hint: GLOSSARY.workerAdmission.body },
-  { key: 'publish', label: 'publish', color: CHART.warning, hint: GLOSSARY.workerPublish.body },
-  { key: 'upkeep', label: 'upkeep', color: CHART.dim, hint: GLOSSARY.workerUpkeep.body },
+  { key: 'decode', label: 'decode', color: 'accent', hint: GLOSSARY.workerDecode.body },
+  { key: 'prefill', label: 'prefill', color: 'violet', hint: GLOSSARY.workerPrefill.body },
+  { key: 'admission', label: 'admission', color: 'blue', hint: GLOSSARY.workerAdmission.body },
+  { key: 'publish', label: 'publish', color: 'warning', hint: GLOSSARY.workerPublish.body },
+  { key: 'upkeep', label: 'upkeep', color: 'dim', hint: GLOSSARY.workerUpkeep.body },
 ] as const
 
 export function SchedulerPanel({
@@ -95,7 +94,7 @@ export function SchedulerPanel({
         </div>
         <Meter
           fraction={pending === 0 ? 0 : waiting / pending}
-          color={waiting >= pending ? 'var(--danger)' : 'var(--warning)'}
+          color={waiting >= pending ? 'danger' : 'warning'}
         />
       </div>
 
@@ -108,20 +107,20 @@ export function SchedulerPanel({
             {
               name: 'waiting',
               samples: samples(records, (record) => record.scheduler.waiting),
-              color: CHART.warning,
+              color: 'warning',
             },
             {
               name: 'running',
               samples: samples(records, (record) => record.scheduler.running),
-              color: CHART.blue,
+              color: 'blue',
             },
           ]}
           ceiling={lanes}
           legend={
             <Legend
               items={[
-                { label: 'running', color: CHART.blue, hint: GLOSSARY.lanes.body },
-                { label: 'waiting', color: CHART.warning, hint: GLOSSARY.queued.body },
+                { label: 'running', color: 'blue', hint: GLOSSARY.lanes.body },
+                { label: 'waiting', color: 'warning', hint: GLOSSARY.queued.body },
               ]}
             />
           }

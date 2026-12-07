@@ -7,7 +7,7 @@
 // System One summaries have no reference script; they use the same percentile rule and are
 // pinned against hand-computed values instead.
 
-import { CHART } from './palette'
+import type { PaletteKey } from './palette'
 import type {
   AdapterInventory,
   AdapterKind,
@@ -935,23 +935,18 @@ export const KIND_LABEL: Record<AdapterKind, string> = {
   embedding: 'embeddings',
 }
 
-export const KIND_COLOR: Record<AdapterKind, string> = {
-  generative: CHART.accent,
-  decision: CHART.systemOne,
-  embedding: CHART.embedding,
+export const KIND_COLOR: Record<AdapterKind, PaletteKey> = {
+  generative: 'accent',
+  decision: 'systemOne',
+  embedding: 'embedding',
 }
 
 export const SOURCE_ORDER: readonly ContinuationSource[] = ['l1', 'l2', 'l3', 'none']
 
-/**
- * Tier colors, shared by the source breakdown and the cache occupancy panel.
- *
- * Literal values rather than `var()` because the same palette feeds ECharts, which renders to
- * canvas and cannot resolve custom properties.
- */
-export const SOURCE_COLOR: Record<string, string> = {
-  l1: CHART.accent,
-  l2: CHART.blue,
-  l3: CHART.violet,
-  none: CHART.dim,
+/** Tier colors, shared by the source breakdown and the cache occupancy panel. */
+export const SOURCE_COLOR: Record<string, PaletteKey> = {
+  l1: 'accent',
+  l2: 'blue',
+  l3: 'violet',
+  none: 'dim',
 }

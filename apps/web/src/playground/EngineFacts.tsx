@@ -7,6 +7,7 @@ import { Pill } from '../components/ui'
 import { decisionLatency, decisionPhases, SOURCE_COLOR } from '../lib/derive'
 import { count, rate, seconds, stateCutNote } from '../lib/format'
 import type { GlossaryKey } from '../lib/glossary'
+import { cssVar } from '../lib/palette'
 import type { DecisionContext } from '../lib/records'
 import type { DecisionTarget, Facts, RunFacts } from './engine'
 
@@ -34,7 +35,7 @@ function Phases({ record }: { record: Extract<Facts, { kind: 'done' }>['record']
       <div className="pg-facts__legend">
         {DECISION_PHASES.map((phase) => (
           <span key={phase.key} title={phase.hint}>
-            <i style={{ background: phase.color }} />
+            <i style={{ background: cssVar(phase.color) }} />
             {phase.label} {seconds(phases[phase.key])}
           </span>
         ))}
@@ -76,7 +77,9 @@ export function EngineFacts({
             {request.state_truncated ? stateCutNote(target.max_state_tokens) : ''}:{' '}
             {reused > 0 ? (
               <>
-                <b style={{ color: SOURCE_COLOR[result.state_source] }}>{count(reused)} reused</b>{' '}
+                <b style={{ color: cssVar(SOURCE_COLOR[result.state_source] ?? 'dim') }}>
+                  {count(reused)} reused
+                </b>{' '}
                 from {result.state_source}
                 {result.computed_state_tokens > 0
                   ? `, ${count(result.computed_state_tokens)} computed`
@@ -206,7 +209,9 @@ export function runStatus(
       return {
         tone: 'neutral',
         badge: 'waiting',
-        body: <p>The response arrived; waiting for the {noun}&rsquo;s record on the event stream…</p>,
+        body: (
+          <p>The response arrived; waiting for the {noun}&rsquo;s record on the event stream…</p>
+        ),
       }
     case 'rejected':
       return {
@@ -225,8 +230,8 @@ export function runStatus(
         badge: 'no record',
         body: (
           <p>
-            The {noun} was answered, but its record was not received: the event stream drops
-            records under backpressure and while it reconnects.
+            The {noun} was answered, but its record was not received: the event stream drops records
+            under backpressure and while it reconnects.
           </p>
         ),
       }

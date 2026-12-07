@@ -5,31 +5,30 @@ import type { DecisionDoneRecord } from '../lib/records'
 import { decisionPhases } from '../lib/derive'
 import { seconds } from '../lib/format'
 import { StackedBar } from './charts'
-import { CHART } from './echart'
 
 export const DECISION_PHASES = [
   {
     key: 'wait',
     label: 'wait',
-    color: CHART.warning,
+    color: 'warning',
     hint: 'Waiting in the bounded FIFO for a lane. Chat, System One and embeddings share the lanes, so this is where they contend.',
   },
   {
     key: 'restore',
     label: 'restore',
-    color: CHART.blue,
+    color: 'blue',
     hint: 'Importing a cached state from host memory (L2) or disk (L3).',
   },
   {
     key: 'state',
     label: 'state',
-    color: CHART.violet,
+    color: 'violet',
     hint: 'Prefilling state tokens, including the encoding of state images.',
   },
   {
     key: 'branch',
     label: 'branches',
-    color: CHART.systemOne,
+    color: 'systemOne',
     hint: 'The branch passes, one per packed group of questions, with their readout and the pointer head, including the encoding of question images.',
   },
 ] as const
@@ -38,7 +37,7 @@ export const DECISION_PHASES = [
 export const DECISION_VISION = {
   key: 'vision',
   label: 'vision',
-  color: CHART.accent,
+  color: 'accent',
   hint: 'Image encoding: state images within state, question images within branches. Part of those phases, not added to them.',
 } as const
 

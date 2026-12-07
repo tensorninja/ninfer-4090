@@ -14,6 +14,7 @@ import {
   type PoolEntry,
 } from '../lib/derive'
 import { clock, count, percent, rate, seconds, stateCutNote } from '../lib/format'
+import { cssVar } from '../lib/palette'
 import type {
   DecisionDoneRecord,
   DecisionErrorRecord,
@@ -204,11 +205,7 @@ export function SystemOnePanel({
                 <>
                   {' '}
                   ·{' '}
-                  <Tooltip
-                    title="Vision"
-                    body={DECISION_VISION.hint}
-                    className="tip--term"
-                  >
+                  <Tooltip title="Vision" body={DECISION_VISION.hint} className="tip--term">
                     {percent(summary.phaseShare.vision, 1)} image encoding
                   </Tooltip>{' '}
                   within state and branches
@@ -278,7 +275,7 @@ export function SystemOnePanel({
                         ? '—'
                         : percent(record.result.reused_state_tokens / request.state_tokens)}
                     </td>
-                    <td style={{ color: SOURCE_COLOR[source] }}>{source}</td>
+                    <td style={{ color: cssVar(SOURCE_COLOR[source] ?? 'dim') }}>{source}</td>
                     <td className="numeric">{count(request.branch_tokens)}</td>
                     <td className="numeric emphasis">{seconds(decisionLatency(record))}</td>
                     <td>

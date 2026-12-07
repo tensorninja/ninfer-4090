@@ -1,27 +1,27 @@
 import { StackedBar } from '../components/charts'
-import { CHART } from '../components/echart'
 import { Term, Tooltip } from '../components/tooltip'
 import { Empty, Panel, Pill } from '../components/ui'
 import { SOURCE_COLOR } from '../lib/derive'
 import { bytes, clock, count, percent, seconds } from '../lib/format'
 import { GLOSSARY } from '../lib/glossary'
+import { cssVar } from '../lib/palette'
 import type { RequestDoneRecord, RequestStartRecord } from '../lib/records'
 
 const PHASES = [
   {
     key: 'queue',
-    color: CHART.warning,
+    color: 'warning',
     hint: 'Waiting in the FIFO before a lane was available.',
   },
   {
     key: 'restore',
-    color: CHART.blue,
+    color: 'blue',
     hint: 'Importing cached continuation state into the lane.',
   },
-  { key: 'prefill', color: CHART.violet, hint: 'Evaluating prompt tokens no prefix covered.' },
+  { key: 'prefill', color: 'violet', hint: 'Evaluating prompt tokens no prefix covered.' },
   {
     key: 'decode',
-    color: CHART.accent,
+    color: 'accent',
     hint: 'Generating tokens once the first one had been emitted.',
   },
 ] as const
@@ -153,7 +153,7 @@ export function RequestsPanel({
                   <td>{record.request.protocol.replace('openai_', '')}</td>
                   <td className="numeric emphasis">{count(record.result.prompt_tokens)}</td>
                   <td className="numeric emphasis">{count(record.result.completion_tokens)}</td>
-                  <td style={{ color: SOURCE_COLOR[source] }}>
+                  <td style={{ color: cssVar(SOURCE_COLOR[source] ?? 'dim') }}>
                     <Tooltip title={source} body={SOURCE_HINT[source] ?? ''} className="tip--term">
                       {source}
                     </Tooltip>

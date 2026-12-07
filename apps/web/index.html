@@ -3,8 +3,22 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#080a0b" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#f3f5f6" />
+    <meta name="color-scheme" content="light dark" />
+    <!-- Resolves the theme before first paint; src/lib/theme.ts keeps it in step afterwards. -->
+    <script>
+      ;(() => {
+        let preference = null
+        try {
+          preference = localStorage.getItem('ninfer.theme')
+        } catch {}
+        const dark =
+          preference === 'dark' ||
+          (preference !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+        document.querySelector('meta[name="theme-color"]').content = dark ? '#080a0b' : '#f3f5f6'
+      })()
+    </script>
     <meta
       name="description"
       content="NInfer inference engine dashboard and System One playground"

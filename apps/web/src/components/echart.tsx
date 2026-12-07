@@ -16,7 +16,7 @@ import * as echarts from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { EChartsOption } from 'echarts/types/dist/shared'
 import { useEffect, useRef } from 'react'
-import { CHART } from '../lib/palette'
+import type { Palette } from '../lib/palette'
 
 echarts.use([
   BarChart,
@@ -33,40 +33,42 @@ echarts.use([
 ])
 
 export type { EChartsOption }
-export { CHART }
 
 const FONT =
   "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace"
 
-/** Axis, grid, and tooltip defaults shared by every chart so they read as one instrument. */
-export function baseOption(): EChartsOption {
+/**
+ * Axis, grid, and tooltip defaults shared by every chart so they read as one instrument. Built
+ * from the active theme's palette, so a theme change yields a new option and a repaint.
+ */
+export function baseOption(palette: Palette): EChartsOption {
   return {
     animation: false,
-    textStyle: { fontFamily: FONT, fontSize: 10, color: CHART.muted },
+    textStyle: { fontFamily: FONT, fontSize: 10, color: palette.muted },
     grid: { left: 44, right: 10, top: 12, bottom: 20, containLabel: false },
     tooltip: {
       trigger: 'axis',
-      backgroundColor: 'rgba(8, 10, 11, 0.96)',
-      borderColor: CHART.line,
+      backgroundColor: palette.overlay,
+      borderColor: palette.line,
       borderWidth: 1,
       padding: [7, 9],
-      textStyle: { color: CHART.text, fontFamily: FONT, fontSize: 10 },
-      axisPointer: { type: 'line', lineStyle: { color: CHART.dim, width: 1, type: 'dashed' } },
-      extraCssText: 'border-radius:3px;box-shadow:0 6px 20px rgba(0,0,0,.55);max-width:320px;',
+      textStyle: { color: palette.text, fontFamily: FONT, fontSize: 10 },
+      axisPointer: { type: 'line', lineStyle: { color: palette.dim, width: 1, type: 'dashed' } },
+      extraCssText: `border-radius:3px;box-shadow:0 6px 20px ${palette.shadow};max-width:320px;`,
     },
     xAxis: {
       type: 'time',
-      axisLine: { lineStyle: { color: CHART.line } },
+      axisLine: { lineStyle: { color: palette.line } },
       axisTick: { show: false },
-      axisLabel: { color: CHART.dim, fontSize: 9, hideOverlap: true },
+      axisLabel: { color: palette.dim, fontSize: 9, hideOverlap: true },
       splitLine: { show: false },
     },
     yAxis: {
       type: 'value',
       axisLine: { show: false },
       axisTick: { show: false },
-      axisLabel: { color: CHART.dim, fontSize: 9 },
-      splitLine: { lineStyle: { color: CHART.lineSoft, type: 'solid' } },
+      axisLabel: { color: palette.dim, fontSize: 9 },
+      splitLine: { lineStyle: { color: palette.lineSoft, type: 'solid' } },
     },
   }
 }

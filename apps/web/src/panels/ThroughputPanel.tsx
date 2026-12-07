@@ -1,10 +1,12 @@
-import { BandChart, Legend } from '../components/charts'
-import { CHART } from '../components/echart'
+import { BandChart, Legend, type Band } from '../components/charts'
 import { Info, Term } from '../components/tooltip'
 import { Empty, Panel } from '../components/ui'
 import { rate, seconds } from '../lib/format'
+import { cssVar, type PaletteKey } from '../lib/palette'
 import type { ThroughputRecord } from '../lib/records'
 import { bands, span, weightedRate } from '../lib/series'
+
+type ChartSeries = { name: string; bands: Band[]; color: PaletteKey }
 
 /** System One's share of an interval's prefill rate; zero in a log that predates the split. */
 function decisionPrefillRate(record: ThroughputRecord): number {
@@ -41,11 +43,11 @@ export function ThroughputPanel({
       embeddingPrefillRate(record),
   )
   const prefill = bands(records, (record) => record.throughput_tokens_per_second.prefill)
-  const splitSeries = [
-    { name: 'chat prefill', bands: chatPrefill, color: CHART.violet },
-    { name: 'System One prefill', bands: decisionPrefill, color: CHART.systemOne },
+  const splitSeries: ChartSeries[] = [
+    { name: 'chat prefill', bands: chatPrefill, color: 'violet' },
+    { name: 'System One prefill', bands: decisionPrefill, color: 'systemOne' },
     ...(embeddingSplit
-      ? [{ name: 'embedding prefill', bands: embeddingPrefill, color: CHART.embedding }]
+      ? [{ name: 'embedding prefill', bands: embeddingPrefill, color: 'embedding' as const }]
       : []),
   ]
   const decode = bands(records, (record) => record.throughput_tokens_per_second.decode)
@@ -68,10 +70,10 @@ export function ThroughputPanel({
   // larger batch is more total tokens.
   const batch = bands(records, (record) => record.decode_batch.average_size ?? 0)
 
-  const report = [
-    ...(split ? splitSeries : [{ name: 'prefill', bands: prefill, color: CHART.violet }]),
-    { name: 'decode (all lanes)', bands: decode, color: CHART.accent },
-    { name: 'decode batch', bands: batch, color: CHART.blue },
+  const report: ChartSeries[] = [
+    ...(split ? splitSeries : [{ name: 'prefill', bands: prefill, color: 'violet' as const }]),
+    { name: 'decode (all lanes)', bands: decode, color: 'accent' },
+    { name: 'decode batch', bands: batch, color: 'blue' },
   ]
   const meanPrefill = weightedRate(records, (r) => r.throughput_tokens_per_second.prefill)
   const meanDecisionPrefill = weightedRate(records, decisionPrefillRate)
@@ -101,7 +103,7 @@ export function ThroughputPanel({
       ) : (
         <>
           <div className="throughput__row">
-            <span className="eyebrow" style={{ color: CHART.violet }}>
+            <span className="eyebrow" style={{ color: cssVar('violet') }}>
               <Term k="prefillRate">prefill</Term>
             </span>
             <span className="chart__caption">
@@ -130,23 +132,23 @@ export function ThroughputPanel({
             series={
               split
                 ? splitSeries.map((series) => ({ ...series, opacity: 0.85 }))
-                : [{ name: 'prefill', bands: prefill, color: CHART.violet, opacity: 0.85 }]
+                : [{ name: 'prefill', bands: prefill, color: 'violet', opacity: 0.85 }]
             }
             legend={
               split ? (
                 <Legend
                   items={[
-                    { label: 'chat', color: CHART.violet },
+                    { label: 'chat', color: 'violet' },
                     {
                       label: 'System One',
-                      color: CHART.systemOne,
+                      color: 'systemOne',
                       hint: 'Decision state and branch prefill, stacked on chat prefill.',
                     },
                     ...(embeddingSplit
                       ? [
                           {
                             label: 'embeddings',
-                            color: CHART.embedding,
+                            color: 'embedding' as const,
                             hint: 'Embedding state and item prefill, stacked on System One.',
                           },
                         ]
@@ -158,7 +160,7 @@ export function ThroughputPanel({
           />
 
           <div className="throughput__row">
-            <span className="eyebrow" style={{ color: CHART.accent }}>
+            <span className="eyebrow" style={{ color: cssVar('accent') }}>
               <Term k="decodeRate">decode · all lanes</Term>
             </span>
             <span className="chart__caption">
@@ -178,13 +180,11 @@ export function ThroughputPanel({
             height={86}
             domain={domain}
             report={report}
-            series={[
-              { name: 'decode (all lanes)', bands: decode, color: CHART.accent, opacity: 0.9 },
-            ]}
+            series={[{ name: 'decode (all lanes)', bands: decode, color: 'accent', opacity: 0.9 }]}
           />
 
           <div className="throughput__row">
-            <span className="eyebrow" style={{ color: CHART.blue }}>
+            <span className="eyebrow" style={{ color: cssVar('blue') }}>
               <Term k="decodeBatch">decode batch</Term>
             </span>
             <span className="chart__caption">
@@ -200,7 +200,7 @@ export function ThroughputPanel({
             domain={domain}
             report={report}
             ceiling={lanes}
-            series={[{ name: 'decode batch', bands: batch, color: CHART.blue, opacity: 0.8 }]}
+            series={[{ name: 'decode batch', bands: batch, color: 'blue', opacity: 0.8 }]}
             caption={
               <>
                 shared time axis, independent scales <Info k="intervalBands" />

@@ -11,7 +11,9 @@ import type {
 } from 'echarts/types/dist/shared'
 import { useMemo, type ReactNode } from 'react'
 import { clock } from '../lib/format'
-import { baseOption, CHART, EChart, type EChartsOption } from './echart'
+import { cssVar, type PaletteKey } from '../lib/palette'
+import { usePalette } from '../lib/theme'
+import { baseOption, EChart, type EChartsOption } from './echart'
 import { Tooltip } from './tooltip'
 import { cx } from './ui'
 
@@ -50,11 +52,11 @@ function Frame({
   )
 }
 
-function rows(entries: Array<{ color: string; label: string; value: string }>): string {
+function rows(entries: Array<{ color: PaletteKey; label: string; value: string }>): string {
   return entries
     .map(
       (entry) =>
-        `<div class="tipline"><i style="background:${entry.color}"></i>` +
+        `<div class="tipline"><i style="background:${cssVar(entry.color)}"></i>` +
         `<span>${entry.label}</span><b>${entry.value}</b></div>`,
     )
     .join('')
@@ -85,12 +87,12 @@ export function BandChart({
   height,
 }: {
   label: string
-  series: Array<{ name: string; bands: Band[]; color: string; opacity?: number }>
+  series: Array<{ name: string; bands: Band[]; color: PaletteKey; opacity?: number }>
   /**
    * Series named in the tooltip, defaulting to the drawn ones. Lets two charts that plot related
    * quantities on independent scales still report both readings for the interval under the cursor.
    */
-  report?: Array<{ name: string; bands: Band[]; color: string }>
+  report?: Array<{ name: string; bands: Band[]; color: PaletteKey }>
   /** Pins the time axis, so sibling charts of the same records stay aligned. */
   domain?: [number, number]
   ceiling?: number
@@ -106,8 +108,9 @@ export function BandChart({
   legend?: ReactNode
   height?: number
 }) {
+  const palette = usePalette()
   const option = useMemo<EChartsOption>(() => {
-    const base = baseOption()
+    const base = baseOption(palette)
     const reported = report ?? series
     const windows = series[0]?.bands ?? []
     // Baseline each series sits on. Zero throughout unless stacking, which keeps one render path.
@@ -178,7 +181,7 @@ export function BandChart({
                 width: Math.max(0.8, right[0] - left[0]),
                 height: Math.max(0, right[1] - left[1]),
               },
-              style: { fill: entry.color, opacity: entry.opacity ?? 1 },
+              style: { fill: palette[entry.color], opacity: entry.opacity ?? 1 },
             }
           },
         })),
@@ -198,7 +201,7 @@ export function BandChart({
         },
       ],
     }
-  }, [series, report, domain, ceiling, unit, stack, integer, label])
+  }, [palette, series, report, domain, ceiling, unit, stack, integer, label])
 
   return (
     <Frame caption={caption} legend={legend}>
@@ -226,15 +229,16 @@ export function SampleChart({
   height,
 }: {
   label: string
-  series: Array<{ name: string; samples: Sample[]; color: string }>
+  series: Array<{ name: string; samples: Sample[]; color: PaletteKey }>
   ceiling?: number
   unit?: string
   caption?: ReactNode
   legend?: ReactNode
   height?: number
 }) {
+  const palette = usePalette()
   const option = useMemo<EChartsOption>(() => {
-    const base = baseOption()
+    const base = baseOption(palette)
     return {
       ...base,
       aria: { enabled: true, label: { description: label } },
@@ -244,8 +248,8 @@ export function SampleChart({
         formatter: (params: unknown) => {
           const list = (Array.isArray(params) ? params : [params]) as Array<{
             value: [number, number]
+            seriesIndex: number
             seriesName: string
-            color: string
           }>
           if (list.length === 0) return ''
           const head = `<div class="tiphead">${clock(list[0]!.value[0])}<em>snapshot</em></div>`
@@ -253,7 +257,7 @@ export function SampleChart({
             head +
             rows(
               list.map((entry) => ({
-                color: entry.color,
+                color: series[entry.seriesIndex]?.color ?? 'dim',
                 label: entry.seriesName,
                 value: `${entry.value[1]}${unit ? ` ${unit}` : ''}`,
               })),
@@ -267,12 +271,12 @@ export function SampleChart({
         data: entry.samples.map((sample) => [sample.at, sample.value]),
         showSymbol: true,
         symbolSize: 4,
-        itemStyle: { color: entry.color },
-        lineStyle: { color: entry.color, width: 1, opacity: 0.45 },
+        itemStyle: { color: palette[entry.color] },
+        lineStyle: { color: palette[entry.color], width: 1, opacity: 0.45 },
         emphasis: { scale: 1.6 },
       })),
     }
-  }, [series, ceiling, unit, label])
+  }, [palette, series, ceiling, unit, label])
 
   return (
     <Frame caption={caption} legend={legend}>
@@ -297,7 +301,7 @@ export function LineChart({
   label: string
   name: string
   samples: Sample[]
-  color: string
+  color: PaletteKey
   ceiling?: number
   unit?: string
   caption?: ReactNode
@@ -306,8 +310,9 @@ export function LineChart({
   marks?: string[]
   height?: number
 }) {
+  const palette = usePalette()
   const option = useMemo<EChartsOption>(() => {
-    const base = baseOption()
+    const base = baseOption(palette)
     return {
       ...base,
       aria: { enabled: true, label: { description: label } },
@@ -342,14 +347,14 @@ export function LineChart({
           data: samples.map((sample) => [sample.at, sample.value]),
           showSymbol: false,
           smooth: false,
-          lineStyle: { color, width: 1.4 },
-          areaStyle: { color, opacity: 0.13 },
+          lineStyle: { color: palette[color], width: 1.4 },
+          areaStyle: { color: palette[color], opacity: 0.13 },
           // Throttled samples are marked in place rather than in a separate series so the
           // annotation cannot drift from the reading it explains.
           markLine: {
             silent: true,
             symbol: 'none',
-            lineStyle: { color: CHART.danger, width: 1, opacity: 0.45, type: 'solid' },
+            lineStyle: { color: palette.danger, width: 1, opacity: 0.45, type: 'solid' },
             label: { show: false },
             data: (marks ?? [])
               .map((mark, index) => (mark ? { xAxis: samples[index]?.at } : null))
@@ -358,7 +363,7 @@ export function LineChart({
         },
       ],
     }
-  }, [samples, color, ceiling, unit, name, label, marks])
+  }, [palette, samples, color, ceiling, unit, name, label, marks])
 
   return (
     <Frame caption={caption} legend={legend}>
@@ -370,7 +375,7 @@ export function LineChart({
 export interface Segment {
   label: string
   value: number
-  color: string
+  color: PaletteKey
   /** Optional explanation shown alongside the share when the segment is hovered. */
   hint?: string
   /** Overrides the formatted share, for segments measured in something other than a count. */
@@ -404,7 +409,7 @@ export function StackedBar({ segments, height = 8 }: { segments: Segment[]; heig
             // percentage against a parent that has no width of its own, collapsing the segment.
             style={{ width: `${(segment.value / total) * 100}%` }}
           >
-            <span style={{ background: segment.color }} />
+            <span style={{ background: cssVar(segment.color) }} />
           </Tooltip>
         ),
       )}
@@ -415,19 +420,19 @@ export function StackedBar({ segments, height = 8 }: { segments: Segment[]; heig
 export function Legend({
   items,
 }: {
-  items: Array<{ label: string; color: string; hint?: string }>
+  items: Array<{ label: string; color: PaletteKey; hint?: string }>
 }) {
   return (
     <span className="legend">
       {items.map((item) =>
         item.hint ? (
           <Tooltip key={item.label} title={item.label} body={item.hint} className="legend__item">
-            <i style={{ background: item.color }} />
+            <i style={{ background: cssVar(item.color) }} />
             {item.label}
           </Tooltip>
         ) : (
           <span key={item.label} className={cx('legend__item')}>
-            <i style={{ background: item.color }} />
+            <i style={{ background: cssVar(item.color) }} />
             {item.label}
           </span>
         ),

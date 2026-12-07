@@ -1,5 +1,4 @@
 import { BandChart, Legend } from '../components/charts'
-import { CHART } from '../components/echart'
 import { Info, Term } from '../components/tooltip'
 import { Empty, Panel, Stat } from '../components/ui'
 import { summarizeChurn } from '../lib/derive'
@@ -93,17 +92,17 @@ export function ChurnPanel({
           {
             name: 'l1 resident',
             bands: bands(records, (r) => r.continuation_cache.tiers.delta_l1_restore_successes),
-            color: CHART.accent,
+            color: 'accent',
           },
           {
             name: 'l2 host',
             bands: bands(records, (r) => r.continuation_cache.tiers.delta_l2_restore_successes),
-            color: CHART.blue,
+            color: 'blue',
           },
           {
             name: 'l3 disk',
             bands: bands(records, (r) => r.continuation_cache.tiers.delta_l3_restore_successes),
-            color: CHART.violet,
+            color: 'violet',
           },
         ]}
         unit="restores"
@@ -112,9 +111,9 @@ export function ChurnPanel({
         legend={
           <Legend
             items={[
-              { label: 'l1 resident', color: CHART.accent, hint: GLOSSARY.tierL1.body },
-              { label: 'l2 host', color: CHART.blue, hint: GLOSSARY.tierL2.body },
-              { label: 'l3 disk', color: CHART.violet, hint: GLOSSARY.tierL3.body },
+              { label: 'l1 resident', color: 'accent', hint: GLOSSARY.tierL1.body },
+              { label: 'l2 host', color: 'blue', hint: GLOSSARY.tierL2.body },
+              { label: 'l3 disk', color: 'violet', hint: GLOSSARY.tierL3.body },
             ]}
           />
         }
@@ -132,7 +131,7 @@ export function ChurnPanel({
           {
             name: 'demoted',
             bands: bands(records, (r) => r.continuation_cache.occupancy.delta_l1_demotions),
-            color: CHART.blue,
+            color: 'blue',
           },
           {
             name: 'lost',
@@ -142,7 +141,7 @@ export function ChurnPanel({
                 r.continuation_cache.occupancy.delta_l1_evictions -
                 r.continuation_cache.occupancy.delta_l1_demotions,
             ),
-            color: CHART.danger,
+            color: 'danger',
           },
         ]}
         unit="lanes"
@@ -151,8 +150,8 @@ export function ChurnPanel({
         legend={
           <Legend
             items={[
-              { label: 'demoted', color: CHART.blue, hint: GLOSSARY.evictions.body },
-              { label: 'lost', color: CHART.danger, hint: GLOSSARY.lostSessions.body },
+              { label: 'demoted', color: 'blue', hint: GLOSSARY.evictions.body },
+              { label: 'lost', color: 'danger', hint: GLOSSARY.lostSessions.body },
             ]}
           />
         }

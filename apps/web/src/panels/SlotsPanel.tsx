@@ -2,6 +2,7 @@ import { Term, Tooltip } from '../components/tooltip'
 import { Empty, Meter, Panel, StatusDot } from '../components/ui'
 import { KIND_COLOR, KIND_LABEL } from '../lib/derive'
 import { count, percent } from '../lib/format'
+import { cssVar } from '../lib/palette'
 import type { AdapterKind } from '../lib/records'
 import type { SlotTelemetry } from '../lib/telemetry'
 
@@ -34,7 +35,7 @@ function Work({ slot }: { slot: SlotTelemetry }) {
           : `Holds a chat session produced on ${adapter === 'base' ? 'the base weights' : adapter}. Only a chat request on the same adapter can reuse it.`
   return (
     <Tooltip title={KIND_LABEL[kind]} body={body} className="tip--term slots__work">
-      <span style={{ color: KIND_COLOR[kind] }}>
+      <span style={{ color: cssVar(KIND_COLOR[kind]) }}>
         {KIND_LABEL[kind]} · {adapter}
       </span>
     </Tooltip>
@@ -135,7 +136,7 @@ export function SlotsPanel({
                     : percent(slot.cached_tokens / slot.prompt_tokens)}
                 </td>
                 <td className="numeric" style={{ width: 72 }}>
-                  <Meter fraction={fill} color={fill > 0.9 ? 'var(--warning)' : 'var(--blue)'} />
+                  <Meter fraction={fill} color={fill > 0.9 ? 'warning' : 'blue'} />
                 </td>
                 <td className="slots__digest">{slot.session_digest || '—'}</td>
                 <td className="numeric">{slot.checkpoints || '—'}</td>
@@ -148,8 +149,8 @@ export function SlotsPanel({
         Chat, System One and embeddings share these lanes. A{' '}
         <Term k="retainedLane">retained lane</Term> holds a resident chat session or decision state
         in VRAM (L1) that a matching request of the same kind and adapter can reuse without any
-        import; an embedding retains nothing. <Term k="slotReused">reused</Term> is the share of
-        the prompt served from resident prefix.
+        import; an embedding retains nothing. <Term k="slotReused">reused</Term> is the share of the
+        prompt served from resident prefix.
       </p>
     </Panel>
   )

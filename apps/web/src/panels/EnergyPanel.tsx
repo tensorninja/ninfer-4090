@@ -1,5 +1,4 @@
 import { BandChart, Legend } from '../components/charts'
-import { CHART } from '../components/echart'
 import { Info, Term } from '../components/tooltip'
 import { Empty, Panel, Pill, Stat } from '../components/ui'
 import { summarizeEnergy } from '../lib/derive'
@@ -130,17 +129,17 @@ export function EnergyPanel({
           {
             name: 'prefill',
             bands: bands(records, (r) => r.energy?.prefill_joules ?? 0),
-            color: CHART.blue,
+            color: 'blue',
           },
           {
             name: 'decode',
             bands: bands(records, (r) => r.energy?.decode_joules ?? 0),
-            color: CHART.accent,
+            color: 'accent',
           },
           {
             name: 'idle',
             bands: bands(records, (r) => r.energy?.idle_joules ?? 0),
-            color: CHART.violet,
+            color: 'violet',
           },
         ]}
         unit="J"
@@ -148,9 +147,9 @@ export function EnergyPanel({
         legend={
           <Legend
             items={[
-              { label: 'prefill', color: CHART.blue, hint: GLOSSARY.energyPrefill.body },
-              { label: 'decode', color: CHART.accent, hint: GLOSSARY.energyDecode.body },
-              { label: 'idle', color: CHART.violet, hint: GLOSSARY.energyIdle.body },
+              { label: 'prefill', color: 'blue', hint: GLOSSARY.energyPrefill.body },
+              { label: 'decode', color: 'accent', hint: GLOSSARY.energyDecode.body },
+              { label: 'idle', color: 'violet', hint: GLOSSARY.energyIdle.body },
             ]}
           />
         }

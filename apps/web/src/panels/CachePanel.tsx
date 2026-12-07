@@ -1,13 +1,13 @@
 import { Legend, StackedBar } from '../components/charts'
-import { CHART } from '../components/echart'
 import { Term, Tooltip } from '../components/tooltip'
 import { Empty, Meter, Panel, Pill, Stat } from '../components/ui'
 import { SOURCE_COLOR, SOURCE_ORDER, type RequestSummary } from '../lib/derive'
+import type { PaletteKey } from '../lib/palette'
 import { bytes, count, percent } from '../lib/format'
 import { GLOSSARY, type GlossaryKey } from '../lib/glossary'
 import type { CacheTelemetry } from '../lib/telemetry'
 
-const TIER_COLOR = { l1: CHART.accent, l2: CHART.blue, l3: CHART.violet } as const
+const TIER_COLOR = { l1: 'accent', l2: 'blue', l3: 'violet' } as const
 
 // Explanations for each miss reason the engine can report, so the table is readable without
 // cross-referencing the continuation-cache document.
@@ -36,7 +36,7 @@ function Tier({
   entries: number
   used: number
   capacity: number
-  color: string
+  color: PaletteKey
 }) {
   const fraction = capacity === 0 ? 0 : used / capacity
   const tone = fraction > 0.95 ? 'danger' : fraction > 0.85 ? 'warning' : 'neutral'
@@ -53,7 +53,7 @@ function Tier({
       </div>
       <Meter
         fraction={fraction}
-        color={tone === 'danger' ? 'var(--danger)' : tone === 'warning' ? 'var(--warning)' : color}
+        color={tone === 'danger' ? 'danger' : tone === 'warning' ? 'warning' : color}
       />
       <div className="cache__tier-foot">{count(entries)} entries</div>
     </div>

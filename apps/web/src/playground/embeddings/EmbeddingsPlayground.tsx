@@ -3,7 +3,13 @@ import type { EmbeddingDoneRecord, EmbeddingErrorRecord } from '../../lib/record
 import { copyText } from '../clipboard'
 import { CodeEditor } from '../CodeEditor'
 import { embeddingDraftStorage } from '../drafts'
-import { finalOf, joinFacts, RECORD_GRACE_MS, type EmbeddingEngineView, type RunRef } from '../engine'
+import {
+  finalOf,
+  joinFacts,
+  RECORD_GRACE_MS,
+  type EmbeddingEngineView,
+  type RunRef,
+} from '../engine'
 import type { ErrorView } from '../errors'
 import {
   EMBEDDINGS,
@@ -106,9 +112,7 @@ export const EmbeddingsPlayground = memo(function EmbeddingsPlayground({
             ? ({ text: saved.text, mode: saved.mode, preset: saved.preset } as Draft)
             : example(models[0]?.id ?? '')
       const initial =
-        model !== null && models.some((m) => m.id === model)
-          ? withModel(restored, model)
-          : restored
+        model !== null && models.some((m) => m.id === model) ? withModel(restored, model) : restored
       setLoaded({ models, initial, save: draft.status === 'fulfilled' })
     })
     return () => controller.abort()
@@ -119,9 +123,7 @@ export const EmbeddingsPlayground = memo(function EmbeddingsPlayground({
         <p>Loading embedding models and draft…</p>
       </main>
     )
-  return (
-    <EmbeddingWorkspace {...loaded} notices={notices} engine={engine} onGoLive={resumeLive} />
-  )
+  return <EmbeddingWorkspace {...loaded} notices={notices} engine={engine} onGoLive={resumeLive} />
 })
 
 export function EmbeddingWorkspace({
@@ -219,7 +221,8 @@ export function EmbeddingWorkspace({
   useEffect(() => {
     if (!run || run.pinned || !run.id) return
     const record = finalOf(engine, run.id)
-    if (record) setRun((current) => (current?.id === run.id ? { ...current, pinned: record } : current))
+    if (record)
+      setRun((current) => (current?.id === run.id ? { ...current, pinned: record } : current))
   }, [engine, run])
   // Once the grace for the record has passed, say whether it came.
   const waiting = facts?.kind === 'waiting'
@@ -390,7 +393,7 @@ export function EmbeddingWorkspace({
         <section aria-label="Response" className="pg-pane pg-res">
           <header className="pg-sec__head">
             <h2>Response</h2>
-            <div className="pg-sec__tools pg-seg">
+            <div className="pg-sec__tools seg">
               {(['results', 'code'] as const).map((v) => (
                 <button key={v} aria-pressed={view === v} onClick={() => setView(v)}>
                   {v}

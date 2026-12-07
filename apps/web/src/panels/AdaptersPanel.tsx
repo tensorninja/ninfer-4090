@@ -11,6 +11,7 @@ import {
   type PoolEntry,
 } from '../lib/derive'
 import { bytes, count, percent, seconds } from '../lib/format'
+import { cssVar } from '../lib/palette'
 import type {
   AdapterInventory,
   DecisionDoneRecord,
@@ -42,7 +43,7 @@ function SlotStrip({ bank, pool }: { bank: AdapterTelemetry; pool: PoolEntry[] }
     <div className="bank">
       {bank.resident.map((slot, index) => {
         const entry = pool.find((candidate) => candidate.name === slot.adapter)
-        const color = entry ? KIND_COLOR[entry.kind] : 'var(--line)'
+        const color = entry ? KIND_COLOR[entry.kind] : 'line'
         return (
           <Tooltip
             key={index}
@@ -58,7 +59,7 @@ function SlotStrip({ bank, pool }: { bank: AdapterTelemetry; pool: PoolEntry[] }
             }
             className="bank__slot"
           >
-            <span className="bank__swatch" style={{ background: color }} />
+            <span className="bank__swatch" style={{ background: cssVar(color) }} />
             <span className={slot.adapter === '' ? 'bank__name bank__name--empty' : 'bank__name'}>
               {slot.adapter === '' ? 'empty' : slot.adapter}
             </span>
@@ -193,7 +194,7 @@ export function AdaptersPanel({
         </div>
       ) : null}
 
-      <div className="eyebrow" style={{ color: KIND_COLOR.generative }}>
+      <div className="eyebrow" style={{ color: cssVar(KIND_COLOR.generative) }}>
         <Term k="chatAdapter">chat</Term>
       </div>
       <table className="table">
@@ -264,7 +265,7 @@ export function AdaptersPanel({
 
       {decisionRows.length > 0 ? (
         <>
-          <div className="eyebrow" style={{ color: KIND_COLOR.decision }}>
+          <div className="eyebrow" style={{ color: cssVar(KIND_COLOR.decision) }}>
             <Term k="decisionAdapter">System One</Term>
           </div>
           <table className="table">
@@ -331,7 +332,7 @@ export function AdaptersPanel({
 
       {embeddingRows.length > 0 ? (
         <>
-          <div className="eyebrow" style={{ color: KIND_COLOR.embedding }}>
+          <div className="eyebrow" style={{ color: cssVar(KIND_COLOR.embedding) }}>
             <Term k="embeddingAdapter">embeddings</Term>
           </div>
           <table className="table">

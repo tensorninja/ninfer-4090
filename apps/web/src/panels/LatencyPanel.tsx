@@ -1,5 +1,4 @@
 import { Legend, StackedBar } from '../components/charts'
-import { CHART } from '../components/echart'
 import { Term } from '../components/tooltip'
 import { Empty, Panel, Stat } from '../components/ui'
 import type { RequestSummary } from '../lib/derive'
@@ -9,19 +8,19 @@ const PHASES = [
   {
     key: 'queue',
     label: 'queue',
-    color: CHART.warning,
+    color: 'warning',
     hint: 'Waiting in the bounded FIFO for a lane to free up. Responds to lane count and generation length, not to kernel speed.',
   },
   {
     key: 'restore',
     label: 'restore',
-    color: CHART.blue,
+    color: 'blue',
     hint: 'Importing cached continuation state into the lane, from L2 host memory or L3 disk.',
   },
   {
     key: 'prefill',
     label: 'prefill',
-    color: CHART.violet,
+    color: 'violet',
     hint: 'Evaluating the prompt tokens that no reused prefix covered.',
   },
 ] as const

@@ -1,5 +1,4 @@
-import { Legend, StackedBar } from '../components/charts'
-import { CHART } from '../components/echart'
+import { Legend, StackedBar, type Segment } from '../components/charts'
 import { Term, Tooltip } from '../components/tooltip'
 import { Empty, Meter, Panel, Stat } from '../components/ui'
 import { bytes, count, percent } from '../lib/format'
@@ -36,46 +35,46 @@ export function MemoryPanel({
     memory.available_after_startup_bytes
   const share = (value: number) =>
     `${bytes(value)} · ${percent(value / Math.max(1, total))} of board`
-  const segments = [
+  const segments: Segment[] = [
     {
       label: 'weights',
       value: memory.weights.capacity_bytes,
-      color: CHART.blue,
+      color: 'blue',
       hint: GLOSSARY.weightsArena.body,
       display: share(memory.weights.capacity_bytes),
     },
     {
       label: 'kv + state',
       value: memory.sequence.capacity_bytes,
-      color: CHART.accent,
+      color: 'accent',
       hint: GLOSSARY.kvArena.body,
       display: share(memory.sequence.capacity_bytes),
     },
     {
       label: 'workspace',
       value: memory.workspace.capacity_bytes,
-      color: CHART.violet,
+      color: 'violet',
       hint: GLOSSARY.workspaceArena.body,
       display: share(memory.workspace.capacity_bytes),
     },
     {
       label: 'graphs',
       value: memory.cuda_graph_observed_bytes,
-      color: CHART.warning,
+      color: 'warning',
       hint: GLOSSARY.cudaGraphs.body,
       display: share(memory.cuda_graph_observed_bytes),
     },
     {
       label: 'lora',
       value: lora,
-      color: CHART.danger,
+      color: 'danger',
       hint: GLOSSARY.adapterVram.body,
       display: share(lora),
     },
     {
       label: 'free',
       value: memory.available_after_startup_bytes,
-      color: CHART.line,
+      color: 'line',
       hint: 'Board memory left after every arena was reserved at startup.',
       display: share(memory.available_after_startup_bytes),
     },

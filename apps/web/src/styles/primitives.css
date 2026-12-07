@@ -97,15 +97,15 @@
 }
 
 .pill--ok {
-  border-color: #2f6a55;
+  border-color: var(--accent-line);
   color: var(--accent);
 }
 .pill--warn {
-  border-color: #6b5a2c;
+  border-color: var(--warning-line);
   color: var(--warning);
 }
 .pill--error {
-  border-color: #6c353a;
+  border-color: var(--danger-line);
   color: var(--danger);
 }
 
@@ -119,15 +119,15 @@
 
 .status-dot--ok {
   background: var(--accent);
-  box-shadow: 0 0 0 2px rgba(97, 219, 172, 0.12);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 .status-dot--warn {
   background: var(--warning);
-  box-shadow: 0 0 0 2px rgba(233, 189, 91, 0.12);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning) 12%, transparent);
 }
 .status-dot--error {
   background: var(--danger);
-  box-shadow: 0 0 0 2px rgba(243, 91, 100, 0.12);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 12%, transparent);
 }
 
 /* Horizontal fill bar used for every capacity/occupancy reading. */
@@ -259,8 +259,8 @@
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  background: rgba(8, 10, 11, 0.97);
-  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.6);
+  background: var(--overlay);
+  box-shadow: 0 8px 26px var(--shadow);
   color: var(--muted);
   font-size: 10px;
   line-height: 1.5;
@@ -305,4 +305,36 @@
   .tip__bubble--bottom {
     animation: none;
   }
+}
+
+/* Segmented control: one pressed button among a few mutually exclusive choices. */
+.seg {
+  display: inline-flex;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.seg button {
+  height: 20px;
+  padding: 0 7px;
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.seg button + button {
+  border-left: 1px solid var(--line);
+}
+
+.seg button:hover {
+  color: var(--text);
+}
+
+.seg button[aria-pressed='true'] {
+  background: var(--line-soft);
+  color: var(--text);
 }

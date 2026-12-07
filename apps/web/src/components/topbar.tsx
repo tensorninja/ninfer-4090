@@ -4,6 +4,7 @@ import { KIND_COLOR } from '../lib/derive'
 import { duration } from '../lib/format'
 import { GLOSSARY } from '../lib/glossary'
 import { followRoute, ROUTE_PATH, type Route } from '../lib/route'
+import { THEME_PREFERENCES, useTheme } from '../lib/theme'
 import type { EngineHandle } from '../lib/use-engine'
 import { Legend } from './charts'
 import { Pill, StatusDot, type Tone } from './ui'
@@ -16,6 +17,29 @@ const CONNECTION_TONE: Record<string, Tone> = {
 }
 
 const VIEWS: Route[] = ['dashboard', 'playground', 'embeddings']
+
+function ThemeToggle() {
+  const { preference, resolved, setPreference } = useTheme()
+  return (
+    <span
+      className="seg"
+      role="group"
+      aria-label="Theme"
+      title={preference === 'system' ? `Follows the system setting, now ${resolved}` : undefined}
+    >
+      {THEME_PREFERENCES.map((option) => (
+        <button
+          key={option}
+          type="button"
+          aria-pressed={preference === option}
+          onClick={() => setPreference(option)}
+        >
+          {option}
+        </button>
+      ))}
+    </span>
+  )
+}
 
 export function TopBar({
   engine,
@@ -128,6 +152,7 @@ export function TopBar({
             go live
           </button>
         ) : null}
+        <ThemeToggle />
       </div>
     </header>
   )

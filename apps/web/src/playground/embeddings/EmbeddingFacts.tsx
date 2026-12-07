@@ -4,6 +4,7 @@
 import { EMBEDDING_PHASES, EmbeddingWaterfall } from '../../components/embedding'
 import { embeddingLatency, embeddingPhases } from '../../lib/derive'
 import { count, rate, seconds } from '../../lib/format'
+import { cssVar } from '../../lib/palette'
 import type { EmbeddingContext, EmbeddingDoneRecord } from '../../lib/records'
 import type { EmbeddingFacts as Facts } from '../engine'
 import { FactsFrame, runStatus, type FactsTone } from '../EngineFacts'
@@ -32,7 +33,7 @@ function Phases({ record }: { record: EmbeddingDoneRecord }) {
       <div className="pg-facts__legend">
         {EMBEDDING_PHASES.map((phase) => (
           <span key={phase.key} title={phase.hint}>
-            <i style={{ background: phase.color }} />
+            <i style={{ background: cssVar(phase.color) }} />
             {phase.label} {seconds(phases[phase.key])}
           </span>
         ))}

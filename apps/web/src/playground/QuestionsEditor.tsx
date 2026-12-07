@@ -198,7 +198,7 @@ function QuestionCard({
             document.querySelector<HTMLElement>(`[data-loc="${insLoc}"]`)?.focus()
           }}
         />
-        <span className="pg-seg" role="group" aria-label="Answer type">
+        <span className="seg" role="group" aria-label="Answer type">
           {QUESTION_TYPES.map((type) => (
             <button
               key={type}

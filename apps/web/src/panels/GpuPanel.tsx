@@ -1,5 +1,4 @@
 import { Legend, LineChart } from '../components/charts'
-import { CHART } from '../components/echart'
 import { Term } from '../components/tooltip'
 import { Empty, Meter, Panel, Pill, Stat } from '../components/ui'
 import type { GpuSample } from '../lib/engine-client'
@@ -102,7 +101,7 @@ export function GpuPanel({
         </div>
         <Meter
           fraction={memoryUsed / memoryTotal}
-          color={memoryUsed / memoryTotal > 0.95 ? 'var(--warning)' : 'var(--blue)'}
+          color={memoryUsed / memoryTotal > 0.95 ? 'warning' : 'blue'}
         />
       </div>
 
@@ -114,14 +113,14 @@ export function GpuPanel({
           name="sm utilization"
           unit="%"
           samples={history.map((sample) => ({ at: sample.at, value: sample.utilization }))}
-          color={CHART.accent}
+          color={'accent'}
           ceiling={100}
           marks={history.map((sample) => sample.reasons)}
           legend={
             <Legend
               items={[
-                { label: 'sm utilization %', color: CHART.accent, hint: GLOSSARY.gpuUtil.body },
-                { label: 'throttled', color: CHART.danger, hint: GLOSSARY.gpuThrottle.body },
+                { label: 'sm utilization %', color: 'accent', hint: GLOSSARY.gpuUtil.body },
+                { label: 'throttled', color: 'danger', hint: GLOSSARY.gpuThrottle.body },
               ]}
             />
           }
