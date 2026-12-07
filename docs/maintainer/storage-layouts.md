@@ -13,6 +13,7 @@ The initial storage registry contains exactly these identities:
 |---|---|---|---|---:|
 | `contiguous-le-v1` | tensor layout | `BF16`, `FP32`, `I32` | rank `0..16` | 256 bytes |
 | `row-split-k128-v1` | tensor layout | `Q4G64_F16S`, `Q5G64_F16S`, `Q6G64_F16S`, `W8G32_F16S` | rank 2 `[N,K]` | 256 bytes |
+| `row-record-k128-v1` | tensor layout | `Q4G64_F16S`, `W8G32_F16S` | rank 2 `[N,128]` | 256 bytes |
 | `blockscale-k16-m128x4-v1` | tensor layout | `NVFP4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `expert-plane-row-major-v1` | tensor layout | `E2M1`, `E4M3FN`, `UE8M0` | rank 3 `[E,N,W]`; even `W` for `E2M1` | 256 bytes |
 | `raw-bytes-v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
@@ -249,6 +250,15 @@ If those rows are materialized as a standalone payload, their three row spans ar
 the same plane order, with the plane offsets and zero padding recomputed from Section 3.6 using
 `N=row_count`. This produces another valid `row-split-k128-v1` tensor without decoding or repacking
 individual codes.
+
+### 3.8 Alternative: `row-record-k128-v1`
+
+For random single-row lookups over PCIe, codes and scales must be adjacent rather than in
+separate planes. For `N > 0`, concatenate `N` records without padding. Each record starts with
+all 128 codes in column order (Section 3.3), followed by little-endian binary16 scales in
+ascending group order. Q4 uses 64 code bytes and two scales (68 bytes/row); W8 uses 128 code
+bytes and four scales (136 bytes/row). Row `r` begins at `r * record_bytes` and payload size is
+`N * record_bytes`. This changes only the physical ordering, not the quantization scheme.
 
 ## 4. `blockscale-k16-m128x4-v1`
 

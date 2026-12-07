@@ -7,6 +7,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace ninfer {
 namespace {
@@ -270,5 +271,33 @@ PinnedHostBuffer& PinnedHostBuffer::operator=(PinnedHostBuffer&& other) noexcept
 void* PinnedHostBuffer::data() const noexcept { return data_; }
 
 std::size_t PinnedHostBuffer::size() const noexcept { return size_; }
+
+MappedPinnedHostBuffer::MappedPinnedHostBuffer(std::size_t bytes) : bytes_(bytes) {
+    if (!bytes) throw std::invalid_argument("mapped host allocation must be nonempty");
+    auto err = cudaHostAlloc(&host_, bytes, cudaHostAllocMapped);
+    if (err != cudaSuccess)
+        throw std::runtime_error(cuda_error_message("cudaHostAlloc(mapped)", err));
+    err = cudaHostGetDevicePointer(&device_, host_, 0);
+    if (err != cudaSuccess) {
+        free_pinned(host_);
+        throw std::runtime_error(cuda_error_message("cudaHostGetDevicePointer", err));
+    }
+}
+
+MappedPinnedHostBuffer::~MappedPinnedHostBuffer() { free_pinned(host_); }
+
+MappedPinnedHostBuffer::MappedPinnedHostBuffer(MappedPinnedHostBuffer&& other) noexcept {
+    *this = std::move(other);
+}
+
+MappedPinnedHostBuffer& MappedPinnedHostBuffer::operator=(MappedPinnedHostBuffer&& other) noexcept {
+    if (this != &other) {
+        free_pinned(host_);
+        host_   = std::exchange(other.host_, nullptr);
+        device_ = std::exchange(other.device_, nullptr);
+        bytes_  = std::exchange(other.bytes_, 0);
+    }
+    return *this;
+}
 
 } // namespace ninfer

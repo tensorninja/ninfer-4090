@@ -158,6 +158,7 @@ among other things:
 One format may have more than one deliberately supported layout, but every layout must decode to
 exactly the same direct words or logical codes and scales. The currently registered layouts are
 `contiguous-le-v1` for direct words, `row-split-k128-v1` for grouped signed-integer formats,
+`row-record-k128-v1` for 128-wide Q4/W8 lookup rows,
 `blockscale-k16-m128x4-v1` for `NVFP4`, and `expert-plane-row-major-v1` for expert planes.
 Their byte order, plane packing, padding, swizzle, divisor
 placement, and alignment rules belong to the layout registry, not to the numeric formats.

@@ -106,6 +106,29 @@ private:
     std::size_t size_ = 0;
 };
 
+// CPU-writable pinned storage with a stable CUDA address. Keep it alive (and do not
+// modify it on the host) until all stream/graph consumers have finished.
+class MappedPinnedHostBuffer {
+public:
+    explicit MappedPinnedHostBuffer(std::size_t bytes);
+    ~MappedPinnedHostBuffer();
+    MappedPinnedHostBuffer(const MappedPinnedHostBuffer&)            = delete;
+    MappedPinnedHostBuffer& operator=(const MappedPinnedHostBuffer&) = delete;
+    MappedPinnedHostBuffer(MappedPinnedHostBuffer&&) noexcept;
+    MappedPinnedHostBuffer& operator=(MappedPinnedHostBuffer&&) noexcept;
+
+    void* data() const noexcept { return host_; }
+
+    void* device_data() const noexcept { return device_; }
+
+    std::size_t size() const noexcept { return bytes_; }
+
+private:
+    void* host_        = nullptr;
+    void* device_      = nullptr;
+    std::size_t bytes_ = 0;
+};
+
 using WorkspaceArena = DeviceArena;
 
 } // namespace ninfer

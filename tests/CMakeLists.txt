@@ -390,6 +390,8 @@ set(ninfer_op_tests
   l2norm
   gated_delta_net
   causal_conv1d_silu
+  ple_index
+  ple_mix
   layer_norm
   embedding
   embedding_lora

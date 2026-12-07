@@ -30,6 +30,7 @@ ninfer_add_op_bench(ninfer_scatter_bench SOURCES ops/scatter_bench.cu)
 ninfer_add_op_bench(ninfer_packed_softmax_attention_bench
   SOURCES ops/packed_softmax_attention_bench.cu)
 ninfer_add_op_bench(ninfer_embedding_bench SOURCES ops/embedding_bench.cu)
+ninfer_add_op_bench(ninfer_ple_lookup_bench SOURCES ops/ple_lookup_bench.cpp)
 ninfer_add_op_bench(ninfer_position_bench SOURCES ops/position_bench.cu)
 ninfer_add_op_bench(ninfer_cast_bench SOURCES ops/cast_bench.cu)
 ninfer_add_op_bench(ninfer_argmax_bench SOURCES ops/argmax_bench.cu)

@@ -17,6 +17,11 @@ The default benchmark build contains the Qwen3.8-27B and Inkling 2 Mini product 
 `-DNINFER_BUILD_QWEN3_6_35B_A3B=ON` before building the 35B DFlash round benchmark. Disabled
 packages do not contribute target-specific benchmark executables.
 
+`ninfer_ple_lookup_bench` requires 2 GiB of pinnable host RAM. It gathers 16 random 128-wide
+records per token from a mapped table, varying the row IDs on every launch. It prints minimum
+CUDA-event latency over 40 samples and useful record GB/s (not physical link traffic). The
+prefill comparison times row-ID download, CPU gather, one H2D and GPU decode end-to-end.
+
 ## Product benchmark
 
 The benchmark slices exact token counts from `bench/fixtures/bench_corpus.ids`, calls

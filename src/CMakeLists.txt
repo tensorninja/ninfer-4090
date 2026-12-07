@@ -257,6 +257,8 @@ add_library(ninfer_ops STATIC
   ops/wrapper/argmax.cpp
   ops/wrapper/cast.cpp
   ops/wrapper/causal_conv1d_silu.cpp
+  ops/ple/wrapper.cpp
+  ops/ple/kernels.cu
   ops/wrapper/embedding.cpp
   ops/wrapper/embedding_rmsnorm.cpp
   ops/wrapper/gdn_gating.cpp
