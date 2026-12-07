@@ -414,6 +414,7 @@ set(ninfer_op_tests
   qsa_indexer
   position
   block_attention_residual
+  gated_residual
   short_conv
   embedding_rmsnorm
   softcap

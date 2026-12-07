@@ -253,6 +253,8 @@ add_library(ninfer_ops STATIC
   ops/sparse_gqa_attention/attention_rk2v4_e8.cu
   ops/sparse_gqa_attention/launch.cu
   ops/sparse_gqa_attention/sparse_gqa_attention.cpp
+  ops/gated_residual/kernels.cu
+  ops/gated_residual/gated_residual.cpp
   ops/sparse_moe/decode/sparse_moe_decode_kernels.cu
   ops/sparse_moe/decode/sparse_moe_decode_plan.cpp
   ops/sparse_moe/prefill/sparse_moe_prefill_kernels.cu
