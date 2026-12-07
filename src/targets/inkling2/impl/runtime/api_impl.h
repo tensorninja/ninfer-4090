@@ -492,8 +492,8 @@ bool Program<Variant>::try_grow_decode_headroom(std::uint32_t lane) {
 
 template <class Variant>
 runtime::KvPageFootprint
-Program<Variant>::retained_lane_kv_footprint(std::uint32_t lane) const noexcept {
-    return impl_->retained_lane_kv_footprint(lane);
+Program<Variant>::lane_kv_footprint(std::uint32_t lane) const noexcept {
+    return impl_->lane_kv_footprint(lane);
 }
 
 template <class Variant>

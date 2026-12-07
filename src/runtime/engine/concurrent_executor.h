@@ -2848,10 +2848,12 @@ private:
 
     // Acquire the pages this lane needs for one more round. Three rungs, cheapest first: take
     // free pages; reclaim pages from a retained session that no request is using; and failing
-    // both, report that the lane cannot continue.
+    // both, report that the lane cannot continue. Growth takes the lane past its admission
+    // reservation, so its admission ledger is resynced to the entitlement the Program now
+    // enforces; protected admission reasons over that ledger.
     [[nodiscard]] DecodeGrowth grow_decode_headroom(std::uint32_t lane) {
         ++cumulative_stats_.kv_growth_attempts;
-        return resolve_decode_growth(
+        const DecodeGrowth growth = resolve_decode_growth(
             [&] { return instance_.program->try_grow_decode_headroom(lane); },
             [&] {
                 if (!spill_lru_retained_lane(lane)) { return false; }
@@ -2862,6 +2864,14 @@ private:
                 return std::any_of(slots_.begin(), slots_.end(),
                                    [](const auto& r) { return r && r->kv_tail_pages != 0; });
             });
+        if (growth == DecodeGrowth::Ready) {
+            Request& request                  = *slots_[lane];
+            const KvPageFootprint entitlement = instance_.program->lane_kv_footprint(lane);
+            request.admission_resources.main_kv_pages =
+                entitlement.text_pages + request.kv_tail_pages;
+            request.admission_resources.backend_kv_pages = entitlement.backend_pages;
+        }
+        return growth;
     }
 
     // End a request at its current length because the pool cannot hold another round. The request

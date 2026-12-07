@@ -243,8 +243,7 @@ public:
     [[nodiscard]] bool kv_reservation_fits(std::uint32_t text_pages,
                                            std::uint32_t backend_pages) const noexcept;
     [[nodiscard]] bool try_grow_decode_headroom(std::uint32_t lane);
-    [[nodiscard]] runtime::KvPageFootprint
-    retained_lane_kv_footprint(std::uint32_t lane) const noexcept;
+    [[nodiscard]] runtime::KvPageFootprint lane_kv_footprint(std::uint32_t lane) const noexcept;
     [[nodiscard]] std::uint32_t retained_lane_depth(std::uint32_t lane) const noexcept;
     [[nodiscard]] std::uint32_t retained_lane_boundary_tokens(std::uint32_t lane) const noexcept;
     [[nodiscard]] std::string retained_lane_digest(std::uint32_t lane) const;

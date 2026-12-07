@@ -241,6 +241,10 @@ if(NINFER_BUILD_QWEN3_8_27B)
   SOURCES targets/qwen3_8_27b/test_engine_prefix_real.cpp
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_qwen3_8_27b_prefix_real_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_add_test(ninfer_qwen3_8_27b_growth_admission_real_test
+  SOURCES targets/qwen3_8_27b/test_engine_growth_admission_real.cpp
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_qwen3_8_27b_growth_admission_real_test PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_add_test(ninfer_qwen3_8_27b_lora_real_test
   SOURCES targets/qwen3_8_27b/test_engine_lora_real.cpp
   LIBRARIES ninfer_engine)

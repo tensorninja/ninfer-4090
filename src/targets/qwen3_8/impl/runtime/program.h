@@ -499,8 +499,7 @@ public:
     // the ceiling its request was planned with. Returns false, changing nothing, when the pool has
     // no room or the request has reached its ceiling. Growth is idempotent and never shrinks.
     [[nodiscard]] bool try_grow_decode_headroom(std::uint32_t lane);
-    [[nodiscard]] runtime::KvPageFootprint
-    retained_lane_kv_footprint(std::uint32_t lane) const noexcept;
+    [[nodiscard]] runtime::KvPageFootprint lane_kv_footprint(std::uint32_t lane) const noexcept;
     [[nodiscard]] std::uint32_t retained_lane_depth(std::uint32_t lane) const noexcept;
     [[nodiscard]] std::uint32_t retained_lane_boundary_tokens(std::uint32_t lane) const noexcept;
     [[nodiscard]] std::string retained_lane_digest(std::uint32_t lane) const;

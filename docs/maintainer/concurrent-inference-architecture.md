@@ -96,6 +96,9 @@ Round boundary 上的 growth 有三级 ladder，逐级变贵：
 2. 逐出一个没有 request 占用的 retained session（L1 → L2/L3 降级，state 先发布再释放）；
 3. 两者都失败时，request 以 `ContextCapacity` 在当前长度正常结束。
 
+Growth 成功后，request 的 admission ledger 同步为增长后的 entitlement，protected admission 因此按
+incumbent 实际持有的 pages 计算（§5.4）。
+
 第三级不是错误路径：request 走完整的 terminal path，lane 被 retire，session 照常 retain 并发布，
 client 看到 `finish_reason: length`。单个 request 永远不会被 curtail——`--kv-capacity` 不得小于
 `--max-context`，因此一个 lane 的 ceiling 始终在 pool 之内；curtailment 只在多个 lane 竞争时出现。
@@ -452,7 +455,8 @@ frame 和权重是 engine-fixed resources；owning result capacity 已在 ingres
 
 1. 存在可用 control lane；
 2. request 对固定 model、frontend 和 selected execution backend 合法；
-3. active-priority retained eviction 后，每个 entitlement dimension 都能承诺 request 的完整生命周期需求；
+3. active-priority retained eviction 后，每个 entitlement dimension 都能承诺 request 的 admission
+   entitlement（prompt 加 §2.4 的 decode window；之后的 growth 不在 admission 时承诺）；
 4. 若 request 需要 request transient region（Vision suffix），当前没有其他 lane 持有它；admission 会立即建立该
    request 的 suffix-prefill 或 exact-hit finalization，并在未完成时把其 lane 加入 prefilling set。
 
@@ -524,6 +528,11 @@ Protection 建立时，令：
 - `A` 为此刻已经 admitted 的 frozen incumbent identities；
 - `D` 为 `A` 中预计最早完成、且其释放足以让 `H` admission 的最小有序前缀。
 
+Incumbent 的 `E(a)` 是它此刻的 entitlement：admission 时的 reservation，加上 §2.4 decode growth 至今
+取得的 pages。每次 growth 成功后 Scheduler 都把 request 的 admission ledger 同步为 target 实际执行的
+entitlement；若沿用 admission 时的 reservation，ledger 会认为 `H` 可行而 target 拒绝它，违反 protection
+的 blocked-head 前提。`E(H)` 与 candidate 的 `E(p)` 仍是 admission entitlement。
+
 Scheduler 按 §5.5 的 remaining-service projection 排列 `A`，逐个加入 donor，直到以下关系逐维成立：
 
 ```text
@@ -552,7 +561,9 @@ sum(E(a), a in surviving members of A without D)
 合法 turn 先重试 `H`。
 
 这一 invariant 保证：即使所有 `P` 在 donor frontier 到达时仍然 active，`H` 也不会因它们失去所需 lane、
-Main pages 或 backend pages。它不保证 `H` 的 wall time 不受影响；backfill 的 bounded prefill 和更大的
+Main pages 或 backend pages，但前提是这些 request 不再 growth：invariant 只在 admission 时检查，之后 incumbent
+和 `P` 的 decode growth 可以占用 shadow surplus，此时 `H` 等待更多 release（§2.4 growth 是 best-effort，
+不为 `H` 预留）。它不保证 `H` 的 wall time 不受影响；backfill 的 bounded prefill 和更大的
 decode batch 仍会改变 incumbent round latency。
 
 Retained state 在 protection accounting 中是可驱逐 cache，而不是 queued ownership。`E(H)` 使用 cold

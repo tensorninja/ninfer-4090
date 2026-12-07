@@ -1140,8 +1140,8 @@ public:
     }
 
     [[nodiscard]] runtime::KvPageFootprint
-    retained_lane_kv_footprint(std::uint32_t lane) const noexcept {
-        if (!has_retained_lane(lane) || !lanes[lane].kv) { return {}; }
+    lane_kv_footprint(std::uint32_t lane) const noexcept {
+        if (lane >= max_concurrency || !lanes[lane].kv) { return {}; }
         return runtime::KvPageFootprint{.text_pages = lanes[lane].kv->page_entitlement()};
     }
 

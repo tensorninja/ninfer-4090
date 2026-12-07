@@ -1229,10 +1229,10 @@ bool ProgramImplCore::try_grow_decode_headroom(std::uint32_t lane) {
 }
 
 runtime::KvPageFootprint
-ProgramImplCore::retained_lane_kv_footprint(std::uint32_t lane) const noexcept {
+ProgramImplCore::lane_kv_footprint(std::uint32_t lane) const noexcept {
     if (lane >= max_concurrency) { return {}; }
     const SequenceState& sequence = sequences[lane];
-    if (!sequence.retained || !sequence.kv) { return {}; }
+    if (!sequence.kv) { return {}; }
     runtime::KvPageFootprint footprint;
     footprint.text_pages = sequence.kv->text.page_entitlement();
     if (sequence.kv->backend) {

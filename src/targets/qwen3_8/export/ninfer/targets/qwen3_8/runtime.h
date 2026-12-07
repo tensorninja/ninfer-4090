@@ -352,9 +352,9 @@ public:
     // and acquires the rest of `max_tokens` through this call as it generates. False means the
     // pool is full or the request has reached its ceiling; the lane is left untouched.
     [[nodiscard]] bool try_grow_decode_headroom(std::uint32_t lane);
-    // Pages the pools would release if this retained lane were evicted.
-    [[nodiscard]] runtime::KvPageFootprint
-    retained_lane_kv_footprint(std::uint32_t lane) const noexcept;
+    // The lane's current KV page entitlement, active or retained: its admission reservation
+    // plus whatever try_grow_decode_headroom has added since.
+    [[nodiscard]] runtime::KvPageFootprint lane_kv_footprint(std::uint32_t lane) const noexcept;
     [[nodiscard]] std::uint32_t retained_lane_depth(std::uint32_t lane) const noexcept;
     // Frontier of the retained lane's turn checkpoint, the depth an export reports as
     // `boundary_tokens`; zero without a retained session or a valid checkpoint.
