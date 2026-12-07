@@ -435,6 +435,9 @@ set_tests_properties(ninfer_block_scaled_checkpoint_test PROPERTIES SKIP_RETURN_
 ninfer_add_op_test(ninfer_gqa_attention_test
   SOURCES ops/test_gqa_attention.cpp
   LIBRARIES ninfer_ops Threads::Threads)
+ninfer_add_op_test(ninfer_sparse_gqa_attention_test
+  SOURCES ops/test_sparse_gqa_attention.cpp
+  LIBRARIES ninfer_ops Threads::Threads)
 ninfer_add_op_test(ninfer_bidirectional_gqa_attention_test
   SOURCES ops/test_bidirectional_gqa_attention.cpp
   LIBRARIES ninfer_ops)

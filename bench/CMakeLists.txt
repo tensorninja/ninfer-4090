@@ -53,6 +53,8 @@ ninfer_add_op_bench(ninfer_causal_softmax_attention_bench
   SOURCES ops/causal_softmax_attention_bench.cu)
 ninfer_add_op_bench(ninfer_gqa_attention_segmented_bench
   SOURCES ops/gqa_attention_segmented_bench.cu)
+ninfer_add_op_bench(ninfer_sparse_gqa_attention_bench
+  SOURCES ops/sparse_gqa_attention_bench.cu)
 ninfer_add_op_bench(ninfer_relative_attention_bench SOURCES ops/relative_attention_bench.cu)
 ninfer_add_op_bench(ninfer_relative_attention_segmented_bench
   SOURCES ops/relative_attention_segmented_bench.cu)
