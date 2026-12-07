@@ -272,6 +272,9 @@ add_library(ninfer_ops STATIC
   ops/wrapper/recurrent_readout.cpp
   ops/wrapper/kv_cache_append_prefix.cpp
   ops/wrapper/attn_input_proj.cpp
+  ops/qsa_indexer/indexer.cpp
+  ops/qsa_indexer/prepare.cu
+  ops/qsa_indexer/select.cu
   ops/wrapper/l2norm.cpp
   ops/wrapper/layer_norm.cpp
   ops/wrapper/linear_add.cpp

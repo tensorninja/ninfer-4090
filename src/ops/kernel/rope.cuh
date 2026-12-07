@@ -6,6 +6,7 @@
 // rotary coefficients across heads.
 
 #include <cuda_bf16.h>
+#include "ops/common/mrope.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -87,6 +88,8 @@ __device__ __forceinline__ void fixed_sincos(const std::int32_t* positions, int 
         const double turns  = angle * kInvTwoPi;
         const float reduced = static_cast<float>(angle - nearbyint(turns) * kTwoPi);
         sincosf(reduced, sine, cosine);
+    } else if constexpr (Mode == RopeKernelMode::TextMrope) {
+        text_mrope_sincos(positions, tokens, token, pair, kTextRopeInvFrequency[pair], sine, cosine);
     } else {
         int axis = 0;
         float frequency;

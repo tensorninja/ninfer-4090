@@ -269,6 +269,24 @@ frontiers、不同 retention readiness 和不同 consumer geometry。
 
 ### 4.2 Allocator-visible layout
 
+QSA compressed index keys. Add one `kQsaIndexPlane` to the same pool as each
+QSA layer's full K/V, independent of their codec. The allocator sees BF16
+`[32,P,1,M]`, with four token slots per indivisible record (`record_tokens=4`).
+The Op reshapes that storage, without a copy, to `[128,P/4,M]`. Thus one
+64-position physical page holds 16 keys (4 KiB per layer). Logical group `g`
+uses record `g % 16` of physical page `block_tables[g / 16,row]`. No second
+page map, cursor, or entitlement is needed. Retention and prefix claims move
+the entire page group. As with K/V, active writers cannot share a writable page.
+
+At frontier `n`, only the first `n/4` complete records are readable. Logical
+export rounds the final page's valid prefix down to a whole record before
+zeroing the rest, so a rollback cannot serialize part of a stale
+speculative key. Ordinary planes retain `record_tokens=1`. Family state images
+must also preserve the layer's lane tail at that frontier: three raw BF16[128]
+keys and the 32 distinct BF16 cosines and sines of the group start (896 bytes).
+The frontier gives its length mod 4. Current/checkpoint slots are independent
+of page ownership; restoring the page table alone cannot resume a partial group.
+
 每个 pool layout 至少给出：
 
 - page size `P`；

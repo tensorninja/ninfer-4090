@@ -70,6 +70,8 @@ struct PagedKVPlaneSpec {
     std::int32_t leading_extent = 0;
     std::int32_t head_extent    = 0;
     std::size_t alignment       = 256;
+    // Number of consecutive token slots that form one indivisible stored record.
+    std::uint32_t record_tokens = 1;
 };
 
 enum class PagedKVPlaneOrder : std::uint8_t {

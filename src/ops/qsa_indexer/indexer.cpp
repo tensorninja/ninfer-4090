@@ -1,0 +1,75 @@
+#include "ops/qsa_indexer/launch.h"
+
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+
+namespace ninfer::ops {
+namespace {
+
+void tensor(const Tensor& v, const char* name, DType dtype, int x, int y = 1, int z = 1,
+            int alignment = 0) {
+    if (!v.data || v.dtype != dtype || x <= 0 || y <= 0 || z <= 0 || v.ne[0] != x || v.ne[1] != y ||
+        v.ne[2] != z || v.ne[3] != 1 || !v.is_contiguous() ||
+        reinterpret_cast<std::uintptr_t>(v.data) % (alignment ? alignment : dtype_size(dtype))) {
+        throw std::invalid_argument(std::string("qsa_indexer: invalid ") + name);
+    }
+}
+
+void validate(const Tensor& q, const QsaIndexBatch& a) {
+    const int t = q.ne[1], b = q.ne[2];
+    if (t < 1 || t > 8192 || b < 1 || b > 8) throw std::invalid_argument("qsa_indexer: T/B");
+    tensor(q, "q", DType::BF16, 512, t, b, 16);
+    tensor(a.keys, "keys", DType::BF16, 128, 16, a.keys.ne[2], 16);
+    tensor(a.tables, "tables", DType::I32, a.tables.ne[0], a.tables.ne[1]);
+    tensor(a.rows, "rows", DType::I32, b);
+    tensor(a.starts, "starts", DType::I32, b);
+}
+
+// Reuse a bounded number of score rows rather than materializing T x context.
+int chunk(int lanes) { return 256 / lanes; }
+
+int score_stride(int context) {
+    const int groups = context / 4;
+    return groups <= 512 ? 0 : (groups + 63) / 64 * 64;
+}
+} // namespace
+
+void qsa_index_prepare(const Tensor& projection, const Tensor& positions, const Tensor& qw,
+                       const Tensor& kw, const QsaIndexBatch& batch, const Tensor& slots,
+                       Tensor& tails, Tensor& q, cudaStream_t stream) {
+    validate(q, batch);
+    const int t = q.ne[1], b = q.ne[2];
+    tensor(projection, "projection", DType::BF16, 640, t, b);
+    tensor(positions, "positions", DType::I32, t * b, 3);
+    tensor(qw, "q norm", DType::FP32, 128);
+    tensor(kw, "k norm", DType::FP32, 128);
+    tensor(slots, "slots", DType::I32, 2, b);
+    tensor(tails, "tails", DType::BF16, kQsaTailWords, tails.ne[1]);
+    detail::launch_index_prepare(projection, positions, qw, kw, batch, slots, tails, q, stream);
+}
+
+std::size_t qsa_index_select_workspace_capacity_bytes(int lanes, int max_context, int min_tokens,
+                                                      int max_tokens) {
+    if (lanes < 1 || lanes > 8 || min_tokens < 1 || max_tokens < min_tokens || max_tokens > 8192 ||
+        max_context < max_tokens || max_context > 262144)
+        throw std::invalid_argument("qsa_index_select: envelope");
+    return sizeof(float) * score_stride(max_context) * lanes * std::min(max_tokens, chunk(lanes));
+}
+
+void qsa_index_select(const Tensor& q, const QsaIndexBatch& batch, int context, Tensor& ids,
+                      Tensor& counts, WorkspaceArena& workspace, cudaStream_t stream) {
+    validate(q, batch);
+    const int t = q.ne[1], b = q.ne[2];
+    tensor(ids, "ids", DType::I32, 512, t, b);
+    tensor(counts, "counts", DType::I32, t, b);
+    const auto bytes = qsa_index_select_workspace_capacity_bytes(b, context, t, t);
+    if ((context + 63) / 64 > batch.tables.ne[0])
+        throw std::invalid_argument("qsa_index_select: short table");
+    auto scope   = workspace.scope();
+    auto* scores = bytes ? static_cast<float*>(workspace.alloc_bytes(bytes).data) : nullptr;
+    for (int i = 0; i < t; i += chunk(b))
+        detail::launch_index_select(q, batch, i, std::min(t - i, chunk(b)), score_stride(context),
+                                    scores, ids, counts, stream);
+}
+} // namespace ninfer::ops

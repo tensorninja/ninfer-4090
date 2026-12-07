@@ -71,7 +71,8 @@ void validate_image_inventory(const PagedKVPool& pool, const PagedKVLogicalImage
     for (std::size_t index = 0; index < image.planes.size(); ++index) {
         const PagedKVPlaneSpec& spec = image.planes[index];
         const Tensor& plane          = pool.plane(index);
-        if (spec.dtype != plane.dtype || spec.leading_extent != plane.ne[0] ||
+        if (spec.record_tokens != pool.plane_spec(index).record_tokens ||
+            spec.dtype != plane.dtype || spec.leading_extent != plane.ne[0] ||
             spec.head_extent != plane_head_count(plane, image.plane_order)) {
             throw std::invalid_argument("Paged KV logical image plane geometry differs from pool");
         }
@@ -94,6 +95,9 @@ PagedKVPoolLayout plan_paged_kv_pool(LayoutBuilder& builder, const PagedKVPoolSp
     layout.planes.reserve(spec.planes.size());
     for (std::size_t index = 0; index < spec.planes.size(); ++index) {
         const PagedKVPlaneSpec& plane = spec.planes[index];
+        if (!plane.record_tokens || kPagedKVPageSize % plane.record_tokens != 0) {
+            throw std::invalid_argument("Paged KV records must divide the token page");
+        }
         if (plane.leading_extent <= 0 || plane.head_extent <= 0) {
             throw std::invalid_argument("Paged KV plane extents must be positive");
         }
@@ -142,7 +146,8 @@ PagedKVPool::PagedKVPool(DeviceSpan backing, const PagedKVPoolLayout& layout)
     planes_.reserve(layout.planes.size());
     for (std::size_t index = 0; index < layout.planes.size(); ++index) {
         const PagedKVPlaneLayout& plane = layout.planes[index];
-        if (plane.spec.dtype != spec_.planes[index].dtype ||
+        if (plane.spec.record_tokens != spec_.planes[index].record_tokens ||
+            plane.spec.dtype != spec_.planes[index].dtype ||
             plane.spec.leading_extent != spec_.planes[index].leading_extent ||
             plane.spec.head_extent != spec_.planes[index].head_extent) {
             throw std::logic_error("Paged KV plane layout does not match its spec");
@@ -664,10 +669,12 @@ PagedKVLogicalImage export_paged_kv_logical(const PagedKVAllocation& allocation,
     transfer.copy_device_to_host(copies, stream);
 
     if (pages != 0 && valid_tokens % static_cast<std::uint32_t>(kPagedKVPageSize) != 0) {
-        const std::uint32_t valid_tail =
+        const std::uint32_t tail_tokens =
             valid_tokens % static_cast<std::uint32_t>(kPagedKVPageSize);
         for (std::size_t plane_index = 0; plane_index < planes; ++plane_index) {
             const Tensor& plane = pool.plane(plane_index);
+            const auto granule = pool.plane_spec(plane_index).record_tokens;
+            const auto valid_tail = tail_tokens - tail_tokens % granule;
             auto& payload       = image.payloads[plane_index];
             const std::size_t zero_bytes =
                 static_cast<std::size_t>(kPagedKVPageSize - valid_tail) * plane.nb[1];

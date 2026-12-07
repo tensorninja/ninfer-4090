@@ -409,6 +409,7 @@ set(ninfer_op_tests
   pointer_head
   relative_attention
   relative_attention_segmented
+  qsa_indexer
   position
   block_attention_residual
   short_conv
