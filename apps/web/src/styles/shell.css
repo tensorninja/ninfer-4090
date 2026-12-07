@@ -275,3 +275,114 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* Matches the height of the neighbouring buttons. */
+.topbar__actions .seg button {
+  height: 22px;
+}
+
+/* A panel that takes the whole row, at any track count. */
+.panel--full {
+  grid-column: 1 / -1;
+}
+
+/* Expert routing heat map. */
+.experts__controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.experts__body {
+  position: relative;
+}
+
+.experts__map {
+  position: relative;
+  width: 100%;
+}
+
+.experts__map canvas {
+  display: block;
+  width: 100%;
+  cursor: crosshair;
+}
+
+.experts__cursor {
+  position: absolute;
+  outline: 1px solid var(--text);
+  pointer-events: none;
+}
+
+.experts__idle {
+  position: absolute;
+  inset: 14px 0 0 46px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dim);
+  font-size: 10px;
+  pointer-events: none;
+}
+
+.experts__tip {
+  max-width: 280px;
+}
+
+.experts__legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 14px;
+}
+
+.experts__scale {
+  position: relative;
+  flex: none;
+  width: 180px;
+  height: 22px;
+}
+
+.experts__ramp {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 8px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+}
+
+.experts__tick {
+  position: absolute;
+  top: 10px;
+  color: var(--dim);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.experts__tick--mark {
+  transform: translateX(-50%);
+  color: var(--muted);
+}
+
+.experts__tick--mark::before {
+  position: absolute;
+  top: -11px;
+  left: 50%;
+  width: 1px;
+  height: 10px;
+  background: var(--text);
+  content: '';
+}
+
+.experts__tick--end {
+  transform: translateX(-100%);
+}
+
+.experts__caption {
+  flex: 1;
+  min-width: 220px;
+  color: var(--dim);
+  font-size: 9px;
+  line-height: 1.5;
+}

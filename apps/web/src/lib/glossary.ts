@@ -430,6 +430,28 @@ export const GLOSSARY = {
     body: 'KV cache for the speculative draft head.',
   },
 
+  // --- expert routing ----------------------------------------------------------------------
+  expertRouting: {
+    title: 'Expert routing',
+    body: "Where the MoE router sends tokens. Each row is one routed visit, a layer on one pass of the loop, in execution order. Each column is an expert, and a cell's colour is the share of that row's tokens the expert received. Live adds up the counts between 1 s polls of GET /experts and halves them every 4 s, so it shows the last few seconds of traffic. Since start shows the cumulative counts. Prefill counts prompt reads, including decision and embedding states and branches. Decode counts decode and speculative-verify columns.",
+  },
+  expertShare: {
+    title: "Share of a row's tokens",
+    body: "Tokens the router sent to this expert at this visit, divided by the tokens that reached the visit, which is the row sum divided by top-k. Each token picks top-k experts, so a row's shares add up to top-k. Uniform routing gives every expert top-k / experts. A share of 100% means every token at the visit used the expert.",
+  },
+  effectiveExperts: {
+    title: 'Effective experts',
+    body: "exp(entropy) of a row's distribution over experts, averaged over the rows that routed any tokens. It is the number of equally used experts that would give the same spread. It runs from top-k, when every token picks the same experts, to the expert count, when routing is uniform.",
+  },
+  unusedExperts: {
+    title: 'Never used',
+    body: 'Experts that received no tokens at any visit since the server started, in the selected phase. Hover a cell to see how many experts its row has never used.',
+  },
+  tokensRouted: {
+    title: 'Routed tokens/s',
+    body: "Tokens per second through the routed layers, smoothed with the map's 4 s half-life. The panel counts them at the busiest row, so a Qwen MTP row, which sees only draft tokens, does not lower the figure.",
+  },
+
   // --- reading the charts ------------------------------------------------------------------
   intervalBands: {
     title: 'Why bars have different widths',

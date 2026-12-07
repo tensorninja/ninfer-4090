@@ -73,6 +73,12 @@ the live prefill rate that NInfer streams while it reads the prompt.
 
 Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
 
+- 2026-12-07: The dashboard has an Expert routing heat map for Inkling 2 Mini and Qwen3.6-35B-A3B.
+  It shows how often each layer sends tokens to each expert, live or since startup, for prefill and
+  decode separately, read from the new `GET /experts` endpoint
+  ([Expert routing](docs/serving.md#expert-routing)). The dashboard also has a light theme and
+  follows the system theme by default.
+
 - 2026-12-07: Fixed a scheduler bug that failed every in-flight request with "protected head is not
   blocked by frozen incumbents" and left the server answering 503 until a restart
   ([#3](https://github.com/tensorninja/ninfer-4090/issues/3)). It hit concurrent requests once one

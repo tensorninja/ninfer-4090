@@ -45,9 +45,9 @@ cd apps/web
 NINFER_BASE_URL=http://127.0.0.1:8080 bun run dev
 ```
 
-The dev server proxies `/telemetry`, `/events`, `/metrics`, `/slots`, `/health`, `/v1`, and
-`/typesafe` to that origin, so `--cors` is not required. `NINFER_BASE_URL` is validated as an
-origin and defaults to `http://127.0.0.1:8080`.
+The dev server proxies `/telemetry`, `/events`, `/experts`, `/metrics`, `/slots`, `/health`,
+`/v1`, and `/typesafe` to that origin, so `--cors` is not required. `NINFER_BASE_URL` is
+validated as an origin and defaults to `http://127.0.0.1:8080`.
 
 | Command | Purpose |
 |---|---|
@@ -57,6 +57,9 @@ origin and defaults to `http://127.0.0.1:8080`.
 | `bun test` | derivation-layer and playground tests |
 | `bun run format` | Prettier write over the app sources |
 | `bun run format:check` | Prettier check |
+
+Both views have a light and a dark theme. The `system | light | dark` control in the top bar picks
+one; `system`, the default, follows the operating system. The browser remembers the choice.
 
 ## Two systems
 
@@ -150,6 +153,7 @@ The dashboard reads two channels because they answer different questions.
 |---|---|---|
 | `GET /telemetry` | polled at 1 Hz | levels: board sensors, scheduler occupancy, lane work, VRAM, cache fill, adapter pool and slot residency, System One binding, decision totals |
 | `GET /events` | SSE | history: throughput samples, board energy, completed requests, and System One decisions |
+| `GET /experts` | polled at 1 Hz while the dashboard is live | cumulative routed-expert counts for the [Expert routing](#expert-routing) panel |
 
 Levels cannot be reconstructed by replaying deltas, and the event stream is bounded and lossy
 under backpressure, so the poll is always authoritative for current state. `/metrics` is not read
@@ -159,6 +163,35 @@ not require differencing scrapes.
 Board energy is the one sensor reading that is carried in the record stream rather than only in the
 poll, because it is an interval total rather than a level. The Energy panel therefore works on a
 replayed log; the GPU panel, which reports levels, does not.
+
+## Expert routing
+
+On a mixture-of-experts model the Expert routing panel shows which routed experts the router
+picks. Rows are MoE layers in execution order and columns are experts. On Inkling 2 Mini the 48
+rows are layer visits: layers 6 to 17 run three times, so they appear as `L6·1` to `L17·3` between
+lines that mark the passes. `layers` sums the passes into 24 rows. Qwen3.6-35B-A3B shows 40
+layers and the MTP drafter. Qwen3.8-27B is dense and has no panel.
+
+A cell's colour is that expert's share of the row's tokens: its count times `top_k` divided by the
+row's total, so a row's shares sum to `top_k`. Uniform routing is `top_k / experts`, 6.25% on
+Inkling 2 Mini, and the legend marks it. The colour scale is square-root and tops out at the
+hottest cell or at twice uniform, whichever is higher. Hovering a cell shows the row, pass,
+expert, share, count, and ratio to uniform.
+
+| Control | Choices |
+|---|---|
+| Window | `live` fades older traffic with a 4 s half-life; `since start` uses the server's cumulative counts |
+| Phase | `all`, `prefill` (prompts, decision and embedding states and branches), or `decode` (decode and speculative verify columns) |
+| Rows | `visits` or `layers`; shown only for a model whose layers run more than once |
+| Expert order | `by id`, or `by use`, which sorts columns by cumulative use so they do not move in live mode |
+
+The stats row gives routed tokens per second (or tokens since start), the mean number of effective
+experts per row, and how many experts no row has used. A row's effective expert count is the
+exponential of its entropy: `top_k` when the router always picks the same experts, and the expert
+count when it spreads tokens evenly. The counts are cumulative over every lane and include prompt
+tokens only when they are computed, not when prefix reuse or the continuation cache restores them
+([Expert routing](serving.md#expert-routing)). Request logs do not record routing, so a replayed
+log shows the panel as live-only.
 
 ## Energy
 

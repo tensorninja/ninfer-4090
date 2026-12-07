@@ -12,11 +12,13 @@ import type { EngineState } from '../lib/engine-client'
 import type { AdapterInventory, SystemOneSurface } from '../lib/records'
 import { latest } from '../lib/series'
 import { cacheFromRecords } from '../lib/telemetry'
+import { useExperts } from '../lib/use-experts'
 import { AdaptersPanel } from '../panels/AdaptersPanel'
 import { CachePanel } from '../panels/CachePanel'
 import { ChurnPanel } from '../panels/ChurnPanel'
 import { EmbeddingsPanel } from '../panels/EmbeddingsPanel'
 import { EnergyPanel } from '../panels/EnergyPanel'
+import { ExpertsPanel } from '../panels/ExpertsPanel'
 import { GpuPanel } from '../panels/GpuPanel'
 import { Headline } from '../panels/Headline'
 import { LatencyPanel } from '../panels/LatencyPanel'
@@ -51,6 +53,7 @@ export function Dashboard({
 
   const engine = state.serverStart?.engine
   const replay = state.source === 'file'
+  const experts = useExperts(!replay)
   const decisionTotals = replay ? undefined : state.telemetry?.decisions
   const counts = useMemo(
     () => decisionCounts(decisionTotals, state.decisions, state.decisionErrors),
@@ -130,6 +133,7 @@ export function Dashboard({
           embeddingCounts={embedded}
           records={state.throughput}
         />
+        <ExpertsPanel status={experts} replay={replay} />
       </main>
     </>
   )
