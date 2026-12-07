@@ -4,7 +4,7 @@
 #include <ninfer/targets/qwen3_8/frontend_resources.h>
 #include <ninfer/targets/qwen3_8/model_view.h>
 #include <ninfer/targets/qwen3_8/startup_features.h>
-#include <ninfer/targets/qwen3_8/vision.h>
+#include "targets/qwen_vl/vision_weights.h"
 
 #include "artifact/binder.h"
 #include "artifact/materializer.h"
@@ -96,11 +96,11 @@ struct BindingPlan {
     artifact::ObjectHandle draft_head;
     artifact::ObjectHandle draft_head_token_ids;
     MtpPlan mtp;
-    qwen3_8::VisionBackbonePlan vision_backbone;
-    qwen3_8::VisionMergerInputPlan vision_merger_input;
+    qwen_vl::VisionBackbonePlan vision_backbone;
+    qwen_vl::VisionMergerInputPlan vision_merger_input;
     artifact::ObjectHandle vision_merger_fc2;
     artifact::ObjectHandle vision_merger_fc2_bias;
-    qwen3_8::VisionMergerNormPlan vision_merger_norm;
+    qwen_vl::VisionMergerNormPlan vision_merger_norm;
     DFlashPlan dflash;
 };
 
@@ -130,7 +130,7 @@ struct RuntimeModelView
     : qwen3_8::ModelView<AttentionProjectionPayload, GdnProjectionPayload, SparseMoePayload,
                          AttentionProjectionPayload, SparseMoePayload,
                          qwen3_8::DFlashWeights<kDFlashLayers>, kFullAttentionLayers, kGdnLayers> {
-    qwen3_8::VisionWeights bind_vision(DeviceSpan) const {
+    qwen_vl::VisionWeights bind_vision(DeviceSpan) const {
         throw std::logic_error("35B-A3B does not support dynamic Vision");
     }
 };

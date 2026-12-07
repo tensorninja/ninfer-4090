@@ -1,4 +1,4 @@
-#include "targets/qwen3_8/impl/frontend/tokenizer.h"
+#include "text/byte_level_bpe.h"
 
 #include "text/unicode.h"
 
@@ -18,11 +18,11 @@
 #include <unordered_set>
 #include <utility>
 
-namespace ninfer::targets::qwen3_8::frontend_internal {
+namespace ninfer::text {
 namespace {
 
 using Json    = nlohmann::json;
-namespace uni = ninfer::text::unicode_internal;
+namespace uni = unicode_internal;
 
 constexpr std::int64_t kMaxTokenId = 1'000'000;
 
@@ -179,9 +179,10 @@ void validate_supported_added_token(const AddedToken& token, std::string_view la
                                     std::string(label));
     }
     if (token.single_word || token.lstrip || token.rstrip || token.normalized) {
-        throw std::invalid_argument("Tokenizer only supports added tokens with single_word=false, "
-                                    "lstrip=false, rstrip=false, and normalized=false in " +
-                                    std::string(label));
+        throw std::invalid_argument(
+            "BytePairTokenizer only supports added tokens with single_word=false, "
+            "lstrip=false, rstrip=false, and normalized=false in " +
+            std::string(label));
     }
 }
 
@@ -415,7 +416,7 @@ std::size_t span_end_offset(std::string_view text, const std::vector<uni::Codepo
 
 std::vector<std::string_view> qwen_split_words(std::string_view text) {
     const std::vector<uni::CodepointSpan> spans =
-        uni::utf8_codepoints(text, "Tokenizer::encode input");
+        uni::utf8_codepoints(text, "BytePairTokenizer::encode input");
     std::vector<std::string_view> words;
     for (std::size_t i = 0; i < spans.size();) {
         const std::size_t begin_offset = spans[i].offset;
@@ -525,7 +526,7 @@ std::string byte_level_encode(std::string_view text) {
 
 std::vector<std::string> byte_level_symbols(std::string_view text) {
     const std::vector<uni::CodepointSpan> spans =
-        uni::utf8_codepoints(text, "Tokenizer::encode byte-level text");
+        uni::utf8_codepoints(text, "BytePairTokenizer::encode byte-level text");
     std::vector<std::string> symbols;
     symbols.reserve(spans.size());
     for (const uni::CodepointSpan& span : spans) {
@@ -554,30 +555,43 @@ void append_symbol_id(std::vector<int>& ids,
 
     const std::vector<std::string> bytes = byte_level_symbols(symbol);
     if (bytes.size() <= 1) {
-        throw std::invalid_argument("Tokenizer::encode produced token outside vocabulary: " +
-                                    std::string(symbol));
+        throw std::invalid_argument(
+            "BytePairTokenizer::encode produced token outside vocabulary: " + std::string(symbol));
     }
     for (const std::string& byte_symbol : bytes) {
         const auto byte_id = token_to_id.find(byte_symbol);
         if (byte_id == token_to_id.end()) {
             throw std::invalid_argument(
-                "Tokenizer::encode produced byte symbol outside vocabulary: " + byte_symbol);
+                "BytePairTokenizer::encode produced byte symbol outside vocabulary: " +
+                byte_symbol);
         }
         ids.push_back(byte_id->second);
     }
 }
 
-void append_bpe_ids(std::vector<int>& ids, std::string_view text, bool has_bpe_merges,
-                    const std::unordered_map<std::string, int>& merge_ranks,
+bool load_normalizer(const Json& root, std::string_view label) {
+    const auto normalizer = root.find("normalizer");
+    if (normalizer == root.end() || normalizer->is_null()) { return false; }
+    if (normalizer->is_object() && normalizer->size() == 1 && normalizer->contains("type") &&
+        normalizer->at("type") == "NFC") {
+        return true;
+    }
+    throw std::invalid_argument(std::string(label) +
+                                ".normalizer must be null or {\"type\": \"NFC\"}");
+}
+
+void append_bpe_ids(std::vector<int>& ids, std::string_view text, bool normalize_nfc,
+                    bool has_bpe_merges, const std::unordered_map<std::string, int>& merge_ranks,
                     const std::unordered_map<std::string, int>& token_to_id) {
     if (text.empty()) { return; }
     if (!has_bpe_merges) {
         throw std::invalid_argument(
-            "Tokenizer::encode ordinary BPE text requires embedded merges.txt");
+            "BytePairTokenizer::encode ordinary BPE text requires embedded merges.txt");
     }
 
-    const std::string normalized = uni::normalize_nfc(text);
-    for (const std::string_view word : qwen_split_words(normalized)) {
+    std::string composed;
+    if (normalize_nfc) { composed = uni::normalize_nfc(text); }
+    for (const std::string_view word : qwen_split_words(normalize_nfc ? composed : text)) {
         std::vector<std::string> symbols = byte_level_symbols(byte_level_encode(word));
         while (symbols.size() > 1) {
             int best_rank              = std::numeric_limits<int>::max();
@@ -599,7 +613,7 @@ void append_bpe_ids(std::vector<int>& ids, std::string_view text, bool has_bpe_m
 
 } // namespace
 
-Tokenizer::Tokenizer(TokenizerResources resources) {
+BytePairTokenizer::BytePairTokenizer(TokenizerResources resources) {
     if (resources.tokenizer_json.empty() || resources.tokenizer_config_json.empty() ||
         resources.generation_config_json.empty()) {
         throw std::invalid_argument("embedded tokenizer resources are empty");
@@ -628,12 +642,13 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     for (const AddedToken& token : added_tokens_) {
         valid_token_ids_.at(static_cast<std::size_t>(token.id)) = true;
     }
+    normalize_nfc_          = load_normalizer(root, tokenizer_label);
     bpe_merge_ranks_        = load_bpe_merge_ranks(model, tokenizer_label);
     has_bpe_merges_         = true;
     default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
 }
 
-void Tokenizer::encode_added_token_segments(
+void BytePairTokenizer::encode_added_token_segments(
     std::string_view text, std::vector<int>& ids,
     std::vector<SegmentedEncoding::Segment>* segments) const {
     const auto emit = [&](std::size_t byte_begin, std::size_t byte_end, std::size_t token_begin) {
@@ -673,14 +688,14 @@ void Tokenizer::encode_added_token_segments(
 
         if (match_token == nullptr) {
             const std::size_t token_begin = ids.size();
-            append_bpe_ids(ids, text.substr(pos), has_bpe_merges_, bpe_merge_ranks_,
+            append_bpe_ids(ids, text.substr(pos), normalize_nfc_, has_bpe_merges_, bpe_merge_ranks_,
                            vocab_token_to_id_);
             emit(pos, text.size(), token_begin);
             break;
         }
         if (match_pos > pos) {
             const std::size_t token_begin = ids.size();
-            append_bpe_ids(ids, text.substr(pos, match_pos - pos), has_bpe_merges_,
+            append_bpe_ids(ids, text.substr(pos, match_pos - pos), normalize_nfc_, has_bpe_merges_,
                            bpe_merge_ranks_, vocab_token_to_id_);
             emit(pos, match_pos, token_begin);
         }
@@ -692,18 +707,19 @@ void Tokenizer::encode_added_token_segments(
     }
 }
 
-std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options) const {
+std::vector<int> BytePairTokenizer::encode(std::string_view text, EncodeOptions options) const {
     if (text.empty()) { return {}; }
     std::vector<int> ids;
     if (!options.parse_added_tokens) {
-        append_bpe_ids(ids, text, has_bpe_merges_, bpe_merge_ranks_, vocab_token_to_id_);
+        append_bpe_ids(ids, text, normalize_nfc_, has_bpe_merges_, bpe_merge_ranks_,
+                       vocab_token_to_id_);
         return ids;
     }
     encode_added_token_segments(text, ids, nullptr);
     return ids;
 }
 
-SegmentedEncoding Tokenizer::encode_segmented(std::string_view text) const {
+SegmentedEncoding BytePairTokenizer::encode_segmented(std::string_view text) const {
     SegmentedEncoding encoding;
     encoding.tokenizer_ = this;
     encoding.text_      = text;
@@ -727,15 +743,14 @@ SegmentedEncoding::PrefixRelation SegmentedEncoding::prefix(std::size_t cut) con
     // have produced from the same position.
     const std::vector<int> partial =
         tokenizer_->encode(text_.substr(segment->byte_begin, cut - segment->byte_begin));
-    const auto divergence = std::mismatch(partial.begin(), partial.end(),
-                                          ids_.begin() + static_cast<std::ptrdiff_t>(
-                                                             segment->token_begin),
-                                          ids_.end());
+    const auto divergence =
+        std::mismatch(partial.begin(), partial.end(),
+                      ids_.begin() + static_cast<std::ptrdiff_t>(segment->token_begin), ids_.end());
     const std::size_t common = static_cast<std::size_t>(divergence.first - partial.begin());
     return {.common_tokens = segment->token_begin + common, .exact = common == partial.size()};
 }
 
-std::string Tokenizer::decode(std::span<const int> ids, DecodeOptions options) const {
+std::string BytePairTokenizer::decode(std::span<const int> ids, DecodeOptions options) const {
     std::string text;
     const std::size_t terminal_stop_index =
         (!ids.empty() && is_stop_token_id(options.stop_token_ids, ids.back())) ? ids.size() - 1
@@ -746,22 +761,22 @@ std::string Tokenizer::decode(std::span<const int> ids, DecodeOptions options) c
         if (i == terminal_stop_index) { continue; }
         text += decode_token_bytes(id, options.skip_special_tokens);
     }
-    (void)uni::utf8_codepoints(text, "Tokenizer::decode reconstructed output");
+    (void)uni::utf8_codepoints(text, "BytePairTokenizer::decode reconstructed output");
     return text;
 }
 
-std::string Tokenizer::decode_token_bytes(int id, bool skip_special_tokens) const {
+std::string BytePairTokenizer::decode_token_bytes(int id, bool skip_special_tokens) const {
     static const std::unordered_map<std::uint32_t, char> byte_decoder = build_byte_level_decoder();
 
     if (skip_special_tokens && is_special_token(id)) { return {}; }
     if (id < 0) {
-        throw std::invalid_argument("Tokenizer::decode received negative token id " +
+        throw std::invalid_argument("BytePairTokenizer::decode received negative token id " +
                                     std::to_string(id));
     }
     const auto index = static_cast<std::size_t>(id);
     if (index >= id_to_token_.size() || index >= valid_token_ids_.size() ||
         !valid_token_ids_.at(index)) {
-        throw std::out_of_range("Tokenizer::decode token id " + std::to_string(id) +
+        throw std::out_of_range("BytePairTokenizer::decode token id " + std::to_string(id) +
                                 " is outside loaded vocabulary");
     }
 
@@ -770,11 +785,11 @@ std::string Tokenizer::decode_token_bytes(int id, bool skip_special_tokens) cons
 
     std::string bytes;
     const std::vector<uni::CodepointSpan> codepoints =
-        uni::utf8_codepoints(token, "Tokenizer::decode token id " + std::to_string(id));
+        uni::utf8_codepoints(token, "BytePairTokenizer::decode token id " + std::to_string(id));
     for (const uni::CodepointSpan& codepoint : codepoints) {
         const auto byte = byte_decoder.find(static_cast<std::uint32_t>(codepoint.value));
         if (byte == byte_decoder.end()) {
-            throw std::invalid_argument("Tokenizer::decode token id " + std::to_string(id) +
+            throw std::invalid_argument("BytePairTokenizer::decode token id " + std::to_string(id) +
                                         " contains a character outside the byte-level alphabet");
         }
         bytes.push_back(byte->second);
@@ -782,7 +797,7 @@ std::string Tokenizer::decode_token_bytes(int id, bool skip_special_tokens) cons
     return bytes;
 }
 
-int Tokenizer::token_id(std::string_view content) const {
+int BytePairTokenizer::token_id(std::string_view content) const {
     for (const AddedToken& token : added_tokens_) {
         if (token.content == content) { return token.id; }
     }
@@ -791,20 +806,20 @@ int Tokenizer::token_id(std::string_view content) const {
     throw std::out_of_range("tokenizer has no token '" + std::string(content) + "'");
 }
 
-bool Tokenizer::is_special_token(int id) const noexcept {
+bool BytePairTokenizer::is_special_token(int id) const noexcept {
     return std::any_of(added_tokens_.begin(), added_tokens_.end(),
                        [id](const AddedToken& token) { return token.id == id && token.special; });
 }
 
-bool Tokenizer::is_valid_token(int id) const noexcept {
+bool BytePairTokenizer::is_valid_token(int id) const noexcept {
     return id >= 0 && static_cast<std::size_t>(id) < valid_token_ids_.size() &&
            valid_token_ids_[static_cast<std::size_t>(id)];
 }
 
-bool Tokenizer::has_exact_token_domain(std::size_t size) const noexcept {
+bool BytePairTokenizer::has_exact_token_domain(std::size_t size) const noexcept {
     return valid_token_ids_.size() == size &&
            std::find(valid_token_ids_.begin(), valid_token_ids_.end(), false) ==
                valid_token_ids_.end();
 }
 
-} // namespace ninfer::targets::qwen3_8::frontend_internal
+} // namespace ninfer::text

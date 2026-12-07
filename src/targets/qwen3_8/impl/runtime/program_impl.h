@@ -31,7 +31,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 namespace image = qwen3_8::detail::continuation;
 
-void write_paged_layout(image::Writer& out, const qwen3_8::PagedKVCacheLayout& layout) {
+void write_paged_layout(state_image::Writer& out, const LayeredPagedKVCacheLayout& layout) {
     out.u32(layout.layers);
     out.u32(layout.max_context);
     out.i32(layout.kv_heads);
@@ -46,7 +46,7 @@ void write_paged_layout(image::Writer& out, const qwen3_8::PagedKVCacheLayout& l
     out.u8(static_cast<std::uint8_t>(layout.pool.spec.plane_order));
     out.u32(layout.pool.spec.logical_page_capacity);
     out.u64(layout.pool.spec.planes.size());
-    for (const auto& plane : layout.pool.spec.planes) { image::write_plane_spec(out, plane); }
+    for (const auto& plane : layout.pool.spec.planes) { state_image::write_plane_spec(out, plane); }
 }
 
 cache::Bytes make_compatibility_key(const SequencePlanImpl& plan, std::string_view model_id,
@@ -55,8 +55,8 @@ cache::Bytes make_compatibility_key(const SequencePlanImpl& plan, std::string_vi
     if (model_id.empty() || weights_id.empty() || artifact_fingerprint.size() != 32) {
         throw std::invalid_argument("continuation compatibility requires artifact identity");
     }
-    image::Writer out;
-    image::write_header(out, "qwen-continuation-abi");
+    state_image::Writer out;
+    image::kCodec.write_header(out, "qwen-continuation-abi");
     out.u32(image::kPrefillNumericsRevision);
     out.string(model_id);
     out.string(weights_id);
@@ -595,7 +595,7 @@ bool ProgramImplCore::can_admit_lane(std::uint32_t lane, const RequestPlan& plan
     if (!can_replace(decoder->text_kv.pool(), old_text, plan.impl_->text_kv_page_entitlement)) {
         return false;
     }
-    const qwen3_8::PagedKVCache* backend = backend_kv_cache();
+    const LayeredPagedKVCache* backend = backend_kv_cache();
     if (backend == nullptr) { return plan.impl_->backend_kv_page_entitlement == 0; }
     const std::uint32_t old_backend =
         sequence.kv && sequence.kv->backend ? sequence.kv->backend->page_entitlement() : 0;
@@ -641,7 +641,7 @@ bool ProgramImplCore::can_admit_lane_after_retained_eviction(std::uint32_t lane,
         return false;
     }
 
-    const qwen3_8::PagedKVCache* backend = backend_kv_cache();
+    const LayeredPagedKVCache* backend = backend_kv_cache();
     if (backend == nullptr) { return plan.impl_->backend_kv_page_entitlement == 0; }
     const std::uint32_t old_backend =
         sequence.kv && sequence.kv->backend ? sequence.kv->backend->page_entitlement() : 0;
@@ -650,7 +650,7 @@ bool ProgramImplCore::can_admit_lane_after_retained_eviction(std::uint32_t lane,
 }
 
 runtime::AdmissionResources ProgramImplCore::admission_capacity() const noexcept {
-    const qwen3_8::PagedKVCache* backend = backend_kv_cache();
+    const LayeredPagedKVCache* backend = backend_kv_cache();
     return runtime::AdmissionResources{
         .active_lanes     = max_concurrency,
         .main_kv_pages    = decoder->text_kv.pool().page_group_count(),
@@ -690,8 +690,8 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
     }
     if (request_plan.reuse != ReusePath::FullReset &&
         (!sequence.retained ||
-         !qwen3_8::detail::prefix_matches(prompt, sequence.ledger, sequence.prefix_identity,
-                                          request_plan.reuse_base))) {
+         !qwen_vl::prefix_matches(prompt, sequence.ledger, sequence.prefix_identity,
+                                  request_plan.reuse_base))) {
         throw std::logic_error("planned resident prefix is no longer reusable");
     }
     if (request_plan.reuse != ReusePath::FullReset && sequence.adapter != request_plan.adapter) {
@@ -821,7 +821,7 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
             if (request_plan.reuse == ReusePath::RestoreUserTurnAnchor) {
                 import_linear_attention_state(
                     decoder->linear_attention,
-                    LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
+                    LaneStateSlots::current_state_slot(sequence.lane, max_concurrency),
                     sequence.user_turn_anchor.linear_state, continuation_transfer, device.stream);
                 // The MTP bridge reads the previous hidden from turn_checkpoint_hidden, so the
                 // anchor lands there and the two restore paths stay identical downstream.
@@ -830,8 +830,8 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
                                       device.stream);
             } else {
                 decoder->linear_attention.copy_slot(
-                    LinearStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency),
-                    LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
+                    LaneStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency),
+                    LaneStateSlots::current_state_slot(sequence.lane, max_concurrency),
                     device.stream);
             }
             sequence.ledger.resize(base);
@@ -908,7 +908,7 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         request.prefill.emplace(std::move(prefill));
         auto& staged = *request.prefill;
         if (staged.vision_plan) {
-            staged.vision = std::make_unique<schedule::VisionPrefillSession>(
+            staged.vision = std::make_unique<VisionPrefillSession>(
                 device, leased_weights ? *leased_weights : *model.vision,
                 encoder_work ? *encoder_work : work, staged.prompt, *staged.vision_plan,
                 staged.transient);
@@ -1012,7 +1012,7 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
                              std::to_string(cancelled[row]));
         }
         fold_rows[row] = ops::GdnReplayFoldRow{
-            .linear_state_slot = LinearStateSlots::current_state_slot(lane, max_concurrency),
+            .linear_state_slot = LaneStateSlots::current_state_slot(lane, max_concurrency),
             .commit_columns    = static_cast<std::int32_t>(committed),
         };
         const bool partial_terminal =
@@ -1166,7 +1166,7 @@ bool ProgramImplCore::kv_reservation_fits(std::uint32_t text_pages,
     if (text_pages == 0) { return false; }
     if (!decoder->text_kv.pool().can_reserve(text_pages)) { return false; }
     if (backend_pages == 0) { return true; }
-    const qwen3_8::PagedKVCache* backend = backend_kv_cache();
+    const LayeredPagedKVCache* backend = backend_kv_cache();
     return backend != nullptr && backend->pool().can_reserve(backend_pages);
 }
 
@@ -1335,7 +1335,7 @@ std::size_t ProgramImplCore::retained_lane_resident_bytes(std::uint32_t lane) co
         return 0;
     }
     if (sequence.kv->backend) {
-        const qwen3_8::PagedKVCache* backend = backend_kv_cache();
+        const LayeredPagedKVCache* backend = backend_kv_cache();
         if (backend == nullptr || !sequence.kv->backend->valid() ||
             !sequence.kv->backend->belongs_to(backend->pool())) {
             return 0;
@@ -1440,7 +1440,7 @@ std::size_t ProgramImplCore::retained_lane_reused_bytes(
         if (!current_state || !checkpoint_state) return 0;
     }
     if (backend_tokens != 0) {
-        const qwen3_8::PagedKVCache* backend = backend_kv_cache();
+        const LayeredPagedKVCache* backend = backend_kv_cache();
         if (backend == nullptr || !sequence.kv->backend || !sequence.kv->backend->valid() ||
             !sequence.kv->backend->belongs_to(backend->pool())) {
             return 0;
@@ -1475,7 +1475,7 @@ void ProgramImplCore::evict_retained_lane(std::uint32_t lane) noexcept {
 std::vector<PromptBoundaryAlias>
 ProgramImplCore::boundary_aliases(const PreparedPromptData& prompt) const {
     try {
-        return image::boundary_aliases(continuation_compatibility_key, prompt);
+        return qwen_vl::boundary_aliases(image::kCodec, continuation_compatibility_key, prompt);
     } catch (...) { return {}; }
 }
 
@@ -1496,7 +1496,7 @@ cache::ContinuationImage ProgramImplCore::export_stable_continuation(
         throw std::logic_error("stable prefix state is incomplete");
     }
 
-    ResidentPrefixIdentity identity;
+    qwen_vl::ResidentPrefixIdentity identity;
     identity.assign(prompt);
     identity.truncate(frontier);
     std::vector<TokenId> ledger(prompt.token_ids.begin(),
@@ -1508,8 +1508,9 @@ cache::ContinuationImage ProgramImplCore::export_stable_continuation(
     out.format_version    = image::kTargetImageVersion;
     out.compatibility_key = continuation_compatibility_key;
     out.frontier_tokens   = frontier;
-    out.frontier_prefix_digest = image::prefix_filter_digest(prompt, frontier);
-    out.prefix_identity   = image::encode_prefix(ledger, identity.export_prefix(frontier));
+    out.frontier_prefix_digest = qwen_vl::prefix_filter_digest(image::kCodec, prompt, frontier);
+    out.prefix_identity =
+        qwen_vl::encode_prefix(image::kCodec, ledger, identity.export_prefix(frontier));
     out.frontier_metadata = image::encode_frontier(image::FrontierMetadata{
         .execution_frontier = frontier,
         .ledger_frontier = frontier,
@@ -1517,40 +1518,37 @@ cache::ContinuationImage ProgramImplCore::export_stable_continuation(
         .text_kv_valid = frontier,
         .backend_kv_valid = mtp_backend || dflash_backend ? frontier : 0U,
     });
-    out.boundary_metadata =
-        image::encode_boundary(image::BoundaryMetadata{.valid = false, .frontier = 0});
-    image::emit_paged(out.segments, "main.text_kv",
-                      export_paged_kv_logical(sequence.kv->text, frontier, continuation_transfer,
-                                              device.stream));
+    out.boundary_metadata = image::kCodec.encode_boundary(
+        image::kBoundaryKind, state_image::BoundaryMetadata{.valid = false, .frontier = 0});
+    image::kCodec.emit_paged(
+        out.segments, "main.text_kv",
+        export_paged_kv_logical(sequence.kv->text, frontier, continuation_transfer, device.stream));
     out.segments.emplace(
-        "main.gdn",
-        image::export_linear_segment(
-            decoder->linear_attention,
-            LinearStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency),
-            continuation_transfer, device.stream));
-    out.segments.emplace(
-        "main.tail_hidden",
-        image::encode_tensor(copy_tensor_to_host(sequence.turn_checkpoint_hidden,
+        "main.gdn", image::kCodec.export_linear_segment(
+                        decoder->linear_attention,
+                        LaneStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency),
+                        continuation_transfer, device.stream));
+    out.segments.emplace("main.tail_hidden", image::kCodec.encode_tensor(copy_tensor_to_host(
+                                                 sequence.turn_checkpoint_hidden,
                                                  continuation_transfer, device.stream)));
     if (mtp_backend) {
-        image::emit_paged(out.segments, "mtp.kv",
-                          export_paged_kv_logical(*sequence.kv->backend, frontier,
-                                                  continuation_transfer, device.stream));
+        image::kCodec.emit_paged(out.segments, "mtp.kv",
+                                 export_paged_kv_logical(*sequence.kv->backend, frontier,
+                                                         continuation_transfer, device.stream));
     }
     if (dflash_backend) {
         if (!dflash || (kDFlashFullContext && !sequence.kv->backend)) {
             throw std::logic_error("stable DFlash state is incomplete");
         }
         if constexpr (kDFlashFullContext) {
-            image::emit_paged(out.segments, "dflash.full_kv",
-                              export_paged_kv_logical(*sequence.kv->backend, frontier,
-                                                      continuation_transfer, device.stream));
+            image::kCodec.emit_paged(out.segments, "dflash.full_kv",
+                                     export_paged_kv_logical(*sequence.kv->backend, frontier,
+                                                             continuation_transfer, device.stream));
         }
-        out.segments.emplace(
-            "dflash.local",
-            image::encode_cyclic(export_cyclic_kv_lane(
-                dflash->turn_checkpoint_local, static_cast<std::int32_t>(sequence.lane),
-                continuation_transfer, device.stream)));
+        out.segments.emplace("dflash.local", image::kCodec.encode_cyclic(export_cyclic_kv_lane(
+                                                 dflash->turn_checkpoint_local,
+                                                 static_cast<std::int32_t>(sequence.lane),
+                                                 continuation_transfer, device.stream)));
     }
     return out;
 }
@@ -1613,14 +1611,15 @@ cache::ContinuationImage ProgramImplCore::export_lane_image(std::uint32_t lane,
     out.compatibility_key  = continuation_compatibility_key;
     out.frontier_tokens    = sequence.execution_frontier;
     out.boundary_tokens    = sequence.turn_checkpoint.valid ? sequence.turn_checkpoint.frontier : 0;
-    out.prefix_identity    = image::encode_prefix(
-        sequence.ledger, sequence.prefix_identity.export_prefix(sequence.ledger_frontier));
+    out.prefix_identity =
+        qwen_vl::encode_prefix(image::kCodec, sequence.ledger,
+                               sequence.prefix_identity.export_prefix(sequence.ledger_frontier));
     const auto prefix_snapshot = sequence.prefix_identity.export_prefix(sequence.ledger_frontier);
-    out.frontier_prefix_digest =
-        image::prefix_filter_digest(sequence.ledger, prefix_snapshot, sequence.execution_frontier);
+    out.frontier_prefix_digest = qwen_vl::prefix_filter_digest(
+        image::kCodec, sequence.ledger, prefix_snapshot, sequence.execution_frontier);
     if (sequence.turn_checkpoint.valid) {
-        out.boundary_prefix_digest = image::prefix_filter_digest(
-            sequence.ledger, prefix_snapshot, sequence.turn_checkpoint.frontier);
+        out.boundary_prefix_digest = qwen_vl::prefix_filter_digest(
+            image::kCodec, sequence.ledger, prefix_snapshot, sequence.turn_checkpoint.frontier);
     }
     out.frontier_metadata = image::encode_frontier(image::FrontierMetadata{
         .execution_frontier = sequence.execution_frontier,
@@ -1631,58 +1630,54 @@ cache::ContinuationImage ProgramImplCore::export_lane_image(std::uint32_t lane,
         .mtp_drafts         = std::vector<TokenId>(sequence.mtp_drafts.begin(),
                                                    sequence.mtp_drafts.begin() + sequence.mtp_draft_count),
     });
-    out.boundary_metadata = image::encode_boundary(image::BoundaryMetadata{
-        .valid = sequence.turn_checkpoint.valid,
-        .frontier = sequence.turn_checkpoint.frontier,
-    });
+    out.boundary_metadata = image::kCodec.encode_boundary(
+        image::kBoundaryKind, state_image::BoundaryMetadata{
+                                  .valid    = sequence.turn_checkpoint.valid,
+                                  .frontier = sequence.turn_checkpoint.frontier,
+                              });
 
-    image::emit_paged(out.segments, "main.text_kv",
-                      export_paged_kv_logical(sequence.kv->text, sequence.text_kv_valid, transfer,
-                                              stream));
-    out.segments.emplace(
-        "main.gdn",
-        image::export_linear_segment(
-            decoder->linear_attention,
-            LinearStateSlots::current_state_slot(sequence.lane, max_concurrency), transfer,
-            stream));
-    out.segments.emplace("main.tail_hidden",
-                          image::encode_tensor(
-                              copy_tensor_to_host(sequence.tail_hidden, transfer, stream)));
+    image::kCodec.emit_paged(
+        out.segments, "main.text_kv",
+        export_paged_kv_logical(sequence.kv->text, sequence.text_kv_valid, transfer, stream));
+    out.segments.emplace("main.gdn",
+                         image::kCodec.export_linear_segment(
+                             decoder->linear_attention,
+                             LaneStateSlots::current_state_slot(sequence.lane, max_concurrency),
+                             transfer, stream));
+    out.segments.emplace("main.tail_hidden", image::kCodec.encode_tensor(copy_tensor_to_host(
+                                                 sequence.tail_hidden, transfer, stream)));
     if (sequence.turn_checkpoint.valid) {
-        out.segments.emplace(
-            "checkpoint.gdn",
-            image::export_linear_segment(
-                decoder->linear_attention,
-                LinearStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency),
-                transfer, stream));
-        out.segments.emplace(
-            "checkpoint.hidden",
-            image::encode_tensor(
-                copy_tensor_to_host(sequence.turn_checkpoint_hidden, transfer, stream)));
+        out.segments.emplace("checkpoint.gdn", image::kCodec.export_linear_segment(
+                                                   decoder->linear_attention,
+                                                   LaneStateSlots::turn_checkpoint_state_slot(
+                                                       sequence.lane, max_concurrency),
+                                                   transfer, stream));
+        out.segments.emplace("checkpoint.hidden",
+                             image::kCodec.encode_tensor(copy_tensor_to_host(
+                                 sequence.turn_checkpoint_hidden, transfer, stream)));
     }
     if (mtp_backend) {
-        image::emit_paged(out.segments, "mtp.kv",
-                          export_paged_kv_logical(*sequence.kv->backend, sequence.mtp_kv_valid,
-                                                  transfer, stream));
+        image::kCodec.emit_paged(out.segments, "mtp.kv",
+                                 export_paged_kv_logical(*sequence.kv->backend,
+                                                         sequence.mtp_kv_valid, transfer, stream));
     }
     if (dflash_backend) {
         if (!dflash) { throw std::logic_error("DFlash continuation has no persistent state"); }
         if constexpr (kDFlashFullContext) {
-            image::emit_paged(out.segments, "dflash.full_kv",
-                              export_paged_kv_logical(*sequence.kv->backend,
-                                                      sequence.dflash_context_frontier, transfer,
-                                                      stream));
+            image::kCodec.emit_paged(out.segments, "dflash.full_kv",
+                                     export_paged_kv_logical(*sequence.kv->backend,
+                                                             sequence.dflash_context_frontier,
+                                                             transfer, stream));
         }
         out.segments.emplace(
             "dflash.local",
-            image::encode_cyclic(export_cyclic_kv_lane(
+            image::kCodec.encode_cyclic(export_cyclic_kv_lane(
                 dflash->local, static_cast<std::int32_t>(sequence.lane), transfer, stream)));
         if (sequence.turn_checkpoint.valid) {
-            out.segments.emplace(
-                "dflash.checkpoint_local",
-                image::encode_cyclic(export_cyclic_kv_lane(
-                    dflash->turn_checkpoint_local, static_cast<std::int32_t>(sequence.lane),
-                    transfer, stream)));
+            out.segments.emplace("dflash.checkpoint_local",
+                                 image::kCodec.encode_cyclic(export_cyclic_kv_lane(
+                                     dflash->turn_checkpoint_local,
+                                     static_cast<std::int32_t>(sequence.lane), transfer, stream)));
         }
     }
     return out;
@@ -1707,7 +1702,8 @@ ProgramImplCore::preflight_continuation_metadata(
         }
         const auto frontier = static_cast<std::uint32_t>(candidate.frontier_tokens);
         if (frontier <= prompt.token_ids.size() &&
-            image::prefix_filter_digest(prompt, frontier) == candidate.frontier_prefix_digest) {
+            qwen_vl::prefix_filter_digest(image::kCodec, prompt, frontier) ==
+                candidate.frontier_prefix_digest) {
             return frontier;
         }
         if (candidate.boundary_tokens == 0 ||
@@ -1716,7 +1712,7 @@ ProgramImplCore::preflight_continuation_metadata(
         }
         const auto boundary = static_cast<std::uint32_t>(candidate.boundary_tokens);
         return boundary < prompt.token_ids.size() &&
-                       image::prefix_filter_digest(prompt, boundary) ==
+                       qwen_vl::prefix_filter_digest(image::kCodec, prompt, boundary) ==
                            candidate.boundary_prefix_digest
                    ? boundary
                    : 0;
@@ -1730,18 +1726,18 @@ std::set<std::string> ProgramImplCore::continuation_segment_inventory(bool bound
                                                                      bool mtp_backend,
                                                                      bool dflash_backend) const {
     std::set<std::string> names{"main.gdn", "main.tail_hidden"};
-    image::paged_segment_names("main.text_kv", decoder->text_kv.pool().plane_count(), names);
+    state_image::paged_segment_names("main.text_kv", decoder->text_kv.pool().plane_count(), names);
     if (boundary_valid) {
         names.emplace("checkpoint.gdn");
         names.emplace("checkpoint.hidden");
     }
     if (mtp_backend) {
-        image::paged_segment_names("mtp.kv", backend_kv_cache()->pool().plane_count(), names);
+        state_image::paged_segment_names("mtp.kv", backend_kv_cache()->pool().plane_count(), names);
     }
     if (dflash_backend) {
         if constexpr (kDFlashFullContext) {
-            image::paged_segment_names("dflash.full_kv", backend_kv_cache()->pool().plane_count(),
-                                       names);
+            state_image::paged_segment_names("dflash.full_kv",
+                                             backend_kv_cache()->pool().plane_count(), names);
         }
         names.emplace("dflash.local");
         if (boundary_valid) { names.emplace("dflash.checkpoint_local"); }
@@ -1762,8 +1758,8 @@ ProgramImplCore::preflight_continuation(const cache::ContinuationImage& candidat
 
         const image::FrontierMetadata metadata =
             image::decode_frontier(candidate.frontier_metadata);
-        const image::BoundaryMetadata boundary =
-            image::decode_boundary(candidate.boundary_metadata);
+        const state_image::BoundaryMetadata boundary =
+            image::kCodec.decode_boundary(image::kBoundaryKind, candidate.boundary_metadata);
         const std::uint32_t frontier = metadata.execution_frontier;
         const bool prefix_only = metadata.ledger_frontier == frontier;
         if (frontier == 0 || frontier > capacity || candidate.frontier_tokens != frontier ||
@@ -1774,17 +1770,17 @@ ProgramImplCore::preflight_continuation(const cache::ContinuationImage& candidat
             return 0;
         }
 
-        image::PrefixData prefix =
-            image::decode_prefix(candidate.prefix_identity, metadata.ledger_frontier);
+        qwen_vl::PrefixData prefix = qwen_vl::decode_prefix(
+            image::kCodec, candidate.prefix_identity, metadata.ledger_frontier);
         if (divergence_tokens != nullptr) {
-            *divergence_tokens = qwen3_8::detail::prefix_divergence_tokens(prompt, prefix.ledger);
+            *divergence_tokens = qwen_vl::prefix_divergence_tokens(prompt, prefix.ledger);
         }
         if (prefix.ledger.size() != metadata.ledger_frontier ||
-            image::prefix_filter_digest(prefix.ledger, prefix.identity, frontier) !=
-                candidate.frontier_prefix_digest ||
-            (boundary.valid &&
-             image::prefix_filter_digest(prefix.ledger, prefix.identity, boundary.frontier) !=
-                 candidate.boundary_prefix_digest) ||
+            qwen_vl::prefix_filter_digest(image::kCodec, prefix.ledger, prefix.identity,
+                                          frontier) != candidate.frontier_prefix_digest ||
+            (boundary.valid && qwen_vl::prefix_filter_digest(image::kCodec, prefix.ledger,
+                                                             prefix.identity, boundary.frontier) !=
+                                   candidate.boundary_prefix_digest) ||
             (!boundary.valid && !candidate.boundary_prefix_digest.empty())) {
             return 0;
         }
@@ -1802,9 +1798,9 @@ ProgramImplCore::preflight_continuation(const cache::ContinuationImage& candidat
                 return 0;
             }
         }
-        ResidentPrefixIdentity resident_identity;
+        qwen_vl::ResidentPrefixIdentity resident_identity;
         resident_identity.restore(std::move(prefix.identity));
-        const std::uint32_t reusable_depth = qwen3_8::detail::continuation_reuse_depth(
+        const std::uint32_t reusable_depth = qwen_vl::continuation_reuse_depth(
             prompt, prefix.ledger, resident_identity, frontier,
             boundary.valid ? std::optional<std::uint32_t>(boundary.frontier) : std::nullopt);
         if (reusable_depth == 0) { return 0; }
@@ -1845,41 +1841,40 @@ ProgramImplCore::decode_continuation(const cache::ContinuationImage& candidate) 
     // tensor extents. No lane state, no device memory, no CUDA call - see the class comment on
     // DecodedContinuation for why that matters.
     const image::FrontierMetadata metadata = image::decode_frontier(candidate.frontier_metadata);
-    const image::BoundaryMetadata boundary = image::decode_boundary(candidate.boundary_metadata);
+    const state_image::BoundaryMetadata boundary =
+        image::kCodec.decode_boundary(image::kBoundaryKind, candidate.boundary_metadata);
     const bool mtp_backend                 = speculative_backend == SpeculativeBackend::Mtp;
     const bool dflash_backend              = speculative_backend == SpeculativeBackend::DFlash;
 
     auto out     = std::make_shared<DecodedContinuation>();
-    out->text_kv = image::decode_paged(candidate.segments, "main.text_kv", decoder->text_kv.pool(),
-                                       metadata.text_kv_valid);
+    out->text_kv = image::kCodec.decode_paged(candidate.segments, "main.text_kv",
+                                              decoder->text_kv.pool(), metadata.text_kv_valid);
     out->current_gdn =
-        image::decode_linear(candidate.segments.at("main.gdn"), decoder->linear_attention);
-    out->tail_hidden = image::decode_tensor(candidate.segments.at("main.tail_hidden"),
-                                            sequences[0].tail_hidden.bytes());
+        image::kCodec.decode_linear(candidate.segments.at("main.gdn"), decoder->linear_attention);
+    out->tail_hidden = image::kCodec.decode_tensor(candidate.segments.at("main.tail_hidden"),
+                                                   sequences[0].tail_hidden.bytes());
     if (boundary.valid) {
-        out->checkpoint_gdn.emplace(image::decode_linear(candidate.segments.at("checkpoint.gdn"),
-                                                         decoder->linear_attention));
+        out->checkpoint_gdn.emplace(image::kCodec.decode_linear(
+            candidate.segments.at("checkpoint.gdn"), decoder->linear_attention));
         out->checkpoint_hidden.emplace(
-            image::decode_tensor(candidate.segments.at("checkpoint.hidden"),
-                                 sequences[0].turn_checkpoint_hidden.bytes()));
+            image::kCodec.decode_tensor(candidate.segments.at("checkpoint.hidden"),
+                                        sequences[0].turn_checkpoint_hidden.bytes()));
     }
     if (mtp_backend) {
-        out->backend_kv.emplace(image::decode_paged(candidate.segments, "mtp.kv",
-                                                    backend_kv_cache()->pool(),
-                                                    metadata.backend_kv_valid));
+        out->backend_kv.emplace(image::kCodec.decode_paged(
+            candidate.segments, "mtp.kv", backend_kv_cache()->pool(), metadata.backend_kv_valid));
     } else if (dflash_backend) {
         if (!dflash) { throw std::invalid_argument("DFlash continuation state is unavailable"); }
         if constexpr (kDFlashFullContext) {
-            out->backend_kv.emplace(image::decode_paged(candidate.segments, "dflash.full_kv",
-                                                        backend_kv_cache()->pool(),
-                                                        metadata.backend_kv_valid));
+            out->backend_kv.emplace(image::kCodec.decode_paged(candidate.segments, "dflash.full_kv",
+                                                               backend_kv_cache()->pool(),
+                                                               metadata.backend_kv_valid));
         }
         out->dflash_local.emplace(
-            image::decode_cyclic(candidate.segments.at("dflash.local"), dflash->local));
+            image::kCodec.decode_cyclic(candidate.segments.at("dflash.local"), dflash->local));
         if (boundary.valid) {
-            out->dflash_checkpoint_local.emplace(
-                image::decode_cyclic(candidate.segments.at("dflash.checkpoint_local"),
-                                     dflash->turn_checkpoint_local));
+            out->dflash_checkpoint_local.emplace(image::kCodec.decode_cyclic(
+                candidate.segments.at("dflash.checkpoint_local"), dflash->turn_checkpoint_local));
         }
     }
     return out;
@@ -1909,8 +1904,8 @@ ContinuationRestoreFailure ProgramImplCore::import_continuation_lane(
 
         const image::FrontierMetadata metadata =
             image::decode_frontier(candidate.frontier_metadata);
-        const image::BoundaryMetadata boundary =
-            image::decode_boundary(candidate.boundary_metadata);
+        const state_image::BoundaryMetadata boundary =
+            image::kCodec.decode_boundary(image::kBoundaryKind, candidate.boundary_metadata);
         const std::uint32_t frontier = metadata.execution_frontier;
         const bool prefix_only = metadata.ledger_frontier == frontier;
         if (frontier == 0 || frontier > capacity || candidate.frontier_tokens != frontier ||
@@ -1920,8 +1915,8 @@ ContinuationRestoreFailure ProgramImplCore::import_continuation_lane(
             (boundary.valid && (boundary.frontier == 0 || boundary.frontier > frontier))) {
             return Failure::MetadataMismatch;
         }
-        image::PrefixData prefix =
-            image::decode_prefix(candidate.prefix_identity, metadata.ledger_frontier);
+        qwen_vl::PrefixData prefix = qwen_vl::decode_prefix(
+            image::kCodec, candidate.prefix_identity, metadata.ledger_frontier);
         if (prefix.ledger.size() != metadata.ledger_frontier) { return Failure::DecodeFailed; }
 
         if (!prefix_only) {
@@ -1939,14 +1934,13 @@ ContinuationRestoreFailure ProgramImplCore::import_continuation_lane(
             }
         }
 
-        ResidentPrefixIdentity resident_identity;
+        qwen_vl::ResidentPrefixIdentity resident_identity;
         resident_identity.restore(std::move(prefix.identity));
-        const bool frontier_matches = qwen3_8::detail::prefix_matches(
-            prompt, prefix.ledger, resident_identity, frontier);
+        const bool frontier_matches =
+            qwen_vl::prefix_matches(prompt, prefix.ledger, resident_identity, frontier);
         const bool boundary_matches =
             boundary.valid && boundary.frontier < prompt.token_ids.size() &&
-            qwen3_8::detail::prefix_matches(
-                prompt, prefix.ledger, resident_identity, boundary.frontier);
+            qwen_vl::prefix_matches(prompt, prefix.ledger, resident_identity, boundary.frontier);
         std::uint32_t verified_depth = 0;
         if (frontier_matches) {
             verified_depth = frontier;
@@ -2031,7 +2025,7 @@ ContinuationRestoreFailure ProgramImplCore::import_continuation_lane(
         }
         import_linear_attention_state(
             decoder->linear_attention,
-            LinearStateSlots::current_state_slot(sequence.lane, max_concurrency), current_gdn,
+            LaneStateSlots::current_state_slot(sequence.lane, max_concurrency), current_gdn,
             continuation_transfer, device.stream);
         copy_tensor_to_device(sequence.tail_hidden, tail_hidden, continuation_transfer,
                               device.stream);
@@ -2041,7 +2035,7 @@ ContinuationRestoreFailure ProgramImplCore::import_continuation_lane(
         // checkpoint there and planning would reset it to a cold prefill.
         import_linear_attention_state(
             decoder->linear_attention,
-            LinearStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency),
+            LaneStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency),
             boundary.valid ? *checkpoint_gdn : current_gdn, continuation_transfer, device.stream);
         copy_tensor_to_device(sequence.turn_checkpoint_hidden,
                               boundary.valid ? *checkpoint_hidden : tail_hidden,
@@ -2162,7 +2156,7 @@ void ProgramImplCore::stage_turn_checkpoint(SequenceState& sequence) {
 
     const LinearAttentionStatePool& states = decoder->linear_attention;
     const std::int32_t checkpoint_slot =
-        LinearStateSlots::turn_checkpoint_state_slot(lane, max_concurrency);
+        LaneStateSlots::turn_checkpoint_state_slot(lane, max_concurrency);
     std::uint8_t* base       = checkpoint_staging_base(lane);
     std::uint8_t* conv       = base + checkpoint_hidden_bytes();
     std::uint8_t* recurrent  = conv + checkpoint_conv_bytes();
@@ -2251,7 +2245,7 @@ bool ProgramImplCore::upload_ring_checkpoint(SequenceState& sequence, std::uint3
 
     LinearAttentionStatePool& states = decoder->linear_attention;
     const std::int32_t checkpoint_slot =
-        LinearStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency);
+        LaneStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency);
     CUDA_CHECK(cudaMemcpyAsync(sequence.turn_checkpoint_hidden.data, entry->hidden.data(),
                                entry->hidden.size(), cudaMemcpyHostToDevice, device.stream));
     for (std::uint32_t layer = 0; layer < states.layer_count(); ++layer) {
@@ -2269,7 +2263,7 @@ bool ProgramImplCore::upload_ring_checkpoint(SequenceState& sequence, std::uint3
     return true;
 }
 
-qwen3_8::PagedKVCache* ProgramImplCore::backend_kv_cache() noexcept {
+LayeredPagedKVCache* ProgramImplCore::backend_kv_cache() noexcept {
     if (speculative_backend == SpeculativeBackend::Mtp) { return decoder->mtp_cache(); }
     if (speculative_backend == SpeculativeBackend::DFlash && dflash && dflash->full) {
         return &*dflash->full;
@@ -2277,7 +2271,7 @@ qwen3_8::PagedKVCache* ProgramImplCore::backend_kv_cache() noexcept {
     return nullptr;
 }
 
-const qwen3_8::PagedKVCache* ProgramImplCore::backend_kv_cache() const noexcept {
+const LayeredPagedKVCache* ProgramImplCore::backend_kv_cache() const noexcept {
     if (speculative_backend == SpeculativeBackend::Mtp) { return decoder->mtp_cache(); }
     if (speculative_backend == SpeculativeBackend::DFlash && dflash && dflash->full) {
         return &*dflash->full;
@@ -2308,7 +2302,7 @@ void ProgramImplCore::reserve_sequence_kv(SequenceState& sequence, std::uint32_t
         .pool             = &decoder->text_kv.pool(),
         .page_entitlement = text_pages,
     };
-    if (qwen3_8::PagedKVCache* backend = backend_kv_cache();
+    if (LayeredPagedKVCache* backend = backend_kv_cache();
         backend != nullptr && backend_pages != 0) {
         reservations[count++] = PagedKVReservation{
             .pool             = &backend->pool(),
@@ -2430,12 +2424,12 @@ void ProgramImplCore::release_sequence_growth_entitlement(SequenceState& sequenc
     if (sequence.kv->backend) { sequence.kv->backend->cancel_unmapped_entitlement(); }
 }
 
-qwen3_8::PagedKVCacheView ProgramImplCore::text_kv_view(const SequenceState& sequence) const {
+LayeredPagedKVCacheView ProgramImplCore::text_kv_view(const SequenceState& sequence) const {
     if (!sequence.kv) { throw std::logic_error("sequence has no KV allocation bundle"); }
     return decoder->text_kv.execution_view(sequence.kv->text);
 }
 
-qwen3_8::PagedKVCacheView ProgramImplCore::mtp_kv_view(const SequenceState& sequence) const {
+LayeredPagedKVCacheView ProgramImplCore::mtp_kv_view(const SequenceState& sequence) const {
     if (speculative_backend != SpeculativeBackend::Mtp) { return {}; }
     if (decoder->mtp_cache() == nullptr || !sequence.kv || !sequence.kv->backend) {
         throw std::logic_error("sequence has no MTP KV allocation");
@@ -2450,7 +2444,7 @@ void ProgramImplCore::set_device_i32(Tensor& tensor, std::int32_t value) {
 
 void ProgramImplCore::ordered_reset(SequenceState& sequence) {
     decoder->linear_attention.zero_slot(
-        LinearStateSlots::current_state_slot(sequence.lane, max_concurrency), device.stream);
+        LaneStateSlots::current_state_slot(sequence.lane, max_concurrency), device.stream);
     work.reset();
     set_device_i32(io.pos, 0);
     set_device_i32(io.rope_pos, 0);
@@ -2468,7 +2462,7 @@ void ProgramImplCore::prepare_graphs() {
     std::vector<PagedKVAllocation> text_capture_allocations;
     std::vector<PagedKVAllocation> mtp_capture_allocations;
     std::vector<PagedKVAllocation> dflash_capture_allocations;
-    const auto reserve_capture_rows = [&](qwen3_8::PagedKVCache& cache,
+    const auto reserve_capture_rows = [&](LayeredPagedKVCache& cache,
                                           std::vector<PagedKVAllocation>& allocations,
                                           const char* label) {
         PagedKVPool& pool = cache.pool();
@@ -2525,7 +2519,7 @@ void ProgramImplCore::prepare_graphs() {
             CUDA_CHECK(cudaMemsetAsync(tensor.data, 0, tensor.bytes(), device.stream));
         }
     };
-    const auto zero_capture_pages = [&](qwen3_8::PagedKVCache& cache,
+    const auto zero_capture_pages = [&](LayeredPagedKVCache& cache,
                                         const std::vector<PagedKVAllocation>& allocations,
                                         std::uint32_t batch_size) {
         std::vector<std::int32_t> pages;
@@ -2560,7 +2554,7 @@ void ProgramImplCore::prepare_graphs() {
         }
         for (std::uint32_t row = 0; row < batch_size; ++row) {
             decoder->linear_attention.zero_slot(
-                LinearStateSlots::current_state_slot(row, max_concurrency), device.stream);
+                LaneStateSlots::current_state_slot(row, max_concurrency), device.stream);
             if (dflash) {
                 zero_cyclic_lane(dflash->local, row);
                 const Tensor pending =
@@ -2960,8 +2954,8 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             static_cast<const ops::SamplingConfig*>(
                 sampling_config.slice(1, static_cast<std::int32_t>(sequence.lane), 1).data),
             &sequence.turn_checkpoint_hidden,
-            LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
-            LinearStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency),
+            LaneStateSlots::current_state_slot(sequence.lane, max_concurrency),
+            LaneStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency),
             staged.initial_mtp_extent,
             dflash_host_ingress,
             adapter_selection(sequence.adapter),
@@ -3009,10 +3003,9 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                 mark_workspace_usage(workspace_plan.dflash_context);
             }
             schedule::PrefillChunkResult result;
-            const std::optional<std::uint32_t> capture_frontier =
-                image::next_prefill_checkpoint(staged.cursor, staged.capture_frontiers,
-                                               staged.turn_checkpoint_capture_frontier,
-                                               staged.user_turn_capture_frontier);
+            const std::optional<std::uint32_t> capture_frontier = qwen_vl::next_prefill_checkpoint(
+                staged.cursor, staged.capture_frontiers, staged.turn_checkpoint_capture_frontier,
+                staged.user_turn_capture_frontier);
             if (staged.prompt.has_media()) {
                 if (staged.vision && !encoder_work) {
                     mark_workspace_usage(workspace_plan.vision_encode);
@@ -3047,7 +3040,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                 UserTurnAnchor anchor;
                 anchor.linear_state = export_linear_attention_state(
                     decoder->linear_attention,
-                    LinearStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency),
+                    LaneStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency),
                     continuation_transfer, device.stream);
                 anchor.tail_hidden = copy_tensor_to_host(sequence.turn_checkpoint_hidden,
                                                          continuation_transfer, device.stream);

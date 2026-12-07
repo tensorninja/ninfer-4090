@@ -473,7 +473,7 @@ source 或同时维护的新旧测试。
 |---|---|
 | `src/targets/qwen3_8/impl/runtime/text_context_impl.h` | include `softmax_attention.h`；Text/MTP 调用 `causal_softmax_attention` 或 `_cached`；standalone cache 写调用 `kv_cache_append` |
 | `src/targets/qwen3_8/impl/runtime/layouts_impl.h` | capacity 查询改用 geometry 和新 entry 名称 |
-| `src/targets/qwen3_8/impl/runtime/vision_context_impl.h` | include `softmax_attention.h`；调用 `packed_softmax_attention`，不向 Op 传递 Vision 身份 |
+| `src/targets/qwen_vl/vision_encoder.cpp` | include `softmax_attention.h`；调用 `packed_softmax_attention`，不向 Op 传递 Vision 身份 |
 | `src/targets/qwen3_8/impl/runtime/dflash_impl.h` | full route 调用 `context_softmax_attention`；local route 调用 `sliding_window_attention` |
 | `src/targets/qwen3_8/impl/runtime/workspace_recipe.h` | target-local region 名可保留模型含义；Op capacity 和 shape 使用统一 geometry |
 

@@ -2,7 +2,6 @@
 #include "targets/qwen3_8/impl/runtime/instance.h"
 // Qwen3.8 family runtime implementation; instantiated only by exact variants.
 
-#include "targets/qwen3_8/impl/runtime/linear_state_slots.h"
 
 #include "core/arena.h"
 #include "core/device.h"
@@ -176,17 +175,15 @@ struct DFlashFeatureSink {
     void consume_prefill_chunk(std::int32_t tokens, bool turn_checkpoint);
 };
 
-class VisionPrefillSession;
-
 class TextContext {
 public:
     TextContext(DeviceContext& ctx, const LoadedModelData& weights, WorkspaceArena& work,
-                qwen3_8::PagedKVCacheView kv, LinearAttentionStatePool& state,
+                LayeredPagedKVCacheView kv, LinearAttentionStatePool& state,
                 qwen3_8::RoundState& io, Tensor& prefill_hidden, std::uint32_t prefill_chunk,
                 std::uint32_t text_kv_base,
-                qwen3_8::PagedKVCacheView mtp_kv           = qwen3_8::PagedKVCacheView(),
-                const qwen3_8::PagedKVCache* batch_text_kv = nullptr,
-                const qwen3_8::PagedKVCache* batch_mtp_kv  = nullptr);
+                LayeredPagedKVCacheView mtp_kv           = LayeredPagedKVCacheView(),
+                const LayeredPagedKVCache* batch_text_kv = nullptr,
+                const LayeredPagedKVCache* batch_mtp_kv  = nullptr);
     ~TextContext();
 
     TextContext(const TextContext&)            = delete;
@@ -388,10 +385,10 @@ private:
     DeviceContext& ctx_;
     const LoadedModelData& weights_;
     WorkspaceArena& work_;
-    qwen3_8::PagedKVCacheView kv_;
-    qwen3_8::PagedKVCacheView mtp_kv_;
-    const qwen3_8::PagedKVCache* batch_text_kv_ = nullptr;
-    const qwen3_8::PagedKVCache* batch_mtp_kv_  = nullptr;
+    LayeredPagedKVCacheView kv_;
+    LayeredPagedKVCacheView mtp_kv_;
+    const LayeredPagedKVCache* batch_text_kv_ = nullptr;
+    const LayeredPagedKVCache* batch_mtp_kv_  = nullptr;
     LinearAttentionStatePool& state_;
     qwen3_8::RoundState& io_;
     Tensor& prefill_hidden_;

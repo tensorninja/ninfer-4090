@@ -264,4 +264,25 @@ Sha256Digest Sha256::finish() {
     return digest;
 }
 
+Sha256Digest sha256(std::span<const std::uint8_t> bytes) {
+    Sha256 hash;
+    hash.update(std::as_bytes(bytes));
+    return hash.finish();
+}
+
+Sha256Digest sha256(std::string_view bytes) {
+    return sha256(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()),
+                                                bytes.size()));
+}
+
+std::string sha256_hex(const Sha256Digest& digest) {
+    constexpr char kHex[] = "0123456789abcdef";
+    std::string out(digest.size() * 2, '\0');
+    for (std::size_t i = 0; i < digest.size(); ++i) {
+        out[2 * i]     = kHex[digest[i] >> 4U];
+        out[2 * i + 1] = kHex[digest[i] & 0x0fU];
+    }
+    return out;
+}
+
 } // namespace ninfer::artifact

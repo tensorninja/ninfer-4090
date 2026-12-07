@@ -7,6 +7,7 @@
 #    error "NINFER_QWEN38_RUNTIME_NS must be a unique identifier for this instantiation"
 #endif
 
+#include "targets/qwen_vl/vision_encoder.h"
 #include <ninfer/targets/qwen3_8/runtime.h>
 
 namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS {
@@ -26,6 +27,8 @@ using FullAttentionProjectionWeights = typename Variant::FullAttentionProjection
 using GdnProjectionWeights           = typename Variant::GdnProjectionWeights;
 using VisionWeights                  = typename Variant::VisionWeights;
 using GraphExecutionProfile          = typename Variant::GraphExecutionProfile;
+using VisionEncoder                  = qwen_vl::VisionEncoder<VisionConfig::output_hidden>;
+using VisionPrefillSession           = qwen_vl::VisionPrefillSession<VisionConfig::output_hidden>;
 
 using SequencePlan    = qwen3_8::SequencePlan<Variant>;
 using SequencePlanner = qwen3_8::SequencePlanner<Variant>;

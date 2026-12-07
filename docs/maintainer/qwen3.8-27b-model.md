@@ -637,12 +637,15 @@ complete artifact inventory is still validated before these resident views are p
 | block convolution, top-k and candidate-path Ops | `include/ninfer/ops/block_dynamic_conv.h`, `include/ninfer/ops/candidate_path.h` |
 | split attention projection, staged GDN projection/control, dense post-mixer leaves, leaf workspace, and graph frontier ranges | `src/targets/qwen3_8_27b/impl/variant.h`, `impl/variant.cpp` |
 | Text/MTP/Vision execution, planning, Program lifecycle, workspace composition, prefix/state transactions, and graph mechanics | `src/targets/qwen3_8/impl/runtime/` |
-| tokenizer, template, multimodal processing, output decoder | `src/targets/qwen3_8/impl/frontend/` |
+| tokenizer, template, multimodal processing, output decoder | `src/targets/qwen3_8/impl/frontend/` (byte-level BPE engine: `src/text/byte_level_bpe.*`; image/video preprocessing: `src/media/qwen_vl/preprocess.*`) |
+| prompt structure, Vision placeholders and MRoPE positions | `src/targets/qwen_vl/prompt.*` |
 | mathematical and explicit local-state Op contracts/implementations | `include/ninfer/ops/`, `src/ops/` |
-| growing GQA paged cache pools, allocations, and per-layer views | `src/core/paged_kv_cache.*` |
-| GDN layout/views/reset/copy and Text/MTP/GDN composition | `src/targets/qwen3_8/export/ninfer/targets/qwen3_8/decoder_state.h`, `src/targets/qwen3_8/impl/state/decoder_state.cpp` |
-| fixed all-layer GDN state pool, ReplaySSM record arena, and Fold contract | `src/core/linear_attention_state.*`, `src/core/gdn_replay_records.*`, `include/ninfer/ops/gdn_replay.h`, `src/ops/linear_attention/gated_delta_net/replay.cpp` |
-| generated-round buffer schema, MTP alignment, and Vision control | `src/targets/qwen3_8/export/ninfer/targets/qwen3_8/`, `src/targets/qwen3_8/impl/state/round_state.cpp`, `src/targets/qwen3_8/impl/vision/control.cpp` |
+| growing GQA paged cache pools, allocations, and per-layer views | `src/core/paged_kv_cache.*`, `src/core/paged_kv_layers.*` |
+| Text/MTP/GDN state composition | `src/targets/qwen3_8/export/ninfer/targets/qwen3_8/decoder_state.h`, `src/targets/qwen3_8/impl/state/decoder_state.cpp` |
+| continuation image segment codecs; resident prefix identity, prefix segment and stable-prefix aliases; family image kinds and version | `src/core/state_image_codec.*`; `src/targets/qwen_vl/prefix_identity.*`; `src/targets/qwen3_8/impl/runtime/continuation_image.h` |
+| fixed all-layer GDN state pool and lane slot mapping, ReplaySSM record arena, and Fold contract | `src/core/linear_attention_state.*`, `src/core/gdn_replay_records.*`, `include/ninfer/ops/gdn_replay.h`, `src/ops/linear_attention/gated_delta_net/replay.cpp` |
+| generated-round buffer schema and MTP alignment | `src/targets/qwen3_8/export/ninfer/targets/qwen3_8/`, `src/targets/qwen3_8/impl/state/round_state.cpp` |
+| Vision tower geometry and binding, per-item Vision control, and the `VisionEncoder<OutHidden>` with its prefill session | `src/targets/qwen_vl/vision_weights.*`, `vision_control.*`, `vision_encoder.*` |
 | `.ninfer` tensor assignment and binding | [`qwen3.8-27b-artifact.md`](qwen3.8-27b-artifact.md), `tools/reference/qwen3_8_27b/bindings.py` |
 | native `.ninfer` converter and verifier | `tools/convert/qwen3_8_27b` |
 | artifact-native Python Text/Vision/MTP reference and FP32 DFlash 2 oracle | `tools/reference/qwen3_8_27b` |

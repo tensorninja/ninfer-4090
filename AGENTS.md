@@ -317,8 +317,13 @@ them, but must update the corresponding active authorities and affected implemen
   in-tree applications and owning host values. NInfer does not currently install or export a C++
   SDK. `include/ninfer/ops/` contains repository-internal semantic Op contracts.
 - `src/core` owns device primitives, tensors/views, checked layouts, arenas, graph RAII, physical
-  KV-cache containers (paged pools and the cyclic rings Inkling's sliding visits use), raw transfer
+  KV-cache containers (paged pools, the layered paged caches of attention stacks, and the cyclic
+  rings Inkling's sliding visits use), linear-attention state pools with their lane slot mapping,
+  the `state_image` byte codec for those containers' continuation segments, raw transfer
   mechanisms, and the `l2_prefetch` cache hint.
+- `src/text` owns Unicode normalization and the byte-level BPE engine over a tokenizer.json
+  vocabulary, merges, optional NFC normalizer and added tokens; families own their resources,
+  templates and token semantics.
 - `src/artifact` owns generic `.ninfer` framing, descriptors, binding primitives, and
   materialization, including complete-artifact SHA-256 identity and its validated local
   fingerprint sidecars. It has no checkpoint execution semantics.
@@ -330,12 +335,20 @@ them, but must update the corresponding active authorities and affected implemen
   softcap, the DSpark tap mix and Markov-head readout, and the Vision spatial-grid Ops) live there
   like every other Op.
 - `src/targets/qwen3_8` owns only the Qwen3.8-family invariants shared by the 27B and 35B-A3B
-  targets: tokenizer/template and output semantics, media preprocessing and MRoPE prompt
-  construction, owning prepared-prompt/output-session types, semantic weight-view schemas, passive
-  Vision definitions, Qwen decision delimiter names and state, and the fixed
+  targets: tokenizer resources, template and output semantics, chat and decision prompt processing
+  over the shared Qwen-VL prompt, owning prepared-prompt/output-session types, semantic weight-view
+  schemas, Qwen decision delimiter names and state, and the fixed
   planning/Program/Text/Vision/speculative/decision/state/workspace/CUDA-Graph algorithms. It has
   no target identity, registry entry, artifact binder, target leaf implementation, or storage for a
   live Program instance.
+- `src/targets/qwen_vl` owns the identity-free Qwen-VL code the Qwen families share: the prompt
+  structure (tokens and their types, Vision items, prompt boundaries and identity), Vision
+  placeholder ids and MRoPE positions, and the resident prefix identity with its canonical prefix
+  segment, filter digest and stable-prefix aliases; and the Vision tower: backbone geometry, weight
+  plans with the binding helpers a package binder calls, per-item control, and
+  `VisionEncoder<OutHidden>` with its prefill session, instantiated for each family text width. It
+  is not a family: it has no identity, binder, Program or mutable state, and each family wraps
+  `PromptData` in its own prepared prompt.
 - `src/targets/inkling2` owns the identity-free Inkling2 family: tokenizer, template and output
   semantics; image preprocessing and placeholder expansion; Inkling decision delimiters; the
   48-visit schedule; the Program with its Text, Vision, DSpark and decision schedules, lane state,
@@ -357,7 +370,10 @@ them, but must update the corresponding active authorities and affected implemen
   descriptor resolution. Candidate selection, retained-lane (L1) policy, publication workers, and
   rollback handling belong to `src/runtime/engine`. The serialization, compatibility, preflight,
   and import/export of actual continuation state belong to the family (`src/targets/qwen3_8` or
-  `src/targets/inkling2`); the cache moves opaque images and never interprets model state.
+  `src/targets/inkling2`), which owns its image kinds and version; the Qwen3.8 family writes its
+  container segments through the core `state_image` codec and its prefix segment through
+  `src/targets/qwen_vl`. The cache moves opaque images and never
+  interprets model state.
 - `src/runtime/lora` owns the target-independent adapter machinery: pool discovery against a
   package-supplied `PoolSpec` (site table, including per-expert sites, and optional pointer-head
   and embedding-head geometry), the union-profile `Bank` with its staging, the `BankView` a model
@@ -367,6 +383,9 @@ them, but must update the corresponding active authorities and affected implemen
   branches for both. `src/runtime/embedding` owns the embedding layout from package-supplied
   framing, its limits, Matryoshka width resolution and FP64 normalization. Packages supply data
   and bindings; none of these directories holds model mathematics.
+- `src/media/qwen_vl` owns Qwen-VL host preprocessing: the processor configuration, image and
+  video resize into merger-ordered patches, each item's preprocessing identity, and the Vision
+  budgets. Like `src/media/decode`, it knows nothing of prompts or tokens.
 - `src/media/decode` consumes already-owned bytes. URL/path/data acquisition belongs to
   `src/product/media_acquire`, CLI, or serving and is not linked into a target.
 - `src/product/prompt_input` owns the shared product-side JSON/message-to-owning-input adapter.

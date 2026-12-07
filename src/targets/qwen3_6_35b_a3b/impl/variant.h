@@ -24,7 +24,7 @@ struct Variant {
     using PostMixerWeights               = detail::SparseMoePayload;
     using MtpAttentionProjectionWeights  = detail::AttentionProjectionPayload;
     using MtpPostMixerWeights            = detail::SparseMoePayload;
-    using VisionWeights                  = qwen3_8::VisionWeights;
+    using VisionWeights                  = qwen_vl::VisionWeights;
     using GraphExecutionProfile          = detail::GraphExecutionProfile;
 
     static constexpr float attention_scale                     = kAttentionScale;

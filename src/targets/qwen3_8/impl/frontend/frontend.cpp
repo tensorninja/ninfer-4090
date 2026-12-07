@@ -8,7 +8,7 @@
 #include "targets/qwen3_8/impl/frontend/chat_template.h"
 #include "targets/qwen3_8/impl/frontend/processor.h"
 #include "targets/qwen3_8/impl/frontend/test_access.h"
-#include "targets/qwen3_8/impl/frontend/tokenizer.h"
+#include "text/byte_level_bpe.h"
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
@@ -36,19 +36,14 @@ using Json   = nlohmann::json;
 using Clock  = std::chrono::steady_clock;
 namespace fi = frontend_internal;
 
-constexpr std::size_t kPatchFeatures   = 1536;
 constexpr std::string_view kThinkClose = "</think>";
 constexpr std::string_view kToolOpen   = "<tool_call>";
-constexpr double kRescaleFactor        = 1.0 / 255.0;
-constexpr double kVideoFps             = 2.0;
-constexpr int kVideoMinFrames          = 4;
-constexpr int kVideoMaxFrames          = 768;
 
 constexpr std::array<std::pair<std::string_view, TokenId>, 4> kVisionSpecialTokens = {{
-    {"<|vision_start|>", 248053},
-    {"<|vision_end|>", 248054},
-    {"<|image_pad|>", 248056},
-    {"<|video_pad|>", 248057},
+    {"<|vision_start|>", qwen_vl::kVisionTokenIds.vision_start},
+    {"<|vision_end|>", qwen_vl::kVisionTokenIds.vision_end},
+    {"<|image_pad|>", qwen_vl::kVisionTokenIds.image_pad},
+    {"<|video_pad|>", qwen_vl::kVisionTokenIds.video_pad},
 }};
 
 constexpr std::array<std::pair<std::string_view, TokenId>, 7> kConfigOnlyTokens = {{
@@ -71,115 +66,6 @@ Json parse_resource_json(std::string_view bytes, std::string_view name) {
     } catch (const nlohmann::json::exception& error) {
         throw std::invalid_argument("malformed " + std::string(name) + ": " + error.what());
     }
-}
-
-std::int64_t require_integer(const Json& object, std::string_view field,
-                             std::string_view resource) {
-    const std::string key(field);
-    if (!object.contains(key) || !object.at(key).is_number_integer()) {
-        throw std::invalid_argument(std::string(resource) + "." + key + " must be an integer");
-    }
-    return object.at(key).get<std::int64_t>();
-}
-
-double require_number(const Json& object, std::string_view field, std::string_view resource) {
-    const std::string key(field);
-    if (!object.contains(key) || !object.at(key).is_number()) {
-        throw std::invalid_argument(std::string(resource) + "." + key + " must be a number");
-    }
-    return object.at(key).get<double>();
-}
-
-double number_or_default(const Json& object, std::string_view field, std::string_view resource,
-                         double default_value) {
-    const std::string key(field);
-    return object.contains(key) ? require_number(object, field, resource) : default_value;
-}
-
-std::int64_t integer_or_default(const Json& object, std::string_view field,
-                                std::string_view resource, std::int64_t default_value) {
-    const std::string key(field);
-    return object.contains(key) ? require_integer(object, field, resource) : default_value;
-}
-
-const Json& require_object(const Json& object, std::string_view field, std::string_view resource) {
-    const std::string key(field);
-    if (!object.contains(key) || !object.at(key).is_object()) {
-        throw std::invalid_argument(std::string(resource) + "." + key + " must be an object");
-    }
-    return object.at(key);
-}
-
-std::uint64_t positive_u64(std::int64_t value, std::string_view field) {
-    if (value <= 0) { throw std::invalid_argument(std::string(field) + " must be positive"); }
-    return static_cast<std::uint64_t>(value);
-}
-
-void validate_pixel_pipeline(const Json& config, std::string_view resource) {
-    if (require_integer(config, "patch_size", resource) != 16 ||
-        require_integer(config, "temporal_patch_size", resource) != 2 ||
-        require_integer(config, "merge_size", resource) != 2) {
-        throw std::invalid_argument(std::string(resource) +
-                                    " does not match the compiled Vision patch geometry");
-    }
-    const auto require_half_triplet = [&](std::string_view field) {
-        const std::string key(field);
-        if (!config.contains(key) || !config.at(key).is_array() || config.at(key).size() != 3) {
-            throw std::invalid_argument(std::string(resource) + "." + key +
-                                        " must contain three values");
-        }
-        for (const Json& value : config.at(key)) {
-            if (!value.is_number() || value.get<double>() != 0.5) {
-                throw std::invalid_argument(std::string(resource) + "." + key +
-                                            " does not match the compiled normalization");
-            }
-        }
-    };
-    require_half_triplet("image_mean");
-    require_half_triplet("image_std");
-    if (number_or_default(config, "rescale_factor", resource, kRescaleFactor) != kRescaleFactor) {
-        throw std::invalid_argument(std::string(resource) +
-                                    ".rescale_factor does not match the compiled normalization");
-    }
-}
-
-fi::ProcessorOptions processor_options(const FrontendResources& resources) {
-    const Json image =
-        parse_resource_json(resources.preprocessor_config_json, "preprocessor_config.json");
-    const Json video = parse_resource_json(resources.video_preprocessor_config_json,
-                                           "video_preprocessor_config.json");
-    validate_pixel_pipeline(image, "preprocessor_config.json");
-    validate_pixel_pipeline(video, "video_preprocessor_config.json");
-
-    const Json& image_size = require_object(image, "size", "preprocessor_config.json");
-    const Json& video_size = require_object(video, "size", "video_preprocessor_config.json");
-
-    fi::ProcessorOptions options;
-    options.image_min_pixels =
-        positive_u64(require_integer(image_size, "shortest_edge", "preprocessor_config.json.size"),
-                     "image shortest_edge");
-    options.image_max_pixels =
-        positive_u64(require_integer(image_size, "longest_edge", "preprocessor_config.json.size"),
-                     "image longest_edge");
-    options.video_min_pixels = positive_u64(
-        require_integer(video_size, "shortest_edge", "video_preprocessor_config.json.size"),
-        "video shortest_edge");
-    options.video_max_pixels = positive_u64(
-        require_integer(video_size, "longest_edge", "video_preprocessor_config.json.size"),
-        "video longest_edge");
-    options.video_fps =
-        number_or_default(video, "fps", "video_preprocessor_config.json", kVideoFps);
-    options.video_min_frames = static_cast<int>(
-        integer_or_default(video, "min_frames", "video_preprocessor_config.json", kVideoMinFrames));
-    options.video_max_frames = static_cast<int>(
-        integer_or_default(video, "max_frames", "video_preprocessor_config.json", kVideoMaxFrames));
-    if (options.video_fps != kVideoFps || options.video_min_frames != kVideoMinFrames ||
-        options.video_max_frames != kVideoMaxFrames) {
-        throw std::invalid_argument(
-            "video_preprocessor_config.json does not match registered sampling defaults");
-    }
-
-    return options;
 }
 
 void validate_tokenizer_config(const FrontendResources& resources) {
@@ -212,15 +98,15 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
     return fi::CompiledChatTemplate::resolve(resources.chat_template_jinja);
 }
 
-[[noreturn]] void throw_processor_error(const fi::ProcessorError& error) {
+[[noreturn]] void throw_processor_error(const media::qwen_vl::PreprocessError& error) {
     switch (error.kind()) {
-    case fi::ProcessorErrorKind::BudgetExceeded:
+    case media::qwen_vl::PreprocessErrorKind::BudgetExceeded:
         throw RequestError(RequestErrorKind::MediaBudgetExceeded, error.what());
     }
     throw std::logic_error("unknown Qwen3.8 processor error kind");
 }
 
-void validate_registered_tokenizer(const fi::Tokenizer& tokenizer) {
+void validate_registered_tokenizer(const text::BytePairTokenizer& tokenizer) {
     if (!tokenizer.has_exact_token_domain(kTokenDomain)) {
         throw std::invalid_argument(
             "artifact tokenizer does not expose the registered 248077-token domain");
@@ -305,61 +191,13 @@ std::uint32_t checked_token_count(std::size_t count) {
     return static_cast<std::uint32_t>(count);
 }
 
-void assign_text_positions(PreparedPromptData& prompt) {
-    const std::size_t count = prompt.token_ids.size();
-    prompt.token_types.assign(count, 0);
-    prompt.positions.resize(count * 3);
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        for (std::size_t index = 0; index < count; ++index) {
-            if (index > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
-                throw std::invalid_argument("prepared prompt position exceeds int32 range");
-            }
-            prompt.positions[axis * count + index] = static_cast<std::int32_t>(index);
-        }
-    }
-    prompt.rope_delta = 0;
-}
-
-VisionItem convert_vision_item(fi::VisionItem item) {
-    VisionItem result;
-    result.modality =
-        item.modality == fi::Modality::Image ? PromptModality::Image : PromptModality::Video;
-    result.grid = VisionGrid{.temporal = item.grid.t, .height = item.grid.h, .width = item.grid.w};
-    result.patch_begin    = item.patch_begin;
-    result.patch_count    = item.patch_count;
-    result.content_digest = item.content_digest;
-    result.preprocessing_digest = item.preprocessing_digest;
-    result.timestamps     = std::move(item.timestamps);
-    result.token_spans.reserve(item.token_spans.size());
-    for (const fi::TokenSpan span : item.token_spans) {
-        result.token_spans.push_back(TokenSpan{.begin = span.begin, .count = span.count});
-    }
-    return result;
-}
-
-PreparedPromptData convert_processed(fi::ProcessedInput processed) {
+PreparedPromptData convert_processed(qwen_vl::PromptData processed) {
     PreparedPromptData result;
-    result.token_ids   = std::move(processed.input_ids);
-    result.token_types = std::move(processed.token_types);
-    result.positions   = std::move(processed.positions);
-    result.rope_delta  = processed.rope_delta;
-    result.patches     = std::move(processed.patches);
-    result.vision_items.reserve(processed.vision_items.size());
-    for (fi::VisionItem& item : processed.vision_items) {
-        result.vision_items.push_back(convert_vision_item(std::move(item)));
-    }
-    result.prepare.media_items            = processed.stats.media_items;
-    result.prepare.raw_patches            = processed.stats.raw_patches;
-    result.prepare.vision_tokens          = processed.stats.vision_tokens;
-    result.prepare.attention_pairs        = processed.stats.attention_pairs;
-    result.prepare.patch_bytes            = processed.stats.patch_bytes;
-    result.identity.turn_rewrite_boundary = processed.turn_rewrite_boundary;
-    result.identity.user_turn_boundary    = processed.user_turn_boundary;
-    result.identity.boundaries            = std::move(processed.boundaries);
+    static_cast<qwen_vl::PromptData&>(result) = std::move(processed);
     return result;
 }
 
-StopPolicy merge_stop_policy(const fi::Tokenizer& tokenizer, const StopPolicy& caller) {
+StopPolicy merge_stop_policy(const text::BytePairTokenizer& tokenizer, const StopPolicy& caller) {
     StopPolicy result;
     result.publish_stop_token = caller.publish_stop_token;
     const auto append_token   = [&](TokenId token) {
@@ -681,12 +519,13 @@ public:
     Impl(const FrontendResources& resources, bool registered_checkpoint, bool vision_enabled_,
          std::uint32_t vision_max_tokens_, PrefixCheckpointPolicy prefix_checkpoint_policy_)
         : chat_template(compile_chat_template(resources)),
-          tokenizer(std::make_shared<const fi::Tokenizer>(
-              fi::TokenizerResources{.tokenizer_json         = resources.tokenizer_json,
-                                     .tokenizer_config_json  = resources.tokenizer_config_json,
-                                     .generation_config_json = resources.generation_config_json})),
-          processor(processor_options(resources)), vision_enabled(vision_enabled_),
-          prefix_checkpoint_policy(prefix_checkpoint_policy_) {
+          tokenizer(std::make_shared<const text::BytePairTokenizer>(text::TokenizerResources{
+              .tokenizer_json         = resources.tokenizer_json,
+              .tokenizer_config_json  = resources.tokenizer_config_json,
+              .generation_config_json = resources.generation_config_json})),
+          processor(media::qwen_vl::parse_preprocess_options(
+              resources.preprocessor_config_json, resources.video_preprocessor_config_json)),
+          vision_enabled(vision_enabled_), prefix_checkpoint_policy(prefix_checkpoint_policy_) {
         // The vision encode workspace is sized to vision_max_tokens; keep the processor
         // budget in lockstep so oversized media fails as MediaBudgetExceeded before it
         // reaches the encoder.
@@ -721,8 +560,8 @@ public:
     }
 
     fi::CompiledChatTemplate chat_template;
-    std::shared_ptr<const fi::Tokenizer> tokenizer;
-    fi::ProcessorOptions processor;
+    std::shared_ptr<const text::BytePairTokenizer> tokenizer;
+    media::qwen_vl::PreprocessOptions processor;
     StopPolicy defaults;
     std::optional<runtime::decision::Delimiters> decision_delimiters;
     std::optional<runtime::embedding::Framing> embedding_framing;
@@ -732,14 +571,14 @@ public:
 
 class OutputSession::Impl {
 public:
-    Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_, OutputOptions output,
-         bool starts_in_reasoning)
+    Impl(std::shared_ptr<const text::BytePairTokenizer> tokenizer_, StopPolicy policy_,
+         OutputOptions output, bool starts_in_reasoning)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
           preserve_special(output.raw || output.preserve_special_tokens) {
         state.in_reasoning = starts_in_reasoning && !output.raw;
     }
 
-    std::shared_ptr<const fi::Tokenizer> tokenizer;
+    std::shared_ptr<const text::BytePairTokenizer> tokenizer;
     StopPolicy policy;
     bool preserve_special = false;
     DecoderState state;
@@ -747,14 +586,6 @@ public:
     PublishedOutput preview_output;
     bool preview_ready = false;
 };
-
-std::span<const std::int32_t> PreparedPromptData::position_axis(int axis) const {
-    if (axis < 0 || axis >= 3 || positions.size() != token_ids.size() * 3) {
-        throw std::out_of_range("invalid prepared-prompt position axis");
-    }
-    return std::span<const std::int32_t>(positions).subspan(
-        static_cast<std::size_t>(axis) * token_ids.size(), token_ids.size());
-}
 
 PreparedPrompt::PreparedPrompt() noexcept = default;
 
@@ -971,14 +802,14 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
         // request whose conversation is deeper than 32k tokens even when the
         // context has room. The engine enforces the real context limit later
         // (ContextLengthExceeded); lift the cap here like count_tokens does.
-        fi::ProcessorOptions processor_options = impl_->processor;
+        media::qwen_vl::PreprocessOptions processor_options = impl_->processor;
         processor_options.max_prompt_tokens    = std::numeric_limits<std::size_t>::max();
         fi::Processor processor(*impl_->tokenizer, impl_->chat_template, processor_options);
-        fi::ProcessedInput processed;
+        qwen_vl::PromptData processed;
         try {
             processed = processor.process(messages,
                                           render_options(options, impl_->prefix_checkpoint_policy));
-        } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
+        } catch (const media::qwen_vl::PreprocessError& error) { throw_processor_error(error); }
         result = convert_processed(std::move(processed));
     } else {
         const fi::RenderedChat rendered = impl_->chat_template.render(
@@ -988,7 +819,7 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
         result.identity.turn_rewrite_boundary = encoded.turn_rewrite_boundary;
         result.identity.user_turn_boundary    = encoded.user_turn_boundary;
         result.identity.boundaries            = std::move(encoded.boundaries);
-        assign_text_positions(result);
+        qwen_vl::assign_text_positions(result);
     }
     (void)checked_token_count(result.token_ids.size());
     result.identity.reusable   = true;
@@ -1012,14 +843,14 @@ std::uint32_t Frontend::count_tokens(PromptInput input) const {
         return checked_token_count(impl_->tokenizer->encode(rendered.text).size());
     }
 
-    fi::ProcessorOptions processor_options = impl_->processor;
+    media::qwen_vl::PreprocessOptions processor_options = impl_->processor;
     processor_options.max_prompt_tokens    = std::numeric_limits<std::size_t>::max();
     fi::Processor processor(*impl_->tokenizer, impl_->chat_template, processor_options);
     try {
         return checked_token_count(
             processor.process(messages, render_options(options, impl_->prefix_checkpoint_policy))
-                .input_ids.size());
-    } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
+                .token_ids.size());
+    } catch (const media::qwen_vl::PreprocessError& error) { throw_processor_error(error); }
 }
 
 PromptCapabilities Frontend::prompt_capabilities() const noexcept {
@@ -1042,7 +873,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
     result.token_ids           = std::move(token_ids);
-    assign_text_positions(result);
+    qwen_vl::assign_text_positions(result);
     result.identity.reusable = allow_prefix_identity;
     result.prepare.seconds   = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
@@ -1064,31 +895,32 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
         throw RequestError(RequestErrorKind::MediaBudgetExceeded,
                            "a decision holds at most 128 images");
     }
-    fi::ProcessorOptions options = impl_->processor;
+    media::qwen_vl::PreprocessOptions options = impl_->processor;
     options.max_media_items      = runtime::decision::kMaxImages;
     options.max_prompt_tokens    = runtime::decision::kMaxStateTokens;
     fi::ProcessedDecisionState processed;
     try {
         processed = fi::process_decision_state(*impl_->tokenizer, impl_->chat_template,
                                                impl_->decision_delimiters->state, input, options);
-    } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
+    } catch (const media::qwen_vl::PreprocessError& error) { throw_processor_error(error); }
     DecisionPrompt prompt;
     prompt.cache_breakpoints              = std::move(processed.cache_breakpoints);
     prompt.cache_key                      = input.cache_key;
     prompt.cache_mode                     = input.cache_mode;
     prompt.summary.discarded_state_tokens = processed.discarded_state_tokens;
-    prompt.summary.images          = static_cast<std::uint32_t>(processed.input.stats.media_items);
-    prompt.summary.vision_tokens = static_cast<std::uint32_t>(processed.input.stats.vision_tokens);
+    prompt.summary.images = static_cast<std::uint32_t>(processed.input.prepare.media_items);
+    prompt.summary.vision_tokens =
+        static_cast<std::uint32_t>(processed.input.prepare.vision_tokens);
     const std::size_t state_images = processed.input.vision_items.size();
     fi::DecisionBranchImages branch_images(*impl_->tokenizer, options, processed.input);
     prompt.state                   = convert_processed(std::move(processed.input));
-    const fi::Tokenizer& tokenizer = *impl_->tokenizer;
+    const text::BytePairTokenizer& tokenizer = *impl_->tokenizer;
     runtime::decision::layout_decision_branches(
         [&](std::string_view text) { return tokenizer.encode(text); },
         [&](const ContentPart& part, std::size_t index) { return branch_images.add(part, index); },
         *impl_->decision_delimiters, input, prompt.state.token_ids.size(), state_images, prompt);
     if (runtime::decision::has_branch_images(prompt)) {
-        fi::ProcessedInput store      = std::move(branch_images).finish();
+        qwen_vl::PromptData store     = std::move(branch_images).finish();
         prompt.branch_media.positions = fi::decision_branch_positions(
             prompt, store,
             static_cast<std::int32_t>(prompt.state.token_ids.size()) + prompt.state.rope_delta);
@@ -1112,24 +944,24 @@ DecisionPrompt Frontend::prepare_embedding(const EmbeddingInput& input) const {
         throw RequestError(RequestErrorKind::MediaBudgetExceeded,
                            "an embedding request holds at most 128 images");
     }
-    const fi::Tokenizer& tokenizer              = *impl_->tokenizer;
+    const text::BytePairTokenizer& tokenizer    = *impl_->tokenizer;
     const runtime::decision::TextEncoder encode = [&](std::string_view text) {
         return tokenizer.encode(text);
     };
     const runtime::embedding::Framing& framing = *impl_->embedding_framing;
     DecisionPrompt prompt;
     prompt.state.token_ids = runtime::embedding::layout_state(encode, framing, input.instruction);
-    assign_text_positions(prompt.state);
-    fi::ProcessorOptions options = impl_->processor;
+    qwen_vl::assign_text_positions(prompt.state);
+    media::qwen_vl::PreprocessOptions options = impl_->processor;
     options.max_media_items      = runtime::embedding::kMaxImages;
-    fi::ProcessedInput text_state;
+    qwen_vl::PromptData text_state;
     fi::DecisionBranchImages item_images(tokenizer, options, text_state);
     runtime::embedding::layout_items(
         encode,
         [&](const ContentPart& part, std::size_t index) { return item_images.add(part, index); },
         framing, input, prompt.state.token_ids.size(), prompt);
     if (runtime::decision::has_branch_images(prompt)) {
-        fi::ProcessedInput store      = std::move(item_images).finish();
+        qwen_vl::PromptData store     = std::move(item_images).finish();
         prompt.branch_media.positions = fi::decision_branch_positions(
             prompt, store, static_cast<std::int32_t>(prompt.state.token_ids.size()));
         prompt.branch_media.store = convert_processed(std::move(store));

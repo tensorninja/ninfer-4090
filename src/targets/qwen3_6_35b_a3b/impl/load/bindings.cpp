@@ -185,13 +185,13 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, qwen3_8::StartupFeature
     const artifact::TensorPlacement vision_placement =
         features.vision ? artifact::TensorPlacement::Device
                         : artifact::TensorPlacement::ValidateOnly;
-    out.vision_backbone     = qwen3_8::bind_vision_backbone(binder, vision_placement);
-    out.vision_merger_input = qwen3_8::bind_vision_merger_input(binder, vision_placement);
+    out.vision_backbone     = qwen_vl::bind_vision_backbone(binder, vision_placement);
+    out.vision_merger_input = qwen_vl::bind_vision_merger_input(binder, vision_placement);
     out.vision_merger_fc2   = artifact::bind_tensor(
         binder, "vision/merger/fc2", NumericFormat::W8G32_F16S, {2048, 4608}, vision_placement);
     out.vision_merger_fc2_bias = artifact::bind_tensor(
         binder, "vision/merger/fc2_bias", NumericFormat::BF16, {2048}, vision_placement);
-    out.vision_merger_norm = qwen3_8::bind_vision_merger_norm(binder, vision_placement);
+    out.vision_merger_norm = qwen_vl::bind_vision_merger_norm(binder, vision_placement);
 
     const bool artifact_has_dflash = binder.has_object("dflash/feature_projection");
     if (features.dflash() && !artifact_has_dflash) {
@@ -336,7 +336,7 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
 
     if (plan.features.vision) {
         auto& vision  = runtime.vision.emplace();
-        vision.common = qwen3_8::materialize_vision_common(
+        vision.common = qwen_vl::materialize_vision_common(
             backing, plan.vision_backbone, plan.vision_merger_input, plan.vision_merger_norm);
         vision.merger_fc2      = artifact::materialized_weight(backing, plan.vision_merger_fc2,
                                                                NumericFormat::W8G32_F16S, 2048, 4608);

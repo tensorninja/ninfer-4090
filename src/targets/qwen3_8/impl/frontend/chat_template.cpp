@@ -1,7 +1,7 @@
 #include "targets/qwen3_8/impl/frontend/chat_template.h"
 
+#include "artifact/sha256.h"
 #include "runtime/decision/decision.h"
-#include "targets/qwen3_8/impl/frontend/digest.h"
 
 #include <nlohmann/json.hpp>
 
@@ -18,12 +18,12 @@ namespace {
 
 using OrderedJson = nlohmann::ordered_json;
 
-constexpr Sha256Digest kThinkingToggleTemplateDigest{
+constexpr artifact::Sha256Digest kThinkingToggleTemplateDigest{
     0xe8, 0x4f, 0x32, 0xa2, 0x3f, 0xdd, 0xa2, 0x76, 0x89, 0xf8, 0x68, 0xaa, 0x4a, 0x1a, 0x56, 0x21,
     0xf4, 0x11, 0x33, 0xe5, 0x1a, 0x48, 0xd7, 0xf3, 0xef, 0xcb, 0xea, 0x28, 0x39, 0x57, 0x42, 0x59,
 };
 
-constexpr Sha256Digest kReasoningEffortTemplateDigest{
+constexpr artifact::Sha256Digest kReasoningEffortTemplateDigest{
     0xc3, 0xcf, 0x9e, 0x34, 0xab, 0xf4, 0xf9, 0xe3, 0x6c, 0x2d, 0x72, 0x16, 0x5a, 0xa9, 0xc1, 0x32,
     0xd3, 0xe2, 0xa7, 0x25, 0xb6, 0xc2, 0x58, 0x6a, 0xaa, 0x3a, 0x8a, 0xf9, 0xd7, 0xa8, 0x10, 0x41,
 };
@@ -332,7 +332,7 @@ std::string ChatMessage::rendered_content(bool add_vision_id, int* image_count, 
 }
 
 CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source) {
-    const Sha256Digest digest = sha256(source);
+    const artifact::Sha256Digest digest = artifact::sha256(source);
     if (digest == kThinkingToggleTemplateDigest) {
         return CompiledChatTemplate(ChatTemplateSemantics::ThinkingToggle);
     }
@@ -340,7 +340,7 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source) {
         return CompiledChatTemplate(ChatTemplateSemantics::ReasoningEffort);
     }
     throw std::invalid_argument("unsupported frontend/chat_template.jinja (sha256 " +
-                                sha256_hex(digest) + ")");
+                                artifact::sha256_hex(digest) + ")");
 }
 
 PromptCapabilities CompiledChatTemplate::capabilities() const noexcept {

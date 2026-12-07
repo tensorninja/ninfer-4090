@@ -1,5 +1,9 @@
 #pragma once
 
+// The Qwen-VL Vision tower shared by every Qwen family: backbone geometry, the artifact plans and
+// materialized weights of the backbone and merger, and their binding. A package binds its own
+// merger output projection, whose width is its text hidden size.
+
 #include "artifact/binder.h"
 #include "core/tensor.h"
 
@@ -10,7 +14,7 @@ namespace ninfer::artifact {
 class MaterializedArtifact;
 }
 
-namespace ninfer::targets::qwen3_8 {
+namespace ninfer::targets::qwen_vl {
 
 struct VisionBackboneConfig {
     static constexpr int layers              = 27;
@@ -103,4 +107,4 @@ struct VisionWeights {
     const artifact::MaterializedArtifact& materialized, const VisionBackbonePlan& backbone,
     const VisionMergerInputPlan& merger_input, const VisionMergerNormPlan& merger_norm);
 
-} // namespace ninfer::targets::qwen3_8
+} // namespace ninfer::targets::qwen_vl

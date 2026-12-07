@@ -3,7 +3,7 @@
 #include <functional>
 
 #include <ninfer/targets/qwen3_8/startup_features.h>
-#include <ninfer/targets/qwen3_8/vision.h>
+#include "targets/qwen_vl/vision_weights.h"
 
 #include "core/tensor.h"
 #include "runtime/lora/bank_view.h"
@@ -174,7 +174,7 @@ struct ModelView {
     std::optional<OptimizedProposalWeights> optimized_proposal;
     std::optional<MtpLayer> mtp;
     std::optional<DFlashPayload> dflash;
-    std::optional<VisionWeights> vision;
+    std::optional<qwen_vl::VisionWeights> vision;
     std::optional<Lora> lora;
 };
 

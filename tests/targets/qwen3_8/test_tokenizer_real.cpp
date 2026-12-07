@@ -7,7 +7,7 @@
 // and writes it otherwise, which is how an implementation change is proven token-exact.
 #include "targets/qwen3_8/impl/frontend/chat_template.h"
 #include "targets/qwen3_8/impl/frontend/processor.h"
-#include "targets/qwen3_8/impl/frontend/tokenizer.h"
+#include "text/byte_level_bpe.h"
 
 #include <algorithm>
 #include <chrono>
@@ -22,9 +22,7 @@
 namespace {
 
 namespace fi = ninfer::targets::qwen3_8::frontend_internal;
-using fi::EncodeOptions;
-using fi::Tokenizer;
-using fi::TokenizerResources;
+namespace text = ninfer::text;
 
 double seconds_since(std::chrono::steady_clock::time_point started) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -74,7 +72,8 @@ std::vector<fi::ChatMessage> build_chat(const std::string& corpus, std::size_t t
 
 // The boundary contract stated directly: every template cut is an exact token prefix of the
 // complete encoding, and an explicit cut snaps to the longest common prefix of its own encoding.
-fi::EncodedChat reference_encode(const Tokenizer& tokenizer, const fi::RenderedChat& rendered) {
+fi::EncodedChat reference_encode(const text::BytePairTokenizer& tokenizer,
+                                 const fi::RenderedChat& rendered) {
     fi::EncodedChat encoded;
     encoded.input_ids   = tokenizer.encode(rendered.text);
     const auto relation = [&](std::size_t byte_offset) {
@@ -131,8 +130,8 @@ bool same_boundaries(const fi::EncodedChat& lhs, const fi::EncodedChat& rhs) {
     return true;
 }
 
-int check_rendered_chat(const Tokenizer& tokenizer, const fi::CompiledChatTemplate& chat_template,
-                        const std::string& corpus) {
+int check_rendered_chat(const text::BytePairTokenizer& tokenizer,
+                        const fi::CompiledChatTemplate& chat_template, const std::string& corpus) {
     constexpr std::size_t kTurns = 24;
     const std::vector<fi::ChatMessage> messages = build_chat(corpus, kTurns);
     fi::ChatRenderOptions options;
@@ -230,11 +229,12 @@ int main() {
     const std::string tokenizer_json  = read_file(root / "tokenizer.json");
     const std::string tokenizer_cfg   = read_file(root / "tokenizer_config.json");
     const std::string generation_json = read_file(root / "generation_config.json");
-    const Tokenizer tokenizer(TokenizerResources{tokenizer_json, tokenizer_cfg, generation_json});
+    const text::BytePairTokenizer tokenizer(
+        text::TokenizerResources{tokenizer_json, tokenizer_cfg, generation_json});
     const fi::CompiledChatTemplate chat_template =
         fi::CompiledChatTemplate::resolve(read_file(root / "chat_template.jinja"));
 
-    EncodeOptions options;
+    text::EncodeOptions options;
     options.parse_added_tokens = true;
 
     const std::vector<int> sample_ids = tokenizer.encode(kSample, options);

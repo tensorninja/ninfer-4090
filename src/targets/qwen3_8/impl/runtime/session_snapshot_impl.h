@@ -377,16 +377,16 @@ ProgramImplCore::save_retained_lane(std::uint32_t lane, std::string_view model_b
     }
 
     const PagedKVPool& text_pool = decoder->text_kv.pool();
-    const qwen3_8::PagedKVCache* backend = backend_kv_cache();
+    const LayeredPagedKVCache* backend             = backend_kv_cache();
     const std::span<const std::int32_t> text_pages = sequence.kv->text.page_ids();
     const std::span<const std::int32_t> backend_pages =
         backend != nullptr && sequence.kv->backend ? sequence.kv->backend->page_ids()
                                                    : std::span<const std::int32_t>{};
 
     const LinearAttentionStatePool& states = decoder->linear_attention;
-    const std::int32_t current_slot    = LinearStateSlots::current_state_slot(lane, max_concurrency);
+    const std::int32_t current_slot = LaneStateSlots::current_state_slot(lane, max_concurrency);
     const std::int32_t checkpoint_slot =
-        LinearStateSlots::turn_checkpoint_state_slot(lane, max_concurrency);
+        LaneStateSlots::turn_checkpoint_state_slot(lane, max_concurrency);
     const std::size_t conv_bytes      = states.conv_slot(0, current_slot).bytes();
     const std::size_t recurrent_bytes = states.recurrent_slot(0, current_slot).bytes();
 
@@ -570,11 +570,11 @@ std::uint32_t ProgramImplCore::restore_retained_lane(
     }
 
     const PagedKVPool& text_pool         = decoder->text_kv.pool();
-    const qwen3_8::PagedKVCache* backend = backend_kv_cache();
+    const LayeredPagedKVCache* backend     = backend_kv_cache();
     const LinearAttentionStatePool& states = decoder->linear_attention;
-    const std::int32_t current_slot    = LinearStateSlots::current_state_slot(lane, max_concurrency);
+    const std::int32_t current_slot = LaneStateSlots::current_state_slot(lane, max_concurrency);
     const std::int32_t checkpoint_slot =
-        LinearStateSlots::turn_checkpoint_state_slot(lane, max_concurrency);
+        LaneStateSlots::turn_checkpoint_state_slot(lane, max_concurrency);
     const std::size_t conv_bytes      = states.conv_slot(0, current_slot).bytes();
     const std::size_t recurrent_bytes = states.recurrent_slot(0, current_slot).bytes();
 

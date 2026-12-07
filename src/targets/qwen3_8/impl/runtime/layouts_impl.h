@@ -1,7 +1,6 @@
 #include "targets/qwen3_8/impl/runtime/instance.h"
 #include "targets/qwen3_8/impl/runtime/layouts.h"
-#include "targets/qwen3_8/impl/runtime/linear_state_slots.h"
-#include "targets/qwen3_8/impl/runtime/vision_context.h"
+#include "targets/qwen_vl/vision_encoder.h"
 #include "targets/qwen3_8/impl/runtime/workspace_recipe.h"
 
 #include "core/device.h"
@@ -111,8 +110,7 @@ TensorLayout add_tensor(LayoutBuilder& builder, DType dtype,
 }
 
 PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
-    const std::int32_t linear_state_slots =
-        LinearStateSlots::state_slot_count(plan.max_concurrency);
+    const std::int32_t linear_state_slots = LaneStateSlots::state_slot_count(plan.max_concurrency);
     const auto effective_prefill_chunk =
         static_cast<std::int32_t>(std::min(plan.prefill_chunk, plan.capacity));
     const std::uint32_t logical_pages  = page_count(plan.capacity);
@@ -194,7 +192,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                             {DType::BF16, DFlashConfig::head_dim, DFlashConfig::kv_heads, 256},
                         },
                 };
-                dflash.full = qwen3_8::PagedKVCacheLayout{
+                dflash.full = LayeredPagedKVCacheLayout{
                     .pool        = plan_paged_kv_pool(builder, full_pool),
                     .layers      = DFlashConfig::full_layers,
                     .max_context = plan.capacity,
@@ -665,7 +663,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             plan.features.vision_max_tokens > 0 ? plan.features.vision_max_tokens : 8192;
         constexpr std::uint32_t kFrontendSegmentLimit = 768 / 2;
         const std::uint32_t merged = std::min(plan.capacity, frontend_limit);
-        out.vision_encode          = schedule::VisionContext::workspace_capacity_bytes(
+        out.vision_encode                             = VisionEncoder::workspace_capacity_bytes(
             merged, std::min(merged, kFrontendSegmentLimit));
     }
 
@@ -849,8 +847,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         const std::uint32_t frontend_limit =
             impl->features.vision_max_tokens > 0 ? impl->features.vision_max_tokens : 8192;
         const std::uint32_t merged = std::min(impl->capacity, frontend_limit);
-        impl->request_transient_capacity_bytes =
-            schedule::VisionContext::output_transient_bytes(merged);
+        impl->request_transient_capacity_bytes = VisionEncoder::output_transient_bytes(merged);
     }
     if (impl->use_cuda_graph) {
         // Definitions remain per execution profile, but only one executable is instantiated for
@@ -937,7 +934,7 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .turn_checkpoint_ring = options.turn_checkpoint_ring,
         .speculative_backend  = options.speculative.backend,
         .kv_dtype       = options.kv_cache == KvCacheStorage::BFloat16 ? DType::BF16 : DType::I8,
-        .kv_quant_group = options.kv_cache == KvCacheStorage::BFloat16 ? 0 : qwen3_8::kKvQuantGroup,
+        .kv_quant_group = options.kv_cache == KvCacheStorage::BFloat16 ? 0 : kPagedKVQuantGroup,
         .kv_packed_v    = options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
                        options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
                        options.kv_cache == KvCacheStorage::RK2V4E8,
@@ -1013,7 +1010,7 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen3_8::detail::SequencePlannerImpl
 runtime::VisionLeaseLayout vision_lease_layout(const SequencePlanImpl& plan,
                                                std::size_t pinned_vision_bytes) {
     return runtime::VisionLeaseLayout(pinned_vision_bytes, plan.workspace.vision_encode,
-                                      schedule::VisionContext::output_transient_bytes(std::min(
+                                      VisionEncoder::output_transient_bytes(std::min(
                                           plan.capacity, plan.features.vision_max_tokens)));
 }
 

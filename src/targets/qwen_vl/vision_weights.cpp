@@ -1,4 +1,4 @@
-#include <ninfer/targets/qwen3_8/vision.h>
+#include "targets/qwen_vl/vision_weights.h"
 
 #include "artifact/materializer.h"
 #include "artifact/typed_binding.h"
@@ -9,7 +9,7 @@
 #include <string>
 #include <string_view>
 
-namespace ninfer::targets::qwen3_8 {
+namespace ninfer::targets::qwen_vl {
 
 VisionBackbonePlan bind_vision_backbone(artifact::Binder& binder,
                                         artifact::TensorPlacement placement) {
@@ -153,4 +153,4 @@ VisionCommonWeights materialize_vision_common(const artifact::MaterializedArtifa
     return out;
 }
 
-} // namespace ninfer::targets::qwen3_8
+} // namespace ninfer::targets::qwen_vl

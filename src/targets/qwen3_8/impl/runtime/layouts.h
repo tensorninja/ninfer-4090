@@ -24,7 +24,7 @@ using TensorLayout = TensorRegion;
 struct DFlashPersistentLayout {
     CyclicKVCacheLayout local;
     CyclicKVCacheLayout turn_checkpoint_local;
-    std::optional<qwen3_8::PagedKVCacheLayout> full;
+    std::optional<LayeredPagedKVCacheLayout> full;
     TensorLayout prefill_features;
     TensorLayout prefill_positions;
     TensorLayout pending_features;

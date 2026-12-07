@@ -5,7 +5,7 @@
 #include "targets/qwen3_8/impl/frontend/chat_template.h"
 #include "targets/qwen3_8/impl/frontend/processor.h"
 #include "targets/qwen3_8/impl/frontend/test_access.h"
-#include "targets/qwen3_8/impl/frontend/tokenizer.h"
+#include "text/byte_level_bpe.h"
 
 #include <nlohmann/json.hpp>
 
@@ -32,6 +32,7 @@ using FrontendFactory   = ninfer::targets::qwen3_8::FrontendTestAccess;
 using FrontendResources = ninfer::targets::qwen3_8::FrontendResources;
 using PublishedOutput   = ninfer::targets::qwen3_8::PublishedOutput;
 namespace fi            = ninfer::targets::qwen3_8::frontend_internal;
+namespace text          = ninfer::text;
 
 int check(bool condition, const char* message) {
     if (condition) { return 0; }
@@ -244,9 +245,9 @@ int test_official_tokenizer_merge() {
         read_file((root / "tokenizer_config.json").string().c_str());
     const std::string generation_config_json =
         read_file((root / "generation_config.json").string().c_str());
-    const fi::Tokenizer tokenizer({.tokenizer_json         = tokenizer_json,
-                                   .tokenizer_config_json  = tokenizer_config_json,
-                                   .generation_config_json = generation_config_json});
+    const text::BytePairTokenizer tokenizer({.tokenizer_json         = tokenizer_json,
+                                             .tokenizer_config_json  = tokenizer_config_json,
+                                             .generation_config_json = generation_config_json});
 
     constexpr std::array<std::pair<const char*, int>, 7> appended = {{
         {"<|audio_start|>", 248070},
@@ -289,13 +290,14 @@ int test_official_tokenizer_merge() {
     nlohmann::json config         = nlohmann::json::parse(conflicting.tokenizer_config_json);
     config["added_tokens_decoder"]["248045"]["special"] = false;
     conflicting.tokenizer_config_json                   = config.dump();
-    failures += check(
-        throws_invalid_argument([&] {
-            fi::Tokenizer invalid({.tokenizer_json         = conflicting.tokenizer_json,
-                                   .tokenizer_config_json  = conflicting.tokenizer_config_json,
-                                   .generation_config_json = conflicting.generation_config_json});
-        }),
-        "conflicting tokenizer/tokenizer_config added-token definitions were accepted");
+    failures +=
+        check(throws_invalid_argument([&] {
+                  text::BytePairTokenizer invalid(
+                      {.tokenizer_json         = conflicting.tokenizer_json,
+                       .tokenizer_config_json  = conflicting.tokenizer_config_json,
+                       .generation_config_json = conflicting.generation_config_json});
+              }),
+              "conflicting tokenizer/tokenizer_config added-token definitions were accepted");
     return failures;
 }
 
@@ -788,9 +790,10 @@ int test_stable_prefix_identity(const Frontend& frontend) {
 
     const fi::RenderedChat rendered = render_chat(
         {chat_message("system", "x"), chat_message("user", "x")});
-    const fi::Tokenizer tokenizer({.tokenizer_json = resources().tokenizer_json,
-                                   .tokenizer_config_json = resources().tokenizer_config_json,
-                                   .generation_config_json = resources().generation_config_json});
+    const text::BytePairTokenizer tokenizer(
+        {.tokenizer_json         = resources().tokenizer_json,
+         .tokenizer_config_json  = resources().tokenizer_config_json,
+         .generation_config_json = resources().generation_config_json});
     const fi::EncodedChat encoded = fi::encode_rendered_chat(tokenizer, rendered);
     failures += check(stable_bytes(rendered).has_value() &&
                           encoded.boundaries.size() == rendered.boundaries.size() &&
@@ -946,9 +949,10 @@ int test_explicit_breakpoints() {
                                         }) == 1,
                       "final tool result breakpoint did not merge into the rolling frontier");
 
-    const fi::Tokenizer tokenizer({.tokenizer_json = resources().tokenizer_json,
-                                   .tokenizer_config_json = resources().tokenizer_config_json,
-                                   .generation_config_json = resources().generation_config_json});
+    const text::BytePairTokenizer tokenizer(
+        {.tokenizer_json         = resources().tokenizer_json,
+         .tokenizer_config_json  = resources().tokenizer_config_json,
+         .generation_config_json = resources().generation_config_json});
     const fi::EncodedChat encoded = fi::encode_rendered_chat(tokenizer, explicit_only);
     const std::vector<int> x_prefix =
         tokenizer.encode(std::string_view(explicit_only.text).substr(0, x_end));
@@ -1665,16 +1669,17 @@ int test_decision_budgets() {
     failures += check(throws_decision_media(0, ninfer::DecisionMediaErrorKind::BudgetExceeded,
                                             [&] { (void)limited.prepare_decision(image); }),
                       "decision must honor resident vision token capacity without downscaling");
-    const fi::Tokenizer tokenizer({.tokenizer_json         = owned.tokenizer_json,
-                                   .tokenizer_config_json  = owned.tokenizer_config_json,
-                                   .generation_config_json = owned.generation_config_json});
-    const auto check_budget = [&](fi::ProcessorOptions options) {
+    const text::BytePairTokenizer tokenizer(
+        {.tokenizer_json         = owned.tokenizer_json,
+         .tokenizer_config_json  = owned.tokenizer_config_json,
+         .generation_config_json = owned.generation_config_json});
+    const auto check_budget = [&](ninfer::media::qwen_vl::PreprocessOptions options) {
         return throws_decision_media(0, ninfer::DecisionMediaErrorKind::BudgetExceeded, [&] {
             (void)fi::process_decision_state(tokenizer, reasoning_effort_template(), 248060, image,
                                              options);
         });
     };
-    fi::ProcessorOptions options;
+    ninfer::media::qwen_vl::PreprocessOptions options;
     options.max_media_bytes = image.state[0].parts[0].image.bytes.size() - 1;
     failures += check(check_budget(options), "decision encoded byte limit was not enforced");
     options                    = {};
@@ -1692,8 +1697,8 @@ int test_decision_budgets() {
     try {
         (void)fi::process_decision_state(tokenizer, reasoning_effort_template(), 248060, image,
                                          options);
-    } catch (const fi::ProcessorError& error) {
-        prompt_budget = error.kind() == fi::ProcessorErrorKind::BudgetExceeded;
+    } catch (const ninfer::media::qwen_vl::PreprocessError& error) {
+        prompt_budget = error.kind() == ninfer::media::qwen_vl::PreprocessErrorKind::BudgetExceeded;
     }
     failures += check(prompt_budget, "decision prompt-token limit was not enforced");
 
@@ -1771,10 +1776,11 @@ int test_decision_media_errors() {
     failures += check(throws_decision_media(1, Kind::BudgetExceeded,
                                             [&] { (void)limited.prepare_decision(input); }),
                       "cumulative vision capacity must attribute the image that exceeds it");
-    const fi::Tokenizer tokenizer({.tokenizer_json         = owned.tokenizer_json,
-                                   .tokenizer_config_json  = owned.tokenizer_config_json,
-                                   .generation_config_json = owned.generation_config_json});
-    fi::ProcessorOptions options;
+    const text::BytePairTokenizer tokenizer(
+        {.tokenizer_json         = owned.tokenizer_json,
+         .tokenizer_config_json  = owned.tokenizer_config_json,
+         .generation_config_json = owned.generation_config_json});
+    ninfer::media::qwen_vl::PreprocessOptions options;
     options.max_decoded_pixels = 1024;
     failures += check(throws_decision_media(1, Kind::BudgetExceeded,
                                             [&] {

@@ -451,13 +451,13 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
         features.dynamic_vision ? artifact::TensorPlacement::PinnedHost
         : features.vision       ? artifact::TensorPlacement::Device
                                 : artifact::TensorPlacement::ValidateOnly;
-    out.vision_backbone     = qwen3_8::bind_vision_backbone(binder, vision_placement);
-    out.vision_merger_input = qwen3_8::bind_vision_merger_input(binder, vision_placement);
+    out.vision_backbone     = qwen_vl::bind_vision_backbone(binder, vision_placement);
+    out.vision_merger_input = qwen_vl::bind_vision_merger_input(binder, vision_placement);
     out.vision_merger_fc2   = artifact::bind_tensor(
         binder, "vision/merger/fc2", NumericFormat::W8G32_F16S, {5120, 4608}, vision_placement);
     out.vision_merger_fc2_bias = artifact::bind_tensor(
         binder, "vision/merger/fc2_bias", NumericFormat::BF16, {5120}, vision_placement);
-    out.vision_merger_norm = qwen3_8::bind_vision_merger_norm(binder, vision_placement);
+    out.vision_merger_norm = qwen_vl::bind_vision_merger_norm(binder, vision_placement);
 
     load_plan.materialization = binder.finish();
     return load_plan;
@@ -465,10 +465,10 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
 
 LoadedModelData::~LoadedModelData() = default;
 
-static qwen3_8::VisionWeights materialize_vision(const artifact::MaterializedArtifact& views,
+static qwen_vl::VisionWeights materialize_vision(const artifact::MaterializedArtifact& views,
                                                  const VisionBindingPlan& plan) {
-    qwen3_8::VisionWeights vision;
-    vision.common = qwen3_8::materialize_vision_common(
+    qwen_vl::VisionWeights vision;
+    vision.common = qwen_vl::materialize_vision_common(
         views, plan.vision_backbone, plan.vision_merger_input, plan.vision_merger_norm);
     vision.merger_fc2      = artifact::materialized_weight(views, plan.vision_merger_fc2,
                                                            NumericFormat::W8G32_F16S, 5120, 4608);
@@ -477,7 +477,7 @@ static qwen3_8::VisionWeights materialize_vision(const artifact::MaterializedArt
     return vision;
 }
 
-qwen3_8::VisionWeights RuntimeModelView::bind_vision(DeviceSpan dst) const {
+qwen_vl::VisionWeights RuntimeModelView::bind_vision(DeviceSpan dst) const {
     return materialize_vision(vision_source->pinned_views(dst), vision_binding);
 }
 

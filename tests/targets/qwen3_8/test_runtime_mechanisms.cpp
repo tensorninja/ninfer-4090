@@ -6,9 +6,9 @@
 #include <ninfer/targets/qwen3_8/hybrid_topology.h>
 #include <ninfer/targets/qwen3_8/mtp_alignment.h>
 #include <ninfer/targets/qwen3_8/round_state.h>
-#include <ninfer/targets/qwen3_8/vision_control.h>
+#include "targets/qwen_vl/vision_control.h"
 
-#include "targets/qwen3_8/impl/runtime/prefix_identity.h"
+#include "targets/qwen_vl/prefix_identity.h"
 #include "targets/qwen3_8/impl/runtime/continuation_image.h"
 
 #include <cuda_runtime.h>
@@ -25,7 +25,8 @@
 
 namespace {
 
-namespace q36 = ninfer::targets::qwen3_8;
+namespace q36     = ninfer::targets::qwen3_8;
+namespace qwen_vl = ninfer::targets::qwen_vl;
 
 int failures = 0;
 
@@ -57,7 +58,7 @@ q36::DecoderStateSpec decoder_spec(ninfer::DType dtype, bool mtp) {
         .kv_heads                  = 2,
         .attention_head_dim        = 64,
         .kv_dtype                  = dtype,
-        .kv_quant_group            = dtype == ninfer::DType::I8 ? q36::kKvQuantGroup : 0,
+        .kv_quant_group            = dtype == ninfer::DType::I8 ? ninfer::kPagedKVQuantGroup : 0,
         .enable_mtp                = mtp,
         .text_physical_page_groups = 5,
         .mtp_physical_page_groups  = mtp ? 4U : 0U,
@@ -199,7 +200,7 @@ void test_vision_control() {
                                  .token_spans = {{.begin = 3, .count = 1}, {.begin = 5, .count = 1}}},
     };
 
-    const q36::VisionControl control = q36::build_vision_control(prompt);
+    const qwen_vl::VisionControl control = qwen_vl::build_vision_control(prompt);
     expect(control.items.size() == 2, "Vision per-item control count");
     expect(control.items[0].patch_begin == 0 && control.items[0].patch_count == 4 &&
                control.items[0].merged_count == 1 && control.items[0].segment_length == 4 &&
@@ -259,38 +260,38 @@ void append_text_token(q36::PreparedPromptData& prompt, ninfer::TokenId token,
 void test_prefix_identity() {
     q36::PreparedPromptData original    = identity_prompt();
     std::vector<ninfer::TokenId> ledger = original.token_ids;
-    q36::detail::ResidentPrefixIdentity resident;
+    qwen_vl::ResidentPrefixIdentity resident;
     resident.reserve(16);
     resident.assign(original);
 
-    expect(q36::detail::prefix_matches(original, ledger, resident, original.token_ids.size()),
+    expect(qwen_vl::prefix_matches(original, ledger, resident, original.token_ids.size()),
            "identical multimodal prefix identity");
 
     q36::PreparedPromptData changed_media = identity_prompt(2);
-    expect(!q36::detail::prefix_matches(changed_media, ledger, resident,
-                                        changed_media.token_ids.size()),
-           "different media content must not reuse placeholder tokens");
-    expect(q36::detail::prefix_matches(changed_media, ledger, resident, 1),
+    expect(
+        !qwen_vl::prefix_matches(changed_media, ledger, resident, changed_media.token_ids.size()),
+        "different media content must not reuse placeholder tokens");
+    expect(qwen_vl::prefix_matches(changed_media, ledger, resident, 1),
            "media wholly after the frontier does not affect prefix identity");
-    expect(!q36::detail::prefix_matches(original, ledger, resident, 2),
+    expect(!qwen_vl::prefix_matches(original, ledger, resident, 2),
            "frontier must not divide one Vision item");
 
     q36::PreparedPromptData changed_position = identity_prompt();
     changed_position.positions[0] += 1;
-    expect(!q36::detail::prefix_matches(changed_position, ledger, resident,
-                                        changed_position.token_ids.size()),
+    expect(!qwen_vl::prefix_matches(changed_position, ledger, resident,
+                                    changed_position.token_ids.size()),
            "different MRoPE positions must not reuse resident state");
 
     resident.append_generated(1, original.rope_delta);
     ledger.push_back(12);
     append_text_token(original, 12, 4);
-    expect(q36::detail::prefix_matches(original, ledger, resident, ledger.size()),
+    expect(qwen_vl::prefix_matches(original, ledger, resident, ledger.size()),
            "generated multimodal continuation identity");
 
     const q36::PreparedPromptData prompt_only = identity_prompt();
     resident.truncate(prompt_only.token_ids.size());
     ledger.resize(prompt_only.token_ids.size());
-    expect(q36::detail::prefix_matches(prompt_only, ledger, resident, ledger.size()),
+    expect(qwen_vl::prefix_matches(prompt_only, ledger, resident, ledger.size()),
            "truncated multimodal continuation identity");
 }
 
@@ -299,7 +300,7 @@ void test_continuation_reuse_depth() {
     saved.token_ids   = {10, 11, 12, 13};
     saved.token_types = {0, 0, 0, 0};
     saved.positions   = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3};
-    q36::detail::ResidentPrefixIdentity resident;
+    qwen_vl::ResidentPrefixIdentity resident;
     resident.assign(saved);
     std::vector<ninfer::TokenId> ledger = saved.token_ids;
     resident.append_generated(1, 0);
@@ -308,59 +309,58 @@ void test_continuation_reuse_depth() {
     q36::PreparedPromptData incoming = saved;
     incoming.token_ids[2]            = 99;
     append_text_token(incoming, 100, 4);
-    expect(q36::detail::continuation_reuse_depth(incoming, ledger, resident, 5, 2) == 2,
+    expect(qwen_vl::continuation_reuse_depth(incoming, ledger, resident, 5, 2) == 2,
            "a divergent completion reuses its exact saved turn checkpoint");
 
     incoming.identity.turn_rewrite_boundary = 2;
-    expect(q36::detail::continuation_reuse_depth(incoming, ledger, resident, 5, 2) == 2,
+    expect(qwen_vl::continuation_reuse_depth(incoming, ledger, resident, 5, 2) == 2,
            "the planner can keep the matching saved turn checkpoint");
     incoming.identity.turn_rewrite_boundary = 1;
-    expect(q36::detail::continuation_reuse_depth(incoming, ledger, resident, 5, 2) == 0,
+    expect(qwen_vl::continuation_reuse_depth(incoming, ledger, resident, 5, 2) == 0,
            "preflight rejects a checkpoint the planner would replace before reuse");
     incoming.identity.turn_rewrite_boundary = 3;
-    expect(q36::detail::continuation_reuse_depth(incoming, ledger, resident, 5, 2) == 2,
+    expect(qwen_vl::continuation_reuse_depth(incoming, ledger, resident, 5, 2) == 2,
            "a later checkpoint can be captured while prefilling the divergent suffix");
 
     q36::PreparedPromptData exact = saved;
     append_text_token(exact, 14, 4);
     exact.identity.turn_rewrite_boundary = 1;
-    expect(q36::detail::continuation_reuse_depth(exact, ledger, resident, 5, 2) == 0,
+    expect(qwen_vl::continuation_reuse_depth(exact, ledger, resident, 5, 2) == 0,
            "an exact frontier is rejected when planner checkpoint policy forces full reset");
 
     incoming.token_ids.resize(2);
     incoming.token_types.resize(2);
     incoming.positions = {0, 1, 0, 1, 0, 1};
     incoming.identity.turn_rewrite_boundary.reset();
-    expect(q36::detail::continuation_reuse_depth(incoming, ledger, resident, 5, 2) == 0,
+    expect(qwen_vl::continuation_reuse_depth(incoming, ledger, resident, 5, 2) == 0,
            "checkpoint fallback requires a nonempty suffix");
 }
 
 void test_prefix_identity_snapshot() {
     const q36::PreparedPromptData original = identity_prompt();
-    q36::detail::ResidentPrefixIdentity resident;
+    qwen_vl::ResidentPrefixIdentity resident;
     resident.assign(original);
 
-    q36::detail::ResidentPrefixIdentity restored;
+    qwen_vl::ResidentPrefixIdentity restored;
     restored.restore(resident.export_prefix(3));
     std::vector<ninfer::TokenId> ledger(original.token_ids.begin(), original.token_ids.begin() + 3);
-    expect(restored.size() == 3 && q36::detail::prefix_matches(original, ledger, restored, 3),
+    expect(restored.size() == 3 && qwen_vl::prefix_matches(original, ledger, restored, 3),
            "owning snapshot restores an exact multimodal prefix");
 
     q36::PreparedPromptData changed = original;
     changed.token_types[1]          = 0;
-    expect(!q36::detail::prefix_matches(changed, ledger, restored, 3),
-           "snapshot retains token types");
+    expect(!qwen_vl::prefix_matches(changed, ledger, restored, 3), "snapshot retains token types");
     for (std::size_t axis = 0; axis < 3; ++axis) {
         changed = original;
         changed.positions[axis * original.token_ids.size() + 1] += 1;
-        expect(!q36::detail::prefix_matches(changed, ledger, restored, 3),
+        expect(!qwen_vl::prefix_matches(changed, ledger, restored, 3),
                "snapshot retains every MRoPE axis");
     }
 
     const auto media_change_rejected = [&](auto change, std::string_view message) {
         q36::PreparedPromptData candidate = original;
         change(candidate.vision_items[0]);
-        expect(!q36::detail::prefix_matches(candidate, ledger, restored, 3), message);
+        expect(!qwen_vl::prefix_matches(candidate, ledger, restored, 3), message);
     };
     media_change_rejected([](q36::VisionItem& item) { item.modality = q36::PromptModality::Video; },
                           "snapshot retains media modality");
@@ -382,10 +382,10 @@ void test_prefix_identity_snapshot() {
     restored.restore(resident.export_prefix(2));
     ledger.resize(2);
     expect(restored.size() == 2 &&
-               !q36::detail::prefix_matches(original, ledger, restored, ledger.size()),
+               !qwen_vl::prefix_matches(original, ledger, restored, ledger.size()),
            "snapshot preserves split-media frontier rejection");
 
-    q36::detail::ResidentPrefixIdentitySnapshot malformed = resident.export_prefix(1);
+    qwen_vl::ResidentPrefixIdentitySnapshot malformed = resident.export_prefix(1);
     malformed.positions[2].clear();
     bool rejected = false;
     try {
@@ -397,22 +397,21 @@ void test_prefix_identity_snapshot() {
 void test_continuation_image_codec() {
     namespace image = q36::detail::continuation;
     const q36::PreparedPromptData prompt = identity_prompt();
-    q36::detail::ResidentPrefixIdentity resident;
+    qwen_vl::ResidentPrefixIdentity resident;
     resident.assign(prompt);
-    const auto encoded = image::encode_prefix(prompt.token_ids,
-                                               resident.export_prefix(prompt.token_ids.size()));
-    image::PrefixData decoded = image::decode_prefix(encoded);
-    q36::detail::ResidentPrefixIdentity restored;
+    const auto encoded          = qwen_vl::encode_prefix(image::kCodec, prompt.token_ids,
+                                                         resident.export_prefix(prompt.token_ids.size()));
+    qwen_vl::PrefixData decoded = qwen_vl::decode_prefix(image::kCodec, encoded);
+    qwen_vl::ResidentPrefixIdentity restored;
     restored.restore(std::move(decoded.identity));
     expect(decoded.ledger == prompt.token_ids &&
-               q36::detail::prefix_matches(prompt, decoded.ledger, restored,
-                                            prompt.token_ids.size()),
+               qwen_vl::prefix_matches(prompt, decoded.ledger, restored, prompt.token_ids.size()),
            "continuation prefix codec preserves exact authorization identity");
     auto old_prefix                                        = encoded;
     old_prefix[8 + std::string_view("qwen-prefix").size()] = image::kTargetImageVersion - 1;
     bool old_rejected                                      = false;
     try {
-        (void)image::decode_prefix(old_prefix);
+        (void)qwen_vl::decode_prefix(image::kCodec, old_prefix);
     } catch (const std::invalid_argument&) { old_rejected = true; }
     expect(old_rejected,
            "continuation prefixes from before preprocessing identity are invalidated");
@@ -454,34 +453,38 @@ void test_continuation_image_codec() {
     };
     auto truncated = encoded;
     truncated.pop_back();
-    expect(rejects([&] { (void)image::decode_prefix(truncated); }),
+    expect(rejects([&] { (void)qwen_vl::decode_prefix(image::kCodec, truncated); }),
            "continuation codec rejects truncation");
-    auto trailing = image::encode_boundary({.valid = true, .frontier = 2});
+    auto trailing =
+        image::kCodec.encode_boundary(image::kBoundaryKind, {.valid = true, .frontier = 2});
     trailing.push_back(0);
-    expect(rejects([&] { (void)image::decode_boundary(trailing); }),
+    expect(rejects([&] { (void)image::kCodec.decode_boundary(image::kBoundaryKind, trailing); }),
            "continuation codec rejects trailing bytes");
     expect(rejects([&] {
-               (void)image::decode_boundary(
-                   image::encode_boundary({.valid = false, .frontier = 2}));
+               (void)image::kCodec.decode_boundary(
+                   image::kBoundaryKind,
+                   image::kCodec.encode_boundary(image::kBoundaryKind,
+                                                 {.valid = false, .frontier = 2}));
            }),
            "continuation codec rejects invalid boundary invariants");
 
-    image::Writer oversized;
-    image::write_header(oversized, "tensor");
+    ninfer::state_image::Writer oversized;
+    image::kCodec.write_header(oversized, "tensor");
     oversized.u64(std::numeric_limits<std::uint64_t>::max());
     const auto malformed_size = std::move(oversized).finish();
-    expect(rejects([&] { (void)image::decode_tensor(malformed_size, 0); }),
-            "continuation codec rejects oversized lengths before allocation");
+    expect(rejects([&] { (void)image::kCodec.decode_tensor(malformed_size, 0); }),
+           "continuation codec rejects oversized lengths before allocation");
 
-    image::Writer oversized_prefix;
-    image::write_header(oversized_prefix, "qwen-prefix");
+    ninfer::state_image::Writer oversized_prefix;
+    image::kCodec.write_header(oversized_prefix, "qwen-prefix");
     oversized_prefix.u64(std::numeric_limits<std::uint64_t>::max());
     const auto malformed_prefix_count = std::move(oversized_prefix).finish();
-    expect(rejects([&] { (void)image::decode_prefix(malformed_prefix_count, 1024); }),
-           "continuation codec rejects huge prefix counts before allocation");
+    expect(
+        rejects([&] { (void)qwen_vl::decode_prefix(image::kCodec, malformed_prefix_count, 1024); }),
+        "continuation codec rejects huge prefix counts before allocation");
 
-    image::Writer too_many_drafts;
-    image::write_header(too_many_drafts, "qwen-frontier");
+    ninfer::state_image::Writer too_many_drafts;
+    image::kCodec.write_header(too_many_drafts, "qwen-frontier");
     too_many_drafts.u32(1);
     too_many_drafts.u32(2);
     too_many_drafts.i32(0);
@@ -495,7 +498,9 @@ void test_continuation_image_codec() {
     expect(rejects([&] { (void)image::decode_frontier(malformed_drafts); }),
            "continuation codec rejects MTP draft inventories above runtime geometry");
 
-    expect(rejects([&] { (void)image::decode_prefix(encoded, prompt.token_ids.size() - 1); }),
+    expect(rejects([&] {
+               (void)qwen_vl::decode_prefix(image::kCodec, encoded, prompt.token_ids.size() - 1);
+           }),
            "continuation codec rejects prefixes above runtime capacity before allocation");
 }
 
@@ -508,10 +513,10 @@ void test_decision_state_identity() {
     const auto alias =
         image::decision_state_alias(key, state, static_cast<std::uint32_t>(state.token_ids.size()));
     const auto digest  = image::decision_state_digest(prefix, state.rope_delta);
-    const auto decoded = image::decode_prefix(prefix);
-    q36::detail::ResidentPrefixIdentity resident;
+    const auto decoded = qwen_vl::decode_prefix(image::kCodec, prefix);
+    qwen_vl::ResidentPrefixIdentity resident;
     resident.restore(decoded.identity);
-    expect(q36::detail::prefix_matches(state, decoded.ledger, resident, state.token_ids.size()),
+    expect(qwen_vl::prefix_matches(state, decoded.ledger, resident, state.token_ids.size()),
            "decision state roundtrip retains image geometry and content identity");
     const auto rejects_change = [&](auto change) {
         auto changed = state;
@@ -554,29 +559,33 @@ void test_decision_state_identity() {
 void test_continuation_prefix_filter_digest() {
     namespace image = q36::detail::continuation;
     const q36::PreparedPromptData prompt = identity_prompt();
-    q36::detail::ResidentPrefixIdentity resident;
+    qwen_vl::ResidentPrefixIdentity resident;
     resident.assign(prompt);
     const auto snapshot = resident.export_prefix(prompt.token_ids.size());
-    const auto expected = image::prefix_filter_digest(prompt, prompt.token_ids.size());
-    expect(expected == image::prefix_filter_digest(prompt.token_ids, snapshot,
-                                                    prompt.token_ids.size()),
+    const auto expected =
+        qwen_vl::prefix_filter_digest(image::kCodec, prompt, prompt.token_ids.size());
+    expect(expected == qwen_vl::prefix_filter_digest(image::kCodec, prompt.token_ids, snapshot,
+                                                     prompt.token_ids.size()),
            "prompt and resident paths produce the same canonical prefix filter digest");
 
     q36::PreparedPromptData changed = prompt;
     changed.token_ids.back() += 1;
-    expect(image::prefix_filter_digest(changed, changed.token_ids.size()) != expected,
+    expect(qwen_vl::prefix_filter_digest(image::kCodec, changed, changed.token_ids.size()) !=
+               expected,
            "prefix filter digest binds token IDs");
     changed = prompt;
     changed.positions.back() += 1;
-    expect(image::prefix_filter_digest(changed, changed.token_ids.size()) != expected,
+    expect(qwen_vl::prefix_filter_digest(image::kCodec, changed, changed.token_ids.size()) !=
+               expected,
            "prefix filter digest binds every position axis");
     changed = identity_prompt(2);
-    expect(image::prefix_filter_digest(changed, changed.token_ids.size()) != expected,
+    expect(qwen_vl::prefix_filter_digest(image::kCodec, changed, changed.token_ids.size()) !=
+               expected,
            "prefix filter digest binds media content identity");
 
     bool split_rejected = false;
     try {
-        (void)image::prefix_filter_digest(prompt, 2);
+        (void)qwen_vl::prefix_filter_digest(image::kCodec, prompt, 2);
     } catch (const std::logic_error&) { split_rejected = true; }
     expect(split_rejected, "prefix filter digest rejects a frontier that divides a media item");
 }
@@ -590,14 +599,14 @@ void test_stable_alias_identity() {
         leaf.positions[axis * leaf.token_ids.size() + 3] += 9;
     }
     const ninfer::cache::Bytes domain{1, 2, 3, 4};
-    const auto key = image::boundary_alias(domain, first, 3);
-    expect(key && key == image::boundary_alias(domain, leaf, 3),
+    const auto key = qwen_vl::boundary_alias(image::kCodec, domain, first, 3);
+    expect(key && key == qwen_vl::boundary_alias(image::kCodec, domain, leaf, 3),
            "boundary alias ignores content after its depth");
 
     const auto differs = [&](auto mutate, std::string_view message) {
         q36::PreparedPromptData changed = first;
         mutate(changed);
-        expect(image::boundary_alias(domain, changed, 3) != key, message);
+        expect(qwen_vl::boundary_alias(image::kCodec, domain, changed, 3) != key, message);
     };
     differs([](auto& prompt) { ++prompt.token_ids[0]; }, "boundary alias binds prefix token IDs");
     differs([](auto& prompt) { ++prompt.token_types[1]; }, "boundary alias binds token types");
@@ -607,34 +616,39 @@ void test_stable_alias_identity() {
     }
     differs([](auto& prompt) { ++prompt.vision_items[0].content_digest[0]; },
             "boundary alias binds media identity through the boundary");
-    expect(image::boundary_alias(domain, first, 4) != key, "boundary alias binds the depth");
-    expect(image::boundary_alias(ninfer::cache::Bytes{1, 2, 3, 5}, first, 3) != key,
+    expect(qwen_vl::boundary_alias(image::kCodec, domain, first, 4) != key,
+           "boundary alias binds the depth");
+    expect(qwen_vl::boundary_alias(image::kCodec, ninfer::cache::Bytes{1, 2, 3, 5}, first, 3) !=
+               key,
            "boundary alias binds the Program compatibility domain");
-    expect(!image::boundary_alias(domain, first, 0) && !image::boundary_alias(domain, first, 5),
+    expect(!qwen_vl::boundary_alias(image::kCodec, domain, first, 0) &&
+               !qwen_vl::boundary_alias(image::kCodec, domain, first, 5),
            "boundary alias rejects an empty or overlong prefix");
     q36::PreparedPromptData unreusable = first;
     unreusable.identity.reusable       = false;
-    expect(!image::boundary_alias(domain, unreusable, 3),
+    expect(!qwen_vl::boundary_alias(image::kCodec, domain, unreusable, 3),
            "boundary alias is not derived for a non-reusable prompt");
 
     // Every boundary names its own alias; only the newest turn openers are looked up.
     q36::PreparedPromptData windowed = first;
-    for (std::uint32_t depth = 4; depth < 4 + image::kTurnOpenerLookupWindow + 2; ++depth) {
+    for (std::uint32_t depth = 4; depth < 4 + qwen_vl::kTurnOpenerLookupWindow + 2; ++depth) {
         append_text_token(windowed, static_cast<ninfer::TokenId>(100 + depth),
                           static_cast<std::int32_t>(depth));
     }
     windowed.identity.boundaries.push_back(
         {.depth = 1, .kind = q36::PromptBoundaryKind::SystemTools, .publish = true});
-    for (std::uint32_t depth = 3; depth < 3 + image::kTurnOpenerLookupWindow + 2; ++depth) {
+    for (std::uint32_t depth = 3; depth < 3 + qwen_vl::kTurnOpenerLookupWindow + 2; ++depth) {
         windowed.identity.boundaries.push_back(
             {.depth = depth, .kind = q36::PromptBoundaryKind::TurnOpener, .publish = false});
     }
-    const std::uint32_t deepest = 3 + static_cast<std::uint32_t>(image::kTurnOpenerLookupWindow) + 2;
+    const std::uint32_t deepest =
+        3 + static_cast<std::uint32_t>(qwen_vl::kTurnOpenerLookupWindow) + 2;
     windowed.identity.boundaries.push_back(
         {.depth = deepest, .kind = q36::PromptBoundaryKind::Explicit, .publish = true});
     windowed.identity.turn_rewrite_boundary = deepest;
-    const std::vector<q36::PromptBoundaryAlias> aliases = image::boundary_aliases(domain, windowed);
-    expect(aliases.size() == image::kTurnOpenerLookupWindow + 2,
+    const std::vector<qwen_vl::PromptBoundaryAlias> aliases =
+        qwen_vl::boundary_aliases(image::kCodec, domain, windowed);
+    expect(aliases.size() == qwen_vl::kTurnOpenerLookupWindow + 2,
            "boundary aliases did not window turn openers while keeping other kinds");
     expect(aliases.front().kind == q36::PromptBoundaryKind::SystemTools &&
                aliases.front().depth == 1 && aliases.front().publish &&
@@ -647,7 +661,8 @@ void test_stable_alias_identity() {
            "only the boundary at the turn-rewrite frontier is marked as such");
     expect(std::is_sorted(aliases.begin(), aliases.end(),
                           [](const auto& lhs, const auto& rhs) { return lhs.depth < rhs.depth; }) &&
-               aliases.front().alias == *image::boundary_alias(domain, windowed, 1),
+               aliases.front().alias ==
+                   *qwen_vl::boundary_alias(image::kCodec, domain, windowed, 1),
            "boundary aliases are not the per-depth aliases in ascending order");
 }
 
@@ -656,27 +671,27 @@ void test_multiple_checkpoint_planning() {
     const std::vector<std::uint32_t> none;
     const std::vector<std::uint32_t> one{3};
     const std::vector<std::uint32_t> two{3, 6};
-    expect(image::next_prefill_checkpoint(0, one, 7, std::nullopt) == 3,
+    expect(qwen_vl::next_prefill_checkpoint(0, one, 7, std::nullopt) == 3,
            "prefill plans the capture boundary before a later turn checkpoint");
-    expect(image::next_prefill_checkpoint(3, none, 7, std::nullopt) == 7,
+    expect(qwen_vl::next_prefill_checkpoint(3, none, 7, std::nullopt) == 7,
            "prefill plans the later turn checkpoint after the capture");
-    expect(!image::next_prefill_checkpoint(7, none, 7, std::nullopt),
+    expect(!qwen_vl::next_prefill_checkpoint(7, none, 7, std::nullopt),
            "prefill does not recapture a completed checkpoint");
-    expect(image::next_prefill_checkpoint(0, one, 3, std::nullopt) == 3,
+    expect(qwen_vl::next_prefill_checkpoint(0, one, 3, std::nullopt) == 3,
            "coincident capture and turn boundaries use one device snapshot");
-    expect(image::next_prefill_checkpoint(0, two, 7, std::nullopt) == 3 &&
-               image::next_prefill_checkpoint(3, two, 7, std::nullopt) == 6 &&
-               image::next_prefill_checkpoint(6, two, 7, std::nullopt) == 7,
+    expect(qwen_vl::next_prefill_checkpoint(0, two, 7, std::nullopt) == 3 &&
+               qwen_vl::next_prefill_checkpoint(3, two, 7, std::nullopt) == 6 &&
+               qwen_vl::next_prefill_checkpoint(6, two, 7, std::nullopt) == 7,
            "prefill visits every capture boundary in order");
     // The user-turn anchor always sits between the stable prefix and the rewrite frontier, so a
     // cold prefill must land on all three in ascending order.
-    expect(image::next_prefill_checkpoint(0, one, 7, 5) == 3,
+    expect(qwen_vl::next_prefill_checkpoint(0, one, 7, 5) == 3,
            "capture boundary precedes the user turn anchor");
-    expect(image::next_prefill_checkpoint(3, none, 7, 5) == 5,
+    expect(qwen_vl::next_prefill_checkpoint(3, none, 7, 5) == 5,
            "user turn anchor precedes the turn checkpoint");
-    expect(image::next_prefill_checkpoint(5, none, 7, std::nullopt) == 7,
+    expect(qwen_vl::next_prefill_checkpoint(5, none, 7, std::nullopt) == 7,
            "turn checkpoint follows a captured user turn anchor");
-    expect(image::next_prefill_checkpoint(0, none, 7, 5) == 5,
+    expect(qwen_vl::next_prefill_checkpoint(0, none, 7, 5) == 5,
            "user turn anchor is planned without a capture boundary");
 }
 
@@ -728,11 +743,11 @@ void test_linear_segment_export() {
     // A ring far smaller than one layer forces the segment through many slot rotations.
     ninfer::PinnedTransferBuffer transfer(64);
     for (std::int32_t slot = 0; slot < pool.slot_count(); ++slot) {
-        const auto reference = image::encode_linear(
+        const auto reference = image::kCodec.encode_linear(
             ninfer::export_linear_attention_state(pool, slot, transfer, ctx.stream));
-        const auto direct = image::export_linear_segment(pool, slot, transfer, ctx.stream);
+        const auto direct = image::kCodec.export_linear_segment(pool, slot, transfer, ctx.stream);
         expect(direct == reference, "direct linear-state segment matches the serialized image");
-        const auto decoded = image::decode_linear(direct, pool);
+        const auto decoded = image::kCodec.decode_linear(direct, pool);
         expect(decoded.layers == pool.layer_count() &&
                    decoded.conv.size() == pool.layer_count() &&
                    decoded.recurrent.size() == pool.layer_count(),

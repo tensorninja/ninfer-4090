@@ -1,12 +1,15 @@
 #pragma once
 
-#include <ninfer/targets/qwen3_8/prepared_prompt.h>
+// The host control of each prompt Vision item: patch positions, attention segments, the merged
+// tokens' scatter targets and the bilinear position-table lookups the encoder consumes.
+
+#include "targets/qwen_vl/prompt.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8 {
+namespace ninfer::targets::qwen_vl {
 
 struct VisionItemControl {
     PromptModality modality = PromptModality::Image;
@@ -27,6 +30,6 @@ struct VisionControl {
     std::vector<VisionItemControl> items;
 };
 
-[[nodiscard]] VisionControl build_vision_control(const PreparedPromptData& prompt);
+[[nodiscard]] VisionControl build_vision_control(const PromptData& prompt);
 
-} // namespace ninfer::targets::qwen3_8
+} // namespace ninfer::targets::qwen_vl

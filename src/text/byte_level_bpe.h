@@ -1,5 +1,8 @@
 #pragma once
 
+// Byte-level BPE over a Hugging Face tokenizer.json vocabulary and merge list, with the Qwen
+// pre-tokenizer split, an optional NFC normalizer, and added-token parsing.
+
 #include <cstddef>
 #include <span>
 #include <string>
@@ -7,9 +10,10 @@
 #include <unordered_map>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8::frontend_internal {
+namespace ninfer::text {
 
 struct EncodeOptions {
+    // Parse added-token strings in the text as their ids. Off encodes them as ordinary text.
     bool parse_added_tokens = true;
 };
 
@@ -34,7 +38,7 @@ struct TokenizerResources {
     std::string_view generation_config_json;
 };
 
-class Tokenizer;
+class BytePairTokenizer;
 
 // The complete encoding of one text together with the added-token segmentation that produced
 // it. Added tokens cut the text into independently encoded segments, so the encoding of any byte
@@ -52,13 +56,16 @@ public:
     };
 
     [[nodiscard]] const std::vector<int>& ids() const noexcept { return ids_; }
+
     [[nodiscard]] std::vector<int> release_ids() noexcept { return std::move(ids_); }
+
     // Throws std::out_of_range past the text and std::invalid_argument when the partial
     // segment cannot be encoded on its own (a cut inside a multi-byte code point).
     [[nodiscard]] PrefixRelation prefix(std::size_t cut) const;
 
 private:
-    friend class Tokenizer;
+    friend class BytePairTokenizer;
+
     struct Segment {
         std::size_t byte_begin  = 0;
         std::size_t byte_end    = 0;
@@ -66,15 +73,15 @@ private:
         std::size_t token_end   = 0;
     };
 
-    const Tokenizer* tokenizer_ = nullptr;
+    const BytePairTokenizer* tokenizer_ = nullptr;
     std::string_view text_;
     std::vector<int> ids_;
     std::vector<Segment> segments_;
 };
 
-class Tokenizer {
+class BytePairTokenizer {
 public:
-    explicit Tokenizer(TokenizerResources resources);
+    explicit BytePairTokenizer(TokenizerResources resources);
 
     std::vector<int> encode(std::string_view text, EncodeOptions options = {}) const;
     [[nodiscard]] SegmentedEncoding encode_segmented(std::string_view text) const;
@@ -101,8 +108,10 @@ private:
     std::unordered_map<std::string, int> vocab_token_to_id_;
     std::unordered_map<std::string, int> bpe_merge_ranks_;
     bool has_bpe_merges_ = true;
+    // tokenizer.json `normalizer`: {"type": "NFC"} or null.
+    bool normalize_nfc_ = false;
     std::vector<AddedToken> added_tokens_;
     std::vector<int> default_stop_token_ids_;
 };
 
-} // namespace ninfer::targets::qwen3_8::frontend_internal
+} // namespace ninfer::text

@@ -16,13 +16,11 @@
 
 #include "targets/qwen3_8/impl/runtime/layouts.h"
 #include "targets/qwen3_8/impl/runtime/dflash_context.h"
-#include "targets/qwen3_8/impl/runtime/linear_state_slots.h"
-#include "targets/qwen3_8/impl/runtime/prefix_identity.h"
+#include "targets/qwen_vl/prefix_identity.h"
 #include "targets/qwen3_8/impl/runtime/schedule.h"
 #include "targets/qwen3_8/impl/runtime/text_context.h"
-#include "targets/qwen3_8/impl/runtime/vision_context.h"
+#include "targets/qwen_vl/vision_encoder.h"
 #include "runtime/contract/vision_lease.h"
-#include "targets/qwen3_8/impl/runtime/vision_prefill.h"
 
 #include <cstdint>
 #include <array>
@@ -83,7 +81,7 @@ struct RequestBasePlanImpl<NINFER_QWEN38_VARIANT> {
     // entitlement above is the bounded window actually reserved at admission.
     std::uint32_t text_kv_page_ceiling        = 0;
     std::uint32_t backend_kv_page_ceiling     = 0;
-    std::shared_ptr<const qwen3_8::VisionControl> vision_control;
+    std::shared_ptr<const qwen_vl::VisionControl> vision_control;
     std::size_t vision_transient_bytes = 0;
     std::optional<std::uint32_t> turn_rewrite_boundary;
     std::optional<std::uint32_t> user_turn_boundary;
@@ -99,7 +97,7 @@ struct RequestBasePlanImpl<NINFER_QWEN38_VARIANT> {
     std::shared_ptr<const runtime::decision::DecisionPlan> decision;
     // A decision's distinct question images (DecisionBranchMedia::store), which it encodes once
     // after its state, and the bytes of their encoded rows.
-    std::shared_ptr<const qwen3_8::VisionControl> branch_vision_control;
+    std::shared_ptr<const qwen_vl::VisionControl> branch_vision_control;
     std::size_t branch_vision_bytes = 0;
 };
 
@@ -111,7 +109,7 @@ struct RequestPlanImpl<NINFER_QWEN38_VARIANT> {
     NINFER_QWEN38_RUNTIME_NS::MtpBridgeMode mtp_bridge =
         NINFER_QWEN38_RUNTIME_NS::MtpBridgeMode::None;
     bool prepare_mtp = false;
-    std::optional<NINFER_QWEN38_RUNTIME_NS::VisionPrefillPlan> vision;
+    std::optional<qwen_vl::VisionPrefillPlan> vision;
     NINFER_QWEN38_RUNTIME_NS::TurnCheckpointAction turn_checkpoint_action =
         NINFER_QWEN38_RUNTIME_NS::TurnCheckpointAction::Drop;
     std::optional<std::uint32_t> turn_checkpoint_capture_frontier;
@@ -127,7 +125,7 @@ struct RequestPlanImpl<NINFER_QWEN38_VARIANT> {
     std::uint32_t text_kv_page_ceiling        = 0;
     std::uint32_t backend_kv_page_ceiling     = 0;
     std::shared_ptr<const runtime::decision::DecisionPlan> decision;
-    std::shared_ptr<const qwen3_8::VisionControl> branch_vision_control;
+    std::shared_ptr<const qwen_vl::VisionControl> branch_vision_control;
 };
 
 } // namespace ninfer::targets::qwen3_8::detail
@@ -250,7 +248,7 @@ struct SequenceState {
     std::uint32_t execution_frontier = 0;
     std::uint32_t ledger_frontier    = 0;
     std::vector<TokenId> ledger;
-    qwen3_8::detail::ResidentPrefixIdentity prefix_identity;
+    qwen_vl::ResidentPrefixIdentity prefix_identity;
     std::int32_t rope_delta               = 0;
     std::uint32_t text_kv_valid           = 0;
     std::uint32_t mtp_kv_valid            = 0;
@@ -291,8 +289,8 @@ struct RequestControl {
 
     struct Prefill {
         PreparedPromptData prompt;
-        std::optional<VisionPrefillPlan> vision_plan;
-        std::unique_ptr<schedule::VisionPrefillSession> vision;
+        std::optional<qwen_vl::VisionPrefillPlan> vision_plan;
+        std::unique_ptr<VisionPrefillSession> vision;
         runtime::TransientRegion transient;
         std::optional<std::uint32_t> turn_checkpoint_capture_frontier;
         std::optional<std::uint32_t> user_turn_capture_frontier;
@@ -316,8 +314,8 @@ struct RequestControl {
     struct Decision {
         DecisionPrompt prompt;
         std::shared_ptr<const DecisionPlan> plan;
-        std::optional<VisionPrefillPlan> vision_plan;
-        std::unique_ptr<schedule::VisionPrefillSession> vision;
+        std::optional<qwen_vl::VisionPrefillPlan> vision_plan;
+        std::unique_ptr<VisionPrefillSession> vision;
         bool host_input_consumed_pending  = false;
         std::uint32_t reused_state_tokens = 0;
         std::uint32_t state_cursor        = 0;
@@ -333,7 +331,7 @@ struct RequestControl {
         // Question images: their Vision controls, the BF16 [hidden, rows] store their encoded
         // rows land in (the request transient, or the leased KV tail), each item's first store
         // row, the next item to encode and, for a long branch showing one, its row positions.
-        std::shared_ptr<const qwen3_8::VisionControl> branch_vision;
+        std::shared_ptr<const qwen_vl::VisionControl> branch_vision;
         Tensor branch_store;
         std::vector<std::uint32_t> branch_rows;
         std::size_t next_image = 0;
@@ -557,7 +555,7 @@ public:
 
     runtime::VisionLeaseLayout lease_layout;
     PagedKVTailBacking tail;
-    std::optional<qwen3_8::VisionWeights> leased_weights;
+    std::optional<qwen_vl::VisionWeights> leased_weights;
     std::optional<WorkspaceArena> encoder_work;
     DeviceArena persistent;
     DeviceArena workspace_storage;
@@ -706,11 +704,11 @@ private:
     void trim_sequence_kv(SequenceState& sequence, std::uint32_t main_tokens,
                           std::uint32_t backend_tokens = 0);
     void release_sequence_growth_entitlement(SequenceState& sequence) noexcept;
-    [[nodiscard]] qwen3_8::PagedKVCache* backend_kv_cache() noexcept;
-    [[nodiscard]] const qwen3_8::PagedKVCache* backend_kv_cache() const noexcept;
+    [[nodiscard]] LayeredPagedKVCache* backend_kv_cache() noexcept;
+    [[nodiscard]] const LayeredPagedKVCache* backend_kv_cache() const noexcept;
     [[nodiscard]] std::uint32_t backend_kv_valid(const SequenceState& sequence) const noexcept;
-    [[nodiscard]] qwen3_8::PagedKVCacheView text_kv_view(const SequenceState& sequence) const;
-    [[nodiscard]] qwen3_8::PagedKVCacheView mtp_kv_view(const SequenceState& sequence) const;
+    [[nodiscard]] LayeredPagedKVCacheView text_kv_view(const SequenceState& sequence) const;
+    [[nodiscard]] LayeredPagedKVCacheView mtp_kv_view(const SequenceState& sequence) const;
 };
 
 } // namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS

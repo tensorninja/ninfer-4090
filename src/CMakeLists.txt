@@ -40,7 +40,9 @@ add_library(ninfer_core STATIC
   core/cyclic_kv_cache.cpp
   core/paged_kv_tail.cpp
   core/paged_kv_cache.cpp
+  core/paged_kv_layers.cpp
   core/linear_attention_state.cpp
+  core/state_image_codec.cpp
   core/layout.cpp
   core/tensor.cpp
   core/decode_graph.cpp
@@ -371,6 +373,7 @@ endif()
 
 # Product-independent text and media mechanisms.
 add_library(ninfer_text STATIC
+  text/byte_level_bpe.cpp
   text/unicode.cpp
   ${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c)
 ninfer_internal_includes(ninfer_text)
@@ -380,6 +383,14 @@ add_library(ninfer_media_decode STATIC
   media/decode/decode.cpp)
 ninfer_internal_includes(ninfer_media_decode)
 target_link_libraries(ninfer_media_decode PRIVATE ${NINFER_FFMPEG_TARGET})
+
+if(NINFER_BUILD_QWEN3_8_FAMILY)
+  # Qwen-VL Vision input preprocessing, shared by the Qwen families.
+  add_library(ninfer_media_qwen_vl STATIC
+    media/qwen_vl/preprocess.cpp)
+  ninfer_internal_includes(ninfer_media_qwen_vl)
+  target_link_libraries(ninfer_media_qwen_vl PUBLIC ninfer_media_decode PRIVATE ninfer_sha256)
+endif()
 
 if(NINFER_BUILD_MEDIA_ACQUIRE)
   # Product-only path/data/HTTP acquisition. No target package links this library.
@@ -467,6 +478,7 @@ ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
 if(NINFER_BUILD_QWEN3_8_FAMILY)
+  add_subdirectory(targets/qwen_vl)
   add_subdirectory(targets/qwen3_8)
 endif()
 if(NINFER_BUILD_QWEN3_8_27B)

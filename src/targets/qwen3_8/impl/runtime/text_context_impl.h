@@ -4,8 +4,8 @@
 
 #include "core/nvtx.h"
 #include "targets/qwen3_8/impl/runtime/visual_scatter.h"
-#include "targets/qwen3_8/impl/runtime/vision_context.h"
-#include <ninfer/targets/qwen3_8/vision_control.h>
+#include "targets/qwen_vl/vision_encoder.h"
+#include "targets/qwen_vl/vision_control.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/causal_conv1d_silu.h"
@@ -277,12 +277,11 @@ void DFlashFeatureSink::consume_prefill_chunk(std::int32_t tokens, bool turn_che
 }
 
 TextContext::TextContext(DeviceContext& ctx, const LoadedModelData& weights, WorkspaceArena& work,
-                         qwen3_8::PagedKVCacheView kv, LinearAttentionStatePool& state,
+                         LayeredPagedKVCacheView kv, LinearAttentionStatePool& state,
                          qwen3_8::RoundState& io, Tensor& prefill_hidden,
                          std::uint32_t prefill_chunk, std::uint32_t text_kv_base,
-                         qwen3_8::PagedKVCacheView mtp_kv,
-                         const qwen3_8::PagedKVCache* batch_text_kv,
-                         const qwen3_8::PagedKVCache* batch_mtp_kv)
+                         LayeredPagedKVCacheView mtp_kv, const LayeredPagedKVCache* batch_text_kv,
+                         const LayeredPagedKVCache* batch_mtp_kv)
     : ctx_(ctx), weights_(weights), work_(work), kv_(kv), mtp_kv_(mtp_kv), state_(state), io_(io),
       prefill_hidden_(prefill_hidden), prefill_chunk_(prefill_chunk), text_kv_base_(text_kv_base),
       batch_text_kv_(batch_text_kv), batch_mtp_kv_(batch_mtp_kv) {
@@ -1394,7 +1393,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         }
         work_.reset();
 
-        VisionChunk vision_chunk;
+        qwen_vl::VisionChunk vision_chunk;
         const std::uint32_t prompt_t0 = base + static_cast<std::uint32_t>(t0);
         if (multimodal != nullptr && multimodal->vision != nullptr) {
             vision_chunk =

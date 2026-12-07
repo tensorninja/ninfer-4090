@@ -131,10 +131,10 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
     };
     if (prompt.has_media()) {
         auto control =
-            std::make_shared<qwen3_8::VisionControl>(qwen3_8::build_vision_control(prompt));
+            std::make_shared<qwen_vl::VisionControl>(qwen_vl::build_vision_control(prompt));
         std::size_t max_merged     = 0;
         std::uint32_t previous_end = 0;
-        for (const qwen3_8::VisionItemControl& item : control->items) {
+        for (const qwen_vl::VisionItemControl& item : control->items) {
             if (item.scatter_indices.empty()) {
                 throw std::invalid_argument("vision item has no Text consumer columns");
             }
@@ -149,14 +149,14 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
             if (end > base->summary.prompt_tokens) {
                 throw std::invalid_argument("vision item consumer span exceeds prompt");
             }
-            if (schedule::VisionContext::workspace_bytes(item) >
+            if (VisionEncoder::workspace_bytes(item) >
                 (encoder_work ? encoder_work->capacity() : work.capacity())) {
                 throw std::invalid_argument("vision item exceeds the Program workspace envelope");
             }
             previous_end = end;
             max_merged   = std::max(max_merged, item.merged_count);
         }
-        base->vision_transient_bytes = schedule::VisionContext::output_transient_bytes(max_merged);
+        base->vision_transient_bytes = VisionEncoder::output_transient_bytes(max_merged);
         base->vision_control         = std::move(control);
     }
 
@@ -243,15 +243,14 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
             speculative_backend != SpeculativeBackend::DFlash ||
             sequence.dflash_context_frontier == sequence.execution_frontier;
         if (sequence.execution_frontier != 0 && dflash_append_ready &&
-            qwen3_8::detail::prefix_matches(prompt, sequence.ledger, sequence.prefix_identity,
-                                            sequence.execution_frontier)) {
+            qwen_vl::prefix_matches(prompt, sequence.ledger, sequence.prefix_identity,
+                                    sequence.execution_frontier)) {
             plan->reuse      = ReusePath::AppendAtFrontier;
             plan->reuse_base = sequence.execution_frontier;
         } else if (sequence.turn_checkpoint.valid && sequence.turn_checkpoint.frontier != 0 &&
                    sequence.turn_checkpoint.frontier < prompt.token_ids.size() &&
-                   qwen3_8::detail::prefix_matches(prompt, sequence.ledger,
-                                                   sequence.prefix_identity,
-                                                   sequence.turn_checkpoint.frontier)) {
+                   qwen_vl::prefix_matches(prompt, sequence.ledger, sequence.prefix_identity,
+                                           sequence.turn_checkpoint.frontier)) {
             plan->reuse      = ReusePath::RestoreTurnCheckpoint;
             plan->reuse_base = sequence.turn_checkpoint.frontier;
         } else {
@@ -263,8 +262,8 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
             // still prefix-matches.
             const auto matches = [&](std::uint32_t frontier) {
                 return frontier != 0 && frontier < prompt.token_ids.size() &&
-                       qwen3_8::detail::prefix_matches(prompt, sequence.ledger,
-                                                       sequence.prefix_identity, frontier);
+                       qwen_vl::prefix_matches(prompt, sequence.ledger, sequence.prefix_identity,
+                                               frontier);
             };
             // DFlash keeps a single turn checkpoint with no second rewind point. Its ring
             // capacity is already forced to zero at plan time, so only the anchor needs an
@@ -333,11 +332,10 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
         plan->reuse_base = 0;
     }
     const std::optional<std::uint32_t> desired = base.turn_rewrite_boundary;
-    const bool can_keep                        = desired && plan->reuse != ReusePath::FullReset &&
-                          sequence.turn_checkpoint.valid &&
-                          sequence.turn_checkpoint.frontier == *desired &&
-                          qwen3_8::detail::prefix_matches(prompt, sequence.ledger,
-                                                          sequence.prefix_identity, *desired);
+    const bool can_keep =
+        desired && plan->reuse != ReusePath::FullReset && sequence.turn_checkpoint.valid &&
+        sequence.turn_checkpoint.frontier == *desired &&
+        qwen_vl::prefix_matches(prompt, sequence.ledger, sequence.prefix_identity, *desired);
     if (!desired) {
         plan->turn_checkpoint_action = TurnCheckpointAction::Drop;
     } else if (can_keep) {
@@ -357,8 +355,7 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
     plan->keep_user_turn_anchor =
         user_turn && plan->reuse != ReusePath::FullReset && sequence.user_turn_anchor.valid &&
         sequence.user_turn_anchor.frontier == *user_turn &&
-        qwen3_8::detail::prefix_matches(prompt, sequence.ledger, sequence.prefix_identity,
-                                        *user_turn);
+        qwen_vl::prefix_matches(prompt, sequence.ledger, sequence.prefix_identity, *user_turn);
     if (user_turn && !plan->keep_user_turn_anchor && *user_turn > plan->reuse_base &&
         speculative_backend != SpeculativeBackend::DFlash) {
         plan->user_turn_capture_frontier = user_turn;
@@ -400,17 +397,18 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
     }
 
     if (base.vision_control != nullptr) {
-        VisionPrefillPlan vision;
+        qwen_vl::VisionPrefillPlan vision;
         vision.control = base.vision_control;
         vision.uses.reserve(base.vision_control->items.size());
         for (std::size_t index = 0; index < base.vision_control->items.size(); ++index) {
-            const qwen3_8::VisionItemControl& item = base.vision_control->items[index];
+            const qwen_vl::VisionItemControl& item = base.vision_control->items[index];
             const auto first          = static_cast<std::uint32_t>(item.scatter_indices.front());
             const auto last           = static_cast<std::uint32_t>(item.scatter_indices.back());
             const std::uint32_t begin = plan->prepare_mtp && first != 0 ? first - 1 : first;
             const std::uint32_t end   = last + 1;
             if (end <= plan->reuse_base) { continue; }
-            vision.uses.push_back(VisionUseSpan{begin, end, static_cast<std::uint32_t>(index)});
+            vision.uses.push_back(
+                qwen_vl::VisionUseSpan{begin, end, static_cast<std::uint32_t>(index)});
         }
         if (!vision.uses.empty()) {
             plan->summary.transient_alignment = 256;

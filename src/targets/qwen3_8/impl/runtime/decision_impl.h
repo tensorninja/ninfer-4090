@@ -40,7 +40,7 @@ namespace {
 // State chunks from `reuse_base`: each ends at the chunk width, the state end, the next capture
 // frontier (ascending `captures`) or before a second image, as advance_decision issues them.
 std::uint64_t decision_state_units(std::uint32_t state, std::uint32_t reuse_base,
-                                   std::uint32_t chunk, const qwen3_8::VisionControl* vision,
+                                   std::uint32_t chunk, const qwen_vl::VisionControl* vision,
                                    std::span<const std::uint32_t> captures = {}) noexcept {
     std::uint64_t units = 0;
     while (reuse_base < state) {
@@ -75,7 +75,8 @@ std::uint64_t decision_state_units(std::uint32_t state, std::uint32_t reuse_base
 bool decision_state_matches(const SequenceState& sequence, const DecisionPrompt& prompt,
                             std::uint32_t frontier) {
     return frontier != 0 && frontier <= prompt.state_tokens() &&
-           prefix_matches(prompt.state, sequence.ledger, sequence.prefix_identity, frontier) &&
+           qwen_vl::prefix_matches(prompt.state, sequence.ledger, sequence.prefix_identity,
+                                   frontier) &&
            (frontier != prompt.state_tokens() || sequence.rope_delta == prompt.state.rope_delta);
 }
 
@@ -156,14 +157,14 @@ schedule::PrefillContext ProgramImplCore::decision_prefill_context(SequenceState
     // checkpoint, so the card's checkpoint slot is only a second slot of the lane that differs
     // from the one it runs in. A long branch runs in the checkpoint slot and names the resident
     // state there, which a chunk without a capture frontier never writes.
-    const std::int32_t resident = LinearStateSlots::current_state_slot(sequence.lane,
-                                                                       max_concurrency);
+    const std::int32_t resident =
+        LaneStateSlots::current_state_slot(sequence.lane, max_concurrency);
     const std::int32_t checkpoint =
-        LinearStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency);
+        LaneStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency);
     return schedule::PrefillContext{{device, model, work, decoder->linear_attention, nullptr, io,
                                      prefill_hidden, prefill_chunk, proposal_head},
                                     text_kv_view(sequence),
-                                    qwen3_8::PagedKVCacheView(),
+                                    LayeredPagedKVCacheView(),
                                     decoder->text_kv,
                                     nullptr,
                                     nullptr,
@@ -271,7 +272,7 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
     base->summary.transient_bytes        = 0;
     if (prompt.state.has_media()) {
         auto control =
-            std::make_shared<qwen3_8::VisionControl>(qwen3_8::build_vision_control(prompt.state));
+            std::make_shared<qwen_vl::VisionControl>(qwen_vl::build_vision_control(prompt.state));
         std::uint32_t previous_end = 0;
         for (const auto& item : control->items) {
             if (item.scatter_indices.empty() || item.scatter_indices.front() < 0 ||
@@ -279,7 +280,7 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
                 static_cast<std::uint32_t>(item.scatter_indices.back()) >= state) {
                 throw std::invalid_argument("decision image consumer spans are invalid");
             }
-            if (schedule::VisionContext::workspace_bytes(item) >
+            if (VisionEncoder::workspace_bytes(item) >
                 (encoder_work ? encoder_work->capacity() : work.capacity())) {
                 throw std::invalid_argument(
                     "decision image exceeds the Program workspace envelope");
@@ -287,7 +288,7 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
             previous_end = static_cast<std::uint32_t>(item.scatter_indices.back()) + 1;
             base->vision_transient_bytes =
                 std::max(base->vision_transient_bytes,
-                         schedule::VisionContext::output_transient_bytes(item.merged_count));
+                         VisionEncoder::output_transient_bytes(item.merged_count));
         }
         base->vision_control              = std::move(control);
         base->summary.transient_alignment = 256;
@@ -308,9 +309,9 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
             throw std::invalid_argument("decision question images are incomplete");
         }
         auto control =
-            std::make_shared<qwen3_8::VisionControl>(qwen3_8::build_vision_control(media.store));
+            std::make_shared<qwen_vl::VisionControl>(qwen_vl::build_vision_control(media.store));
         for (const auto& item : control->items) {
-            if (schedule::VisionContext::workspace_bytes(item) >
+            if (VisionEncoder::workspace_bytes(item) >
                 (encoder_work ? encoder_work->capacity() : work.capacity())) {
                 throw std::invalid_argument(
                     "decision image exceeds the Program workspace envelope");
@@ -325,7 +326,7 @@ RequestBasePlan ProgramImplCore::plan_decision_base(const DecisionPrompt& prompt
             }
         }
         base->branch_vision_bytes =
-            schedule::VisionContext::output_transient_bytes(media.store.token_ids.size());
+            VisionEncoder::output_transient_bytes(media.store.token_ids.size());
         if (encoder_work && base->branch_vision_bytes > lease_layout.output.bytes) {
             throw RequestError(RequestErrorKind::MediaBudgetExceeded,
                                "decision question images exceed the Vision output envelope");
@@ -410,17 +411,18 @@ RequestPlan ProgramImplCore::plan_decision_for_lane(std::uint32_t lane,
     plan->capture_frontiers =
         runtime::decision::capture_frontiers(prompt, capture_depths, plan->reuse_base);
     if (base.vision_control) {
-        VisionPrefillPlan vision;
+        qwen_vl::VisionPrefillPlan vision;
         vision.control = base.vision_control;
         for (std::size_t index = 0; index < vision.control->items.size(); ++index) {
             const auto& item = vision.control->items[index];
             const auto begin = static_cast<std::uint32_t>(item.scatter_indices.front());
             const auto end   = static_cast<std::uint32_t>(item.scatter_indices.back()) + 1;
             if (end <= plan->reuse_base) { continue; }
-            vision.uses.push_back(VisionUseSpan{begin, end, static_cast<std::uint32_t>(index)});
+            vision.uses.push_back(
+                qwen_vl::VisionUseSpan{begin, end, static_cast<std::uint32_t>(index)});
             plan->summary.transient_bytes =
                 std::max(plan->summary.transient_bytes,
-                         schedule::VisionContext::output_transient_bytes(item.merged_count));
+                         VisionEncoder::output_transient_bytes(item.merged_count));
         }
         if (!vision.uses.empty()) {
             if (encoder_work) { plan->summary.transient_bytes = 0; }
@@ -543,8 +545,7 @@ ProgramImplCore::start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt
         if (branch_vision) {
             const PreparedPromptData& store = staged.prompt.branch_media.store;
             if (transient.data == nullptr ||
-                transient.size <
-                    schedule::VisionContext::output_transient_bytes(store.token_ids.size())) {
+                transient.size < VisionEncoder::output_transient_bytes(store.token_ids.size())) {
                 throw std::logic_error("decision question images have no output region");
             }
             staged.branch_vision = request_plan.branch_vision_control;
@@ -559,7 +560,7 @@ ProgramImplCore::start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt
             staged.branch_timers.reserve(store.vision_items.size());
         }
         if (staged.vision_plan) {
-            staged.vision = std::make_unique<schedule::VisionPrefillSession>(
+            staged.vision = std::make_unique<VisionPrefillSession>(
                 device, leased_weights ? *leased_weights : *model.vision,
                 encoder_work ? *encoder_work : work, staged.prompt.state, *staged.vision_plan,
                 transient);
@@ -608,7 +609,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
                               : decision.capture_frontiers.front() - decision.state_cursor});
             schedule::PrefillContext context = decision_prefill_context(
                 sequence, plan, decision.state_cursor,
-                LinearStateSlots::current_state_slot(sequence.lane, max_concurrency), true);
+                LaneStateSlots::current_state_slot(sequence.lane, max_concurrency), true);
             mark_workspace_usage(workspace_plan.decision_pass);
             schedule::PrefillChunkResult result;
             if (decision.prompt.state.has_media()) {
@@ -713,7 +714,7 @@ void ProgramImplCore::decision_pass_unit(SequenceState& sequence,
         runtime::decision::pass_readouts(decision.prompt, pass);
     schedule::PrefillContext context = decision_prefill_context(
         sequence, plan, plan.state_tokens,
-        LinearStateSlots::current_state_slot(sequence.lane, max_concurrency), false);
+        LaneStateSlots::current_state_slot(sequence.lane, max_concurrency), false);
     mark_workspace_usage(workspace_plan.decision_pass);
     if (readouts.images.empty()) {
         schedule::decision_pass(context, readouts.ids, readouts.segments);
@@ -780,10 +781,10 @@ std::uint32_t ProgramImplCore::decision_long_unit(SequenceState& sequence,
     const DecisionPlan& plan           = *decision.plan;
     const std::uint32_t branch_index   = plan.long_branches[decision.next_long];
     const DecisionBranch& branch       = decision.prompt.branches[branch_index];
-    const std::int32_t current_slot    = LinearStateSlots::current_state_slot(sequence.lane,
-                                                                              max_concurrency);
-    const std::int32_t branch_slot     = LinearStateSlots::turn_checkpoint_state_slot(sequence.lane,
-                                                                                      max_concurrency);
+    const std::int32_t current_slot =
+        LaneStateSlots::current_state_slot(sequence.lane, max_concurrency);
+    const std::int32_t branch_slot =
+        LaneStateSlots::turn_checkpoint_state_slot(sequence.lane, max_concurrency);
     if (decision.long_cursor == 0) {
         // The branch continues a copy of the state's GDN slot in the lane's otherwise unused
         // turn-checkpoint slot; its KV lands above the state like a prompt suffix.
@@ -947,10 +948,10 @@ void ProgramImplCore::store_embeddings(const SequenceState& sequence,
 }
 
 void ProgramImplCore::decision_image_unit(RequestControl::Decision& decision) {
-    const qwen3_8::VisionControl& control  = *decision.branch_vision;
+    const qwen_vl::VisionControl& control  = *decision.branch_vision;
     const PreparedPromptData& store        = decision.prompt.branch_media.store;
     const std::size_t index                = decision.next_image;
-    const qwen3_8::VisionItemControl& item = control.items[index];
+    const qwen_vl::VisionItemControl& item = control.items[index];
     const std::size_t patch_offset         = item.patch_begin * VisionConfig::patch_dim;
     const std::size_t patch_count          = item.patch_count * VisionConfig::patch_dim;
     if (patch_offset > store.patches.size() || patch_count > store.patches.size() - patch_offset) {
@@ -961,11 +962,11 @@ void ProgramImplCore::decision_image_unit(RequestControl::Decision& decision) {
                                     static_cast<std::int32_t>(item.merged_count));
     WorkspaceArena& workspace = encoder_work ? *encoder_work : work;
     if (!encoder_work) { mark_workspace_usage(workspace_plan.vision_encode); }
-    const schedule::VisionContext encoder(device, leased_weights ? *leased_weights : *model.vision);
+    const VisionEncoder encoder(device, leased_weights ? *leased_weights : *model.vision);
     decision.branch_timers.emplace_back(device);
     decision.branch_timers.back().start();
     encoder.encode(
-        schedule::VisionItemView{
+        qwen_vl::VisionItemView{
             std::span<const float>(store.patches).subspan(patch_offset, patch_count), &item},
         output, workspace);
     decision.branch_timers.back().record_stop();
@@ -1052,12 +1053,12 @@ cache::ContinuationImage ProgramImplCore::decision_state_image(const SequenceSta
              .state_tokens = depth,
              .rope_delta   = rope_delta,
              .adapter      = model.lora->fingerprints[static_cast<std::size_t>(sequence.adapter)]});
-    image::emit_paged(out.segments, "main.text_kv",
-                      export_paged_kv_logical(sequence.kv->text, depth, transfer, stream));
+    image::kCodec.emit_paged(out.segments, "main.text_kv",
+                             export_paged_kv_logical(sequence.kv->text, depth, transfer, stream));
     out.segments.emplace("main.gdn",
-                         image::export_linear_segment(
+                         image::kCodec.export_linear_segment(
                              decoder->linear_attention,
-                             LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
+                             LaneStateSlots::current_state_slot(sequence.lane, max_concurrency),
                              transfer, stream));
     return out;
 }
@@ -1128,8 +1129,8 @@ ProgramImplCore::preflight_decision_state(const cache::ContinuationImage& candid
             if (exact) {
                 *divergence_tokens = depth;
             } else {
-                const image::PrefixData prefix =
-                    image::decode_prefix(candidate.prefix_identity, depth);
+                const qwen_vl::PrefixData prefix =
+                    qwen_vl::decode_prefix(image::kCodec, candidate.prefix_identity, depth);
                 const auto agreed = std::mismatch(prefix.ledger.begin(), prefix.ledger.end(),
                                                   row.begin(), row.end());
                 *divergence_tokens =
@@ -1146,8 +1147,8 @@ ProgramImplCore::preflight_decision_state(const cache::ContinuationImage& candid
             return 0;
         }
         std::set<std::string> inventory{"main.gdn"};
-        image::paged_segment_names("main.text_kv", decoder->text_kv.pool().plane_count(),
-                                   inventory);
+        state_image::paged_segment_names("main.text_kv", decoder->text_kv.pool().plane_count(),
+                                         inventory);
         if (candidate.segments.size() != inventory.size() ||
             !std::all_of(candidate.segments.begin(), candidate.segments.end(),
                          [&](const auto& segment) { return inventory.contains(segment.first); })) {
@@ -1166,10 +1167,10 @@ ProgramImplCore::decode_decision_state(const cache::ContinuationImage& candidate
     const image::DecisionStateMetadata metadata =
         image::decode_decision_state(candidate.frontier_metadata);
     auto out     = std::make_shared<DecodedContinuation>();
-    out->text_kv = image::decode_paged(candidate.segments, "main.text_kv", decoder->text_kv.pool(),
-                                       metadata.state_tokens);
+    out->text_kv = image::kCodec.decode_paged(candidate.segments, "main.text_kv",
+                                              decoder->text_kv.pool(), metadata.state_tokens);
     out->current_gdn =
-        image::decode_linear(candidate.segments.at("main.gdn"), decoder->linear_attention);
+        image::kCodec.decode_linear(candidate.segments.at("main.gdn"), decoder->linear_attention);
     return out;
 }
 
@@ -1207,8 +1208,8 @@ ContinuationRestoreFailure ProgramImplCore::import_decision_state_lane(
                                 device.stream);
         import_linear_attention_state(
             decoder->linear_attention,
-            LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
-            decoded.current_gdn, continuation_transfer, device.stream);
+            LaneStateSlots::current_state_slot(sequence.lane, max_concurrency), decoded.current_gdn,
+            continuation_transfer, device.stream);
         device.synchronize();
 
         // Exactly the lane take_decision_lane leaves for a decision state of `depth` tokens.

@@ -15,7 +15,7 @@ struct DFlashPersistentState {
     CyclicKVCache local;
     CyclicKVCache turn_checkpoint_local;
     // Present exactly when the drafter has a full-context layer (kDFlashFullContext).
-    std::optional<qwen3_8::PagedKVCache> full;
+    std::optional<LayeredPagedKVCache> full;
     Tensor prefill_features;
     Tensor prefill_positions;
     Tensor pending_features;

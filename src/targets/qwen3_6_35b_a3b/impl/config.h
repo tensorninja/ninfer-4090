@@ -2,7 +2,7 @@
 
 #include <ninfer/targets/qwen3_8/frontend.h>
 #include <ninfer/targets/qwen3_8/hybrid_topology.h>
-#include <ninfer/targets/qwen3_8/vision.h>
+#include "targets/qwen_vl/vision_weights.h"
 
 #include "core/tensor.h"
 
@@ -66,7 +66,7 @@ struct TextConfig {
 static_assert(TextConfig::full_attention_layers() == 10);
 static_assert(TextConfig::gdn_layers() == 30);
 
-struct VisionConfig : qwen3_8::VisionBackboneConfig {
+struct VisionConfig : qwen_vl::VisionBackboneConfig {
     static constexpr int output_hidden = TextConfig::hidden;
 };
 

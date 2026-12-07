@@ -1,51 +1,42 @@
 #pragma once
-#include "targets/qwen3_8/impl/runtime/instance.h"
-// Qwen3.8 family runtime implementation; instantiated only by exact variants.
+
+// The Qwen-VL Vision encoder: the backbone and patch merger over one prompt item, producing BF16
+// [OutHidden, merged tokens] embeddings, and the prefill session that encodes a prompt's items as
+// its chunks reach them. OutHidden is the text hidden size of the family that consumes them.
 
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/tensor.h"
 #include "core/weight.h"
-#include <ninfer/targets/qwen3_8/vision_control.h>
 #include "runtime/contract/transient_region.h"
-#include "targets/qwen3_8/impl/runtime/vision_prefill.h"
+#include "targets/qwen_vl/prompt.h"
+#include "targets/qwen_vl/vision_control.h"
+#include "targets/qwen_vl/vision_weights.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
 
-namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS::schedule {
+namespace ninfer::targets::qwen_vl {
 
 struct VisionItemView {
     std::span<const float> patches;
-    const qwen3_8::VisionItemControl* control = nullptr;
+    const VisionItemControl* control = nullptr;
 };
 
-struct VisionScheduleConfig {
-    static constexpr int layers              = VisionConfig::layers;
-    static constexpr int hidden              = VisionConfig::hidden;
-    static constexpr int intermediate        = VisionConfig::intermediate;
-    static constexpr int out_hidden          = VisionConfig::output_hidden;
-    static constexpr int heads               = VisionConfig::heads;
-    static constexpr int head_dim            = VisionConfig::head_dim;
-    static constexpr int patch_dim           = VisionConfig::patch_dim;
-    static constexpr int merge_unit          = VisionConfig::merge_unit;
-    static constexpr int merger_hidden       = VisionConfig::merger_hidden;
-    static constexpr int position_embeddings = VisionConfig::position_embeddings;
-    static constexpr int rotary_dim          = VisionConfig::rotary_dim;
-    static constexpr float rope_theta        = VisionConfig::rope_theta;
-    static constexpr float norm_eps          = VisionConfig::norm_epsilon;
-};
-
-class VisionContext {
+template <int OutHidden>
+class VisionEncoder {
 public:
-    VisionContext(DeviceContext& device, const qwen3_8::VisionWeights& vision);
+    static constexpr int out_hidden = OutHidden;
+
+    VisionEncoder(DeviceContext& device, const VisionWeights& vision);
 
     [[nodiscard]] static std::size_t output_transient_bytes(std::size_t merged_tokens);
-    [[nodiscard]] static std::size_t workspace_bytes(const qwen3_8::VisionItemControl& item);
+    [[nodiscard]] static std::size_t workspace_bytes(const VisionItemControl& item);
     [[nodiscard]] static std::size_t workspace_capacity_bytes(std::uint32_t max_merged_tokens,
                                                               std::uint32_t max_segments);
     void encode(const VisionItemView& item, Tensor& output, WorkspaceArena& workspace) const;
@@ -79,22 +70,37 @@ private:
     const Weight* patch_embed_      = nullptr;
     const Tensor* patch_embed_bias_ = nullptr;
     const Tensor* position_embed_   = nullptr;
-    std::array<BlockW, VisionScheduleConfig::layers> blocks_{};
+    std::array<BlockW, VisionBackboneConfig::layers> blocks_{};
     MergerW merger_{};
 };
 
+// The prompt tokens [begin, end) that consume Vision item `item_index`'s embeddings.
+struct VisionUseSpan {
+    std::uint32_t begin      = 0;
+    std::uint32_t end        = 0;
+    std::uint32_t item_index = 0;
+};
+
+struct VisionPrefillPlan {
+    std::shared_ptr<const VisionControl> control;
+    std::vector<VisionUseSpan> uses;
+};
+
 struct VisionChunk {
-    std::int32_t length                       = 0;
-    const qwen3_8::VisionItemControl* control = nullptr;
+    std::int32_t length              = 0;
+    const VisionItemControl* control = nullptr;
     Tensor embeddings;
 };
 
+template <int OutHidden>
 class VisionPrefillSession {
 public:
-    VisionPrefillSession(DeviceContext& device, const qwen3_8::VisionWeights& vision,
-                         WorkspaceArena& workspace, qwen3_8::PreparedPromptData& prompt,
+    VisionPrefillSession(DeviceContext& device, const VisionWeights& vision,
+                         WorkspaceArena& workspace, PromptData& prompt,
                          const VisionPrefillPlan& plan, runtime::TransientRegion transient);
 
+    // The next prefill chunk from `begin`: at most `nominal_length` tokens, cut so it overlaps at
+    // most one item's run, whose embeddings it encodes into the output transient on first use.
     [[nodiscard]] VisionChunk prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length);
     [[nodiscard]] bool release_consumed_media_payload() noexcept;
     [[nodiscard]] double elapsed_seconds() const;
@@ -102,10 +108,10 @@ public:
 private:
     DeviceContext& device_;
     WorkspaceArena& workspace_;
-    qwen3_8::PreparedPromptData& prompt_;
+    PromptData& prompt_;
     const VisionPrefillPlan& plan_;
     runtime::TransientRegion transient_;
-    VisionContext context_;
+    VisionEncoder<OutHidden> encoder_;
     std::optional<std::uint32_t> active_item_;
     std::uint32_t final_item_ = 0;
     bool final_item_encoded_  = false;
@@ -113,4 +119,10 @@ private:
     std::vector<CudaEventTimer> timers_;
 };
 
-} // namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS::schedule
+// The Qwen3.8-27B and Qwen3.6-35B-A3B text widths.
+extern template class VisionEncoder<5120>;
+extern template class VisionEncoder<2048>;
+extern template class VisionPrefillSession<5120>;
+extern template class VisionPrefillSession<2048>;
+
+} // namespace ninfer::targets::qwen_vl

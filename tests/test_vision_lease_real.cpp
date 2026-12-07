@@ -6,9 +6,7 @@
 #endif
 #if VISION_TEST_QWEN
 #    include "targets/qwen3_8_27b/impl/variant.h"
-#    define NINFER_QWEN38_VARIANT    ::ninfer::targets::qwen3_8_27b::detail::Variant
-#    define NINFER_QWEN38_RUNTIME_NS qwen3_8_27b_runtime
-#    include "targets/qwen3_8/impl/runtime/vision_context.h"
+#    include "targets/qwen_vl/vision_encoder.h"
 
 #endif
 #include <cstdlib>
@@ -20,8 +18,8 @@ using namespace ninfer;
 namespace ink = targets::inkling2_mini::detail;
 #endif
 #if VISION_TEST_QWEN
-namespace qwen     = targets::qwen3_8_27b::detail;
-namespace schedule = targets::qwen3_8::detail::qwen3_8_27b_runtime::schedule;
+namespace qwen      = targets::qwen3_8_27b::detail;
+using VisionEncoder = targets::qwen_vl::VisionEncoder<qwen::VisionConfig::output_hidden>;
 
 #endif
 // Return actual BF16 boundary bits. Both placements use the product's package bindings and
@@ -69,7 +67,7 @@ auto qwen_rows(const artifact::Reader& reader, EngineOptions opts, DeviceContext
         targets::qwen3_8::startup_features(opts));
     qwen::LoadedModelData loaded(std::move(plan.bindings),
                                  artifact::materialize(reader, plan.materialization, ctx));
-    targets::qwen3_8::VisionItemControl item;
+    targets::qwen_vl::VisionItemControl item;
     item.patch_count    = 16;
     item.merged_count   = 4;
     item.segment_count  = 1;
@@ -88,9 +86,9 @@ auto qwen_rows(const artifact::Reader& reader, EngineOptions opts, DeviceContext
     for (int i = 0; i < static_cast<int>(patches.size()); ++i) {
         patches[i] = (i % 127 - 63) / 64.f;
     }
-    return project(loaded.runtime, schedule::VisionContext::workspace_bytes(item), 5120, ctx,
+    return project(loaded.runtime, VisionEncoder::workspace_bytes(item), 5120, ctx,
                    [&](const auto& w, WorkspaceArena& work, Tensor& out) {
-                       schedule::VisionContext(ctx, w).encode({patches, &item}, out, work);
+                       VisionEncoder(ctx, w).encode({patches, &item}, out, work);
                    });
 }
 

@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
+#include <string_view>
 
 namespace ninfer::artifact {
 
@@ -26,5 +28,10 @@ private:
     std::uint64_t total_bytes_ = 0;
     bool finished_ = false;
 };
+
+// One-shot digests of a complete byte string, and the lowercase hex of a digest.
+[[nodiscard]] Sha256Digest sha256(std::span<const std::uint8_t> bytes);
+[[nodiscard]] Sha256Digest sha256(std::string_view bytes);
+[[nodiscard]] std::string sha256_hex(const Sha256Digest& digest);
 
 } // namespace ninfer::artifact

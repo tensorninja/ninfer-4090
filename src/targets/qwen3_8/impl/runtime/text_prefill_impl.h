@@ -115,7 +115,7 @@ void decision_pass(PrefillContext& state, std::span<const TokenId> ids,
     TextContext card(state.execution.device, state.execution.model, state.execution.work,
                      state.text_kv, state.execution.linear_attention, state.execution.io,
                      state.execution.prefill_hidden, state.execution.prefill_chunk,
-                     state.text_kv_base, qwen3_8::PagedKVCacheView(), &state.text_cache, nullptr);
+                     state.text_kv_base, LayeredPagedKVCacheView(), &state.text_cache, nullptr);
     configure_text_card(card, state.execution, nullptr, state.current_state_slot,
                         state.turn_checkpoint_state_slot, 0, state.adapter);
     card.set_prefill_phase(state.phase);
@@ -134,7 +134,7 @@ PrefillChunkResult prefill_decision_chunk(PrefillContext& state, std::span<const
     TextContext card(state.execution.device, state.execution.model, state.execution.work,
                      state.text_kv, state.execution.linear_attention, state.execution.io,
                      state.execution.prefill_hidden, state.execution.prefill_chunk,
-                     state.text_kv_base, qwen3_8::PagedKVCacheView(), &state.text_cache, nullptr);
+                     state.text_kv_base, LayeredPagedKVCacheView(), &state.text_cache, nullptr);
     configure_text_card(card, state.execution, nullptr, state.current_state_slot,
                         state.turn_checkpoint_state_slot, 0, state.adapter);
     card.set_prefill_turn_checkpoint_frontier(-1);
@@ -159,7 +159,7 @@ void mtp_bridge_multimodal(PrefillContext& state, const PreparedPromptData& prom
     Tensor visual_embedding;
     const Tensor* composed_embedding = nullptr;
     if (prompt.token_types[state.text_kv_base] != 0) {
-        const VisionChunk chunk = vision.prepare_chunk(state.text_kv_base, 1);
+        const qwen_vl::VisionChunk chunk = vision.prepare_chunk(state.text_kv_base, 1);
         if (chunk.control == nullptr) {
             throw std::logic_error("visual MTP bridge has no encoded Vision item");
         }

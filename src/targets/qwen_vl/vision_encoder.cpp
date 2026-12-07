@@ -1,9 +1,7 @@
-#include "targets/qwen3_8/impl/runtime/instance.h"
-#include "targets/qwen3_8/impl/runtime/vision_context.h"
+#include "targets/qwen_vl/vision_encoder.h"
 
 #include "core/device.h"
 #include "core/layout.h"
-#include <ninfer/targets/qwen3_8/vision_control.h>
 #include "ninfer/ops/add_bias.h"
 #include "ninfer/ops/cast.h"
 #include "ninfer/ops/gelu.h"
@@ -22,7 +20,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS::schedule {
+namespace ninfer::targets::qwen_vl {
 namespace {
 
 std::size_t checked_mul(std::size_t a, std::size_t b, const char* label) {
@@ -59,7 +57,7 @@ VisionWorkspaceLayout build_workspace_layout(std::size_t patches64, std::size_t 
                                              std::size_t segment_count) {
     if (patches64 == 0 || tokens64 == 0 ||
         patches64 !=
-            checked_mul(tokens64, VisionScheduleConfig::merge_unit, "patch/token relation")) {
+            checked_mul(tokens64, VisionBackboneConfig::merge_unit, "patch/token relation")) {
         throw std::invalid_argument("Vision workspace requires P=4V>0");
     }
     if (patches64 > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ||
@@ -82,23 +80,23 @@ VisionWorkspaceLayout build_workspace_layout(std::size_t patches64, std::size_t 
         add(DType::I32, {static_cast<std::int32_t>(segment_count + 1)}, "vision segment bounds");
     out.pos_indices = add(DType::I32, {4, patches}, "vision position indices");
     out.pos_weights = add(DType::FP32, {4, patches}, "vision position weights");
-    out.x           = add(DType::BF16, {VisionScheduleConfig::hidden, patches}, "vision residual");
+    out.x           = add(DType::BF16, {VisionBackboneConfig::hidden, patches}, "vision residual");
     {
         auto scope = builder.scope();
         out.patch_bf16 =
-            add(DType::BF16, {VisionScheduleConfig::patch_dim, patches}, "vision BF16 patches");
+            add(DType::BF16, {VisionBackboneConfig::patch_dim, patches}, "vision BF16 patches");
         out.patch_f32 =
-            add(DType::FP32, {VisionScheduleConfig::patch_dim, patches}, "vision FP32 patches");
+            add(DType::FP32, {VisionBackboneConfig::patch_dim, patches}, "vision FP32 patches");
     }
     {
         auto attention_scope = builder.scope();
-        out.attended = add(DType::BF16, {VisionScheduleConfig::hidden, patches}, "vision attended");
+        out.attended = add(DType::BF16, {VisionBackboneConfig::hidden, patches}, "vision attended");
         {
             auto qkv_scope = builder.scope();
-            out.qkv = add(DType::BF16, {3 * VisionScheduleConfig::hidden, patches}, "vision QKV");
+            out.qkv = add(DType::BF16, {3 * VisionBackboneConfig::hidden, patches}, "vision QKV");
             {
                 auto norm_scope    = builder.scope();
-                out.attention_norm = add(DType::BF16, {VisionScheduleConfig::hidden, patches},
+                out.attention_norm = add(DType::BF16, {VisionBackboneConfig::hidden, patches},
                                          "vision attention norm");
             }
             const std::size_t attention_bytes = ops::vision_attention_workspace_capacity_bytes(
@@ -110,23 +108,23 @@ VisionWorkspaceLayout build_workspace_layout(std::size_t patches64, std::size_t 
             }
         }
         out.projected =
-            add(DType::BF16, {VisionScheduleConfig::hidden, patches}, "vision projected");
+            add(DType::BF16, {VisionBackboneConfig::hidden, patches}, "vision projected");
     }
     {
         auto mlp_scope = builder.scope();
         out.mlp_up =
-            add(DType::BF16, {VisionScheduleConfig::intermediate, patches}, "vision MLP up");
+            add(DType::BF16, {VisionBackboneConfig::intermediate, patches}, "vision MLP up");
         {
             auto norm_scope = builder.scope();
             out.mlp_norm =
-                add(DType::BF16, {VisionScheduleConfig::hidden, patches}, "vision MLP norm");
+                add(DType::BF16, {VisionBackboneConfig::hidden, patches}, "vision MLP norm");
         }
-        out.mlp_down = add(DType::BF16, {VisionScheduleConfig::hidden, patches}, "vision MLP down");
+        out.mlp_down = add(DType::BF16, {VisionBackboneConfig::hidden, patches}, "vision MLP down");
     }
     out.normalized =
-        add(DType::BF16, {VisionScheduleConfig::hidden, patches}, "vision merger norm");
+        add(DType::BF16, {VisionBackboneConfig::hidden, patches}, "vision merger norm");
     out.merger_hidden =
-        add(DType::BF16, {VisionScheduleConfig::merger_hidden, tokens}, "vision merger hidden");
+        add(DType::BF16, {VisionBackboneConfig::merger_hidden, tokens}, "vision merger hidden");
     out.bytes = builder.finish(1, "vision workspace");
     return out;
 }
@@ -138,10 +136,12 @@ void copy_host(const void* src, Tensor& dst, cudaStream_t stream) {
 
 } // namespace
 
-VisionContext::VisionContext(DeviceContext& ctx, const qwen3_8::VisionWeights& vision) : ctx_(ctx) {
-    patch_embed_       = &vision.common.patch_embedding;
-    patch_embed_bias_  = &vision.common.patch_embedding_bias;
-    position_embed_    = &vision.common.position_embedding;
+template <int OutHidden>
+VisionEncoder<OutHidden>::VisionEncoder(DeviceContext& ctx, const VisionWeights& vision)
+    : ctx_(ctx) {
+    patch_embed_      = &vision.common.patch_embedding;
+    patch_embed_bias_ = &vision.common.patch_embedding_bias;
+    position_embed_   = &vision.common.position_embedding;
     for (std::uint32_t layer = 0; layer < blocks_.size(); ++layer) {
         const auto& source  = vision.common.layers[layer];
         BlockW& out         = blocks_[layer];
@@ -166,47 +166,50 @@ VisionContext::VisionContext(DeviceContext& ctx, const qwen3_8::VisionWeights& v
     merger_.fc2_bias    = &vision.merger_fc2_bias;
 }
 
-std::size_t VisionContext::workspace_bytes(const qwen3_8::VisionItemControl& item) {
+template <int OutHidden>
+std::size_t VisionEncoder<OutHidden>::workspace_bytes(const VisionItemControl& item) {
     return build_workspace_layout(item.patch_count, item.merged_count,
                                   static_cast<std::size_t>(item.segment_count))
         .bytes;
 }
 
-std::size_t VisionContext::output_transient_bytes(std::size_t merged_tokens) {
+template <int OutHidden>
+std::size_t VisionEncoder<OutHidden>::output_transient_bytes(std::size_t merged_tokens) {
     if (merged_tokens == 0 ||
         merged_tokens > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::invalid_argument("Vision output transient extent must fit positive int32");
     }
     LayoutBuilder layout;
-    (void)layout.add_tensor(
-        DType::BF16, {VisionScheduleConfig::out_hidden, static_cast<std::int32_t>(merged_tokens)},
-        kWorkspaceAlignment, "Vision item output transient");
+    (void)layout.add_tensor(DType::BF16, {OutHidden, static_cast<std::int32_t>(merged_tokens)},
+                            kWorkspaceAlignment, "Vision item output transient");
     return layout.finish(kWorkspaceAlignment, "Vision item output transient layout");
 }
 
-std::size_t VisionContext::workspace_capacity_bytes(std::uint32_t max_merged_tokens,
-                                                    std::uint32_t max_segments) {
+template <int OutHidden>
+std::size_t VisionEncoder<OutHidden>::workspace_capacity_bytes(std::uint32_t max_merged_tokens,
+                                                               std::uint32_t max_segments) {
     if (max_merged_tokens == 0 || max_segments == 0) {
         throw std::invalid_argument("Vision workspace capacity bounds must be positive");
     }
     const std::uint32_t segments = std::min(max_merged_tokens, max_segments);
-    return build_workspace_layout(checked_mul(max_merged_tokens, VisionScheduleConfig::merge_unit,
+    return build_workspace_layout(checked_mul(max_merged_tokens, VisionBackboneConfig::merge_unit,
                                               "capacity patch count"),
                                   max_merged_tokens, segments)
         .bytes;
 }
 
-void VisionContext::encode(const VisionItemView& item, Tensor& output,
-                           WorkspaceArena& workspace) const {
+template <int OutHidden>
+void VisionEncoder<OutHidden>::encode(const VisionItemView& item, Tensor& output,
+                                      WorkspaceArena& workspace) const {
     if (item.control == nullptr) { throw std::invalid_argument("Vision item control is null"); }
-    const qwen3_8::VisionItemControl& control = *item.control;
-    const auto patches64                      = control.patch_count;
-    const auto tokens64                       = control.merged_count;
+    const VisionItemControl& control = *item.control;
+    const auto patches64             = control.patch_count;
+    const auto tokens64              = control.merged_count;
     if (item.patches.size() !=
-        checked_mul(patches64, VisionScheduleConfig::patch_dim, "patch elements")) {
+        checked_mul(patches64, VisionBackboneConfig::patch_dim, "patch elements")) {
         throw std::invalid_argument("Vision processor patch buffer has invalid shape");
     }
-    if (output.dtype != DType::BF16 || output.ne[0] != VisionScheduleConfig::out_hidden ||
+    if (output.dtype != DType::BF16 || output.ne[0] != OutHidden ||
         output.ne[1] != static_cast<std::int32_t>(tokens64) || output.ne[2] != 1 ||
         output.ne[3] != 1 || !output.is_contiguous() || output.data == nullptr) {
         throw std::invalid_argument("Vision output must be contiguous BF16 [H,V]");
@@ -242,7 +245,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output,
     // contiguous matrix convention is [inner,columns]. The payload is already
     // row-major, so this is a zero-copy [hidden,rows] view, not a transpose.
     Tensor position_table = position_embed_->reshape(
-        {VisionScheduleConfig::hidden, VisionScheduleConfig::position_embeddings});
+        {VisionBackboneConfig::hidden, VisionBackboneConfig::position_embeddings});
     ops::vision_pos_embed_add(position_table, pos_indices, pos_weights, x, stream);
     for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
         const BlockW& block = blocks_[layer];
@@ -253,25 +256,25 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output,
                 {
                     Tensor h = layout.attention_norm.bind(backing);
                     ops::layer_norm(x, *block.norm1_weight, *block.norm1_bias,
-                                    VisionScheduleConfig::norm_eps, h, stream);
+                                    VisionBackboneConfig::norm_epsilon, h, stream);
                     ops::linear(h, *block.qkv, qkv, stream);
                 }
                 ops::add_bias(*block.qkv_bias, qkv, stream);
-                const std::int32_t plane      = VisionScheduleConfig::hidden;
+                const std::int32_t plane      = VisionBackboneConfig::hidden;
                 const std::size_t plane_bytes = static_cast<std::size_t>(plane) * 2;
                 Tensor q(qkv.data, DType::BF16,
-                         {VisionScheduleConfig::head_dim, VisionScheduleConfig::heads, patches});
+                         {VisionBackboneConfig::head_dim, VisionBackboneConfig::heads, patches});
                 Tensor k(static_cast<unsigned char*>(qkv.data) + plane_bytes, DType::BF16,
-                         {VisionScheduleConfig::head_dim, VisionScheduleConfig::heads, patches});
+                         {VisionBackboneConfig::head_dim, VisionBackboneConfig::heads, patches});
                 Tensor v(static_cast<unsigned char*>(qkv.data) + 2 * plane_bytes, DType::BF16,
-                         {VisionScheduleConfig::head_dim, VisionScheduleConfig::heads, patches});
+                         {VisionBackboneConfig::head_dim, VisionBackboneConfig::heads, patches});
                 q.nb[2] = qkv.nb[1];
                 k.nb[2] = qkv.nb[1];
                 v.nb[2] = qkv.nb[1];
-                ops::rope(position_ids, VisionScheduleConfig::rotary_dim,
-                          VisionScheduleConfig::rope_theta, q, k, stream);
+                ops::rope(position_ids, VisionBackboneConfig::rotary_dim,
+                          VisionBackboneConfig::rope_theta, q, k, stream);
                 Tensor attended_heads = attended.view(
-                    {VisionScheduleConfig::head_dim, VisionScheduleConfig::heads, patches});
+                    {VisionBackboneConfig::head_dim, VisionBackboneConfig::heads, patches});
                 const DeviceSpan attention_backing = layout.attention_workspace
                                                          ? layout.attention_workspace->bind(backing)
                                                          : backing;
@@ -290,7 +293,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output,
             {
                 Tensor h = layout.mlp_norm.bind(backing);
                 ops::layer_norm(x, *block.norm2_weight, *block.norm2_bias,
-                                VisionScheduleConfig::norm_eps, h, stream);
+                                VisionBackboneConfig::norm_epsilon, h, stream);
                 ops::linear(h, *block.fc1, up, stream);
             }
             ops::add_bias(*block.fc1_bias, up, stream);
@@ -302,9 +305,9 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output,
     }
 
     Tensor normalized = layout.normalized.bind(backing);
-    ops::layer_norm(x, *merger_.norm_weight, *merger_.norm_bias, VisionScheduleConfig::norm_eps,
+    ops::layer_norm(x, *merger_.norm_weight, *merger_.norm_bias, VisionBackboneConfig::norm_epsilon,
                     normalized, stream);
-    Tensor merged = normalized.view({VisionScheduleConfig::merger_hidden, tokens});
+    Tensor merged = normalized.view({VisionBackboneConfig::merger_hidden, tokens});
     Tensor hidden = layout.merger_hidden.bind(backing);
     ops::linear(merged, *merger_.fc1, hidden, stream);
     ops::add_bias(*merger_.fc1_bias, hidden, stream);
@@ -313,14 +316,14 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output,
     ops::add_bias(*merger_.fc2_bias, output, stream);
 }
 
-VisionPrefillSession::VisionPrefillSession(DeviceContext& device,
-                                           const qwen3_8::VisionWeights& vision,
-                                           WorkspaceArena& workspace,
-                                           qwen3_8::PreparedPromptData& prompt,
-                                           const VisionPrefillPlan& plan,
-                                           runtime::TransientRegion transient)
+template <int OutHidden>
+VisionPrefillSession<OutHidden>::VisionPrefillSession(DeviceContext& device,
+                                                      const VisionWeights& vision,
+                                                      WorkspaceArena& workspace, PromptData& prompt,
+                                                      const VisionPrefillPlan& plan,
+                                                      runtime::TransientRegion transient)
     : device_(device), workspace_(workspace), prompt_(prompt), plan_(plan), transient_(transient),
-      context_(device, vision) {
+      encoder_(device, vision) {
     if (plan_.control == nullptr || plan_.control->items.empty() || plan_.uses.empty()) {
         throw std::invalid_argument("Vision prefill plan has no suffix item spans");
     }
@@ -331,7 +334,9 @@ VisionPrefillSession::VisionPrefillSession(DeviceContext& device,
     timers_.reserve(plan_.uses.size());
 }
 
-VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length) {
+template <int OutHidden>
+VisionChunk VisionPrefillSession<OutHidden>::prepare_chunk(std::uint32_t begin,
+                                                           std::uint32_t nominal_length) {
     if (nominal_length == 0 || begin >= prompt_.token_ids.size()) {
         throw std::invalid_argument("Vision chunk range is empty or outside the prompt");
     }
@@ -359,8 +364,8 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
         active->item_index >= prompt_.vision_items.size()) {
         throw std::logic_error("Vision prefill item index is out of range");
     }
-    const qwen3_8::VisionItemControl& control = plan_.control->items[active->item_index];
-    const qwen3_8::VisionItem& source         = prompt_.vision_items[active->item_index];
+    const VisionItemControl& control = plan_.control->items[active->item_index];
+    const VisionItem& source         = prompt_.vision_items[active->item_index];
     if (source.modality != control.modality || source.grid.temporal != control.grid.temporal ||
         source.grid.height != control.grid.height || source.grid.width != control.grid.width ||
         source.patch_begin != control.patch_begin || source.patch_count != control.patch_count) {
@@ -370,25 +375,24 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
         throw std::overflow_error("Vision item output columns exceed int32");
     }
     const std::size_t output_bytes =
-        checked_mul(checked_mul(static_cast<std::size_t>(VisionScheduleConfig::out_hidden),
-                                control.merged_count, "item output elements"),
+        checked_mul(checked_mul(static_cast<std::size_t>(OutHidden), control.merged_count,
+                                "item output elements"),
                     dtype_size(DType::BF16), "item output bytes");
     if (output_bytes > transient_.size) {
         throw std::invalid_argument("Vision item output transient is too small");
     }
-    Tensor output(
-        transient_.data, DType::BF16,
-        {VisionScheduleConfig::out_hidden, static_cast<std::int32_t>(control.merged_count)});
+    Tensor output(transient_.data, DType::BF16,
+                  {OutHidden, static_cast<std::int32_t>(control.merged_count)});
 
     if (!active_item_ || *active_item_ != active->item_index) {
         if (active_item_ && active->item_index <= *active_item_) {
             throw std::logic_error("Vision items are not consumed in strictly increasing order");
         }
         const std::size_t patch_offset = checked_mul(
-            control.patch_begin, static_cast<std::size_t>(VisionScheduleConfig::patch_dim),
+            control.patch_begin, static_cast<std::size_t>(VisionBackboneConfig::patch_dim),
             "item patch offset");
         const std::size_t patch_elements = checked_mul(
-            control.patch_count, static_cast<std::size_t>(VisionScheduleConfig::patch_dim),
+            control.patch_count, static_cast<std::size_t>(VisionBackboneConfig::patch_dim),
             "item patch elements");
         if (patch_offset > prompt_.patches.size() ||
             patch_elements > prompt_.patches.size() - patch_offset) {
@@ -396,7 +400,7 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
         }
         timers_.emplace_back(device_);
         timers_.back().start();
-        context_.encode(
+        encoder_.encode(
             VisionItemView{
                 std::span<const float>(prompt_.patches).subspan(patch_offset, patch_elements),
                 &control},
@@ -409,17 +413,24 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
     return VisionChunk{static_cast<std::int32_t>(end - begin), &control, output};
 }
 
-bool VisionPrefillSession::release_consumed_media_payload() noexcept {
+template <int OutHidden>
+bool VisionPrefillSession<OutHidden>::release_consumed_media_payload() noexcept {
     if (!final_item_encoded_ || payload_released_) { return false; }
     prompt_.release_media_payload();
     payload_released_ = true;
     return true;
 }
 
-double VisionPrefillSession::elapsed_seconds() const {
+template <int OutHidden>
+double VisionPrefillSession<OutHidden>::elapsed_seconds() const {
     double milliseconds = 0.0;
     for (const CudaEventTimer& timer : timers_) { milliseconds += timer.elapsed_ms(); }
     return milliseconds / 1000.0;
 }
 
-} // namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS::schedule
+template class VisionEncoder<5120>;
+template class VisionEncoder<2048>;
+template class VisionPrefillSession<5120>;
+template class VisionPrefillSession<2048>;
+
+} // namespace ninfer::targets::qwen_vl

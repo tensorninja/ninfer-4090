@@ -136,6 +136,12 @@ target_include_directories(ninfer_qwen3_8_tokenizer_real_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export
   ${PROJECT_SOURCE_DIR}/src)
 set_tests_properties(ninfer_qwen3_8_tokenizer_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# Byte-level BPE ids against the Qwen4 reference tokenizer's fixtures, over the shared Qwen vocab.
+ninfer_add_test(ninfer_byte_level_bpe_qwen4_test
+  SOURCES text/test_byte_level_bpe_qwen4.cpp
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_text)
+set_tests_properties(ninfer_byte_level_bpe_qwen4_test PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_add_test(ninfer_qwen3_8_decision_layout_real_test
   SOURCES targets/qwen3_8/test_decision_layout_real.cpp
   NEEDS_SOURCE_DIR

@@ -14,8 +14,7 @@
 #include <ninfer/targets/qwen3_8/decoder_state.h>
 #include "targets/qwen3_8/impl/runtime/text_context.h"
 #include "targets/qwen3_8/impl/runtime/dflash_context.h"
-#include "targets/qwen3_8/impl/runtime/vision_context.h"
-#include "targets/qwen3_8/impl/runtime/vision_prefill.h"
+#include "targets/qwen_vl/vision_encoder.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -45,10 +44,10 @@ struct ExecutionCore {
 
 struct PrefillContext {
     ExecutionCore execution;
-    qwen3_8::PagedKVCacheView text_kv;
-    qwen3_8::PagedKVCacheView mtp_kv;
-    const qwen3_8::PagedKVCache& text_cache;
-    const qwen3_8::PagedKVCache* mtp_cache;
+    LayeredPagedKVCacheView text_kv;
+    LayeredPagedKVCacheView mtp_kv;
+    const LayeredPagedKVCache& text_cache;
+    const LayeredPagedKVCache* mtp_cache;
     DFlashPersistentState* dflash;
     std::uint32_t text_kv_base;
     const ops::SamplingConfig* sampling;
@@ -68,7 +67,7 @@ struct PrefillContext {
 
 struct OrdinaryBatchContext {
     ExecutionCore execution;
-    const qwen3_8::PagedKVCache& text_cache;
+    const LayeredPagedKVCache& text_cache;
     qwen3_8::OrdinaryDecodeState& frame;
     const qwen3_8::OrdinaryDecodeIngress& host_ingress;
     qwen3_8::OrdinaryDecodeEgress& host_egress;
@@ -77,8 +76,8 @@ struct OrdinaryBatchContext {
 
 struct MtpBatchContext {
     ExecutionCore execution;
-    const qwen3_8::PagedKVCache& text_cache;
-    const qwen3_8::PagedKVCache& mtp_cache;
+    const LayeredPagedKVCache& text_cache;
+    const LayeredPagedKVCache& mtp_cache;
     qwen3_8::MtpDecodeState& frame;
     const qwen3_8::MtpDecodeIngress& host_ingress;
     qwen3_8::MtpDecodeEgress& host_egress;
@@ -87,7 +86,7 @@ struct MtpBatchContext {
 
 struct DFlashBatchContext {
     ExecutionCore execution;
-    const qwen3_8::PagedKVCache& text_cache;
+    const LayeredPagedKVCache& text_cache;
     DFlashPersistentState& dflash;
     qwen3_8::DFlashDecodeState& frame;
     const qwen3_8::DFlashDecodeIngress& host_ingress;

@@ -1,4 +1,4 @@
-#include <ninfer/targets/qwen3_8/vision_control.h>
+#include "targets/qwen_vl/vision_control.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::targets::qwen3_8 {
+namespace ninfer::targets::qwen_vl {
 namespace {
 
 constexpr std::int32_t kMerge        = 2;
@@ -28,7 +28,7 @@ float coordinate(std::int32_t index, std::int32_t size) {
 
 } // namespace
 
-VisionControl build_vision_control(const PreparedPromptData& prompt) {
+VisionControl build_vision_control(const PromptData& prompt) {
     if (prompt.token_ids.size() != prompt.token_types.size()) {
         throw std::invalid_argument("vision control token types must cover the prompt");
     }
@@ -160,4 +160,4 @@ VisionControl build_vision_control(const PreparedPromptData& prompt) {
     return out;
 }
 
-} // namespace ninfer::targets::qwen3_8
+} // namespace ninfer::targets::qwen_vl

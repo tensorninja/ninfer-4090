@@ -45,24 +45,8 @@ struct GraphExecutionProfile {
     std::uint32_t topology_class = 0;
 };
 
-// One prompt boundary with its content-addressed continuation alias. Every entry is a lookup
-// candidate. A `publish` entry below the rewrite frontier is captured during prefill by the
-// request that builds it; the entry at the rewrite frontier is where the lane keeps its turn
-// checkpoint through decode, so its image is the completed lane's image (`export_continuation_lane`)
-// and nothing is captured for it during prefill.
-struct PromptBoundaryAlias {
-    std::uint32_t depth     = 0;
-    PromptBoundaryKind kind = PromptBoundaryKind::SystemTools;
-    bool publish            = false;
-    bool rewrite_frontier   = false;
-    std::string alias;
-};
-
-// A complete continuation image captured at one prompt boundary during prefill.
-struct CapturedContinuation {
-    std::uint32_t depth = 0;
-    cache::ContinuationImage image;
-};
+using qwen_vl::CapturedContinuation;
+using qwen_vl::PromptBoundaryAlias;
 
 namespace detail {
 template <class Variant>
