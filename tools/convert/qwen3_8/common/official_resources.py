@@ -1,6 +1,6 @@
 """Pinned official Qwen3.8 frontend resources used by artifact conversion.
 
-This module owns only the checkpoint-invariant resource profile.  Exact-target
+This module owns only the checkpoint-invariant six-resource profile.  Exact-target
 converters continue to own config, tensor inventory, recipes, and execution
 geometry.
 """
@@ -11,8 +11,21 @@ import hashlib
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from .conversion import ResourcePayload, load_resources
-from .inventory import ResourceSpec
+from tools.convert.common.conversion import ResourcePayload, load_resources
+from tools.convert.common.inventory import ResourceSpec
+
+
+RESOURCE_SPECS = tuple(
+    ResourceSpec(name)
+    for name in (
+        "frontend/tokenizer.json",
+        "frontend/tokenizer_config.json",
+        "frontend/chat_template.jinja",
+        "frontend/generation_config.json",
+        "frontend/preprocessor_config.json",
+        "frontend/video_preprocessor_config.json",
+    )
+)
 
 
 OFFICIAL_RESOURCE_SHA256 = {
@@ -91,6 +104,7 @@ def load_official_resources(
 
 __all__ = [
     "OFFICIAL_RESOURCE_SHA256",
+    "RESOURCE_SPECS",
     "load_official_resources",
     "validate_official_resource_hashes",
     "validate_official_resources",

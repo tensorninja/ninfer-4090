@@ -6,25 +6,24 @@ names and transformations live in :mod:`recipe`.
 
 from __future__ import annotations
 
-from tools.convert.qwen3_8.common.inventory import (
+from tools.convert.common.inventory import (
     BF16,
     CONTIGUOUS_LAYOUT,
     FORMAT_NAMES,
     FP32,
     I32,
-    LAYOUT_NAMES,
     Q4,
     Q5,
     Q6,
-    RESOURCE_SPECS,
     ROW_SPLIT_LAYOUT,
     ResourceSpec,
     StoredObjectSpec,
     TensorSpec,
     W8,
-    build_vision_specs,
     tensor_spec,
 )
+from tools.convert.qwen3_8.common.official_resources import RESOURCE_SPECS
+from tools.convert.qwen_vl.vision import build_vision_specs
 
 
 MODEL_ID = "qwen3.6-35b-a3b"
@@ -36,6 +35,7 @@ FULL_ATTENTION_LAYERS = tuple(range(3, 40, 4))
 GDN_LAYERS = tuple(layer for layer in TEXT_LAYERS if layer not in FULL_ATTENTION_LAYERS)
 Q6_ROUTED_DOWN_LAYERS = (34, 38, 39)
 DFLASH_LAYERS = tuple(range(6))
+LAYOUT_NAMES = (CONTIGUOUS_LAYOUT, ROW_SPLIT_LAYOUT)
 
 
 def _routed_down_format(layer: int) -> str:

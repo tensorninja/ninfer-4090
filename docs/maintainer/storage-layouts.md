@@ -251,10 +251,11 @@ the same plane order, with the plane offsets and zero padding recomputed from Se
 `N=row_count`. This produces another valid `row-split-k128-v1` tensor without decoding or repacking
 individual codes.
 
-### 3.8 Alternative: `row-record-k128-v1`
+### 3.8 `row-record-k128-v1`
 
 For random single-row lookups over PCIe, codes and scales must be adjacent rather than in
-separate planes. For `N > 0`, concatenate `N` records without padding. Each record starts with
+separate planes. This layout stores only `Q4G64_F16S` and `W8G32_F16S` tables of shape `[N,128]`
+(`K = 128` exactly, no padding). For `N > 0`, concatenate `N` records without padding. Each record starts with
 all 128 codes in column order (Section 3.3), followed by little-endian binary16 scales in
 ascending group order. Q4 uses 64 code bytes and two scales (68 bytes/row); W8 uses 128 code
 bytes and four scales (136 bytes/row). Row `r` begins at `r * record_bytes` and payload size is

@@ -96,6 +96,12 @@ ROW_SPLIT_K128_V1 = Layout(
     256,
     frozenset(("Q4G64_F16S", "Q5G64_F16S", "Q6G64_F16S", "W8G32_F16S")),
 )
+ROW_RECORD_K128_V1 = Layout(
+    "row-record-k128-v1",
+    256,
+    frozenset(("Q4G64_F16S", "W8G32_F16S")),
+)
+ROW_RECORD_WIDTH = 128
 BLOCKSCALE_K16_M128X4_V1 = Layout(
     "blockscale-k16-m128x4-v1",
     256,
@@ -110,6 +116,7 @@ LAYOUTS = MappingProxyType(
         for layout in (
             CONTIGUOUS_LE_V1,
             ROW_SPLIT_K128_V1,
+            ROW_RECORD_K128_V1,
             BLOCKSCALE_K16_M128X4_V1,
             EXPERT_PLANE_V1,
         )
@@ -207,6 +214,25 @@ def row_split_geometry(
     )
 
 
+def row_record_bytes(format: str | QuantFormat) -> int:
+    """Bytes of one ``row-record-k128-v1`` record: 128 codes, then its scales."""
+
+    spec = _format(format)
+    if spec.name not in ROW_RECORD_K128_V1.formats:
+        raise ValueError(f"row-record-k128-v1 does not accept format {spec.name!r}")
+    assert isinstance(spec, QuantFormat)
+    code_bytes = ROW_RECORD_WIDTH * spec.bits // 8
+    return code_bytes + 2 * (ROW_RECORD_WIDTH // spec.group_size)
+
+
+def _row_record_rows(format: str | QuantFormat, shape: Sequence[int]) -> int:
+    n, k = _shape(shape, rank=2)
+    if k != ROW_RECORD_WIDTH:
+        raise ValueError("row-record-k128-v1 requires shape [N,128]")
+    row_record_bytes(format)
+    return n
+
+
 def block_scale_geometry(
     format: str | Nvfp4Format, shape: Sequence[int]
 ) -> BlockScaleGeometry:
@@ -263,6 +289,8 @@ def encoded_size(
         if not isinstance(numeric_spec, QuantFormat):
             raise ValueError("row-split-k128-v1 requires a grouped quantized format")
         return row_split_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is ROW_RECORD_K128_V1:
+        return _row_record_rows(numeric_spec, shape) * row_record_bytes(numeric_spec)
     if layout_spec is BLOCKSCALE_K16_M128X4_V1:
         if not isinstance(numeric_spec, Nvfp4Format):
             raise ValueError("blockscale-k16-m128x4-v1 requires NVFP4")
@@ -954,6 +982,90 @@ def dequantize_row_split(
     return physical[:, : geometry.k].to(dtype)
 
 
+def encode_row_records(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    format: str | QuantFormat,
+) -> torch.Tensor:
+    """Pack ``[N,groups,G]`` int8 codes and ``[N,groups]`` binary16 scales as records.
+
+    Returns the contiguous one-dimensional uint8 payload of ``N`` adjacent
+    ``row-record-k128-v1`` records on the codes' device. Each record holds its
+    128 codes in column order (Q4 pairs low nibble first), then its
+    little-endian scales in ascending group order.
+    """
+
+    spec = _format(format)
+    record = row_record_bytes(spec)
+    assert isinstance(spec, QuantFormat)
+    groups = ROW_RECORD_WIDTH // spec.group_size
+    n = codes.shape[0]
+    if codes.dtype != torch.int8 or tuple(codes.shape) != (n, groups, spec.group_size):
+        raise TypeError(f"codes must be int8 with shape {(n, groups, spec.group_size)}")
+    if scales.dtype != torch.float16 or tuple(scales.shape) != (n, groups):
+        raise TypeError(f"scales must be float16 with shape {(n, groups)}")
+    if codes.device != scales.device:
+        raise ValueError("codes and scales must be on the same device")
+    if sys.byteorder != "little":
+        raise RuntimeError("row-record encoding requires a little-endian host")
+    flat = codes.reshape(n, ROW_RECORD_WIDTH)
+    if spec.bits == 8:
+        code_bytes = flat.contiguous().view(torch.uint8)
+    else:
+        unsigned = flat.to(torch.int16) & 0x0F
+        code_bytes = (unsigned[:, 0::2] | (unsigned[:, 1::2] << 4)).to(torch.uint8)
+    scale_bytes = scales.contiguous().view(torch.uint8).reshape(n, 2 * groups)
+    return torch.cat((code_bytes, scale_bytes), dim=1).reshape(n * record)
+
+
+def decode_row_records(
+    payload: Payload,
+    format: str | QuantFormat,
+    shape: Sequence[int],
+    device: torch.device | str = "cpu",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decode ``row-record-k128-v1`` bytes into ``[N,128]`` int8 codes and ``[N,groups]`` scales."""
+
+    spec = _format(format)
+    record = row_record_bytes(spec)
+    assert isinstance(spec, QuantFormat)
+    n = _row_record_rows(spec, shape)
+    if _payload_length(payload) != n * record:
+        raise ValueError(
+            f"row-record payload has {_payload_length(payload)} bytes, expected {n * record}"
+        )
+    raw = _payload_tensor(payload, torch.device(device)).reshape(n, record)
+    groups = ROW_RECORD_WIDTH // spec.group_size
+    code_width = record - 2 * groups
+    packed = raw[:, :code_width]
+    if spec.bits == 8:
+        codes = packed.contiguous().view(torch.int8)
+    else:
+        wide = packed.to(torch.int16)
+        unsigned = torch.stack((wide & 0x0F, (wide >> 4) & 0x0F), dim=-1).reshape(
+            n, ROW_RECORD_WIDTH
+        )
+        codes = torch.where(unsigned >= 8, unsigned - 16, unsigned).to(torch.int8)
+    scales = raw[:, code_width:].contiguous().view(torch.float16).reshape(n, groups)
+    return codes, scales
+
+
+def dequantize_row_records(
+    payload: Payload,
+    format: str | QuantFormat,
+    shape: Sequence[int],
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """Reconstruct BF16 ``[N,128]`` rows: ``RNE(code * scale)`` in binary32."""
+
+    spec = _format(format)
+    assert isinstance(spec, QuantFormat)
+    codes, scales = decode_row_records(payload, spec, shape, device)
+    n = codes.shape[0]
+    grouped = codes.reshape(n, -1, spec.group_size).float() * scales.float().unsqueeze(-1)
+    return grouped.reshape(n, ROW_RECORD_WIDTH).to(torch.bfloat16)
+
+
 __all__ = [
     "BLOCKSCALE_K16_M128X4_V1",
     "BlockScaleGeometry",
@@ -962,6 +1074,8 @@ __all__ = [
     "LAYOUTS",
     "Layout",
     "PLANE_ALIGNMENT",
+    "ROW_RECORD_K128_V1",
+    "ROW_RECORD_WIDTH",
     "ROW_SPLIT_K128_V1",
     "RowPlanes",
     "RowSplitGeometry",
@@ -970,14 +1084,18 @@ __all__ = [
     "block_scale_geometry",
     "decode_direct",
     "decode_nvfp4_words",
+    "decode_row_records",
     "decode_row_split_codes",
+    "dequantize_row_records",
     "dequantize_row_split",
     "encode_direct",
     "encode_nvfp4",
+    "encode_row_records",
     "encode_row_split",
     "encoded_size",
     "gather_row_planes",
     "get_layout",
+    "row_record_bytes",
     "row_split_geometry",
     "split_row_planes",
     "swizzle_nvfp4_scales",

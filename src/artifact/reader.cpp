@@ -363,6 +363,7 @@ NumericFormat parse_format(std::string_view name) {
 StorageLayout parse_layout(std::string_view name) {
     if (name == "contiguous-le-v1") { return StorageLayout::ContiguousLeV1; }
     if (name == "row-split-k128-v1") { return StorageLayout::RowSplitK128V1; }
+    if (name == "row-record-k128-v1") { return StorageLayout::RowRecordK128V1; }
     if (name == "blockscale-k16-m128x4-v1") { return StorageLayout::BlockScaleK16M128x4V1; }
     if (name == "expert-plane-row-major-v1") { return StorageLayout::ExpertPlaneRowMajorV1; }
     throw ArtifactError("unknown tensor layout: " + std::string(name));

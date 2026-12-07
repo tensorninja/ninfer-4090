@@ -75,7 +75,7 @@ from tools.artifact.container import ResourceSpec as ArtifactResourceSpec
 from tools.artifact.container import TensorSpec as ArtifactTensorSpec
 from tools.artifact.layouts import encode_direct
 from tools.convert.common import embedding_head as embedding
-from tools.convert.qwen3_8.common import conversion as family_conversion
+from tools.convert.common import conversion as family_conversion
 from tools.convert.qwen3_8_27b import lora_inventory as inventory
 
 

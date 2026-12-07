@@ -11,13 +11,17 @@ from tools.artifact.layouts import (
     block_scale_geometry,
     decode_direct,
     decode_nvfp4_words,
+    decode_row_records,
     decode_row_split_codes,
+    dequantize_row_records,
     dequantize_row_split,
     encode_direct,
     encode_nvfp4,
+    encode_row_records,
     encode_row_split,
     encoded_size,
     gather_row_planes,
+    row_record_bytes,
     row_split_geometry,
     split_row_planes,
 )
@@ -298,3 +302,46 @@ def test_nvfp4_layout_rejects_out_of_contract_signatures(
 ):
     with pytest.raises(ValueError, match=message):
         encoded_size(layout, format_name, shape)
+
+
+@pytest.mark.parametrize(
+    ("format_name", "record", "prefix", "code_prefix", "scale_bytes"),
+    [
+        ("Q4G64_F16S", 68, (-8, -7, -1, 0, 1, 7), b"\x98\x0f\x71", struct.pack("<ee", 1.5, 0.25)),
+        (
+            "W8G32_F16S",
+            136,
+            (-127, -1, 0, 1, 127),
+            b"\x81\xff\x00\x01\x7f",
+            struct.pack("<eeee", 1.5, 0.25, 0.0, 0.0),
+        ),
+    ],
+)
+def test_row_record_bytes_and_exact_decode(format_name, record, prefix, code_prefix, scale_bytes):
+    group = 64 if format_name.startswith("Q4") else 32
+    codes = torch.zeros((2, 128 // group, group), dtype=torch.int8)
+    codes[1, 0, : len(prefix)] = torch.tensor(prefix, dtype=torch.int8)
+    scales = torch.zeros((2, 128 // group), dtype=torch.float16)
+    scales[1, 0], scales[1, 1] = 1.5, 0.25
+
+    assert row_record_bytes(format_name) == record
+    assert encoded_size("row-record-k128-v1", format_name, (2, 128)) == 2 * record
+    payload = bytes(encode_row_records(codes, scales, format_name).numpy())
+    assert len(payload) == 2 * record
+    assert payload[:record] == bytes(record)
+    row = payload[record:]
+    assert row[: len(code_prefix)] == code_prefix
+    assert row[record - len(scale_bytes) :] == scale_bytes
+
+    decoded_codes, decoded_scales = decode_row_records(payload, format_name, (2, 128))
+    assert torch.equal(decoded_codes, codes.reshape(2, 128))
+    assert torch.equal(decoded_scales, scales)
+    values = dequantize_row_records(payload, format_name, (2, 128))
+    expected = (codes.float() * scales.float().unsqueeze(-1)).reshape(2, 128).to(torch.bfloat16)
+    assert torch.equal(values, expected)
+
+
+@pytest.mark.parametrize("format_name", ["Q5G64_F16S", "BF16"])
+def test_row_record_rejects_other_formats(format_name):
+    with pytest.raises(ValueError):
+        encoded_size("row-record-k128-v1", format_name, (2, 128))

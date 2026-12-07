@@ -38,6 +38,7 @@ enum class NumericFormat {
 enum class StorageLayout {
     ContiguousLeV1,
     RowSplitK128V1,
+    RowRecordK128V1,
     BlockScaleK16M128x4V1,
     ExpertPlaneRowMajorV1,
 };
@@ -72,6 +73,17 @@ struct RowSplitGeometry {
 };
 
 RowSplitGeometry row_split_geometry(NumericFormat format, std::span<const std::uint64_t> shape);
+
+// row-record-k128-v1: N adjacent [128 codes | binary16 scales] records of a Q4G64_F16S or
+// W8G32_F16S [N,128] table (storage-layouts.md section 3.8). Row r starts at r * record_bytes.
+struct RowRecordGeometry {
+    std::uint64_t rows          = 0;
+    std::uint64_t code_bytes    = 0;
+    std::uint64_t record_bytes  = 0;
+    std::uint64_t encoded_bytes = 0;
+};
+
+RowRecordGeometry row_record_geometry(NumericFormat format, std::span<const std::uint64_t> shape);
 
 struct BlockScaleGeometry {
     std::uint64_t rows                  = 0;

@@ -1,5 +1,7 @@
+#include "artifact/binder.h"
 #include "artifact/reader.h"
 #include "artifact/sha256.h"
+#include "artifact/typed_binding.h"
 #include "artifact_fixture.h"
 
 #include <nlohmann/json.hpp>
@@ -204,6 +206,79 @@ void test_common_validation() {
     }
 }
 
+Json row_record_directory(std::string_view format, std::uint64_t bytes) {
+    return {
+        {"identity", {{"model_id", "fixture-model"}, {"weights_id", "fixture-weights"}}},
+        {"objects", Json::array({
+                        {{"name", "table"},
+                         {"kind", "tensor"},
+                         {"shape", {3, 128}},
+                         {"format", format},
+                         {"layout", "row-record-k128-v1"},
+                         {"offset", 0},
+                         {"bytes", bytes}},
+                    })},
+    };
+}
+
+void test_row_record_layout() {
+    using ninfer::artifact::row_record_geometry;
+    using ninfer::artifact::tensor_encoded_size;
+    constexpr auto records                  = StorageLayout::RowRecordK128V1;
+    const std::array<std::uint64_t, 2> rows = {3, 128};
+    const auto q4 = row_record_geometry(NumericFormat::Q4G64_F16S, rows);
+    const auto w8 = row_record_geometry(NumericFormat::W8G32_F16S, rows);
+    if (q4.code_bytes != 64 || q4.record_bytes != 68 || q4.encoded_bytes != 204 ||
+        w8.code_bytes != 128 || w8.record_bytes != 136 || w8.encoded_bytes != 408 ||
+        tensor_encoded_size(records, NumericFormat::Q4G64_F16S, rows) != 204 ||
+        ninfer::artifact::layout_name(records) != "row-record-k128-v1" ||
+        ninfer::artifact::tensor_alignment(records) != 256) {
+        throw std::runtime_error("row-record geometry is wrong");
+    }
+    const std::array<std::uint64_t, 2> wide = {3, 256};
+    const std::array<std::uint64_t, 1> flat = {128};
+    expect_artifact_error([&] { tensor_encoded_size(records, NumericFormat::Q5G64_F16S, rows); },
+                          "Q5 row records");
+    expect_artifact_error([&] { tensor_encoded_size(records, NumericFormat::BF16, rows); },
+                          "BF16 row records");
+    expect_artifact_error([&] { tensor_encoded_size(records, NumericFormat::W8G32_F16S, wide); },
+                          "row records wider than 128");
+    expect_artifact_error([&] { tensor_encoded_size(records, NumericFormat::W8G32_F16S, flat); },
+                          "rank-one row records");
+    {
+        auto fixture = write_fixture(row_record_directory("W8G32_F16S", 407), "row_record_short");
+        expect_artifact_error([&] { Reader reader(fixture.path); }, "short row-record payload");
+    }
+
+    // The table binds in place for host-mapped placement: one object, no repacking.
+    auto fixture = write_fixture(row_record_directory("Q4G64_F16S", 204), "row_record");
+    Reader reader(fixture.path);
+    const auto* table = std::get_if<TensorDescriptor>(reader.find("table"));
+    if (table == nullptr || table->layout != records || table->bytes != 204 ||
+        reader.payload(*table).data.size() != 204) {
+        throw std::runtime_error("row-record descriptor mismatch");
+    }
+    ninfer::artifact::Binder mismatched(reader);
+    expect_artifact_error(
+        [&] {
+            (void)ninfer::artifact::bind_row_record_table(
+                mismatched, "table", NumericFormat::W8G32_F16S, 3,
+                ninfer::artifact::TensorPlacement::MappedHost);
+        },
+        "row-record format mismatch");
+    ninfer::artifact::Binder binder(reader);
+    const auto handle = ninfer::artifact::bind_row_record_table(
+        binder, "table", NumericFormat::Q4G64_F16S, 3,
+        ninfer::artifact::TensorPlacement::MappedHost);
+    const auto plan = binder.finish();
+    if (plan.mapped_objects.size() != 1 || plan.mapped_objects[0].object.index != handle.index ||
+        plan.mapped_objects[0].offset != 0 || plan.mapped_objects[0].bytes != 204 ||
+        plan.mapped_capacity_bytes != 204 || !plan.device_objects.empty() ||
+        !plan.pinned_objects.empty()) {
+        throw std::runtime_error("mapped-host materialization plan mismatch");
+    }
+}
+
 void test_content_fingerprint() {
     ninfer::artifact::Sha256 known_hash;
     const std::array<std::byte, 3> abc = {std::byte{'a'}, std::byte{'b'}, std::byte{'c'}};
@@ -379,6 +454,7 @@ int main() {
         test_registered_sizes();
         test_normative_fixture();
         test_common_validation();
+        test_row_record_layout();
         test_content_fingerprint();
 #ifndef _WIN32
         test_fingerprint_sidecar_cache();

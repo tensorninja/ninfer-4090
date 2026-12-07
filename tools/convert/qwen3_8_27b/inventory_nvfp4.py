@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tools.convert.qwen3_8.common.inventory import TensorSpec
+from tools.convert.common.inventory import TensorSpec
 
 from . import base_inventory as base
 

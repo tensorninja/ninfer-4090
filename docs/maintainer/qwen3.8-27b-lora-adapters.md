@@ -458,7 +458,7 @@ trained rank.
 ### 4.4 `q_proj` de-interleave
 
 HF `q_proj.weight` is `[12288,5120]` viewed as `[24 heads, 512, 5120]`, rows `0:256` query and
-`256:512` gate per head (`tools/convert/qwen3_8/common/recipe.py:110-125`). PEFT's `lora_B` for
+`256:512` gate per head (`tools/convert/qwen_vl/attention.py:8-25`). PEFT's `lora_B` for
 `q_proj` is `[12288,r]`. Because `delta = B @ A`, row-slicing `B` row-slices `delta`, so the split
 is exact:
 
@@ -504,7 +504,7 @@ The vocabulary modules sit outside the layer stack. `lm_head` stores
 `.weight` suffix. When either module is targeted, PEFT's `save_embedding_layers="auto"` also saves
 the frozen `<module>.base_layer.weight`. The converter checks that its shape is `[248320, 5120]`,
 which refuses a resized vocabulary, and skips it.
-Writes a `<out>.conversion.json` report mirroring `tools/convert/qwen3_8/common/conversion.py:187-243`.
+Writes a `<out>.conversion.json` report mirroring `tools/convert/common/conversion.py:201-257`.
 
 ### 4.6 Decision adapters
 

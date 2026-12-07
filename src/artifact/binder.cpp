@@ -97,9 +97,12 @@ void Binder::materialize_tensor(ObjectHandle handle, TensorPlacement placement) 
         return;
     }
     auto& capacity = placement == TensorPlacement::Device ? materialization_.device_capacity_bytes
-                                                          : materialization_.pinned_capacity_bytes;
-    auto& objects  = placement == TensorPlacement::Device ? materialization_.device_objects
-                                                          : materialization_.pinned_objects;
+                     : placement == TensorPlacement::MappedHost
+                         ? materialization_.mapped_capacity_bytes
+                         : materialization_.pinned_capacity_bytes;
+    auto& objects  = placement == TensorPlacement::Device       ? materialization_.device_objects
+                     : placement == TensorPlacement::MappedHost ? materialization_.mapped_objects
+                                                                : materialization_.pinned_objects;
     const std::uint64_t alignment = tensor_alignment(tensor->layout);
     const std::uint64_t offset    = align_up(capacity, alignment);
     if (tensor->bytes > std::numeric_limits<std::uint64_t>::max() - offset) {

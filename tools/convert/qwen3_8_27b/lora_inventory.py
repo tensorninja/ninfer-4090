@@ -50,7 +50,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from tools.convert.qwen3_8.common.inventory import BF16, TensorSpec, tensor_spec
+from tools.convert.common.inventory import BF16, TensorSpec, tensor_spec
 
 
 MODEL_ID = "qwen3.8-27b"

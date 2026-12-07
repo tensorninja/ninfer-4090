@@ -27,7 +27,7 @@ from tools.artifact.layouts import (
 )
 from tools.convert.common.quantize import pick_device
 from tools.convert.common.safetensors import ShardReader
-from tools.convert.qwen3_8.common import conversion as family_conversion
+from tools.convert.common import conversion as family_conversion
 
 from . import convert as base_convert
 from . import draft_head

@@ -133,6 +133,15 @@ ObjectHandle bind_device_tensor(Binder& binder, std::string_view name, NumericFo
     return bind_tensor(binder, name, format, shape, TensorPlacement::Device);
 }
 
+ObjectHandle bind_row_record_table(Binder& binder, std::string_view name, NumericFormat format,
+                                   std::uint64_t rows, TensorPlacement placement) {
+    const std::array<std::uint64_t, 2> shape = {rows, 128};
+    const ObjectHandle handle =
+        binder.require_tensor(name, format, StorageLayout::RowRecordK128V1, shape);
+    binder.materialize_tensor(handle, placement);
+    return handle;
+}
+
 ObjectHandle bind_raw_resource(Binder& binder, std::string_view name) {
     const ObjectHandle handle = binder.require_resource(name, ResourceEncoding::RawBytesV1);
     binder.retain_on_host(handle);

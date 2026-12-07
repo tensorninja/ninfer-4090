@@ -1,4 +1,4 @@
-"""Frequency shortlist and draft-head materialization shared by Qwen3.8 targets."""
+"""Frequency shortlist and proposal-head materialization over the shared Qwen vocabulary."""
 
 from __future__ import annotations
 

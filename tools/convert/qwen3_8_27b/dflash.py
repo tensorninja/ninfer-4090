@@ -11,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from tools.convert.common.safetensors import ShardReader
-from tools.convert.qwen3_8.common.recipe import (
+from tools.convert.common.recipe import (
     Concat,
     SourcePreflight,
     TensorRecipe,

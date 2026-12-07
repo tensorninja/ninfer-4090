@@ -6,30 +6,28 @@ materialization live in the sibling conversion recipe.
 
 from __future__ import annotations
 
-from tools.convert.qwen3_8.common.inventory import (
+from tools.convert.common.inventory import (
     BF16,
     CONTIGUOUS_LAYOUT,
     DIRECT_FORMATS,
     FORMAT_NAMES,
     FP32,
     I32,
-    LAYOUT_NAMES,
     LogicalAliasSpec,
     LogicalRowViewSpec,
     Q4,
     Q5,
     Q6,
     RESOURCE_ENCODING,
-    RESOURCE_SPECS,
     ROW_SPLIT_LAYOUT,
     ResourceSpec,
     StoredObjectSpec,
     TensorSpec,
-    VISION_LAYERS,
     W8,
-    build_vision_specs,
     tensor_spec,
 )
+from tools.convert.qwen3_8.common.official_resources import RESOURCE_SPECS
+from tools.convert.qwen_vl.vision import VISION_LAYERS, build_vision_specs
 
 
 MODEL_ID = "qwen3.8-27b"
@@ -38,6 +36,7 @@ TARGET_KEY = "qwen3_8_27b"
 
 FULL_ATTENTION_LAYERS = tuple(range(3, 64, 4))
 GDN_LAYERS = tuple(layer for layer in range(64) if layer not in FULL_ATTENTION_LAYERS)
+LAYOUT_NAMES = (CONTIGUOUS_LAYOUT, ROW_SPLIT_LAYOUT)
 
 
 _tensor = tensor_spec

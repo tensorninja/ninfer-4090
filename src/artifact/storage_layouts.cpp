@@ -96,6 +96,8 @@ std::string_view layout_name(StorageLayout layout) noexcept {
         return "contiguous-le-v1";
     case StorageLayout::RowSplitK128V1:
         return "row-split-k128-v1";
+    case StorageLayout::RowRecordK128V1:
+        return "row-record-k128-v1";
     case StorageLayout::BlockScaleK16M128x4V1:
         return "blockscale-k16-m128x4-v1";
     case StorageLayout::ExpertPlaneRowMajorV1:
@@ -150,6 +152,9 @@ std::uint64_t tensor_encoded_size(StorageLayout layout, NumericFormat format,
         }
         return row_split_geometry(format, shape).encoded_bytes;
     }
+    if (layout == StorageLayout::RowRecordK128V1) {
+        return row_record_geometry(format, shape).encoded_bytes;
+    }
     if (layout == StorageLayout::BlockScaleK16M128x4V1) {
         return block_scale_geometry(format, shape).encoded_bytes;
     }
@@ -179,6 +184,29 @@ RowSplitGeometry row_split_geometry(NumericFormat format, std::span<const std::u
     out.scale_plane_offset = checked_add(out.high_plane_offset, aligned_high, "scale plane offset");
     out.encoded_bytes =
         checked_add(out.scale_plane_offset, out.scale_plane_bytes, "tensor encoded size");
+    return out;
+}
+
+RowRecordGeometry row_record_geometry(NumericFormat format,
+                                      std::span<const std::uint64_t> shape) {
+    if (shape.size() != 2 || shape[0] == 0 || shape[1] != kKAlignment) {
+        throw ArtifactError("row-record-k128-v1 requires shape [N,128] with positive N");
+    }
+    RowRecordGeometry out;
+    out.rows = shape[0];
+    switch (format) {
+    case NumericFormat::Q4G64_F16S:
+        out.code_bytes   = 64;
+        out.record_bytes = 64 + 2 * 2;
+        break;
+    case NumericFormat::W8G32_F16S:
+        out.code_bytes   = 128;
+        out.record_bytes = 128 + 4 * 2;
+        break;
+    default:
+        throw ArtifactError("row-record-k128-v1 requires Q4G64_F16S or W8G32_F16S");
+    }
+    out.encoded_bytes = checked_mul(out.rows, out.record_bytes, "row-record encoded size");
     return out;
 }
 

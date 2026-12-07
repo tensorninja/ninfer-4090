@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tools.convert.qwen3_8.common.recipe import (
+from tools.convert.common.recipe import (
     SOURCE_DTYPE,
     Cast,
     Concat,
@@ -18,8 +18,6 @@ from tools.convert.qwen3_8.common.recipe import (
     SourceTensor,
     TensorRecipe,
     Transpose,
-    attention_qproj_part,
-    build_vision_recipes,
     expression_shape,
     expression_sources,
     materialize_expression,
@@ -29,6 +27,8 @@ from tools.convert.qwen3_8.common.recipe import (
     source_requirements as _recipe_source_requirements,
     validate_recipe_coverage as _validate_recipe_coverage,
 )
+from tools.convert.qwen_vl.attention import attention_qproj_part
+from tools.convert.qwen_vl.vision import build_vision_recipes
 
 from . import base_inventory as inventory
 

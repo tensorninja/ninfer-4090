@@ -13,6 +13,8 @@ namespace ninfer::artifact {
 enum class TensorPlacement : std::uint8_t {
     Device,
     PinnedHost,
+    // Page-locked host memory mapped into the device address space; kernels read it over PCIe.
+    MappedHost,
     ValidateOnly,
 };
 
@@ -35,7 +37,9 @@ struct MaterializationPlan {
     std::size_t object_count            = 0;
     std::uint64_t device_capacity_bytes = 0;
     std::uint64_t pinned_capacity_bytes = 0;
+    std::uint64_t mapped_capacity_bytes = 0;
     std::vector<DeviceMaterialization> pinned_objects;
+    std::vector<DeviceMaterialization> mapped_objects;
     std::vector<DeviceMaterialization> device_objects;
     std::vector<HostMaterialization> host_objects;
 };

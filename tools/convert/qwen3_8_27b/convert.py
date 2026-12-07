@@ -27,7 +27,7 @@ import torch
 from tools.artifact.container import ArtifactIdentity, ArtifactObject, ArtifactWriter
 from tools.convert.common.quantize import pick_device
 from tools.convert.common.safetensors import ShardReader
-from tools.convert.qwen3_8.common import conversion as family_conversion
+from tools.convert.common import conversion as family_conversion
 from tools.convert.qwen3_8_27b import base_convert
 from tools.convert.qwen3_8_27b import calibrate, dflash, draft_head, recipe
 

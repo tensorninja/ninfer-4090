@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 import torch
 
-from tools.artifact.layouts import encode_row_split, row_split_geometry
+from tools.artifact.layouts import encode_row_records, encode_row_split, row_split_geometry
 from tools.artifact.numeric import QuantFormat, get_format
 
 
@@ -216,6 +216,25 @@ def quantize_and_encode(
     return encode_row_split(quantized.codes, quantized.scales, spec, weight.shape)
 
 
+def quantize_and_encode_records(
+    weight: torch.Tensor,
+    format: str | QuantFormat,
+    *,
+    device: str | torch.device | None = None,
+) -> torch.Tensor:
+    """Quantize ``[N,128]`` rows with equal column weights and encode ``row-record-k128-v1``.
+
+    Returns the contiguous uint8 payload on the quantization device so a caller
+    can stream large tables chunk by chunk.
+    """
+
+    spec = get_format(format) if isinstance(format, str) else format
+    if not isinstance(spec, QuantFormat):
+        raise ValueError("grouped quantization requires a quantized numeric format")
+    quantized = quantize_matrix(weight, spec, device=device)
+    return encode_row_records(quantized.codes, quantized.scales, spec)
+
+
 __all__ = [
     "IMPORTANCE_FLOOR",
     "QuantizedMatrix",
@@ -223,5 +242,6 @@ __all__ = [
     "column_weights",
     "pick_device",
     "quantize_and_encode",
+    "quantize_and_encode_records",
     "quantize_matrix",
 ]

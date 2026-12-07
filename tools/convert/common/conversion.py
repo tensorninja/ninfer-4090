@@ -1,4 +1,4 @@
-"""Mechanical artifact-writing helpers shared by Qwen3.8 converters.
+"""Mechanical artifact-writing helpers shared by every converter.
 
 This module deliberately knows neither target identity nor checkpoint geometry.
 Target packages own their config validation, complete object inventory, source
@@ -28,9 +28,15 @@ from tools.artifact.container import (
     plan_objects,
 )
 from tools.artifact.layouts import align_up, encode_direct, encoded_size
-from tools.convert.common.quantize import quantize_and_encode
 
-from .inventory import DIRECT_FORMATS, ResourceSpec, StoredObjectSpec, TensorSpec
+from .inventory import (
+    DIRECT_FORMATS,
+    ROW_RECORD_LAYOUT,
+    ResourceSpec,
+    StoredObjectSpec,
+    TensorSpec,
+)
+from .quantize import quantize_and_encode, quantize_and_encode_records
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +131,11 @@ def encode_tensor_payload(
         if importance is not None:
             raise ValueError(f"{spec.name}: importance applies only to quantized tensors")
         return encode_direct(tensor, spec.format)
+    if spec.layout == ROW_RECORD_LAYOUT:
+        if importance is not None:
+            raise ValueError(f"{spec.name}: row-record tables use equal column weights")
+        records = quantize_and_encode_records(tensor, spec.format, device=device)
+        return records.cpu().numpy().tobytes()
     return quantize_and_encode(tensor, spec.format, importance=importance, device=device)
 
 
@@ -202,12 +213,15 @@ def build_conversion_report(
     elapsed_seconds: float,
     final_bytes: int,
     device: torch.device,
-    ranking_path: str | Path,
+    ranking_path: str | Path | None,
     revision: str | None = None,
     environment_summary: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Build the shared report envelope without defining target validity."""
 
+    source = {"model_path": str(Path(model_dir).resolve())}
+    if ranking_path is not None:
+        source["ranking_path"] = str(Path(ranking_path).resolve())
     return {
         "identity": {
             "model_id": identity.model_id,
@@ -215,10 +229,7 @@ def build_conversion_report(
         },
         "target_key": target_key,
         "recipe_id": recipe_id,
-        "source": {
-            "model_path": str(Path(model_dir).resolve()),
-            "ranking_path": str(Path(ranking_path).resolve()),
-        },
+        "source": source,
         "arguments": dict(arguments),
         "config_summary": dict(config_summary),
         "source_preflight": {

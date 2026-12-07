@@ -19,6 +19,11 @@ class MaterializedArtifact;
                                               NumericFormat format,
                                               std::initializer_list<std::uint64_t> shape);
 
+// A row-record-k128-v1 lookup table [rows,128]; its payload is consumed in place.
+[[nodiscard]] ObjectHandle bind_row_record_table(Binder& binder, std::string_view name,
+                                                 NumericFormat format, std::uint64_t rows,
+                                                 TensorPlacement placement);
+
 [[nodiscard]] ObjectHandle bind_raw_resource(Binder& binder, std::string_view name);
 
 [[nodiscard]] Tensor materialized_tensor(const MaterializedArtifact& materialized,

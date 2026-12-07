@@ -121,6 +121,9 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
     out.stats_.device_capacity_bytes = capacity;
     out.stats_.tensor_count          = plan.device_objects.size();
     out.stats_.resource_count        = plan.host_objects.size();
+    if (plan.mapped_capacity_bytes != 0 || !plan.mapped_objects.empty()) {
+        throw ArtifactError("mapped-host tensor materialization is not implemented");
+    }
 
     if (plan.pinned_capacity_bytes) {
         out.pinned_         = std::make_unique<PinnedHostBuffer>(plan.pinned_capacity_bytes);

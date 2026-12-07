@@ -307,6 +307,13 @@ validated tensor groups enter the compact device materialization plan. An omitte
 device address and cannot become resident later; this does not define a partial or alternate
 artifact.
 
+A binder places each consumed tensor in one class of the materialization plan, never in the
+artifact: `Device` (the compact device arena), `PinnedHost` (page-locked host memory the target
+stages from), `MappedHost` (page-locked host memory mapped into the device address space, read in
+place by kernels over PCIe, for a table too large for device residency and touched sparsely, such
+as the Qwen4 PLE n-gram table), or `ValidateOnly`. The class does not change the stored bytes: a
+`MappedHost` tensor is consumed in its registered layout without repacking.
+
 When one target accepts multiple `weights_id` values, the package resolver produces one typed
 profile and passes that same value to both the exact binder and the sequence/workspace planner. The
 loaded model and sequence plan retain it, and Program construction rejects a mismatch. Family

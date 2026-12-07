@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from tools.convert.common.safetensors import ShardReader
-from tools.convert.qwen3_8.common.recipe import (
+from tools.convert.common.recipe import (
     Cast,
     Concat,
     DraftHeadTokenIds,
@@ -18,8 +18,6 @@ from tools.convert.qwen3_8.common.recipe import (
     SourceTensor,
     TensorRecipe,
     Transpose,
-    attention_qproj_part,
-    build_vision_recipes,
     expression_shape,
     expression_sources,
     materialize_expression,
@@ -29,6 +27,8 @@ from tools.convert.qwen3_8.common.recipe import (
     source_requirements as _common_source_requirements,
     validate_recipe_coverage as _common_validate_recipe_coverage,
 )
+from tools.convert.qwen_vl.attention import attention_qproj_part
+from tools.convert.qwen_vl.vision import build_vision_recipes
 
 from . import inventory
 
