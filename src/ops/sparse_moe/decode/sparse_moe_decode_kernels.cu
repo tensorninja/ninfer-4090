@@ -86,10 +86,11 @@ __global__ void sparse_moe_d1_kernel(const __nv_bfloat16* __restrict__ x,
 
 __global__ void sparse_moe_d2_warp_kernel(const float* __restrict__ scores, int* __restrict__ ids,
                                           float* __restrict__ alpha,
-                                          float* __restrict__ shared_scale) {
+                                          float* __restrict__ shared_scale,
+                                          unsigned int* __restrict__ route_counts) {
     __shared__ float selected_logits[kTopK];
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
-    sparse_moe_select_top8_warp(scores, ids, alpha, shared_scale, selected_logits);
+    sparse_moe_select_top8_warp(scores, ids, alpha, shared_scale, selected_logits, route_counts);
 }
 
 struct Q4Codec {
@@ -506,12 +507,14 @@ void launch_d3_dependent_codec(const Tensor& x, const SparseMoeWeights& weights,
 }
 
 void launch_d2_d3(const Tensor& x, const SparseMoeWeights& weights,
-                  const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream) {
+                  const SparseMoeDecodeWorkspace& workspace, std::uint32_t* route_counts,
+                  cudaStream_t stream) {
     const auto* scores = static_cast<const float*>(workspace.scratch.data);
     auto* ids          = static_cast<int*>(workspace.ids.data);
     auto* alpha        = static_cast<float*>(workspace.alpha.data);
     auto* shared_scale = static_cast<float*>(workspace.shared_scale.data);
-    sparse_moe_d2_warp_kernel<<<1, 32, 0, stream>>>(scores, ids, alpha, shared_scale);
+    sparse_moe_d2_warp_kernel<<<1, 32, 0, stream>>>(scores, ids, alpha, shared_scale,
+                                                    route_counts);
     CUDA_CHECK(cudaGetLastError());
 
     switch (weights.routed_gate_up.qtype) {
@@ -718,9 +721,10 @@ void sparse_moe_decode_launch_d4_small_t(const SparseMoeWeights& weights, Tensor
 }
 
 void sparse_moe_decode_launch(const Tensor& x, const SparseMoeWeights& weights, Tensor& destination,
-                              const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream) {
+                              const SparseMoeDecodeWorkspace& workspace,
+                              std::uint32_t* route_counts, cudaStream_t stream) {
     launch_d1(x, weights.router_shared_gate, workspace, stream);
-    launch_d2_d3(x, weights, workspace, stream);
+    launch_d2_d3(x, weights, workspace, route_counts, stream);
     launch_d4_dependent(weights, destination, workspace, stream);
 }
 

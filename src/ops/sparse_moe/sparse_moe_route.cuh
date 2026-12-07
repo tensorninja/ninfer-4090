@@ -39,7 +39,8 @@ __device__ __forceinline__ SparseMoeRankedValue sparse_moe_warp_best(SparseMoeRa
 
 __device__ __forceinline__ void sparse_moe_select_top8_warp(const float* scores, int* ids,
                                                             float* alpha, float* shared_scale,
-                                                            float* selected_logits) {
+                                                            float* selected_logits,
+                                                            unsigned int* route_counts) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     SparseMoeRankedValue local[8];
 #pragma unroll
@@ -67,6 +68,7 @@ __device__ __forceinline__ void sparse_moe_select_top8_warp(const float* scores,
         if (lane == 0) {
             ids[rank]             = winner.id;
             selected_logits[rank] = winner.value;
+            if (route_counts != nullptr) { atomicAdd(route_counts + winner.id, 1u); }
         }
         if (lane == winner.origin) { ++cursor; }
         __syncwarp();

@@ -84,7 +84,8 @@ size_t sigmoid_top8_quant_workspace_capacity_bytes(int lo, int hi) {
 
 void sigmoid_top8_quant(const Tensor& x, const Tensor& w, const Tensor& b, Tensor& ids,
                         Tensor& weights, ExpertBlockFormat f, BlockScaledActivation& act,
-                        WorkspaceArena& workspace, cudaStream_t stream) {
+                        WorkspaceArena& workspace, cudaStream_t stream,
+                        std::uint32_t* route_counts) {
     int t = x.ne[1];
     view(x, DType::BF16, 2304, t);
     view(w, DType::BF16, 2304, 128);
@@ -103,7 +104,7 @@ void sigmoid_top8_quant(const Tensor& x, const Tensor& w, const Tensor& b, Tenso
                                   static_cast<const __nv_bfloat16*>(w.data),
                                   static_cast<const float*>(b.data), static_cast<int*>(ids.data),
                                   static_cast<float*>(weights.data), a.q, a.s, a.a,
-                                  static_cast<float*>(scores.data), t, stream);
+                                  static_cast<float*>(scores.data), t, route_counts, stream);
 }
 
 namespace {

@@ -58,8 +58,12 @@ enum class SparseMoeEpilogue : std::uint8_t {
  * x, destination, all weight planes, and live workspace must be pairwise non-overlapping.
  * Execution is enqueued on stream without host synchronization. Workspace is caller-owned,
  * graph-stable transient storage and carries no state beyond the call.
+ *
+ * Optional device U32 route_counts[256] gains 1 per (token, selected expert) with wrapping
+ * atomics. No other output depends on it.
  */
 void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilogue epilogue,
-                Tensor& destination, WorkspaceArena& workspace, cudaStream_t stream);
+                Tensor& destination, WorkspaceArena& workspace, cudaStream_t stream,
+                std::uint32_t* route_counts = nullptr);
 
 } // namespace ninfer::ops

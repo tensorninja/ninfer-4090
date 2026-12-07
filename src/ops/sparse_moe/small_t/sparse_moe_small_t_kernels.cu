@@ -76,7 +76,8 @@ __global__ void sparse_moe_small_t_s1_kernel(const __nv_bfloat16* __restrict__ x
 template <int Tokens>
 __global__ void
 sparse_moe_small_t_s2_kernel(const float* __restrict__ partial_scores, int* __restrict__ token_ids,
-                             float* __restrict__ token_alpha, float* __restrict__ shared_scale) {
+                             float* __restrict__ token_alpha, float* __restrict__ shared_scale,
+                             unsigned int* __restrict__ route_counts) {
     static_assert(Tokens >= 1 && Tokens <= kSparseMoeSmallTMax);
     __shared__ float scores[Tokens][kRouterRows];
     __shared__ float selected_logits[Tokens][kTopK];
@@ -97,7 +98,7 @@ sparse_moe_small_t_s2_kernel(const float* __restrict__ partial_scores, int* __re
     for (int token = tid >> 5; token < Tokens; token += resident_warps) {
         sparse_moe_select_top8_warp(scores[token], token_ids + token * kTopK,
                                     token_alpha + token * kTopK, shared_scale + token,
-                                    selected_logits[token]);
+                                    selected_logits[token], route_counts);
     }
 }
 
@@ -105,7 +106,8 @@ template <int Tokens>
 __global__ void sparse_moe_small_t_s2_two_batch_kernel(const float* __restrict__ partial_scores,
                                                        int* __restrict__ token_ids,
                                                        float* __restrict__ token_alpha,
-                                                       float* __restrict__ shared_scale) {
+                                                       float* __restrict__ shared_scale,
+                                                       unsigned int* __restrict__ route_counts) {
     static_assert(Tokens >= 45 && Tokens <= kSparseMoeSmallTMax);
     constexpr int kBatchTokens = 32;
     __shared__ float scores[kBatchTokens][kRouterRows];
@@ -137,7 +139,7 @@ __global__ void sparse_moe_small_t_s2_two_batch_kernel(const float* __restrict__
             const int token = token_begin + warp;
             sparse_moe_select_top8_warp(scores[warp], token_ids + token * kTopK,
                                         token_alpha + token * kTopK, shared_scale + token,
-                                        selected_logits[warp]);
+                                        selected_logits[warp], route_counts);
         }
         __syncthreads();
     }
@@ -154,16 +156,17 @@ void launch_s1(const __nv_bfloat16* x, const __nv_bfloat16* router, float* parti
 
 template <int Tokens>
 void launch_s2(const float* partial_scores, int* token_ids, float* token_alpha, float* shared_scale,
-               cudaStream_t stream) {
+               unsigned int* route_counts, cudaStream_t stream) {
     constexpr int kThreads = (Tokens < 32 ? Tokens : 32) * 32;
     if constexpr (Tokens <= 44) {
         CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(kThreads), 0, stream},
                                          sparse_moe_small_t_s2_kernel<Tokens>, partial_scores,
-                                         token_ids, token_alpha, shared_scale));
+                                         token_ids, token_alpha, shared_scale, route_counts));
     } else {
         CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(kThreads), 0, stream},
                                          sparse_moe_small_t_s2_two_batch_kernel<Tokens>,
-                                         partial_scores, token_ids, token_alpha, shared_scale));
+                                         partial_scores, token_ids, token_alpha, shared_scale,
+                                         route_counts));
     }
 }
 
@@ -335,7 +338,8 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 
 void sparse_moe_small_t_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoeSmallTPlan& plan,
-                               const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream) {
+                               const SparseMoeSmallTWorkspace& workspace,
+                               std::uint32_t* route_counts, cudaStream_t stream) {
     dispatch_tokens(plan.tokens, [&]<int Tokens>() {
         launch_s1<Tokens>(static_cast<const __nv_bfloat16*>(x.data),
                           static_cast<const __nv_bfloat16*>(weights.router_shared_gate.qdata),
@@ -343,7 +347,7 @@ void sparse_moe_small_t_launch(const Tensor& x, const SparseMoeWeights& weights,
         launch_s2<Tokens>(static_cast<const float*>(workspace.scratch.data),
                           static_cast<int*>(workspace.token_ids.data),
                           static_cast<float*>(workspace.token_alpha.data),
-                          static_cast<float*>(workspace.shared_scale.data), stream);
+                          static_cast<float*>(workspace.shared_scale.data), route_counts, stream);
     });
     launch_s3_tiled(x, weights, plan, workspace, stream);
     launch_s4_tiled(weights, destination, plan, workspace, stream);

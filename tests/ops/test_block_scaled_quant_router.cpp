@@ -123,6 +123,28 @@ void router(bool nv) {
             worst = std::max(worst, err);
         }
     }
+    // Route counts: the exact histogram of the ids, accumulated across calls, with every other
+    // output bitwise unchanged.
+    DeviceBuffer dc(128 * 4);
+    CUDA_CHECK(cudaMemset(dc.p, 0, dc.bytes));
+    auto* counts = static_cast<std::uint32_t*>(dc.p);
+    for (int call = 0; call < 2; call++) {
+        ops::sigmoid_top8_quant(xt, wt, bt, it, pt, format, act, scratch, nullptr, counts);
+        std::vector<uint8_t> counted_codes(codes.size()), counted_scales(scales.size());
+        CUDA_CHECK(cudaMemcpy(counted_codes.data(), act.codes.data, codes.size(),
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(counted_scales.data(), act.scales.data, scales.size(),
+                              cudaMemcpyDeviceToHost));
+        if (read<int>(di) != ids || std::memcmp(read<float>(dp).data(), weights.data(),
+                                                weights.size() * sizeof(float)) ||
+            counted_codes != codes || counted_scales != scales)
+            throw std::runtime_error("route counts changed the router outputs");
+    }
+    std::array<std::uint32_t, 128> histogram{};
+    for (int id : ids) histogram[id] += 2;
+    auto counted = read<std::uint32_t>(dc);
+    if (!std::equal(histogram.begin(), histogram.end(), counted.begin()))
+        throw std::runtime_error("route counts differ from the selected ids");
     // Reindex a non-tie token from the middle of the batch to column zero.
     int row = 11;
     planes.reset();

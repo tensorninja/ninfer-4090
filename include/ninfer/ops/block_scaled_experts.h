@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.h"
+#include <cstdint>
 #include <cuda_runtime.h>
 
 namespace ninfer::ops {
@@ -39,11 +40,13 @@ BlockScaledActivation alloc_expert_activation(WorkspaceArena& arena, ExpertBlock
 // conservative score margin per expert is 80*2^-24*sum(abs(w*x))/4 + 2^-22
 // (72 products per partial, 5 tree levels, sigmoid Lipschitz 1/4, FP32 score
 // and bias rounding for |bias|<=1). Compare the sum of both candidates' margins.
+// Optional device U32 route_counts[128] gains 1 per (token, selected expert) with wrapping
+// atomics. No other output depends on it.
 size_t sigmoid_top8_quant_workspace_capacity_bytes(int min_tokens, int max_tokens);
 void sigmoid_top8_quant(const Tensor& x, const Tensor& w, const Tensor& bias, Tensor& ids,
                         Tensor& weights, ExpertBlockFormat format,
                         BlockScaledActivation& activation, WorkspaceArena& workspace,
-                        cudaStream_t stream);
+                        cudaStream_t stream, std::uint32_t* route_counts = nullptr);
 
 struct ExpertBank {
     Tensor codes, scales, amax, denominator;

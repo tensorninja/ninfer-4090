@@ -146,7 +146,8 @@ __global__ void router_scores(const __nv_bfloat16* x, const __nv_bfloat16* w, fl
 
 template <bool Nv>
 __global__ void select_quant(const float* scores, const float* bias, int* ids, float* weights,
-                             const __nv_bfloat16* x, uint8_t* q, uint8_t* sc, float* amax) {
+                             const __nv_bfloat16* x, uint8_t* q, uint8_t* sc, float* amax,
+                             uint32_t* route_counts) {
     if (blockIdx.y) {
         quant_tile<Nv>(x, q, sc, amax, 2304, blockIdx.y - 1, gridDim.y - 1);
         return;
@@ -189,6 +190,7 @@ __global__ void select_quant(const float* scores, const float* bias, int* ids, f
     if (lane < 8) {
         ids[t * 8 + lane]     = mine;
         weights[t * 8 + lane] = score[mine] / (sum + 1e-20f) * 8.f;
+        if (route_counts) atomicAdd(route_counts + mine, 1u);
     }
 }
 } // namespace
@@ -205,16 +207,17 @@ void launch_block_quant(const __nv_bfloat16* x, uint8_t* q, uint8_t* s, float* a
 
 void launch_sigmoid_router(const __nv_bfloat16* x, const __nv_bfloat16* w, const float* b, int* ids,
                            float* weights, uint8_t* q, uint8_t* s, float* a, float* scores, int t,
-                           cudaStream_t stream) {
+                           uint32_t* route_counts, cudaStream_t stream) {
     int warps = min(t, 8);
     router_scores<<<dim3(1 + (t - 1) / warps, 128), dim3(32, warps), 0, stream>>>(x, w, scores, t);
     CUDA_CHECK(cudaGetLastError());
     dim3 grid(t, 1 + 2304 / kQuantThreads);
     if (a)
-        select_quant<true><<<grid, kQuantThreads, 0, stream>>>(scores, b, ids, weights, x, q, s, a);
+        select_quant<true><<<grid, kQuantThreads, 0, stream>>>(scores, b, ids, weights, x, q, s, a,
+                                                               route_counts);
     else
-        select_quant<false>
-            <<<grid, kQuantThreads, 0, stream>>>(scores, b, ids, weights, x, q, s, nullptr);
+        select_quant<false><<<grid, kQuantThreads, 0, stream>>>(scores, b, ids, weights, x, q, s,
+                                                                nullptr, route_counts);
     CUDA_CHECK(cudaGetLastError());
 }
 } // namespace ninfer::ops::detail

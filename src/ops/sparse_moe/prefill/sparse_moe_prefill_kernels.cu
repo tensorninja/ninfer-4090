@@ -139,7 +139,8 @@ __global__ void sparse_moe_prefill_select_count_kernel(const float* __restrict__
                                                        float* __restrict__ alpha,
                                                        float* __restrict__ shared_scale,
                                                        int* __restrict__ local_rank,
-                                                       int* __restrict__ tile_counts, int tokens) {
+                                                       int* __restrict__ tile_counts, int tokens,
+                                                       unsigned int* __restrict__ route_counts) {
     __shared__ int counts[kExperts];
     __shared__ float selected_logits[kSparseMoeRouteTileTokens][kTopK];
     const int tid  = static_cast<int>(threadIdx.x);
@@ -153,7 +154,7 @@ __global__ void sparse_moe_prefill_select_count_kernel(const float* __restrict__
         sparse_moe_select_top8_warp(scores + static_cast<std::int64_t>(token) *
                                                  kSparseMoeRouterScoreRows,
                                     ids + token * kTopK, alpha + token * kTopK,
-                                    shared_scale + token, selected_logits[warp]);
+                                    shared_scale + token, selected_logits[warp], route_counts);
         __syncwarp();
         if (lane == 0) {
 #pragma unroll
@@ -1082,7 +1083,8 @@ __global__ void sparse_moe_prefill_reduce_kernel(const __nv_bfloat16* __restrict
 
 void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoePrefillPlan& plan,
-                               const SparseMoePrefillWorkspace& workspace, cudaStream_t stream) {
+                               const SparseMoePrefillWorkspace& workspace,
+                               std::uint32_t* route_counts, cudaStream_t stream) {
     if (x.ne[1] != plan.tokens || destination.ne[1] != plan.tokens || plan.slice_tokens < 1) {
         throw std::invalid_argument("sparse_moe prefill: launch plan does not match tensors");
     }
@@ -1138,7 +1140,7 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
         CUDA_CHECK(cudaGetLastError());
 
         sparse_moe_prefill_select_count_kernel<<<route_tiles, kRouterThreads, 0, stream>>>(
-            scores, ids, alpha, shared_scale, packed_index, tile_counts, tokens);
+            scores, ids, alpha, shared_scale, packed_index, tile_counts, tokens, route_counts);
         CUDA_CHECK(cudaGetLastError());
 
         const bool wide_plan   = tokens >= kSparseMoePrefillWideMin;

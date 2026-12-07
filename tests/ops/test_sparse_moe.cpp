@@ -567,6 +567,29 @@ public:
             std::cerr << label << ": workspace query/execution high-water mismatch\n";
             ++failures;
         }
+
+        // Route counting is observability only: the counted call must reproduce the uncounted
+        // output bit for bit and count exactly the oracle's selected experts.
+        std::vector<std::uint32_t> expected_counts(kExperts, 0);
+        for (std::int32_t token = 0; token < tokens; ++token) {
+            const int pattern = (first_pattern + token) % static_cast<int>(kRoutePatterns.size());
+            for (int expert : kRoutePatterns[pattern].selected) { ++expected_counts[expert]; }
+        }
+        DeviceBuffer counts = to_device(std::vector<std::uint32_t>(kExperts, 0));
+        GuardedBf16Output counted_storage(residual.size());
+        cuda_check(cudaMemcpy(counted_storage.data(), residual_seed.p, residual_seed.bytes,
+                              cudaMemcpyDeviceToDevice),
+                   "seed counted SparseMoe destination");
+        Tensor counted(counted_storage.data(), DType::BF16, {kHidden, tokens});
+        ops::sparse_moe(x, weights, ops::SparseMoeEpilogue::AddResidual, counted, workspace,
+                        nullptr, static_cast<std::uint32_t*>(counts.p));
+        cuda_synchronize();
+        failures += verify_exact((label + " counted output").c_str(),
+                                 from_device<std::uint16_t>(counted_storage.data(), residual.size()),
+                                 from_device<std::uint16_t>(destination_storage.data(),
+                                                            residual.size()));
+        failures += verify_exact((label + " route counts").c_str(),
+                                 from_device<std::uint32_t>(counts, kExperts), expected_counts);
         return failures;
     }
 

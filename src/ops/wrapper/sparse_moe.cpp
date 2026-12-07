@@ -190,7 +190,8 @@ std::size_t sparse_moe_workspace_capacity_bytes(QType routed_gate_up, QType rout
 }
 
 void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilogue epilogue,
-                Tensor& destination, WorkspaceArena& workspace, cudaStream_t stream) {
+                Tensor& destination, WorkspaceArena& workspace, cudaStream_t stream,
+                std::uint32_t* route_counts) {
     if (epilogue != SparseMoeEpilogue::AddResidual) {
         throw std::invalid_argument("sparse_moe: unsupported epilogue");
     }
@@ -239,7 +240,8 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
             tokens, weights.routed_gate_up.qtype, weights.routed_down.qtype);
         const detail::SparseMoePrefillWorkspace views =
             detail::allocate_sparse_moe_prefill_workspace(workspace, plan.slice_tokens);
-        detail::sparse_moe_prefill_launch(x, weights, destination, plan, views, stream);
+        detail::sparse_moe_prefill_launch(x, weights, destination, plan, views, route_counts,
+                                          stream);
         return;
     }
     if (use_small_t) {
@@ -247,7 +249,8 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
             tokens, weights.routed_gate_up.qtype, weights.routed_down.qtype);
         const detail::SparseMoeSmallTWorkspace views =
             detail::allocate_sparse_moe_small_t_workspace(workspace, tokens);
-        detail::sparse_moe_small_t_launch(x, weights, destination, plan, views, stream);
+        detail::sparse_moe_small_t_launch(x, weights, destination, plan, views, route_counts,
+                                          stream);
         return;
     }
 
@@ -258,7 +261,8 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
     for (std::int32_t token = 0; token < tokens; ++token) {
         const Tensor x_column     = x.slice(1, token, 1);
         Tensor destination_column = destination.slice(1, token, 1);
-        detail::sparse_moe_decode_launch(x_column, weights, destination_column, views, stream);
+        detail::sparse_moe_decode_launch(x_column, weights, destination_column, views,
+                                         route_counts, stream);
     }
 }
 
