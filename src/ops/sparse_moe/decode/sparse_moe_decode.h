@@ -50,10 +50,10 @@ void sparse_moe_decode_launch_d4_small_t(const SparseMoeWeights& weights, Tensor
                                          const int* token_ids, const float* token_alpha,
                                          const float* shared_scale, const float* token_activations,
                                          std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
-                                         cudaStream_t stream,
+                                         bool accumulate, cudaStream_t stream,
                                          const int* adaptive_route_jobs = nullptr);
 void sparse_moe_decode_launch(const Tensor& x, const SparseMoeWeights& weights, Tensor& destination,
                               const SparseMoeDecodeWorkspace& workspace,
-                              std::uint32_t* route_counts, cudaStream_t stream);
+                              std::uint32_t* route_counts, bool accumulate, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

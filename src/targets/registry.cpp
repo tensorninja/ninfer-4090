@@ -182,6 +182,7 @@ ConstructedTarget construct_registered(const EngineOptions& requested, DeviceCon
     summary.artifact_bytes_read  = stats.file_bytes;
     summary.host_to_device_bytes = stats.h2d_bytes;
     summary.peak_staging_bytes   = stats.peak_staging_bytes;
+    summary.mapped_host_bytes    = stats.mapped_host_bytes;
     summary.tensor_count         = stats.tensor_count;
     summary.resource_count       = stats.resource_count;
     summary.lora_adapters        = std::move(lora.adapters);
@@ -275,6 +276,29 @@ Inkling2MiniInstance::Inkling2MiniInstance(std::unique_ptr<LoadedInkling2Mini> s
 Inkling2MiniInstance::~Inkling2MiniInstance() = default;
 #endif
 
+#if NINFER_BUILD_QWEN4_35B_A3B
+LoadedQwen4_35BA3B::LoadedQwen4_35BA3B(std::unique_ptr<Qwen4_35BA3B::LoadedModel> stable_model,
+                                       PrefixCheckpointPolicy prefix_checkpoint_policy)
+    : model(std::move(stable_model)),
+      frontend(Qwen4_35BA3B::make_frontend(*model, prefix_checkpoint_policy)) {}
+
+LoadedQwen4_35BA3B::~LoadedQwen4_35BA3B() = default;
+
+Qwen4_35BA3BInstance::Qwen4_35BA3BInstance(std::unique_ptr<LoadedQwen4_35BA3B> stable_loaded,
+                                           runtime::KvCapacityResolution resolution,
+                                           Qwen4_35BA3B::SequencePlan sequence_plan,
+                                           DeviceContext& device, std::string_view model_id,
+                                           std::string_view weights_id,
+                                           std::span<const std::uint8_t> artifact_fingerprint)
+    : loaded(std::move(stable_loaded)), kv_capacity_resolution(resolution),
+      request_memory(device, sequence_plan.request_transient_capacity_bytes()),
+      capacity(sequence_plan.capacity()),
+      program(Qwen4_35BA3B::create_program(*loaded->model, std::move(sequence_plan), device,
+                                           model_id, weights_id, artifact_fingerprint)) {}
+
+Qwen4_35BA3BInstance::~Qwen4_35BA3BInstance() = default;
+#endif
+
 ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& device) {
     validate_options(options);
     const auto load_start = Clock::now();
@@ -309,6 +333,12 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     if (identity.model_id == Inkling2Mini::model_id) {
         return construct_registered<Inkling2Mini, LoadedInkling2Mini, Inkling2MiniInstance>(
             options, device, reader, load_start, Inkling2Mini::target_key);
+    }
+#endif
+#if NINFER_BUILD_QWEN4_35B_A3B
+    if (identity.model_id == Qwen4_35BA3B::model_id) {
+        return construct_registered<Qwen4_35BA3B, LoadedQwen4_35BA3B, Qwen4_35BA3BInstance>(
+            options, device, reader, load_start, Qwen4_35BA3B::target_key);
     }
 #endif
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +

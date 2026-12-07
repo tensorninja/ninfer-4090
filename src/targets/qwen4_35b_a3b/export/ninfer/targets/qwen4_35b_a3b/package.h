@@ -1,0 +1,124 @@
+#pragma once
+
+#include "ninfer/types.h"
+#include "runtime/contract/transient_region.h"
+#include "runtime/contract/types.h"
+#include "runtime/lora/slot_residency.h"
+#include <ninfer/targets/qwen4/frontend.h>
+#include <ninfer/targets/qwen4/runtime.h>
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string_view>
+
+namespace ninfer {
+
+struct DeviceContext;
+
+namespace artifact {
+class Binder;
+class MaterializedArtifact;
+struct ArtifactIdentity;
+struct MaterializationPlan;
+} // namespace artifact
+
+namespace targets::qwen4_35b_a3b {
+
+struct Package;
+
+namespace detail {
+
+struct Variant;
+
+enum class WeightsProfile : std::uint8_t {
+    GroupwiseInt,
+};
+
+class LoadPlan {
+public:
+    LoadPlan(LoadPlan&&) noexcept;
+    LoadPlan& operator=(LoadPlan&&) noexcept;
+    ~LoadPlan();
+
+    LoadPlan(const LoadPlan&)            = delete;
+    LoadPlan& operator=(const LoadPlan&) = delete;
+
+    [[nodiscard]] const artifact::MaterializationPlan& materialization() const;
+
+private:
+    class Impl;
+    explicit LoadPlan(std::unique_ptr<Impl> impl) noexcept;
+    std::unique_ptr<Impl> impl_;
+
+    friend struct qwen4_35b_a3b::Package;
+};
+
+class LoadedModel {
+public:
+    ~LoadedModel();
+
+    LoadedModel(const LoadedModel&)            = delete;
+    LoadedModel& operator=(const LoadedModel&) = delete;
+    LoadedModel(LoadedModel&&)                 = delete;
+    LoadedModel& operator=(LoadedModel&&)      = delete;
+
+    class Impl;
+    // The populated model view (tests drive the family Program through it).
+    [[nodiscard]] const Impl& impl() const noexcept { return *impl_; }
+
+private:
+    explicit LoadedModel(std::unique_ptr<Impl> impl) noexcept;
+    std::unique_ptr<Impl> impl_;
+
+    friend struct qwen4_35b_a3b::Package;
+};
+
+} // namespace detail
+
+struct Package {
+    static constexpr std::string_view model_id   = "qwen4-35b-a3b";
+    static constexpr std::string_view target_key = "qwen4_35b_a3b";
+    static constexpr bool supports_decisions     = false;
+    static constexpr bool supports_lora          = false;
+    static constexpr bool supports_embeddings    = false;
+    // Counts the experts each Text layer routes to (Program expert_routing_*).
+    static constexpr bool supports_expert_routing = true;
+    // Vision is not executable yet; startup_features refuses on/dynamic and Auto resolves off.
+    static constexpr bool supports_dynamic_vision  = false;
+    static constexpr std::string_view vision_probe = "vision/merger/fc2";
+    static constexpr DecisionLimits decision_limits{};
+
+    using FamilyTypes     = qwen4::FamilyTypes;
+    using WeightsProfile  = detail::WeightsProfile;
+    using LoadPlan        = detail::LoadPlan;
+    using LoadedModel     = detail::LoadedModel;
+    using Frontend        = qwen4::Frontend;
+    using PreparedPrompt  = qwen4::PreparedPrompt;
+    using OutputSession   = qwen4::GenerationOutput;
+    using SequencePlanner = qwen4::SequencePlanner<detail::Variant>;
+    using SequencePlan    = qwen4::SequencePlan<detail::Variant>;
+    using RequestBasePlan = qwen4::RequestBasePlan<detail::Variant>;
+    using RequestPlan     = qwen4::RequestPlan<detail::Variant>;
+    using Program         = qwen4::Program<detail::Variant>;
+
+    [[nodiscard]] static ModelSamplingDefaults sampling_defaults(std::string_view model);
+    [[nodiscard]] static WeightsProfile resolve_weights(const artifact::ArtifactIdentity& identity);
+    [[nodiscard]] static LoadPlan plan_load(artifact::Binder& binder, const EngineOptions& options,
+                                            WeightsProfile weights_profile);
+    [[nodiscard]] static std::unique_ptr<LoadedModel>
+    construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&& materialized);
+    [[nodiscard]] static Frontend make_frontend(
+        const LoadedModel& model,
+        PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool);
+    [[nodiscard]] static SequencePlanner
+    make_sequence_planner(DeviceContext& device, const EngineOptions& options,
+                          WeightsProfile weights_profile, runtime::lora::StartupSlots lora = {});
+    [[nodiscard]] static std::unique_ptr<Program>
+    create_program(const LoadedModel& model, SequencePlan&& plan, DeviceContext& device,
+                   std::string_view model_id, std::string_view weights_id,
+                   std::span<const std::uint8_t> artifact_fingerprint);
+};
+
+} // namespace targets::qwen4_35b_a3b
+} // namespace ninfer

@@ -155,6 +155,28 @@ ninfer_add_test(ninfer_qwen3_8_runtime_mechanisms_test
 target_include_directories(ninfer_qwen3_8_runtime_mechanisms_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export)
 endif()
+# Qwen4-35B-A3B on the real artifact, opt-in through NINFER_QWEN4_35B_A3B_WEIGHTS.
+if(NINFER_BUILD_QWEN4_35B_A3B)
+  ninfer_add_test(ninfer_qwen4_35b_a3b_load_test
+    SOURCES targets/qwen4_35b_a3b/test_load.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_qwen4_35b_a3b_load_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
+  target_link_libraries(ninfer_qwen4_35b_a3b_load_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_qwen4_35b_a3b_load_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_qwen4_35b_a3b_engine_real_test
+    SOURCES targets/qwen4_35b_a3b/test_engine_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_qwen4_35b_a3b_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Every-position logits for tools.parity.qwen4_35b_a3b.quality (not a ctest).
+  add_executable(ninfer_qwen4_35b_a3b_quality_runner targets/qwen4_35b_a3b/quality_runner.cpp)
+  ninfer_internal_includes(ninfer_qwen4_35b_a3b_quality_runner)
+  target_include_directories(ninfer_qwen4_35b_a3b_quality_runner PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
+  target_link_libraries(ninfer_qwen4_35b_a3b_quality_runner PRIVATE ninfer_engine CUDA::cudart)
+endif()
 # Inkling 2 family frontend: host-only, opt-in through NINFER_INKLING2_CHECKPOINT.
 if(NINFER_BUILD_INKLING2_MINI)
   ninfer_add_test(ninfer_inkling2_image_test SOURCES targets/inkling2/test_image.cpp LIBRARIES ninfer_inkling2_frontend)

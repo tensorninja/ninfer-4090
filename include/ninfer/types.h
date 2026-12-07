@@ -1352,6 +1352,8 @@ struct LoadSummary {
     std::uint64_t artifact_bytes_read  = 0;
     std::uint64_t host_to_device_bytes = 0;
     std::uint64_t peak_staging_bytes   = 0;
+    // Page-locked host bytes mapped into the device address space (Qwen4's PLE table).
+    std::uint64_t mapped_host_bytes    = 0;
     std::size_t tensor_count           = 0;
     std::size_t resource_count         = 0;
     // Discovered adapters in pool order; empty when no adapter was discovered. Every adapter

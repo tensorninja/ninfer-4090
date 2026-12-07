@@ -49,6 +49,8 @@ public:
     explicit Binder(const Reader& reader);
 
     [[nodiscard]] bool has_object(std::string_view name) const noexcept;
+    // The stored format of a tensor object, for targets whose contract admits more than one.
+    [[nodiscard]] NumericFormat tensor_format(std::string_view name) const;
 
     ObjectHandle require_tensor(std::string_view name, NumericFormat format, StorageLayout layout,
                                 std::span<const std::uint64_t> shape);

@@ -1,0 +1,151 @@
+#pragma once
+
+#include "ninfer/types.h"
+#include "runtime/contract/types.h"
+#include "targets/qwen4/impl/frontend/output_session.h"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer::artifact {
+class Binder;
+class MaterializedArtifact;
+struct ObjectHandle;
+} // namespace ninfer::artifact
+
+namespace ninfer::targets::qwen4 {
+
+// Tokenizer-addressable ids 0..248076; vocabulary rows 248077..248319 are padding.
+inline constexpr std::uint32_t kTokenDomain = 248077;
+
+// The five raw frontend resources every Qwen4 artifact embeds (no chat template: the chat is the
+// Python segmented encoder that `Qwen4ChatEncoder` reimplements).
+struct FrontendResources {
+    std::string tokenizer_json;
+    std::string tokenizer_config_json;
+    std::string generation_config_json;
+    std::string preprocessor_config_json;
+    std::string video_preprocessor_config_json;
+};
+
+struct FrontendResourcePlan {
+    std::size_t tokenizer_json                 = 0;
+    std::size_t tokenizer_config_json          = 0;
+    std::size_t generation_config_json         = 0;
+    std::size_t preprocessor_config_json       = 0;
+    std::size_t video_preprocessor_config_json = 0;
+};
+
+[[nodiscard]] FrontendResourcePlan bind_frontend_resources(artifact::Binder& binder);
+[[nodiscard]] FrontendResources take_frontend_resources(artifact::MaterializedArtifact& backing,
+                                                       const FrontendResourcePlan& plan);
+
+// One round's published deltas in order, adjacent deltas of one channel merged.
+class PublishedOutput {
+public:
+    using const_iterator = std::vector<OutputDelta>::const_iterator;
+    using iterator       = std::vector<OutputDelta>::iterator;
+
+    [[nodiscard]] bool empty() const noexcept { return deltas_.empty(); }
+    [[nodiscard]] std::size_t size() const noexcept { return deltas_.size(); }
+    [[nodiscard]] iterator begin() noexcept { return deltas_.begin(); }
+    [[nodiscard]] iterator end() noexcept { return deltas_.end(); }
+    [[nodiscard]] const_iterator begin() const noexcept { return deltas_.begin(); }
+    [[nodiscard]] const_iterator end() const noexcept { return deltas_.end(); }
+    void clear() noexcept { deltas_.clear(); }
+    void append(OutputChannel channel, std::string_view text);
+
+private:
+    std::vector<OutputDelta> deltas_;
+};
+
+// An owning prepared prompt: the rendered chat (or the caller's raw ids) and the reasoning mode
+// the chat was rendered with. A raw-id prompt has no mode and publishes every token as content.
+struct PreparedPrompt {
+    std::vector<TokenId> token_ids;
+    std::optional<ReasoningMode> reasoning;
+    std::string tools_json; // the request's tool schemas as one JSON array, for call parsing
+    bool reusable           = true;
+    double prepare_seconds_ = 0.0;
+
+    [[nodiscard]] PromptSummary summary() const noexcept {
+        return PromptSummary{.prompt_tokens = static_cast<std::uint32_t>(token_ids.size()),
+                             .has_media     = false};
+    }
+
+    [[nodiscard]] double prepare_seconds() const noexcept { return prepare_seconds_; }
+};
+
+// The engine's preview/commit output protocol over the Qwen4 output parser (`OutputSession` of
+// impl/frontend). `preview` decides a round against the remaining budget without publishing;
+// `commit_preview` publishes it. Reasoning precedes </think>; a completed tool call publishes on
+// the content channel as one `<tool_call>{"name": ..., "arguments": ...}</tool_call>` block.
+class GenerationOutput {
+public:
+    GenerationOutput() = default;
+    GenerationOutput(std::shared_ptr<const text::BytePairTokenizer> tokenizer,
+                     std::optional<ReasoningMode> reasoning, text::pyjson::Value tools,
+                     StopPolicy policy, OutputOptions output);
+
+    [[nodiscard]] runtime::OutputDecision preview(std::span<const TokenId> tokens,
+                                                  std::uint32_t budget_remaining,
+                                                  FinishReason limit_reason);
+    [[nodiscard]] runtime::OutputDecision preview_terminal(FinishReason reason);
+    [[nodiscard]] PublishedOutput commit_preview() noexcept;
+    [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept {
+        return state_ ? state_->reasoning_tokens : 0U;
+    }
+
+private:
+    struct State {
+        std::optional<OutputSession> parser; // chat prompts
+        std::string utf8_pending;            // raw-id prompts
+        std::uint32_t reasoning_tokens = 0;
+        bool reasoning                 = false;
+        bool terminal                  = false;
+    };
+
+    void feed(State& state, PublishedOutput& out, TokenId token) const;
+    void finish(State& state, PublishedOutput& out) const;
+
+    std::shared_ptr<const text::BytePairTokenizer> tokenizer_;
+    StopPolicy policy_;
+    bool raw_ = false;
+    // The parser holds a tokenizer reference, so states are copied and swapped, never assigned.
+    std::unique_ptr<State> state_;
+    std::unique_ptr<State> preview_state_;
+    PublishedOutput preview_output_;
+};
+
+// The Qwen4 frontend: chat rendering through Qwen4ChatEncoder, tokenization and output semantics.
+// Copies share one immutable implementation. Text only until Vision lands.
+class Frontend {
+public:
+    [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
+    [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
+                                                bool allow_prefix_identity = true) const;
+    [[nodiscard]] std::uint32_t count_tokens(PromptInput input) const;
+    [[nodiscard]] std::uint32_t count_text_tokens(std::string_view text) const;
+    [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
+    [[nodiscard]] GenerationOutput make_output_session(const PreparedPrompt& prompt,
+                                                       const StopPolicy& caller_stop,
+                                                       const OutputOptions& output = {}) const;
+
+    class Impl;
+
+private:
+    explicit Frontend(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
+
+    std::shared_ptr<const Impl> impl_;
+
+    friend Frontend make_frontend(const FrontendResources& resources);
+};
+
+[[nodiscard]] Frontend make_frontend(const FrontendResources& resources);
+
+} // namespace ninfer::targets::qwen4

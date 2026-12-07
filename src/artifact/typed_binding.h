@@ -34,4 +34,9 @@ class MaterializedArtifact;
                                          ObjectHandle handle, NumericFormat format,
                                          std::int32_t rows, std::int32_t columns);
 
+// Rows [row_begin, row_begin + row_count) of a row-split-k128-v1 weight as a zero-copy view: each
+// plane advances by its own row bytes and keeps the parent's padded K (storage-layouts.md §3.7).
+[[nodiscard]] Weight weight_row_view(const Weight& parent, std::int32_t row_begin,
+                                     std::int32_t row_count);
+
 } // namespace ninfer::artifact

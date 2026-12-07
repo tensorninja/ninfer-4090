@@ -57,6 +57,14 @@ LayeredPagedKVCacheLayout plan_layered_paged_kv_cache(LayoutBuilder& builder,
             pool_spec.planes.push_back({DType::FP16, scale_extent, spec.kv_heads, 256});
         }
     }
+    for (std::uint32_t layer = 0; layer < spec.layers; ++layer) {
+        for (const PagedKVPlaneSpec& aux : spec.aux_planes) {
+            if (aux.leading_extent <= 0 || aux.head_extent <= 0) {
+                throw std::invalid_argument("Paged KV auxiliary plane extents must be positive");
+            }
+            pool_spec.planes.push_back(aux);
+        }
+    }
     return LayeredPagedKVCacheLayout{
         .pool        = plan_paged_kv_pool(builder, pool_spec),
         .layers      = spec.layers,
@@ -70,6 +78,7 @@ LayeredPagedKVCacheLayout plan_layered_paged_kv_cache(LayoutBuilder& builder,
         .rotate_v    = spec.rotate_v,
         .packed_k    = spec.packed_k,
         .e8_root     = spec.e8_root,
+        .aux_planes  = static_cast<std::uint32_t>(spec.aux_planes.size()),
     };
 }
 
@@ -78,7 +87,17 @@ LayeredPagedKVCache::LayeredPagedKVCache(DeviceSpan backing,
     : pool_(backing, layout.pool), layers_(layout.layers), max_context_(layout.max_context),
       kv_heads_(layout.kv_heads), head_dim_(layout.head_dim), dtype_(layout.dtype),
       quant_group_(layout.quant_group), packed_v_(layout.packed_v), rotate_k_(layout.rotate_k),
-      rotate_v_(layout.rotate_v), packed_k_(layout.packed_k), e8_root_(layout.e8_root) {}
+      rotate_v_(layout.rotate_v), packed_k_(layout.packed_k), e8_root_(layout.e8_root),
+      aux_planes_(layout.aux_planes) {}
+
+const Tensor& LayeredPagedKVCache::aux_plane(std::uint32_t layer, std::uint32_t index) const {
+    if (layer >= layers_ || index >= aux_planes_) {
+        throw std::out_of_range("Paged KV auxiliary plane is out of range");
+    }
+    const std::size_t stride = dtype_ == DType::I8 ? 4ULL : 2ULL;
+    return pool_.plane(static_cast<std::size_t>(layers_) * stride +
+                       static_cast<std::size_t>(layer) * aux_planes_ + index);
+}
 
 LayeredPagedKVCacheView::LayeredPagedKVCacheView(const LayeredPagedKVCache& cache,
                                                  Tensor block_table) noexcept

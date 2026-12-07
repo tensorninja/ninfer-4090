@@ -14,14 +14,20 @@ namespace ninfer::ops {
 enum class RmsEpilogue {
     Offset,
     Plain,
-    Gated,
+    Gated,        // plain weight, then * SiLU(z)
+    SigmoidGated, // plain weight, then * sigmoid(z)
 };
+
+__host__ __device__ constexpr bool rms_reads_gate(RmsEpilogue epilogue) {
+    return epilogue == RmsEpilogue::Gated || epilogue == RmsEpilogue::SigmoidGated;
+}
 
 template <RmsEpilogue Epilogue>
 __device__ __forceinline__ float rmsnorm_epilogue(float x, float inv, float weight, float z) {
     if constexpr (Epilogue == RmsEpilogue::Offset) { weight += 1.0f; }
     float value = x * inv * weight;
     if constexpr (Epilogue == RmsEpilogue::Gated) { value *= silu(z); }
+    if constexpr (Epilogue == RmsEpilogue::SigmoidGated) { value *= sigmoid(z); }
     return value;
 }
 
@@ -67,7 +73,7 @@ __launch_bounds__(Block) __global__
             const float2 xf = __bfloat1622float2(values[k]);
             const float2 wf = __bfloat1622float2(weight[pair]);
             float2 zf{0.0f, 0.0f};
-            if constexpr (Epilogue == RmsEpilogue::Gated) {
+            if constexpr (rms_reads_gate(Epilogue)) {
                 zf = __bfloat1622float2(z[row_base + pair]);
             }
             out[row_base + pair] =
@@ -109,7 +115,7 @@ __launch_bounds__(Block) __global__
     const float2 w1 = __bfloat1622float2(weight[pair1]);
     float2 z0{0.0f, 0.0f};
     float2 z1{0.0f, 0.0f};
-    if constexpr (Epilogue == RmsEpilogue::Gated) {
+    if constexpr (rms_reads_gate(Epilogue)) {
         z0 = __bfloat1622float2(z[row_base + pair0]);
         z1 = __bfloat1622float2(z[row_base + pair1]);
     }
@@ -162,7 +168,7 @@ __launch_bounds__(Block) __global__
             const float2 xf = __bfloat1622float2(values[k]);
             const float2 wf = __bfloat1622float2(weight[pair]);
             float2 zf{0.0f, 0.0f};
-            if constexpr (Epilogue == RmsEpilogue::Gated) {
+            if constexpr (rms_reads_gate(Epilogue)) {
                 zf = __bfloat1622float2(z[row_base + pair]);
             }
             out[row_base + pair] =
@@ -205,7 +211,7 @@ __launch_bounds__(512) __global__
     const float2 w1 = __bfloat1622float2(weight[pair1]);
     float2 z0{0.0f, 0.0f};
     float2 z1{0.0f, 0.0f};
-    if constexpr (Epilogue == RmsEpilogue::Gated) {
+    if constexpr (rms_reads_gate(Epilogue)) {
         z0 = __bfloat1622float2(z[row_base + pair0]);
         z1 = __bfloat1622float2(z[row_base + pair1]);
     }
@@ -248,7 +254,7 @@ __launch_bounds__(256) __global__
         const float xv           = __bfloat162float(x[index]);
         const float wv           = __bfloat162float(weight[i]);
         float zv                 = 0.0f;
-        if constexpr (Epilogue == RmsEpilogue::Gated) { zv = __bfloat162float(z[index]); }
+        if constexpr (rms_reads_gate(Epilogue)) { zv = __bfloat162float(z[index]); }
         out[index] = __float2bfloat16_rn(rmsnorm_epilogue<Epilogue>(xv, inv, wv, zv));
     }
 }

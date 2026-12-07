@@ -180,12 +180,13 @@ void launch_s3_tiled(const Tensor& x, const SparseMoeWeights& weights,
 
 void launch_s4_tiled(const SparseMoeWeights& weights, Tensor& destination,
                      const SparseMoeSmallTPlan& plan, const SparseMoeSmallTWorkspace& workspace,
-                     cudaStream_t stream) {
+                     bool accumulate, cudaStream_t stream) {
     sparse_moe_decode_launch_d4_small_t(
         weights, destination, static_cast<const int*>(workspace.token_ids.data),
         static_cast<const float*>(workspace.token_alpha.data),
         static_cast<const float*>(workspace.shared_scale.data),
-        static_cast<const float*>(workspace.scratch.data), plan.tokens, plan.d4_schedule, stream);
+        static_cast<const float*>(workspace.scratch.data), plan.tokens, plan.d4_schedule,
+        accumulate, stream);
 }
 
 template <class Launch>
@@ -339,7 +340,7 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 void sparse_moe_small_t_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoeSmallTPlan& plan,
                                const SparseMoeSmallTWorkspace& workspace,
-                               std::uint32_t* route_counts, cudaStream_t stream) {
+                               std::uint32_t* route_counts, bool accumulate, cudaStream_t stream) {
     dispatch_tokens(plan.tokens, [&]<int Tokens>() {
         launch_s1<Tokens>(static_cast<const __nv_bfloat16*>(x.data),
                           static_cast<const __nv_bfloat16*>(weights.router_shared_gate.qdata),
@@ -350,7 +351,7 @@ void sparse_moe_small_t_launch(const Tensor& x, const SparseMoeWeights& weights,
                           static_cast<float*>(workspace.shared_scale.data), route_counts, stream);
     });
     launch_s3_tiled(x, weights, plan, workspace, stream);
-    launch_s4_tiled(weights, destination, plan, workspace, stream);
+    launch_s4_tiled(weights, destination, plan, workspace, accumulate, stream);
 }
 
 } // namespace ninfer::ops::detail

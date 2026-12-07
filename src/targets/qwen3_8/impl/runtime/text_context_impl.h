@@ -1227,7 +1227,7 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
 
     Tensor on = workspace_recipe::gdn_normalized_output<TextConfig>(work_, T).view(
         {kCfg.gdn_v_dim, kCfg.gdn_v_heads, T});
-    ops::gated_rmsnorm(o, *w.gdn_norm, z, kCfg.rms_eps, on, s);
+    ops::gated_rmsnorm(o, *w.gdn_norm, z, kCfg.rms_eps, ops::RmsGate::Silu, on, s);
 
     Tensor gdn_output_flat = on.view({kCfg.value_dim, T});
     const ops::LoraGroup output_lora =

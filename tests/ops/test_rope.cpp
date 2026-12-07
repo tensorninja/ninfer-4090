@@ -31,6 +31,7 @@ struct Geometry {
     int axes;
     int tokens;
     float theta;
+    ops::RopeFrequency frequency = ops::RopeFrequency::NegativePower;
 };
 
 std::size_t dense_elements(int head_dim, int heads, int tokens) {
@@ -92,7 +93,14 @@ std::vector<double> rope_oracle(const std::vector<float>& input, const std::vect
                     axis     = geometry.axes == 3 ? pair % 3 : 0;
                     exponent = -2.0 * static_cast<double>(pair) / geometry.rotary_dim;
                 }
-                const double frequency = std::pow(static_cast<double>(geometry.theta), exponent);
+                // ReciprocalPower represents FP32(1 / FP32(theta^(2i/R))) exactly; the other
+                // rounding is evaluated as the exact power.
+                const double frequency =
+                    geometry.frequency == ops::RopeFrequency::ReciprocalPower
+                        ? static_cast<double>(
+                              1.0F / static_cast<float>(std::pow(
+                                         static_cast<double>(geometry.theta), -exponent)))
+                        : std::pow(static_cast<double>(geometry.theta), exponent);
                 const double phase =
                     static_cast<double>(
                         positions[static_cast<std::size_t>(axis) * geometry.tokens + token]) *
@@ -263,7 +271,8 @@ int run_pair_case(const Geometry& geometry, int q_heads, int k_heads, int first_
     q_tensor.nb[2] = static_cast<std::int64_t>(q_stride) * sizeof(std::uint16_t);
     k_tensor.nb[2] = static_cast<std::int64_t>(k_stride) * sizeof(std::uint16_t);
 
-    ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, q_tensor, k_tensor, nullptr);
+    ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, geometry.frequency, q_tensor,
+              k_tensor, nullptr);
     cuda_synchronize();
 
     const auto q_got        = from_device<std::uint16_t>(q_device.data(), q_storage.size());
@@ -312,7 +321,8 @@ int run_single_case(const Geometry& geometry, int heads, int first_position, int
     Tensor position_tensor(position_device.data(), DType::I32, {geometry.tokens, geometry.axes});
     Tensor tensor(device.data(), DType::BF16, {geometry.head_dim, heads, geometry.tokens});
     tensor.nb[2] = static_cast<std::int64_t>(token_stride) * sizeof(std::uint16_t);
-    ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, tensor, nullptr);
+    ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, geometry.frequency, tensor,
+              nullptr);
     cuda_synchronize();
 
     const auto got          = from_device<std::uint16_t>(device.data(), storage.size());
@@ -432,6 +442,15 @@ int main() {
     failures += run_single_case({"35b mtp k text", 256, 64, 1, 5, kTextTheta}, 2, 16384, 8);
 
     failures += run_vision_packed_case();
+
+    // Qwen4 QSA: reciprocal-power frequencies at prefill, decode near the qualified context, and
+    // the single-tensor MTP K form.
+    constexpr auto kReciprocal = ops::RopeFrequency::ReciprocalPower;
+    failures += run_pair_case({"qwen4 mrope prefill", 256, 64, 3, 128, kTextTheta, kReciprocal},
+                              16, 2, 4096);
+    failures += run_pair_case({"qwen4 mrope long tail", 256, 64, 3, 3, kTextTheta, kReciprocal},
+                              16, 2, 261'000, 16, 8);
+    failures += run_single_case({"qwen4 mtp k", 256, 64, 3, 5, kTextTheta, kReciprocal}, 2, 8192);
 
     // DFlash proposal consumes 2..16 tokens; context append uses the single-K form.
     failures += run_pair_case({"35b dflash proposal", 128, 128, 1, 16, kTextTheta}, 32, 8, 262'128);

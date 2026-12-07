@@ -17,6 +17,8 @@ enum class RopeKernelMode : std::int32_t {
     Text1D,
     DflashText1D,
     TextMrope,
+    // Text MRoPE with the reciprocal-power frequencies of ops/common/mrope.cuh (Qwen4).
+    TextMropeReciprocal,
     Vision2D,
 };
 
@@ -90,6 +92,9 @@ __device__ __forceinline__ void fixed_sincos(const std::int32_t* positions, int 
         sincosf(reduced, sine, cosine);
     } else if constexpr (Mode == RopeKernelMode::TextMrope) {
         text_mrope_sincos(positions, tokens, token, pair, kTextRopeInvFrequency[pair], sine, cosine);
+    } else if constexpr (Mode == RopeKernelMode::TextMropeReciprocal) {
+        text_mrope_sincos(positions, tokens, token, pair, kReciprocalPowerInvFrequency[pair], sine,
+                          cosine);
     } else {
         int axis = 0;
         float frequency;

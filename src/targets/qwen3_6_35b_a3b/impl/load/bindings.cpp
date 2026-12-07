@@ -22,25 +22,6 @@ NumericFormat routed_down_format(std::size_t layer) {
                                                      : NumericFormat::Q5G64_F16S;
 }
 
-Weight row_view(const Weight& block, std::int32_t row_begin, std::int32_t row_count) {
-    if (row_begin < 0 || row_count <= 0 || row_begin + row_count > block.n ||
-        block.qtype != QType::W8G32_F16S || block.layout != QuantLayout::RowSplit ||
-        block.group != 32) {
-        throw std::logic_error("invalid DFlash W8 row view");
-    }
-    const std::uint64_t code_row = static_cast<std::uint64_t>(block.padded_shape[1]);
-    const std::uint64_t scale_row =
-        static_cast<std::uint64_t>(block.padded_shape[1] / block.group) * sizeof(std::uint16_t);
-    Weight out = block;
-    out.qdata  = static_cast<const std::byte*>(block.qdata) +
-                static_cast<std::uint64_t>(row_begin) * code_row;
-    out.scales = static_cast<const std::byte*>(block.scales) +
-                 static_cast<std::uint64_t>(row_begin) * scale_row;
-    out.n               = row_count;
-    out.shape[0]        = row_count;
-    out.padded_shape[0] = row_count;
-    return out;
-}
 
 MoePlan bind_moe(artifact::Binder& binder, const std::string& prefix, NumericFormat routed_gate_up,
                  NumericFormat routed_down, artifact::TensorPlacement placement) {
@@ -357,8 +338,8 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
                                                                     NumericFormat::BF16, {2048});
             weights.query_key_value = artifact::materialized_weight(
                 backing, source.query_key_value, NumericFormat::W8G32_F16S, 6144, 2048);
-            weights.context_key   = row_view(weights.query_key_value, 4096, 1024);
-            weights.context_value = row_view(weights.query_key_value, 5120, 1024);
+            weights.context_key   = artifact::weight_row_view(weights.query_key_value, 4096, 1024);
+            weights.context_value = artifact::weight_row_view(weights.query_key_value, 5120, 1024);
             weights.query_norm    = artifact::materialized_tensor(backing, source.query_norm,
                                                                   NumericFormat::BF16, {128});
             weights.key_norm =

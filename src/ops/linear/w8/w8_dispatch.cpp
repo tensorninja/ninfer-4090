@@ -62,10 +62,18 @@ W8Launch select_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
         break;
     case 2048:
         switch (n) {
+        // Qwen4: the QSA index projection [640], the PLE value projection [2048] and the shared
+        // expert's gate/up [1024].
+        case 640:
         case 1024:
+        case 2048:
             if (t <= 4) { return launch_w8_simt_r8_c4; }
             if (t <= 16) { return launch_w8_simt_r8_c8; }
             return launch_w8_mma_r32_c128;
+        // Qwen4: the PLE key projection.
+        case 8192:
+            if (t <= 16) { return launch_w8_simt_r8_c4; }
+            return launch_w8_mma_r64_c128;
         case 9216:
             if (t <= 13) { return launch_w8_simt_r8_c4; }
             if (t <= 128) { return launch_w8_mma_r32_c128; }

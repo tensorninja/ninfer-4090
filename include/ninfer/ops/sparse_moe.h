@@ -19,7 +19,8 @@ struct SparseMoeWeights {
 };
 
 enum class SparseMoeEpilogue : std::uint8_t {
-    AddResidual,
+    AddResidual, ///< destination = BF16(destination + moe(x))
+    Write,       ///< destination = BF16(moe(x)); the incoming destination is never read
 };
 
 /**
@@ -38,9 +39,10 @@ enum class SparseMoeEpilogue : std::uint8_t {
  * For contiguous BF16 x [2048,T] and destination [2048,T] with T>0, 256 routed experts, top-8
  * selection, and one always-on shared expert, this Op owns router projection and selection,
  * selected routed and shared SwiGLU projections, down projections, their merge, and the
- * AddResidual epilogue independently for every token column. At an exact top-8 boundary tie the
- * lower expert id wins. destination is the only observable mutation: its incoming value is the
- * residual and its outgoing value is the BF16 sparse-MoE result plus that residual.
+ * epilogue independently for every token column. At an exact top-8 boundary tie the lower expert
+ * id wins. destination is the only observable mutation. With AddResidual its incoming value is
+ * the residual and its outgoing value is BF16(sparse-MoE result + residual); with Write it is
+ * BF16(sparse-MoE result) and the incoming value is not read. Both round once.
  *
  * The complete mathematical oracle starts from represented BF16 inputs, exact stored-weight
  * decode, and evaluates the logical formula naively in FP32/FP64. Scores, route weights, expert

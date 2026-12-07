@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace ninfer {
 
@@ -29,6 +30,9 @@ struct LayeredPagedKVCacheSpec {
     bool rotate_v                      = false;
     bool packed_k                      = false;
     bool e8_root                       = false;
+    // Per-layer auxiliary planes that share the K/V block table (Qwen4's QSA index keys). Each
+    // layer owns one plane per entry; they follow every K/V plane in the pool.
+    std::vector<PagedKVPlaneSpec> aux_planes;
 };
 
 struct LayeredPagedKVCacheLayout {
@@ -44,6 +48,7 @@ struct LayeredPagedKVCacheLayout {
     bool rotate_v             = false;
     bool packed_k             = false;
     bool e8_root              = false;
+    std::uint32_t aux_planes  = 0;
 
     [[nodiscard]] std::size_t payload_bytes() const noexcept { return pool.payload_bytes(); }
 };
@@ -90,6 +95,8 @@ public:
     [[nodiscard]] LayeredPagedKVCacheView execution_view(const PagedKVAllocation& allocation) const;
 
     [[nodiscard]] PagedKVBatchLayerView batch_layer_view(std::uint32_t layer) const;
+    // Auxiliary plane `index` of `layer`, addressed through the same block tables.
+    [[nodiscard]] const Tensor& aux_plane(std::uint32_t layer, std::uint32_t index) const;
 
 private:
     friend class LayeredPagedKVCacheView;
@@ -107,6 +114,7 @@ private:
     bool rotate_v_             = false;
     bool packed_k_             = false;
     bool e8_root_              = false;
+    std::uint32_t aux_planes_  = 0;
 };
 
 } // namespace ninfer

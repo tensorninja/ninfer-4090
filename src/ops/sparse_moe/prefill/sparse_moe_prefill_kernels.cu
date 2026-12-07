@@ -844,7 +844,7 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_w8_down_
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     __nv_bfloat16* __restrict__ grouped_output, const float* __restrict__ routed_sum,
     const float* __restrict__ shared_scale, __nv_bfloat16* __restrict__ destination, int tokens,
-    const int* __restrict__ route_job_count) {
+    const int* __restrict__ route_job_count, int accumulate) {
     __shared__ __align__(16) __nv_bfloat16 As[kExpertBM * kExpertBK];
     __shared__ __align__(16) __nv_bfloat16 Bs[kExpertStages][kExpertBN * kExpertBK];
     __shared__ __align__(16) std::uint8_t Cr[kExpertBM * kExpertBK];
@@ -1013,10 +1013,13 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_w8_down_
                         grouped_output[static_cast<std::int64_t>(col) * kHidden + row] =
                             __float2bfloat16_rn(value);
                     } else {
+                        const float residual =
+                            accumulate != 0
+                                ? __bfloat162float(
+                                      destination[static_cast<std::int64_t>(col) * kHidden + row])
+                                : 0.0f;
                         const float merged =
-                            __bfloat162float(
-                                destination[static_cast<std::int64_t>(col) * kHidden + row]) +
-                            routed_sum[static_cast<std::int64_t>(col) * kHidden + row] +
+                            residual + routed_sum[static_cast<std::int64_t>(col) * kHidden + row] +
                             shared_scale[col] * value;
                         destination[static_cast<std::int64_t>(col) * kHidden + row] =
                             __float2bfloat16_rn(merged);
@@ -1084,7 +1087,7 @@ __global__ void sparse_moe_prefill_reduce_kernel(const __nv_bfloat16* __restrict
 void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoePrefillPlan& plan,
                                const SparseMoePrefillWorkspace& workspace,
-                               std::uint32_t* route_counts, cudaStream_t stream) {
+                               std::uint32_t* route_counts, bool accumulate, cudaStream_t stream) {
     if (x.ne[1] != plan.tokens || destination.ne[1] != plan.tokens || plan.slice_tokens < 1) {
         throw std::invalid_argument("sparse_moe prefill: launch plan does not match tensors");
     }
@@ -1157,7 +1160,7 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                                                 route_job_count);
             sparse_moe_decode_launch_d4_small_t(
                 weights, output_slice, ids, alpha, shared_scale, adaptive_activations, tokens,
-                SparseMoeSmallTD4Schedule::Rows4, stream, route_job_count);
+                SparseMoeSmallTD4Schedule::Rows4, accumulate, stream, route_job_count);
             sparse_moe_prefill_gather_kernel<true><<<assignments, kExpertThreads, 0, stream>>>(
                 input, ids, packed_index, tile_bases, grouped_io, route_job_count);
         } else {
@@ -1240,7 +1243,7 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
             sparse_moe_prefill_w8_down_kernel<true>
                 <<<routed_down_grid, kExpertThreads, 0, stream>>>(
                     routed_activation, offsets, routed_down_codes, routed_down_scales, grouped_io,
-                    nullptr, nullptr, nullptr, tokens, nullptr);
+                    nullptr, nullptr, nullptr, tokens, nullptr, 1);
             break;
         default:
             throw std::invalid_argument("sparse_moe prefill: unsupported down codec");
@@ -1261,12 +1264,14 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
             sparse_moe_prefill_w8_down_kernel<false, true>
                 <<<shared_down_grid, kExpertThreads, 0, stream>>>(
                     shared_activation, nullptr, shared_down_codes, shared_down_scales, nullptr,
-                    routed_sum, shared_scale, output, tokens, route_job_count);
+                    routed_sum, shared_scale, output, tokens, route_job_count,
+                    static_cast<int>(accumulate));
         } else {
             sparse_moe_prefill_w8_down_kernel<false, false>
                 <<<shared_down_grid, kExpertThreads, 0, stream>>>(
                     shared_activation, nullptr, shared_down_codes, shared_down_scales, nullptr,
-                    routed_sum, shared_scale, output, tokens, nullptr);
+                    routed_sum, shared_scale, output, tokens, nullptr,
+                    static_cast<int>(accumulate));
         }
         CUDA_CHECK(cudaGetLastError());
     }

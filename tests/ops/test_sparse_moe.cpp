@@ -590,6 +590,24 @@ public:
                                                             residual.size()));
         failures += verify_exact((label + " route counts").c_str(),
                                  from_device<std::uint32_t>(counts, kExperts), expected_counts);
+
+        // Write never reads the incoming destination: seed it with the residual and require the
+        // bare sparse-MoE result. The A16 bound is qualified at residual-stream scale, where the
+        // written value lands, so the residual (represented BF16) is added back on the host; a
+        // route that read the seed would carry it twice.
+        GuardedBf16Output written_storage(residual.size());
+        cuda_check(cudaMemcpy(written_storage.data(), residual_seed.p, residual_seed.bytes,
+                              cudaMemcpyDeviceToDevice),
+                   "seed written SparseMoe destination");
+        Tensor written(written_storage.data(), DType::BF16, {kHidden, tokens});
+        ops::sparse_moe(x, weights, ops::SparseMoeEpilogue::Write, written, workspace, nullptr);
+        cuda_synchronize();
+        std::vector<double> written_stream = written_storage.values();
+        for (std::size_t i = 0; i < written_stream.size(); ++i) {
+            written_stream[i] += static_cast<double>(bf16_to_f32(residual_bits[i]));
+        }
+        failures += compare_output(label + " write", written_stream, reference);
+        failures += written_storage.verify_guards(label + " write");
         return failures;
     }
 

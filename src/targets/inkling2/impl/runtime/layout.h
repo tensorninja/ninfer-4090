@@ -14,6 +14,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/types.h"
+#include "runtime/contract/kv_codec.h"
 #include "runtime/embedding/embedding.h"
 #include "runtime/lora/slot_residency.h"
 #include "targets/inkling2/impl/runtime/dspark.h"
@@ -33,7 +34,6 @@
 namespace ninfer::targets::inkling2::detail {
 
 inline constexpr std::uint32_t kMaximumConcurrency = 8;
-inline constexpr std::int32_t kKvQuantGroup        = 64;
 // Columns of a DSpark block, bounding every verify span.
 inline constexpr std::uint32_t kDSparkBlock = 8;
 // Sliding draft layers whose rings extend the target's ring cache.
@@ -42,28 +42,8 @@ inline constexpr std::uint32_t kDSparkRingLayers = 2;
 inline constexpr std::int32_t kDSparkMarkovRank = 256;
 
 // Startup KV codec of the global visits (the sliding rings are always BF16).
-struct KvCodec {
-    KvCacheStorage storage   = KvCacheStorage::BFloat16;
-    DType dtype              = DType::BF16;
-    std::int32_t quant_group = 0;
-    bool packed_v = false, rotate_k = false, rotate_v = false, packed_k = false, e8_root = false;
-
-    [[nodiscard]] bool quantized() const noexcept { return dtype == DType::I8; }
-};
-
-[[nodiscard]] inline KvCodec kv_codec(KvCacheStorage storage) {
-    KvCodec codec{.storage = storage};
-    if (storage == KvCacheStorage::BFloat16) { return codec; }
-    codec.dtype        = DType::I8;
-    codec.quant_group  = kKvQuantGroup;
-    const bool rotated = storage != KvCacheStorage::Int8Group64;
-    codec.packed_v     = rotated;
-    codec.rotate_k     = rotated;
-    codec.rotate_v     = rotated;
-    codec.packed_k     = storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
-    codec.e8_root      = storage == KvCacheStorage::RK2V4E8;
-    return codec;
-}
+using runtime::KvCodec;
+using runtime::kv_codec;
 
 [[nodiscard]] inline std::uint32_t pages_for_tokens(std::uint32_t tokens) noexcept {
     const auto page = static_cast<std::uint32_t>(kPagedKVPageSize);

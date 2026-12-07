@@ -131,32 +131,6 @@ Weight materialized_weight(const artifact::MaterializedArtifact& materialized,
     return out;
 }
 
-Weight row_view(const Weight& block, std::int32_t row_begin, std::int32_t row_count) {
-    if (row_begin < 0 || row_count <= 0 || row_begin + row_count > block.n ||
-        block.layout != QuantLayout::RowSplit) {
-        throw std::logic_error("invalid target row view");
-    }
-    const std::uint64_t groups    = static_cast<std::uint64_t>(block.padded_shape[1] / block.group);
-    const std::uint64_t low_group = 32;
-    const std::uint64_t high_group = block.qtype == QType::Q5G64_F16S   ? 8
-                                     : block.qtype == QType::Q6G64_F16S ? 16
-                                                                        : 0;
-    const std::uint64_t low_row    = groups * low_group;
-    const std::uint64_t high_row   = groups * high_group;
-    const std::uint64_t scale_row  = groups * 2;
-    Weight out                     = block;
-    out.qdata                      = static_cast<const std::byte*>(block.qdata) +
-                static_cast<std::uint64_t>(row_begin) * low_row;
-    out.qhigh  = high_group == 0 ? nullptr
-                                 : static_cast<const std::byte*>(block.qhigh) +
-                                      static_cast<std::uint64_t>(row_begin) * high_row;
-    out.scales = static_cast<const std::byte*>(block.scales) +
-                 static_cast<std::uint64_t>(row_begin) * scale_row;
-    out.n               = row_count;
-    out.shape[0]        = row_count;
-    out.padded_shape[0] = row_count;
-    return out;
-}
 
 DensePostMixerPayload load_mlp(const MlpPlan& plan,
                                const artifact::MaterializedArtifact& materialized) {
@@ -560,10 +534,10 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
                                                              NumericFormat::BF16, {5120});
         mtp.attention.packed = artifact::materialized_weight(
             backing, plan.mtp.query_key_gate_value, NumericFormat::W8G32_F16S, 14336, 5120);
-        mtp.attention.query       = row_view(mtp.attention.packed, 0, 6144);
-        mtp.attention.key         = row_view(mtp.attention.packed, 6144, 1024);
-        mtp.attention.output_gate = row_view(mtp.attention.packed, 7168, 6144);
-        mtp.attention.value       = row_view(mtp.attention.packed, 13312, 1024);
+        mtp.attention.query       = artifact::weight_row_view(mtp.attention.packed, 0, 6144);
+        mtp.attention.key         = artifact::weight_row_view(mtp.attention.packed, 6144, 1024);
+        mtp.attention.output_gate = artifact::weight_row_view(mtp.attention.packed, 7168, 6144);
+        mtp.attention.value       = artifact::weight_row_view(mtp.attention.packed, 13312, 1024);
         mtp.query_norm =
             artifact::materialized_tensor(backing, plan.mtp.query_norm, NumericFormat::BF16, {256});
         mtp.key_norm =
@@ -612,9 +586,9 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
             weights.input_norm                   = norm(source.input_norm, 5120);
             weights.attention_convolution        = convolution(source.attention_convolution);
             weights.query_key_value              = weight(source.query_key_value, 6144, 5120);
-            weights.query                        = row_view(weights.query_key_value, 0, 4096);
-            weights.key                          = row_view(weights.query_key_value, 4096, 1024);
-            weights.value                        = row_view(weights.query_key_value, 5120, 1024);
+            weights.query                        = artifact::weight_row_view(weights.query_key_value, 0, 4096);
+            weights.key                          = artifact::weight_row_view(weights.query_key_value, 4096, 1024);
+            weights.value                        = artifact::weight_row_view(weights.query_key_value, 5120, 1024);
             weights.context_key                  = weights.key;
             weights.context_value                = weights.value;
             weights.query_norm                   = norm(source.query_norm, 128);

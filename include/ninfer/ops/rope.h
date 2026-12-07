@@ -4,6 +4,8 @@
 
 #include <cuda_runtime.h> // cudaStream_t
 
+#include <cstdint>
+
 namespace ninfer::ops {
 
 /**
@@ -34,6 +36,26 @@ namespace ninfer::ops {
  * workspace or persistent state.
  */
 void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tensor& k,
+          cudaStream_t stream);
+
+/**
+ * The FP32 Text frequency f(i) of pair i, rounded one of two ways:
+ *
+ * - NegativePower: f(i) = FP32(theta^(-2*i/rotary_dim)), the frequency of every form above.
+ * - ReciprocalPower: f(i) = FP32(1 / FP32(theta^(2*i/rotary_dim))), the pinned-torch rounding
+ *   Qwen4 is defined by. It differs from NegativePower by one ulp in 15 of the 32 R64 pairs,
+ *   which long positions turn into a visible phase difference.
+ *
+ * ReciprocalPower is registered for Text MRoPE only: positions I32 [T,3], head_dim=256,
+ * rotary_dim=64, theta=1e7, and the 16/2 Q/K head geometry (or 16 or 2 heads in the
+ * single-tensor form). The oracle evaluates the rotation in FP64 with the represented FP32
+ * frequency of the selected rounding.
+ */
+enum class RopeFrequency : std::uint8_t { NegativePower, ReciprocalPower };
+
+void rope(const Tensor& positions, int rotary_dim, float theta, RopeFrequency frequency, Tensor& q,
+          Tensor& k, cudaStream_t stream);
+void rope(const Tensor& positions, int rotary_dim, float theta, RopeFrequency frequency, Tensor& x,
           cudaStream_t stream);
 
 // Single-tensor form with the same formula and storage contract. The head count comes directly

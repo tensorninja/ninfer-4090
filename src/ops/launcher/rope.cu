@@ -19,7 +19,7 @@ constexpr int kLargeBlockWaveCapacity = 1020;
 template <RopeKernelMode Mode>
 inline constexpr bool kTextMode =
     Mode == RopeKernelMode::Text1D || Mode == RopeKernelMode::TextMrope ||
-    Mode == RopeKernelMode::DflashText1D;
+    Mode == RopeKernelMode::TextMropeReciprocal || Mode == RopeKernelMode::DflashText1D;
 
 std::int64_t token_stride(const Tensor* tensor) {
     return tensor == nullptr ? 0 : tensor->nb[2] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
@@ -193,6 +193,18 @@ void rope_single_launch(const Tensor& positions, int rotary_dim, float theta, Te
                         cudaStream_t stream) {
     if (!launch_fixed_single_dispatch(positions, rotary_dim, theta, x, stream)) {
         launch_generic(positions, rotary_dim, theta, &x, nullptr, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void rope_reciprocal_launch(const Tensor& positions, Tensor* q, Tensor* k, cudaStream_t stream) {
+    constexpr auto kMode = RopeKernelMode::TextMropeReciprocal;
+    if (q != nullptr && k != nullptr) {
+        launch_fixed<kMode, 16, 2>(positions, q, k, stream);
+    } else if (q->ne[1] == 16) {
+        launch_fixed<kMode, 16, 0>(positions, q, nullptr, stream);
+    } else {
+        launch_fixed<kMode, 2, 0>(positions, q, nullptr, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }

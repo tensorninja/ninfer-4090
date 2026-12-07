@@ -1,0 +1,237 @@
+#pragma once
+
+#include "ninfer/types.h"
+#include "runtime/cache/continuation_cache.h"
+#include "runtime/contract/transient_region.h"
+#include "runtime/contract/types.h"
+#include "runtime/lora/slot_residency.h"
+#include <ninfer/targets/qwen4/frontend.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer {
+struct DeviceContext;
+}
+
+namespace ninfer::targets::qwen4 {
+
+// The phase a Text span runs in. A8 activation catalogs may be admitted only from Prefill;
+// Verify (decode and speculative verify) stays A16.
+enum class TextPhase : std::uint8_t { Prefill, Verify };
+
+// Owned host payload of a decoded continuation image; opaque outside the family runtime.
+struct DecodedContinuation;
+
+// One prompt boundary with its content-addressed continuation alias.
+struct PromptBoundaryAlias {
+    std::uint32_t depth   = 0;
+    bool publish          = false;
+    bool rewrite_frontier = false;
+    std::string alias;
+};
+
+// A complete continuation image captured at one prompt boundary during prefill.
+struct CapturedContinuation {
+    std::uint32_t depth = 0;
+    cache::ContinuationImage image;
+};
+
+// No decision types: the executor substitutes std::monostate for a package without decisions.
+struct FamilyTypes {
+    using PreparedPrompt      = qwen4::PreparedPrompt;
+    using OutputSession       = qwen4::GenerationOutput;
+    using PublishedOutput     = qwen4::PublishedOutput;
+    using DecodedContinuation = qwen4::DecodedContinuation;
+};
+
+namespace detail {
+template <class Variant>
+struct SequencePlanImpl;
+template <class Variant>
+struct SequencePlannerImpl;
+template <class Variant>
+struct RequestPlanImpl;
+template <class Variant>
+struct RequestBasePlanImpl;
+template <class Variant>
+class ProgramImpl;
+} // namespace detail
+
+template <class Variant>
+class SequencePlan {
+public:
+    explicit SequencePlan(std::unique_ptr<detail::SequencePlanImpl<Variant>> impl) noexcept;
+    SequencePlan(SequencePlan&&) noexcept;
+    SequencePlan& operator=(SequencePlan&&) noexcept;
+    ~SequencePlan();
+
+    [[nodiscard]] std::uint32_t capacity() const noexcept;
+    [[nodiscard]] std::uint32_t kv_capacity() const noexcept;
+    [[nodiscard]] std::uint32_t max_concurrency() const noexcept;
+    [[nodiscard]] std::size_t device_reservation_bytes() const noexcept;
+    [[nodiscard]] std::size_t request_transient_capacity_bytes() const noexcept;
+
+    std::unique_ptr<detail::SequencePlanImpl<Variant>> impl_;
+};
+
+template <class Variant>
+class SequencePlanner {
+public:
+    explicit SequencePlanner(std::unique_ptr<detail::SequencePlannerImpl<Variant>> impl) noexcept;
+    SequencePlanner(SequencePlanner&&) noexcept;
+    SequencePlanner& operator=(SequencePlanner&&) noexcept;
+    ~SequencePlanner();
+
+    [[nodiscard]] const runtime::SequenceCapacityCurve& capacity_curve() const noexcept;
+    [[nodiscard]] bool dynamic_vision_fits(std::uint32_t main_page_groups,
+                                           std::size_t pinned_vision_bytes) const;
+    [[nodiscard]] SequencePlan<Variant> finalize(std::uint32_t main_page_groups) &&;
+
+    std::unique_ptr<detail::SequencePlannerImpl<Variant>> impl_;
+};
+
+template <class Variant>
+class RequestBasePlan {
+public:
+    explicit RequestBasePlan(std::unique_ptr<detail::RequestBasePlanImpl<Variant>> impl) noexcept;
+    RequestBasePlan(RequestBasePlan&&) noexcept;
+    RequestBasePlan& operator=(RequestBasePlan&&) noexcept;
+    ~RequestBasePlan();
+
+    [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
+
+    std::unique_ptr<detail::RequestBasePlanImpl<Variant>> impl_;
+};
+
+template <class Variant>
+class RequestPlan {
+public:
+    explicit RequestPlan(std::unique_ptr<detail::RequestPlanImpl<Variant>> impl) noexcept;
+    RequestPlan(RequestPlan&&) noexcept;
+    RequestPlan& operator=(RequestPlan&&) noexcept;
+    ~RequestPlan();
+
+    [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
+
+    std::unique_ptr<detail::RequestPlanImpl<Variant>> impl_;
+};
+
+// The engine-internal fixed-lane execution surface of the Qwen4 family, with the call contract of
+// the Qwen3.8 family Program minus decisions and LoRA (the package declares neither). Lanes run
+// eagerly, one lane per span; no state is retained across requests and the continuation tiers
+// hold nothing for this family yet.
+template <class Variant>
+class Program {
+public:
+    explicit Program(std::unique_ptr<detail::ProgramImpl<Variant>> impl) noexcept;
+    ~Program() noexcept;
+
+    Program(const Program&)            = delete;
+    Program& operator=(const Program&) = delete;
+    Program(Program&&)                 = delete;
+    Program& operator=(Program&&)      = delete;
+
+    [[nodiscard]] RequestBasePlan<Variant>
+    plan_request_base(const PreparedPrompt& prompt,
+                      const runtime::ResolvedExecutionOptions& options);
+    [[nodiscard]] RequestPlan<Variant>
+    plan_request_for_lane(std::uint32_t lane, const PreparedPrompt& prompt,
+                          const RequestBasePlan<Variant>& base,
+                          std::span<const std::uint32_t> capture_depths);
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const RequestPlan<Variant>& plan,
+                                      bool include_encoder = true) const noexcept;
+    [[nodiscard]] bool
+    can_admit_lane_after_retained_eviction(std::uint32_t lane, const RequestPlan<Variant>& plan,
+                                           bool include_encoder = true) const noexcept;
+    [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
+    [[nodiscard]] runtime::PrefillStepResult start_prefill_lane(std::uint32_t lane,
+                                                                PreparedPrompt&& prompt,
+                                                                RequestPlan<Variant>&& plan,
+                                                                runtime::TransientRegion transient);
+    [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane);
+    [[nodiscard]] runtime::BatchedGeneratedRound
+    decode_batch(std::span<const std::uint32_t> lanes,
+                 std::span<const runtime::RoundBudget> budgets);
+    void resolve_prefill_lane(std::uint32_t lane, bool terminal);
+    void retire_lane(std::uint32_t lane);
+    void resolve_pending_batch(std::span<const std::uint32_t> lanes,
+                               std::span<const std::uint32_t> accepted_tokens,
+                               std::span<const std::uint8_t> terminal,
+                               std::span<const std::uint8_t> cancelled);
+    void abort_lane(std::uint32_t lane) noexcept;
+    [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::size_t retained_lane_resident_bytes(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::size_t
+    retained_lane_reused_bytes(std::uint32_t lane, const RequestPlan<Variant>& plan) const noexcept;
+    void evict_retained_lane(std::uint32_t lane) noexcept;
+    [[nodiscard]] cache::ContinuationImage export_continuation_lane(std::uint32_t lane) const;
+    void fence_lane_for_export(std::uint32_t lane);
+    [[nodiscard]] cache::ContinuationImage
+    export_continuation_lane_background(std::uint32_t lane) const;
+    [[nodiscard]] std::vector<PromptBoundaryAlias>
+    boundary_aliases(const PreparedPrompt& prompt) const;
+    [[nodiscard]] std::vector<CapturedContinuation>
+    take_captured_continuations_lane(std::uint32_t lane);
+    [[nodiscard]] std::uint32_t
+    preflight_continuation_metadata(const cache::SessionCandidateDescriptor& candidate,
+                                    const PreparedPrompt& prompt) const noexcept;
+    [[nodiscard]] std::uint32_t
+    preflight_continuation(const cache::ContinuationImage& image, const PreparedPrompt& prompt,
+                           std::uint32_t* divergence_tokens = nullptr) const noexcept;
+    [[nodiscard]] std::shared_ptr<DecodedContinuation>
+    decode_continuation(const cache::ContinuationImage& image) const;
+    [[nodiscard]] ContinuationRestoreFailure
+    import_continuation_lane(std::uint32_t lane, const cache::ContinuationImage& image,
+                             const DecodedContinuation& decoded, const PreparedPrompt& prompt,
+                             std::int32_t adapter, runtime::KvPageFootprint entitlement) noexcept;
+    [[nodiscard]] bool kv_reservation_fits(std::uint32_t text_pages,
+                                           std::uint32_t backend_pages) const noexcept;
+    [[nodiscard]] bool try_grow_decode_headroom(std::uint32_t lane);
+    [[nodiscard]] runtime::KvPageFootprint lane_kv_footprint(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::uint32_t retained_lane_depth(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::uint32_t retained_lane_boundary_tokens(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::string retained_lane_digest(std::uint32_t lane) const;
+    [[nodiscard]] std::vector<SlotCheckpoint> retained_lane_checkpoints(std::uint32_t lane) const;
+    [[nodiscard]] runtime::RetainedSessionSnapshot save_retained_lane(std::uint32_t lane,
+                                                                      std::string_view binding);
+    [[nodiscard]] std::uint32_t
+    restore_retained_lane(std::uint32_t lane, std::span<const std::uint8_t> snapshot,
+                          std::string_view binding,
+                          const std::function<void(std::uint32_t)>& release_retained);
+    [[nodiscard]] GenerationTimings generation_timings_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] MemorySummary memory_summary() const noexcept;
+    void reset_memory_peaks() noexcept;
+    // Expert routing: one row per Text layer, then a stream-ordered host read of the device
+    // counters, [phase][layer][expert] with prefill first, valid once the read is ready.
+    [[nodiscard]] static ExpertRouting expert_routing_layout();
+    void begin_expert_routing_read();
+    [[nodiscard]] bool expert_routing_read_ready() const;
+    void wait_expert_routing_read() const;
+    [[nodiscard]] std::span<const std::uint32_t> expert_routing_counts() const noexcept;
+
+    // The family implementation (tests attach a readout observer through it).
+    [[nodiscard]] detail::ProgramImpl<Variant>& impl() noexcept { return *impl_; }
+
+private:
+    std::unique_ptr<detail::ProgramImpl<Variant>> impl_;
+};
+
+template <class Variant>
+[[nodiscard]] SequencePlanner<Variant> make_sequence_planner(DeviceContext& device,
+                                                             const EngineOptions& options);
+
+template <class Variant>
+[[nodiscard]] std::unique_ptr<Program<Variant>>
+create_program(const typename Variant::ModelView& model, SequencePlan<Variant>&& plan,
+               DeviceContext& device, std::string_view model_id, std::string_view weights_id,
+               std::span<const std::uint8_t> artifact_fingerprint);
+
+} // namespace ninfer::targets::qwen4

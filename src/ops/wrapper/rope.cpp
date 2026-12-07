@@ -96,7 +96,82 @@ void require_model_mode(int axes, int rotary_dim, std::int32_t head_dim) {
     }
 }
 
+void require_reciprocal_domain(const Tensor& positions, int rotary_dim, float theta) {
+    if (rotary_dim != 64 || theta != 1.0e7F || positions.ne[1] != 3) {
+        throw std::invalid_argument(
+            "rope: reciprocal-power frequencies are registered for Text MRoPE R64 theta=1e7 only");
+    }
+}
+
+void require_bf16x2_aligned(const Tensor& tensor, const char* label) {
+    if ((reinterpret_cast<std::uintptr_t>(tensor.data) & 3U) != 0 || tensor.nb[2] % 4 != 0) {
+        throw std::invalid_argument(std::string("rope: reciprocal-power ") + label +
+                                    " must be 4-byte aligned per token");
+    }
+}
+
 } // namespace
+
+void rope(const Tensor& positions, int rotary_dim, float theta, RopeFrequency frequency, Tensor& q,
+          Tensor& k, cudaStream_t stream) {
+    if (frequency == RopeFrequency::NegativePower) {
+        rope(positions, rotary_dim, theta, q, k, stream);
+        return;
+    }
+    if (frequency != RopeFrequency::ReciprocalPower) {
+        throw std::invalid_argument("rope: unknown frequency rounding");
+    }
+    require_common(positions, rotary_dim, theta);
+    if (q.dtype != DType::BF16 || k.dtype != DType::BF16) {
+        throw std::invalid_argument("rope: q/k must be BF16");
+    }
+    (void)numel_allow_zero(positions, "positions");
+    const std::int64_t q_numel = numel_allow_zero(q, "q");
+    (void)numel_allow_zero(k, "k");
+    const std::int32_t tokens = q.ne[2];
+    (void)position_axes(positions, tokens);
+    require_reciprocal_domain(positions, rotary_dim, theta);
+    if (q.ne[1] != 16 || k.ne[1] != 2) {
+        throw std::invalid_argument("rope: reciprocal-power pair form requires 16/2 heads");
+    }
+    require_tensor_layout(q, "q", kTextHeadDim, 16, tokens);
+    require_tensor_layout(k, "k", kTextHeadDim, 2, tokens);
+    if (q_numel == 0) { return; }
+    require_positions_storage(positions);
+    if (q.data == nullptr || k.data == nullptr) {
+        throw std::invalid_argument("rope: q/k data must be non-null");
+    }
+    require_bf16x2_aligned(q, "q");
+    require_bf16x2_aligned(k, "k");
+    detail::rope_reciprocal_launch(positions, &q, &k, stream);
+}
+
+void rope(const Tensor& positions, int rotary_dim, float theta, RopeFrequency frequency, Tensor& x,
+          cudaStream_t stream) {
+    if (frequency == RopeFrequency::NegativePower) {
+        rope(positions, rotary_dim, theta, x, stream);
+        return;
+    }
+    if (frequency != RopeFrequency::ReciprocalPower) {
+        throw std::invalid_argument("rope: unknown frequency rounding");
+    }
+    require_common(positions, rotary_dim, theta);
+    if (x.dtype != DType::BF16) { throw std::invalid_argument("rope: tensor must be BF16"); }
+    (void)numel_allow_zero(positions, "positions");
+    const std::int64_t x_numel = numel_allow_zero(x, "tensor");
+    const std::int32_t tokens  = x.ne[2];
+    (void)position_axes(positions, tokens);
+    require_reciprocal_domain(positions, rotary_dim, theta);
+    if (x.ne[1] != 16 && x.ne[1] != 2) {
+        throw std::invalid_argument("rope: reciprocal-power single form requires 16 or 2 heads");
+    }
+    require_tensor_layout(x, "tensor", kTextHeadDim, x.ne[1], tokens);
+    if (x_numel == 0) { return; }
+    require_positions_storage(positions);
+    if (x.data == nullptr) { throw std::invalid_argument("rope: tensor data must be non-null"); }
+    require_bf16x2_aligned(x, "tensor");
+    detail::rope_reciprocal_launch(positions, &x, nullptr, stream);
+}
 
 void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tensor& k,
           cudaStream_t stream) {

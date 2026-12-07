@@ -12,6 +12,9 @@
 #if NINFER_BUILD_INKLING2_MINI
 #    include <ninfer/targets/inkling2_mini/package.h>
 #endif
+#if NINFER_BUILD_QWEN4_35B_A3B
+#    include <ninfer/targets/qwen4_35b_a3b/package.h>
+#endif
 
 #include <memory>
 #include <span>
@@ -133,6 +136,42 @@ struct Inkling2MiniInstance {
 };
 #endif
 
+#if NINFER_BUILD_QWEN4_35B_A3B
+using Qwen4_35BA3B = qwen4_35b_a3b::Package;
+
+struct LoadedQwen4_35BA3B {
+    std::unique_ptr<Qwen4_35BA3B::LoadedModel> model;
+    Qwen4_35BA3B::Frontend frontend;
+
+    LoadedQwen4_35BA3B(std::unique_ptr<Qwen4_35BA3B::LoadedModel> stable_model,
+                       PrefixCheckpointPolicy prefix_checkpoint_policy);
+    ~LoadedQwen4_35BA3B();
+
+    LoadedQwen4_35BA3B(const LoadedQwen4_35BA3B&)            = delete;
+    LoadedQwen4_35BA3B& operator=(const LoadedQwen4_35BA3B&) = delete;
+};
+
+struct Qwen4_35BA3BInstance {
+    using Package = Qwen4_35BA3B;
+
+    std::unique_ptr<LoadedQwen4_35BA3B> loaded;
+    runtime::KvCapacityResolution kv_capacity_resolution;
+    runtime::RequestMemory request_memory;
+    const std::uint32_t capacity;
+    std::unique_ptr<Qwen4_35BA3B::Program> program;
+
+    Qwen4_35BA3BInstance(std::unique_ptr<LoadedQwen4_35BA3B> stable_loaded,
+                         runtime::KvCapacityResolution resolution,
+                         Qwen4_35BA3B::SequencePlan sequence_plan, DeviceContext& device,
+                         std::string_view model_id, std::string_view weights_id,
+                         std::span<const std::uint8_t> artifact_fingerprint);
+    ~Qwen4_35BA3BInstance();
+
+    Qwen4_35BA3BInstance(const Qwen4_35BA3BInstance&)            = delete;
+    Qwen4_35BA3BInstance& operator=(const Qwen4_35BA3BInstance&) = delete;
+};
+#endif
+
 // The closed registry as a compile-time list of instance types.
 template <class... Instances>
 struct InstanceList {};
@@ -224,6 +263,9 @@ using RegisteredInstances = typename registry_detail::Concat<
 #endif
 #if NINFER_BUILD_INKLING2_MINI
     InstanceList<Inkling2MiniInstance>,
+#endif
+#if NINFER_BUILD_QWEN4_35B_A3B
+    InstanceList<Qwen4_35BA3BInstance>,
 #endif
     InstanceList<>>::type;
 

@@ -192,9 +192,10 @@ std::size_t sparse_moe_workspace_capacity_bytes(QType routed_gate_up, QType rout
 void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilogue epilogue,
                 Tensor& destination, WorkspaceArena& workspace, cudaStream_t stream,
                 std::uint32_t* route_counts) {
-    if (epilogue != SparseMoeEpilogue::AddResidual) {
+    if (epilogue != SparseMoeEpilogue::AddResidual && epilogue != SparseMoeEpilogue::Write) {
         throw std::invalid_argument("sparse_moe: unsupported epilogue");
     }
+    const bool accumulate = epilogue == SparseMoeEpilogue::AddResidual;
     const std::int32_t tokens = require_tensor(x, "x");
     if (require_tensor(destination, "destination") != tokens) {
         throw std::invalid_argument("sparse_moe: x and destination token counts must match");
@@ -241,7 +242,7 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
         const detail::SparseMoePrefillWorkspace views =
             detail::allocate_sparse_moe_prefill_workspace(workspace, plan.slice_tokens);
         detail::sparse_moe_prefill_launch(x, weights, destination, plan, views, route_counts,
-                                          stream);
+                                          accumulate, stream);
         return;
     }
     if (use_small_t) {
@@ -250,7 +251,7 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
         const detail::SparseMoeSmallTWorkspace views =
             detail::allocate_sparse_moe_small_t_workspace(workspace, tokens);
         detail::sparse_moe_small_t_launch(x, weights, destination, plan, views, route_counts,
-                                          stream);
+                                          accumulate, stream);
         return;
     }
 
@@ -262,7 +263,7 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
         const Tensor x_column     = x.slice(1, token, 1);
         Tensor destination_column = destination.slice(1, token, 1);
         detail::sparse_moe_decode_launch(x_column, weights, destination_column, views,
-                                         route_counts, stream);
+                                         route_counts, accumulate, stream);
     }
 }
 

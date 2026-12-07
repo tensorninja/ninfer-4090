@@ -166,4 +166,31 @@ Weight materialized_weight(const MaterializedArtifact& materialized, ObjectHandl
     return row_split_weight(materialized, handle, format, rows, columns);
 }
 
+Weight weight_row_view(const Weight& parent, std::int32_t row_begin, std::int32_t row_count) {
+    if (row_begin < 0 || row_count <= 0 || row_begin + row_count > parent.n ||
+        parent.layout != QuantLayout::RowSplit || parent.group <= 0) {
+        throw std::logic_error("invalid row-split weight row view");
+    }
+    const auto groups = static_cast<std::uint64_t>(parent.padded_shape[1] / parent.group);
+    std::uint64_t high_group = 0;
+    switch (parent.qtype) {
+    case QType::Q4G64_F16S:
+    case QType::W8G32_F16S: break;
+    case QType::Q5G64_F16S: high_group = 8; break;
+    case QType::Q6G64_F16S: high_group = 16; break;
+    default: throw std::logic_error("row view requires a row-split-k128-v1 format");
+    }
+    const auto begin = static_cast<std::uint64_t>(row_begin);
+    Weight out       = parent;
+    out.qdata        = static_cast<const std::byte*>(parent.qdata) + begin * groups * 32U;
+    out.qhigh        = high_group == 0 ? nullptr
+                                       : static_cast<const std::byte*>(parent.qhigh) +
+                                      begin * groups * high_group;
+    out.scales = static_cast<const std::byte*>(parent.scales) + begin * groups * 2U;
+    out.n               = row_count;
+    out.shape[0]        = row_count;
+    out.padded_shape[0] = row_count;
+    return out;
+}
+
 } // namespace ninfer::artifact

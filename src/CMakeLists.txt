@@ -388,7 +388,7 @@ add_library(ninfer_media_decode STATIC
 ninfer_internal_includes(ninfer_media_decode)
 target_link_libraries(ninfer_media_decode PRIVATE ${NINFER_FFMPEG_TARGET})
 
-if(NINFER_BUILD_QWEN3_8_FAMILY)
+if(NINFER_BUILD_QWEN3_8_FAMILY OR NINFER_BUILD_QWEN4_FAMILY)
   # Qwen-VL Vision input preprocessing, shared by the Qwen families.
   add_library(ninfer_media_qwen_vl STATIC
     media/qwen_vl/preprocess.cpp)
@@ -481,8 +481,10 @@ add_library(ninfer_engine STATIC
 ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
-if(NINFER_BUILD_QWEN3_8_FAMILY)
+if(NINFER_BUILD_QWEN3_8_FAMILY OR NINFER_BUILD_QWEN4_FAMILY)
   add_subdirectory(targets/qwen_vl)
+endif()
+if(NINFER_BUILD_QWEN3_8_FAMILY)
   add_subdirectory(targets/qwen3_8)
 endif()
 if(NINFER_BUILD_QWEN3_8_27B)
@@ -495,13 +497,11 @@ if(NINFER_BUILD_INKLING2_MINI)
   add_subdirectory(targets/inkling2)
   add_subdirectory(targets/inkling2_mini)
 endif()
-
-# Standalone Qwen4 frontend until the family adds this directory itself.
-if(NOT TARGET ninfer_qwen4_frontend)
-  if(BUILD_TESTING)
-    enable_testing()
-  endif()
-  add_subdirectory(targets/qwen4/impl/frontend)
+if(NINFER_BUILD_QWEN4_FAMILY)
+  add_subdirectory(targets/qwen4)
+endif()
+if(NINFER_BUILD_QWEN4_35B_A3B)
+  add_subdirectory(targets/qwen4_35b_a3b)
 endif()
 
 if(NINFER_BUILD_SERVE OR NINFER_BUILD_INKLING2_MINI)

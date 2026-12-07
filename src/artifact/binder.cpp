@@ -30,6 +30,15 @@ bool Binder::has_object(std::string_view name) const noexcept {
     return reader_.find(name) != nullptr;
 }
 
+NumericFormat Binder::tensor_format(std::string_view name) const {
+    const ObjectDescriptor* object = reader_.find(name);
+    const auto* tensor = object != nullptr ? std::get_if<TensorDescriptor>(object) : nullptr;
+    if (tensor == nullptr) {
+        throw ArtifactError("required artifact tensor is missing: " + std::string(name));
+    }
+    return tensor->format;
+}
+
 ObjectHandle Binder::find_unconsumed(std::string_view name) {
     const auto& objects            = reader_.objects();
     const ObjectDescriptor* object = reader_.find(name);
