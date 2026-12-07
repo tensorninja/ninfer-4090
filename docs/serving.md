@@ -84,9 +84,10 @@ and has no optimized proposal head. A later request cannot enable a capability o
 | `GET /metrics` | Prometheus text exposition; see [Metrics](#metrics) |
 | `GET /telemetry` | one live JSON snapshot: board sensors, scheduler occupancy, lane work, VRAM, cache fill, adapter pool and bank residency, System One surface, decision and embedding totals |
 | `GET /events` | SSE stream of the schema-28 records `--request-log-jsonl` writes |
+| `GET /experts` | tokens routed to each expert of each MoE layer since startup, split into prefill and decode; see [Expert routing](#expert-routing) |
 
-`/metrics`, `/telemetry`, and `/events` are always registered and cannot be disabled. Like every
-path except `/health`, they require the API key when `--api-key` is set.
+`/metrics`, `/telemetry`, `/events`, and `/experts` are always registered and cannot be
+disabled. Like every path except `/health`, they require the API key when `--api-key` is set.
 
 ### Telemetry and events
 
@@ -163,6 +164,37 @@ A connecting reader is replayed the retained `server_start` record followed by a
 recent records, then receives live ones. Subscribers are bounded and lossy by construction: a
 reader that stops consuming has its oldest records dropped rather than applying backpressure to
 the execution thread. `--request-log-jsonl` is not required for `/events`.
+
+### Expert routing
+
+`GET /experts` reports how many tokens the router sent to each routed expert since the server
+started, summed over all lanes. `/telemetry` does not carry these counts because the matrix is
+large, two phases of 48 × 128 counts on Inkling 2 Mini.
+
+| Field | Meaning |
+|---|---|
+| `attached` | `false` while the model is still loading; no other field is meaningful then |
+| `available` | `false` for a dense target (Qwen3.8-27B), which reports no other fields |
+| `model_id`, `timestamp_unix_ms` | the served model and when the snapshot was taken |
+| `experts`, `top_k` | routed experts per layer and experts each token selects |
+| `rows[]` | `label`, `layer` and `pass` of each row, in execution order |
+| `prefill`, `decode` | cumulative token counts, row-major `[rows][experts]` |
+
+Inkling 2 Mini has 48 rows, one per layer visit: layers 0 to 5, layers 6 to 17 three times
+(labelled `L6·1` to `L17·3`, `pass` 1 to 3), then layers 18 to 23. Qwen3.6-35B-A3B has 41
+rows: `L0` to `L39`, then `MTP`.
+
+`prefill` counts every prompt token the Engine computes, including decision and embedding states
+and branches. Tokens restored from prefix reuse or the continuation cache are not computed again
+and are not counted. `decode` counts every decode column and every speculative verify column,
+whether or not the drafts were accepted. The Qwen `MTP` row counts draft proposals, which are
+reported under `decode`. Both phases include the server's startup warm-up request. Each token
+adds `top_k` to its row, so a row's sum divided by `top_k` is the number of tokens that row
+processed.
+
+The device keeps 32-bit counters, which the execution thread copies to the host between execution
+units, at most every 250 ms while work runs and once more before it goes idle. A snapshot can lag
+the GPU by that interval plus the unit in flight. Totals are 64-bit and do not wrap.
 
 ### Session persistence
 

@@ -45,11 +45,12 @@ struct Variant : LeafTypes {
                       cudaStream_t stream);
 
     // Router plus block-scaled experts: BF16 [hidden,T] to BF16 [hidden,T], with the routed expert
-    // LoRA of `lora` when present. `lora_rank` zero sizes the call without LoRA.
+    // LoRA of `lora` when present. `lora_rank` zero sizes the call without LoRA. A non-null
+    // `route_counts` (device U32 [experts]) counts every token's selected experts.
     [[nodiscard]] static std::size_t post_mixer_workspace_bytes(int max_tokens, int lora_rank);
     static void post_mixer(const PostMixerPayload& weights, const Tensor& x, Tensor& out,
-                           const inkling2::ExpertLoraCall* lora, WorkspaceArena& workspace,
-                           cudaStream_t stream);
+                           const inkling2::ExpertLoraCall* lora, std::uint32_t* route_counts,
+                           WorkspaceArena& workspace, cudaStream_t stream);
 };
 
 } // namespace ninfer::targets::inkling2_mini::detail

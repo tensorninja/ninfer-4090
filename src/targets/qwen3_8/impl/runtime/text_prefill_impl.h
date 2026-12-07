@@ -40,6 +40,7 @@ void configure_text_card(TextContext& card, const ExecutionCore& execution,
                          std::int32_t turn_checkpoint_state_slot, std::uint32_t mtp_proposal_extent,
                          AdapterSelection adapter) {
     card.set_sampling(sampling);
+    card.set_route_counts(execution.route_counts);
     card.set_linear_state_slots(current_state_slot, turn_checkpoint_state_slot);
     card.set_gdn_state_action(GdnStateAction::UpdateInPlace, nullptr);
     card.set_mtp_proposal_extent(mtp_proposal_extent);

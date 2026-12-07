@@ -39,6 +39,8 @@ struct ExecutionCore {
     Tensor& prefill_hidden;
     std::uint32_t prefill_chunk;
     ProposalHead proposal_head;
+    // Routed-expert counters, or null for a dense post-mixer.
+    std::uint32_t* route_counts;
 };
 
 struct PrefillContext {

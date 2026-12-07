@@ -518,6 +518,12 @@ public:
 
     void reset_memory_peaks() noexcept;
 
+    [[nodiscard]] static ExpertRouting expert_routing_layout();
+    void begin_expert_routing_read();
+    [[nodiscard]] bool expert_routing_read_ready() const;
+    void wait_expert_routing_read() const;
+    [[nodiscard]] std::span<const std::uint32_t> expert_routing_counts() const noexcept;
+
     const LoadedModelData& model;
     DeviceContext& device;
     const std::uint32_t capacity;
@@ -573,6 +579,11 @@ public:
     // Pinned landing buffer of one embedding pass's vectors; empty unless the pool holds an
     // embedding adapter.
     std::optional<PinnedHostBuffer> embedding_host;
+    // Routed-expert counters, their pinned host copy and the event that completes a copy; empty
+    // for a dense post-mixer.
+    std::uint32_t* route_counts = nullptr;
+    std::optional<PinnedHostBuffer> route_host;
+    cudaEvent_t route_read = nullptr;
 
     std::array<SequenceState, kMaximumConcurrency> sequences;
     std::array<RequestControl, kMaximumConcurrency> requests;

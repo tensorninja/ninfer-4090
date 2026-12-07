@@ -395,6 +395,31 @@ void Program<Variant>::abort_lane(std::uint32_t lane) noexcept {
 }
 
 template <class Variant>
+ExpertRouting Program<Variant>::expert_routing_layout() {
+    return detail::ProgramImpl<Variant>::expert_routing_layout();
+}
+
+template <class Variant>
+void Program<Variant>::begin_expert_routing_read() {
+    impl_->begin_expert_routing_read();
+}
+
+template <class Variant>
+bool Program<Variant>::expert_routing_read_ready() const {
+    return impl_->expert_routing_read_ready();
+}
+
+template <class Variant>
+void Program<Variant>::wait_expert_routing_read() const {
+    impl_->wait_expert_routing_read();
+}
+
+template <class Variant>
+std::span<const std::uint32_t> Program<Variant>::expert_routing_counts() const noexcept {
+    return impl_->expert_routing_counts();
+}
+
+template <class Variant>
 bool Program<Variant>::has_retained_lane(std::uint32_t lane) const noexcept {
     return impl_->has_retained_lane(lane);
 }

@@ -485,6 +485,31 @@ void Program<Variant>::reset_memory_peaks() noexcept {
 }
 
 template <>
+ExpertRouting Program<Variant>::expert_routing_layout() {
+    return detail::ProgramImpl<Variant>::expert_routing_layout();
+}
+
+template <>
+void Program<Variant>::begin_expert_routing_read() {
+    impl_->begin_expert_routing_read();
+}
+
+template <>
+bool Program<Variant>::expert_routing_read_ready() const {
+    return impl_->expert_routing_read_ready();
+}
+
+template <>
+void Program<Variant>::wait_expert_routing_read() const {
+    impl_->wait_expert_routing_read();
+}
+
+template <>
+std::span<const std::uint32_t> Program<Variant>::expert_routing_counts() const noexcept {
+    return impl_->expert_routing_counts();
+}
+
+template <>
 SequencePlanner<Variant> make_sequence_planner<Variant>(DeviceContext& device,
                                                         const EngineOptions& options,
                                                         Variant::WeightsProfile weights_profile,

@@ -9,6 +9,10 @@
 // first run's and whose lane state, draft context included, must survive the same transactions.
 // A sampled DSpark request then checks that the rejection rule accepts a sane share of drafts.
 //
+// On each fresh Engine the first request also checks the expert route counters: every visit row
+// counts top_k experts for each prefill token and for each decode or verify column, which the
+// captured decode graphs must reach too.
+//
 // Needs NINFER_INKLING2_MINI_WEIGHTS and about 20 GB of free device memory; skips otherwise.
 
 #include "ninfer/engine.h"
@@ -57,6 +61,64 @@ struct GreedyTokens {
     std::vector<ninfer::TokenId> chat;
     std::vector<ninfer::TokenId> solo;
 };
+
+std::uint64_t row_sum(const std::vector<std::uint64_t>& counts, std::size_t row,
+                      std::size_t experts) {
+    std::uint64_t sum = 0;
+    for (std::size_t expert = 0; expert < experts; ++expert) {
+        sum += counts[row * experts + expert];
+    }
+    return sum;
+}
+
+// Runs first on a fresh Engine, so the counters hold this request alone.
+void expert_routing(ninfer::Engine& engine, std::uint32_t verify_width) {
+    const ninfer::GenerationResult result =
+        engine.generate(engine.prepare_tokens(kPrompt, false), greedy(16, false));
+    expect(result.generated_token_ids.size() == 16, "routing request is short");
+
+    // The worker publishes its stats and folds the counters when it goes idle, just after the
+    // result is published.
+    std::uint64_t prefill_tokens = 0;
+    std::uint64_t decode_columns = 0;
+    ninfer::ExpertRouting routing;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        const ninfer::RuntimeStats stats = engine.runtime_stats();
+        prefill_tokens                   = stats.computed_prefill_tokens;
+        decode_columns                   = stats.decode_row_rounds * verify_width;
+        routing                          = engine.expert_routing();
+        if (!routing.rows.empty() &&
+            row_sum(routing.prefill, 0, routing.experts) == routing.top_k * prefill_tokens &&
+            row_sum(routing.decode, 0, routing.experts) == routing.top_k * decode_columns) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now() < deadline);
+
+    expect(routing.available && routing.experts == 128 && routing.top_k == 8 &&
+               routing.rows.size() == 48,
+           "expert routing has the wrong shape");
+    if (routing.rows.size() != 48) { return; }
+    expect(routing.rows[6].label == "L6\u00b71" && routing.rows[18].label == "L6\u00b72" &&
+               routing.rows[18].layer == 6 && routing.rows[18].pass == 2 &&
+               routing.rows[47].label == "L23",
+           "expert routing rows are mislabelled");
+    expect(prefill_tokens == kPrompt.size(), "routing request prefilled an unexpected count");
+    expect(decode_columns > 0, "routing request ran no decode round");
+    for (std::size_t row = 0; row < routing.rows.size(); ++row) {
+        const std::uint64_t prefill = row_sum(routing.prefill, row, routing.experts);
+        const std::uint64_t decode  = row_sum(routing.decode, row, routing.experts);
+        expect(prefill == routing.top_k * prefill_tokens,
+               "visit " + std::to_string(row) + " counted " + std::to_string(prefill) +
+                   " prefill routes, expected " + std::to_string(routing.top_k * prefill_tokens));
+        expect(decode == routing.top_k * decode_columns,
+               "visit " + std::to_string(row) + " counted " + std::to_string(decode) +
+                   " decode routes, expected " + std::to_string(routing.top_k * decode_columns));
+    }
+    std::cout << "expert routing: " << prefill_tokens << " prefill tokens, " << decode_columns
+              << " decode columns on every visit\n";
+}
 
 std::vector<ninfer::TokenId> chat_answers_and_stops(ninfer::Engine& engine) {
     ninfer::PromptInput input;
@@ -275,6 +337,7 @@ int main() {
             }
             ninfer::Engine engine(options);
             expect(engine.load_summary().target == "inkling2_mini", "wrong target");
+            expert_routing(engine, dspark ? kDSparkDrafts + 1 : 1);
 
             GreedyTokens tokens{.chat = chat_answers_and_stops(engine),
                                 .solo = batch_invariant(engine)};

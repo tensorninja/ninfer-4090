@@ -224,6 +224,9 @@ public:
     [[nodiscard]] LoadSummary load_summary() const;
     [[nodiscard]] MemorySummary memory_summary() const;
     [[nodiscard]] RuntimeStats runtime_stats() const;
+    // Cumulative routed-expert counts, refreshed by the execution thread a few times a second
+    // while it works and once when it goes idle.
+    [[nodiscard]] ExpertRouting expert_routing() const;
     void reset_memory_peaks() noexcept;
 
     // Session persistence for one Engine lane ("slot"). save_slot writes the lane's retained

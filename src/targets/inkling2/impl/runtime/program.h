@@ -343,6 +343,10 @@ struct LaneEvents {
     CudaEvent export_fence;
 };
 
+// Which half of the expert route counters a span's visits add to: prompt reads of every kind, or
+// decode and speculative-verify columns.
+enum class RoutePhase : std::uint8_t { Prefill = 0, Decode = 1 };
+
 // The rows and addressing of one forward span: W columns for each of B lanes.
 struct SpanControl {
     Tensor image_rows; // one lane, [hidden, cell capacity]
@@ -378,6 +382,7 @@ struct SpanControl {
     // the attention and conv Ops). Empty for every other span.
     Tensor segments;
     std::int32_t segment_frontier = 0;
+    RoutePhase route_phase        = RoutePhase::Prefill;
 };
 
 // Qualification hook (tests and parity tools): receives every visit's output partial (BF16
@@ -442,6 +447,7 @@ public:
         }
         token_counts   = layout.token_counts.bind(backing);
         blend_sync     = layout.blend_sync.bind(backing);
+        route_counts   = layout.route_counts.bind(backing);
         prefill_io     = layout.prefill_io.bind(backing);
         if (model.pinned_vision) {
             pool->configure_tail(tail.tail_pages());
@@ -1410,6 +1416,46 @@ public:
         workspace.reset_peak();
     }
 
+    // ------------------------------------------------------------------ expert routing
+
+    // One row per visit in schedule order; looped layers carry their pass (1-based).
+    [[nodiscard]] static ExpertRouting expert_routing_layout() {
+        ExpertRouting layout;
+        layout.available = true;
+        layout.experts   = static_cast<std::uint32_t>(Text::experts);
+        layout.top_k     = static_cast<std::uint32_t>(Text::experts_per_token);
+        for (const Visit& visit : kSchedule<Text>) {
+            const bool looped = visit.layer >= Text::core_begin && visit.layer < Text::core_end;
+            std::string label = "L" + std::to_string(visit.layer);
+            if (looped) { label += "\u00b7" + std::to_string(visit.pass + 1); }
+            layout.rows.push_back(ExpertRoutingRow{.label = std::move(label),
+                                                   .layer = visit.layer,
+                                                   .pass  = visit.pass + 1U});
+        }
+        return layout;
+    }
+
+    // Copies the route counters to the host behind the work already on the stream.
+    void begin_expert_routing_read() {
+        CUDA_CHECK(cudaMemcpyAsync(route_host.data(), route_counts.data, route_host.size(),
+                                   cudaMemcpyDeviceToHost, device.stream));
+        CUDA_CHECK(cudaEventRecord(route_read.get(), device.stream));
+    }
+
+    [[nodiscard]] bool expert_routing_read_ready() const {
+        const cudaError_t status = cudaEventQuery(route_read.get());
+        if (status == cudaErrorNotReady) { return false; }
+        CUDA_CHECK(status);
+        return true;
+    }
+
+    void wait_expert_routing_read() const { CUDA_CHECK(cudaEventSynchronize(route_read.get())); }
+
+    // [phase][visit][expert], prefill first, as of the last completed read.
+    [[nodiscard]] std::span<const std::uint32_t> expert_routing_counts() const noexcept {
+        return {static_cast<const std::uint32_t*>(route_host.data()), kRouteCounterCells};
+    }
+
     // ------------------------------------------------------------------------------ state
 
     const Model& model;
@@ -1441,6 +1487,7 @@ public:
     std::array<Tensor, PersistentLayout<Text>::kConvTensors> conv{};
     Tensor token_counts;
     Tensor blend_sync; // zeroed with the persistent region; every blend leaves it zero
+    Tensor route_counts;
     Tensor prefill_io;
     Tensor image_rows;
     Tensor decision_keys;
@@ -1451,6 +1498,10 @@ public:
     PinnedHostBuffer ingress_host;
     PinnedHostBuffer prefill_host;
     PinnedHostBuffer egress_host;
+    static constexpr std::size_t kRouteCounterCells =
+        2U * static_cast<std::size_t>(kVisits<Text>) * static_cast<std::size_t>(Text::experts);
+    PinnedHostBuffer route_host{kRouteCounterCells * sizeof(std::uint32_t)};
+    CudaEvent route_read;
     // A decision unit's option probabilities (at most one per span column or per option).
     std::optional<PinnedHostBuffer> decision_host;
     // An embedding unit's head outputs, FP32 [dim, items], when the pool holds an embedding head.
@@ -2200,6 +2251,7 @@ private:
         span.width             = 1;
         span.batch             = rows;
         span.sequence          = false;
+        span.route_phase       = RoutePhase::Decode;
         span.tokens            = ingress_i32(offsetof(DecodeIngress, tokens), {rows});
         span.positions         = ingress_i32(offsetof(DecodeIngress, positions), {1, rows});
         span.selectors         = ingress_i32(offsetof(DecodeIngress, selectors), {rows});
@@ -3021,8 +3073,12 @@ private:
                                          .slots   = span.adapters,
                                          .rank    = model.lora->rank};
         }
+        auto* const counts = static_cast<std::uint32_t*>(route_counts.data) +
+                             (static_cast<std::size_t>(span.route_phase) * kVisits<Text> +
+                              static_cast<std::size_t>(index)) *
+                                 static_cast<std::size_t>(Text::experts);
         Variant::post_mixer(w.post_mixer, b.mlp_in, b.moe, expert_adapted ? &expert_lora : nullptr,
-                            workspace, stream);
+                            counts, workspace, stream);
         if (visit.starts_block) {
             stack.blocks += 1;
             Tensor out = slab(b, kScratchSlab);

@@ -10,6 +10,7 @@
 #include "runtime/embedding/embedding.h"
 #include "runtime/engine/admission_policy.h"
 #include "runtime/engine/continuation_candidate_selection.h"
+#include "runtime/engine/expert_routing.h"
 #include "runtime/engine/l1_retention_policy.h"
 #include "runtime/engine/request_memory.h"
 #include "runtime/engine/stable_prefix_flights.h"
@@ -126,6 +127,7 @@ public:
     // An embedding runs on the decision route with the embedding readout.
     static constexpr bool kEmbeddings = Package::supports_embeddings;
     static constexpr bool kLora       = Package::supports_lora;
+    static constexpr bool kExpertRouting = Package::supports_expert_routing;
     static_assert(!kEmbeddings || (kDecisions && kLora));
 
     // `adapters` is the LoRA pool in index order; telemetry names a lane's or a bank slot's adapter
@@ -162,6 +164,10 @@ public:
         // Readers are served from the published snapshot, so it must describe the startup state
         // before the first unit runs.
         publish_runtime_stats();
+        if constexpr (kExpertRouting) {
+            expert_routing_tally_.emplace(Program::expert_routing_layout());
+            published_expert_routing_ = expert_routing_tally_->totals();
+        }
         if (continuation_cache_) {
             publication_worker_ = std::thread([this] { publication_loop(); });
             try {
@@ -582,6 +588,12 @@ public:
             snapshot.continuation_l3_persistence_operations = cache.l3_persistence_operations;
         }
         return snapshot;
+    }
+
+    // The last folded read of the Program's route counters. A dense package reports none.
+    [[nodiscard]] ExpertRouting expert_routing() const {
+        std::lock_guard lock(stats_mutex_);
+        return published_expert_routing_;
     }
 
     void reset_memory_peaks() noexcept {
@@ -4709,9 +4721,68 @@ private:
         publish_runtime_stats();
     }
 
+    // Work that routes tokens through experts moves this: every prefill token of every kind and
+    // every decode or verify row.
+    [[nodiscard]] std::uint64_t routed_work() const noexcept {
+        return cumulative_stats_.computed_prefill_tokens + cumulative_stats_.decode_row_rounds;
+    }
+
+    void fold_expert_routing() {
+        expert_routing_tally_->fold(instance_.program->expert_routing_counts());
+        expert_routing_reading_ = false;
+        std::lock_guard lock(stats_mutex_);
+        published_expert_routing_ = expert_routing_tally_->totals();
+    }
+
+    void begin_expert_routing_read() {
+        instance_.program->begin_expert_routing_read();
+        expert_routing_reading_   = true;
+        expert_routing_read_work_ = routed_work();
+        expert_routing_read_at_   = Clock::now();
+    }
+
+    // Between units: folds a finished read and starts the next one at most every 250 ms, without
+    // waiting on the stream. Caller holds the execution mutex.
+    void poll_expert_routing() {
+        if (expert_routing_reading_ && instance_.program->expert_routing_read_ready()) {
+            fold_expert_routing();
+        }
+        if (!expert_routing_reading_ && routed_work() != expert_routing_read_work_ &&
+            Clock::now() - expert_routing_read_at_ >= std::chrono::milliseconds(250)) {
+            begin_expert_routing_read();
+        }
+    }
+
+    // Before the worker sleeps with no lane active: brings the counts up to date, so a reader sees
+    // the last request's routing without waiting for the next one. Caller holds the execution
+    // mutex.
+    void settle_expert_routing() {
+        if (expert_routing_reading_) {
+            instance_.program->wait_expert_routing_read();
+            fold_expert_routing();
+        }
+        if (routed_work() == expert_routing_read_work_) { return; }
+        begin_expert_routing_read();
+        instance_.program->wait_expert_routing_read();
+        fold_expert_routing();
+    }
+
     void worker_loop() noexcept {
         bool previous_unit_was_decode = false;
         for (;;) {
+            if constexpr (kExpertRouting) {
+                const bool idle = std::none_of(slots_.begin(), slots_.end(),
+                                               [](const auto& slot) { return slot != nullptr; });
+                if (idle) {
+                    try {
+                        std::scoped_lock execution_lock(execution_mutex_);
+                        settle_expert_routing();
+                    } catch (...) {
+                        fail_all(std::current_exception());
+                        return;
+                    }
+                }
+            }
             {
                 std::unique_lock lock(queue_mutex_);
                 if (!stopping_ && pending_.empty()) {
@@ -4767,6 +4838,7 @@ private:
                 const auto cancelled_at_boundary = snapshot_cancellations();
                 cancel_active_requests(cancelled_at_boundary);
                 const RoundMembership membership = build_round_membership();
+                if constexpr (kExpertRouting) { poll_expert_routing(); }
 
                 cumulative_stats_.worker_upkeep_seconds +=
                     std::chrono::duration<double>(Clock::now() - upkeep_started).count();
@@ -4888,6 +4960,12 @@ private:
     std::uint64_t next_protection_epoch_ = 1;
     RuntimeStats cumulative_stats_;
     RuntimeStats published_stats_;
+    // Worker-owned fold of the route counters, and the snapshot readers copy (stats_mutex_).
+    std::optional<ExpertRoutingTally> expert_routing_tally_;
+    ExpertRouting published_expert_routing_;
+    bool expert_routing_reading_            = false;
+    std::uint64_t expert_routing_read_work_ = 0;
+    Clock::time_point expert_routing_read_at_{};
     // Read only from the execution thread, at execution-unit boundaries. The expensive cumulative
     // energy counter is deliberately never read here: it costs milliseconds and would land on the
     // thread whose latency this engine exists to protect. An interval observer samples that.

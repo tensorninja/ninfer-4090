@@ -910,6 +910,20 @@ RuntimeStats Engine::runtime_stats() const {
         impl_->executor);
 }
 
+ExpertRouting Engine::expert_routing() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& executor) -> ExpertRouting {
+            using Executor = std::remove_cvref_t<decltype(executor)>;
+            if constexpr (std::is_same_v<Executor, std::monostate>) {
+                throw std::logic_error("concurrent Engine executor is unavailable");
+            } else {
+                return executor->expert_routing();
+            }
+        },
+        impl_->executor);
+}
+
 // Write-then-rename keeps a torn write from ever shadowing a good snapshot at `path`. The
 // staging name embeds the thread id so a concurrent auto-save of the same path never shares a
 // temporary file.

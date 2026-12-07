@@ -1312,6 +1312,27 @@ struct AdapterSlotState {
     bool pinned = false;
 };
 
+// One row of the routed-expert counters: a layer visit, in execution order. A looped layer runs
+// once per pass with the same weights, so it has one row per pass; every other layer has pass 1.
+struct ExpertRoutingRow {
+    std::string label;
+    std::uint32_t layer = 0;
+    std::uint32_t pass  = 1;
+};
+
+// Tokens routed to each expert at each row since the Engine started, across every lane. Prefill
+// counts prompt reads of every kind (chat, decision and embedding states and branches); decode
+// counts decode and speculative-verify columns. Every token adds top_k counts to each row. Counts
+// are [rows][experts], row-major. `available` is false for a dense target, which has no rows.
+struct ExpertRouting {
+    bool available        = false;
+    std::uint32_t experts = 0;
+    std::uint32_t top_k   = 0;
+    std::vector<ExpertRoutingRow> rows;
+    std::vector<std::uint64_t> prefill;
+    std::vector<std::uint64_t> decode;
+};
+
 // Raised when a slot operation's session precondition (if_digest) does not match the lane's
 // resident session.
 class SlotSessionMismatch final : public std::invalid_argument {

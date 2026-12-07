@@ -141,6 +141,9 @@ struct PersistentLayout {
     TensorRegion image_rows;     // projected BF16 rows, kept across interleaved prefill chunks
     LayoutRegion decode_ingress; // DecodeIngress
     TensorRegion blend_sync;     // I32 [kLoopMessageBlendSyncInts]: loop_message_blend counters
+    // U32 (stored as I32) [experts, visits, 2]: tokens routed to each expert at each visit, prefill
+    // then decode, since startup. They wrap; readers difference successive reads.
+    TensorRegion route_counts;
     // With a decision head, FP32 [pointer_dim, kMaximumDecisionOptions, lanes]: the option keys of
     // each lane's long decision branch in flight, which outlive the chunk that projected them.
     TensorRegion decision_keys;
@@ -231,6 +234,9 @@ template <class Text>
     layout.decode_ingress = builder.add(sizeof(DecodeIngress), 256, "inkling2 decode ingress");
     layout.blend_sync     = builder.add_tensor(DType::I32, {ops::kLoopMessageBlendSyncInts}, 256,
                                                "inkling2 loop blend sync");
+    layout.route_counts   = builder.add_tensor(
+        DType::I32, {Text::experts, static_cast<std::int32_t>(kVisits<Text>), 2}, 256,
+        "inkling2 expert route counts");
     if (inputs.lora.has_decision_head) {
         layout.decision_keys = builder.add_tensor(
             DType::FP32,

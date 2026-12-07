@@ -138,8 +138,8 @@ std::size_t Variant::post_mixer_workspace_bytes(int max_tokens, int lora_rank) {
 }
 
 void Variant::post_mixer(const PostMixerPayload& weights, const Tensor& x, Tensor& out,
-                         const inkling2::ExpertLoraCall* lora, WorkspaceArena& workspace,
-                         cudaStream_t stream) {
+                         const inkling2::ExpertLoraCall* lora, std::uint32_t* route_counts,
+                         WorkspaceArena& workspace, cudaStream_t stream) {
     const std::int32_t tokens = x.ne[1];
     auto scope                = workspace.scope();
     Tensor ids    = workspace.alloc(DType::I32, {TextConfig::experts_per_token, tokens});
@@ -147,7 +147,7 @@ void Variant::post_mixer(const PostMixerPayload& weights, const Tensor& x, Tenso
     auto f                    = format(weights.codec);
     auto activation           = ops::alloc_expert_activation(workspace, f, tokens);
     ops::sigmoid_top8_quant(x, weights.router_weight, weights.router_bias, ids, gammas, f,
-                            activation, workspace, stream);
+                            activation, workspace, stream, route_counts);
     if (lora == nullptr) {
         ops::block_scaled_experts(activation, ids, gammas, f, bank(weights.gate_up),
                                   bank(weights.down), out, workspace, stream);

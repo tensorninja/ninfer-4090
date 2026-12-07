@@ -62,6 +62,17 @@ void lora_leaf(Call&& call) {
     }
 }
 
+// Runs `routed` for a Variant whose post-mixer routes experts and `dense` otherwise, so only the
+// leaf signature the Variant declares is instantiated.
+template <class V, class Routed, class Dense>
+void post_mixer_leaf(Routed&& routed, Dense&& dense) {
+    if constexpr (V::routed_experts > 0) {
+        std::forward<Routed>(routed)(std::type_identity<V>{});
+    } else {
+        std::forward<Dense>(dense)(std::type_identity<V>{});
+    }
+}
+
 void copy_i32(const std::int32_t* source, Tensor& destination, cudaStream_t stream) {
     if (source == nullptr || destination.dtype != DType::I32 || !destination.is_contiguous() ||
         destination.data == nullptr) {
@@ -572,7 +583,14 @@ void TextContext::mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& po
 
     {
         auto post_mixer_scope = work_.scope();
-        Variant::mtp_post_mixer(mh, mtp_.payload->post_mixer, x, work_, s);
+        post_mixer_leaf<Variant>(
+            [&]<class V>(std::type_identity<V>) {
+                V::mtp_post_mixer(mh, mtp_.payload->post_mixer, x, work_, s,
+                                  route_row(TextConfig::layers, true));
+            },
+            [&]<class V>(std::type_identity<V>) {
+                V::mtp_post_mixer(mh, mtp_.payload->post_mixer, x, work_, s);
+            });
     }
 
     Tensor flat_mtp_hidden = mtp_hidden.view({kCfg.hidden, T});
@@ -698,7 +716,14 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
         ops::rmsnorm(x_last, *mtp_.post_attn_norm, kCfg.rms_eps, true, mh, s);
         {
             auto post_mixer_scope = work_.scope();
-            Variant::mtp_post_mixer(mh, mtp_.payload->post_mixer, x_last, work_, s);
+            post_mixer_leaf<Variant>(
+                [&]<class V>(std::type_identity<V>) {
+                    V::mtp_post_mixer(mh, mtp_.payload->post_mixer, x_last, work_, s,
+                                      route_row(TextConfig::layers, true));
+                },
+                [&]<class V>(std::type_identity<V>) {
+                    V::mtp_post_mixer(mh, mtp_.payload->post_mixer, x_last, work_, s);
+                });
         }
         ops::rmsnorm(x_last, *mtp_.norm, kCfg.rms_eps, true, *final_hidden, s);
         proposal_argmax(*final_hidden, *logits, *draft_token);
@@ -1218,7 +1243,15 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
     }
 }
 
-void TextContext::mlp_tail(const Tensor* post_norm, const MlpW& m, Tensor& x, Phase ph) {
+std::uint32_t* TextContext::route_row(int row, bool decode) const noexcept {
+    if (route_counts_ == nullptr) { return nullptr; }
+    const std::size_t index = (decode ? static_cast<std::size_t>(kRouteRows) : 0U) +
+                              static_cast<std::size_t>(row);
+    return route_counts_ + index * static_cast<std::size_t>(Variant::routed_experts);
+}
+
+void TextContext::mlp_tail(const Tensor* post_norm, const MlpW& m, Tensor& x, Phase ph,
+                           int layer) {
     cudaStream_t s = ctx_.stream;
     const int T    = x.ne[1];
     Tensor h       = workspace_recipe::post_mixer_hidden<TextConfig>(work_, T);
@@ -1238,7 +1271,11 @@ void TextContext::mlp_tail(const Tensor* post_norm, const MlpW& m, Tensor& x, Ph
             return;
         }
     }
-    Variant::post_mixer(h, *m.payload, x, ph, work_, s);
+    post_mixer_leaf<Variant>(
+        [&]<class V>(std::type_identity<V>) {
+            V::post_mixer(h, *m.payload, x, ph, work_, s, route_row(layer, ph == Phase::Verify));
+        },
+        [&]<class V>(std::type_identity<V>) { V::post_mixer(h, *m.payload, x, ph, work_, s); });
 }
 
 template <class Tap>
@@ -1263,7 +1300,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     prefill ? nvtx::Name::PrefillPostMixer : nvtx::Name::VerifyPostMixer,
                     nvtx::Category::PostMixer, static_cast<std::uint64_t>(layer));
                 auto mlp_scope = work_.scope();
-                mlp_tail(full.post_attn_norm, full.mlp, x, ph);
+                mlp_tail(full.post_attn_norm, full.mlp, x, ph, layer);
                 if constexpr (Tap::enabled) { tap.capture_layer(layer, x, ctx_.stream); }
             }
         } else {
@@ -1284,7 +1321,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     prefill ? nvtx::Name::PrefillPostMixer : nvtx::Name::VerifyPostMixer,
                     nvtx::Category::PostMixer, static_cast<std::uint64_t>(layer));
                 auto mlp_scope = work_.scope();
-                mlp_tail(gdn.post_attn_norm, gdn.mlp, x, ph);
+                mlp_tail(gdn.post_attn_norm, gdn.mlp, x, ph, layer);
                 if constexpr (Tap::enabled) { tap.capture_layer(layer, x, ctx_.stream); }
             }
         }

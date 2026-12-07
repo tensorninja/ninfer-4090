@@ -48,6 +48,9 @@ struct PersistentLayout {
     // FP32 [pointer_dim, kMaximumDecisionOptions, lanes]: the option keys of each lane's long
     // decision branch in flight. Present when the target serves decisions and LoRA is enabled.
     std::optional<TensorLayout> decision_keys;
+    // U32 [experts, kRouteRows, 2]: tokens routed per expert, row and phase since startup. Present
+    // only for a Variant with routed experts.
+    std::optional<TensorLayout> route_counts;
     std::size_t bytes            = 0;
     std::size_t kv_payload_bytes = 0;
 };

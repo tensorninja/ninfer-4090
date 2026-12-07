@@ -119,8 +119,9 @@ std::string event_frame(std::string_view event, std::string_view payload) {
 // Paths owned by the API. Everything else, under --web-dir, belongs to the dashboard's own
 // client-side router and resolves to the application shell.
 bool is_api_path(const std::string& path) {
-    static constexpr std::string_view kPrefixes[] = {"/v1/",    "/typesafe/", "/slots", "/metrics",
-                                                     "/health", "/telemetry", "/events"};
+    static constexpr std::string_view kPrefixes[] = {"/v1/",      "/typesafe/", "/slots",
+                                                     "/metrics",  "/health",    "/telemetry",
+                                                     "/experts", "/events"};
     for (const std::string_view prefix : kPrefixes) {
         if (path.rfind(prefix, 0) == 0) { return true; }
     }
@@ -821,6 +822,11 @@ void HttpServer::register_routes() {
     server_.Get("/telemetry", [this](const httplib::Request& req, httplib::Response& res) {
         handle_telemetry(req, res);
     });
+    // Tokens routed to each expert since startup, per layer visit, prefill and decode apart. Kept
+    // apart from /telemetry because the matrix is large and only the expert map reads it.
+    server_.Get("/experts", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_experts(req, res);
+    });
     // The request-log record stream, identical to what --request-log-jsonl appends, as named SSE
     // events. A new reader is replayed the retained server_start record and the recent ring
     // before live delivery begins.
@@ -1161,6 +1167,29 @@ void HttpServer::handle_telemetry(const httplib::Request&, httplib::Response& re
         {"events",
          {{"jsonl_enabled", events_.jsonl_enabled()},
           {"subscribers", events_.subscriber_count()}}}};
+    res.set_content(payload.dump(), "application/json");
+}
+
+void HttpServer::handle_experts(const httplib::Request&, httplib::Response& res) const {
+    nlohmann::json payload = {{"attached", service_ != nullptr},
+                              {"available", false},
+                              {"model_id", public_model_id_},
+                              {"timestamp_unix_ms", unix_time_ms()}};
+    if (service_ != nullptr) {
+        const ninfer::ExpertRouting routing = service_->expert_routing();
+        if (routing.available) {
+            nlohmann::json rows = nlohmann::json::array();
+            for (const ninfer::ExpertRoutingRow& row : routing.rows) {
+                rows.push_back({{"label", row.label}, {"layer", row.layer}, {"pass", row.pass}});
+            }
+            payload["available"] = true;
+            payload["experts"]   = routing.experts;
+            payload["top_k"]     = routing.top_k;
+            payload["rows"]      = std::move(rows);
+            payload["prefill"]   = routing.prefill;
+            payload["decode"]    = routing.decode;
+        }
+    }
     res.set_content(payload.dump(), "application/json");
 }
 

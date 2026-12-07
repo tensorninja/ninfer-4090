@@ -401,6 +401,12 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         sequence.ledger.reserve(static_cast<std::size_t>(capacity) + 1ULL);
         sequence.prefix_identity.reserve(static_cast<std::size_t>(capacity) + 1ULL);
     }
+    if (plan.persistent.route_counts) {
+        route_counts =
+            static_cast<std::uint32_t*>(plan.persistent.route_counts->bind(backing).data);
+        route_host.emplace(kRouteCells * sizeof(std::uint32_t));
+        CUDA_CHECK(cudaEventCreateWithFlags(&route_read, cudaEventDisableTiming));
+    }
     if (model.lora) { lora_residency_ = runtime::lora::SlotResidency(model.lora->slots); }
     if (model.lora && model.lora->embedding_head.present()) {
         embedding_host.emplace(sizeof(float) *
@@ -465,6 +471,12 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
     CUDA_CHECK(cudaMemsetAsync(sampling_config.data, 0, sampling_config.bytes(), device.stream));
     device.synchronize();
     prepare_graphs();
+    // Graph warm-up executes the routers; the counters start from the first served token.
+    if (route_counts != nullptr) {
+        CUDA_CHECK(cudaMemsetAsync(route_counts, 0, kRouteCells * sizeof(std::uint32_t),
+                                   device.stream));
+        device.synchronize();
+    }
     work.reset();
     work.reset_peak();
     workspace_logical_peak_bytes = 0;
@@ -472,6 +484,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
 
 ProgramImplCore::~ProgramImplCore() noexcept {
     if (device.stream != nullptr) { (void)cudaStreamSynchronize(device.stream); }
+    if (route_read != nullptr) { (void)cudaEventDestroy(route_read); }
     if (export_stream != nullptr) {
         (void)cudaStreamSynchronize(export_stream);
         (void)cudaStreamDestroy(export_stream);
@@ -2635,7 +2648,8 @@ void ProgramImplCore::prepare_graphs() {
                                        io,
                                        prefill_hidden,
                                        prefill_chunk,
-                                       proposal_head};
+                                       proposal_head,
+                                       route_counts};
     };
 
     if (speculative_backend == SpeculativeBackend::None) {
@@ -2901,7 +2915,8 @@ void ProgramImplCore::enqueue_dflash_context_append(std::span<const std::uint32_
 
     schedule::DFlashAppendContext state{{device, model, work, decoder->linear_attention,
                                          replay_records ? &*replay_records : nullptr, io,
-                                         prefill_hidden, prefill_chunk, proposal_head},
+                                         prefill_hidden, prefill_chunk, proposal_head,
+                                         route_counts},
                                         *dflash};
     mark_workspace_usage(workspace_plan.dflash_context);
     schedule::dflash_append_context(state, features, positions, device_counts, lane_tensor,
@@ -2935,7 +2950,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
         schedule::PrefillContext schedule_state{
             {device, model, work, decoder->linear_attention,
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head},
+             proposal_head, route_counts},
             text_kv_view(sequence),
             mtp_kv_view(sequence),
             decoder->text_kv,
@@ -3239,7 +3254,7 @@ ProgramImplCore::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         schedule::OrdinaryBatchContext schedule_state{
             {device, model, work, decoder->linear_attention,
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head},
+             proposal_head, route_counts},
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
@@ -3371,7 +3386,8 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
 
         schedule::MtpBatchContext schedule_state{{device, model, work, decoder->linear_attention,
                                                   replay_records ? &*replay_records : nullptr, io,
-                                                  prefill_hidden, prefill_chunk, proposal_head},
+                                                  prefill_hidden, prefill_chunk, proposal_head,
+                                                  route_counts},
                                                  decoder->text_kv,
                                                  *decoder->mtp_cache(),
                                                  *io.mtp_decode,
@@ -3536,7 +3552,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         schedule::DFlashBatchContext schedule_state{{device, model, work, decoder->linear_attention,
                                                      replay_records ? &*replay_records : nullptr,
                                                      io, prefill_hidden, prefill_chunk,
-                                                     proposal_head},
+                                                     proposal_head, route_counts},
                                                     decoder->text_kv,
                                                     *dflash,
                                                     *io.dflash_decode,
@@ -3719,6 +3735,51 @@ void ProgramImplCore::reset_memory_peaks() noexcept {
     persistent.reset_peak();
     work.reset_peak();
     workspace_logical_peak_bytes = 0;
+}
+
+// One row per decoder layer, then the MTP layer, which only drafts and so counts as decode.
+ExpertRouting ProgramImplCore::expert_routing_layout() {
+    ExpertRouting layout;
+    if constexpr (kRoutedExperts) {
+        layout.available = true;
+        layout.experts   = static_cast<std::uint32_t>(Variant::routed_experts);
+        layout.top_k     = static_cast<std::uint32_t>(Variant::routed_experts_per_token);
+        for (std::int32_t row = 0; row < kRouteRows; ++row) {
+            const bool mtp = row >= TextConfig::layers;
+            layout.rows.push_back(ExpertRoutingRow{
+                .label = mtp ? (TextConfig::mtp_layers == 1
+                                    ? std::string("MTP")
+                                    : "MTP" + std::to_string(row - TextConfig::layers))
+                             : "L" + std::to_string(row),
+                .layer = static_cast<std::uint32_t>(row),
+                .pass  = 1});
+        }
+    }
+    return layout;
+}
+
+void ProgramImplCore::begin_expert_routing_read() {
+    if (route_counts == nullptr) { return; }
+    CUDA_CHECK(cudaMemcpyAsync(route_host->data(), route_counts, route_host->size(),
+                               cudaMemcpyDeviceToHost, device.stream));
+    CUDA_CHECK(cudaEventRecord(route_read, device.stream));
+}
+
+bool ProgramImplCore::expert_routing_read_ready() const {
+    if (route_read == nullptr) { return true; }
+    const cudaError_t status = cudaEventQuery(route_read);
+    if (status == cudaErrorNotReady) { return false; }
+    CUDA_CHECK(status);
+    return true;
+}
+
+void ProgramImplCore::wait_expert_routing_read() const {
+    if (route_read != nullptr) { CUDA_CHECK(cudaEventSynchronize(route_read)); }
+}
+
+std::span<const std::uint32_t> ProgramImplCore::expert_routing_counts() const noexcept {
+    if (!route_host) { return {}; }
+    return {static_cast<const std::uint32_t*>(route_host->data()), kRouteCells};
 }
 
 } // namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS

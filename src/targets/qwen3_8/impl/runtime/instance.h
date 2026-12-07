@@ -42,6 +42,14 @@ inline constexpr std::uint32_t kMaximumDFlashDraftTokens = Variant::maximum_dfla
 // drafter without one keeps only its sliding-window rings and reserves no backend KV.
 inline constexpr bool kDFlashFullContext =
     Variant::supports_dflash && DFlashConfig::full_layers > 0;
+// Routed-expert counters exist only for a sparse post-mixer: [phase=2][row][expert] U32, prefill
+// first, one row per decoder layer and then one per MTP layer.
+inline constexpr bool kRoutedExperts      = Variant::routed_experts > 0;
+inline constexpr std::int32_t kRouteRows  = TextConfig::layers + TextConfig::mtp_layers;
+inline constexpr std::size_t kRouteCells =
+    kRoutedExperts ? 2U * static_cast<std::size_t>(kRouteRows) *
+                         static_cast<std::size_t>(Variant::routed_experts)
+                   : 0U;
 
 inline std::vector<GraphExecutionProfile> ordinary_graph_profiles(std::uint32_t capacity) {
     return Variant::ordinary_graph_profiles(capacity);

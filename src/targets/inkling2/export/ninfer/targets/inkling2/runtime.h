@@ -258,6 +258,13 @@ public:
     [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t lane) const noexcept;
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     void reset_memory_peaks() noexcept;
+    // Expert routing: the rows (one per visit), then a stream-ordered host read of the device
+    // counters, [phase][visit][expert] with prefill first, valid once the read is ready.
+    [[nodiscard]] static ExpertRouting expert_routing_layout();
+    void begin_expert_routing_read();
+    [[nodiscard]] bool expert_routing_read_ready() const;
+    void wait_expert_routing_read() const;
+    [[nodiscard]] std::span<const std::uint32_t> expert_routing_counts() const noexcept;
 
 private:
     std::unique_ptr<detail::ProgramImpl<Variant>> impl_;

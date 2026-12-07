@@ -255,6 +255,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 "decision long-branch keys");
         }
     }
+    if constexpr (kRoutedExperts) {
+        out.route_counts = add_tensor(builder, DType::I32, {Variant::routed_experts, kRouteRows, 2},
+                                      "expert route counts");
+    }
     out.bytes = builder.finish(kArenaAlign, "persistent layout");
     out.kv_payload_bytes =
         out.decoder.kv_payload_bytes() + (out.dflash ? out.dflash->kv_payload_bytes() : 0);

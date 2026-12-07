@@ -39,6 +39,8 @@ struct Variant {
     // down projection is per-expert, which the registered additive site contract does not cover.
     static constexpr bool supports_lora                        = false;
     static constexpr std::int32_t draft_head_rows              = 131072;
+    static constexpr std::int32_t routed_experts               = 256;
+    static constexpr std::int32_t routed_experts_per_token     = 8;
 
     [[nodiscard]] static std::vector<GraphExecutionProfile>
     ordinary_graph_profiles(std::uint32_t capacity);
@@ -90,9 +92,10 @@ struct Variant {
                                             WorkspaceArena& workspace, cudaStream_t stream);
     static void post_mixer(const Tensor& hidden, const PostMixerWeights& weights, Tensor& residual,
                            qwen3_8::TextPhase phase, WorkspaceArena& workspace,
-                           cudaStream_t stream);
+                           cudaStream_t stream, std::uint32_t* route_counts);
     static void mtp_post_mixer(const Tensor& hidden, const MtpPostMixerWeights& weights,
-                               Tensor& residual, WorkspaceArena& workspace, cudaStream_t stream);
+                               Tensor& residual, WorkspaceArena& workspace, cudaStream_t stream,
+                               std::uint32_t* route_counts);
 
     [[nodiscard]] static std::size_t
     mtp_attention_projection_workspace_capacity_bytes(std::int32_t first, std::int32_t last);

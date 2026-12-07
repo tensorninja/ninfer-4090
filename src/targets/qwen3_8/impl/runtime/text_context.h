@@ -200,6 +200,10 @@ public:
 
     void set_sampling(const ops::SamplingConfig* config) noexcept { sampling_config_ = config; }
 
+    // Routed-expert counters ([phase][row][expert] U32, prefill first), or null to count nothing.
+    // Verify-phase layers and every MTP draft count as decode; all other phases as prefill.
+    void set_route_counts(std::uint32_t* counts) noexcept { route_counts_ = counts; }
+
     void set_prefill_turn_checkpoint_frontier(std::int64_t position) noexcept {
         prefill_turn_checkpoint_frontier_ = position;
     }
@@ -336,7 +340,8 @@ private:
                             cudaStream_t stream);
     void attn_mix(const FullLayerW& weights, Tensor& x, int index, Phase phase);
     void gdn_mix(const GdnLayerW& weights, Tensor& x, int index, Phase phase);
-    void mlp_tail(const Tensor* post_norm, const MlpW& weights, Tensor& x, Phase phase);
+    void mlp_tail(const Tensor* post_norm, const MlpW& weights, Tensor& x, Phase phase, int layer);
+    [[nodiscard]] std::uint32_t* route_row(int row, bool decode) const noexcept;
     void run_layers(Tensor& x, Phase phase);
     template <class Tap>
     void run_layers(Tensor& x, Phase phase, Tap& tap);
@@ -429,6 +434,7 @@ private:
     const std::int32_t* proposal_head_ids_      = nullptr;
     int proposal_head_n_                        = 0;
     const ops::SamplingConfig* sampling_config_ = nullptr;
+    std::uint32_t* route_counts_                = nullptr;
     MtpW mtp_;
     std::array<FullLayerW, TextConfig::full_attention_layers()> full_{};
     std::array<GdnLayerW, TextConfig::gdn_layers()> gdn_{};

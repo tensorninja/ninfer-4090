@@ -98,6 +98,8 @@ struct Package {
     static constexpr bool supports_lora             = true;
     // Serves embeddings through embedding adapters of its LoRA pool, on the decision route.
     static constexpr bool supports_embeddings = true;
+    // Counts the experts each visit routes to (Program expert_routing_*).
+    static constexpr bool supports_expert_routing = true;
     // An unspecified Vision mode resolves to dynamic when the artifact carries the optional Vision
     // region, whose presence this object decides.
     static constexpr bool supports_dynamic_vision   = true;

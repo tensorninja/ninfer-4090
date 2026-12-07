@@ -91,6 +91,8 @@ struct Package {
     static constexpr bool supports_lora      = true;
     // Serves embeddings through embedding adapters of its LoRA pool, on the decision route.
     static constexpr bool supports_embeddings = true;
+    // Dense: no routed experts to count.
+    static constexpr bool supports_expert_routing = false;
     // Vision weights can live in pinned host memory and borrow KV pages per request, so an
     // unspecified Vision mode resolves to dynamic. Every artifact carries the Vision region.
     static constexpr bool supports_dynamic_vision   = true;

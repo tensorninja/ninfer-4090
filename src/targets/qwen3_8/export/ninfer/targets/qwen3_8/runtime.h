@@ -382,6 +382,14 @@ public:
 
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     void reset_memory_peaks() noexcept;
+    // Expert routing for a Variant with routed experts (not available otherwise): the rows (one
+    // per decoder layer, then MTP), then a stream-ordered host read of the device counters,
+    // [phase][row][expert] with prefill first, valid once the read is ready.
+    [[nodiscard]] static ExpertRouting expert_routing_layout();
+    void begin_expert_routing_read();
+    [[nodiscard]] bool expert_routing_read_ready() const;
+    void wait_expert_routing_read() const;
+    [[nodiscard]] std::span<const std::uint32_t> expert_routing_counts() const noexcept;
 
 private:
     explicit Program(std::unique_ptr<detail::ProgramImpl<Variant>> impl) noexcept;

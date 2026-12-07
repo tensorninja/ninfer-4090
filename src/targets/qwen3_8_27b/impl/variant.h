@@ -44,6 +44,8 @@ struct Variant {
     // docs/maintainer/qwen3.8-27b-lora-adapters.md.
     static constexpr bool supports_lora                        = true;
     static constexpr std::int32_t draft_head_rows              = 131072;
+    static constexpr std::int32_t routed_experts               = 0;
+    static constexpr std::int32_t routed_experts_per_token     = 0;
 
     static void attention_projection(const Tensor& hidden,
                                      const FullAttentionProjectionWeights& weights, Tensor& query,
