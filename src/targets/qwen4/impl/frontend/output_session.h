@@ -6,8 +6,11 @@
 
 namespace ninfer::targets::qwen4 {
 
-inline constexpr SamplingPreset kSamplingPreset{.temperature = 1.0F, .top_k = 20, .top_p = 0.95F};
-inline constexpr ModelSamplingDefaults kSamplingDefaults{kSamplingPreset, kSamplingPreset};
+// The model card's recommended settings per mode; generation_config.json carries the thinking ones.
+inline constexpr ModelSamplingDefaults kSamplingDefaults{
+    .thinking     = {.temperature = 1.0F, .top_k = 20, .top_p = 0.95F},
+    .non_thinking = {.temperature = 0.7F, .top_k = 20, .top_p = 0.80F, .presence_penalty = 1.5F},
+};
 inline constexpr std::array<TokenId, 2> kStopIds{248046, 248044};
 
 struct ParsedToolCall {

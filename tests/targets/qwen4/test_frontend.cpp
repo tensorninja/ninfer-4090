@@ -86,9 +86,9 @@ int main() {
          .generation_config_json = generation});
     const auto config = Json::parse(generation);
     check(config.at("eos_token_id") == Json(q4::kStopIds) &&
-              q4::kSamplingPreset.top_k == config.at("top_k").get<int>() &&
-              q4::kSamplingPreset.temperature == config.at("temperature").get<float>() &&
-              q4::kSamplingPreset.top_p == config.at("top_p").get<float>(),
+              q4::kSamplingDefaults.thinking.top_k == config.at("top_k").get<int>() &&
+              q4::kSamplingDefaults.thinking.temperature == config.at("temperature").get<float>() &&
+              q4::kSamplingDefaults.thinking.top_p == config.at("top_p").get<float>(),
           "generation defaults");
     const auto fixture = Json::parse(
         read(std::filesystem::path(NINFER_SOURCE_DIR) / "tests/targets/qwen4/frontend.json"));
