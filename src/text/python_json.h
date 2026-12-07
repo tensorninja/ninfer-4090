@@ -6,11 +6,11 @@
 #include <utility>
 #include <vector>
 
-// The JSON values the Inkling chat template sees, with CPython's json semantics. The template
+// JSON values for chat templates, with CPython's json semantics. The template
 // receives parsed Python objects and serializes them through json.dumps, so its bytes depend on
 // properties nlohmann::json does not keep: integers of any size, float repr spelling, object key
 // order with last-wins duplicates, and NaN/Infinity.
-namespace ninfer::targets::inkling2::frontend_internal::pyjson {
+namespace ninfer::text::pyjson {
 
 enum class Kind : unsigned char { Null, Bool, Int, Float, String, Array, Object };
 
@@ -81,4 +81,4 @@ void dump_string(std::string_view text, std::string& out);
 // float.__repr__.
 [[nodiscard]] std::string float_repr(double value);
 
-} // namespace ninfer::targets::inkling2::frontend_internal::pyjson
+} // namespace ninfer::text::pyjson

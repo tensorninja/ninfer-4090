@@ -6,7 +6,7 @@
 #include "media/decode/decode.h"
 
 #include "targets/inkling2/impl/frontend/chat_template.h"
-#include "targets/inkling2/impl/frontend/python_json.h"
+#include "text/python_json.h"
 #include "targets/inkling2/impl/frontend/tokenizer.h"
 
 #include <algorithm>
@@ -305,7 +305,7 @@ transcript_messages(std::span<const DecisionItem> state) {
                 arguments = item.arguments;
             } else {
                 arguments = "{\"input\":";
-                fi::pyjson::dump_string(item.arguments, arguments);
+                ninfer::text::pyjson::dump_string(item.arguments, arguments);
                 arguments += '}';
             }
             messages.back().tool_calls.push_back(

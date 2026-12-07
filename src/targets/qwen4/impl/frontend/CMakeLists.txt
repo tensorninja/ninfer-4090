@@ -1,0 +1,13 @@
+add_library(ninfer_qwen4_frontend STATIC encoder.cpp output_session.cpp)
+ninfer_internal_includes(ninfer_qwen4_frontend)
+target_link_libraries(ninfer_qwen4_frontend PUBLIC ninfer_text ninfer_output_stream)
+
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(test_qwen4_frontend ${PROJECT_SOURCE_DIR}/tests/targets/qwen4/test_frontend.cpp)
+  ninfer_internal_includes(test_qwen4_frontend)
+  target_compile_definitions(test_qwen4_frontend PRIVATE NINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+  target_link_libraries(test_qwen4_frontend PRIVATE ninfer_qwen4_frontend)
+  add_test(NAME qwen4_frontend COMMAND test_qwen4_frontend)
+  set_tests_properties(qwen4_frontend PROPERTIES SKIP_RETURN_CODE 77)
+endif()

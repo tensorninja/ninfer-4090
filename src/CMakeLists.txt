@@ -373,11 +373,15 @@ endif()
 
 # Product-independent text and media mechanisms.
 add_library(ninfer_text STATIC
+  text/python_json.cpp
   text/byte_level_bpe.cpp
   text/unicode.cpp
   ${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c)
 ninfer_internal_includes(ninfer_text)
 target_compile_definitions(ninfer_text PUBLIC UTF8PROC_STATIC)
+
+add_library(ninfer_output_stream STATIC runtime/generation/output_stream.cpp)
+ninfer_internal_includes(ninfer_output_stream)
 
 add_library(ninfer_media_decode STATIC
   media/decode/decode.cpp)
@@ -492,6 +496,14 @@ if(NINFER_BUILD_INKLING2_MINI)
   add_subdirectory(targets/inkling2_mini)
 endif()
 
+# Standalone Qwen4 frontend until the family adds this directory itself.
+if(NOT TARGET ninfer_qwen4_frontend)
+  if(BUILD_TESTING)
+    enable_testing()
+  endif()
+  add_subdirectory(targets/qwen4/impl/frontend)
+endif()
+
 if(NINFER_BUILD_SERVE OR NINFER_BUILD_INKLING2_MINI)
   add_library(ninfer_inkling_tool_call_parser STATIC serve/inkling_tool_call_parser.cpp)
   ninfer_internal_includes(ninfer_inkling_tool_call_parser)
@@ -499,6 +511,7 @@ endif()
 
 target_link_libraries(ninfer_engine
   PRIVATE
+    ninfer_output_stream
     ninfer_runtime_decision
     ninfer_runtime_embedding
     ninfer_artifact

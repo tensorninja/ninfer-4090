@@ -1,4 +1,4 @@
-#include "targets/inkling2/impl/frontend/python_json.h"
+#include "text/python_json.h"
 
 #include <algorithm>
 #include <array>
@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <system_error>
 
-namespace ninfer::targets::inkling2::frontend_internal::pyjson {
+namespace ninfer::text::pyjson {
 namespace {
 
 [[noreturn]] void fail(std::string_view what, std::size_t offset) {
@@ -524,4 +524,4 @@ std::string dumps(const Value& value, const DumpOptions& options) {
     return out;
 }
 
-} // namespace ninfer::targets::inkling2::frontend_internal::pyjson
+} // namespace ninfer::text::pyjson

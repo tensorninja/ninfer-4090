@@ -1,6 +1,7 @@
 #include "targets/inkling2/impl/frontend/output_session.h"
 
 #include "targets/inkling2/impl/frontend/utf8.h"
+#include "runtime/generation/output_stream.h"
 
 #include <nlohmann/json.hpp>
 
@@ -17,14 +18,6 @@ std::size_t channel_index(OutputChannel channel) noexcept {
 
 OutputChannel other_channel(OutputChannel channel) noexcept {
     return channel == OutputChannel::Reasoning ? OutputChannel::Content : OutputChannel::Reasoning;
-}
-
-// Longest proper prefix of `marker` that `text` ends with.
-std::size_t partial_suffix(std::string_view text, std::string_view marker) noexcept {
-    for (std::size_t size = std::min(text.size(), marker.size() - 1); size != 0; --size) {
-        if (text.substr(text.size() - size) == marker.substr(0, size)) { return size; }
-    }
-    return 0;
 }
 
 } // namespace
@@ -157,7 +150,7 @@ void OutputSession::emit(State& state, PublishedOutput& out, OutputChannel chann
     for (std::size_t order = 0; order < policy_.strings.size(); ++order) {
         const StopString& stop = policy_.strings[order];
         if (stop.channel != channel) { continue; }
-        hold = std::max(hold, partial_suffix(combined, stop.text));
+        hold = std::max(hold, runtime::generation::longest_suffix_prefix(combined, stop.text));
         if (match == nullptr) { continue; }
         const std::size_t found = combined.find(stop.text);
         if (found == std::string::npos) { continue; }
@@ -198,7 +191,7 @@ void OutputSession::flush_utf8(State& state, PublishedOutput& out, bool final, s
                                StopMatch* match) const {
     if (state.utf8_pending.empty()) { return; }
     std::string decoded;
-    const std::size_t consumed = append_lossy_utf8(state.utf8_pending, final, decoded);
+    const std::size_t consumed = runtime::generation::append_lossy_utf8(state.utf8_pending, final, decoded);
     state.utf8_pending.erase(0, consumed);
     route_text(state, out, decoded, count, match);
 }

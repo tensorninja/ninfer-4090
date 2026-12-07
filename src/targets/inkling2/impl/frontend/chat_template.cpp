@@ -2,7 +2,7 @@
 
 #include "artifact/sha256.h"
 #include "runtime/decision/decision.h"
-#include "targets/inkling2/impl/frontend/python_json.h"
+#include "text/python_json.h"
 #include "targets/inkling2/impl/frontend/utf8.h"
 
 #include <algorithm>
@@ -12,6 +12,7 @@
 #include <utility>
 
 namespace ninfer::targets::inkling2::frontend_internal {
+namespace pyjson = ninfer::text::pyjson;
 namespace {
 
 // sha256 of the checkpoint's chat_template.jinja (thinkingmachines/Inkling-2-Mini @ ed40e7da).

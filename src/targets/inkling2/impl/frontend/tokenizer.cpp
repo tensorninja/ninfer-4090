@@ -1,6 +1,7 @@
 #include "targets/inkling2/impl/frontend/tokenizer.h"
 
 #include "targets/inkling2/impl/frontend/utf8.h"
+#include "runtime/generation/output_stream.h"
 
 #include <nlohmann/json.hpp>
 #include <utf8proc/utf8proc.h>
@@ -529,7 +530,7 @@ std::string Tokenizer::decode(std::span<const TokenId> ids, bool skip_special_to
     }
     std::string text;
     text.reserve(bytes.size());
-    (void)append_lossy_utf8(bytes, true, text);
+    (void)runtime::generation::append_lossy_utf8(bytes, true, text);
     return text;
 }
 

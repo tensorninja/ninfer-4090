@@ -6,7 +6,7 @@
 #include "serve/inkling_tool_call_parser.h"
 #include "targets/inkling2/impl/frontend/chat_template.h"
 #include "targets/inkling2/impl/frontend/output_session.h"
-#include "targets/inkling2/impl/frontend/python_json.h"
+#include "text/python_json.h"
 #include "targets/inkling2/impl/frontend/tokenizer.h"
 #include <ninfer/targets/inkling2/frontend.h>
 
@@ -197,7 +197,7 @@ void test_python_json() {
         {R"("\u00e9\/\t\u001f\u007f")", "\"\xC3\xA9/\\t\\u001f\x7F\""},
     };
     for (const auto& [input, expected] : cases) {
-        if (fi::pyjson::dumps(fi::pyjson::parse(input)) != expected) {
+        if (ninfer::text::pyjson::dumps(ninfer::text::pyjson::parse(input)) != expected) {
             std::cerr << "python json mismatch for " << input << '\n';
             ++g_failures;
         }
@@ -206,7 +206,7 @@ void test_python_json() {
          {"", "01", "1.", "[1,]", "{\"a\" 1}", "\"\x01\"", "\"\\ud800\"", "[1] x", "tru"}) {
         bool threw = false;
         try {
-            (void)fi::pyjson::parse(invalid);
+            (void)ninfer::text::pyjson::parse(invalid);
         } catch (const std::invalid_argument&) { threw = true; }
         CHECK(threw);
     }
