@@ -73,6 +73,11 @@ the live prefill rate that NInfer streams while it reads the prompt.
 
 Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
 
+- 2026-12-07: Fixed a scheduler bug that failed every in-flight request with "protected head is not
+  blocked by frozen incumbents" and left the server answering 503 until a restart
+  ([#3](https://github.com/tensorninja/ninfer-4090/issues/3)). It hit concurrent requests once one
+  had generated more than 4,096 tokens and the KV pool was nearly full. Such a request now waits
+  for pages.
 - 2026-12-06: `qwen3.8-27b-embedding-2` and `inkling-2-mini-embedding-1` are on Hugging Face.
   Embedding-2 adds 0.016 to 0.024 to embedding-1's MTEB average at widths 256 to 4096. The Docker
   image downloads it and runs three lanes instead of four to make room for its head.
