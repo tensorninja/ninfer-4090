@@ -32,9 +32,14 @@ std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment, const char*
     return checked_add(value, alignment - 1, label) / alignment * alignment;
 }
 
+// O_DIRECT needs a page-aligned destination. cudaMallocHost suballocates small requests, so a
+// slot allocated after another pinned buffer may start mid-page; align inside a padded buffer.
 class Slot {
 public:
-    explicit Slot(std::size_t bytes) : buffer(bytes) {
+    explicit Slot(std::size_t bytes) : buffer(bytes + Reader::direct_io_alignment) {
+        const auto address = reinterpret_cast<std::uintptr_t>(buffer.data());
+        data               = static_cast<std::byte*>(buffer.data()) +
+               (align_up(address, Reader::direct_io_alignment, "slot address overflows") - address);
         CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
     }
 
@@ -51,6 +56,7 @@ public:
     }
 
     PinnedHostBuffer buffer;
+    std::byte* data   = nullptr;
     cudaEvent_t event = nullptr;
     bool pending      = false;
 };
@@ -121,8 +127,29 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
     out.stats_.device_capacity_bytes = capacity;
     out.stats_.tensor_count          = plan.device_objects.size();
     out.stats_.resource_count        = plan.host_objects.size();
-    if (plan.mapped_capacity_bytes != 0 || !plan.mapped_objects.empty()) {
-        throw ArtifactError("mapped-host tensor materialization is not implemented");
+    if (plan.mapped_capacity_bytes != 0) {
+        if (plan.mapped_capacity_bytes > static_cast<std::uint64_t>(SIZE_MAX)) {
+            throw ArtifactError("mapped-host tensor backing size is invalid");
+        }
+        out.mapped_ = std::make_unique<MappedPinnedHostBuffer>(
+            static_cast<std::size_t>(plan.mapped_capacity_bytes));
+        for (const auto& p : plan.mapped_objects) {
+            const auto payload = reader.payload(reader.objects().at(p.object.index));
+            if (payload.data.size() != p.bytes || p.offset > out.mapped_->size() ||
+                p.bytes > out.mapped_->size() - p.offset) {
+                throw ArtifactError("invalid mapped-host tensor placement");
+            }
+            std::memcpy(static_cast<std::byte*>(out.mapped_->data()) + p.offset,
+                        payload.data.data(), p.bytes);
+            out.objects_.at(p.object.index).device =
+                static_cast<std::byte*>(out.mapped_->device_data()) + p.offset;
+            out.stats_.file_bytes =
+                checked_add(out.stats_.file_bytes, p.bytes, "artifact read bytes overflow u64");
+        }
+        out.stats_.mapped_host_bytes = plan.mapped_capacity_bytes;
+        out.stats_.tensor_count += plan.mapped_objects.size();
+    } else if (!plan.mapped_objects.empty()) {
+        throw ArtifactError("mapped-host tensors have no planned backing");
     }
 
     if (plan.pinned_capacity_bytes) {
@@ -227,10 +254,9 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
             const std::size_t request     = static_cast<std::size_t>(std::min<std::uint64_t>(
                 slot_bytes,
                 align_up(remaining, alignment, "artifact direct I/O request overflows u64")));
-            auto destination =
-                std::span<std::byte>(static_cast<std::byte*>(slot.buffer.data()), request);
-            const std::size_t bytes_read = reader.read_direct(source, destination);
-            const std::uint64_t required = std::min<std::uint64_t>(request, remaining);
+            auto destination              = std::span<std::byte>(slot.data, request);
+            const std::size_t bytes_read  = reader.read_direct(source, destination);
+            const std::uint64_t required  = std::min<std::uint64_t>(request, remaining);
             if (bytes_read < required) {
                 throw ArtifactError("direct artifact read ended before the planned tensor range");
             }
@@ -252,9 +278,8 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
                     CUDA_CHECK(cudaMemcpyAsync(
                         range.destination +
                             static_cast<std::size_t>(copy_begin - range.source_begin),
-                        static_cast<std::byte*>(slot.buffer.data()) +
-                            static_cast<std::size_t>(copy_begin - source),
-                        amount, cudaMemcpyHostToDevice, device.load_stream));
+                        slot.data + static_cast<std::size_t>(copy_begin - source), amount,
+                        cudaMemcpyHostToDevice, device.load_stream));
                     copied =
                         checked_add(copied, amount, "artifact copied byte count overflows u64");
                 }

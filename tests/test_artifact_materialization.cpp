@@ -30,6 +30,12 @@ constexpr std::array<std::byte, 8> kSecondTensor = {
     std::byte{3}, std::byte{3}, std::byte{3}, std::byte{3},
     std::byte{3}, std::byte{3}, std::byte{3}, std::byte{3},
 };
+constexpr std::array<std::byte, 4> kMappedTensor = {
+    std::byte{4},
+    std::byte{4},
+    std::byte{4},
+    std::byte{4},
+};
 
 ninfer::test::artifact_fixture::TemporaryArtifact write_fixture() {
     using Json = ninfer::test::artifact_fixture::Json;
@@ -56,6 +62,13 @@ ninfer::test::artifact_fixture::TemporaryArtifact write_fixture() {
                              {"layout", "contiguous-le-v1"},
                              {"offset", 8192},
                              {"bytes", 8}},
+                            {{"name", "weights/mapped"},
+                             {"kind", "tensor"},
+                             {"shape", {2}},
+                             {"format", "BF16"},
+                             {"layout", "contiguous-le-v1"},
+                             {"offset", 12288},
+                             {"bytes", 4}},
                         })},
         },
         "materialization");
@@ -90,9 +103,13 @@ int main() {
             ninfer::artifact::StorageLayout::ContiguousLeV1, retained_shape);
         validation_binder.materialize_tensor(retained_tensor,
                                              ninfer::artifact::TensorPlacement::Device);
+        validation_binder.validate_only(validation_binder.require_tensor(
+            "weights/mapped", ninfer::artifact::NumericFormat::BF16,
+            ninfer::artifact::StorageLayout::ContiguousLeV1, validated_shape));
         const auto validation_plan = validation_binder.finish();
-        require(validation_plan.object_count == 3 && validation_plan.host_objects.size() == 1 &&
+        require(validation_plan.object_count == 4 && validation_plan.host_objects.size() == 1 &&
                     validation_plan.device_objects.size() == 1 &&
+                    validation_plan.mapped_objects.empty() &&
                     validation_plan.device_capacity_bytes == kSecondTensor.size(),
                 "validate-only tensor was included in the materialization plan");
 
@@ -127,9 +144,16 @@ int main() {
                                   ninfer::artifact::StorageLayout::ContiguousLeV1, tensor_shape);
         binder.materialize_tensor(tensor, ninfer::artifact::TensorPlacement::Device);
 
+        const auto mapped =
+            binder.require_tensor("weights/mapped", ninfer::artifact::NumericFormat::BF16,
+                                  ninfer::artifact::StorageLayout::ContiguousLeV1, tensor_shape);
+        binder.materialize_tensor(mapped, ninfer::artifact::TensorPlacement::MappedHost);
+
         const ninfer::artifact::MaterializationPlan plan = binder.finish();
-        require(plan.object_count == 3 && plan.host_objects.size() == 1 &&
-                    plan.device_objects.size() == 2 && plan.device_capacity_bytes == 260,
+        require(plan.object_count == 4 && plan.host_objects.size() == 1 &&
+                    plan.device_objects.size() == 2 && plan.device_capacity_bytes == 260 &&
+                    plan.mapped_objects.size() == 1 &&
+                    plan.mapped_capacity_bytes == kMappedTensor.size(),
                 "binder produced the wrong materialization plan");
 
         ninfer::DeviceContext device(0);
@@ -145,17 +169,24 @@ int main() {
         require(second_copied == kSecondTensor,
                 "second device tensor payload differs from the artifact");
 
+        // The device-visible address of a mapped tensor reads the host bytes over the bus.
+        std::array<std::byte, kMappedTensor.size()> mapped_copied{};
+        CUDA_CHECK(cudaMemcpy(mapped_copied.data(), materialized.device_data(mapped),
+                              mapped_copied.size(), cudaMemcpyDeviceToHost));
+        require(mapped_copied == kMappedTensor, "mapped tensor payload differs from the artifact");
+
         const auto retained = materialized.resource_bytes(resource);
         require(std::equal(retained.begin(), retained.end(), kResource.begin(), kResource.end()),
                 "retained resource payload differs from the artifact");
 
         const auto& stats = materialized.stats();
-        require(stats.tensor_count == 2 && stats.resource_count == 1 &&
+        require(stats.tensor_count == 3 && stats.resource_count == 1 &&
+                    stats.mapped_host_bytes == kMappedTensor.size() &&
                     stats.h2d_bytes == kTensor.size() + kSecondTensor.size() &&
                     stats.retained_resource_bytes == kResource.size() &&
                     stats.file_bytes == kResource.size() +
-                                            ninfer::artifact::Reader::direct_io_alignment +
-                                            kSecondTensor.size(),
+                                            2 * ninfer::artifact::Reader::direct_io_alignment +
+                                            kMappedTensor.size(),
                 "materialization statistics are incomplete");
         require(materialized.device_arena().capacity() == plan.device_capacity_bytes &&
                     materialized.device_arena().used() == plan.device_capacity_bytes,

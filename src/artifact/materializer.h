@@ -24,6 +24,7 @@ struct MaterializationStats {
     std::uint64_t device_capacity_bytes   = 0;
     std::uint64_t retained_resource_bytes = 0;
     std::uint64_t peak_staging_bytes      = 0;
+    std::uint64_t mapped_host_bytes       = 0;
     std::size_t tensor_count              = 0;
     std::size_t resource_count            = 0;
     double upload_seconds                 = 0.0;
@@ -63,6 +64,8 @@ private:
     std::unique_ptr<DeviceArena> device_arena_;
     std::unique_ptr<PinnedHostBuffer> pinned_;
     std::vector<DeviceMaterialization> pinned_objects_;
+    // Mapped-host tensors resolve through device_data() to their device-visible address.
+    std::unique_ptr<MappedPinnedHostBuffer> mapped_;
     std::vector<ObjectStorage> objects_;
     MaterializationStats stats_;
 };
