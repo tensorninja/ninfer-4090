@@ -262,7 +262,7 @@ def main() -> int:
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--logits", type=Path, help="stored logits-<w>.bin directory")
     source.add_argument("--runner", type=Path, help="ninfer_qwen4_35b_a3b_quality_runner")
-    parser.add_argument("--kv", choices=("bf16", "int8", "rk8v4", "rk4v4", "rk2v4-e8"),
+    parser.add_argument("--kv", choices=("bf16", "int8", "rk8v4", "rk4v4"),
                         help="the runner's KV codec")
     parser.add_argument("--chunk", type=int, default=8, help="windows per runner invocation")
     parser.add_argument("--scratch", type=Path, help="runner output, emptied as it is scored")

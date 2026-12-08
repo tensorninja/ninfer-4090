@@ -116,7 +116,8 @@ per-allocation logical page capacity = L
 ```
 
 Explicit policy 使用 `M=ceil(K_main/P_main)`。Automatic policy 带有必须保留的 device headroom `R`，在
-权重加载并同步后查询剩余显存 `F`。CLI/server 的 `R` 固定为 1 GiB；Engine policy 可以显式指定该值。
+权重加载并同步后查询剩余显存 `F`。`R` 未指定时取 Package 的 `automatic_kv_headroom_bytes`（Qwen3.8-27B、Qwen3.6-35B-A3B、Inkling 2 Mini 为
+1 GiB，Qwen4-35B-A3B 为 256 MiB）；CLI/server 总是使用该 target 默认值，Engine policy 可以显式指定。
 Exact target 用同一个完整 physical candidate builder 得到：
 
 ```text
@@ -135,7 +136,9 @@ resolver 不维护模型维度或 bytes-per-token 公式，也不做 allocation 
 
 `R` 是 capacity solver 刻意不消费的 sizing headroom。CUDA allocator、context 和 module 的物理占用不全
 等同于 arena payload；因此 Instance 与 Graph 完整建立并同步后再次查询实际 free memory，并与 policy、
-planned slack 一起报告。默认 1 GiB 同时吸收这部分差值，并为同一 GPU 上后续的小额占用留下实际余量。
+planned slack 一起报告。1 GiB 默认值同时吸收这部分差值，并为同一 GPU 上后续的小额占用留下实际余量。Qwen4-35B-A3B 的
+256 MiB 让 8 lanes、`max_context=262,144`、`rk4v4` 在 24 GB 上启动（实测 Main pool 363,264 tokens，
+启动后剩余 0.33 GiB）；它基本不给同一 GPU 上的其他进程留余量。
 
 Engine 对外同时报告 configured `max_context` 和 resolved `kv_capacity=M*P_main`。最后一个 physical page
 的 rounding tail 只属于 storage padding，不能让 sequence frontier 超过 `S`。Admission 以 page-group

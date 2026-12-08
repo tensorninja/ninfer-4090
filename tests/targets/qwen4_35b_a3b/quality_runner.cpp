@@ -4,7 +4,7 @@
 //
 // IDS.npy is the quality gate's I64 [W,L] window matrix. Each window runs as one cold prefill of
 // one lane (prefill chunk L) and writes OUT_DIR/logits-<w>.bin: BF16 [L, 248077], the head's
-// logits over the token domain at every position. KV is bf16, int8, rk8v4, rk4v4 or rk2v4-e8. The
+// logits over the token domain at every position. KV is bf16, int8, rk8v4 or rk4v4. The
 // first window then runs a second time and must reproduce every logit bit (cold prefill
 // reproducibility).
 //
@@ -111,8 +111,7 @@ ninfer::KvCacheStorage parse_kv(const std::string& name) {
     if (name == "int8") { return ninfer::KvCacheStorage::Int8Group64; }
     if (name == "rk8v4") { return ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64; }
     if (name == "rk4v4") { return ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64; }
-    if (name == "rk2v4-e8") { return ninfer::KvCacheStorage::RK2V4E8; }
-    throw std::invalid_argument("KV must be bf16|int8|rk8v4|rk4v4|rk2v4-e8");
+    throw std::invalid_argument("KV must be bf16|int8|rk8v4|rk4v4");
 }
 
 std::vector<std::uint16_t> run_window(family::detail::ProgramImpl<Variant>& program,
@@ -143,7 +142,7 @@ int main(int argc, char** argv) {
     }
     if (argc != 4 && argc != 6) {
         std::cerr << "usage: " << argv[0]
-                  << " IDS.npy OUT_DIR bf16|int8|rk8v4|rk4v4|rk2v4-e8 [FIRST COUNT]\n";
+                  << " IDS.npy OUT_DIR bf16|int8|rk8v4|rk4v4 [FIRST COUNT]\n";
         return 2;
     }
     try {

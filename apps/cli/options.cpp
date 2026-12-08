@@ -154,9 +154,8 @@ std::string usage_text(const char* argv0) {
            "--vision-max-tokens sets the Vision scratchpad token capacity (default 8192).\n"
            "--draft-tokens accepts 1..5 for MTP, 1..7 for DFlash on Qwen3.8-27B, 1..15 for DFlash\n"
            "on Qwen3.6-35B-A3B, and 1..7 for DSpark.\n"
-           "--kv-capacity auto leaves " +
-           std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
-           " MiB of sizing headroom.\n"
+           "--kv-capacity auto leaves the target's sizing headroom free: 1 GiB, or 256 MiB on\n"
+           "Qwen4-35B-A3B.\n"
            "--prefix-checkpoint-policy defaults to rolling-tool.\n"
            "Continuation cache defaults to off for one-shot inference. Explicit cache tuning "
            "enables l1-l2, or l1-l2-l3 when --continuation-cache-dir is set.\n"

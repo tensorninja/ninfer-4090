@@ -345,7 +345,8 @@ values:
 - `rk8v4` keeps 8-bit keys.
 - `rk4v4` packs keys to 4 bits as well. This is the recommended long-context mode on the RTX 4090
   and fits the full native 262,144 context.
-- `rk2v4-e8` packs keys to 2 bits with a 240-root E8 codebook, for maximum capacity.
+- `rk2v4-e8` packs keys to 2 bits with a 240-root E8 codebook, for maximum capacity. Qwen4-35B-A3B
+  refuses it at startup because it fails that target's quality gate.
 
 Every 4-bit plane uses one midrise codec: its sixteen levels are the odd multiples of the group's
 FP16 scale `h = max|x| / 15`, symmetric about zero with no zero level, so both extremes of a group
@@ -355,8 +356,9 @@ decode to its absolute maximum. None of these modes is byte-equivalent to INT8. 
 the 64-token page size. `--kv-capacity auto` loads the selected weights, measures the remaining GPU
 memory, and directly chooses the largest legal page capacity for the complete enabled runtime
 layout. This includes the selected speculative backend, fixed sequence state, workspace, Vision
-request transient, and CUDA Graph allowance, while leaving the default 1 GiB automatic headroom
-unallocated. It does not probe allocations or resize the pool at request time. The single-request
+request transient, and CUDA Graph allowance. It leaves the target's automatic headroom
+unallocated: 1 GiB, or 256 MiB on Qwen4-35B-A3B. With that reserve, Qwen4 starts eight lanes with
+a 262,144-position context on `rk4v4`, sharing a 363,264-token pool. It does not probe allocations or resize the pool at request time. The single-request
 CLI normally leaves the option omitted so it follows
 `--max-context`; the distinction matters primarily to a concurrent Engine or server.
 

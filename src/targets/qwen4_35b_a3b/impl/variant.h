@@ -30,6 +30,11 @@ struct Variant {
     static constexpr bool supports_decisions           = false;
     static constexpr bool supports_lora                = false;
 
+    // rk2v4-e8 fails the runtime quality gate (docs/maintainer/qwen4-35b-a3b-artifact.md §14).
+    [[nodiscard]] static constexpr bool qualified_kv_storage(KvCacheStorage storage) noexcept {
+        return storage != KvCacheStorage::RK2V4E8;
+    }
+
     // Leaf 1, attention projection: BF16 x [hidden,T] to query/gate [4096,T], key/value [512,T]
     // and the indexer's projection [640,T] (four query heads, then the raw key).
     static void qsa_projection(const Tensor& x, const AttentionProjectionWeights& weights,

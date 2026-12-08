@@ -40,6 +40,10 @@ template <class Variant>
                                     " exceeds the qualified context " +
                                     std::to_string(Variant::maximum_context));
     }
+    if (!Variant::qualified_kv_storage(options.kv_cache)) {
+        throw std::invalid_argument("this Qwen4 target is not qualified for the requested KV cache "
+                                    "storage; use bf16, int8, rk8v4 or rk4v4");
+    }
     return PlanInputs{
         .capacity        = options.max_context,
         .max_concurrency = options.max_concurrency,

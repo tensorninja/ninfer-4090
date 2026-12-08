@@ -594,7 +594,8 @@ FP32. The agentic slice has 1,195 trained positions for Qwen4 and 846 for the 27
 The runtime gate passes for BF16, INT8, `rk8v4` and `rk4v4` KV and fails for `rk2v4-e8`, which is
 3.3× the KLD limit and 3.3 points under the top-1 limit (end to end 0.06302 / 91.86%). Its error
 is largest in the first 256 positions (0.069–0.072) and falls to 0.048 at positions 1,024–2,047.
-Each runner chunk reran one window and matched bit for bit, so the error is deterministic.
+Each runner chunk reran one window and matched bit for bit, so the error is deterministic. The
+Qwen4 Engine therefore refuses `rk2v4-e8` at startup.
 
 Storage error above each model's floor is 0.01312 for Qwen4 and 0.01067 for the 27B. Qwen4's
 excess is 1.23× the 27B's, and its raw KLD is 2.36× the 27B's. As a multiple of its own floor,
@@ -636,7 +637,7 @@ python -m tools.parity.qwen4_35b_a3b.artifact_arms --artifact ART.ninfer --out A
 # Storage rows (BF16 floor included).
 python -m tools.parity.qwen4_35b_a3b.quality --arms ARMS --arm artifact [--arm LABEL] \
   --out storage.json
-# Runtime and end-to-end rows, per KV codec (bf16, int8, rk8v4, rk4v4, rk2v4-e8).
+# Runtime and end-to-end rows, per KV codec (bf16, int8, rk8v4, rk4v4).
 NINFER_QWEN4_35B_A3B_WEIGHTS=ART.ninfer python -m tools.parity.qwen4_35b_a3b.quality \
   --arms ARMS --arm artifact --runner BUILD/tests/ninfer_qwen4_35b_a3b_quality_runner \
   --kv CODEC --scratch SCRATCH --out runtime-CODEC.json

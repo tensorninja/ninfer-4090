@@ -16,7 +16,7 @@ using namespace ninfer;
 
 template <class Package>
 void measure(artifact::Reader& reader, EngineOptions options, DeviceContext& device) {
-    options.kv_capacity = KvCapacityPolicy::automatic();
+    options.kv_capacity = KvCapacityPolicy::automatic(Package::automatic_kv_headroom_bytes);
     auto profile        = Package::resolve_weights(reader.identity());
     artifact::Binder binder(reader);
     auto plan    = Package::plan_load(binder, options, profile);
@@ -35,7 +35,7 @@ void measure(artifact::Reader& reader, EngineOptions options, DeviceContext& dev
                 options.max_context = pages * 64;
                 auto planner        = Package::make_sequence_planner(device, options, profile);
                 auto& curve         = planner.capacity_curve();
-                if (curve.reservation_bytes(pages * lanes) + kDefaultKvCapacityHeadroomBytes <=
+                if (curve.reservation_bytes(pages * lanes) + Package::automatic_kv_headroom_bytes <=
                     free) {
                     lo = pages;
                 } else {

@@ -38,20 +38,24 @@ enum class KvCapacityMode : std::uint8_t {
     Automatic,
 };
 
-inline constexpr std::size_t kDefaultKvCapacityHeadroomBytes = 1024ULL * 1024ULL * 1024ULL;
-
 struct KvCapacityPolicy {
-    KvCapacityMode mode                  = KvCapacityMode::Explicit;
-    std::uint32_t explicit_tokens        = 2048;
-    std::size_t automatic_headroom_bytes = 0;
+    KvCapacityMode mode           = KvCapacityMode::Explicit;
+    std::uint32_t explicit_tokens = 2048;
+    // Automatic sizing leaves this much device memory unplanned. Without a value the Engine uses
+    // the loaded target's default; MemorySummary::kv_capacity_headroom_bytes reports the result.
+    std::optional<std::size_t> automatic_headroom_bytes;
 
     [[nodiscard]] static constexpr KvCapacityPolicy
     explicit_capacity(std::uint32_t tokens) noexcept {
-        return KvCapacityPolicy{KvCapacityMode::Explicit, tokens, 0};
+        return KvCapacityPolicy{KvCapacityMode::Explicit, tokens, std::nullopt};
+    }
+
+    [[nodiscard]] static constexpr KvCapacityPolicy automatic() noexcept {
+        return KvCapacityPolicy{KvCapacityMode::Automatic, 0, std::nullopt};
     }
 
     [[nodiscard]] static constexpr KvCapacityPolicy
-    automatic(std::size_t headroom_bytes = kDefaultKvCapacityHeadroomBytes) noexcept {
+    automatic(std::size_t headroom_bytes) noexcept {
         return KvCapacityPolicy{KvCapacityMode::Automatic, 0, headroom_bytes};
     }
 };

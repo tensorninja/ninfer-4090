@@ -35,7 +35,7 @@ void validate_options(const EngineOptions& options) {
         if (options.kv_capacity.explicit_tokens == 0) {
             throw std::invalid_argument("Engine explicit kv_capacity must be nonzero");
         }
-        if (options.kv_capacity.automatic_headroom_bytes != 0) {
+        if (options.kv_capacity.automatic_headroom_bytes.has_value()) {
             throw std::invalid_argument(
                 "Engine explicit kv_capacity must not carry automatic headroom");
         }
@@ -104,7 +104,11 @@ ConstructedTarget construct_registered(const EngineOptions& requested, DeviceCon
     validate_lora_support<Target>(requested);
 
     // Every consumer below, and the Engine through the load summary, sees the resolved mode.
-    EngineOptions options                = requested;
+    EngineOptions options = requested;
+    if (options.kv_capacity.mode == KvCapacityMode::Automatic &&
+        !options.kv_capacity.automatic_headroom_bytes.has_value()) {
+        options.kv_capacity.automatic_headroom_bytes = Target::automatic_kv_headroom_bytes;
+    }
     runtime::VisionModeResolution vision = runtime::resolve_vision_mode(
         requested.vision_mode, requested.speculative.backend, Target::supports_dynamic_vision,
         artifact::Binder(reader).has_object(Target::vision_probe));

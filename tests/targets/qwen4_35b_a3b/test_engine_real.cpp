@@ -5,7 +5,7 @@
 //
 // NINFER_QWEN4_KV selects the KV codec (bf16 or rk4v4, default rk4v4) and NINFER_QWEN4_MAX_CONTEXT
 // the context ceiling (default 262144; BF16 KV cannot hold that on 24 GB). NINFER_QWEN4_CONCURRENCY
-// sets the lanes (default 4; eight lanes fit a 131072 ceiling but not 262144 at rk4v4). With
+// sets the lanes (default 8). With
 // NINFER_QWEN4_GREEDY_OUT set, each chat request's prompt and greedy ids are appended to that file
 // as one JSON line (user text, thinking, prompt token count, generated ids) for the oracle's
 // teacher-forced argmax.
@@ -92,7 +92,7 @@ int main() {
         const char* concurrency = std::getenv("NINFER_QWEN4_CONCURRENCY");
         options.max_concurrency = concurrency != nullptr
                                       ? static_cast<std::uint32_t>(std::stoul(concurrency))
-                                      : 4U;
+                                      : 8U;
         options.prefill_chunk   = 2048;
         options.kv_cache        = kv == "bf16" ? ninfer::KvCacheStorage::BFloat16
                                                : ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
