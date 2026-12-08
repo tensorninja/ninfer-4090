@@ -158,7 +158,9 @@ def quantize_matrix(
 
     ``importance`` is an optional nonnegative ``[K]`` vector, normally the mean
     squared calibration activation of each input column.  ``None`` weights
-    every column equally.  Padding values are zero, carry zero weight, and do
+    every column equally.  A ``[B,K]`` importance splits the rows into ``B``
+    equal consecutive blocks (the experts of a stacked expert matrix) and weights
+    block ``b`` by row ``b``.  Padding values are zero, carry zero weight, and do
     not affect a partially populated final group.
     """
 
@@ -172,9 +174,19 @@ def quantize_matrix(
 
     geometry = row_split_geometry(spec, weight.shape)
     target = pick_device() if device is None else pick_device(device)
-    weights = column_weights(importance, geometry.k, geometry.k_pad, target).reshape(
-        geometry.groups_per_row, spec.group_size
-    )
+    if importance is not None and importance.dim() == 2:
+        blocks = importance.shape[0]
+        if blocks == 0 or geometry.n % blocks:
+            raise ValueError(f"{blocks} importance blocks do not divide {geometry.n} rows")
+        block_rows = geometry.n // blocks
+        weights = torch.stack(
+            [column_weights(row, geometry.k, geometry.k_pad, target) for row in importance]
+        ).reshape(blocks, geometry.groups_per_row, spec.group_size)
+    else:
+        block_rows = geometry.n
+        weights = column_weights(importance, geometry.k, geometry.k_pad, target).reshape(
+            1, geometry.groups_per_row, spec.group_size
+        )
     codes = torch.empty(
         (geometry.n, geometry.groups_per_row, spec.group_size),
         dtype=torch.int8,
@@ -196,7 +208,12 @@ def quantize_matrix(
             padded[:, : geometry.k].copy_(logical)
             logical = padded
         grouped = logical.reshape(stop - start, geometry.groups_per_row, spec.group_size)
-        codes[start:stop], scales[start:stop] = _search_chunk(grouped, weights, spec)
+        if weights.shape[0] == 1:
+            chunk_weights = weights[0]
+        else:
+            rows = torch.arange(start, stop, device=target) // block_rows
+            chunk_weights = weights[rows]
+        codes[start:stop], scales[start:stop] = _search_chunk(grouped, chunk_weights, spec)
     return QuantizedMatrix(codes=codes, scales=scales)
 
 

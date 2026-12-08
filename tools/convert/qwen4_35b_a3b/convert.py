@@ -4,13 +4,18 @@ Canonical invocation (pinned Qwen4 environment, repository root)::
 
     PYTHONPATH=. /volume/venvs/qwen4-ref/bin/python -m tools.convert.qwen4_35b_a3b.convert \
       --model /volume/models/Qwen4-35B-A3B \
+      --importance /volume/models/calibration/qwen4_35b_a3b/importance-20261207.safetensors \
       --out /volume/models/qwen4_35b_a3b.ninfer \
       --quality /volume/work/qwen4/convert/quality.json
 
+The importance file comes from :mod:`tools.convert.qwen4_35b_a3b.calibrate`; every
+object it names is encoded with its per-column (per-expert for the routed
+experts) importance, the rest with equal column weights.
+
 The PLE n-gram table is the last object and the only one whose format varies.
-``--reuse BASE`` copies every other object byte for byte from an artifact of the
-same recipe and encodes only the table, so switching ``--ple-format`` costs one
-pass over the 128 table shards instead of a full conversion.
+``--reuse BASE`` copies every object the importance does not weight byte for byte
+from an artifact with the same directory, including the table when ``BASE``
+stores it in ``--ple-format``; only the remaining objects are encoded.
 """
 
 from __future__ import annotations
@@ -28,12 +33,13 @@ from tools.artifact.container import Artifact, ArtifactIdentity, ArtifactWriter
 from tools.artifact.layouts import row_record_bytes
 from tools.convert.common import conversion as family_conversion
 from tools.convert.common.quantize import pick_device, quantize_and_encode_records
+from tools.convert.qwen3_8_27b.calibrate import Importance
 from tools.convert.common.safetensors import ShardReader
 
-from . import inventory, recipe
+from . import calibrate, inventory, recipe
 
 
-RECIPE_ID = "qwen4_35b_a3b-v1"
+RECIPE_ID = "qwen4_35b_a3b-v2"
 ENCODER_PROFILE = "WEIGHTED_SCALE_SEARCH_F16_RECIP_RNE_V2"
 # Resident-weight budget of the 24 GB plan: ~20.6 GiB, leaving room for 262,144
 # positions of rk4v4 KV with index keys plus workspace.
@@ -258,8 +264,11 @@ def _ple_table_chunks(
         del records
 
 
-def _reusable_base(base: Artifact, objects) -> None:
-    """Require ``base`` to hold every non-table object with an identical descriptor."""
+def _reusable_base(base: Artifact, objects) -> bool:
+    """Require ``base`` to hold every non-table object with an identical descriptor.
+
+    Returns whether its n-gram table is stored in the planned format as well.
+    """
 
     if (base.identity.model_id, base.identity.weights_id) != (
         inventory.MODEL_ID,
@@ -270,6 +279,8 @@ def _reusable_base(base: Artifact, objects) -> None:
         stored = base.find(planned.name)
         if planned.to_json() | {"offset": 0} != stored.to_json() | {"offset": 0}:
             raise ValueError(f"--reuse artifact object {planned.name} differs from the plan")
+    table = objects[-1]
+    return table.to_json() | {"offset": 0} == base.find(table.name).to_json() | {"offset": 0}
 
 
 def _quality_summary(path: Path) -> dict[str, object]:
@@ -313,6 +324,8 @@ def build_conversion_report(
     device: torch.device,
     ple_format: str,
     quality: Mapping[str, object] | None,
+    importance: Importance,
+    importance_path: Path,
 ) -> dict[str, object]:
     report = family_conversion.build_conversion_report(
         identity=ArtifactIdentity(inventory.MODEL_ID, inventory.WEIGHTS_ID),
@@ -353,6 +366,12 @@ def build_conversion_report(
         "format_bytes": dict(EXPECTED_PLE_TABLE_BYTES),
         "hash": dict(ple_hash),
     }
+    report["calibration"] = {
+        "path": str(importance_path.resolve()),
+        "sha256": importance.sha256,
+        "weighted_objects": len(importance.vectors),
+        "manifest": importance.manifest,
+    }
     report["quality"] = quality
     return report
 
@@ -361,6 +380,7 @@ def convert(
     model_dir: Path,
     out_path: Path,
     *,
+    importance_path: Path,
     ple_format: str,
     quality_path: Path | None,
     reuse: Path | None,
@@ -378,6 +398,7 @@ def convert(
     config_summary = validate_config(family_conversion.load_json(model_dir / "config.json"))
     preflight_inventory()
     source, ple_hash = recipe.preflight_sources(model_dir)
+    importance = calibrate.load_importance(importance_path)
     quality = None if quality_path is None else _quality_summary(quality_path)
     resources = {resource.name: resource.data for resource in load_resources(model_dir)}
     plan = family_conversion.build_object_plan(inventory.object_specs(ple_format), resources)
@@ -399,14 +420,16 @@ def convert(
             report_path, previous["arguments"] | {"quality": str(quality_path)},
             model_dir, out_path, config_summary, source, ple_hash, plan.objects,
             previous["elapsed_seconds"], resolved_device, ple_format, quality,
+            importance, importance_path,
         )
 
     device_specs = {spec.name: spec for spec in inventory.DEVICE_TENSOR_SPECS}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     base = Artifact.open(reuse) if reuse is not None else None
+    reuse_table = False
     try:
         if base is not None:
-            _reusable_base(base, plan.objects)
+            reuse_table = _reusable_base(base, plan.objects)
         with (
             ShardReader.from_index(model_dir / "model.safetensors.index.json") as reader,
             ArtifactWriter(
@@ -414,7 +437,8 @@ def convert(
             ) as writer,
         ):
             for index, obj in enumerate(plan.objects[:-1], start=1):
-                if base is not None:
+                weights = importance.vectors.get(obj.name)
+                if base is not None and weights is None:
                     payload = base.payload(obj.name)
                 elif obj.name in resources:
                     payload = resources[obj.name]
@@ -424,7 +448,7 @@ def convert(
                         recipe.DEVICE_RECIPES_BY_NAME[obj.name], reader
                     )
                     payload = family_conversion.encode_tensor_payload(
-                        tensor, spec, resolved_device
+                        tensor, spec, resolved_device, weights
                     )
                     del tensor
                 writer.write(obj.name, payload)
@@ -432,7 +456,9 @@ def convert(
                 print(f"[{index}/{len(plan.objects)}] {obj.name}", flush=True)
             writer.write(
                 inventory.PLE_TABLE_OBJECT,
-                _ple_table_chunks(reader, ple_format, resolved_device),
+                base.payload(inventory.PLE_TABLE_OBJECT)
+                if reuse_table
+                else _ple_table_chunks(reader, ple_format, resolved_device),
             )
             print(f"[{len(plan.objects)}/{len(plan.objects)}] {inventory.PLE_TABLE_OBJECT}",
                   flush=True)
@@ -443,6 +469,7 @@ def convert(
     elapsed = time.perf_counter() - started
     arguments = {
         "model": str(model_dir),
+        "importance": str(importance_path),
         "out": str(out_path),
         "ple_format": ple_format,
         "quality": None if quality_path is None else str(quality_path),
@@ -451,13 +478,13 @@ def convert(
     }
     return _write_report(
         report_path, arguments, model_dir, out_path, config_summary, source, ple_hash,
-        plan.objects, elapsed, resolved_device, ple_format, quality,
+        plan.objects, elapsed, resolved_device, ple_format, quality, importance, importance_path,
     )
 
 
 def _write_report(
     report_path, arguments, model_dir, out_path, config_summary, source, ple_hash,
-    objects, elapsed, device, ple_format, quality,
+    objects, elapsed, device, ple_format, quality, importance, importance_path,
 ) -> Path:
     final_bytes = out_path.stat().st_size
     report = build_conversion_report(
@@ -473,6 +500,8 @@ def _write_report(
         device=device,
         ple_format=ple_format,
         quality=quality,
+        importance=importance,
+        importance_path=importance_path,
     )
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"complete: {final_bytes} bytes; report={report_path}", flush=True)
@@ -486,13 +515,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument(
+        "--importance", required=True, type=Path, help="calibrate.py importance file"
+    )
+    parser.add_argument(
         "--ple-format", choices=inventory.PLE_TABLE_FORMATS, default=inventory.DEFAULT_PLE_FORMAT
     )
     parser.add_argument(
         "--quality", type=Path, help="quality.py report to embed; its gate selects the format"
     )
     parser.add_argument(
-        "--reuse", type=Path, help="artifact whose non-table objects are copied unchanged"
+        "--reuse", type=Path, help="artifact whose unweighted objects are copied unchanged"
     )
     parser.add_argument("--device", default="cuda")
     parser.add_argument(
@@ -502,6 +534,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     convert(
         args.model,
         args.out,
+        importance_path=args.importance,
         ple_format=args.ple_format,
         quality_path=args.quality,
         reuse=args.reuse,

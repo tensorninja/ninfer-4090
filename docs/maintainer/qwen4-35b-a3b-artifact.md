@@ -76,9 +76,12 @@ weights live under `model.language_model.layers.1.ple`.
 The MTP routed experts use the Text expert formats (`Q4G64_F16S`/`Q5G64_F16S`), not 3.6's W8: W8
 MTP experts would cost 0.37 GiB more and break the device budget.
 
-Every quantized tensor uses encoder profile `WEIGHTED_SCALE_SEARCH_F16_RECIP_RNE_V2` with equal
-column weights. Matrices use `row-split-k128-v1`, the PLE table uses `row-record-k128-v1`, and every
-direct tensor uses `contiguous-le-v1`.
+Every quantized tensor uses encoder profile `WEIGHTED_SCALE_SEARCH_F16_RECIP_RNE_V2`. Each
+row-split Text and MTP matrix except the token embedding weights its scale search by calibrated
+per-column importance (Section 12); the stacked routed experts use one importance row per expert.
+The token embedding, Vision and the PLE table use equal column weights. Matrices use
+`row-split-k128-v1`, the PLE table uses `row-record-k128-v1`, and every direct tensor uses
+`contiguous-le-v1`.
 
 ### 3.2 Placement
 
@@ -394,22 +397,52 @@ hyper-connections and dense Text objects, larger than the estimate, absorb. The 
 
 ## 12. Conversion
 
+Conversion has two steps, both under `flock /tmp/gpu-big.lock`. Calibration comes first:
+
+```sh
+PYTHONPATH=. /volume/venvs/qwen4-ref/bin/python -m tools.convert.qwen4_35b_a3b.calibrate \
+  --model /volume/models/Qwen4-35B-A3B \
+  --corpus /volume/models/calibration/qwen3_8_27b/corpus-20261112.jsonl \
+  --out /volume/models/calibration/qwen4_35b_a3b/importance-20261207.safetensors
+```
+
+It takes the calibration windows of `tools.convert.qwen3_8_27b.calibrate.load_corpus`: 64 × 2048
+tokens per domain, 524,288 tokens in total, rendered with the checkpoint's compatibility template.
+The 48 held-out windows that Section 13 scores never enter calibration. The BF16 oracle
+(`tools/reference/qwen4_35b_a3b`) runs layer-streamed over them, then the final mixer and the MTP
+layer as `score.stream` runs them. For every row-split Text and MTP matrix except the token
+embedding, the file stores the mean squared input activation of each input column, `float32[K]`,
+keyed by object name (`ninfer-importance-v1`, with the corpus manifest in the metadata). A fused
+object pools the inputs of its sources, which all read the same activation.
+
+The routed experts get one row per expert, `float32[256,K]`. Gate/up reads the tokens routed to
+the expert, and down reads that expert's SwiGLU output. Each routed token is weighted by the square
+of its renormalized top-8 weight, since that weight scales the expert's output, so the weighted
+mean tracks the expected squared output error. An expert with fewer than 256 routed tokens takes
+the layer's pooled statistics: the all-token MoE input for gate/up, and the pooled weighted SwiGLU
+output for down. The manifest records the token counts and fallbacks per object.
+
+Then the conversion:
+
 ```sh
 PYTHONPATH=. /volume/venvs/qwen4-ref/bin/python -m tools.convert.qwen4_35b_a3b.convert \
   --model /volume/models/Qwen4-35B-A3B \
+  --importance /volume/models/calibration/qwen4_35b_a3b/importance-20261207.safetensors \
   --out /volume/models/qwen4_35b_a3b.ninfer \
   --ple-format Q4G64_F16S \
   --quality /volume/work/qwen4/convert/quality.json
 ```
 
-Run it under `flock /tmp/gpu-big.lock`: the encoder needs well over 10 GiB of device memory for the
-Q6 output head. Shards stream one tensor at a time. The table streams shard by shard, so the
+`--importance` is required. Every object the file names is encoded with its importance, and the
+rest with equal column weights. The encoder needs well over 10 GiB of device memory for the Q6
+output head. Shards stream one tensor at a time. The table streams shard by shard, so the
 converter never holds the checkpoint or the table in memory.
 
-`--reuse BASE.ninfer --ple-format W8G32_F16S --out OTHER.ninfer` produces the other table variant.
-It checks that every non-table descriptor of `BASE` matches the plan, copies those payloads byte
-for byte, and encodes only the table. `--report-only` rewrites the report of an existing artifact,
-for example after a later measurement.
+`--reuse BASE.ninfer` checks that every non-table descriptor of `BASE` matches the plan. It then
+copies byte for byte every object the importance does not weight, plus the table when `BASE`
+stores it in `--ple-format`, and encodes only the rest. With another `--ple-format` it produces the
+other table variant. `--report-only` rewrites the report of an existing artifact, for example after
+a later measurement.
 
 Before writing, the converter validates the config facts that fix storage, the object counts and
 byte totals, recipe coverage (every checkpoint tensor consumed once), the checkpoint's names,
@@ -417,7 +450,8 @@ shapes and dtypes, the PLE hash buffers, and the frontend hashes.
 
 The report `<out>.conversion.json` records:
 
-- identity, recipe id `qwen4_35b_a3b-v1`, converter revision and environment;
+- identity, recipe id `qwen4_35b_a3b-v2`, converter revision and environment;
+- `calibration`: the importance file's path, SHA-256, weighted object count and manifest;
 - config summary, source preflight, object, format and layout statistics, and file bytes;
 - `storage`: encoder profile, device tensor and arena bytes, the budget, per-group bytes, the Q6
   layer set, and the GGUF evidence;
