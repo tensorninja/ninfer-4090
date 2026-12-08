@@ -7,6 +7,7 @@
 #include "runtime/generation/output_stream.h"
 #include "targets/qwen4/impl/frontend/encoder.h"
 #include "targets/qwen4/impl/frontend/output_session.h"
+#include "text/unicode.h"
 
 #include <algorithm>
 #include <chrono>
@@ -137,7 +138,44 @@ void PublishedOutput::append(OutputChannel channel, std::string_view text) {
     deltas_.push_back(OutputDelta{.channel = channel, .text = std::string(text)});
 }
 
+void PublishedOutput::append_call(std::string name, std::string arguments_json) {
+    deltas_.push_back(
+        OutputDelta{.channel   = OutputChannel::ToolCall,
+                    .tool_call = ToolCall{.name           = std::move(name),
+                                          .arguments_json = std::move(arguments_json)}});
+}
+
 // ------------------------------------------------------------------------- generation output
+
+namespace {
+
+std::size_t channel_index(OutputChannel channel) noexcept {
+    return channel == OutputChannel::Reasoning ? 0 : 1;
+}
+
+OutputChannel other_channel(OutputChannel channel) noexcept {
+    return channel == OutputChannel::Reasoning ? OutputChannel::Content : OutputChannel::Reasoning;
+}
+
+} // namespace
+
+// The earliest stop-string match of a round: fewest committed tokens, then the earliest byte,
+// then the first declared string. `output` is the round's publication up to the match.
+struct GenerationOutput::StopMatch {
+    bool found                      = false;
+    std::uint32_t committed_tokens  = 0;
+    std::uint64_t byte_cut          = 0;
+    std::uint32_t declaration_order = 0;
+    PublishedOutput output;
+
+    [[nodiscard]] bool preceded_by(std::uint32_t tokens, std::uint64_t cut,
+                                   std::uint32_t order) const noexcept {
+        if (!found) { return true; }
+        if (tokens != committed_tokens) { return tokens < committed_tokens; }
+        if (cut != byte_cut) { return cut < byte_cut; }
+        return order < declaration_order;
+    }
+};
 
 GenerationOutput::GenerationOutput(std::shared_ptr<const text::BytePairTokenizer> tokenizer,
                                    std::optional<ReasoningMode> reasoning,
@@ -146,9 +184,6 @@ GenerationOutput::GenerationOutput(std::shared_ptr<const text::BytePairTokenizer
     : tokenizer_(std::move(tokenizer)), policy_(std::move(policy)), raw_(output.raw),
       state_(std::make_unique<State>()) {
     if (tokenizer_ == nullptr) { throw std::invalid_argument("output session needs a tokenizer"); }
-    if (!policy_.strings.empty()) {
-        throw std::invalid_argument("Qwen4 stop strings are not available yet");
-    }
     if (raw_) { policy_.publish_stop_token = true; }
     if (reasoning && !raw_) {
         state_->parser.emplace(*tokenizer_, *reasoning, std::move(tools));
@@ -156,44 +191,89 @@ GenerationOutput::GenerationOutput(std::shared_ptr<const text::BytePairTokenizer
     }
 }
 
-void GenerationOutput::feed(State& state, PublishedOutput& out, TokenId token) const {
+void GenerationOutput::emit(State& state, PublishedOutput& out, OutputChannel channel,
+                            std::string_view text, std::uint32_t count, StopMatch* match) const {
+    if (text.empty()) { return; }
+    if (channel != state.channel) {
+        std::string& held = state.stop_pending[channel_index(state.channel)];
+        out.append(state.channel, held);
+        held.clear();
+        state.channel = channel;
+    }
+    std::string& pending = state.stop_pending[channel_index(channel)];
+    std::string combined = pending;
+    combined.append(text);
+    const std::uint64_t combined_start = state.decoded_bytes - pending.size();
+
+    std::size_t hold = 0;
+    for (std::size_t order = 0; order < policy_.strings.size(); ++order) {
+        const StopString& stop = policy_.strings[order];
+        if (stop.channel != channel) { continue; }
+        hold = std::max(hold, runtime::generation::longest_suffix_prefix(combined, stop.text));
+        if (match == nullptr) { continue; }
+        const std::size_t found = combined.find(stop.text);
+        if (found == std::string::npos) { continue; }
+        const std::uint64_t cut = combined_start + found;
+        if (!match->preceded_by(count, cut, static_cast<std::uint32_t>(order))) { continue; }
+        PublishedOutput candidate = out;
+        candidate.append(channel, std::string_view(combined).substr(0, found));
+        if (stop.include_in_output) { candidate.append(channel, stop.text); }
+        *match = StopMatch{.found             = true,
+                           .committed_tokens  = count,
+                           .byte_cut          = cut,
+                           .declaration_order = static_cast<std::uint32_t>(order),
+                           .output            = std::move(candidate)};
+    }
+    out.append(channel, std::string_view(combined).substr(0, combined.size() - hold));
+    pending = combined.substr(combined.size() - hold);
+    state.decoded_bytes += text.size();
+}
+
+// Publishes the text held for a partial stop-string match, the last routed channel first.
+void GenerationOutput::release(State& state, PublishedOutput& out) const {
+    for (const OutputChannel channel : {state.channel, other_channel(state.channel)}) {
+        std::string& held = state.stop_pending[channel_index(channel)];
+        out.append(channel, held);
+        held.clear();
+    }
+}
+
+void GenerationOutput::feed(State& state, PublishedOutput& out, TokenId token, std::uint32_t count,
+                            StopMatch* match) const {
     if (state.reasoning) {
         state.reasoning_tokens += 1;
         if (token == kEndThink) { state.reasoning = false; }
     }
     if (state.parser) {
-        const ParsedDelta delta = state.parser->push(std::span<const TokenId>(&token, 1));
-        out.append(OutputChannel::Reasoning, delta.reasoning);
-        out.append(OutputChannel::Content, delta.content);
-        for (const ParsedToolCall& call : delta.calls) {
-            out.append(OutputChannel::Content, "<tool_call>\n{\"name\": " +
-                                                   text::pyjson::dumps(text::pyjson::Value::string(
-                                                       call.name)) +
-                                                   ", \"arguments\": " + call.arguments_json +
-                                                   "}\n</tool_call>");
+        ParsedDelta delta = state.parser->push(std::span<const TokenId>(&token, 1));
+        emit(state, out, OutputChannel::Reasoning, delta.reasoning, count, match);
+        emit(state, out, OutputChannel::Content, delta.content, count, match);
+        if (!delta.calls.empty()) { release(state, out); }
+        for (ParsedToolCall& call : delta.calls) {
+            out.append_call(std::move(call.name), std::move(call.arguments_json));
         }
         return;
     }
-    const std::string bytes = tokenizer_->decode_token_bytes(token);
-    state.utf8_pending.append(bytes);
+    state.utf8_pending.append(tokenizer_->decode_token_bytes(token));
     std::string text;
     const std::size_t consumed =
         runtime::generation::append_lossy_utf8(state.utf8_pending, false, text);
     state.utf8_pending.erase(0, consumed);
-    out.append(OutputChannel::Content, text);
+    emit(state, out, OutputChannel::Content, text, count, match);
 }
 
-void GenerationOutput::finish(State& state, PublishedOutput& out) const {
+void GenerationOutput::finish(State& state, PublishedOutput& out, std::uint32_t count) const {
     if (state.parser) {
         const ParsedDelta delta = state.parser->finish();
-        out.append(OutputChannel::Reasoning, delta.reasoning);
-        out.append(OutputChannel::Content, delta.content);
+        emit(state, out, OutputChannel::Reasoning, delta.reasoning, count, nullptr);
+        emit(state, out, OutputChannel::Content, delta.content, count, nullptr);
     } else if (!state.utf8_pending.empty()) {
         std::string text;
         (void)runtime::generation::append_lossy_utf8(state.utf8_pending, true, text);
         state.utf8_pending.clear();
-        out.append(OutputChannel::Content, text);
+        emit(state, out, OutputChannel::Content, text, count, nullptr);
     }
+    release(state, out);
     state.terminal = true;
 }
 
@@ -219,16 +299,30 @@ runtime::OutputDecision GenerationOutput::preview(std::span<const TokenId> token
         }
         const bool stop = std::find(policy_.token_ids.begin(), policy_.token_ids.end(), token) !=
                           policy_.token_ids.end();
-        if (!stop || policy_.publish_stop_token) { feed(*preview_state_, preview_output_, token); }
+        if (stop && !policy_.publish_stop_token) {
+            finish(*preview_state_, preview_output_, count);
+            return runtime::OutputDecision{.accepted_tokens = count,
+                                           .finish_reason   = FinishReason::StopToken};
+        }
+        StopMatch match;
+        feed(*preview_state_, preview_output_, token, count, &match);
+        if (match.found) {
+            preview_state_->stop_pending = {};
+            preview_state_->utf8_pending.clear();
+            preview_state_->terminal = true;
+            preview_output_          = std::move(match.output);
+            return runtime::OutputDecision{.accepted_tokens = match.committed_tokens,
+                                           .finish_reason   = FinishReason::StopString};
+        }
         if (stop) {
-            finish(*preview_state_, preview_output_);
+            finish(*preview_state_, preview_output_, count);
             return runtime::OutputDecision{.accepted_tokens = count,
                                            .finish_reason   = FinishReason::StopToken};
         }
     }
     const auto count = static_cast<std::uint32_t>(tokens.size());
     if (tokens.size() == budget_remaining) {
-        finish(*preview_state_, preview_output_);
+        finish(*preview_state_, preview_output_, count);
         return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = limit_reason};
     }
     return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = FinishReason::None};
@@ -245,7 +339,7 @@ runtime::OutputDecision GenerationOutput::preview_terminal(FinishReason reason) 
     }
     preview_state_ = std::make_unique<State>(*state_);
     preview_output_.clear();
-    finish(*preview_state_, preview_output_);
+    finish(*preview_state_, preview_output_, 0);
     return runtime::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
 }
 
@@ -427,18 +521,23 @@ std::uint32_t Frontend::count_text_tokens(std::string_view text) const {
     return static_cast<std::uint32_t>(impl_->tokenizer->encode(text).size());
 }
 
-PromptCapabilities Frontend::prompt_capabilities() const noexcept {
+PromptCapabilities prompt_capabilities(bool vision_enabled) noexcept {
     PromptCapabilities out;
-    out.enable_thinking                 = true;
-    out.reasoning_effort.low            = true;
-    out.reasoning_effort.medium         = true;
-    out.reasoning_effort.high           = true;
-    out.reasoning_effort.xhigh          = true;
-    out.reasoning_effort.minimal        = true;
-    out.reasoning_effort.default_effort = ReasoningEffort{ReasoningEffort::High};
-    out.tool_call_format                = ToolCallFormat::Qwen;
-    out.media_input                     = impl_->vision_enabled;
+    out.enable_thinking         = true;
+    out.reasoning_effort.low    = true;
+    out.reasoning_effort.medium = true;
+    out.reasoning_effort.high   = true;
+    out.reasoning_effort.xhigh  = true;
+    // The encoder has off, low, high and xhigh: minimal renders off, medium renders high.
+    out.reasoning_effort.minimal_disables_thinking = true;
+    out.reasoning_effort.default_effort            = ReasoningEffort{ReasoningEffort::High};
+    out.tool_call_format                           = ToolCallFormat::Native;
+    out.media_input                                = vision_enabled;
     return out;
+}
+
+PromptCapabilities Frontend::prompt_capabilities() const noexcept {
+    return qwen4::prompt_capabilities(impl_->vision_enabled);
 }
 
 GenerationOutput Frontend::make_output_session(const PreparedPrompt& prompt,
@@ -447,7 +546,19 @@ GenerationOutput Frontend::make_output_session(const PreparedPrompt& prompt,
     StopPolicy policy;
     policy.include_model_defaults = caller_stop.include_model_defaults;
     policy.publish_stop_token     = caller_stop.publish_stop_token;
-    policy.strings                = caller_stop.strings;
+    for (const StopString& stop : caller_stop.strings) {
+        if (stop.text.empty()) { throw std::invalid_argument("stop string must not be empty"); }
+        if (stop.channel == OutputChannel::ToolCall) {
+            throw std::invalid_argument("stop strings match content or reasoning, not tool calls");
+        }
+        (void)text::unicode_internal::utf8_codepoints(stop.text, "stop string");
+        const bool duplicate = std::any_of(
+            policy.strings.begin(), policy.strings.end(), [&](const StopString& existing) {
+                return existing.text == stop.text && existing.channel == stop.channel &&
+                       existing.include_in_output == stop.include_in_output;
+            });
+        if (!duplicate) { policy.strings.push_back(stop); }
+    }
     const auto add = [&](TokenId token) {
         if (!impl_->tokenizer->is_valid_token(token)) {
             throw std::invalid_argument("stop token id is outside the Qwen4 vocabulary: " +

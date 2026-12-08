@@ -14,6 +14,7 @@
 namespace {
 
 using Json = nlohmann::ordered_json;
+using ninfer::serve::NativeToolCallStream;
 using ninfer::serve::QwenToolCallStream;
 using ninfer::serve::ToolCall;
 using ninfer::serve::ToolCallEvents;
@@ -613,6 +614,33 @@ int test_name_limits() {
     return failures;
 }
 
+// A native target (Qwen4) already parsed its calls from control tokens: content passes through
+// byte for byte, including call markup the model wrote as ordinary text, and each call gets an id,
+// its exact arguments as one delta, and its end.
+int test_native_calls() {
+    int failures = 0;
+    Parsed parsed;
+    NativeToolCallStream stream(&parsed.events);
+    const std::string literal = "Use <tool_call>\n<function=get_weather> to call.\n";
+    stream.feed(literal);
+    stream.call(ninfer::ToolCall{.name = "get_weather", .arguments_json = R"({"city": "Paris"})"});
+    stream.call(ninfer::ToolCall{.name = "bash", .arguments_json = R"({"code": "ls", "n": 9})"});
+    parsed.result = stream.finish();
+    failures += check_events(parsed, "native");
+    failures += check(parsed.result.content == literal, "native content is not passed through");
+    failures += check(
+        parsed.result.tool_calls.size() == 2 && parsed.result.tool_calls[0].name == "get_weather" &&
+            parsed.result.tool_calls[0].arguments_json == R"({"city": "Paris"})" &&
+            parsed.result.tool_calls[1].arguments_json == R"({"code": "ls", "n": 9})" &&
+            parsed.result.tool_calls[0].id != parsed.result.tool_calls[1].id,
+        "native calls keep their names, arguments and distinct ids");
+    failures +=
+        check(parsed.events.calls.size() == 2 && parsed.events.calls[0].argument_events == 1 &&
+                  parsed.events.calls[1].ended,
+              "native calls stream as begin, one argument delta, and end");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -629,6 +657,7 @@ int main() {
     failures += test_bare_tool_close_completes();
     failures += test_hermes_calls();
     failures += test_name_limits();
+    failures += test_native_calls();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

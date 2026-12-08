@@ -297,6 +297,22 @@ select the corresponding template effort when available. The other OpenAI protoc
 `enable_thinking` controls the same new-turn thinking switch; a contradictory combination with
 `reasoning_effort` returns `conflicting_template_option`.
 
+Qwen4-35B-A3B has no template resource. Its encoder writes the system line `Reasoning effort is
+set to {off|low|high|xhigh}.`, and the server maps the OpenAI names onto it:
+
+| `reasoning_effort` | Qwen4 effort | Sampling preset |
+|---|---|---|
+| `none`, `minimal` | `off` (the turn opens with an empty `<think></think>`) | non-thinking |
+| `low` | `low` | thinking |
+| `medium`, `high`, omitted | `high` | thinking |
+| `xhigh` | `xhigh` | thinking |
+| `max`, a number | rejected with `reasoning_effort_not_supported` | |
+
+`minimal` with `enable_thinking: true` returns `conflicting_template_option`. Anthropic thinking
+follows the same rule as on the other targets: `disabled` selects `off`, while `enabled` (whatever
+its `budget_tokens`) and `adaptive` keep `high` unless `output_config.effort` names `low`,
+`medium`, `high` or `xhigh`.
+
 Inkling accepts all seven names. Its template writes a system message with level `0` (none),
 `0.1` (minimal), `0.2` (low), `0.7` (medium), `0.9` (high), or `0.99` (xhigh and max).
 The default is `0.9`. Chat `reasoning_effort` and Responses `reasoning.effort` also accept a JSON
@@ -1528,6 +1544,17 @@ The server announces the call when it reads the `args` key and colon, streams th
 written, and completes the call at the end marker. Text after a call remains visible. Inkling's
 thinking blocks stay on the reasoning channel, outside the tool parser.
 
+Qwen4-35B-A3B writes the XML form below too, but the engine parses its calls from the
+`<tool_call>` and `</tool_call>` control tokens, as the model's reference detector does. Call
+markup written with ordinary tokens stays content. The server publishes a call when its
+`</tool_call>` arrives: the announcement, all of its arguments as one fragment, and its end at
+once. Its arguments are the
+detector's JSON: each value is converted by its declared parameter type, and a value that does not
+fit that type stays a string. Text before the first call streams as content, nothing after a call
+is published except further calls, and a call the output ends inside is dropped. Stop strings match
+content and reasoning text, never a call. These calls do not depend on the request declaring tools.
+The rest of this section describes the Qwen3.8 parser.
+
 Qwen writes a call in the template's XML form:
 
 ```text
@@ -1688,7 +1715,9 @@ are errors. Delete and cancel routes accept no query parameters.
 Engine selects sampling defaults from the loaded model and the request's resolved thinking mode.
 Qwen3.8-27B uses `1.0/0.95/20/0/0` for
 temperature/top-p/top-k/min-p/presence penalty in thinking mode and `0.7/0.80/20/0/1.5` in
-non-thinking mode. Qwen3.6-35B-A3B differs only in its thinking presence penalty, which is `1.5`.
+non-thinking mode. Qwen4-35B-A3B uses the same two presets, and its efforts `none` and `minimal`
+select the non-thinking one. Qwen3.6-35B-A3B differs only in its thinking presence penalty, which
+is `1.5`.
 Frequency penalty is `0` for all registered presets. Process flags override registered values,
 request fields override process flags, and `--greedy` finally forces temperature `0`. An unprefixed
 flag applies to both modes, so `--temperature 0.6` alone also replaces the non-thinking preset's

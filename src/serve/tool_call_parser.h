@@ -133,4 +133,21 @@ private:
     ToolCallStreamResult result_;
 };
 
+// The serving side of ToolCallFormat::Native. The target parsed each call from control tokens,
+// so content passes through unchanged, and each call gets an id, its complete arguments as one
+// delta, and its end at once.
+class NativeToolCallStream {
+public:
+    explicit NativeToolCallStream(ToolCallEvents* events = nullptr) : events_(events) {}
+
+    void feed(std::string_view text);
+    void call(const ninfer::ToolCall& call);
+    [[nodiscard]] ToolCallStreamResult finish();
+
+private:
+    ToolCallEvents* events_ = nullptr;
+    bool finished_          = false;
+    ToolCallStreamResult result_;
+};
+
 } // namespace ninfer::serve

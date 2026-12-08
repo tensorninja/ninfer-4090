@@ -26,6 +26,9 @@ statistics are written to stderr, so stdout can be redirected independently:
   > answer.txt 2> run.log
 ```
 
+Qwen4-35B-A3B parses tool calls by token id and prints each finished call on stdout as one line:
+`tool_call NAME ARGUMENTS_JSON`.
+
 Thinking is enabled by default. If the chat template embedded in the loaded artifact exposes
 reasoning effort, `--reasoning-effort low|medium|xhigh` selects it; omitting the option uses the
 template's default. An artifact whose template does not expose effort rejects the option. Add

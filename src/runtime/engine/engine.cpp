@@ -563,11 +563,16 @@ Engine& Engine::operator=(Engine&&) noexcept = default;
 
 PreparedPrompt Engine::prepare(PromptInput input) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    const SamplingMode sampling_mode =
+    SamplingMode sampling_mode =
         input.options.enable_thinking ? SamplingMode::Thinking : SamplingMode::NonThinking;
     return visit_target<PreparedPrompt>(
         impl_->active, [&](auto& target) -> PreparedPrompt {
             auto prepared      = target.loaded->frontend.prepare(std::move(input));
+            // A frontend that resolves the thinking mode from more than the switch (Qwen4 maps
+            // efforts none and minimal to its non-thinking turn) reports the mode it rendered.
+            if constexpr (requires { prepared.sampling_mode(); }) {
+                sampling_mode = prepared.sampling_mode();
+            }
             PromptSummary info = prepared.summary();
             if (info.prompt_tokens > target.capacity) {
                 throw RequestError(RequestErrorKind::ContextLengthExceeded,

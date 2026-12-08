@@ -6,6 +6,9 @@
 #if NINFER_BUILD_QWEN3_6_35B_A3B
 #    include <ninfer/targets/qwen3_6_35b_a3b/package.h>
 #endif
+#if NINFER_BUILD_QWEN4_35B_A3B
+#    include <ninfer/targets/qwen4_35b_a3b/package.h>
+#endif
 
 #include <cmath>
 #include <iostream>
@@ -121,6 +124,29 @@ int main() {
     failures += check(same_preset(qwen3_6_35.thinking, moe_thinking) &&
                           same_preset(qwen3_6_35.non_thinking, dense_non_thinking),
                       "Qwen3.6-35B-A3B defaults mismatch");
+#endif
+
+#if NINFER_BUILD_QWEN4_35B_A3B
+    // Qwen4's model card: the thinking preset of generation_config.json, and the non-thinking one
+    // that efforts none and minimal select. A client field always wins over the preset.
+    using Qwen4                               = ninfer::targets::qwen4_35b_a3b::Package;
+    const ninfer::ModelSamplingDefaults qwen4 = Qwen4::sampling_defaults(Qwen4::model_id);
+    failures += check(same_preset(qwen4.thinking, dense_thinking) &&
+                          same_preset(qwen4.non_thinking, dense_non_thinking),
+                      "Qwen4-35B-A3B defaults mismatch");
+    const ninfer::ResolvedSamplingParameters qwen4_off = ninfer::runtime::resolve_sampling(
+        qwen4, ninfer::SamplingMode::NonThinking, ninfer::SamplingOverrides{});
+    failures += check(qwen4_off.temperature == 0.7F && qwen4_off.top_p == 0.8F &&
+                          qwen4_off.top_k == 20 && qwen4_off.presence_penalty == 1.5F,
+                      "Qwen4 thinking off did not select the non-thinking preset");
+    ninfer::SamplingOverrides qwen4_client;
+    qwen4_client.temperature      = 0.2F;
+    qwen4_client.presence_penalty = 0.0F;
+    const ninfer::ResolvedSamplingParameters qwen4_mixed =
+        ninfer::runtime::resolve_sampling(qwen4, ninfer::SamplingMode::NonThinking, qwen4_client);
+    failures += check(qwen4_mixed.temperature == 0.2F && qwen4_mixed.presence_penalty == 0.0F &&
+                          qwen4_mixed.top_p == 0.8F && qwen4_mixed.top_k == 20,
+                      "Qwen4 client sampling fields did not win over the preset");
 #endif
 
     if (failures == 0) { std::cout << "ok\n"; }

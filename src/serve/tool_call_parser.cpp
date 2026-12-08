@@ -644,4 +644,32 @@ std::size_t QwenToolCallStream::find_unscanned(std::string_view marker) {
     return found;
 }
 
+void NativeToolCallStream::feed(std::string_view text) {
+    if (finished_) { throw std::logic_error("tool-call stream is already finished"); }
+    if (text.empty()) { return; }
+    result_.content.append(text);
+    if (events_ != nullptr) { events_->content(text); }
+}
+
+void NativeToolCallStream::call(const ninfer::ToolCall& parsed) {
+    if (finished_) { throw std::logic_error("tool-call stream is already finished"); }
+    ToolCall call;
+    call.id    = new_tool_call_id();
+    call.name  = parsed.name;
+    call.state = ToolCallState::Incomplete;
+    result_.tool_calls.push_back(std::move(call));
+    const std::size_t index = result_.tool_calls.size() - 1;
+    if (events_ != nullptr) { events_->tool_call_begin(index, result_.tool_calls.back()); }
+    result_.tool_calls.back().arguments_json = parsed.arguments_json;
+    if (events_ != nullptr) { events_->tool_call_arguments(index, parsed.arguments_json); }
+    result_.tool_calls.back().state = ToolCallState::Complete;
+    if (events_ != nullptr) { events_->tool_call_end(index, result_.tool_calls.back()); }
+}
+
+ToolCallStreamResult NativeToolCallStream::finish() {
+    if (finished_) { throw std::logic_error("tool-call stream is already finished"); }
+    finished_ = true;
+    return std::move(result_);
+}
+
 } // namespace ninfer::serve

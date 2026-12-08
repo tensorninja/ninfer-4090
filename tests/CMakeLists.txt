@@ -101,6 +101,11 @@ if(NINFER_BUILD_QWEN3_6_35B_A3B)
   target_include_directories(ninfer_sampling_defaults_test PRIVATE
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6_35b_a3b/export)
 endif()
+if(NINFER_BUILD_QWEN4_35B_A3B)
+  target_include_directories(ninfer_sampling_defaults_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
+endif()
 ninfer_add_test(ninfer_kv_cache_test
   SOURCES test_kv_cache.cpp
   LIBRARIES ninfer_core)
@@ -388,6 +393,11 @@ if(NINFER_BUILD_INKLING2_MINI)
     ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
     ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
 endif()
+if(NINFER_BUILD_QWEN4_35B_A3B)
+  target_include_directories(ninfer_openai_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
+endif()
 ninfer_add_test(ninfer_responses_schema_test
   SOURCES test_responses_schema.cpp
   LIBRARIES ninfer_serve)
@@ -406,9 +416,24 @@ ninfer_add_test(ninfer_responses_transport_test
 ninfer_add_test(ninfer_anthropic_schema_test
   SOURCES test_anthropic_schema.cpp
   LIBRARIES ninfer_serve)
+if(NINFER_BUILD_QWEN4_35B_A3B)
+  target_include_directories(ninfer_anthropic_schema_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export)
+endif()
 ninfer_add_test(ninfer_tool_call_parser_test
   SOURCES test_tool_call_parser.cpp
   LIBRARIES ninfer_serve)
+# Qwen4 efforts, native tool calls and stop strings on the checkpoint tokenizer
+# (NINFER_QWEN4_TOKENIZER_DIR).
+if(NINFER_BUILD_QWEN4_35B_A3B)
+  ninfer_add_test(ninfer_qwen4_serving_output_test
+    SOURCES targets/qwen4/test_serving_output.cpp
+    NEEDS_SOURCE_DIR
+    LIBRARIES ninfer_serve)
+  target_include_directories(ninfer_qwen4_serving_output_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export)
+  set_tests_properties(ninfer_qwen4_serving_output_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 ninfer_add_test(ninfer_serve_options_test
   SOURCES test_serve_options.cpp
   LIBRARIES ninfer_serve)

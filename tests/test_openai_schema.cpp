@@ -17,6 +17,10 @@
 #if NINFER_BUILD_INKLING2_MINI
 #    include <ninfer/targets/inkling2_mini/package.h>
 #endif
+#if NINFER_BUILD_QWEN4_35B_A3B
+#    include <ninfer/targets/qwen4/frontend.h>
+#    include <ninfer/targets/qwen4_35b_a3b/package.h>
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -308,6 +312,68 @@ int test_reasoning_effort() {
                       "Inkling accepted effort above 0.99");
     return failures;
 }
+
+#if NINFER_BUILD_QWEN4_35B_A3B
+// Qwen4's encoder has efforts off, low, high and xhigh. OpenAI none and minimal turn thinking off,
+// which selects the non-thinking sampling preset; low, medium (rendered high), high and xhigh
+// keep thinking on; max and numeric efforts are rejected.
+int test_qwen4_reasoning_effort() {
+    int failures                           = 0;
+    const ninfer::PromptCapabilities qwen4 = ninfer::targets::qwen4::prompt_capabilities(true);
+    failures += check(qwen4.tool_call_format == ninfer::ToolCallFormat::Native && qwen4.media_input,
+                      "Qwen4 publishes native tool calls and accepts media with Vision");
+    ServeOptions server;
+    server.sampling_overrides.thinking.temperature     = 1.25F;
+    server.sampling_overrides.non_thinking.temperature = 0.25F;
+    const auto request                                 = [&](const char* effort) {
+        Json body = {{"model", "qwen4-35b-a3b"},
+                     {"messages", Json::array({Json{{"role", "user"}, {"content", "hello"}}})},
+                     {"reasoning_effort", effort}};
+        return parse_chat_completion_request(body, default_limits());
+    };
+    for (const char* off : {"none", "minimal"}) {
+        const GenerationRequest req          = request(off);
+        const ResolvedPromptSemantics got    = resolve_prompt_semantics(req, server, qwen4);
+        const ninfer::RequestOptions options = to_request_options(req, server, got);
+        failures += check(!got.enable_thinking && !got.reasoning_effort &&
+                              options.execution.sampling.temperature == 0.25F,
+                          std::string("Qwen4 effort ") + off +
+                              " did not turn thinking off with the non-thinking preset");
+    }
+    for (const auto& [wire, level] : std::array<std::pair<const char*, ninfer::ReasoningEffort>, 4>{
+             {{"low", ninfer::ReasoningEffort::Low},
+              {"medium", ninfer::ReasoningEffort::Medium},
+              {"high", ninfer::ReasoningEffort::High},
+              {"xhigh", ninfer::ReasoningEffort::XHigh}}}) {
+        const GenerationRequest req          = request(wire);
+        const ResolvedPromptSemantics got    = resolve_prompt_semantics(req, server, qwen4);
+        const ninfer::RequestOptions options = to_request_options(req, server, got);
+        failures += check(got.enable_thinking && got.reasoning_effort == level &&
+                              options.execution.sampling.temperature == 1.25F,
+                          std::string("Qwen4 effort ") + wire + " did not keep thinking on");
+    }
+    failures += check(api_code([&] {
+                          (void)resolve_prompt_semantics(request("max"), server, qwen4);
+                      }) == "reasoning_effort_not_supported",
+                      "Qwen4 accepted effort max");
+    GenerationRequest conflict = request("minimal");
+    conflict.enable_thinking   = true;
+    failures += check(api_code([&] { (void)resolve_prompt_semantics(conflict, server, qwen4); }) ==
+                          "conflicting_template_option",
+                      "Qwen4 accepted minimal effort with thinking enabled");
+    // A client field wins over the preset of either mode.
+    GenerationRequest explicit_sampling           = request("none");
+    explicit_sampling.sampling.temperature        = 0.5;
+    explicit_sampling.sampling.top_p              = 0.5;
+    const ninfer::RequestOptions explicit_options = to_request_options(
+        explicit_sampling, server, resolve_prompt_semantics(explicit_sampling, server, qwen4));
+    failures += check(explicit_options.execution.sampling.temperature == 0.5F &&
+                          explicit_options.execution.sampling.top_p == 0.5F &&
+                          !explicit_options.execution.sampling.top_k,
+                      "Qwen4 client sampling fields did not win");
+    return failures;
+}
+#endif
 
 int test_parse_parts_and_flatten() {
     int failures    = 0;
@@ -1029,6 +1095,9 @@ int test_registered_models() {
 #if NINFER_BUILD_QWEN3_6_35B_A3B
     failures += test_package_models<ninfer::targets::qwen3_6_35b_a3b::Package>();
 #endif
+#if NINFER_BUILD_QWEN4_35B_A3B
+    failures += test_package_models<ninfer::targets::qwen4_35b_a3b::Package>();
+#endif
 #if NINFER_BUILD_INKLING2_MINI
     failures += test_package_models<ninfer::targets::inkling2_mini::Package>();
 #endif
@@ -1070,6 +1139,9 @@ int main() {
     failures += test_prompt_cache_key_compatibility();
     failures += test_preserve_thinking_options();
     failures += test_reasoning_effort();
+#if NINFER_BUILD_QWEN4_35B_A3B
+    failures += test_qwen4_reasoning_effort();
+#endif
     failures += test_parse_parts_and_flatten();
     failures += test_developer_role_mapped();
     failures += test_parse_media_in_translate();

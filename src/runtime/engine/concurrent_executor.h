@@ -1955,6 +1955,7 @@ private:
         std::vector<TokenId> generated;
         std::string content;
         std::string reasoning;
+        std::vector<ToolCall> tool_calls;
         std::optional<std::uint32_t> lane;
         std::atomic<bool> cancelled{false};
         bool decode_ready = false;
@@ -2049,9 +2050,17 @@ private:
         {
             std::lock_guard lock(request->mutex);
             for (OutputDelta& delta : output) {
-                std::string& full = delta.channel == OutputChannel::Reasoning ? request->reasoning
-                                                                              : request->content;
-                full += delta.text;
+                switch (delta.channel) {
+                case OutputChannel::Content:
+                    request->content += delta.text;
+                    break;
+                case OutputChannel::Reasoning:
+                    request->reasoning += delta.text;
+                    break;
+                case OutputChannel::ToolCall:
+                    request->tool_calls.push_back(delta.tool_call);
+                    break;
+                }
                 request->events.push_back(std::move(delta));
             }
         }
@@ -2252,6 +2261,7 @@ private:
         result.generated_token_ids     = std::move(request->generated);
         result.content                 = std::move(request->content);
         result.reasoning               = std::move(request->reasoning);
+        result.tool_calls              = std::move(request->tool_calls);
         result.reasoning_tokens        = request->output.reasoning_tokens();
         result.finish_reason           = reason;
         // Time between the engine accepting the request and the admission that gave it a lane.

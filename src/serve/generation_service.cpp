@@ -16,7 +16,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace ninfer::serve {
@@ -273,7 +275,7 @@ void check_preparation_control(Clock::time_point deadline,
     }
 }
 
-using ToolParser = std::variant<QwenToolCallStream, InklingToolCallStream>;
+using ToolParser = std::variant<QwenToolCallStream, InklingToolCallStream, NativeToolCallStream>;
 
 ToolParser make_tool_parser(ToolCallFormat format, const PreparedRequest& prepared,
                             ToolCallEvents* events = nullptr) {
@@ -284,8 +286,16 @@ ToolParser make_tool_parser(ToolCallFormat format, const PreparedRequest& prepar
     case ToolCallFormat::Inkling:
         return ToolParser(std::in_place_type<InklingToolCallStream>, prepared.tool_name_max_length,
                           events);
+    case ToolCallFormat::Native:
+        return ToolParser(std::in_place_type<NativeToolCallStream>, events);
     }
     throw std::logic_error("unknown tool call format");
+}
+
+// Whether a request's output runs through a tool-call stream. A native target publishes parsed
+// calls whether or not the request declared tools, so its stream always runs.
+bool parses_tool_calls(ToolCallFormat format, const PreparedRequest& prepared) {
+    return prepared.tool_capable || format == ToolCallFormat::Native;
 }
 
 // Forwards engine output to a StreamSink. A tool-capable request's content runs through the
@@ -295,12 +305,21 @@ public:
     ServiceOutputSink(const StreamSink& sink, const PreparedRequest& prepared,
                       ToolCallFormat format)
         : sink_(&sink) {
-        if (prepared.tool_capable) {
+        if (parses_tool_calls(format, prepared)) {
             tool_stream_.emplace(make_tool_parser(format, prepared, this));
         }
     }
 
     void publish(ninfer::OutputDelta delta) override {
+        if (delta.channel == ninfer::OutputChannel::ToolCall) {
+            auto* native =
+                tool_stream_ ? std::get_if<NativeToolCallStream>(&*tool_stream_) : nullptr;
+            if (native == nullptr) {
+                throw std::logic_error("a tool call was published without a native tool format");
+            }
+            native->call(delta.tool_call);
+            return;
+        }
         if (delta.text.empty()) { return; }
         if (delta.channel == ninfer::OutputChannel::Reasoning) {
             if (sink_->on_reasoning) { sink_->on_reasoning(delta.text); }
@@ -593,9 +612,10 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.metrics.speculative_accepted_per_position =
         std::move(result.speculative.accepted_per_position);
 
-    if (prepared.tool_capable) {
+    if (parses_tool_calls(prompt_capabilities_.tool_call_format, prepared)) {
         // A streamed request was parsed as it was published; the engine's terminal content is
-        // the concatenation of those deltas, so a buffered request parses it in one feed.
+        // the concatenation of those deltas, so a buffered request parses it in one feed. A
+        // native target's calls follow all of its content.
         ToolCallStreamResult parsed;
         if (output_sink) {
             parsed = output_sink->finish_tool_calls();
@@ -604,6 +624,12 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
             parsed            = std::visit(
                 [&](auto& stream) {
                     stream.feed(outcome.text);
+                    if constexpr (std::is_same_v<std::decay_t<decltype(stream)>,
+                                                 NativeToolCallStream>) {
+                        for (const ninfer::ToolCall& call : result.tool_calls) {
+                            stream.call(call);
+                        }
+                    }
                     return stream.finish();
                 },
                 parser);

@@ -9,6 +9,10 @@
 #include "serve/request.h"
 #include "serve/translate.h"
 
+#if NINFER_BUILD_QWEN4_35B_A3B
+#    include <ninfer/targets/qwen4/frontend.h>
+#endif
+
 #include <nlohmann/json.hpp>
 
 #include <array>
@@ -509,6 +513,45 @@ int test_thinking_and_sampling() {
     return failures;
 }
 
+#if NINFER_BUILD_QWEN4_35B_A3B
+// Anthropic thinking on Qwen4 follows the rule of the other targets: disabled turns thinking off
+// and selects the non-thinking preset; enabled (any budget) or adaptive keeps the default high
+// effort unless output_config.effort names one; max is not a Qwen4 effort.
+int test_qwen4_thinking() {
+    int failures                           = 0;
+    const ninfer::PromptCapabilities qwen4 = ninfer::targets::qwen4::prompt_capabilities(false);
+    ServeOptions server;
+    server.sampling_overrides.thinking.top_p     = 0.9F;
+    server.sampling_overrides.non_thinking.top_p = 0.6F;
+    const auto resolve                           = [&](const Json& thinking, const char* effort) {
+        Json body = {{"model", "qwen4-35b-a3b"},
+                     {"max_tokens", 8},
+                     {"messages", Json::array({Json{{"role", "user"}, {"content", "hello"}}})}};
+        if (!thinking.is_null()) { body["thinking"] = thinking; }
+        if (effort != nullptr) { body["output_config"] = Json{{"effort", effort}}; }
+        const GenerationRequest request         = parse_messages_request(body, default_limits());
+        const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, server, qwen4);
+        return std::pair{semantics, to_request_options(request, server, semantics)};
+    };
+    const auto [off, off_options] = resolve(Json{{"type", "disabled"}}, nullptr);
+    failures += check(!off.enable_thinking && !off.reasoning_effort &&
+                          off_options.execution.sampling.top_p == 0.6F,
+                      "Qwen4 disabled thinking did not select the non-thinking preset");
+    const auto [budget, budget_options] =
+        resolve(Json{{"type", "enabled"}, {"budget_tokens", 1024}}, nullptr);
+    failures += check(budget.enable_thinking && !budget.reasoning_effort &&
+                          budget_options.execution.sampling.top_p == 0.9F,
+                      "Qwen4 thinking budget did not keep the default effort");
+    const auto [low, low_options] = resolve(Json{{"type", "adaptive"}}, "low");
+    failures += check(low.enable_thinking && low.reasoning_effort == ninfer::ReasoningEffort::Low,
+                      "Qwen4 output_config.effort low did not reach the prompt");
+    failures +=
+        check(api_code([&] { (void)resolve(Json(), "max"); }) == "reasoning_effort_not_supported",
+              "Qwen4 accepted output_config.effort max");
+    return failures;
+}
+#endif
+
 int test_reasoning_effort() {
     const Json base = {
         {"model", "m"},
@@ -856,6 +899,9 @@ int main() {
     failures += test_cache_control_breakpoints();
     failures += test_thinking_and_sampling();
     failures += test_reasoning_effort();
+#if NINFER_BUILD_QWEN4_35B_A3B
+    failures += test_qwen4_thinking();
+#endif
     failures += test_stop_reason_mapping();
     failures += test_response_serialization();
     failures += test_streaming_events();

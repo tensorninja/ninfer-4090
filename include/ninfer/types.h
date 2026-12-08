@@ -316,6 +316,9 @@ struct ResolvedSamplingParameters {
 enum class OutputChannel : std::uint8_t {
     Content,
     Reasoning,
+    // One complete tool call that the target parsed from control tokens (ToolCallFormat::Native).
+    // Stop strings never name this channel.
+    ToolCall,
 };
 
 struct StopString {
@@ -438,6 +441,8 @@ struct ReasoningEffortCapabilities {
     bool high    = false;
     bool max     = false;
     bool numeric = false;
+    // Minimal selects the template's non-thinking turn, like None, instead of a thinking level.
+    bool minimal_disables_thinking = false;
     std::optional<ReasoningEffort> default_effort;
 
     [[nodiscard]] constexpr bool supports(ReasoningEffort effort) const noexcept {
@@ -464,7 +469,10 @@ struct ReasoningEffortCapabilities {
     }
 };
 
-enum class ToolCallFormat : std::uint8_t { Qwen, Inkling };
+// How generated tool calls reach the caller. Qwen and Inkling publish call markup on the content
+// channel for the serving parser of that dialect. Native publishes each complete call on
+// OutputChannel::ToolCall, parsed from control tokens, and no call markup on the content channel.
+enum class ToolCallFormat : std::uint8_t { Qwen, Inkling, Native };
 
 struct PromptCapabilities {
     bool enable_thinking = false;
@@ -547,7 +555,10 @@ enum class FinishReason : std::uint8_t {
 
 struct OutputDelta {
     OutputChannel channel = OutputChannel::Content;
-    std::string text;
+    std::string text; // empty on the ToolCall channel
+    // The call on the ToolCall channel: its name and complete arguments JSON. The id is empty;
+    // the protocol that publishes the call assigns it.
+    ToolCall tool_call;
 };
 
 // Prefill produces no output, so a long prompt leaves a streaming transport
@@ -749,6 +760,8 @@ struct GenerationResult {
     std::vector<TokenId> generated_token_ids;
     std::string content;
     std::string reasoning;
+    // The ToolCall channel's calls in order; always empty for a Qwen or Inkling tool-call format.
+    std::vector<ToolCall> tool_calls;
     std::uint32_t reasoning_tokens     = 0;
     FinishReason finish_reason         = FinishReason::None;
     std::uint32_t reused_prompt_tokens = 0;

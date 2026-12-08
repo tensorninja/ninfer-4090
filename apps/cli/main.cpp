@@ -193,6 +193,16 @@ void print_metric(std::string_view label, std::string_view value) {
 class StreamingSink final : public ninfer::OutputSink {
 public:
     void publish(ninfer::OutputDelta delta) override {
+        if (delta.channel == ninfer::OutputChannel::ToolCall) {
+            // A parsed call prints on stdout as one line: its name, then its arguments JSON.
+            if (content_seen_ && !content_ends_in_newline_) { std::cout << '\n'; }
+            std::cout << "tool_call " << delta.tool_call.name << ' '
+                      << delta.tool_call.arguments_json << '\n';
+            std::cout.flush();
+            content_seen_            = true;
+            content_ends_in_newline_ = true;
+            return;
+        }
         std::ostream& output =
             delta.channel == ninfer::OutputChannel::Reasoning ? std::cerr : std::cout;
         output << delta.text;

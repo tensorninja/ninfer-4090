@@ -5,6 +5,7 @@
 #include "targets/qwen4/impl/frontend/output_session.h"
 #include "targets/qwen_vl/prompt.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -46,7 +47,8 @@ struct FrontendResourcePlan {
 [[nodiscard]] FrontendResources take_frontend_resources(artifact::MaterializedArtifact& backing,
                                                        const FrontendResourcePlan& plan);
 
-// One round's published deltas in order, adjacent deltas of one channel merged.
+// One round's published deltas in order, adjacent text deltas of one channel merged. Each tool
+// call is its own delta.
 class PublishedOutput {
 public:
     using const_iterator = std::vector<OutputDelta>::const_iterator;
@@ -60,6 +62,7 @@ public:
     [[nodiscard]] const_iterator end() const noexcept { return deltas_.end(); }
     void clear() noexcept { deltas_.clear(); }
     void append(OutputChannel channel, std::string_view text);
+    void append_call(std::string name, std::string arguments_json);
 
 private:
     std::vector<OutputDelta> deltas_;
@@ -79,6 +82,12 @@ struct PreparedPrompt : qwen_vl::PromptData {
     }
 
     [[nodiscard]] double prepare_seconds() const noexcept { return prepare_seconds_; }
+
+    // The sampling preset of the rendered turn: efforts none and minimal render the non-thinking
+    // turn whatever the thinking switch said. A raw-id prompt uses the thinking preset.
+    [[nodiscard]] SamplingMode sampling_mode() const noexcept {
+        return reasoning == ReasoningMode::Off ? SamplingMode::NonThinking : SamplingMode::Thinking;
+    }
 };
 
 // A text prompt over `ids`: positions equal indices on every MRoPE axis, no boundaries. With
@@ -88,7 +97,9 @@ struct PreparedPrompt : qwen_vl::PromptData {
 // The engine's preview/commit output protocol over the Qwen4 output parser (`OutputSession` of
 // impl/frontend). `preview` decides a round against the remaining budget without publishing;
 // `commit_preview` publishes it. Reasoning precedes </think>; a completed tool call publishes on
-// the content channel as one `<tool_call>{"name": ..., "arguments": ...}</tool_call>` block.
+// OutputChannel::ToolCall with the parser's name and arguments JSON, and no call markup reaches
+// the content channel. Stop strings match within one channel's published text: a channel switch
+// or a tool call ends a pending partial match, and call bodies are never matched.
 class GenerationOutput {
 public:
     GenerationOutput() = default;
@@ -109,13 +120,22 @@ private:
     struct State {
         std::optional<OutputSession> parser; // chat prompts
         std::string utf8_pending;            // raw-id prompts
+        // Published text a stop string may still begin with, per channel (reasoning, content).
+        std::array<std::string, 2> stop_pending;
+        std::uint64_t decoded_bytes    = 0; // text bytes routed so far, both channels
+        OutputChannel channel          = OutputChannel::Content; // of the last routed text
         std::uint32_t reasoning_tokens = 0;
         bool reasoning                 = false;
         bool terminal                  = false;
     };
+    struct StopMatch;
 
-    void feed(State& state, PublishedOutput& out, TokenId token) const;
-    void finish(State& state, PublishedOutput& out) const;
+    void feed(State& state, PublishedOutput& out, TokenId token, std::uint32_t count,
+              StopMatch* match) const;
+    void finish(State& state, PublishedOutput& out, std::uint32_t count) const;
+    void emit(State& state, PublishedOutput& out, OutputChannel channel, std::string_view text,
+              std::uint32_t count, StopMatch* match) const;
+    void release(State& state, PublishedOutput& out) const;
 
     std::shared_ptr<const text::BytePairTokenizer> tokenizer_;
     StopPolicy policy_;
@@ -151,6 +171,10 @@ private:
     friend Frontend make_frontend(const FrontendResources& resources, bool vision_enabled,
                                   std::uint32_t vision_max_tokens);
 };
+
+// The prompt contract of every Qwen4 frontend: efforts low, medium (rendered high), high and
+// xhigh; none and minimal render the non-thinking turn; tool calls publish natively.
+[[nodiscard]] PromptCapabilities prompt_capabilities(bool vision_enabled) noexcept;
 
 // With `vision_enabled` false a prompt carrying media is rejected. `vision_max_tokens` caps one
 // item's merged tokens to the encoder workspace the Program planned.

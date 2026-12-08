@@ -124,8 +124,10 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
     if (!request.reasoning_effort) { return result; }
 
     const ReasoningEffort requested = *request.reasoning_effort;
-    const bool enables_thinking =
-        requested != ReasoningEffort::None && requested != ReasoningEffort(0.0);
+    const bool enables_thinking     = requested != ReasoningEffort::None &&
+                                  requested != ReasoningEffort(0.0) &&
+                                  !(requested == ReasoningEffort::Minimal &&
+                                    capabilities.reasoning_effort.minimal_disables_thinking);
     if (request.enable_thinking && *request.enable_thinking != enables_thinking) {
         invalid_prompt_option("reasoning effort conflicts with enable_thinking",
                               request.reasoning_effort_param, "conflicting_template_option");
