@@ -78,6 +78,8 @@ std::string_view format_name(NumericFormat format) noexcept {
         return "Q6G64_F16S";
     case NumericFormat::W8G32_F16S:
         return "W8G32_F16S";
+    case NumericFormat::NL4B256_F16S:
+        return "NL4B256_F16S";
     case NumericFormat::NVFP4:
         return "NVFP4";
     case NumericFormat::E2M1:
@@ -98,6 +100,8 @@ std::string_view layout_name(StorageLayout layout) noexcept {
         return "row-split-k128-v1";
     case StorageLayout::RowRecordK128V1:
         return "row-record-k128-v1";
+    case StorageLayout::SuperBlockK256V1:
+        return "superblock-k256-v1";
     case StorageLayout::BlockScaleK16M128x4V1:
         return "blockscale-k16-m128x4-v1";
     case StorageLayout::ExpertPlaneRowMajorV1:
@@ -155,6 +159,9 @@ std::uint64_t tensor_encoded_size(StorageLayout layout, NumericFormat format,
     if (layout == StorageLayout::RowRecordK128V1) {
         return row_record_geometry(format, shape).encoded_bytes;
     }
+    if (layout == StorageLayout::SuperBlockK256V1) {
+        return superblock_geometry(format, shape).encoded_bytes;
+    }
     if (layout == StorageLayout::BlockScaleK16M128x4V1) {
         return block_scale_geometry(format, shape).encoded_bytes;
     }
@@ -207,6 +214,30 @@ RowRecordGeometry row_record_geometry(NumericFormat format,
         throw ArtifactError("row-record-k128-v1 requires Q4G64_F16S or W8G32_F16S");
     }
     out.encoded_bytes = checked_mul(out.rows, out.record_bytes, "row-record encoded size");
+    return out;
+}
+
+SuperBlockGeometry superblock_geometry(NumericFormat format,
+                                      std::span<const std::uint64_t> shape) {
+    if (format != NumericFormat::NL4B256_F16S) {
+        throw ArtifactError("superblock-k256-v1 requires NL4B256_F16S");
+    }
+    if (shape.size() != 2 || shape[0] == 0 || shape[1] == 0 || shape[1] % kSuperBlockSize != 0) {
+        throw ArtifactError(
+            "superblock-k256-v1 requires a positive rank-two shape with K divisible by 256");
+    }
+    SuperBlockGeometry out;
+    out.rows             = shape[0];
+    out.columns          = shape[1];
+    out.blocks_per_row   = shape[1] / kSuperBlockSize;
+    out.code_plane_bytes = checked_mul(out.rows, out.columns / 2, "super-block code plane bytes");
+    out.scale_plane_offset =
+        align_up(out.code_plane_bytes, kTensorAlignment, "super-block scale plane offset");
+    out.scale_plane_bytes =
+        checked_mul(checked_mul(out.rows, out.blocks_per_row, "super-block count"),
+                    kSuperBlockRecordBytes, "super-block scale plane bytes");
+    out.encoded_bytes =
+        checked_add(out.scale_plane_offset, out.scale_plane_bytes, "super-block encoded size");
     return out;
 }
 

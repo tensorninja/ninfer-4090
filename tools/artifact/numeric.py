@@ -29,6 +29,26 @@ class QuantFormat:
 
 
 @dataclass(frozen=True, slots=True)
+class SuperBlockFormat:
+    """Codebook indices in sub-blocks with signed integer sub-scales and one binary16 super-scale.
+
+    A super-block of ``block_size`` values holds ``block_size // sub_block`` sub-blocks. The
+    value at index ``i`` of sub-block ``s`` is ``d * ls[s] * codebook[c[i]]``, with ``d`` the
+    super-block's binary16 multiplier, ``ls`` a signed integer in ``[sub_min, sub_max]`` and
+    ``c`` a ``bits``-wide index into the fixed signed-integer ``codebook``.
+    """
+
+    name: str
+    bits: int
+    block_size: int
+    sub_block: int
+    sub_bits: int
+    sub_min: int
+    sub_max: int
+    codebook: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Nvfp4Format:
     """E2M1 weights with one E4M3FN scale word per K-axis group."""
 
@@ -44,7 +64,9 @@ class ExpertPlaneFormat:
     bits: int
 
 
-NumericFormat: TypeAlias = DirectFormat | QuantFormat | Nvfp4Format | ExpertPlaneFormat
+NumericFormat: TypeAlias = (
+    DirectFormat | QuantFormat | SuperBlockFormat | Nvfp4Format | ExpertPlaneFormat
+)
 
 
 BF16 = DirectFormat("BF16", 2)
@@ -56,6 +78,9 @@ Q5G64_F16S = QuantFormat("Q5G64_F16S", 5, 64, -16, 15)
 Q6G64_F16S = QuantFormat("Q6G64_F16S", 6, 64, -32, 31)
 W8G32_F16S = QuantFormat("W8G32_F16S", 8, 32, -127, 127)
 NVFP4 = Nvfp4Format("NVFP4", 16)
+# The 16-entry non-linear codebook of NL4 (the values of llama.cpp's ``kvalues_iq4nl``).
+NL4_CODEBOOK = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
+NL4B256_F16S = SuperBlockFormat("NL4B256_F16S", 4, 256, 32, 6, -32, 31, NL4_CODEBOOK)
 
 
 DIRECT_FORMATS = MappingProxyType(
@@ -67,6 +92,7 @@ QUANT_FORMATS = MappingProxyType(
         for item in (Q4G64_F16S, Q5G64_F16S, Q6G64_F16S, W8G32_F16S)
     }
 )
+SUPER_BLOCK_FORMATS = MappingProxyType({NL4B256_F16S.name: NL4B256_F16S})
 NVFP4_FORMATS = MappingProxyType({NVFP4.name: NVFP4})
 EXPERT_PLANE_FORMATS = MappingProxyType({
     item.name: item for item in (
@@ -75,7 +101,8 @@ EXPERT_PLANE_FORMATS = MappingProxyType({
     )
 })
 NUMERIC_FORMATS = MappingProxyType(
-    {**DIRECT_FORMATS, **QUANT_FORMATS, **NVFP4_FORMATS, **EXPERT_PLANE_FORMATS}
+    {**DIRECT_FORMATS, **QUANT_FORMATS, **SUPER_BLOCK_FORMATS, **NVFP4_FORMATS,
+     **EXPERT_PLANE_FORMATS}
 )
 
 
@@ -143,6 +170,8 @@ __all__ = [
     "DirectFormat",
     "FP32",
     "I32",
+    "NL4B256_F16S",
+    "NL4_CODEBOOK",
     "NUMERIC_FORMATS",
     "NVFP4",
     "NVFP4_FORMATS",
@@ -153,6 +182,8 @@ __all__ = [
     "Q6G64_F16S",
     "QUANT_FORMATS",
     "QuantFormat",
+    "SUPER_BLOCK_FORMATS",
+    "SuperBlockFormat",
     "W8G32_F16S",
     "decode_e2m1_word",
     "decode_e4m3fn_word",

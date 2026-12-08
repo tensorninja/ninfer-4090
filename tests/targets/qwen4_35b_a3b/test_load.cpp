@@ -156,6 +156,11 @@ int main() {
                       "text/layers/39/attention/index_key_norm");
         expect_weight(reader, view.qsa_layers[9].post_mixer.op.routed_down,
                       "text/layers/39/moe/routed_down");
+        expect_weight(reader, view.qsa_layers[9].post_mixer.op.routed_gate_up,
+                      "text/layers/39/moe/routed_gate_up");
+        expect(view.qsa_layers[9].post_mixer.op.routed_gate_up.layout ==
+                       ninfer::QuantLayout::SuperBlockK256,
+               "routed gate/up is not bound as an NL4 super-block weight");
         expect_weight(reader, view.ple.key_projection, "text/ple/key_projection");
         expect_tensor(reader, view.ple.mix.conv, "text/ple/convolution");
         expect_weight(reader, view.output_head, "text/output_head");

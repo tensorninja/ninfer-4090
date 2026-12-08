@@ -39,8 +39,12 @@ from tools.convert.common.safetensors import ShardReader
 from . import calibrate, inventory, recipe
 
 
-RECIPE_ID = "qwen4_35b_a3b-v2"
-ENCODER_PROFILE = "WEIGHTED_SCALE_SEARCH_F16_RECIP_RNE_V2"
+RECIPE_ID = "qwen4_35b_a3b-v3"
+# Grouped formats and the NL4 super-block format each have their own encoder profile.
+ENCODER_PROFILES = {
+    "grouped": "WEIGHTED_SCALE_SEARCH_F16_RECIP_RNE_V2",
+    "superblock": "SUPERBLOCK_CODEBOOK_SEARCH_V1",
+}
 # Resident-weight budget of the 24 GB plan: ~20.6 GiB, leaving room for 262,144
 # positions of rk4v4 KV with index keys plus workspace.
 DEVICE_BUDGET_BYTES = int(20.6 * 2**30)
@@ -264,10 +268,11 @@ def _ple_table_chunks(
         del records
 
 
-def _reusable_base(base: Artifact, objects) -> bool:
-    """Require ``base`` to hold every non-table object with an identical descriptor.
+def _reusable_base(base: Artifact, objects, encoded) -> bool:
+    """Require ``base`` to hold every copied non-table object with an identical descriptor.
 
-    Returns whether its n-gram table is stored in the planned format as well.
+    Objects in ``encoded`` are encoded afresh, so their stored format may differ. Returns
+    whether its n-gram table is stored in the planned format as well.
     """
 
     if (base.identity.model_id, base.identity.weights_id) != (
@@ -276,6 +281,8 @@ def _reusable_base(base: Artifact, objects) -> bool:
     ):
         raise ValueError(f"--reuse artifact identity differs: {base.identity}")
     for planned in objects[:-1]:
+        if planned.name in encoded:
+            continue
         stored = base.find(planned.name)
         if planned.to_json() | {"offset": 0} != stored.to_json() | {"offset": 0}:
             raise ValueError(f"--reuse artifact object {planned.name} differs from the plan")
@@ -346,12 +353,12 @@ def build_conversion_report(
     table = inventory.ple_table_spec(ple_format)
     selected = None if quality is None else quality["decisions"]["ple"]["selected_format"]
     report["storage"] = {
-        "encoder_profile": ENCODER_PROFILE,
+        "encoder_profiles": dict(ENCODER_PROFILES),
         "device_tensor_bytes": EXPECTED_DEVICE_TENSOR_BYTES,
         "device_arena_bytes": EXPECTED_DEVICE_ARENA_BYTES,
         "device_budget_bytes": DEVICE_BUDGET_BYTES,
         "component_bytes": dict(EXPECTED_COMPONENT_BYTES),
-        "q6_routed_down_layers": list(inventory.Q6_ROUTED_DOWN_LAYERS),
+        "routed_expert_formats": dict(zip(("gate_up", "down"), inventory.ROUTED_EXPERT_FORMATS)),
         "gguf_evidence": GGUF_EVIDENCE,
     }
     report["ple_table"] = {
@@ -429,7 +436,7 @@ def convert(
     reuse_table = False
     try:
         if base is not None:
-            reuse_table = _reusable_base(base, plan.objects)
+            reuse_table = _reusable_base(base, plan.objects, importance.vectors)
         with (
             ShardReader.from_index(model_dir / "model.safetensors.index.json") as reader,
             ArtifactWriter(

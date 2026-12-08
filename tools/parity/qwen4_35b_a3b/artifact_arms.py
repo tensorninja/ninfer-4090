@@ -4,13 +4,14 @@ Every arm runs the U1 oracle modules in FP32, layer-streamed over the gate windo
 (``ids.npy``), with some checkpoint tensors replaced by decoded stored values:
 
 - ``artifact``: every quantized text object of ``--artifact`` (W8/Q4/Q5/Q6 row-split
-  matrices, the Q4 n-gram table records) decoded exactly, each signed code times its
-  stored binary16 scale in binary32. Unquantized objects equal the checkpoint (BF16, or
+  matrices, NL4 super-block matrices, the Q4 n-gram table records) decoded exactly in
+  binary32, each signed code (or codebook entry times sub-scale) times its stored binary16
+  scale. Unquantized objects equal the checkpoint (BF16, or
   an exact FP32 cast), so they come from the checkpoint.
 - ``experts``: only the artifact's routed experts' gate/up and down are decoded.
 - ``q6-down``: ``artifact`` with routed down of ``Q6_DOWN_LAYERS`` encoded Q6 by the
-  converter's own encoder instead of the stored Q5 (``inventory.Q6_ROUTED_DOWN_LAYERS``
-  as a candidate).
+  converter's own encoder instead of the stored Q5 (a rejected candidate, Section 5.4 of
+  the artifact reference).
 - ``gguf:LABEL=FIRST.gguf``: every quantized tensor of a llama.cpp GGUF (all shards of
   ``FIRST``, the last one holding the n-gram table) decoded with gguf-py and mapped back
   onto the checkpoint tensors, undoing llama.cpp's merges and its GDN value-head
@@ -42,8 +43,12 @@ import numpy as np
 import torch
 
 from tools.artifact.container import Artifact
-from tools.artifact.layouts import decode_row_records, dequantize_row_split
-from tools.artifact.numeric import QuantFormat, get_format
+from tools.artifact.layouts import (
+    decode_row_records,
+    dequantize_row_split,
+    dequantize_superblock,
+)
+from tools.artifact.numeric import QuantFormat, SuperBlockFormat, get_format
 from tools.convert.common.inventory import Q6
 from tools.convert.common.quantize import quantize_and_encode
 from tools.convert.common.recipe import (
@@ -67,7 +72,7 @@ TEXT = "model.language_model"
 
 
 def _quantized(artifact: Artifact, name: str) -> bool:
-    return isinstance(get_format(artifact.find(name).format), QuantFormat)
+    return isinstance(get_format(artifact.find(name).format), (QuantFormat, SuperBlockFormat))
 
 
 def _indices(expression, bases: dict[str, int]) -> torch.Tensor:
@@ -117,9 +122,12 @@ def decoded_sources(artifact: Artifact, name: str) -> dict[str, torch.Tensor]:
     """Decode one quantized object exactly and map it back onto its checkpoint tensors."""
 
     obj = artifact.find(name)
-    values = dequantize_row_split(
-        artifact.payload(obj), obj.format, obj.shape, "cuda", dtype=torch.float32
+    decode = (
+        dequantize_superblock
+        if isinstance(get_format(obj.format), SuperBlockFormat)
+        else dequantize_row_split
     )
+    values = decode(artifact.payload(obj), obj.format, obj.shape, "cuda", dtype=torch.float32)
     return _to_sources(name, values)
 
 

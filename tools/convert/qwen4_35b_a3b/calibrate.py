@@ -47,7 +47,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from tools.convert.common.inventory import ROW_SPLIT_LAYOUT
+from tools.convert.common.inventory import ROW_SPLIT_LAYOUT, SUPERBLOCK_LAYOUT
 from tools.convert.common.quantize import pick_device
 from tools.convert.common.recipe import expression_sources
 from tools.convert.qwen3_8_27b import calibrate as corpus_split
@@ -60,7 +60,7 @@ FORMAT = corpus_split.FORMAT
 EXPERTS = 256
 MIN_EXPERT_TOKENS = 256
 ROUTER_WEIGHTING = "renormalized top-8 weight squared"
-_QUANTIZED = (inventory.Q4, inventory.Q5, inventory.Q6, inventory.W8)
+_QUANTIZED = (inventory.NL4, inventory.Q4, inventory.Q5, inventory.Q6, inventory.W8)
 _EXPERT_SOURCES = {"routed_gate_up": "experts.gate_up_proj", "routed_down": "experts.down_proj"}
 
 
@@ -76,7 +76,7 @@ def importance_shapes() -> dict[str, tuple[int, ...]]:
     for spec in inventory.TEXT_CORE_TENSOR_SPECS + inventory.MTP_TENSOR_SPECS:
         if (
             spec.format not in _QUANTIZED
-            or spec.layout != ROW_SPLIT_LAYOUT
+            or spec.layout not in (ROW_SPLIT_LAYOUT, SUPERBLOCK_LAYOUT)
             or spec.name == "text/token_embedding"
         ):
             continue

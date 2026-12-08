@@ -136,11 +136,36 @@ void require_quantized(const Weight& weight, std::int32_t n, std::int32_t k, con
     ranges.push_back(address_range(weight.scales, scale_bytes, std::string(name) + " scales"));
 }
 
+void require_superblock(const Weight& weight, std::int32_t n, std::int32_t k, const char* name,
+                        std::vector<AddressRange>& ranges) {
+    require_matrix_metadata(weight, n, k, name);
+    const std::size_t code_bytes   = static_cast<std::size_t>(n) * k / 2;
+    const std::size_t record_bytes = static_cast<std::size_t>(n) * (k / 256) * 8;
+    if (weight.layout != QuantLayout::SuperBlockK256 || weight.group != 256 ||
+        weight.group_size != 256 || weight.qdata == nullptr || weight.scales == nullptr ||
+        weight.qhigh != nullptr || weight.payload_bytes < code_bytes + record_bytes ||
+        !aligned_to(weight.qdata, 16) || !aligned_to(weight.scales, 16)) {
+        throw std::invalid_argument(std::string("sparse_moe: invalid super-block ") + name);
+    }
+    ranges.push_back(address_range(weight.qdata, code_bytes, std::string(name) + " code"));
+    ranges.push_back(address_range(weight.scales, record_bytes, std::string(name) + " records"));
+}
+
+void require_routed(const Weight& weight, std::int32_t n, std::int32_t k, const char* name,
+                    std::vector<AddressRange>& ranges) {
+    if (weight.qtype == QType::NL4B256_F16S) {
+        require_superblock(weight, n, k, name, ranges);
+    } else {
+        require_quantized(weight, n, k, name, ranges);
+    }
+}
+
 void validate_weights(const SparseMoeWeights& weights, std::vector<AddressRange>& ranges) {
     require_router(weights.router_shared_gate, ranges);
     if (weights.routed_gate_up.qtype != QType::Q4G64_F16S &&
+        weights.routed_gate_up.qtype != QType::NL4B256_F16S &&
         weights.routed_gate_up.qtype != QType::W8G32_F16S) {
-        throw std::invalid_argument("sparse_moe: routed_gate_up must be Q4 or W8");
+        throw std::invalid_argument("sparse_moe: routed_gate_up must be Q4, NL4, or W8");
     }
     if (weights.routed_down.qtype != QType::Q5G64_F16S &&
         weights.routed_down.qtype != QType::Q6G64_F16S &&
@@ -151,8 +176,8 @@ void validate_weights(const SparseMoeWeights& weights, std::vector<AddressRange>
         weights.shared_down.qtype != QType::W8G32_F16S) {
         throw std::invalid_argument("sparse_moe: shared weights must be W8");
     }
-    require_quantized(weights.routed_gate_up, kRoutedGateRows, kHidden, "routed_gate_up", ranges);
-    require_quantized(weights.routed_down, kRoutedDownRows, kIntermediate, "routed_down", ranges);
+    require_routed(weights.routed_gate_up, kRoutedGateRows, kHidden, "routed_gate_up", ranges);
+    require_routed(weights.routed_down, kRoutedDownRows, kIntermediate, "routed_down", ranges);
     require_quantized(weights.shared_gate_up, kSharedGateRows, kHidden, "shared_gate_up", ranges);
     require_quantized(weights.shared_down, kHidden, kIntermediate, "shared_down", ranges);
 }
@@ -166,11 +191,8 @@ std::size_t sparse_moe_workspace_capacity_bytes(QType routed_gate_up, QType rout
     }
     (void)detail::resolve_sparse_moe_decode_plan(routed_gate_up, routed_down);
 
-    const bool w8_profile = routed_gate_up == QType::W8G32_F16S && routed_down == QType::W8G32_F16S;
     const std::int32_t prefill_first =
-        w8_profile ? detail::kSparseMoePrefillW8W8Min
-                   : (routed_down == QType::Q5G64_F16S ? detail::kSparseMoePrefillQ4Q5Min
-                                                       : detail::kSparseMoePrefillQ4Q6Min);
+        detail::sparse_moe_prefill_min_tokens(routed_gate_up, routed_down);
 
     std::size_t required = 0;
     if (min_tokens == 1) { required = detail::sparse_moe_decode_workspace_bytes(); }

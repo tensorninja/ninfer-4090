@@ -101,7 +101,7 @@ std::size_t Variant::gdn_output_projection_workspace_capacity_bytes(qwen4::TextP
 std::size_t Variant::post_mixer_workspace_capacity_bytes(qwen4::TextPhase, std::int32_t first,
                                                          std::int32_t last) {
     validate_token_interval(first, last);
-    return ops::sparse_moe_workspace_capacity_bytes(QType::Q4G64_F16S, QType::Q5G64_F16S, first,
+    return ops::sparse_moe_workspace_capacity_bytes(QType::NL4B256_F16S, QType::Q5G64_F16S, first,
                                                     last);
 }
 

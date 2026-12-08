@@ -14,14 +14,15 @@ The initial storage registry contains exactly these identities:
 | `contiguous-le-v1` | tensor layout | `BF16`, `FP32`, `I32` | rank `0..16` | 256 bytes |
 | `row-split-k128-v1` | tensor layout | `Q4G64_F16S`, `Q5G64_F16S`, `Q6G64_F16S`, `W8G32_F16S` | rank 2 `[N,K]` | 256 bytes |
 | `row-record-k128-v1` | tensor layout | `Q4G64_F16S`, `W8G32_F16S` | rank 2 `[N,128]` | 256 bytes |
+| `superblock-k256-v1` | tensor layout | `NL4B256_F16S` | rank 2 `[N,K]`, `K % 256 == 0` | 256 bytes |
 | `blockscale-k16-m128x4-v1` | tensor layout | `NVFP4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `expert-plane-row-major-v1` | tensor layout | `E2M1`, `E4M3FN`, `UE8M0` | rank 3 `[E,N,W]`; even `W` for `E2M1` | 256 bytes |
 | `raw-bytes-v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These are closed identities, not templates. A format/layout combination not present in the table is
 unsupported. In particular, a direct format cannot use either quantized layout, grouped
-signed-integer formats cannot use `contiguous-le-v1`, and `NVFP4` cannot use
-`row-split-k128-v1`.
+signed-integer formats cannot use `contiguous-le-v1`, and neither `NL4B256_F16S` nor `NVFP4` can
+use `row-split-k128-v1`.
 
 Object alignment applies to the object's payload-relative `offset` in the `.ninfer` JSON. Internal
 plane offsets and padding belong to the selected layout. Inter-object padding belongs to the
@@ -261,7 +262,39 @@ ascending group order. Q4 uses 64 code bytes and two scales (68 bytes/row); W8 u
 bytes and four scales (136 bytes/row). Row `r` begins at `r * record_bytes` and payload size is
 `N * record_bytes`. This changes only the physical ordering, not the quantization scheme.
 
-## 4. `blockscale-k16-m128x4-v1`
+## 4. `superblock-k256-v1`
+
+This layout stores only rank-two `NL4B256_F16S` matrices `[N,K]` with `N > 0`, `K > 0` and
+`K % 256 == 0`. It adds no logical padding. Let:
+
+```text
+code_plane_bytes    = N * K / 2
+record_plane_offset = align_up(code_plane_bytes, 256)
+record_plane_bytes  = N * (K / 256) * 8
+payload_bytes       = record_plane_offset + record_plane_bytes
+```
+
+The payload is a row-major index plane, zero padding to `record_plane_offset`, and a row-major
+record plane. Index `c[n,k]` sits in byte `(n*K + k) / 2`: an even `k` in the low nibble, an odd
+`k` in the high nibble.
+
+Super-block `b` of row `n` owns the 8-byte record at record-plane offset `(n*(K/256) + b) * 8`.
+Read as a little-endian 64-bit word `R`:
+
+```text
+bits  0..15         binary16 super-scale d[n,b]
+bits 16+6s..21+6s   sub-scale word u[n,8b+s] for s = 0..7, unsigned, ls = u - 32
+```
+
+The two bytes of `d` therefore come first, in little-endian order, and the 48 sub-scale bits fill
+bytes 2..7. One row of a `[256*1024, 2048]` gate/up stack is 1024 index bytes and 64 record
+bytes, the same bytes as a `Q4G64_F16S` row. The record of a super-block sits in a separate plane,
+so a row view advances the index plane by `K/2` bytes and the record plane by `K/32` bytes per row.
+
+Layout decoding must recover every index, every sub-scale word, and the exact binary16 word of
+`d`, including its sign and signed zero.
+
+## 5. `blockscale-k16-m128x4-v1`
 
 This layout stores only rank-two `NVFP4` matrices `[N,K]` satisfying:
 
@@ -307,7 +340,7 @@ The scale word's byte offset within the scale plane is:
 Layout decoding must recover the original packed E2M1 words, natural `[N,K/16]` E4M3FN scale-word
 matrix, and exact divisor word. It never decodes and re-encodes either floating-point format.
 
-## 5. `expert-plane-row-major-v1`
+## 6. `expert-plane-row-major-v1`
 
 An object stores one tightly packed plane for all experts. The last axis varies fastest. For
 logical coordinate `[e,n,w]`, let `i = (e*N+n)*W+w`. `E4M3FN` and `UE8M0` store the word at byte
@@ -316,7 +349,7 @@ and the odd word in bits 4–7. Its length is `E*N*(W/2)`. Dimensions are positi
 internal padding or swizzle. The checkpoint contract identifies the code/scale companions and
 maps each scale word to weight coordinates.
 
-## 6. `raw-bytes-v1`
+## 7. `raw-bytes-v1`
 
 `raw-bytes-v1` is a required-resource encoding, not a tensor layout. Its enclosing object payload is
 the resource byte string itself:
@@ -331,13 +364,15 @@ trailing padding. The resource object's JSON `bytes` is its exact nonzero length
 returns the complete span unchanged. A model contract assigns a resource name and interprets those
 bytes; the common encoding does not infer that meaning from the name.
 
-## 7. Decode boundary
+## 8. Decode boundary
 
 Layout decoding yields only persistent logical words:
 
 - `contiguous-le-v1` yields the direct BF16, FP32, or I32 words in logical coordinate order;
 - `row-split-k128-v1` yields the grouped signed codes and binary16 scales for logical columns
   `0..K-1`, discarding physical columns `K..K_pad-1`;
+- `superblock-k256-v1` yields the 4-bit codebook indices, 6-bit sub-scale words, and binary16
+  super-scales;
 - `blockscale-k16-m128x4-v1` yields the packed E2M1 words, natural E4M3FN group-scale words, and
   matrix-level FP32 weight divisor;
 - `expert-plane-row-major-v1` yields one natural-order expert code or scale plane;

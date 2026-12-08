@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace ninfer::bench {
 
@@ -159,6 +160,61 @@ inline PackedQuantizedWeight make_row_split_weight(QType qtype, std::int32_t n, 
     weight.group       = geometry.group_size;
     weight.layout      = QuantLayout::RowSplit;
     weight.scale_dtype = DType::FP16;
+    return result;
+}
+
+// NL4B256_F16S in superblock-k256-v1: the code plane, then one 8-byte record per super-block
+// (binary16 d 1.0, every 6-bit sub-scale word 33, i.e. level +1).
+inline PackedQuantizedWeight make_nl4_superblock_weight(std::int32_t n, std::int32_t k,
+                                                        std::uint8_t code_byte = 0x31) {
+    if (n <= 0 || k <= 0 || k % 256 != 0) {
+        throw std::invalid_argument("invalid benchmark NL4 weight shape");
+    }
+    const std::uint64_t elements =
+        detail::checked_mul(static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(k),
+                            "benchmark NL4 element count overflow");
+    const std::uint64_t code_bytes    = elements / 2;
+    const std::uint64_t record_offset = detail::align_up(code_bytes, 256);
+    const std::uint64_t records       = elements / 256;
+    const std::uint64_t record_bytes  = records * 8;
+    const std::uint64_t payload_bytes =
+        detail::checked_add(record_offset, record_bytes, "benchmark NL4 payload size overflow");
+
+    PackedQuantizedWeight result{
+        DeviceBuffer(static_cast<std::size_t>(payload_bytes)),
+        {},
+        code_bytes,
+        0,
+        0,
+        record_offset,
+        record_bytes,
+    };
+    CUDA_CHECK(cudaMemset(result.storage.p, 0, result.storage.bytes));
+    CUDA_CHECK(cudaMemset(result.storage.p, code_byte, code_bytes));
+    std::uint64_t record = 0x3c00U;
+    for (int sub = 0; sub < 8; ++sub) { record |= std::uint64_t{33} << (16 + 6 * sub); }
+    const std::vector<std::uint64_t> host(static_cast<std::size_t>(records), record);
+    CUDA_CHECK(cudaMemcpy(static_cast<std::uint8_t*>(result.storage.p) + record_offset,
+                          host.data(), record_bytes, cudaMemcpyHostToDevice));
+
+    Weight& weight         = result.weight;
+    weight.payload         = result.storage.p;
+    weight.payload_bytes   = payload_bytes;
+    weight.qtype           = QType::NL4B256_F16S;
+    weight.layout          = QuantLayout::SuperBlockK256;
+    weight.scale_dtype     = DType::FP16;
+    weight.group_size      = 256;
+    weight.group           = 256;
+    weight.ndim            = 2;
+    weight.shape[0]        = n;
+    weight.shape[1]        = k;
+    weight.padded_shape[0] = n;
+    weight.padded_shape[1] = k;
+    weight.qdata           = result.storage.p;
+    weight.qhigh           = nullptr;
+    weight.scales          = static_cast<std::uint8_t*>(result.storage.p) + record_offset;
+    weight.n               = n;
+    weight.k               = k;
     return result;
 }
 

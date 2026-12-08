@@ -24,6 +24,7 @@ from .numeric import (
     Nvfp4Format,
     NumericFormat,
     QuantFormat,
+    SuperBlockFormat,
     valid_positive_fp32_word,
     get_format,
 )
@@ -56,6 +57,18 @@ class RowSplitGeometry:
     base_bytes: int
     high_offset: int
     high_bytes: int
+    scale_offset: int
+    scale_bytes: int
+    payload_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class SuperBlockGeometry:
+    n: int
+    k: int
+    blocks_per_row: int
+    code_row_bytes: int
+    code_bytes: int
     scale_offset: int
     scale_bytes: int
     payload_bytes: int
@@ -102,6 +115,9 @@ ROW_RECORD_K128_V1 = Layout(
     frozenset(("Q4G64_F16S", "W8G32_F16S")),
 )
 ROW_RECORD_WIDTH = 128
+SUPERBLOCK_K256_V1 = Layout("superblock-k256-v1", 256, frozenset(("NL4B256_F16S",)))
+# One super-block scale record: the binary16 multiplier, then the eight 6-bit sub-scale words.
+SUPERBLOCK_RECORD_BYTES = 8
 BLOCKSCALE_K16_M128X4_V1 = Layout(
     "blockscale-k16-m128x4-v1",
     256,
@@ -117,6 +133,7 @@ LAYOUTS = MappingProxyType(
             CONTIGUOUS_LE_V1,
             ROW_SPLIT_K128_V1,
             ROW_RECORD_K128_V1,
+            SUPERBLOCK_K256_V1,
             BLOCKSCALE_K16_M128X4_V1,
             EXPERT_PLANE_V1,
         )
@@ -233,6 +250,32 @@ def _row_record_rows(format: str | QuantFormat, shape: Sequence[int]) -> int:
     return n
 
 
+def superblock_geometry(
+    format: str | SuperBlockFormat, shape: Sequence[int]
+) -> SuperBlockGeometry:
+    spec = _format(format)
+    if not isinstance(spec, SuperBlockFormat):
+        raise ValueError("superblock-k256-v1 requires a super-block format")
+    n, k = _shape(shape, rank=2)
+    if k % spec.block_size:
+        raise ValueError(f"superblock-k256-v1 requires K divisible by {spec.block_size}")
+    blocks_per_row = k // spec.block_size
+    code_row_bytes = k * spec.bits // 8
+    code_bytes = n * code_row_bytes
+    scale_offset = align_up(code_bytes, PLANE_ALIGNMENT)
+    scale_bytes = n * blocks_per_row * SUPERBLOCK_RECORD_BYTES
+    return SuperBlockGeometry(
+        n=n,
+        k=k,
+        blocks_per_row=blocks_per_row,
+        code_row_bytes=code_row_bytes,
+        code_bytes=code_bytes,
+        scale_offset=scale_offset,
+        scale_bytes=scale_bytes,
+        payload_bytes=scale_offset + scale_bytes,
+    )
+
+
 def block_scale_geometry(
     format: str | Nvfp4Format, shape: Sequence[int]
 ) -> BlockScaleGeometry:
@@ -291,6 +334,8 @@ def encoded_size(
         return row_split_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is ROW_RECORD_K128_V1:
         return _row_record_rows(numeric_spec, shape) * row_record_bytes(numeric_spec)
+    if layout_spec is SUPERBLOCK_K256_V1:
+        return superblock_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is BLOCKSCALE_K16_M128X4_V1:
         if not isinstance(numeric_spec, Nvfp4Format):
             raise ValueError("blockscale-k16-m128x4-v1 requires NVFP4")
@@ -588,6 +633,99 @@ def encode_row_split(
     payload = assemble_row_planes(planes, spec, geometry.k)
     assert isinstance(payload, torch.Tensor)
     return payload.cpu().numpy().tobytes()
+
+
+def encode_superblock(
+    codes: torch.Tensor,
+    sub_scales: torch.Tensor,
+    scales: torch.Tensor,
+    format: str | SuperBlockFormat,
+) -> torch.Tensor:
+    """Pack codebook indices, sub-scales and super-scales into a ``superblock-k256-v1`` payload.
+
+    ``codes`` is uint8 ``[N,K]`` (codebook indices), ``sub_scales`` integer
+    ``[N,K/sub_block]`` in the format's sub-scale interval, ``scales`` float16
+    ``[N,K/block_size]``. Returns the contiguous uint8 payload on the codes' device.
+    """
+
+    spec = _format(format)
+    if not isinstance(spec, SuperBlockFormat):
+        raise ValueError("superblock-k256-v1 requires a super-block format")
+    geometry = superblock_geometry(spec, tuple(codes.shape))
+    subs_per_block = spec.block_size // spec.sub_block
+    if codes.dtype != torch.uint8 or bool((codes >= len(spec.codebook)).any()):
+        raise ValueError("codes must be uint8 codebook indices")
+    if tuple(sub_scales.shape) != (geometry.n, geometry.blocks_per_row * subs_per_block):
+        raise ValueError("sub_scales shape does not match the codes")
+    if bool((sub_scales < spec.sub_min).any()) or bool((sub_scales > spec.sub_max).any()):
+        raise ValueError("sub-scale outside its interval")
+    if scales.dtype != torch.float16 or tuple(scales.shape) != (geometry.n, geometry.blocks_per_row):
+        raise ValueError("scales must be float16 [N,K/block_size]")
+    if not bool(torch.isfinite(scales).all()):
+        raise ValueError("super-block scales must be finite")
+    device = codes.device
+    out = torch.zeros(geometry.payload_bytes, dtype=torch.uint8, device=device)
+    pairs = codes.reshape(geometry.n, -1, 2).to(torch.int16)
+    out[: geometry.code_bytes] = (pairs[..., 0] | (pairs[..., 1] << 4)).to(torch.uint8).reshape(-1)
+    words = (sub_scales.to(torch.int64) - spec.sub_min).reshape(-1, subs_per_block)
+    shifts = torch.arange(subs_per_block, device=device, dtype=torch.int64) * spec.sub_bits
+    packed = (words << shifts).sum(-1)
+    record = torch.empty((words.shape[0], SUPERBLOCK_RECORD_BYTES), dtype=torch.uint8,
+                         device=device)
+    record[:, :2] = scales.contiguous().reshape(-1, 1).view(torch.uint8)
+    byte_shifts = torch.arange(6, device=device, dtype=torch.int64) * 8
+    record[:, 2:] = ((packed.unsqueeze(-1) >> byte_shifts) & 0xFF).to(torch.uint8)
+    out[geometry.scale_offset:] = record.reshape(-1)
+    return out
+
+
+def decode_superblock_words(
+    payload: Payload,
+    format: str | SuperBlockFormat,
+    shape: Sequence[int],
+    device: torch.device | str = "cpu",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact codebook indices uint8 ``[N,K]``, sub-scales int32 ``[N,K/sub_block]`` and
+    binary16 super-scales ``[N,K/block_size]`` of a ``superblock-k256-v1`` payload."""
+
+    spec = _format(format)
+    if not isinstance(spec, SuperBlockFormat):
+        raise ValueError("superblock-k256-v1 requires a super-block format")
+    geometry = superblock_geometry(spec, shape)
+    if _payload_length(payload) != geometry.payload_bytes:
+        raise ValueError("superblock payload length does not match its geometry")
+    data = _payload_tensor(payload, torch.device(device))
+    code_bytes = data[: geometry.code_bytes].reshape(geometry.n, -1)
+    codes = torch.stack((code_bytes & 0x0F, code_bytes >> 4), -1).reshape(geometry.n, geometry.k)
+    record = data[geometry.scale_offset:].reshape(-1, SUPERBLOCK_RECORD_BYTES)
+    scales = record[:, :2].contiguous().view(torch.float16).reshape(geometry.n, -1)
+    byte_shifts = torch.arange(6, device=data.device, dtype=torch.int64) * 8
+    packed = (record[:, 2:].to(torch.int64) << byte_shifts).sum(-1)
+    subs_per_block = spec.block_size // spec.sub_block
+    shifts = torch.arange(subs_per_block, device=data.device, dtype=torch.int64) * spec.sub_bits
+    words = (packed.unsqueeze(-1) >> shifts) & ((1 << spec.sub_bits) - 1)
+    sub_scales = (words + spec.sub_min).to(torch.int32).reshape(geometry.n, -1)
+    return codes, sub_scales, scales
+
+
+def dequantize_superblock(
+    payload: Payload,
+    format: str | SuperBlockFormat,
+    shape: Sequence[int],
+    device: torch.device | str = "cpu",
+    *,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Reconstruct ``[N,K]``: ``binary32(d) * ls * codebook[c]``, exact in binary32."""
+
+    spec = _format(format)
+    assert isinstance(spec, SuperBlockFormat)
+    codes, sub_scales, scales = decode_superblock_words(payload, spec, shape, device)
+    n, k = codes.shape
+    codebook = torch.tensor(spec.codebook, dtype=torch.float32, device=codes.device)
+    step = scales.float().repeat_interleave(spec.block_size // spec.sub_block, 1) * sub_scales
+    values = codebook[codes.long()].reshape(n, -1, spec.sub_block) * step.unsqueeze(-1)
+    return values.reshape(n, k).to(dtype)
 
 
 def _byte_view(payload: bytes | bytearray | memoryview) -> memoryview:
@@ -1079,6 +1217,9 @@ __all__ = [
     "ROW_SPLIT_K128_V1",
     "RowPlanes",
     "RowSplitGeometry",
+    "SUPERBLOCK_K256_V1",
+    "SUPERBLOCK_RECORD_BYTES",
+    "SuperBlockGeometry",
     "align_up",
     "assemble_row_planes",
     "block_scale_geometry",
@@ -1086,18 +1227,22 @@ __all__ = [
     "decode_nvfp4_words",
     "decode_row_records",
     "decode_row_split_codes",
+    "decode_superblock_words",
     "dequantize_row_records",
     "dequantize_row_split",
+    "dequantize_superblock",
     "encode_direct",
     "encode_nvfp4",
     "encode_row_records",
     "encode_row_split",
+    "encode_superblock",
     "encoded_size",
     "gather_row_planes",
     "get_layout",
     "row_record_bytes",
     "row_split_geometry",
     "split_row_planes",
+    "superblock_geometry",
     "swizzle_nvfp4_scales",
     "unswizzle_nvfp4_scales",
 ]

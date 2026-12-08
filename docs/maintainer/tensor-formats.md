@@ -7,7 +7,7 @@ assignment, kernels, and runtime-state codecs are defined separately.
 
 ## 1. Registered formats
 
-NInfer has eleven persistent numeric tensor formats in four categories.
+NInfer has twelve persistent numeric tensor formats in five categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -25,6 +25,14 @@ Grouped quantized-weight formats preserve signed codes plus one scale per logica
 | `Q5G64_F16S` | 5 | 64 | `[-16, 15]` | one binary16 scale/group | 5.25 |
 | `Q6G64_F16S` | 6 | 64 | `[-32, 31]` | one binary16 scale/group | 6.25 |
 | `W8G32_F16S` | 8 | 32 | `[-127, 127]` | one binary16 scale/group | 8.50 |
+
+The super-block codebook weight format stores 4-bit indices into a fixed 16-entry codebook, a
+signed 6-bit integer scale per sub-block of 32, and a binary16 scale per super-block of 256
+(Section 3.4):
+
+| Canonical name | Index width | Super-block | Sub-block | Sub-scale | Super-scale | Full-block logical bits/weight |
+|---|---:|---:|---:|---|---|---:|
+| `NL4B256_F16S` | 4 | 256 | 32 | signed 6-bit `[-32, 31]` | one binary16/super-block | 4.25 |
 
 The block-scaled floating-point weight format is:
 
@@ -82,7 +90,8 @@ The registry keeps the following concerns separate.
 
 A **persistent numeric format** defines the logical words needed to recover a numeric tensor from
 an artifact. The closed registry contains direct scalar formats, grouped signed-integer formats,
-the block-scaled `NVFP4` format and expert-plane formats. It does not identify a tensor's model role, physical byte
+the super-block codebook format `NL4B256_F16S`, the block-scaled `NVFP4` format and expert-plane
+formats. It does not identify a tensor's model role, physical byte
 layout, or supported consumer.
 
 ### 2.2 Direct scalar format
@@ -105,7 +114,7 @@ A **quantization scheme** defines only the persistent logical representation of 
 - the validity rules for codes and scales;
 - the mathematical reconstruction of each represented weight.
 
-The five quantized names above identify schemes in this sense. Their meanings are immutable: a
+The six quantized names above identify schemes in this sense. Their meanings are immutable: a
 consumer must not infer a different zero point, scale geometry, code range, or reconstruction rule
 from context.
 
@@ -121,6 +130,9 @@ importance vector for each matrix. A checkpoint-specific process may use another
 to produce one of those schemes, for example an upstream error-optimized recipe. That does not
 create a new quantization scheme if the resulting persistent codes and binary16 scales obey the same
 logical contract.
+
+`NL4B256_F16S` has its own canonical encoder profile, `SUPERBLOCK_CODEBOOK_SEARCH_V1`, in Section
+3.4. It takes the same importance vectors as Section 7.
 
 `NVFP4` has the exact decode contract in Section 3.3, but no NInfer-owned canonical source-to-NVFP4
 encoder. Its current checkpoint recipe copies already selected E2M1, E4M3FN, and FP32 divisor words
@@ -158,7 +170,7 @@ among other things:
 One format may have more than one deliberately supported layout, but every layout must decode to
 exactly the same direct words or logical codes and scales. The currently registered layouts are
 `contiguous-le-v1` for direct words, `row-split-k128-v1` for grouped signed-integer formats,
-`row-record-k128-v1` for 128-wide Q4/W8 lookup rows,
+`row-record-k128-v1` for 128-wide Q4/W8 lookup rows, `superblock-k256-v1` for `NL4B256_F16S`,
 `blockscale-k16-m128x4-v1` for `NVFP4`, and `expert-plane-row-major-v1` for expert planes.
 Their byte order, plane packing, padding, swizzle, divisor
 placement, and alignment rules belong to the layout registry, not to the numeric formats.
@@ -324,6 +336,56 @@ The checkpoint recipe copies all three fields from its selected source without r
 canonicalizing them. Activation calibration is not part of this weight format. In particular, a
 site-level input divisor used by an NVFP4 execution path is a separate model-role tensor and cannot
 be inferred from `NVFP4`, its block scales, or `d_w`.
+
+### 3.4 `NL4B256_F16S`
+
+`NL4B256_F16S` is a super-block codebook weight representation. It is neither a grouped
+signed-integer `QuantFormat` nor a member of the Q4/Q5/Q6 family, and Sections 4 through 7 do not
+apply to it. For a logical matrix `[N,K]` with `K` a multiple of 256, every row splits along K into
+super-blocks of 256 values. Each super-block splits into eight sub-blocks of 32. The format stores:
+
+- one 4-bit index `c[n,k]` per weight, `0..15`;
+- one 6-bit sub-scale word `u[n,s]` per sub-block, `0..63`, whose signed sub-scale is
+  `ls = u - 32`, in `[-32, 31]`;
+- one binary16 super-scale `d[n,b]` per super-block.
+
+The codebook is fixed and part of the format. It has the values of llama.cpp's
+`kvalues_iq4nl`:
+
+```text
+index : 0     1     2    3    4    5    6    7    8  9   10  11  12  13  14  15
+value : -127  -104  -83  -65  -49  -35  -22  -10  1  13  25  38  53  69  89  113
+```
+
+For `b = floor(k/256)` and `s = floor(k/32)`, the exact represented weight is:
+
+```text
+W[n,k] = binary32(d[n,b]) * (u[n,s] - 32) * codebook[c[n,k]]
+```
+
+Every index and sub-scale word is valid. `d` must be finite; its sign is free and both signed
+zeros are valid. The product is exact in binary32: `|ls * codebook| <= 4064` fits in 12 bits, and
+a binary16 significand has 11 bits. Bits per weight are `4 + 6/32 + 16/256 = 4.25`, the same as
+`Q4G64_F16S`.
+
+The canonical encoder profile `SUPERBLOCK_CODEBOOK_SEARCH_V1`
+(`tools/convert/common/quantize.py`) uses the column weights of Section 7.2, computed per expert
+row block when the importance is `[B,K]`. It works in two steps, in binary32:
+
+1. For each sub-block, it tries 30 index assignments. The signed extreme value is scaled onto the
+   value `-127 + t` or `113 + t` for `t` in `-7..7`, and every value takes its nearest codebook
+   entry, a tie taking the lower index. It keeps the assignment whose weighted least-squares scale
+   explains the most weighted energy, along with that scale.
+2. For each super-block, it tries seven binary16 super-scales: the largest-magnitude sub-scale
+   mapped onto `-32` times `0.94, 0.97, 1.0, 1.03`, and onto `+31` times `0.97, 1.0, 1.03`.
+   For each one, every sub-block tries its rounded sub-scale and the rounded value plus and minus
+   one, clamped to `[-32, 31]`. It re-selects the nearest indices and keeps the choice with the
+   smallest weighted squared error. The super-block keeps the super-scale with the smallest total.
+
+The format exists for the routed-expert gate/up of `qwen4-35b-a3b`. The quality evidence and the
+choice of allocation are in [the artifact reference](qwen4-35b-a3b-artifact.md), Section 14. Its
+consumer is the A16 `SparseMoe` route in `src/ops/sparse_moe`, as routed gate/up only. There,
+`NL4B256_F16S` pairs with `Q5G64_F16S` down.
 
 ## 4. Grouped signed-integer tensor model
 
@@ -730,8 +792,9 @@ The registry contains no implicit or reserved support for:
 - alternate group sizes for the four accepted code widths;
 - asymmetric or affine quantization with zero points;
 - per-channel schemes disguised as an arbitrary group size;
-- codebook formats such as NF4;
-- GGUF K-quant, I-quant, or block layouts as scheme aliases;
+- codebook formats other than `NL4B256_F16S`, such as NF4;
+- GGUF K-quant, I-quant, or block layouts as scheme aliases; `NL4B256_F16S` represents the same
+  values as GGUF `IQ4_XS` but registers only its own contract in Section 3.4 and its own layout;
 - GPTQ or AWQ serialization dialects as scheme aliases;
 - any other persistent FP8, FP4, microscaling, or shared-exponent format; `NVFP4` registers only
   the exact E2M1/E4M3FN/divisor contract in Section 3.3;
@@ -802,6 +865,9 @@ enum spellings or private kernel layout. The retained codec and encoder evidence
   payload bits, and integer extrema, plus rejection of implicit cross-type encoding;
 - Q4, Q5, Q6, and W8 plane bit order, legal interval endpoints, encoded-size geometry, partial-K zero
   padding, consecutive row views, and arbitrary row gathers;
+- `NL4B256_F16S` encode/decode round trips of every index, sub-scale word, and signed binary16
+  super-scale, exact binary32 reconstruction, encoded-size geometry, and the encoder's weighted
+  error against a nearest-index reference;
 - all 16 E2M1 words, all 256 E4M3FN words, NVFP4 scale/divisor validity, the exact divisor-based
   reconstruction equation, and known block-scale swizzle offsets;
 - canonical binary16 scale rounding, reciprocal-multiply rather than direct division, positive and
@@ -831,13 +897,16 @@ This decision leaves directory, metadata encoding, integrity, sharding, and phys
 to the container and layout contracts. This numeric-format decision does not leave the following
 questions open:
 
-- persistent low-bit weights use the four grouped signed-integer identities, the exact `NVFP4`
-  identity, or named expert planes bound by the Inkling contract; no spelling constructs another scheme;
+- persistent low-bit weights use the four grouped signed-integer identities, the exact
+  `NL4B256_F16S` or `NVFP4` identity, or named expert planes bound by the Inkling contract; no spelling constructs another scheme;
 - direct persistent tensors use only `BF16`, `FP32`, and `I32`, with the exact logical words in
   Section 3.1;
 - quantization groups run along the final logical dimension and never cross a leading coordinate;
 - the four grouped signed-integer formats use one finite nonnegative binary16 multiplier per group,
   with codes and reconstruction defined in Sections 5 and 6;
+- `NL4B256_F16S` uses 4-bit indices into the fixed `kvalues_iq4nl` codebook, one signed 6-bit
+  sub-scale per 32 values and one finite binary16 super-scale per 256 values under Section 3.4,
+  encoded by `SUPERBLOCK_CODEBOOK_SEARCH_V1`;
 - `NVFP4` uses E2M1 codes, one E4M3FN scale per K-axis group of 16, and one positive FP32 matrix
   divisor under Section 3.3;
 - the canonical `WEIGHTED_SCALE_SEARCH_F16_RECIP_RNE_V2` encoder applies only to the four grouped

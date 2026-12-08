@@ -13,12 +13,15 @@ from tools.artifact.layouts import (
     decode_nvfp4_words,
     decode_row_records,
     decode_row_split_codes,
+    decode_superblock_words,
     dequantize_row_records,
     dequantize_row_split,
+    dequantize_superblock,
     encode_direct,
     encode_nvfp4,
     encode_row_records,
     encode_row_split,
+    encode_superblock,
     encoded_size,
     gather_row_planes,
     row_record_bytes,
@@ -345,3 +348,50 @@ def test_row_record_bytes_and_exact_decode(format_name, record, prefix, code_pre
 def test_row_record_rejects_other_formats(format_name):
     with pytest.raises(ValueError):
         encoded_size("row-record-k128-v1", format_name, (2, 128))
+
+
+def _nl4_oracle(payload: bytes, n: int, k: int) -> torch.Tensor:
+    """Independent scalar decode of superblock-k256-v1 bytes: d * (u - 32) * codebook[c]."""
+
+    codebook = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
+    records = (n * k // 2 + 255) // 256 * 256
+    out = torch.empty(n, k, dtype=torch.float32)
+    for row in range(n):
+        for column in range(k):
+            block = row * (k // 256) + column // 256
+            (word,) = struct.unpack_from("<Q", payload, records + 8 * block)
+            d = struct.unpack("<e", struct.pack("<H", word & 0xFFFF))[0]
+            level = ((word >> (16 + 6 * ((column % 256) // 32))) & 63) - 32
+            byte = payload[(row * k + column) // 2]
+            index = byte & 0x0F if column % 2 == 0 else byte >> 4
+            out[row, column] = float(torch.tensor(d, dtype=torch.float32) * level * codebook[index])
+    return out
+
+
+def test_superblock_round_trip_covers_every_index_level_and_signed_scale() -> None:
+    n, k = 3, 512
+    codes = (torch.arange(n * k) % 16).to(torch.uint8).reshape(n, k)
+    sub_scales = (torch.arange(n * k // 32) % 64 - 32).to(torch.int8).reshape(n, k // 32)
+    scales = torch.tensor(
+        [[1.0, -0.5], [2.0**-24, -0.0], [65504.0 / 4096, -3.0e-3]], dtype=torch.float16
+    )
+    payload = encode_superblock(codes, sub_scales, scales, "NL4B256_F16S")
+    assert payload.numel() == encoded_size("superblock-k256-v1", "NL4B256_F16S", (n, k))
+    raw = payload.numpy().tobytes()
+
+    got_codes, got_sub, got_scales = decode_superblock_words(raw, "NL4B256_F16S", (n, k))
+    assert torch.equal(got_codes, codes)
+    assert torch.equal(got_sub, sub_scales.to(got_sub.dtype))
+    assert torch.equal(got_scales.view(torch.int16), scales.view(torch.int16))
+    values = dequantize_superblock(raw, "NL4B256_F16S", (n, k))
+    assert torch.equal(values, _nl4_oracle(raw, n, k))
+
+
+def test_superblock_rejects_out_of_range_sub_scale_and_nonfinite_scale() -> None:
+    codes = torch.zeros(1, 256, dtype=torch.uint8)
+    with pytest.raises(ValueError):
+        encode_superblock(codes, torch.full((1, 8), 32, dtype=torch.int8),
+                          torch.ones(1, 1, dtype=torch.float16), "NL4B256_F16S")
+    with pytest.raises(ValueError):
+        encode_superblock(codes, torch.zeros(1, 8, dtype=torch.int8),
+                          torch.full((1, 1), float("inf"), dtype=torch.float16), "NL4B256_F16S")

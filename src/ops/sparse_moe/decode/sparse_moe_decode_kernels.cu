@@ -1,4 +1,5 @@
 #include "ops/sparse_moe/decode/sparse_moe_decode.h"
+#include "ops/sparse_moe/nl4_superblock.cuh"
 
 #include "core/device.h"
 #include "core/pdl.cuh"
@@ -17,6 +18,7 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -98,6 +100,27 @@ struct Q4Codec {
     static constexpr bool kD3PackedWord8 = true;
 };
 
+struct Nl4Codec {
+    static constexpr int kGroupK = Nl4SuperBlock::kBlock;
+
+    // One warp iteration covers one 256-value super-block: lane L owns code word L (eight
+    // values of sub-block L/4) and reads the super-block record by broadcast.
+    __device__ static __forceinline__ float
+    dot_eight(const std::uint8_t* codes, const std::uint8_t* records, std::int64_t block,
+              int lane, const float (&x)[8]) {
+        const std::uint32_t packed = *reinterpret_cast<const std::uint32_t*>(
+            codes + block * Nl4SuperBlock::kCodeBytesBlock + lane * 4);
+        const std::uint64_t record = *reinterpret_cast<const std::uint64_t*>(
+            records + block * Nl4SuperBlock::kRecordBytes);
+        float values[8];
+        Nl4SuperBlock::decode_eight(packed, values);
+        float partial = 0.0f;
+#pragma unroll
+        for (int item = 0; item < 8; ++item) { partial = fmaf(values[item], x[item], partial); }
+        return partial * Nl4SuperBlock::multiplier(record, lane >> 2);
+    }
+};
+
 struct Q5Codec {
     static constexpr int kGroupK       = 64;
     static constexpr bool kPackedWord8 = true;
@@ -165,7 +188,20 @@ __device__ __forceinline__ void dot_two_rows(const std::uint8_t* codes, const st
     float acc1            = 0.0f;
     const int first_group = k_begin / Codec::kGroupK;
     const int last_group  = k_end / Codec::kGroupK;
-    if constexpr (Codec::kD3PackedWord8) {
+    if constexpr (std::is_same_v<Codec, Nl4Codec>) {
+        for (int block = first_group; block < last_group; ++block) {
+            const uint4 input = load_vec<uint4>(x + block * Codec::kGroupK + lane * 8);
+            const float2 x0   = bf16x2_bits_to_float2(input.x);
+            const float2 x1   = bf16x2_bits_to_float2(input.y);
+            const float2 x2   = bf16x2_bits_to_float2(input.z);
+            const float2 x3   = bf16x2_bits_to_float2(input.w);
+            const float values[8] = {x0.x, x0.y, x1.x, x1.y, x2.x, x2.y, x3.x, x3.y};
+            acc0 += Codec::dot_eight(codes, scales, static_cast<std::int64_t>(row0) * kGroups + block,
+                                     lane, values);
+            acc1 += Codec::dot_eight(codes, scales, static_cast<std::int64_t>(row1) * kGroups + block,
+                                     lane, values);
+        }
+    } else if constexpr (Codec::kD3PackedWord8) {
         // Four adjacent Q4 groups form one 128-byte warp transaction. Each lane owns eight
         // consecutive K values, so one mantissa decode feeds eight FP32 FMAs instead of issuing
         // four scalar code-pair/decode iterations.
@@ -522,6 +558,9 @@ void launch_d2_d3(const Tensor& x, const SparseMoeWeights& weights,
     case QType::Q4G64_F16S:
         launch_d3_dependent_codec<Q4Codec>(x, weights, workspace, stream);
         return;
+    case QType::NL4B256_F16S:
+        launch_d3_dependent_codec<Nl4Codec>(x, weights, workspace, stream);
+        return;
     case QType::W8G32_F16S:
         launch_d3_dependent_codec<W8Codec>(x, weights, workspace, stream);
         return;
@@ -677,6 +716,15 @@ void sparse_moe_decode_launch_d3_small_t(const Tensor& x, const SparseMoeWeights
         } else {
             launch_d3_small_t_codec<Q4Codec, true>(x, weights, token_ids, token_activations, tokens,
                                                    schedule, stream, adaptive_route_jobs);
+        }
+        return;
+    case QType::NL4B256_F16S:
+        if (adaptive_route_jobs == nullptr) {
+            launch_d3_small_t_codec<Nl4Codec, false>(x, weights, token_ids, token_activations,
+                                                     tokens, schedule, stream, nullptr);
+        } else {
+            launch_d3_small_t_codec<Nl4Codec, true>(x, weights, token_ids, token_activations,
+                                                    tokens, schedule, stream, adaptive_route_jobs);
         }
         return;
     case QType::W8G32_F16S:

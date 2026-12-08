@@ -3,12 +3,18 @@ from __future__ import annotations
 import pytest
 import torch
 
-from tools.artifact.layouts import decode_row_split_codes, dequantize_row_split
-from tools.artifact.numeric import get_format
+from tools.artifact.layouts import (
+    decode_row_split_codes,
+    dequantize_row_split,
+    dequantize_superblock,
+    encode_superblock,
+)
+from tools.artifact.numeric import NL4_CODEBOOK, get_format
 from tools.convert.common.quantize import (
     IMPORTANCE_FLOOR,
     quantize_and_encode,
     quantize_matrix,
+    quantize_superblock_matrix,
 )
 
 
@@ -186,3 +192,36 @@ def test_quantization_rejects_nonfinite_source_or_fp16_scale(value: float) -> No
 def test_quantization_rejects_invalid_importance(importance: torch.Tensor) -> None:
     with pytest.raises(ValueError, match="importance"):
         quantize_matrix(torch.ones((1, 64)), "Q4G64_F16S", importance=importance, device="cpu")
+
+
+def _nl4_nearest_reference(weight: torch.Tensor) -> torch.Tensor:
+    """Max-magnitude NL4 reference: the extreme maps to -127, the largest sub-scale to -32."""
+
+    codebook = torch.tensor(NL4_CODEBOOK, dtype=torch.float64)
+    x = weight.double().reshape(weight.shape[0], -1, 8, 32)
+    extreme = torch.gather(x, -1, x.abs().argmax(-1, keepdim=True))
+    sub = extreme[..., 0] / -127.0
+    top = torch.gather(sub, -1, sub.abs().argmax(-1, keepdim=True))
+    d = (top / -32.0).to(torch.float16).double()
+    level = torch.where(d != 0, torch.round(sub / torch.where(d != 0, d, 1.0)), 0.0).clamp(-32, 31)
+    step = (d * level).unsqueeze(-1)
+    target = torch.where(step != 0, x / torch.where(step != 0, step, 1.0), 0.0)
+    codes = (target.unsqueeze(-1) - codebook).abs().argmin(-1)
+    return (step * codebook[codes]).reshape(weight.shape)
+
+
+def test_superblock_encoder_never_loses_to_the_nearest_reference() -> None:
+    generator = torch.Generator().manual_seed(7)
+    weight = torch.randn((16, 512), generator=generator) * torch.linspace(0.2, 3.0, 512)
+    importance = torch.rand((2, 512), generator=generator) ** 4
+    matrix = quantize_superblock_matrix(weight, "NL4B256_F16S", importance=importance, device="cpu")
+    payload = encode_superblock(matrix.codes, matrix.sub_scales, matrix.scales, "NL4B256_F16S")
+    decoded = dequantize_superblock(payload.numpy().tobytes(), "NL4B256_F16S", weight.shape)
+    columns = (importance.double() + IMPORTANCE_FLOOR * importance.double().mean(1, keepdim=True))
+    columns = columns.repeat_interleave(8, 0)
+
+    def block_error(values: torch.Tensor) -> torch.Tensor:
+        residual = (weight.double() - values.double()) ** 2 * columns
+        return residual.reshape(16, 2, 256).sum(-1)
+
+    assert bool((block_error(decoded) <= block_error(_nl4_nearest_reference(weight)) + 1e-9).all())

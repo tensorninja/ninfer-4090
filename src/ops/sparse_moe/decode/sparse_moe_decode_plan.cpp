@@ -14,8 +14,9 @@ std::size_t sparse_moe_decode_workspace_bytes() {
 
 SparseMoeDecodePlan resolve_sparse_moe_decode_plan(QType routed_gate_up, QType routed_down) {
     const bool main_profile =
-        routed_gate_up == QType::Q4G64_F16S &&
-        (routed_down == QType::Q5G64_F16S || routed_down == QType::Q6G64_F16S);
+        (routed_gate_up == QType::Q4G64_F16S &&
+         (routed_down == QType::Q5G64_F16S || routed_down == QType::Q6G64_F16S)) ||
+        (routed_gate_up == QType::NL4B256_F16S && routed_down == QType::Q5G64_F16S);
     const bool mtp_profile =
         routed_gate_up == QType::W8G32_F16S && routed_down == QType::W8G32_F16S;
     if (!main_profile && !mtp_profile) {

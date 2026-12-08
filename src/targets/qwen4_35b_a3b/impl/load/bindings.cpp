@@ -41,7 +41,7 @@ MoePlan bind_moe(artifact::Binder& binder, const std::string& prefix, TensorPlac
     };
     return MoePlan{
         .router_shared_gate = bind("router_shared_gate", NumericFormat::BF16, {257, 2048}),
-        .routed_gate_up     = bind("routed_gate_up", NumericFormat::Q4G64_F16S, {262144, 2048}),
+        .routed_gate_up     = bind("routed_gate_up", NumericFormat::NL4B256_F16S, {262144, 2048}),
         .routed_down        = bind("routed_down", NumericFormat::Q5G64_F16S, {524288, 512}),
         .shared_gate_up     = bind("shared_gate_up", NumericFormat::W8G32_F16S, {1024, 2048}),
         .shared_down        = bind("shared_down", NumericFormat::W8G32_F16S, {2048, 512}),
@@ -87,7 +87,7 @@ SparseMoePayload load_moe(const artifact::MaterializedArtifact& backing, const M
             .router_shared_gate = artifact::materialized_weight(
                 backing, plan.router_shared_gate, NumericFormat::BF16, 257, 2048),
             .routed_gate_up = artifact::materialized_weight(
-                backing, plan.routed_gate_up, NumericFormat::Q4G64_F16S, 262144, 2048),
+                backing, plan.routed_gate_up, NumericFormat::NL4B256_F16S, 262144, 2048),
             .routed_down = artifact::materialized_weight(backing, plan.routed_down,
                                                          NumericFormat::Q5G64_F16S, 524288, 512),
             .shared_gate_up = artifact::materialized_weight(

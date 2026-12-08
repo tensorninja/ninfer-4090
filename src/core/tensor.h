@@ -36,12 +36,17 @@ enum class QType : std::uint16_t {
     FP32_CTRL  = 5,
     I32_CTRL   = 6,
     NVFP4      = 7,
+    // 256-value super-blocks: 4-bit indices into the NL4 codebook, eight 6-bit signed
+    // sub-scales and one binary16 super-scale (tensor-formats.md section 3.4).
+    NL4B256_F16S = 8,
 };
 
 enum class QuantLayout : std::uint16_t {
     RowSplit            = 0,
     Contiguous          = 1,
     BlockScaleK16M128x4 = 2,
+    // superblock-k256-v1: qdata is the code plane, scales the 8-byte super-block records.
+    SuperBlockK256      = 3,
 };
 
 struct Weight {

@@ -25,8 +25,9 @@ SparseMoeSmallTPlan resolve_sparse_moe_small_t_plan(std::int32_t tokens, QType r
         throw std::invalid_argument("sparse_moe small-T: unsupported token count");
     }
     const bool main_profile =
-        routed_gate_up == QType::Q4G64_F16S &&
-        (routed_down == QType::Q5G64_F16S || routed_down == QType::Q6G64_F16S);
+        (routed_gate_up == QType::Q4G64_F16S &&
+         (routed_down == QType::Q5G64_F16S || routed_down == QType::Q6G64_F16S)) ||
+        (routed_gate_up == QType::NL4B256_F16S && routed_down == QType::Q5G64_F16S);
     const bool mtp_profile =
         routed_gate_up == QType::W8G32_F16S && routed_down == QType::W8G32_F16S;
     if (!main_profile && !mtp_profile) {

@@ -62,8 +62,8 @@ weights live under `model.language_model.layers.1.ple`.
 | token embedding | `W8G32_F16S` | as 3.6 |
 | output head | `Q6G64_F16S` | as 3.6 |
 | QSA and GDN large matrices, shared experts | `W8G32_F16S` | as 3.6 |
-| routed gate/up, 40 Text layers and MTP | `Q4G64_F16S` | as 3.6 Text |
-| routed down, 40 Text layers and MTP | `Q5G64_F16S` | Section 5.4 |
+| routed gate/up, 40 Text layers and MTP | `NL4B256_F16S` (`superblock-k256-v1`) | Section 14 |
+| routed down, 40 Text layers and MTP | `Q5G64_F16S` | Sections 5.4 and 14 |
 | HC down/up, every sublayer and both final mixers | `W8G32_F16S` | Section 13.3 |
 | PLE key/value projections | `W8G32_F16S` | dense matrices |
 | PLE n-gram table | `Q4G64_F16S` (`row-record-k128-v1`) | Section 13.2 |
@@ -73,15 +73,16 @@ weights live under `model.language_model.layers.1.ple`.
 | GDN `A_log`, `dt_bias`, QSA index query/key norms | `FP32` | exact expansion |
 | Vision | as 3.6 (Section 7) | identical tower |
 
-The MTP routed experts use the Text expert formats (`Q4G64_F16S`/`Q5G64_F16S`), not 3.6's W8: W8
+The MTP routed experts use the Text expert formats (`NL4B256_F16S`/`Q5G64_F16S`), not 3.6's W8: W8
 MTP experts would cost 0.37 GiB more and break the device budget.
 
-Every quantized tensor uses encoder profile `WEIGHTED_SCALE_SEARCH_F16_RECIP_RNE_V2`. Each
-row-split Text and MTP matrix except the token embedding weights its scale search by calibrated
-per-column importance (Section 12); the stacked routed experts use one importance row per expert.
-The token embedding, Vision and the PLE table use equal column weights. Matrices use
-`row-split-k128-v1`, the PLE table uses `row-record-k128-v1`, and every direct tensor uses
-`contiguous-le-v1`.
+The grouped formats use encoder profile `WEIGHTED_SCALE_SEARCH_F16_RECIP_RNE_V2`; the NL4
+super-block gate/up uses `SUPERBLOCK_CODEBOOK_SEARCH_V1` (`tensor-formats.md` Section 3.4). Each
+row-split or super-block Text and MTP matrix except the token embedding weights its search by
+calibrated per-column importance (Section 12); the stacked routed experts use one importance row per
+expert. The token embedding, Vision and the PLE table use equal column weights. Routed gate/up uses
+`superblock-k256-v1`, the other matrices `row-split-k128-v1`, the PLE table `row-record-k128-v1`,
+and every direct tensor `contiguous-le-v1`.
 
 ### 3.2 Placement
 
@@ -188,7 +189,7 @@ A QSA layer `l` emits 19 objects in this order:
 | 9 | `text/layers/{l}/attention/output` | `[2048,4096]` | `W8G32_F16S` |
 | 10..13 | `text/layers/{l}/moe_hc/*` | Section 5.2 | |
 | 14 | `text/layers/{l}/moe/router_shared_gate` | `[257,2048]` | `BF16` |
-| 15 | `text/layers/{l}/moe/routed_gate_up` | `[262144,2048]` | `Q4G64_F16S` |
+| 15 | `text/layers/{l}/moe/routed_gate_up` | `[262144,2048]` | `NL4B256_F16S` |
 | 16 | `text/layers/{l}/moe/routed_down` | `[524288,512]` | `Q5G64_F16S` |
 | 17 | `text/layers/{l}/moe/shared_gate_up` | `[1024,2048]` | `W8G32_F16S` |
 | 18 | `text/layers/{l}/moe/shared_down` | `[2048,512]` | `W8G32_F16S` |
@@ -218,8 +219,9 @@ The 3.6 precedent stored Q6 down on the layers where Unsloth's imatrix GGUF did.
 `Q6_K` on layers 32..39 and `Q5_K` elsewhere, and raises gate/up to `Q5_K` on the same layers.
 That is a contiguous last-eight-layers block, not a per-layer sensitivity finding. With Q5
 everywhere the device arena is 20.62 GiB, the plan's ~20.6 GiB (Section 11). Q6 on layers 32..39
-would add 256 MiB (32 MiB per layer). It is not adopted. `Q6_ROUTED_DOWN_LAYERS` in `inventory.py` is the
-single switch if the budget changes.
+would add 256 MiB (32 MiB per layer), and Section 14.2 measured a KLD gain of 0.00006, so it is not
+adopted. `ROUTED_EXPERT_FORMATS` in `inventory.py` holds the routed gate/up and down formats of
+every Text and MTP layer.
 
 ### 5.5 PLE objects
 
@@ -307,13 +309,14 @@ biases `BF16`. The merger output width is 2048.
 |---|---:|---:|---:|---:|---:|
 | `BF16` | 315 | 10 | 222 | 0 | 547 |
 | `FP32` | 80 | 2 | 0 | 0 | 82 |
-| `Q4G64_F16S` | 40 | 1 | 54 | 1 | 96 |
+| `NL4B256_F16S` | 40 | 1 | 0 | 0 | 41 |
+| `Q4G64_F16S` | 0 | 0 | 54 | 1 | 55 |
 | `Q5G64_F16S` | 40 | 1 | 54 | 0 | 95 |
 | `Q6G64_F16S` | 1 | 0 | 1 | 0 | 2 |
 | `W8G32_F16S` | 325 | 12 | 2 | 0 | 339 |
 
 The W8 table variant moves one object from `Q4G64_F16S` to `W8G32_F16S`. Layouts: 629
-`contiguous-le-v1`, 531 `row-split-k128-v1`, one `row-record-k128-v1`.
+`contiguous-le-v1`, 490 `row-split-k128-v1`, 41 `superblock-k256-v1`, one `row-record-k128-v1`.
 
 ## 10. Source mapping
 
@@ -347,7 +350,7 @@ Let `P(l) = model.language_model.layers.{l}.`.
 | `gdn/norm` | `linear_attn.norm.weight` | preserve BF16 |
 | `gdn/output` | `linear_attn.out_proj.weight` | quantize W8 |
 | `moe/router_shared_gate` | `mlp.gate.weight`, `mlp.shared_expert_gate.weight` | concatenate, preserve BF16 |
-| `moe/routed_gate_up` | `mlp.experts.gate_up_proj [256,1024,2048]` | expert-major flatten, quantize Q4 |
+| `moe/routed_gate_up` | `mlp.experts.gate_up_proj [256,1024,2048]` | expert-major flatten, quantize NL4 |
 | `moe/routed_down` | `mlp.experts.down_proj [256,2048,512]` | expert-major flatten, quantize Q5 |
 | `moe/shared_gate_up` | `mlp.shared_expert.{gate,up}_proj.weight` | concatenate, quantize W8 |
 | `moe/shared_down` | `mlp.shared_expert.down_proj.weight` | quantize W8 |
@@ -438,9 +441,10 @@ rest with equal column weights. The encoder needs well over 10 GiB of device mem
 output head. Shards stream one tensor at a time. The table streams shard by shard, so the
 converter never holds the checkpoint or the table in memory.
 
-`--reuse BASE.ninfer` checks that every non-table descriptor of `BASE` matches the plan. It then
-copies byte for byte every object the importance does not weight, plus the table when `BASE`
-stores it in `--ple-format`, and encodes only the rest. With another `--ple-format` it produces the
+`--reuse BASE.ninfer` checks that every non-table descriptor of `BASE` that the importance does
+not weight matches the plan. Weighted objects are encoded afresh, so their format may differ from
+`BASE` (v3's routed gate/up did from v2's). It copies byte for byte every unweighted object, plus
+the table when `BASE` stores it in `--ple-format`, and encodes only the rest. With another `--ple-format` it produces the
 other table variant. `--report-only` rewrites the report of an existing artifact, for example after
 a later measurement.
 
@@ -450,11 +454,11 @@ shapes and dtypes, the PLE hash buffers, and the frontend hashes.
 
 The report `<out>.conversion.json` records:
 
-- identity, recipe id `qwen4_35b_a3b-v2`, converter revision and environment;
+- identity, recipe id `qwen4_35b_a3b-v3`, converter revision and environment;
 - `calibration`: the importance file's path, SHA-256, weighted object count and manifest;
 - config summary, source preflight, object, format and layout statistics, and file bytes;
-- `storage`: encoder profile, device tensor and arena bytes, the budget, per-group bytes, the Q6
-  layer set, and the GGUF evidence;
+- `storage`: the grouped and super-block encoder profiles, device tensor and arena bytes, the
+  budget, per-group bytes, the routed gate/up and down formats, and the GGUF evidence;
 - `ple_table`: object, placement, layout, stored format, format selected by the gate, rows, record
   bytes, mapped-host bytes of both formats, and the hash constants;
 - `quality`: the measurement in Section 13 for every PLE format and HC arm, with KLD, top-1 and PPL
@@ -542,9 +546,12 @@ forward.
 
 ## 14. Quality qualification
 
-**Status: storage not accepted; importance-weighted reconversion pending.** The converter encodes
-every Qwen4 weight without activation importance (`convert.py` passes none to
-`encode_tensor_payload`). The Qwen3.8-27B encoder and Unsloth's imatrix quants both use it.
+**Status: v3 storage is under UD-IQ4_NL's KLD with routed-expert and device-arena bytes unchanged
+from v2; the runtime gate passes on BF16 and `rk4v4` KV.** v3 encodes routed gate/up as
+`NL4B256_F16S` and routed down as `Q5G64_F16S`, weighted by activation importance. Its storage KLD
+is 0.01999 against UD-IQ4_NL's 0.02008, with top-1 95.55% against 95.53%. Neither passes the
+relative rule below, and nor does any 4-bit arm measured here. The first rows of the table are the
+unweighted v1 artifact.
 
 ### 14.1 Rule
 
@@ -576,6 +583,7 @@ PyTorch 2.14.0, transformers 5.17.0 and fla 0.6.0 for the 27B. FP32 matmul preci
 | Qwen4 BF16 floor | 0.01279 | 96.39% | 1.00 | 0.0438 / 92.97% | — |
 | Qwen4 storage (`qwen4_35b_a3b.ninfer`) | 0.02591 | 94.82% | 2.03 | 0.0834 / 91.80% | fail |
 | Qwen4 storage, routed down Q6 on layers 32–39 | 0.02585 | 94.84% | 2.02 | 0.0841 / 91.30% | fail |
+| Qwen4 storage v3 (`qwen4_35b_a3b.v3.ninfer`) | 0.01999 | 95.55% | 1.56 | 0.0758 / 91.46% | fail; under UD-IQ4_NL |
 | Unsloth UD-IQ4_NL | 0.02008 | 95.53% | 1.57 | 0.0685 / 91.97% | fail |
 | Unsloth UD-Q4_K_M | 0.01651 | 95.90% | 1.29 | 0.0705 / 92.89% | fail (KLD) |
 | Qwen3.8-27B BF16 floor | 0.00031 | 99.09% | 1.00 | 0.00041 / 98.58% | — |
@@ -587,6 +595,10 @@ PyTorch 2.14.0, transformers 5.17.0 and fla 0.6.0 for the 27B. FP32 matmul preci
 | Qwen4 runtime, `rk2v4-e8` | 0.05276 | 92.63% | — | 0.1090 / 88.62% | fail |
 | Qwen4 end to end, BF16 KV | 0.02594 | 94.79% | 2.03 | 0.0844 / 91.72% | — |
 | Qwen4 end to end, `rk4v4` | 0.02936 | 94.40% | 2.30 | 0.0841 / 90.63% | — |
+| v3 runtime, BF16 KV | 0.00781 | 97.16% | — | 0.0253 / 95.15% | pass |
+| v3 runtime, `rk4v4` | 0.01441 | 96.14% | — | 0.0459 / 92.47% | pass |
+| v3 end to end, BF16 KV | 0.02050 | 95.56% | 1.60 | 0.0752 / 92.38% | — |
+| v3 end to end, `rk4v4` | 0.02420 | 94.98% | 1.89 | 0.0760 / 91.46% | — |
 
 Runtime rows compare the Text Program with the decoded artifact. End-to-end rows compare it with
 FP32. The agentic slice has 1,195 trained positions for Qwen4 and 846 for the 27B.
@@ -596,6 +608,11 @@ The runtime gate passes for BF16, INT8, `rk8v4` and `rk4v4` KV and fails for `rk
 is largest in the first 256 positions (0.069–0.072) and falls to 0.048 at positions 1,024–2,047.
 Each runner chunk reran one window and matched bit for bit, so the error is deterministic. The
 Qwen4 Engine therefore refuses `rk2v4-e8` at startup.
+
+v3 was measured on 2026-12-08 with the same software. Its storage error sits 0.00720 above the
+floor, 45% less than v1's 0.01312, and its agentic slice is 0.0758 / 91.46%. The Text Program on
+v3 stays inside the runtime gate with BF16 and `rk4v4` KV; INT8 and `rk8v4` were not rerun on v3.
+With `rk4v4` the gate's agentic slice is 0.0459 / 92.47%.
 
 Storage error above each model's floor is 0.01312 for Qwen4 and 0.01067 for the 27B. Qwen4's
 excess is 1.23× the 27B's, and its raw KLD is 2.36× the 27B's. As a multiple of its own floor,

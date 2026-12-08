@@ -51,22 +51,27 @@ constexpr ReductionCriterion kSparseMoeA16Tolerance{
 constexpr std::size_t kOutputGuardBytes = 256;
 constexpr std::uint8_t kOutputGuardByte = 0xa5;
 
+// A group is a row-split scale group or an NL4 super-block; its scale bytes are the binary16
+// scale or the 8-byte super-block record.
 struct QuantGeometry {
     std::int32_t group;
     std::size_t code_bytes_per_group;
     std::size_t high_bytes_per_group;
+    std::size_t scale_bytes_per_group;
 };
 
 QuantGeometry quant_geometry(QType qtype) {
     switch (qtype) {
     case QType::Q4G64_F16S:
-        return {64, 32, 0};
+        return {64, 32, 0, 2};
     case QType::Q5G64_F16S:
-        return {64, 32, 8};
+        return {64, 32, 8, 2};
     case QType::Q6G64_F16S:
-        return {64, 32, 16};
+        return {64, 32, 16, 2};
     case QType::W8G32_F16S:
-        return {32, 32, 0};
+        return {32, 32, 0, 2};
+    case QType::NL4B256_F16S:
+        return {256, 128, 0, 8};
     default:
         throw std::invalid_argument("sparse_moe test: unsupported codec");
     }
@@ -113,7 +118,8 @@ public:
                           geometry_.code_bytes_per_group),
           high_row_bytes_(static_cast<std::size_t>(groups_per_row_) *
                           geometry_.high_bytes_per_group),
-          scale_row_bytes_(static_cast<std::size_t>(groups_per_row_) * sizeof(std::uint16_t)),
+          scale_row_bytes_(static_cast<std::size_t>(groups_per_row_) *
+                           geometry_.scale_bytes_per_group),
           codes_(static_cast<std::size_t>(rows) * code_row_bytes_),
           scales_(static_cast<std::size_t>(rows) * scale_row_bytes_) {
         codes_.fill(0);
@@ -157,7 +163,8 @@ public:
         result.n                = rows_;
         result.k                = columns_;
         result.group            = geometry_.group;
-        result.layout           = QuantLayout::RowSplit;
+        result.layout           = qtype_ == QType::NL4B256_F16S ? QuantLayout::SuperBlockK256
+                                                                : QuantLayout::RowSplit;
         result.scale_dtype      = DType::FP16;
         result.ndim             = 2;
         result.shape[0]         = rows_;
@@ -433,6 +440,13 @@ std::vector<double> sparse_moe_oracle(const std::vector<float>& input,
     return output;
 }
 
+quantized_weight::PackedWeight pack_routed(const std::vector<float>& source, std::int32_t rows,
+                                           std::int32_t columns, QType qtype) {
+    return qtype == QType::NL4B256_F16S
+               ? quantized_weight::pack_nl4_superblock(source, rows, columns)
+               : quantized_weight::pack_row_split_lowbit(source, rows, columns, qtype);
+}
+
 struct CodecProfile {
     const char* name;
     QType routed_gate_up;
@@ -466,11 +480,11 @@ public:
         std::sort(expert_ids.begin(), expert_ids.end());
         for (int expert : expert_ids) {
             const float factor = 0.8f + static_cast<float>((expert * 3) % 11) * 0.045f;
-            auto gate_up       = quantized_weight::pack_row_split_lowbit(
+            auto gate_up       = pack_routed(
                 make_gate_up(kExpertGateRows, kHidden, 100U + static_cast<std::uint32_t>(expert),
                                    factor),
                 kExpertGateRows, kHidden, profile.routed_gate_up);
-            auto down = quantized_weight::pack_row_split_lowbit(
+            auto down = pack_routed(
                 make_down(kHidden, kIntermediate, 300U + static_cast<std::uint32_t>(expert),
                           factor),
                 kHidden, kIntermediate, profile.routed_down);
@@ -686,7 +700,8 @@ int main() {
     constexpr std::array<std::int32_t, 6> kQ4Q5Tokens{{1, 2, 46, 47, 768, 4097}};
     constexpr std::array<std::int32_t, 5> kQ4Q6Tokens{{1, 2, 46, 47, 768}};
     constexpr std::array<std::int32_t, 5> kW8W8Tokens{{1, 2, 19, 20, 768}};
-    const std::array<CodecProfile, 3> profiles{{
+    const std::array<CodecProfile, 4> profiles{{
+        {"sparse_moe nl4+q5 a16", QType::NL4B256_F16S, QType::Q5G64_F16S, kQ4Q5Tokens, true},
         {"sparse_moe q4+q5 a16", QType::Q4G64_F16S, QType::Q5G64_F16S, kQ4Q5Tokens, true},
         {"sparse_moe q4+q6 a16", QType::Q4G64_F16S, QType::Q6G64_F16S, kQ4Q6Tokens, false},
         {"sparse_moe w8+w8 a16", QType::W8G32_F16S, QType::W8G32_F16S, kW8W8Tokens, false},

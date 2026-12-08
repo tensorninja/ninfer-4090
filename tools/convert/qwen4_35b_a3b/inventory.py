@@ -10,13 +10,15 @@ from __future__ import annotations
 from tools.convert.common.inventory import (
     BF16,
     CONTIGUOUS_LAYOUT,
-    FORMAT_NAMES,
+    FORMAT_NAMES as _COMMON_FORMAT_NAMES,
     FP32,
+    NL4,
     Q4,
     Q5,
     Q6,
     ROW_RECORD_LAYOUT,
     ROW_SPLIT_LAYOUT,
+    SUPERBLOCK_LAYOUT,
     ResourceSpec,
     StoredObjectSpec,
     TensorSpec,
@@ -52,10 +54,11 @@ PLE_TABLE_SHARD_ROWS = 1_250_028
 PLE_TABLE_ROWS = PLE_TABLE_SHARDS * PLE_TABLE_SHARD_ROWS
 PLE_TABLE_FORMATS = (Q4, W8)
 DEFAULT_PLE_FORMAT = Q4
-# Routed-down layers stored Q6 instead of Q5. Empty: the Q5 profile already fills the
-# device budget; Section 5.4 of the artifact reference records the GGUF evidence and its cost.
-Q6_ROUTED_DOWN_LAYERS: tuple[int, ...] = ()
-LAYOUT_NAMES = (CONTIGUOUS_LAYOUT, ROW_SPLIT_LAYOUT, ROW_RECORD_LAYOUT)
+# Routed experts of every text layer and of the MTP layer: NL4 super-block gate/up and Q5
+# down, the allocation Section 14 of the artifact reference selects.
+ROUTED_EXPERT_FORMATS = (NL4, Q5)
+FORMAT_NAMES = _COMMON_FORMAT_NAMES + (NL4,)
+LAYOUT_NAMES = (CONTIGUOUS_LAYOUT, ROW_SPLIT_LAYOUT, ROW_RECORD_LAYOUT, SUPERBLOCK_LAYOUT)
 
 PLE_TABLE_OBJECT = "text/ple/table"
 
@@ -85,10 +88,6 @@ RESOURCE_SOURCES = {
     ),
 }
 RESOURCE_SPECS = tuple(ResourceSpec(name) for name in RESOURCE_SOURCES)
-
-
-def _routed_down_format(layer: int) -> str:
-    return Q6 if layer in Q6_ROUTED_DOWN_LAYERS else Q5
 
 
 def _residual_specs(prefix: str, *, inject: bool) -> tuple[TensorSpec, ...]:
@@ -159,7 +158,7 @@ def _build_text_core_specs() -> tuple[TensorSpec, ...]:
                 )
             )
         specs.extend(_residual_specs(prefix + "moe_hc/", inject=True))
-        specs.extend(_moe_specs(prefix + "moe/", (Q4, _routed_down_format(layer))))
+        specs.extend(_moe_specs(prefix + "moe/", ROUTED_EXPERT_FORMATS))
 
     specs.extend(_residual_specs("text/final_mixer/", inject=False))
     specs.append(tensor_spec("text/output_head", (VOCAB_ROWS, HIDDEN), Q6))
@@ -175,7 +174,7 @@ def _build_mtp_specs() -> tuple[TensorSpec, ...]:
         *_residual_specs("mtp/layer/attention_hc/", inject=True),
         *_attention_specs("mtp/layer/attention/"),
         *_residual_specs("mtp/layer/moe_hc/", inject=True),
-        *_moe_specs("mtp/layer/moe/", (Q4, Q5)),
+        *_moe_specs("mtp/layer/moe/", ROUTED_EXPERT_FORMATS),
         *_residual_specs("mtp/final_mixer/", inject=False),
     )
 
@@ -222,7 +221,7 @@ __all__ = [
     "PLE_TABLE_FORMATS",
     "PLE_TABLE_OBJECT",
     "PLE_TABLE_ROWS",
-    "Q6_ROUTED_DOWN_LAYERS",
+    "ROUTED_EXPERT_FORMATS",
     "QSA_LAYERS",
     "RESOURCE_SOURCES",
     "RESOURCE_SPECS",

@@ -9,6 +9,7 @@
 #include "ops/linear/q5/q5_rowsplit_storage.cuh"
 #include "ops/linear/q6/q6_rowsplit_storage.cuh"
 #include "ops/sparse_moe/decode/sparse_moe_decode.h"
+#include "ops/sparse_moe/nl4_superblock.cuh"
 #include "ops/sparse_moe/sparse_moe_route.cuh"
 #include "ops/sparse_moe/small_t/sparse_moe_small_t.h"
 
@@ -205,6 +206,8 @@ __global__ void sparse_moe_prefill_scan_kernel(const int* __restrict__ tile_coun
         cursor += tile_counts[index];
     }
 
+    // Every thread has read its neighbour's prefix (base) before any slot is reused.
+    __syncthreads();
     scan[expert] = (count + job_bn - 1) / job_bn;
     __syncthreads();
 #pragma unroll
@@ -254,25 +257,85 @@ constexpr int kExpertBK                = 64;
 constexpr int kExpertStages            = 2;
 constexpr int kExpertWarps             = 8;
 constexpr int kExpertThreads           = 32 * kExpertWarps;
-constexpr int kRtx5090SmCount          = 170;
+// One resident wave on the RTX 4090: a grid sized for more SMs leaves a partial second wave.
+constexpr int kRtx4090SmCount          = 128;
 constexpr int kPrefillBlocksPerSm      = 3;
-constexpr int kPrefillPersistentBlocks = kPrefillBlocksPerSm * kRtx5090SmCount;
+constexpr int kPrefillPersistentBlocks = kPrefillBlocksPerSm * kRtx4090SmCount;
 
-template <int ExpertWarps, int ExpertBN>
-__global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gate_up_kernel(
+// Gate/up codecs share one storage geometry: 32 code bytes per row per 64-wide K tile and 64
+// scale bytes per row (32 Q4 binary16 scales or eight NL4 super-block records). The MMA consumes
+// exact unscaled codes as BF16; the FP32 scale of each kScaleK16 consecutive k16 steps multiplies
+// their MMA partial. A codec stages kRowScaleBytes of each row once per job and kTileScaleBytes
+// (at tile_scale_offset) with every K tile.
+struct Q4GateUpMma {
+    static constexpr int kScaleK16       = 4; // one group of 64 per tile
+    static constexpr int kRowScaleBytes  = 64;
+    static constexpr int kTileScaleBytes = 0;
+
+    /// Signed codes of the four nibbles of `packed`, element i in nibble i.
+    __device__ static __forceinline__ uint2 codes_bf16(std::uint32_t packed) {
+        float q[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            q[i] = static_cast<float>((static_cast<int>((packed >> (4 * i)) & 0x0fu) ^ 0x08) - 0x08);
+        }
+        return make_uint2(pack_bf16x2(q[0], q[1]), pack_bf16x2(q[2], q[3]));
+    }
+
+    __device__ static __forceinline__ float scale(const std::uint8_t* row_scales,
+                                                  const std::uint8_t*, int kt, int) {
+        return __half2float(
+            __ushort_as_half(*reinterpret_cast<const std::uint16_t*>(&row_scales[kt * 2])));
+    }
+};
+
+// Tile kt holds sub-blocks 2(kt%4) and 2(kt%4)+1 of super-block kt/4, so each tile stages only
+// that super-block's record. Whole-row records beside the expanded scales would not fit three
+// resident blocks per SM.
+struct Nl4GateUpMma {
+    static constexpr int kScaleK16       = 2; // one 32-element sub-block per two k16 steps
+    static constexpr int kRowScaleBytes  = 0;
+    static constexpr int kTileScaleBytes = Nl4SuperBlock::kRecordBytes;
+
+    __device__ static __forceinline__ int tile_scale_offset(int kt) {
+        return (kt >> 2) * Nl4SuperBlock::kRecordBytes;
+    }
+
+    __device__ static __forceinline__ uint2 codes_bf16(std::uint32_t packed) {
+        return Nl4SuperBlock::entries_bf16(packed);
+    }
+
+    /// d * (u_s - 32) of sub-block 2(kt%4)+span.
+    __device__ static __forceinline__ float scale(const std::uint8_t*,
+                                                  const std::uint8_t* tile_record, int kt,
+                                                  int span) {
+        const auto record = *reinterpret_cast<const std::uint64_t*>(tile_record);
+        return Nl4SuperBlock::multiplier(record, ((kt & 3) << 1) | span);
+    }
+};
+
+template <class Codec, int ExpertWarps, int ExpertBN>
+__global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_gate_up_kernel(
     const __nv_bfloat16* __restrict__ gathered, const int* __restrict__ expert_offsets,
     const int* __restrict__ route_job_experts, const int* __restrict__ route_job_columns,
     const int* __restrict__ route_job_count, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, __nv_bfloat16* __restrict__ activation) {
-    constexpr int ExpertThreads = ExpertWarps * 32;
-    constexpr int GroupsPerRow  = kHidden / 64;
-    constexpr int WarpCols      = ExpertBN / ExpertWarps;
-    constexpr int WarpNT        = WarpCols / 8;
+    constexpr int ExpertThreads    = ExpertWarps * 32;
+    constexpr int ScaleBytesPerRow = 64;
+    constexpr int WarpCols         = ExpertBN / ExpertWarps;
+    constexpr int WarpNT           = WarpCols / 8;
+    constexpr int Spans            = kExpertBK / 16 / Codec::kScaleK16;
     static_assert(ExpertBN % ExpertWarps == 0 && WarpCols % 8 == 0);
     __shared__ __align__(16) __nv_bfloat16 As[kExpertBM * kExpertBK];
     __shared__ __align__(16) __nv_bfloat16 Bs[kExpertStages][ExpertBN * kExpertBK];
     __shared__ __align__(16) std::uint8_t Cr[kExpertStages][kExpertBM * 32];
-    __shared__ __align__(16) std::uint8_t Sr[kExpertBM * GroupsPerRow * 2];
+    constexpr int RowScaleBytes  = Codec::kRowScaleBytes;
+    constexpr int TileScaleBytes = Codec::kTileScaleBytes;
+    __shared__ __align__(16) std::uint8_t Sr[RowScaleBytes > 0 ? kExpertBM * RowScaleBytes : 16];
+    __shared__ __align__(16)
+        std::uint8_t Tr[kExpertStages][TileScaleBytes > 0 ? kExpertBM * TileScaleBytes : 16];
+    // The current tile's FP32 scales, expanded once per block beside the weight decode.
+    __shared__ __align__(16) float Sf[kExpertBM * Spans];
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -306,14 +369,17 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
         };
 
         auto stage_scales = [&] {
-            constexpr int ScaleBytesPerRow = GroupsPerRow * 2;
-            constexpr int ChunksPerRow     = ScaleBytesPerRow / 16;
-            for (int item = tid; item < kExpertBM * ChunksPerRow; item += ExpertThreads) {
-                const int row   = item / ChunksPerRow;
-                const int chunk = item - row * ChunksPerRow;
-                const std::int64_t gi =
-                    static_cast<std::int64_t>(global_row(row)) * GroupsPerRow + chunk * 8;
-                cp_async<16, Cache::cg>(&Sr[row * ScaleBytesPerRow + chunk * 16], &scales[gi * 2]);
+            if constexpr (RowScaleBytes > 0) {
+                static_assert(RowScaleBytes == ScaleBytesPerRow);
+                constexpr int ChunksPerRow = RowScaleBytes / 16;
+                for (int item = tid; item < kExpertBM * ChunksPerRow; item += ExpertThreads) {
+                    const int row   = item / ChunksPerRow;
+                    const int chunk = item - row * ChunksPerRow;
+                    const std::int64_t offset =
+                        static_cast<std::int64_t>(global_row(row)) * ScaleBytesPerRow + chunk * 16;
+                    cp_async<16, Cache::cg>(&Sr[row * RowScaleBytes + chunk * 16],
+                                            &scales[offset]);
+                }
             }
         };
 
@@ -331,25 +397,41 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
                 cp_async_zfill<16, Cache::cg>(dst, src, col < cols ? 16 : 0);
             }
 
-            const int group = kt;
             for (int item = tid; item < kExpertBM * 2; item += ExpertThreads) {
                 const int row  = item >> 1;
                 const int half = item & 1;
-                const std::int64_t gi =
-                    static_cast<std::int64_t>(global_row(row)) * GroupsPerRow + group;
+                // Both codecs store 32 code bytes per row per 64-wide K tile.
+                const std::int64_t offset =
+                    static_cast<std::int64_t>(global_row(row)) * (kHidden / 2) + kt * 32;
                 cp_async<16, Cache::cg>(&Cr[stage][row * 32 + half * 16],
-                                        &codes[gi * 32 + half * 16]);
+                                        &codes[offset + half * 16]);
+            }
+
+            if constexpr (TileScaleBytes > 0) {
+                for (int row = tid; row < kExpertBM; row += ExpertThreads) {
+                    const std::int64_t offset =
+                        static_cast<std::int64_t>(global_row(row)) * ScaleBytesPerRow +
+                        Codec::tile_scale_offset(kt);
+                    cp_async<TileScaleBytes, Cache::ca>(&Tr[stage][row * TileScaleBytes],
+                                                        &scales[offset]);
+                }
             }
         };
 
-        auto decode_weight = [&](int stage) {
-            for (int row = warp; row < kExpertBM; row += ExpertWarps) {
-                const std::uint8_t packed = Cr[stage][row * 32 + lane];
-                const int q0              = (static_cast<int>(packed & 0x0fu) ^ 0x08) - 0x08;
-                const int q1              = (static_cast<int>(packed >> 4) ^ 0x08) - 0x08;
-                const __nv_bfloat162 value =
-                    __floats2bfloat162_rn(static_cast<float>(q0), static_cast<float>(q1));
-                store_vec(&As[row * kExpertBK + gemm_swz64(row, 2 * lane)], value);
+        // Each half-warp decodes one row: lane L%16 expands code bytes 2(L%16) and 2(L%16)+1,
+        // elements 4(L%16)..4(L%16)+3, which the 8-element swizzle keeps contiguous.
+        auto decode_weight = [&](int stage, int kt) {
+            for (int item = tid; item < kExpertBM * Spans; item += ExpertThreads) {
+                const int row = item / Spans;
+                Sf[item]      = Codec::scale(&Sr[row * RowScaleBytes],
+                                             &Tr[stage][row * TileScaleBytes], kt, item % Spans);
+            }
+            const int quad = lane & 15;
+            for (int row = warp * 2 + (lane >> 4); row < kExpertBM; row += ExpertWarps * 2) {
+                const std::uint32_t packed =
+                    *reinterpret_cast<const std::uint16_t*>(&Cr[stage][row * 32 + 2 * quad]);
+                store_vec(&As[row * kExpertBK + gemm_swz64(row, 4 * quad)],
+                          Codec::codes_bf16(packed));
             }
         };
 
@@ -366,13 +448,15 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
             const int stage = kt & 1;
             cp_wait<kExpertStages - 1>();
             __syncthreads();
-            decode_weight(stage);
+            decode_weight(stage, kt);
             __syncthreads();
 
             if (warp * WarpCols < cols) {
-                float partial[4][WarpNT][4] = {};
+                // One partial per scale span, so no span's scaling stalls the next span's MMAs.
+                float partial[Spans][4][WarpNT][4] = {};
 #pragma unroll
                 for (int ki = 0; ki < kExpertBK / 16; ++ki) {
+                    const int span = ki / Codec::kScaleK16;
                     unsigned af[4][4];
                     unsigned bf[WarpNT][2];
 #pragma unroll
@@ -391,34 +475,28 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
                             smem_addr(&Bs[stage][brow * kExpertBK + gemm_swz64(brow, bcol)]));
 #pragma unroll
                         for (int mi = 0; mi < 4; ++mi) {
-                            mma_bf16(partial[mi][ni][0], partial[mi][ni][1], partial[mi][ni][2],
-                                     partial[mi][ni][3], af[mi][0], af[mi][1], af[mi][2], af[mi][3],
-                                     bf[ni][0], bf[ni][1]);
+                            float(&p)[4] = partial[span][mi][ni];
+                            mma_bf16(p[0], p[1], p[2], p[3], af[mi][0], af[mi][1], af[mi][2],
+                                     af[mi][3], bf[ni][0], bf[ni][1]);
                         }
                     }
                 }
 #pragma unroll
-                for (int mi = 0; mi < 4; ++mi) {
-                    const int row0 = mi * 16 + gid;
-                    const int row1 = row0 + 8;
-                    float scale0 =
-                        lid == 0
-                            ? __half2float(__ushort_as_half(*reinterpret_cast<const std::uint16_t*>(
-                                  &Sr[(row0 * GroupsPerRow + kt) * 2])))
-                            : 0.0f;
-                    float scale1 =
-                        lid == 0
-                            ? __half2float(__ushort_as_half(*reinterpret_cast<const std::uint16_t*>(
-                                  &Sr[(row1 * GroupsPerRow + kt) * 2])))
-                            : 0.0f;
-                    scale0 = __shfl_sync(0xffffffffu, scale0, gid * 4);
-                    scale1 = __shfl_sync(0xffffffffu, scale1, gid * 4);
+                for (int span = 0; span < Spans; ++span) {
 #pragma unroll
-                    for (int ni = 0; ni < WarpNT; ++ni) {
-                        acc[mi][ni][0] = fmaf(partial[mi][ni][0], scale0, acc[mi][ni][0]);
-                        acc[mi][ni][1] = fmaf(partial[mi][ni][1], scale0, acc[mi][ni][1]);
-                        acc[mi][ni][2] = fmaf(partial[mi][ni][2], scale1, acc[mi][ni][2]);
-                        acc[mi][ni][3] = fmaf(partial[mi][ni][3], scale1, acc[mi][ni][3]);
+                    for (int mi = 0; mi < 4; ++mi) {
+                        const int row0     = mi * 16 + gid;
+                        const int row1     = row0 + 8;
+                        const float scale0 = Sf[row0 * Spans + span];
+                        const float scale1 = Sf[row1 * Spans + span];
+#pragma unroll
+                        for (int ni = 0; ni < WarpNT; ++ni) {
+                            const float(&p)[4] = partial[span][mi][ni];
+                            acc[mi][ni][0]     = fmaf(p[0], scale0, acc[mi][ni][0]);
+                            acc[mi][ni][1]     = fmaf(p[1], scale0, acc[mi][ni][1]);
+                            acc[mi][ni][2]     = fmaf(p[2], scale1, acc[mi][ni][2]);
+                            acc[mi][ni][3]     = fmaf(p[3], scale1, acc[mi][ni][3]);
+                        }
                     }
                 }
             }
@@ -1170,18 +1248,23 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
         CUDA_CHECK(cudaGetLastError());
 
         const dim3 routed_gate_grid(kIntermediate / (kExpertBM / 2), kExperts);
-        if (weights.routed_gate_up.qtype == QType::Q4G64_F16S) {
+        auto launch_gate_up = [&]<class Codec>() {
             if (wide_plan) {
-                sparse_moe_prefill_q4_gate_up_kernel<8, 64>
+                sparse_moe_prefill_qx_gate_up_kernel<Codec, 8, 64>
                     <<<kPrefillPersistentBlocks, 8 * 32, 0, stream>>>(
                         grouped_io, offsets, route_job_experts, route_job_columns, route_job_count,
                         routed_gate_codes, routed_gate_scales, routed_activation);
             } else {
-                sparse_moe_prefill_q4_gate_up_kernel<4, 32>
+                sparse_moe_prefill_qx_gate_up_kernel<Codec, 4, 32>
                     <<<kPrefillPersistentBlocks, 4 * 32, 0, stream>>>(
                         grouped_io, offsets, route_job_experts, route_job_columns, route_job_count,
                         routed_gate_codes, routed_gate_scales, routed_activation);
             }
+        };
+        if (weights.routed_gate_up.qtype == QType::Q4G64_F16S) {
+            launch_gate_up.template operator()<Q4GateUpMma>();
+        } else if (weights.routed_gate_up.qtype == QType::NL4B256_F16S) {
+            launch_gate_up.template operator()<Nl4GateUpMma>();
         } else if (weights.routed_gate_up.qtype == QType::W8G32_F16S) {
             sparse_moe_prefill_w8_gate_up_kernel<true>
                 <<<routed_gate_grid, kExpertThreads, 0, stream>>>(

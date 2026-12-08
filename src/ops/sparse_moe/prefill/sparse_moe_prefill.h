@@ -16,6 +16,7 @@ namespace ninfer::ops::detail {
 inline constexpr std::int32_t kSparseMoePrefillWorkspaceMin = 20;
 inline constexpr std::int32_t kSparseMoePrefillQ4Q5Min      = 47;
 inline constexpr std::int32_t kSparseMoePrefillQ4Q6Min      = 47;
+inline constexpr std::int32_t kSparseMoePrefillNl4Q5Min     = 47;
 inline constexpr std::int32_t kSparseMoePrefillW8W8Min      = 20;
 inline constexpr std::int32_t kSparseMoePrefillWideMin      = 768;
 inline constexpr std::int32_t kSparseMoePrefillSliceMax     = 4096;
@@ -88,6 +89,9 @@ SparseMoePrefillWorkspace allocate_sparse_moe_prefill_workspace(Arena& arena,
     return out;
 }
 
+/// First token count of the prefill route for a routed codec profile; 0 when it has none.
+[[nodiscard]] std::int32_t sparse_moe_prefill_min_tokens(QType routed_gate_up,
+                                                         QType routed_down) noexcept;
 [[nodiscard]] bool sparse_moe_uses_prefill(std::int32_t tokens, QType routed_gate_up,
                                            QType routed_down) noexcept;
 [[nodiscard]] std::size_t sparse_moe_prefill_workspace_bytes(std::int32_t max_tokens);

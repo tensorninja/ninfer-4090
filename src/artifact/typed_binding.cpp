@@ -21,6 +21,8 @@ StorageLayout storage_layout_for(NumericFormat format) {
     case NumericFormat::Q6G64_F16S:
     case NumericFormat::W8G32_F16S:
         return StorageLayout::RowSplitK128V1;
+    case NumericFormat::NL4B256_F16S:
+        return StorageLayout::SuperBlockK256V1;
     case NumericFormat::NVFP4:
         return StorageLayout::BlockScaleK16M128x4V1;
     case NumericFormat::E2M1:
@@ -47,6 +49,8 @@ QType qtype_for(NumericFormat format) {
         return QType::Q6G64_F16S;
     case NumericFormat::W8G32_F16S:
         return QType::W8G32_F16S;
+    case NumericFormat::NL4B256_F16S:
+        return QType::NL4B256_F16S;
     case NumericFormat::NVFP4:
         return QType::NVFP4;
     case NumericFormat::E2M1:
@@ -83,6 +87,33 @@ Weight contiguous_weight(const MaterializedArtifact& materialized, ObjectHandle 
     out.ndim          = 2;
     out.shape[0]      = rows;
     out.shape[1]      = columns;
+    out.padded_shape[0] = rows;
+    out.padded_shape[1] = columns;
+    return out;
+}
+
+Weight superblock_weight(const MaterializedArtifact& materialized, ObjectHandle handle,
+                         NumericFormat format, std::int32_t rows, std::int32_t columns) {
+    const std::array<std::uint64_t, 2> shape = {static_cast<std::uint64_t>(rows),
+                                                static_cast<std::uint64_t>(columns)};
+    const SuperBlockGeometry geometry        = superblock_geometry(format, shape);
+    const auto* bytes = static_cast<const std::byte*>(materialized.device_data(handle));
+
+    Weight out{};
+    out.payload         = bytes;
+    out.payload_bytes   = geometry.encoded_bytes;
+    out.qtype           = qtype_for(format);
+    out.layout          = QuantLayout::SuperBlockK256;
+    out.group_size      = static_cast<std::uint32_t>(kSuperBlockSize);
+    out.qdata           = bytes;
+    out.scales          = bytes + geometry.scale_plane_offset;
+    out.n               = rows;
+    out.k               = columns;
+    out.group           = static_cast<std::int32_t>(kSuperBlockSize);
+    out.scale_dtype     = DType::FP16;
+    out.ndim            = 2;
+    out.shape[0]        = rows;
+    out.shape[1]        = columns;
     out.padded_shape[0] = rows;
     out.padded_shape[1] = columns;
     return out;
@@ -162,6 +193,9 @@ Weight materialized_weight(const MaterializedArtifact& materialized, ObjectHandl
     }
     if (storage_layout_for(format) == StorageLayout::ContiguousLeV1) {
         return contiguous_weight(materialized, handle, format, rows, columns);
+    }
+    if (storage_layout_for(format) == StorageLayout::SuperBlockK256V1) {
+        return superblock_weight(materialized, handle, format, rows, columns);
     }
     return row_split_weight(materialized, handle, format, rows, columns);
 }

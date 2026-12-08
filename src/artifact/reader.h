@@ -29,6 +29,7 @@ enum class NumericFormat {
     Q5G64_F16S,
     Q6G64_F16S,
     W8G32_F16S,
+    NL4B256_F16S,
     NVFP4,
     E2M1,
     E4M3FN,
@@ -39,6 +40,7 @@ enum class StorageLayout {
     ContiguousLeV1,
     RowSplitK128V1,
     RowRecordK128V1,
+    SuperBlockK256V1,
     BlockScaleK16M128x4V1,
     ExpertPlaneRowMajorV1,
 };
@@ -84,6 +86,24 @@ struct RowRecordGeometry {
 };
 
 RowRecordGeometry row_record_geometry(NumericFormat format, std::span<const std::uint64_t> shape);
+
+// superblock-k256-v1: a [N,K] super-block format, K a multiple of 256 (storage-layouts.md
+// section 4): the packed 4-bit code plane, then at the next 256-byte boundary one 8-byte
+// record per super-block (binary16 super-scale, eight 6-bit sub-scale words).
+struct SuperBlockGeometry {
+    std::uint64_t rows                = 0;
+    std::uint64_t columns             = 0;
+    std::uint64_t blocks_per_row      = 0;
+    std::uint64_t code_plane_bytes    = 0;
+    std::uint64_t scale_plane_offset  = 0;
+    std::uint64_t scale_plane_bytes   = 0;
+    std::uint64_t encoded_bytes       = 0;
+};
+
+inline constexpr std::uint64_t kSuperBlockSize        = 256;
+inline constexpr std::uint64_t kSuperBlockRecordBytes = 8;
+
+SuperBlockGeometry superblock_geometry(NumericFormat format, std::span<const std::uint64_t> shape);
 
 struct BlockScaleGeometry {
     std::uint64_t rows                  = 0;

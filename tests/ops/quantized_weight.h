@@ -807,4 +807,114 @@ inline PackedWeight pack_w8g32_row_split(const std::vector<float>& source, std::
     return pack_row_split_lowbit(source, n, k, QType::W8G32_F16S);
 }
 
+// NL4B256_F16S in superblock-k256-v1 (tensor-formats.md 3.4, storage-layouts.md 4).
+inline constexpr std::array<int, 16> kNl4Codebook = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                                     1,    13,   25,  38,  53,  69,  89,  113};
+
+/// Exact decode from the stored words: binary16 d times signed sub-scale times codebook entry.
+inline std::vector<float> decode_nl4_superblock(const std::vector<std::uint8_t>& payload,
+                                                std::int32_t n, std::int32_t k) {
+    const std::size_t code_bytes = static_cast<std::size_t>(n) * k / 2;
+    const std::size_t records    = detail::align_up_size(code_bytes, 256);
+    std::vector<float> deq(static_cast<std::size_t>(n) * k);
+    for (std::int32_t row = 0; row < n; ++row) {
+        for (std::int32_t column = 0; column < k; ++column) {
+            const std::size_t block = static_cast<std::size_t>(row) * (k / 256) + column / 256;
+            std::uint64_t record    = 0;
+            for (int byte = 7; byte >= 0; --byte) {
+                record = (record << 8) | payload[records + block * 8 + byte];
+            }
+            const float d    = detail::f16_to_f32(static_cast<std::uint16_t>(record & 0xffffu));
+            const int sub    = (column % 256) / 32;
+            const int level  = static_cast<int>((record >> (16 + 6 * sub)) & 63u) - 32;
+            const std::uint8_t byte = payload[(static_cast<std::size_t>(row) * k + column) / 2];
+            const int index         = column % 2 == 0 ? byte & 0x0f : byte >> 4;
+            deq[static_cast<std::size_t>(row) * k + column] =
+                d * static_cast<float>(level) * static_cast<float>(kNl4Codebook[index]);
+        }
+    }
+    return deq;
+}
+
+/// A simple valid NL4 encoding: per sub-block the max-magnitude value maps to the -127 entry,
+/// per super-block the largest sub-scale maps to -32, indices round to the nearest entry.
+inline PackedWeight pack_nl4_superblock(const std::vector<float>& source, std::int32_t n,
+                                        std::int32_t k) {
+    if (n <= 0 || k <= 0 || k % 256 != 0 ||
+        source.size() != static_cast<std::size_t>(n) * k) {
+        throw std::invalid_argument("NL4 test packer: invalid shape");
+    }
+    PackedWeight out;
+    out.code_plane_bytes   = static_cast<std::uint64_t>(n) * k / 2;
+    out.scale_plane_offset = detail::align_up_size(out.code_plane_bytes, 256);
+    out.scale_plane_bytes  = static_cast<std::uint64_t>(n) * (k / 256) * 8;
+    out.payload.assign(static_cast<std::size_t>(out.scale_plane_offset + out.scale_plane_bytes), 0);
+    auto nearest = [](float value) {
+        int best = 0;
+        for (int index = 1; index < 16; ++index) {
+            if (std::fabs(value - static_cast<float>(kNl4Codebook[index])) <
+                std::fabs(value - static_cast<float>(kNl4Codebook[best]))) {
+                best = index;
+            }
+        }
+        return best;
+    };
+    for (std::int32_t row = 0; row < n; ++row) {
+        for (std::int32_t block = 0; block < k / 256; ++block) {
+            const float* x = source.data() + static_cast<std::size_t>(row) * k + block * 256;
+            float sub_scale[8];
+            float top = 0.0f;
+            for (int sub = 0; sub < 8; ++sub) {
+                float extreme = 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    if (std::fabs(x[sub * 32 + i]) > std::fabs(extreme)) { extreme = x[sub * 32 + i]; }
+                }
+                sub_scale[sub] = extreme / -127.0f;
+                if (std::fabs(sub_scale[sub]) > std::fabs(top)) { top = sub_scale[sub]; }
+            }
+            const std::uint16_t d_bits = detail::f32_to_f16(top / -32.0f);
+            const float d              = detail::f16_to_f32(d_bits);
+            std::uint64_t record       = d_bits;
+            for (int sub = 0; sub < 8; ++sub) {
+                const int level =
+                    d == 0.0f ? 0
+                              : std::clamp(static_cast<int>(std::nearbyint(sub_scale[sub] / d)), -32,
+                                           31);
+                record |= static_cast<std::uint64_t>(level + 32) << (16 + 6 * sub);
+                const float step = d * static_cast<float>(level);
+                for (int i = 0; i < 32; ++i) {
+                    const int column = block * 256 + sub * 32 + i;
+                    const int index  = step == 0.0f ? 8 : nearest(x[sub * 32 + i] / step);
+                    auto& byte       = out.payload[(static_cast<std::size_t>(row) * k + column) / 2];
+                    byte = static_cast<std::uint8_t>(byte | (column % 2 == 0 ? index : index << 4));
+                }
+            }
+            const std::size_t at = out.scale_plane_offset +
+                                   (static_cast<std::size_t>(row) * (k / 256) + block) * 8;
+            for (int byte = 0; byte < 8; ++byte) {
+                out.payload[at + byte] = static_cast<std::uint8_t>(record >> (8 * byte));
+            }
+        }
+    }
+    out.dequant = decode_nl4_superblock(out.payload, n, k);
+
+    out.weight.qtype           = QType::NL4B256_F16S;
+    out.weight.layout          = QuantLayout::SuperBlockK256;
+    out.weight.scale_dtype     = DType::FP16;
+    out.weight.payload         = out.payload.data();
+    out.weight.payload_bytes   = out.payload.size();
+    out.weight.qdata           = out.payload.data();
+    out.weight.scales          = out.payload.data() + out.scale_plane_offset;
+    out.weight.group_size      = 256;
+    out.weight.group           = 256;
+    out.weight.ndim            = 2;
+    out.weight.shape[0]        = n;
+    out.weight.shape[1]        = k;
+    out.weight.padded_shape[0] = n;
+    out.weight.padded_shape[1] = k;
+    out.weight.n               = n;
+    out.weight.k               = k;
+    return out;
+}
+
 } // namespace ninfer::test::quantized_weight

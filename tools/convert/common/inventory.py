@@ -13,6 +13,7 @@ from dataclasses import dataclass
 CONTIGUOUS_LAYOUT = "contiguous-le-v1"
 ROW_SPLIT_LAYOUT = "row-split-k128-v1"
 ROW_RECORD_LAYOUT = "row-record-k128-v1"
+SUPERBLOCK_LAYOUT = "superblock-k256-v1"
 RESOURCE_ENCODING = "raw-bytes-v1"
 
 BF16 = "BF16"
@@ -22,9 +23,11 @@ Q4 = "Q4G64_F16S"
 Q5 = "Q5G64_F16S"
 Q6 = "Q6G64_F16S"
 W8 = "W8G32_F16S"
+NL4 = "NL4B256_F16S"
 
 DIRECT_FORMATS = frozenset((BF16, FP32, I32))
 ROW_RECORD_FORMATS = frozenset((Q4, W8))
+SUPERBLOCK_FORMATS = frozenset((NL4,))
 FORMAT_NAMES = (BF16, FP32, I32, Q4, Q5, Q6, W8)
 LAYOUT_NAMES = (CONTIGUOUS_LAYOUT, ROW_SPLIT_LAYOUT, ROW_RECORD_LAYOUT)
 
@@ -83,7 +86,12 @@ def tensor_spec(
 ) -> TensorSpec:
     """Build a tensor spec with the canonical layout for its numeric format."""
 
-    layout = CONTIGUOUS_LAYOUT if numeric_format in DIRECT_FORMATS else ROW_SPLIT_LAYOUT
+    if numeric_format in DIRECT_FORMATS:
+        layout = CONTIGUOUS_LAYOUT
+    elif numeric_format in SUPERBLOCK_FORMATS:
+        layout = SUPERBLOCK_LAYOUT
+    else:
+        layout = ROW_SPLIT_LAYOUT
     return TensorSpec(name=name, shape=shape, format=numeric_format, layout=layout)
 
 
@@ -111,6 +119,7 @@ __all__ = [
     "LAYOUT_NAMES",
     "LogicalAliasSpec",
     "LogicalRowViewSpec",
+    "NL4",
     "Q4",
     "Q5",
     "Q6",
@@ -118,6 +127,8 @@ __all__ = [
     "ROW_RECORD_FORMATS",
     "ROW_RECORD_LAYOUT",
     "ROW_SPLIT_LAYOUT",
+    "SUPERBLOCK_FORMATS",
+    "SUPERBLOCK_LAYOUT",
     "ResourceSpec",
     "StoredObjectSpec",
     "TensorSpec",
