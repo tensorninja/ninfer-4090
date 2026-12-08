@@ -259,7 +259,9 @@ int main(int argc, char** argv) {
     }
     int failures = prepare_cases() + image_case();
     for (auto [t, c] :
-         {std::pair{1, 1}, {3, 2048}, {4, 2052}, {5, 4517}, {17, 32768}, {257, 2305}, {1, 262144}})
+         {std::pair{1, 1}, {3, 2048}, {4, 2052}, {5, 4517}, {17, 32768}, {257, 2305}, {1, 262144},
+          // One span from position 0 across the 2048-token dense limit, and a split continuation.
+          {2600, 2600}, {700, 3000}})
         failures += select_case(t, c);
     failures += select_case(4, 8192, true);
     failures += select_case(8192, 262144, true);

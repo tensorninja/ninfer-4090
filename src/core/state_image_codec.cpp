@@ -92,13 +92,16 @@ void write_plane_spec(Writer& out, const PagedKVPlaneSpec& spec) {
     out.i32(spec.leading_extent);
     out.i32(spec.head_extent);
     out.u64(spec.alignment);
+    out.u32(spec.record_tokens);
 }
 
 PagedKVPlaneSpec read_plane_spec(Reader& in) {
-    return PagedKVPlaneSpec{.dtype          = static_cast<DType>(in.u8()),
-                            .leading_extent = in.i32(),
-                            .head_extent    = in.i32(),
-                            .alignment      = static_cast<std::size_t>(in.u64())};
+    PagedKVPlaneSpec spec{.dtype          = static_cast<DType>(in.u8()),
+                          .leading_extent = in.i32(),
+                          .head_extent    = in.i32(),
+                          .alignment      = static_cast<std::size_t>(in.u64())};
+    spec.record_tokens = in.u32();
+    return spec;
 }
 
 void Codec::write_header(Writer& out, std::string_view kind) const {
@@ -187,7 +190,8 @@ PagedKVLogicalImage Codec::decode_paged(const Segments& segments, std::string_vi
         if (out.planes[index].dtype != plane.dtype ||
             out.planes[index].leading_extent != plane.ne[0] ||
             out.planes[index].head_extent != heads ||
-            out.planes[index].alignment != expected.alignment) {
+            out.planes[index].alignment != expected.alignment ||
+            out.planes[index].record_tokens != expected.record_tokens) {
             throw std::invalid_argument("paged KV image plane geometry differs from pool");
         }
     }

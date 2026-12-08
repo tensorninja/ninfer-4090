@@ -131,8 +131,7 @@ public:
     explicit Driver(Program& program) : program_(program) {}
 
     void admit(std::uint32_t lane, const std::vector<TokenId>& ids, std::uint32_t outputs) {
-        family::PreparedPrompt prepared{
-            .token_ids = ids, .reasoning = {}, .tools_json = {}, .reusable = false};
+        family::PreparedPrompt prepared = family::text_prompt(ids, false);
         ninfer::runtime::ResolvedExecutionOptions execution;
         execution.requested_output_tokens = outputs;
         execution.allow_prefix_reuse      = false;

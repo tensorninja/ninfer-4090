@@ -3,6 +3,7 @@
 #include "ninfer/types.h"
 #include "runtime/contract/types.h"
 #include "targets/qwen4/impl/frontend/output_session.h"
+#include "targets/qwen_vl/prompt.h"
 
 #include <cstdint>
 #include <memory>
@@ -64,22 +65,25 @@ private:
     std::vector<OutputDelta> deltas_;
 };
 
-// An owning prepared prompt: the rendered chat (or the caller's raw ids) and the reasoning mode
-// the chat was rendered with. A raw-id prompt has no mode and publishes every token as content.
-struct PreparedPrompt {
-    std::vector<TokenId> token_ids;
+// An owning prepared prompt: the Qwen-VL prompt data (ids, token types, MRoPE positions and the
+// prefix-reuse identity with its boundaries), and the reasoning mode the chat was rendered with.
+// A raw-id prompt has no mode and publishes every token as content.
+struct PreparedPrompt : qwen_vl::PromptData {
     std::optional<ReasoningMode> reasoning;
     std::string tools_json; // the request's tool schemas as one JSON array, for call parsing
-    bool reusable           = true;
     double prepare_seconds_ = 0.0;
 
     [[nodiscard]] PromptSummary summary() const noexcept {
         return PromptSummary{.prompt_tokens = static_cast<std::uint32_t>(token_ids.size()),
-                             .has_media     = false};
+                             .has_media     = has_media()};
     }
 
     [[nodiscard]] double prepare_seconds() const noexcept { return prepare_seconds_; }
 };
+
+// A text prompt over `ids`: positions equal indices on every MRoPE axis, no boundaries. With
+// `reusable` false the prompt neither continues nor leaves reusable state.
+[[nodiscard]] PreparedPrompt text_prompt(std::vector<TokenId> ids, bool reusable);
 
 // The engine's preview/commit output protocol over the Qwen4 output parser (`OutputSession` of
 // impl/frontend). `preview` decides a round against the remaining budget without publishing;

@@ -281,7 +281,9 @@ the entire page group. As with K/V, active writers cannot share a writable page.
 At frontier `n`, only the first `n/4` complete records are readable. Logical
 export rounds the final page's valid prefix down to a whole record before
 zeroing the rest, so a rollback cannot serialize part of a stale
-speculative key. Ordinary planes retain `record_tokens=1`. Family state images
+speculative key. Ordinary planes retain `record_tokens=1`. The plane descriptor serialized in a
+logical image, and in each compatibility key built from it, includes `record_tokens`, so an image
+cannot import into a pool that groups the plane differently. Family state images
 must also preserve the layer's lane tail at that frontier: three raw BF16[128]
 keys and the 32 distinct BF16 cosines and sines of the group start (896 bytes).
 The frontier gives its length mod 4. Current/checkpoint slots are independent
@@ -821,6 +823,12 @@ KV allocation。Incoming prompt 的复用路径为：
 
 最后一种情况不是 page-size limitation。缺少的是对应 Linear Attention/backend continuation state，而不是
 KV page。
+
+Qwen4 retained lane 同样只有 current resume frontier 和一份 turn checkpoint。Checkpoint 是 lane
+固定状态（GDN convolution/recurrent、每个 QSA layer 的 index tail、PLE n-gram 和 mix history）在
+prompt 末尾的 pinned host 副本，不持有 KV。Rewind 时把 bundle truncate 到 checkpoint depth，再装回这份
+状态；index-key plane 中跨越 checkpoint 的 record 由 tail 和 suffix 重新写出。Continuation image 按
+§4.2 导出 index-key plane：最后一个不完整 record 被清零，由 image 中的 lane tail 重建。
 
 ### 10.2 Non-page-aligned frontier
 

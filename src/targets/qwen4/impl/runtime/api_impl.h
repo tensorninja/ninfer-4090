@@ -3,8 +3,8 @@
 // Definitions of the Qwen4 family runtime surface (runtime.h). An exact package includes this once
 // from the translation unit that explicitly instantiates the family types over its Variant.
 //
-// The family retains no lane after a request and publishes no continuation image yet: the
-// retained-lane and continuation entries answer "nothing retained" and refuse an export or import.
+// Retained lanes, turn checkpoints and continuation images are the Program's (program.h); these
+// entries forward to it.
 
 #include <ninfer/targets/qwen4/runtime.h>
 
@@ -220,7 +220,7 @@ template <class Variant>
 bool Program<Variant>::can_admit_lane_after_retained_eviction(std::uint32_t lane,
                                                               const RequestPlan<Variant>& plan,
                                                               bool) const noexcept {
-    return impl_->can_admit_lane(lane, plan);
+    return impl_->can_admit_lane_after_retained_eviction(lane, plan);
 }
 
 template <class Variant>
@@ -274,109 +274,114 @@ void Program<Variant>::abort_lane(std::uint32_t lane) noexcept {
 // ------------------------------------------------------------ retention and continuation
 
 template <class Variant>
-bool Program<Variant>::has_retained_lane(std::uint32_t) const noexcept {
-    return false;
+bool Program<Variant>::has_retained_lane(std::uint32_t lane) const noexcept {
+    return impl_->has_retained_lane(lane);
 }
 
 template <class Variant>
-std::size_t Program<Variant>::retained_lane_resident_bytes(std::uint32_t) const noexcept {
-    return 0;
+std::size_t Program<Variant>::retained_lane_resident_bytes(std::uint32_t lane) const noexcept {
+    return impl_->retained_lane_resident_bytes(lane);
 }
 
 template <class Variant>
-std::size_t Program<Variant>::retained_lane_reused_bytes(std::uint32_t,
-                                                         const RequestPlan<Variant>&) const noexcept {
-    return 0;
+std::size_t Program<Variant>::retained_lane_reused_bytes(std::uint32_t lane,
+                                                         const RequestPlan<Variant>& plan) const noexcept {
+    return impl_->retained_lane_reused_bytes(lane, plan);
 }
 
 template <class Variant>
-void Program<Variant>::evict_retained_lane(std::uint32_t) noexcept {}
-
-template <class Variant>
-cache::ContinuationImage Program<Variant>::export_continuation_lane(std::uint32_t) const {
-    throw std::logic_error("Qwen4 retains no lane to export");
+void Program<Variant>::evict_retained_lane(std::uint32_t lane) noexcept {
+    impl_->evict_retained_lane(lane);
 }
 
 template <class Variant>
-void Program<Variant>::fence_lane_for_export(std::uint32_t) {
-    throw std::logic_error("Qwen4 retains no lane to export");
+cache::ContinuationImage Program<Variant>::export_continuation_lane(std::uint32_t lane) const {
+    return impl_->export_continuation_lane(lane);
+}
+
+template <class Variant>
+void Program<Variant>::fence_lane_for_export(std::uint32_t lane) {
+    impl_->fence_lane_for_export(lane);
 }
 
 template <class Variant>
 cache::ContinuationImage
-Program<Variant>::export_continuation_lane_background(std::uint32_t) const {
-    throw std::logic_error("Qwen4 retains no lane to export");
+Program<Variant>::export_continuation_lane_background(std::uint32_t lane) const {
+    return impl_->export_continuation_lane_background(lane);
 }
 
 template <class Variant>
-std::vector<PromptBoundaryAlias> Program<Variant>::boundary_aliases(const PreparedPrompt&) const {
-    return {};
+std::vector<PromptBoundaryAlias>
+Program<Variant>::boundary_aliases(const PreparedPrompt& prompt) const {
+    return impl_->boundary_aliases(prompt);
 }
 
 template <class Variant>
-std::vector<CapturedContinuation> Program<Variant>::take_captured_continuations_lane(std::uint32_t) {
-    return {};
+std::vector<CapturedContinuation>
+Program<Variant>::take_captured_continuations_lane(std::uint32_t lane) {
+    return impl_->take_captured_continuations_lane(lane);
 }
 
 template <class Variant>
 std::uint32_t
-Program<Variant>::preflight_continuation_metadata(const cache::SessionCandidateDescriptor&,
-                                                  const PreparedPrompt&) const noexcept {
-    return 0;
+Program<Variant>::preflight_continuation_metadata(const cache::SessionCandidateDescriptor& candidate,
+                                                  const PreparedPrompt& prompt) const noexcept {
+    return impl_->preflight_continuation_metadata(candidate, prompt);
 }
 
 template <class Variant>
-std::uint32_t Program<Variant>::preflight_continuation(const cache::ContinuationImage&,
-                                                       const PreparedPrompt&,
-                                                       std::uint32_t*) const noexcept {
-    return 0;
+std::uint32_t Program<Variant>::preflight_continuation(const cache::ContinuationImage& candidate,
+                                                       const PreparedPrompt& prompt,
+                                                       std::uint32_t* divergence) const noexcept {
+    return impl_->preflight_continuation(candidate, prompt, divergence);
 }
 
 template <class Variant>
 std::shared_ptr<DecodedContinuation>
-Program<Variant>::decode_continuation(const cache::ContinuationImage&) const {
-    throw std::logic_error("Qwen4 decodes no continuation image");
+Program<Variant>::decode_continuation(const cache::ContinuationImage& candidate) const {
+    return impl_->decode_continuation(candidate);
 }
 
 template <class Variant>
 ContinuationRestoreFailure Program<Variant>::import_continuation_lane(
-    std::uint32_t, const cache::ContinuationImage&, const DecodedContinuation&,
-    const PreparedPrompt&, std::int32_t, runtime::KvPageFootprint) noexcept {
-    return ContinuationRestoreFailure::SegmentInventoryMismatch;
+    std::uint32_t lane, const cache::ContinuationImage& candidate,
+    const DecodedContinuation& decoded, const PreparedPrompt& prompt, std::int32_t adapter,
+    runtime::KvPageFootprint entitlement) noexcept {
+    return impl_->import_continuation_lane(lane, candidate, decoded, prompt, adapter, entitlement);
 }
 
 template <class Variant>
-std::uint32_t Program<Variant>::retained_lane_depth(std::uint32_t) const noexcept {
-    return 0;
+std::uint32_t Program<Variant>::retained_lane_depth(std::uint32_t lane) const noexcept {
+    return impl_->retained_lane_depth(lane);
 }
 
 template <class Variant>
-std::uint32_t Program<Variant>::retained_lane_boundary_tokens(std::uint32_t) const noexcept {
-    return 0;
+std::uint32_t Program<Variant>::retained_lane_boundary_tokens(std::uint32_t lane) const noexcept {
+    return impl_->retained_lane_boundary_tokens(lane);
 }
 
 template <class Variant>
-std::string Program<Variant>::retained_lane_digest(std::uint32_t) const {
-    return {};
+std::string Program<Variant>::retained_lane_digest(std::uint32_t lane) const {
+    return impl_->retained_lane_digest(lane);
 }
 
 template <class Variant>
-std::vector<SlotCheckpoint> Program<Variant>::retained_lane_checkpoints(std::uint32_t) const {
-    return {};
+std::vector<SlotCheckpoint> Program<Variant>::retained_lane_checkpoints(std::uint32_t lane) const {
+    return impl_->retained_lane_checkpoints(lane);
 }
 
 template <class Variant>
-runtime::RetainedSessionSnapshot Program<Variant>::save_retained_lane(std::uint32_t,
-                                                                      std::string_view) {
-    throw std::invalid_argument("Qwen4 retains no lane to save");
+runtime::RetainedSessionSnapshot Program<Variant>::save_retained_lane(std::uint32_t lane,
+                                                                      std::string_view binding) {
+    return impl_->save_retained_lane(lane, binding);
 }
 
 template <class Variant>
 std::uint32_t
-Program<Variant>::restore_retained_lane(std::uint32_t, std::span<const std::uint8_t>,
-                                        std::string_view,
+Program<Variant>::restore_retained_lane(std::uint32_t lane, std::span<const std::uint8_t> snapshot,
+                                        std::string_view binding,
                                         const std::function<void(std::uint32_t)>&) {
-    throw std::invalid_argument("Qwen4 restores no retained lane");
+    return impl_->restore_retained_lane(lane, snapshot, binding);
 }
 
 // ---------------------------------------------------------------------------- headroom

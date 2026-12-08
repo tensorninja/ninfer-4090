@@ -119,8 +119,7 @@ std::vector<std::uint16_t> run_window(family::detail::ProgramImpl<Variant>& prog
                                       const std::vector<ninfer::TokenId>& ids) {
     Capture capture(ids.size());
     program.observer = &capture;
-    family::PreparedPrompt prompt{.token_ids = ids, .reasoning = {}, .tools_json = {},
-                                  .reusable = false};
+    family::PreparedPrompt prompt = family::text_prompt(ids, false);
     ninfer::runtime::ResolvedExecutionOptions execution;
     execution.requested_output_tokens = 1;
     execution.allow_prefix_reuse      = false;

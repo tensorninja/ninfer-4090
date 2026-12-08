@@ -10,11 +10,13 @@
 
 #include "core/arena.h"
 #include "runtime/contract/vision_lease.h"
+#include "core/cuda_handles.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
 #include "core/pinned_transfer.h"
+#include "core/state_pieces.h"
 #include "runtime/decision/plan.h"
 #include "runtime/generation/row_commit.h"
 #include "ninfer/ops/block_attention_residual.h"
@@ -290,50 +292,6 @@ struct LaneState {
     artifact::Sha256Digest decision_digest{};
     // The prompt-cache partition (`prompt_cache_key`) of the request that left a decision state.
     std::string decision_partition;
-};
-
-// Owning CUDA stream and event handles.
-class CudaStream {
-public:
-    CudaStream() { CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking)); }
-
-    // A stream at the device's highest scheduling priority.
-    struct Urgent {};
-
-    explicit CudaStream(Urgent) {
-        int least    = 0;
-        int greatest = 0;
-        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
-        CUDA_CHECK(cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, greatest));
-    }
-
-    ~CudaStream() {
-        (void)cudaStreamSynchronize(stream_);
-        (void)cudaStreamDestroy(stream_);
-    }
-
-    CudaStream(const CudaStream&)            = delete;
-    CudaStream& operator=(const CudaStream&) = delete;
-
-    [[nodiscard]] cudaStream_t get() const noexcept { return stream_; }
-
-private:
-    cudaStream_t stream_ = nullptr;
-};
-
-class CudaEvent {
-public:
-    CudaEvent() { CUDA_CHECK(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming)); }
-
-    ~CudaEvent() { (void)cudaEventDestroy(event_); }
-
-    CudaEvent(const CudaEvent&)            = delete;
-    CudaEvent& operator=(const CudaEvent&) = delete;
-
-    [[nodiscard]] cudaEvent_t get() const noexcept { return event_; }
-
-private:
-    cudaEvent_t event_ = nullptr;
 };
 
 // The per-lane synchronization of continuation transfers.
@@ -1678,17 +1636,9 @@ private:
 
     // ------------------------------------------------------------ continuation state transfer
 
-    // One strided run of a lane's state: `height` rows of `width` bytes, at `device_pitch` on the
-    // device and `host_pitch` in the lane-state bytes (see continuation_image.h for the layout).
-    struct LanePiece {
-        std::uint8_t* device     = nullptr;
-        std::size_t device_pitch = 0;
-        std::size_t offset       = 0;
-        std::size_t host_pitch   = 0;
-        std::size_t width        = 0;
-        std::size_t height       = 0;
-        bool conv                = false;
-    };
+    // The strided runs of a lane's state (see continuation_image.h for the layout); the conv
+    // slots are piece group kConvPieces.
+    static constexpr std::uint8_t kConvPieces = 1;
 
     [[nodiscard]] static std::uint32_t lane_rows(std::uint32_t frontier) noexcept {
         return std::min(frontier, static_cast<std::uint32_t>(Text::sliding_window));
@@ -1720,8 +1670,8 @@ private:
                                 state.decision_state ? kDecisionRingLayers : chat_ring_layers());
     }
 
-    [[nodiscard]] std::vector<LanePiece> lane_pieces(std::uint32_t lane, std::uint32_t frontier,
-                                                     std::uint32_t layers) const {
+    [[nodiscard]] std::vector<StatePiece> lane_pieces(std::uint32_t lane, std::uint32_t frontier,
+                                                      std::uint32_t layers) const {
         constexpr std::size_t row   = static_cast<std::size_t>(Text::head_dim) * 2U;
         constexpr auto heads        = static_cast<std::size_t>(Text::kv_heads);
         const std::uint32_t ring    = rings->capacity();
@@ -1729,7 +1679,7 @@ private:
         const std::uint32_t rows    = lane_rows(frontier);
         const std::uint32_t first   = (frontier - rows) % ring;
         const std::uint32_t leading = std::min(rows, ring - first);
-        std::vector<LanePiece> out;
+        std::vector<StatePiece> out;
         std::size_t offset = 0;
         for (std::uint32_t layer = 0; layer < layers; ++layer) {
             const CyclicKVCacheLayerView view = rings->layer_view(layer);
@@ -1747,7 +1697,7 @@ private:
         for (const Tensor& states : conv) {
             const Tensor slot = states.slice(2, committed_conv_slot(lane), 1);
             out.push_back({static_cast<std::uint8_t*>(slot.data), slot.bytes(), offset,
-                           slot.bytes(), slot.bytes(), 1, true});
+                           slot.bytes(), slot.bytes(), 1, kConvPieces});
             offset += slot.bytes();
         }
         if (offset != lane_state_bytes(frontier, layers)) {
@@ -1760,14 +1710,7 @@ private:
                        cache::Bytes& out, PinnedTransferBuffer& transfer,
                        cudaStream_t stream) const {
         out.resize(lane_state_bytes(frontier, layers));
-        std::vector<DeviceToHostTransfer> copies;
-        for (const LanePiece& piece : lane_pieces(lane, frontier, layers)) {
-            for (std::size_t row = 0; row < piece.height; ++row) {
-                copies.push_back({&out, piece.offset + row * piece.host_pitch,
-                                  piece.device + row * piece.device_pitch, piece.width});
-            }
-        }
-        transfer.copy_device_to_host(copies, stream);
+        pieces_to_bytes(lane_pieces(lane, frontier, layers), out, transfer, stream);
     }
 
     void bytes_to_lane(std::uint32_t lane, std::uint32_t frontier, std::uint32_t layers,
@@ -1776,37 +1719,20 @@ private:
         if (in.size() != lane_state_bytes(frontier, layers)) {
             throw std::invalid_argument("continuation lane state has an incompatible extent");
         }
-        std::vector<HostToDeviceTransfer> copies;
-        for (const LanePiece& piece : lane_pieces(lane, frontier, layers)) {
-            for (std::size_t row = 0; row < piece.height; ++row) {
-                copies.push_back({piece.device + row * piece.device_pitch, &in,
-                                  piece.offset + row * piece.host_pitch, piece.width});
-            }
-        }
-        transfer.copy_host_to_device(copies, stream);
+        bytes_to_pieces(lane_pieces(lane, frontier, layers), in, transfer, stream);
     }
 
     // Asynchronous copies between the lane and a lane-state buffer in pinned host or device
     // memory; `conv` selects the conv or the ring pieces.
     void lane_to_buffer(std::uint32_t lane, std::uint32_t frontier, std::uint32_t layers,
                         void* buffer, bool conv, cudaStream_t stream) const {
-        auto* base = static_cast<std::uint8_t*>(buffer);
-        for (const LanePiece& piece : lane_pieces(lane, frontier, layers)) {
-            if (piece.conv != conv) { continue; }
-            CUDA_CHECK(cudaMemcpy2DAsync(base + piece.offset, piece.host_pitch, piece.device,
-                                         piece.device_pitch, piece.width, piece.height,
-                                         cudaMemcpyDefault, stream));
-        }
+        pieces_to_buffer(lane_pieces(lane, frontier, layers), buffer, stream,
+                         conv ? kConvPieces : std::uint8_t{0});
     }
 
     void buffer_to_lane(std::uint32_t lane, std::uint32_t frontier, std::uint32_t layers,
                         const void* buffer, cudaStream_t stream) {
-        const auto* base = static_cast<const std::uint8_t*>(buffer);
-        for (const LanePiece& piece : lane_pieces(lane, frontier, layers)) {
-            CUDA_CHECK(cudaMemcpy2DAsync(piece.device, piece.device_pitch, base + piece.offset,
-                                         piece.host_pitch, piece.width, piece.height,
-                                         cudaMemcpyDefault, stream));
-        }
+        buffer_to_pieces(lane_pieces(lane, frontier, layers), buffer, stream);
     }
 
     // ------------------------------------------------------------------- turn checkpoints

@@ -30,6 +30,54 @@ std::string tools_array(const std::vector<std::string>& schemas) {
     return out + "]";
 }
 
+// The prefix-reuse identity of a rendered chat. The prompt end of a generation prompt is the
+// rewrite frontier: the lane keeps its turn checkpoint there, every later turn renders it again
+// as an assistant opener, and its image is the completed lane's. Implicit mode adds the system
+// block (published by whoever builds it first) and the history openers (looked up only).
+// Client breakpoints always publish; one on the final message's close moves to the prompt end,
+// which is the same prefix the next turn reproduces.
+qwen_vl::PromptIdentity chat_identity(const EncodedBoundaries& marks, std::uint32_t size,
+                                      PromptCacheMode mode) {
+    using qwen_vl::PromptBoundaryKind;
+    const std::uint32_t frontier = marks.generation_prompt ? size : 0;
+    struct Mark {
+        std::uint32_t depth;
+        PromptBoundaryKind kind;
+        bool publish;
+    };
+    std::vector<Mark> all;
+    if (mode == PromptCacheMode::Implicit) {
+        all.push_back({static_cast<std::uint32_t>(marks.system_end),
+                       PromptBoundaryKind::SystemTools, true});
+        for (const std::size_t depth : marks.openers) {
+            all.push_back({static_cast<std::uint32_t>(depth), PromptBoundaryKind::TurnOpener,
+                           false});
+        }
+        if (frontier != 0) { all.push_back({frontier, PromptBoundaryKind::TurnOpener, true}); }
+    }
+    for (std::size_t index = 0; index < marks.breakpoints.size(); ++index) {
+        auto depth = static_cast<std::uint32_t>(marks.breakpoints[index]);
+        if (frontier != 0 && depth == marks.final_close) { depth = frontier; }
+        all.push_back({depth, PromptBoundaryKind::Explicit, true});
+    }
+    std::stable_sort(all.begin(), all.end(),
+                     [](const Mark& a, const Mark& b) { return a.depth < b.depth; });
+    qwen_vl::PromptIdentity identity;
+    identity.reusable = true;
+    if (frontier != 0) { identity.turn_rewrite_boundary = frontier; }
+    for (const Mark& mark : all) {
+        if (mark.depth == 0 || mark.depth > size) { continue; }
+        if (!identity.boundaries.empty() && identity.boundaries.back().depth == mark.depth) {
+            qwen_vl::PromptBoundary& last = identity.boundaries.back();
+            last.publish                  = last.publish || mark.publish;
+            if (mark.kind == PromptBoundaryKind::Explicit) { last.kind = mark.kind; }
+            continue;
+        }
+        identity.boundaries.push_back({.depth = mark.depth, .kind = mark.kind, .publish = mark.publish});
+    }
+    return identity;
+}
+
 } // namespace
 
 FrontendResourcePlan bind_frontend_resources(artifact::Binder& binder) {
@@ -216,10 +264,12 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
     if (!chat.media.empty()) {
         throw RequestError(RequestErrorKind::Unavailable, "Qwen4 media input is not available yet");
     }
-    PreparedPrompt prompt;
-    prompt.token_ids  = std::move(chat.ids);
+    const EncodedBoundaries marks = chat.boundaries;
+    const auto size               = static_cast<std::uint32_t>(chat.ids.size());
+    PreparedPrompt prompt         = text_prompt(std::move(chat.ids), true);
     prompt.reasoning  = reasoning_mode(input.options.reasoning_effort, input.options.enable_thinking);
     prompt.tools_json = tools_array(input.options.tool_jsons);
+    prompt.identity   = chat_identity(marks, size, input.options.prompt_cache_mode);
     prompt.prepare_seconds_ =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     return prompt;
@@ -232,9 +282,14 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
             throw std::invalid_argument("prompt contains a token outside the Qwen4 vocabulary");
         }
     }
+    return text_prompt(std::move(token_ids), allow_prefix_identity);
+}
+
+PreparedPrompt text_prompt(std::vector<TokenId> ids, bool reusable) {
     PreparedPrompt prompt;
-    prompt.token_ids = std::move(token_ids);
-    prompt.reusable  = allow_prefix_identity;
+    prompt.token_ids         = std::move(ids);
+    prompt.identity.reusable = reusable;
+    qwen_vl::assign_text_positions(prompt);
     return prompt;
 }
 

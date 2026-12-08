@@ -5,7 +5,8 @@ continuation contains more than attention KV: it includes the recurrent Gated De
 continuation hidden state, exact prepared-prefix identity, and the enabled MTP or DFlash state.
 The cache stores model-prefix execution state, not generated results or HTTP response objects.
 
-The implementation supports the Qwen3.8 27B and 35B-A3B runtime targets and Inkling 2 Mini, whose
+The implementation supports the Qwen3.8 27B and 35B-A3B runtime targets, Qwen4-35B-A3B (Text only;
+see [Qwen4 continuation images](#qwen4-continuation-images)) and Inkling 2 Mini, whose
 image format is in its
 [model reference](maintainer/inkling-2-mini-model.md#175-prefix-reuse-and-continuation-images).
 Real-model cache parity depends on the artifact, target, backend, KV codec, and media profile
@@ -230,9 +231,40 @@ by effective depth, and resolves a payload only while it can still improve the s
 stable-prefix, or routed candidate. A digest match is only a negative-filter pass: complete payload
 SHA-256, manifest/image metadata agreement, and exact image preflight remain required before import
 or destructive history rollback. The corresponding complete-image framing is `NICIMG03`, with Qwen
-target image version `5` (media identity includes the effective preprocessing digest, and decision
-state metadata includes its MRoPE offset; packed 4-bit KV remains midrise). Old cache namespaces
-must be deleted rather than migrated.
+target image version `6` (media identity includes the effective preprocessing digest, decision
+state metadata includes its MRoPE offset, and each paged plane descriptor records its
+`record_tokens`; packed 4-bit KV remains midrise). Old cache namespaces must be deleted rather than
+migrated.
+
+### Qwen4 continuation images
+
+Qwen4-35B-A3B uses the same tiers, aliases, routing and preflight as Qwen3.8, through the same
+Engine route; its family owns its own image (`src/targets/qwen4/impl/runtime/continuation_image.h`,
+image version `1`). An image holds a lane's complete Text state at execution frontier `F`:
+
+| Segment | Contents |
+|---|---|
+| `main.text_kv` | paged KV `[0, F)` in the configured codec: per QSA layer its K and V planes (and codec scales), then its BF16 index-key plane, one record per four positions |
+| `main.lane` | the fixed lane state at `F`: per GDN layer the BF16 convolution window and FP32 recurrent state, per QSA layer the 896-byte index tail, the PLE n-gram history and the PLE mix history |
+| `checkpoint.lane` | the same fixed state at the turn checkpoint (the previous prompt end), when the lane holds one |
+
+The checkpoint carries no KV of its own: rewinding trims the KV to the checkpoint depth and installs
+the checkpoint state. The index-key record that contains `F` is zeroed in the image when `F` is not a
+multiple of four; the lane's index tail holds those positions and rebuilds the record. The
+compatibility key adds the Qwen4 prefill numerics revision (`1`), the KV codec, page size, plane order
+and every plane descriptor, the QSA and GDN layer counts, the lane-state byte count and the token
+domain to the artifact identity. MTP draft state and Vision prefix items are not in version `1`; they
+arrive as new segments under a later version, so a version-1 image never restores into either.
+
+A retained Qwen4 lane continues a prompt only at its execution frontier (append) or at its turn
+checkpoint (rewind). Recurrent state cannot rewind to any other depth, so every other common prefix
+is a miss for that lane. At least one prompt token always runs. Prefill chunks end at every
+published boundary depth so that the lane's state there can be captured as a stable-prefix image.
+
+Measured on RTX 4090 (2026-12-07), a Qwen4 image holds 6,092 KV bytes per token at `rk4v4` and
+21,161 at BF16. Both figures include the index-key plane. The lane state adds 61.6 MiB, mostly
+the FP32 GDN recurrent state, and a turn checkpoint adds the same amount again. A 5,621-token
+image with its turn checkpoint is 156 MiB on the wire at `rk4v4` and 237 MiB at BF16.
 
 ## System One decision states
 

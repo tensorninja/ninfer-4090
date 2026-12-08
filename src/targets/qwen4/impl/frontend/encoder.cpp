@@ -85,6 +85,7 @@ struct Part {
     bool scaffold = false;
     std::optional<MediaKind> media;
     std::size_t index = 0;
+    bool breakpoint   = false; // a client cache breakpoint ends this part
 };
 
 std::vector<Part> content_parts(const Value& content) {
@@ -94,7 +95,10 @@ std::vector<Part> content_parts(const Value& content) {
     for (const auto& p : content.items()) {
         const auto type = field(p, "type").text();
         if (p.is_string() || type == "text") {
-            parts.push_back({p.is_string() ? p.text() : string_field(p, "text")});
+            const Value* mark = p.is_string() ? nullptr : p.find("cache_breakpoint");
+            parts.push_back({.bytes      = p.is_string() ? p.text() : string_field(p, "text"),
+                             .breakpoint = mark != nullptr && mark->kind() == Kind::Bool &&
+                                           mark->as_bool()});
         } else if (type == "image" || type == "image_url") {
             parts.push_back({"<|vision_start|><|image_pad|><|vision_end|>", true, MediaKind::Image,
                              parts.size()});
@@ -194,6 +198,8 @@ struct Writer {
             tools_block(tools);
         }
         segment("<|im_end|>\n", true);
+        EncodedBoundaries& marks = chat.boundaries;
+        marks.system_end         = chat.ids.size();
         const auto& msgs      = messages.items();
         std::size_t last_user = 0;
         for (std::size_t i = 0; i < msgs.size(); ++i) {
@@ -215,9 +221,12 @@ struct Writer {
                                      ? strip(reasoning_text(rc ? *rc : field(m, "reasoning")))
                                      : "";
                 segment("<think>", true);
+                const bool closed_opener = options.reasoning == ReasoningMode::Off && thought.empty();
+                if (!closed_opener) { marks.openers.push_back(chat.ids.size()); }
                 segment(thought, false, true);
                 segment("</think>", true,
                         options.reasoning != ReasoningMode::Off || !thought.empty());
+                if (closed_opener) { marks.openers.push_back(chat.ids.size()); }
                 for (auto& p : parts) {
                     if (p.scaffold) break;
                     p.bytes = strip(p.bytes, true, false);
@@ -229,11 +238,20 @@ struct Writer {
                     if (!it->bytes.empty()) break;
                 }
             }
-            for (const auto& p : parts) {
+            // A breakpoint on a message's last part sits after the message's close; on an earlier
+            // part, at the end of that part's tokens.
+            bool close_mark = false;
+            for (std::size_t part = 0; part < parts.size(); ++part) {
+                const Part& p = parts[part];
                 if (p.media) {
                     chat.media.push_back({chat.ids.size() + 1, index, p.index, *p.media});
                 }
                 segment(p.bytes, p.scaffold, assistant && !p.scaffold);
+                if (p.breakpoint && part + 1 == parts.size()) {
+                    close_mark = true;
+                } else if (p.breakpoint) {
+                    mark(chat.ids.size());
+                }
             }
             if (assistant) {
                 for (const auto& tc : field(m, "tool_calls").items()) { tool_call(tc); }
@@ -242,12 +260,21 @@ struct Writer {
             } else {
                 segment(role == "tool" ? "\n<|im_end|>\n" : "<|im_end|>\n", true);
             }
+            marks.final_close = chat.ids.size();
+            if (close_mark) { mark(chat.ids.size()); }
         }
         if (options.add_generation_prompt) {
             segment("<|im_start|>assistant\n", true);
             segment("<think>", true);
             if (options.reasoning == ReasoningMode::Off) { segment("</think>", true); }
+            marks.generation_prompt = true;
         }
+    }
+
+    // Breakpoints arrive in rendering order; two on one depth are one.
+    void mark(std::size_t depth) {
+        auto& points = chat.boundaries.breakpoints;
+        if (depth != 0 && (points.empty() || points.back() < depth)) { points.push_back(depth); }
     }
 };
 } // namespace
@@ -297,7 +324,11 @@ EncodedChat Qwen4ChatEncoder::render_tokens(std::span<const ChatMessage> message
     for (const auto& m : messages) {
         std::vector<Value> parts, calls;
         for (const auto& p : m.parts) {
-            if (p.kind == MessagePartKind::Text) {
+            if (p.kind == MessagePartKind::Text && p.cache_breakpoint) {
+                parts.push_back(Value::object({{"type", Value::string("text")},
+                                               {"text", Value::string(p.text)},
+                                               {"cache_breakpoint", Value::boolean(true)}}));
+            } else if (p.kind == MessagePartKind::Text) {
                 parts.push_back(Value::string(p.text));
             } else {
                 parts.push_back(Value::object(

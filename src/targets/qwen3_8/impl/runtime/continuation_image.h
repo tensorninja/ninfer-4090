@@ -23,7 +23,8 @@
 
 namespace ninfer::targets::qwen3_8::detail::continuation {
 
-inline constexpr std::uint32_t kTargetImageVersion = 5;
+// Version 6: paged plane descriptors carry the plane's record granularity.
+inline constexpr std::uint32_t kTargetImageVersion = 6;
 
 // The arithmetic that produced a continuation image's KV and GDN state, separate from its format.
 // It is folded into the runtime compatibility key, and through it into the decision-state key and

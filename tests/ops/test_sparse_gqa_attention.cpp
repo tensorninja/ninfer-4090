@@ -791,7 +791,8 @@ int check_output(const std::string& label, const Codec& codec, const Pool& pool,
 // ---------------------------------------------------------------------------------------------
 // Cases.
 
-constexpr std::int32_t kContexts[] = {100, 2048, 2051, 9000, 70000};
+// 4096 runs one span from position 0 across the 2048-token dense limit.
+constexpr std::int32_t kContexts[] = {100, 2048, 2051, 4096, 9000, 70000};
 constexpr std::int32_t kWidths[]   = {1, 4, 257, 4096};
 constexpr std::int32_t kMaxContext = 70000;
 constexpr std::int32_t kRows       = 10; // row 0 is a decoy; lanes use rows 1..8 out of order
