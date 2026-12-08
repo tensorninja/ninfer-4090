@@ -240,7 +240,7 @@ migrated.
 
 Qwen4-35B-A3B uses the same tiers, aliases, routing and preflight as Qwen3.8, through the same
 Engine route; its family owns its own image (`src/targets/qwen4/impl/runtime/continuation_image.h`,
-image version `2`). An image holds a lane's complete Text state at execution frontier `F`, and with
+image version `3`). An image holds a lane's complete Text state at execution frontier `F`, and with
 MTP the draft layer's state too:
 
 | Segment | Contents |
@@ -259,8 +259,11 @@ multiple of four; the lane's index tail holds those positions and rebuilds the r
 compatibility key adds the Qwen4 prefill numerics revision (`1`), the KV codec, page size, plane order
 and every plane descriptor, the QSA and GDN layer counts, the lane-state byte count and the token
 domain to the artifact identity. An MTP Engine's KV planes and lane state differ from one without
-MTP, so neither restores the other's images; the draft count `K` changes neither. Version-1 images
-(Text state only, from before MTP) never restore. Vision prefix items arrive under a later version.
+MTP, so neither restores the other's images; the draft count `K` changes neither. Version 3 lets
+the prefix identity hold Vision items (content and preprocessing digests, grid, token spans and the
+MRoPE `rope_delta`), as Qwen3.8's does, so an image or video prompt publishes and restores like a
+text one and a restored image is never encoded again. Version-1 images (Text state only, from before
+MTP) and version-2 images (before Vision) never restore.
 
 A retained Qwen4 lane continues a prompt only at its execution frontier (append) or at its turn
 checkpoint (rewind). Recurrent state cannot rewind to any other depth, so every other common prefix

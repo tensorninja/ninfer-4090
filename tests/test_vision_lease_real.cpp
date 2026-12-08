@@ -9,8 +9,14 @@
 #    include "targets/qwen_vl/vision_encoder.h"
 
 #endif
+#if VISION_TEST_QWEN4
+#    include "targets/qwen4_35b_a3b/impl/load/bindings.h"
+#    include "targets/qwen_vl/vision_encoder.h"
+
+#endif
 #include <cstdlib>
 #include <iostream>
+#include <string_view>
 
 namespace {
 using namespace ninfer;
@@ -59,14 +65,9 @@ auto project(const Model& model, std::size_t scratch, int hidden, DeviceContext&
     return run(model.bind_vision(dst), work, layout.output.bind(tail.alias()));
 }
 
-#if VISION_TEST_QWEN
-auto qwen_rows(const artifact::Reader& reader, EngineOptions opts, DeviceContext& ctx) {
-    artifact::Binder binder(reader);
-    auto plan = qwen::bind_artifact(
-        binder, targets::qwen3_8_27b::Package::resolve_weights(reader.identity()),
-        targets::qwen3_8::startup_features(opts));
-    qwen::LoadedModelData loaded(std::move(plan.bindings),
-                                 artifact::materialize(reader, plan.materialization, ctx));
+#if VISION_TEST_QWEN || VISION_TEST_QWEN4
+// One 4x4-patch item: 16 patches merging into 4 tokens.
+targets::qwen_vl::VisionItemControl qwen_item() {
     targets::qwen_vl::VisionItemControl item;
     item.patch_count    = 16;
     item.merged_count   = 4;
@@ -82,10 +83,45 @@ auto qwen_rows(const artifact::Reader& reader, EngineOptions opts, DeviceContext
         item.position_table_indices[4 * p] = p;
         item.position_table_weights[4 * p] = 1;
     }
+    return item;
+}
+
+std::vector<float> qwen_patches() {
     std::vector<float> patches(1536 * 16);
     for (int i = 0; i < static_cast<int>(patches.size()); ++i) {
         patches[i] = (i % 127 - 63) / 64.f;
     }
+    return patches;
+}
+
+#endif
+#if VISION_TEST_QWEN4
+auto qwen4_rows(const artifact::Reader& reader, EngineOptions opts, DeviceContext& ctx) {
+    namespace q4  = targets::qwen4_35b_a3b::detail;
+    using Encoder = targets::qwen_vl::VisionEncoder<q4::TextConfig::hidden>;
+    artifact::Binder binder(reader);
+    auto plan = q4::bind_artifact(binder, targets::qwen4::startup_features(opts));
+    q4::LoadedModelData loaded(std::move(plan.bindings),
+                               artifact::materialize(reader, plan.materialization, ctx));
+    const auto item    = qwen_item();
+    const auto patches = qwen_patches();
+    return project(loaded.runtime, Encoder::workspace_bytes(item), q4::TextConfig::hidden, ctx,
+                   [&](const auto& w, WorkspaceArena& work, Tensor& out) {
+                       Encoder(ctx, w).encode({patches, &item}, out, work);
+                   });
+}
+
+#endif
+#if VISION_TEST_QWEN
+auto qwen_rows(const artifact::Reader& reader, EngineOptions opts, DeviceContext& ctx) {
+    artifact::Binder binder(reader);
+    auto plan = qwen::bind_artifact(
+        binder, targets::qwen3_8_27b::Package::resolve_weights(reader.identity()),
+        targets::qwen3_8::startup_features(opts));
+    qwen::LoadedModelData loaded(std::move(plan.bindings),
+                                 artifact::materialize(reader, plan.materialization, ctx));
+    const auto item    = qwen_item();
+    const auto patches = qwen_patches();
     return project(loaded.runtime, VisionEncoder::workspace_bytes(item), 5120, ctx,
                    [&](const auto& w, WorkspaceArena& work, Tensor& out) {
                        VisionEncoder(ctx, w).encode({patches, &item}, out, work);
@@ -114,9 +150,12 @@ auto inkling_rows(const artifact::Reader& reader, EngineOptions opts, DeviceCont
 
 int main(int argc, char** argv) {
     try {
-        bool qwen = argc == 2 && std::string_view(argv[1]) == "qwen";
-        auto* path =
-            std::getenv(qwen ? "NINFER_QWEN3_8_27B_WEIGHTS" : "NINFER_INKLING2_MINI_WEIGHTS");
+        const std::string_view family = argc == 2 ? argv[1] : "";
+        const bool qwen               = family == "qwen";
+        const bool qwen4              = family == "qwen4";
+        auto* path = std::getenv(qwen    ? "NINFER_QWEN3_8_27B_WEIGHTS"
+                                 : qwen4 ? "NINFER_QWEN4_35B_A3B_WEIGHTS"
+                                         : "NINFER_INKLING2_MINI_WEIGHTS");
         if (qwen && (!path || !*path)) { path = std::getenv("NINFER_WEIGHTS"); }
         if (!path || !*path) { return 77; }
         artifact::Reader reader(path);
@@ -128,8 +167,11 @@ int main(int argc, char** argv) {
 #if VISION_TEST_QWEN
         if (qwen) { rows = qwen_rows; }
 #endif
+#if VISION_TEST_QWEN4
+        if (qwen4) { rows = qwen4_rows; }
+#endif
 #if VISION_TEST_INKLING
-        if (!qwen) { rows = inkling_rows; }
+        if (family == "inkling") { rows = inkling_rows; }
 #endif
         if (!rows) { throw std::invalid_argument("requested family not built"); }
         opts.vision_mode = VisionMode::On;

@@ -126,8 +126,9 @@ private:
     PublishedOutput preview_output_;
 };
 
-// The Qwen4 frontend: chat rendering through Qwen4ChatEncoder, tokenization and output semantics.
-// Copies share one immutable implementation. Text only until Vision lands.
+// The Qwen4 frontend: chat rendering through Qwen4ChatEncoder, tokenization, image and video
+// preprocessing with the reference processor's placeholder expansion, and output semantics.
+// Copies share one immutable implementation.
 class Frontend {
 public:
     [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
@@ -147,9 +148,14 @@ private:
 
     std::shared_ptr<const Impl> impl_;
 
-    friend Frontend make_frontend(const FrontendResources& resources);
+    friend Frontend make_frontend(const FrontendResources& resources, bool vision_enabled,
+                                  std::uint32_t vision_max_tokens);
 };
 
-[[nodiscard]] Frontend make_frontend(const FrontendResources& resources);
+// With `vision_enabled` false a prompt carrying media is rejected. `vision_max_tokens` caps one
+// item's merged tokens to the encoder workspace the Program planned.
+[[nodiscard]] Frontend make_frontend(const FrontendResources& resources,
+                                     bool vision_enabled             = false,
+                                     std::uint32_t vision_max_tokens = 8192);
 
 } // namespace ninfer::targets::qwen4

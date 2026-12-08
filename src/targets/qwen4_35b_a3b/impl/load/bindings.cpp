@@ -137,7 +137,23 @@ std::size_t table_record_bytes(NumericFormat format) {
     return format == NumericFormat::Q4G64_F16S ? 68U : 136U;
 }
 
+qwen_vl::VisionWeights materialize_vision(const artifact::MaterializedArtifact& views,
+                                          const VisionBindingPlan& plan) {
+    qwen_vl::VisionWeights vision;
+    vision.common          = qwen_vl::materialize_vision_common(views, plan.backbone,
+                                                                plan.merger_input, plan.merger_norm);
+    vision.merger_fc2      = artifact::materialized_weight(views, plan.merger_fc2,
+                                                           NumericFormat::W8G32_F16S, 2048, 4608);
+    vision.merger_fc2_bias = artifact::materialized_tensor(views, plan.merger_fc2_bias,
+                                                           NumericFormat::BF16, {2048});
+    return vision;
+}
+
 } // namespace
+
+qwen_vl::VisionWeights RuntimeModelView::bind_vision(DeviceSpan dst) const {
+    return materialize_vision(vision_source->pinned_views(dst), vision_binding);
+}
 
 ArtifactLoadPlan bind_artifact(artifact::Binder& binder, qwen4::StartupFeatures features) {
     ArtifactLoadPlan load_plan;
@@ -219,16 +235,19 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, qwen4::StartupFeatures 
         };
     }
 
-    // Vision: validated, not placed, until the Vision unit runs it.
+    // Vision: the tower and merger shared with Qwen3.6-35B-A3B, merging into the 2048-wide Text.
     {
-        constexpr TensorPlacement skip = TensorPlacement::ValidateOnly;
-        (void)qwen_vl::bind_vision_backbone(binder, skip);
-        (void)qwen_vl::bind_vision_merger_input(binder, skip);
-        (void)artifact::bind_tensor(binder, "vision/merger/fc2", NumericFormat::W8G32_F16S,
-                                    {2048, 4608}, skip);
-        (void)artifact::bind_tensor(binder, "vision/merger/fc2_bias", NumericFormat::BF16, {2048},
-                                    skip);
-        (void)qwen_vl::bind_vision_merger_norm(binder, skip);
+        const TensorPlacement placement = features.dynamic_vision ? TensorPlacement::PinnedHost
+                                          : features.vision       ? TensorPlacement::Device
+                                                                  : TensorPlacement::ValidateOnly;
+        VisionBindingPlan& vision = out.vision;
+        vision.backbone           = qwen_vl::bind_vision_backbone(binder, placement);
+        vision.merger_input       = qwen_vl::bind_vision_merger_input(binder, placement);
+        vision.merger_fc2         = artifact::bind_tensor(
+            binder, "vision/merger/fc2", NumericFormat::W8G32_F16S, {2048, 4608}, placement);
+        vision.merger_fc2_bias = artifact::bind_tensor(binder, "vision/merger/fc2_bias",
+                                                       NumericFormat::BF16, {2048}, placement);
+        vision.merger_norm     = qwen_vl::bind_vision_merger_norm(binder, placement);
     }
 
     // The n-gram table is the last object; it is read in place over PCIe.
@@ -323,6 +342,14 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
         mtp.layer = load_qsa_layer(backing, source.attention_hc, source.attention, source.moe_hc,
                                    source.moe);
         mtp.final_mixer = load_gated_residual(backing, source.final_mixer, false);
+    }
+
+    if (plan.features.dynamic_vision) {
+        runtime.pinned_vision  = backing.pinned_tensors();
+        runtime.vision_source  = &backing;
+        runtime.vision_binding = plan.vision;
+    } else if (plan.features.vision) {
+        runtime.vision = materialize_vision(backing, plan.vision);
     }
 }
 

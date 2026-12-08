@@ -85,6 +85,11 @@ make_sequence_planner_impl(const EngineOptions& options) {
         planner->curve.bytes_per_additional_main_page_group =
             adjacent->persistent_bytes - minimum->persistent_bytes;
     }
+    if (inputs.features.dynamic_vision) {
+        planner->curve.allocation_granularity = PagedKVTailBacking::allocation_granularity();
+        planner->curve.minimum_padding_bytes  = PagedKVTailBacking::padding(
+            minimum->persistent_bytes, planner->curve.allocation_granularity);
+    }
     return planner;
 }
 
@@ -123,7 +128,7 @@ std::size_t SequencePlan<Variant>::device_reservation_bytes() const noexcept {
 
 template <class Variant>
 std::size_t SequencePlan<Variant>::request_transient_capacity_bytes() const noexcept {
-    return 0;
+    return impl_ != nullptr ? impl_->request_transient_bytes : 0;
 }
 
 template <class Variant>
@@ -144,8 +149,14 @@ const runtime::SequenceCapacityCurve& SequencePlanner<Variant>::capacity_curve()
 }
 
 template <class Variant>
-bool SequencePlanner<Variant>::dynamic_vision_fits(std::uint32_t, std::size_t) const {
-    return false;
+bool SequencePlanner<Variant>::dynamic_vision_fits(std::uint32_t main_page_groups,
+                                                   std::size_t pinned_vision_bytes) const {
+    if (impl_ == nullptr) { throw std::logic_error("Qwen4 sequence planner is empty"); }
+    const auto layout = detail::plan_persistent<Variant>(impl_->inputs, main_page_groups);
+    return PagedKVTailBacking::fits(
+        layout.kv.pool,
+        detail::vision_lease_layout<Variant>(impl_->inputs, pinned_vision_bytes).bytes,
+        detail::kVisionLeasePromptPages);
 }
 
 template <class Variant>
@@ -216,15 +227,15 @@ Program<Variant>::plan_request_for_lane(std::uint32_t lane, const PreparedPrompt
 
 template <class Variant>
 bool Program<Variant>::can_admit_lane(std::uint32_t lane, const RequestPlan<Variant>& plan,
-                                      bool) const noexcept {
-    return impl_->can_admit_lane(lane, plan);
+                                      bool include_encoder) const noexcept {
+    return impl_->can_admit_lane(lane, plan, include_encoder);
 }
 
 template <class Variant>
 bool Program<Variant>::can_admit_lane_after_retained_eviction(std::uint32_t lane,
                                                               const RequestPlan<Variant>& plan,
-                                                              bool) const noexcept {
-    return impl_->can_admit_lane_after_retained_eviction(lane, plan);
+                                                              bool include_encoder) const noexcept {
+    return impl_->can_admit_lane_after_retained_eviction(lane, plan, include_encoder);
 }
 
 template <class Variant>
@@ -236,8 +247,8 @@ template <class Variant>
 runtime::PrefillStepResult Program<Variant>::start_prefill_lane(std::uint32_t lane,
                                                                 PreparedPrompt&& prompt,
                                                                 RequestPlan<Variant>&& plan,
-                                                                runtime::TransientRegion) {
-    return impl_->start_prefill_lane(lane, std::move(prompt), std::move(plan));
+                                                                runtime::TransientRegion transient) {
+    return impl_->start_prefill_lane(lane, std::move(prompt), std::move(plan), transient);
 }
 
 template <class Variant>

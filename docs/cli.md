@@ -44,7 +44,8 @@ GPU residency is frozen when the Engine starts:
 - `--vision off` omits the encoder weights, the Vision scratch phase, and the frozen
   request-transient allocation;
 - `--vision on` keeps the encoder on the GPU for image input (and video on Qwen);
-- `--vision dynamic` on Qwen3.8-27B and Inkling 2 Mini pins the encoder weights in host RAM.
+- `--vision dynamic` on Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini pins the encoder weights
+  in host RAM.
   Encoding borrows free KV pages for weights, scratch and output. Text can reclaim all of them;
   an image needs room for both the lease and its prompt. A small explicit KV pool may not fit,
   and then `--vision dynamic` fails at startup.

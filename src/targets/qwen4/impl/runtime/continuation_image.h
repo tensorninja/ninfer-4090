@@ -42,10 +42,11 @@
 
 namespace ninfer::targets::qwen4::detail::image {
 
-// The image format. Version 2 adds the draft layer's frontier to the frontier metadata and, for an
-// MTP Engine, its KV layer and lane state; version 1 images (Text state only) never restore.
-// Vision prefix items arrive under a later version.
-inline constexpr std::uint32_t kImageVersion = 2;
+// The image format. Version 2 added the draft layer's frontier to the frontier metadata and, for
+// an MTP Engine, its KV layer and lane state. Version 3 admits Vision items in the prefix identity
+// (their content digests, grids and MRoPE positions) with the state their merged embeddings
+// produced. Older images never restore.
+inline constexpr std::uint32_t kImageVersion = 3;
 
 // The arithmetic that produced cached KV, GDN and PLE state. Bump it whenever a change moves the
 // prefill output of an Op that writes cached state, so older images miss instead of restoring.

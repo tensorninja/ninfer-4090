@@ -2,12 +2,15 @@
 
 #include "artifact/materializer.h"
 #include "artifact/typed_binding.h"
+#include "media/decode/decode.h"
+#include "media/qwen_vl/preprocess.h"
 #include "runtime/generation/output_stream.h"
 #include "targets/qwen4/impl/frontend/encoder.h"
 #include "targets/qwen4/impl/frontend/output_session.h"
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -16,6 +19,24 @@ namespace ninfer::targets::qwen4 {
 namespace {
 
 constexpr TokenId kEndThink = 248069;
+
+namespace mq = media::qwen_vl;
+
+[[noreturn]] void throw_processor_error(const mq::PreprocessError& error) {
+    switch (error.kind()) {
+    case mq::PreprocessErrorKind::BudgetExceeded:
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded, error.what());
+    }
+    throw std::logic_error("unknown Qwen4 processor error kind");
+}
+
+void validate_vision_token(const text::BytePairTokenizer& tokenizer, std::string_view text,
+                           TokenId expected) {
+    const std::vector<int> ids = tokenizer.encode(text);
+    if (ids.size() != 1 || ids.front() != expected) {
+        throw std::invalid_argument("Qwen4 tokenizer Vision token ids do not match the model");
+    }
+}
 
 std::string bytes_text(std::vector<std::byte> bytes) {
     return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -240,33 +261,138 @@ PublishedOutput GenerationOutput::commit_preview() noexcept {
 
 class Frontend::Impl {
 public:
-    explicit Impl(const FrontendResources& resources)
+    Impl(const FrontendResources& resources, bool vision_enabled_, std::uint32_t vision_max_tokens)
         : tokenizer(std::make_shared<const text::BytePairTokenizer>(text::TokenizerResources{
               .tokenizer_json         = resources.tokenizer_json,
               .tokenizer_config_json  = resources.tokenizer_config_json,
-              .generation_config_json = resources.generation_config_json})) {
+              .generation_config_json = resources.generation_config_json})),
+          processor(mq::parse_preprocess_options(resources.preprocessor_config_json,
+                                                 resources.video_preprocessor_config_json)),
+          vision_enabled(vision_enabled_) {
         if (!tokenizer->has_exact_token_domain(kTokenDomain)) {
             throw std::invalid_argument("Qwen4 tokenizer does not have the registered token domain");
         }
+        const qwen_vl::VisionTokenIds& ids = qwen_vl::kVisionTokenIds;
+        validate_vision_token(*tokenizer, "<|vision_start|>", ids.vision_start);
+        validate_vision_token(*tokenizer, "<|vision_end|>", ids.vision_end);
+        validate_vision_token(*tokenizer, "<|image_pad|>", ids.image_pad);
+        validate_vision_token(*tokenizer, "<|video_pad|>", ids.video_pad);
+        // The encoder workspace holds one item of at most this many merged tokens; the processor
+        // rejects a larger one before it reaches the Program.
+        if (vision_max_tokens > 0) { processor.max_vision_tokens = vision_max_tokens; }
+        // The Engine enforces the context capacity; the processor's own prompt cap does not apply.
+        processor.max_prompt_tokens = std::numeric_limits<std::size_t>::max();
+        mq::validate_options(processor);
     }
 
     std::shared_ptr<const text::BytePairTokenizer> tokenizer;
+    mq::PreprocessOptions processor;
+    bool vision_enabled = false;
 };
 
-Frontend make_frontend(const FrontendResources& resources) {
-    return Frontend(std::make_shared<const Frontend::Impl>(resources));
+Frontend make_frontend(const FrontendResources& resources, bool vision_enabled,
+                       std::uint32_t vision_max_tokens) {
+    return Frontend(
+        std::make_shared<const Frontend::Impl>(resources, vision_enabled, vision_max_tokens));
 }
+
+namespace {
+
+// The reference processor's token-space expansion: each media item is preprocessed in rendered
+// order, its single pad id becomes qwen_vl::placeholder_ids (an image's merged-token run of
+// <|image_pad|>, a video's per-frame `<t seconds>` and <|video_pad|> runs), and every boundary
+// after a pad moves by the run's growth. The placeholder ids stay in the prompt: the PLE n-gram
+// hash reads them like any other token, as the reference forward does.
+void expand_media(PreparedPrompt& prompt, EncodedChat& chat, std::span<const ChatMessage> messages,
+                  const text::BytePairTokenizer& tokenizer, const mq::PreprocessOptions& options) {
+    if (chat.media.size() > options.max_media_items) {
+        throw mq::PreprocessError(mq::PreprocessErrorKind::BudgetExceeded,
+                                  "media item count exceeds processor budget");
+    }
+    const media::decode::Policy policy = mq::decode_policy(options);
+    mq::PreprocessStats stats;
+    stats.media_items = chat.media.size();
+    std::vector<std::size_t> pads;
+    std::vector<std::vector<TokenId>> runs;
+    pads.reserve(chat.media.size());
+    runs.reserve(chat.media.size());
+    for (const MediaPlaceholder& placeholder : chat.media) {
+        const MessagePart& part = messages[placeholder.message_index].parts[placeholder.part_index];
+        if (part.kind == MessagePartKind::Text || part.media.kind != placeholder.kind) {
+            throw std::logic_error("Qwen4 media placeholder does not name its message part");
+        }
+        const TokenId pad = placeholder.kind == MediaKind::Image ? qwen_vl::kVisionTokenIds.image_pad
+                                                                 : qwen_vl::kVisionTokenIds.video_pad;
+        if (placeholder.pad_offset >= chat.ids.size() || chat.ids[placeholder.pad_offset] != pad ||
+            (!pads.empty() && placeholder.pad_offset <= pads.back())) {
+            throw std::logic_error("Qwen4 media placeholder is not its rendered pad");
+        }
+        mq::PreparedMedia media;
+        try {
+            media = placeholder.kind == MediaKind::Image
+                        ? mq::prepare_image(media::decode::decode_image(part.media.bytes, policy),
+                                            ImageDetail::High, options, stats)
+                        : mq::prepare_video(part.media.bytes, options, policy, stats);
+        } catch (const media::decode::Error& error) {
+            if (error.kind() == media::decode::ErrorKind::BudgetExceeded) {
+                throw mq::PreprocessError(mq::PreprocessErrorKind::BudgetExceeded, error.what());
+            }
+            throw;
+        }
+        qwen_vl::append_media(prompt, std::move(media), part.media.bytes);
+        pads.push_back(placeholder.pad_offset);
+        runs.push_back(qwen_vl::placeholder_ids(prompt.vision_items.back(), tokenizer));
+    }
+
+    std::vector<TokenId> ids;
+    std::size_t growth = 0;
+    for (const auto& run : runs) { growth += run.size() - 1U; }
+    ids.reserve(chat.ids.size() + growth);
+    std::size_t cursor = 0;
+    for (std::size_t item = 0; item < pads.size(); ++item) {
+        ids.insert(ids.end(), chat.ids.begin() + static_cast<std::ptrdiff_t>(cursor),
+                   chat.ids.begin() + static_cast<std::ptrdiff_t>(pads[item]));
+        ids.insert(ids.end(), runs[item].begin(), runs[item].end());
+        cursor = pads[item] + 1U;
+    }
+    ids.insert(ids.end(), chat.ids.begin() + static_cast<std::ptrdiff_t>(cursor), chat.ids.end());
+
+    const auto moved = [&](std::size_t depth) {
+        std::size_t out = depth;
+        for (std::size_t item = 0; item < pads.size() && pads[item] < depth; ++item) {
+            out += runs[item].size() - 1U;
+        }
+        return out;
+    };
+    EncodedBoundaries& marks = chat.boundaries;
+    marks.system_end         = moved(marks.system_end);
+    marks.final_close        = moved(marks.final_close);
+    for (std::size_t& depth : marks.openers) { depth = moved(depth); }
+    for (std::size_t& depth : marks.breakpoints) { depth = moved(depth); }
+    prompt.token_ids = std::move(ids);
+    qwen_vl::finish_prompt(prompt, stats, options);
+}
+
+} // namespace
 
 PreparedPrompt Frontend::prepare(PromptInput input) const {
     const auto started = std::chrono::steady_clock::now();
     const Qwen4ChatEncoder encoder(*impl_->tokenizer);
     EncodedChat chat = encoder.render_tokens(input.messages, input.options);
-    if (!chat.media.empty()) {
-        throw RequestError(RequestErrorKind::Unavailable, "Qwen4 media input is not available yet");
+    PreparedPrompt prompt;
+    if (chat.media.empty()) {
+        prompt = text_prompt(std::move(chat.ids), true);
+    } else {
+        if (!impl_->vision_enabled) {
+            throw std::invalid_argument("Vision is disabled for this Engine");
+        }
+        try {
+            expand_media(prompt, chat, input.messages, *impl_->tokenizer, impl_->processor);
+        } catch (const mq::PreprocessError& error) { throw_processor_error(error); }
+        prompt.identity.reusable = true;
     }
     const EncodedBoundaries marks = chat.boundaries;
-    const auto size               = static_cast<std::uint32_t>(chat.ids.size());
-    PreparedPrompt prompt         = text_prompt(std::move(chat.ids), true);
+    const auto size               = static_cast<std::uint32_t>(prompt.token_ids.size());
     prompt.reasoning  = reasoning_mode(input.options.reasoning_effort, input.options.enable_thinking);
     prompt.tools_json = tools_array(input.options.tool_jsons);
     prompt.identity   = chat_identity(marks, size, input.options.prompt_cache_mode);
@@ -311,7 +437,7 @@ PromptCapabilities Frontend::prompt_capabilities() const noexcept {
     out.reasoning_effort.minimal        = true;
     out.reasoning_effort.default_effort = ReasoningEffort{ReasoningEffort::High};
     out.tool_call_format                = ToolCallFormat::Qwen;
-    out.media_input                     = false;
+    out.media_input                     = impl_->vision_enabled;
     return out;
 }
 

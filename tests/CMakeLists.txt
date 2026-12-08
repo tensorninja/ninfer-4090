@@ -169,6 +169,17 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     SOURCES targets/qwen4_35b_a3b/test_engine_real.cpp
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_qwen4_35b_a3b_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_qwen4_35b_a3b_vision_real_test
+    SOURCES targets/qwen4_35b_a3b/test_vision_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_qwen4_35b_a3b_vision_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Vision dumps for tools/parity/qwen4_35b_a3b/vision.py.
+  add_executable(ninfer_qwen4_35b_a3b_vision_runner targets/qwen4_35b_a3b/vision_runner.cpp)
+  ninfer_internal_includes(ninfer_qwen4_35b_a3b_vision_runner)
+  target_include_directories(ninfer_qwen4_35b_a3b_vision_runner PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
+  target_link_libraries(ninfer_qwen4_35b_a3b_vision_runner PRIVATE ninfer_engine CUDA::cudart)
   ninfer_add_test(ninfer_qwen4_35b_a3b_decode_graph_real_test
     SOURCES targets/qwen4_35b_a3b/test_decode_graph_real.cpp
     LIBRARIES ninfer_engine)
@@ -646,15 +657,17 @@ if(NINFER_BUILD_QWEN3_8_27B)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export)
 endif()
-if(NINFER_BUILD_QWEN3_8_27B OR NINFER_BUILD_INKLING2_MINI)
+if(NINFER_BUILD_QWEN3_8_27B OR NINFER_BUILD_INKLING2_MINI OR NINFER_BUILD_QWEN4_35B_A3B)
   add_executable(ninfer_vision_lease_real test_vision_lease_real.cpp)
   target_compile_definitions(ninfer_vision_lease_real PRIVATE
     VISION_TEST_QWEN=$<BOOL:${NINFER_BUILD_QWEN3_8_27B}>
+    VISION_TEST_QWEN4=$<BOOL:${NINFER_BUILD_QWEN4_35B_A3B}>
     VISION_TEST_INKLING=$<BOOL:${NINFER_BUILD_INKLING2_MINI}>)
   target_include_directories(ninfer_vision_lease_real PRIVATE ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/third_party ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8/export
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_27b/export ${PROJECT_SOURCE_DIR}/src/targets/inkling2/export
-    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export)
+    ${PROJECT_SOURCE_DIR}/src/targets/inkling2_mini/export ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
   target_link_libraries(ninfer_vision_lease_real PRIVATE ninfer_engine ninfer_core)
   set(vision_families)
   if(NINFER_BUILD_QWEN3_8_27B)
@@ -662,6 +675,9 @@ if(NINFER_BUILD_QWEN3_8_27B OR NINFER_BUILD_INKLING2_MINI)
   endif()
   if(NINFER_BUILD_INKLING2_MINI)
     list(APPEND vision_families inkling)
+  endif()
+  if(NINFER_BUILD_QWEN4_35B_A3B)
+    list(APPEND vision_families qwen4)
   endif()
   foreach(family IN LISTS vision_families)
     add_test(NAME ninfer_${family}_vision_lease_embeddings COMMAND ninfer_vision_lease_real ${family})

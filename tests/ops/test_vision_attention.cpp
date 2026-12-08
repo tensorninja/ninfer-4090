@@ -269,6 +269,9 @@ int main() {
         run_case({0, 68, 136}, 101u, StorageProfile::InterleavedQkv, PublicEntry::UniformSegments);
     failures +=
         run_case({0, 256}, 2026u, StorageProfile::InterleavedQkv, PublicEntry::CuSeqlensArena);
+    // A three-frame video at 22x40 patches per frame.
+    failures += run_case({0, 880, 1760, 2640}, 2027u, StorageProfile::InterleavedQkv,
+                         PublicEntry::CuSeqlensArena, InputProfile::SegmentIsolation);
 
     failures +=
         run_case<64>({0, 769}, 41u, StorageProfile::Contiguous, PublicEntry::UniformSegments);

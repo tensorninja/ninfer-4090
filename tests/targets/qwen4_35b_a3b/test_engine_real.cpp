@@ -127,7 +127,8 @@ int main() {
                   << memory.planned_slack_bytes << '\n';
         expect(load.target == "qwen4_35b_a3b", "the artifact did not load the Qwen4 package");
         expect(load.mapped_host_bytes > 0, "the n-gram table is not mapped host memory");
-        expect(load.vision_mode == ninfer::VisionMode::Off, "Vision did not resolve off");
+        expect(load.vision_mode == ninfer::VisionMode::Dynamic,
+               "automatic Vision did not resolve dynamic on a Vision artifact");
         expect(memory.kv_capacity > 0 &&
                    memory.kv_capacity == memory.kv_capacity_page_groups * 64U, // 64-token pages
                "automatic KV capacity is not a positive page multiple");

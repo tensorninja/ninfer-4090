@@ -7,6 +7,9 @@
 //                   contract; the first difference and both routes' top-1 margins are reported.
 //                   A route-independent check bounds the verify logits: their mean KL to the
 //                   prefill of the same sequence stays within the K = 0 decode's.
+//   image           The greedy rule on an image prompt (Vision on): the MTP prefill pairs read the
+//                   next position's visual embedding, and every committed token is its verify
+//                   column's argmax. Acceptance and the first difference from K = 0 are reported.
 //   rollback        Replacing every rejected draft with other tokens changes nothing that a
 //                   round commits: tokens, accept counts, the next drafts and every committed
 //                   verify column, bitwise.
@@ -18,7 +21,7 @@
 //                   4,097-position context.
 //
 //   ninfer_qwen4_35b_a3b_mtp_real_test
-//       [agree IDS MAX_NEW | accept IDS MAX_NEW | drafts IDS OUT_DIR |
+//       [image MAX_NEW | agree IDS MAX_NEW | accept IDS MAX_NEW | drafts IDS OUT_DIR |
 //        bench IDS STEPS K LANES...]
 //
 // IDS is a file of prompts, one JSON array of token ids per line. `agree` runs the greedy-rule
@@ -181,12 +184,16 @@ struct Model {
     ninfer::artifact::Reader reader;
     std::unique_ptr<Package::LoadedModel> loaded;
 
-    explicit Model(const std::filesystem::path& path) : reader(path) {
+    ninfer::VisionMode vision;
+
+    // Every Program of this model runs the Vision mode its weights were placed for.
+    Model(const std::filesystem::path& path, ninfer::VisionMode vision_mode)
+        : reader(path), vision(vision_mode) {
         ninfer::EngineOptions options;
         options.max_context                = 4096;
         options.max_concurrency            = 1;
         options.prefill_chunk              = 2048;
-        options.vision_mode                = ninfer::VisionMode::Off;
+        options.vision_mode                = vision;
         options.speculative.backend        = ninfer::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens   = 3;
         ninfer::artifact::Binder binder(reader);
@@ -205,7 +212,7 @@ struct Model {
         options.max_concurrency = lanes;
         options.prefill_chunk   = 2048;
         options.kv_cache        = kv;
-        options.vision_mode     = ninfer::VisionMode::Off;
+        options.vision_mode     = vision;
         options.use_cuda_graph  = graphs;
         if (drafts != 0) {
             options.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
@@ -276,14 +283,25 @@ public:
     ~Driver() { program_.observer = nullptr; }
 
     void admit(std::uint32_t lane, const std::vector<TokenId>& ids, std::uint32_t outputs) {
-        family::PreparedPrompt prepared = family::text_prompt(ids, false);
+        admit(lane, family::text_prompt(ids, false), outputs);
+    }
+
+    void admit(std::uint32_t lane, family::PreparedPrompt prepared, std::uint32_t outputs) {
         ninfer::runtime::ResolvedExecutionOptions execution;
         execution.requested_output_tokens = outputs;
         execution.allow_prefix_reuse      = false;
         execution.sampling.temperature    = 0.0F;
         auto base = program_.plan_request_base(prepared, execution);
         auto plan = program_.plan_request_for_lane(lane, prepared, base, {});
-        auto step = program_.start_prefill_lane(lane, std::move(prepared), std::move(plan));
+        // A resident tower writes an image's merged rows into the request's transient region,
+        // which the executor otherwise allocates per request.
+        ninfer::runtime::TransientRegion region;
+        if (const std::size_t bytes = plan.summary().transient_bytes; bytes != 0) {
+            transient_[lane] = std::make_unique<ninfer::DeviceBuffer>(bytes);
+            region = ninfer::runtime::TransientRegion{static_cast<std::byte*>(transient_[lane]->p),
+                                                      bytes, plan.summary().transient_alignment};
+        }
+        auto step = program_.start_prefill_lane(lane, std::move(prepared), std::move(plan), region);
         while (!step.complete) { step = program_.advance_prefill_lane(lane); }
         traces_[lane]        = Trace{};
         traces_[lane].tokens.push_back(step.round.tokens[0]);
@@ -392,6 +410,7 @@ private:
     std::vector<std::uint32_t> active_;
     Trace traces_[8];
     std::size_t outputs_[8] = {};
+    std::unique_ptr<ninfer::DeviceBuffer> transient_[8];
 };
 
 // First committed token at which two traces differ in tokens (or, with `bits`, in the logits
@@ -546,6 +565,69 @@ void greedy_rule(Model& model, const std::vector<TokenId>& ids, std::size_t toke
             expect(mtp_mean <= 2.0 * off_mean + 0.01,
                    std::string(name) + ": MTP verify is farther from prefill than decode");
         }
+    }
+}
+
+// A 640 x 480 PPM with a centred red square on white and a question about it.
+ninfer::PromptInput square_prompt() {
+    constexpr int w = 640, h = 480;
+    const std::string header = "P6\n640 480\n255\n";
+    ninfer::MessagePart image{.kind = ninfer::MessagePartKind::Media};
+    auto& bytes = image.media.bytes;
+    bytes.assign(header.begin(), header.end());
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const bool square = std::abs(x - w / 2) < 160 && std::abs(y - h / 2) < 160;
+            bytes.push_back(255);
+            bytes.push_back(square ? 0 : 255);
+            bytes.push_back(square ? 0 : 255);
+        }
+    }
+    ninfer::PromptInput input;
+    input.options.enable_thinking = false;
+    input.messages.push_back(
+        {.role  = "user",
+         .parts = {std::move(image), {.text = "Describe this image in two sentences."}}});
+    return input;
+}
+
+// The greedy rule on an image prompt: the MTP layer's prefill reads the visual embedding of the
+// pair's next position, and every committed token of K = 1..3 is its verify column's argmax.
+void image_greedy_rule(Model& model, std::size_t tokens) {
+    const auto frontend = Package::make_frontend(*model.loaded);
+    const auto prepared = [&] { return frontend.prepare(square_prompt()); };
+    const family::PreparedPrompt probe = prepared();
+    expect(probe.has_media(), "image prompt carries no Vision item");
+    const auto context = static_cast<std::uint32_t>(probe.token_ids.size() + tokens) + 64U;
+    const auto run     = [&](std::uint32_t k) {
+        auto program = model.program(k, 1, context, false);
+        RoundLogits logits;
+        Driver driver(*program, &logits);
+        driver.admit(0, prepared(), static_cast<std::uint32_t>(tokens) + 16U);
+        driver.until({0}, tokens);
+        Trace out = driver.trace(0);
+        driver.retire_all();
+        return out;
+    };
+    const Trace off = run(0);
+    std::cout << "image prompt: " << probe.token_ids.size() << " tokens, "
+              << probe.vision_items.size() << " image\n";
+    for (std::uint32_t k = 1; k <= 3; ++k) {
+        const Trace mtp = run(k);
+        std::size_t produced = 0;
+        for (const std::int32_t c : mtp.counts) { produced += static_cast<std::size_t>(c); }
+        const long diff = first_difference(off, mtp, false, tokens);
+        std::cout << "image K=" << k << ": " << produced << " tokens in " << mtp.counts.size()
+                  << " rounds (" << static_cast<double>(produced) / mtp.counts.size()
+                  << " tok/round, acceptance "
+                  << static_cast<double>(produced - mtp.counts.size()) /
+                         static_cast<double>(k * mtp.counts.size())
+                  << "), argmax violations " << mtp.argmax_violations
+                  << ", first difference vs K=0 at token "
+                  << (diff < 0 ? std::string("none") : std::to_string(diff)) << '\n';
+        expect(mtp.argmax_violations == 0,
+               "image: a committed MTP token is not its verify column's argmax");
+        expect(produced > mtp.counts.size(), "image: MTP accepted no draft on an image prompt");
     }
 }
 
@@ -854,8 +936,10 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        Model model{std::filesystem::path(weights)};
-        if (mode == "agree" && argc == 4) {
+        Model model{std::filesystem::path(weights), ninfer::VisionMode::On};
+        if (mode == "image" && argc == 3) {
+            image_greedy_rule(model, std::stoul(argv[2]));
+        } else if (mode == "agree" && argc == 4) {
             const auto prompts = read_prompts(argv[2]);
             for (std::size_t p = 0; p < prompts.size(); ++p) {
                 greedy_rule(model, prompts[p], std::stoul(argv[3]),
@@ -876,6 +960,7 @@ int main(int argc, char** argv) {
             }
         } else if (argc == 1) {
             greedy_rule(model, prompt(1, 900), 256, "synthetic");
+            image_greedy_rule(model, 128);
             rollback(model);
             lane_isolation(model);
             graph_equals_eager(model, 1);
@@ -883,7 +968,8 @@ int main(int argc, char** argv) {
             context_end(model);
         } else {
             std::cerr << "usage: " << argv[0]
-                      << " [agree IDS MAX_NEW | accept IDS MAX_NEW | drafts IDS OUT_DIR |"
+                      << " [image MAX_NEW | agree IDS MAX_NEW | accept IDS MAX_NEW |"
+                         " drafts IDS OUT_DIR |"
                          " bench IDS STEPS K LANES...]\n";
             return 2;
         }

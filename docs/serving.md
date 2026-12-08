@@ -42,8 +42,8 @@ DSpark (`--spec dspark --draft-tokens K`). With an adapter, the drafter proposes
 weights and the target verifies with the adapter.
 
 Without `--vision`, the server selects `off` with DFlash, on Qwen3.6-35B-A3B, and for an artifact
-without Vision weights. On Qwen3.8-27B and Inkling 2 Mini it selects `dynamic` when the lease and
-an image prompt fit the KV pool, and `on` when they do not. The startup log line
+without Vision weights. On Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini it selects `dynamic`
+when the lease and an image prompt fit the KV pool, and `on` when they do not. The startup log line
 `model loaded in ... s, vision MODE (REASON)`, the request log's `server_start` record (`vision`
 and `vision_reason`), and the image capability in `GET /v1/models` report the selected mode.
 `--vision dynamic` pins the encoder weights in host RAM (about 282 MiB on Qwen3.8-27B and 636 MB

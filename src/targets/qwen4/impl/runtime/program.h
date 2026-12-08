@@ -48,7 +48,12 @@
 #include "core/paged_kv_layers.h"
 #include "core/pinned_transfer.h"
 #include "core/state_pieces.h"
+#include "core/paged_kv_tail.h"
+#include "runtime/contract/transient_region.h"
+#include "runtime/contract/vision_lease.h"
 #include "targets/qwen4/impl/runtime/continuation_image.h"
+#include "targets/qwen_vl/vision_control.h"
+#include "targets/qwen_vl/vision_encoder.h"
 #include "targets/qwen_vl/prefix_identity.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/embedding.h"
@@ -685,8 +690,48 @@ template <class Variant>
     return builder.peak_bytes(256);
 }
 
+// Vision. Every item's merged tokens are bounded by vision_max_tokens and the context; the
+// frontend's video sampling bounds one item's attention segments at 384 frames' worth.
+inline constexpr std::uint32_t kVisionSegmentLimit = 768 / 2;
+// Prompt pages a dynamic lease leaves outside the KV pool's leased tail (kVisionLeasePromptPages
+// of Qwen3.8).
+inline constexpr std::uint32_t kVisionLeasePromptPages = 2;
+
+template <class Variant>
+using VisionEncoderOf = qwen_vl::VisionEncoder<Variant::TextConfig::hidden>;
+template <class Variant>
+using VisionSessionOf = qwen_vl::VisionPrefillSession<Variant::TextConfig::hidden>;
+
+[[nodiscard]] inline std::uint32_t vision_merged_limit(const PlanInputs& inputs) noexcept {
+    return std::min(inputs.capacity, inputs.features.vision_max_tokens);
+}
+
+// The encoder workspace of the largest item.
+template <class Variant>
+[[nodiscard]] std::size_t vision_encode_bytes(const PlanInputs& inputs) {
+    if (!inputs.features.vision) { return 0; }
+    const std::uint32_t merged = vision_merged_limit(inputs);
+    return VisionEncoderOf<Variant>::workspace_capacity_bytes(
+        merged, std::min(merged, kVisionSegmentLimit));
+}
+
+// The encoder output of the largest item: the request transient (`on`) or the lease's output.
+template <class Variant>
+[[nodiscard]] std::size_t vision_output_bytes(const PlanInputs& inputs) {
+    if (!inputs.features.vision) { return 0; }
+    return VisionEncoderOf<Variant>::output_transient_bytes(vision_merged_limit(inputs));
+}
+
+// A dynamic lease of `pinned_bytes` encoder weights; empty without one.
+template <class Variant>
+[[nodiscard]] runtime::VisionLeaseLayout vision_lease_layout(const PlanInputs& inputs,
+                                                             std::size_t pinned_bytes) {
+    return runtime::VisionLeaseLayout(pinned_bytes, vision_encode_bytes<Variant>(inputs),
+                                      vision_output_bytes<Variant>(inputs));
+}
+
 // The larger of a prefill span's peak and, with MTP, a verify round's peak below the round records
-// at the workspace tail (plan_round_records).
+// at the workspace tail (plan_round_records), and of a resident encoder's workspace.
 template <class Variant>
 [[nodiscard]] std::size_t workspace_bytes(const PlanInputs& inputs) {
     const StageWorkspace stages = stage_workspace<Variant>(inputs);
@@ -698,7 +743,17 @@ template <class Variant>
         bytes = std::max(bytes, span_workspace_peak<Variant>(inputs, stages, verify, true) +
                                     plan_round_records<Variant>(inputs).bytes);
     }
-    return bytes;
+    if (inputs.features.vision) {
+        // A Vision span stages its scatter columns ahead of the span buffers, and each draft-layer
+        // call of the span its own (visual_scatter).
+        bytes += 2U * (sizeof(std::int32_t) * inputs.prefill_chunk + 512U);
+    }
+    if (!inputs.features.dynamic_vision) {
+        bytes = std::max(bytes, vision_encode_bytes<Variant>(inputs));
+    }
+    // The round records sit at capacity - records.bytes, so the capacity keeps their alignment.
+    constexpr std::size_t kAlign = 256;
+    return (bytes + kAlign - 1U) / kAlign * kAlign;
 }
 
 template <class Variant>
@@ -709,6 +764,7 @@ struct SequencePlanImpl {
     std::size_t persistent_bytes         = 0;
     std::size_t workspace_bytes          = 0;
     std::size_t graph_allowance_bytes    = 0;
+    std::size_t request_transient_bytes  = 0; // the resident encoder's output (`on`)
     std::size_t device_reservation_bytes = 0;
 };
 
@@ -727,6 +783,9 @@ struct RequestBasePlanImpl {
     bool reusable                     = false;
     // The prompt's publish boundaries strictly inside it, ascending.
     std::vector<std::uint32_t> publish_depths;
+    // The prompt's Vision items and the encoder output of its largest one.
+    std::shared_ptr<const qwen_vl::VisionControl> vision_control;
+    std::size_t vision_output_bytes = 0;
 };
 
 template <class Variant>
@@ -740,6 +799,8 @@ struct RequestPlanImpl {
     std::uint32_t reuse_base          = 0;
     // Prompt depths past reuse_base whose state the prefill exports as stable-prefix images.
     std::vector<std::uint32_t> capture_frontiers;
+    // The items the prefill past reuse_base consumes; empty when every item is reused.
+    std::optional<qwen_vl::VisionPrefillPlan> vision;
 };
 
 template <class Variant>
@@ -755,8 +816,15 @@ build_sequence_plan(const PlanInputs& inputs, std::uint32_t page_groups) {
         inputs.use_cuda_graph ? graph_allowance_per_batch(inputs.features.mtp_drafts) *
                                     inputs.max_concurrency
                               : 0;
-    plan->device_reservation_bytes =
-        plan->persistent_bytes + plan->workspace_bytes + plan->graph_allowance_bytes;
+    if (inputs.features.vision && !inputs.features.dynamic_vision) {
+        plan->request_transient_bytes = vision_output_bytes<Variant>(inputs);
+    }
+    plan->device_reservation_bytes = plan->persistent_bytes + plan->workspace_bytes +
+                                     plan->graph_allowance_bytes + plan->request_transient_bytes;
+    if (inputs.features.dynamic_vision) {
+        plan->device_reservation_bytes += PagedKVTailBacking::padding(
+            plan->persistent_bytes, PagedKVTailBacking::allocation_granularity());
+    }
     return plan;
 }
 
@@ -870,8 +938,11 @@ public:
           max_concurrency(plan.inputs.max_concurrency), prefill_chunk(plan.inputs.prefill_chunk),
           io_layout{.chunk = static_cast<std::int32_t>(plan.inputs.prefill_chunk)},
           layout(plan_persistent<Variant>(plan.inputs, plan.page_groups)),
-          stages(stage_workspace<Variant>(plan.inputs)), persistent(layout.bytes),
-          workspace(plan.workspace_bytes),
+          stages(stage_workspace<Variant>(plan.inputs)),
+          lease_layout(vision_lease_layout<Variant>(
+              plan.inputs, model_in.pinned_vision ? model_in.pinned_vision->size() : 0U)),
+          tail(layout.bytes, layout.kv.pool, lease_layout.bytes, kVisionLeasePromptPages),
+          persistent(tail.persistent_arena(layout.bytes)), workspace(plan.workspace_bytes),
           io_host(sizeof(std::int32_t) * static_cast<std::size_t>(io_layout.ints())),
           egress_host(sizeof(std::int32_t) * kMaximumConcurrency),
           ingress_host(sizeof(DecodeIngress)),
@@ -894,8 +965,18 @@ public:
           mtp_io_host(drafts_enabled(plan) ? sizeof(MtpCallIo) * static_cast<std::size_t>(
                                                                     mtp_io_calls(plan.inputs))
                                            : 1) {
+        if ((model.vision.has_value() || model.pinned_vision != nullptr) !=
+                plan.inputs.features.vision ||
+            (model.pinned_vision != nullptr) != plan.inputs.features.dynamic_vision) {
+            throw std::invalid_argument("Qwen4 loaded Vision weights do not match the startup features");
+        }
         const DeviceSpan backing = persistent.alloc_bytes(layout.bytes, 256);
         kv.emplace(backing, layout.kv);
+        if (model.pinned_vision != nullptr) {
+            kv->pool().configure_tail(tail.tail_pages());
+            leased_weights = model.bind_vision(lease_layout.weights.bind(tail.alias()));
+            encoder_work.emplace(lease_layout.scratch.bind(tail.alias()));
+        }
         conv         = layout.conv.bind(backing);
         recurrent    = layout.recurrent.bind(backing);
         tails        = layout.tails.bind(backing);
@@ -1010,6 +1091,7 @@ public:
                 base->publish_depths.push_back(boundary.depth);
             }
         }
+        if (prompt.has_media()) { plan_vision(*base, prompt); }
         const std::uint32_t full_output      = base->summary.effective_output_tokens == 0
                                                    ? 0U
                                                    : base->summary.effective_output_tokens - 1U;
@@ -1073,25 +1155,106 @@ public:
             if (depth > plan->reuse_base) { plan->capture_frontiers.push_back(depth); }
         }
         plan->summary.reusable_prompt_tokens = plan->reuse_base;
+        if (base.vision_control != nullptr) {
+            // Only the items the prefill past reuse_base reaches are encoded.
+            qwen_vl::VisionPrefillPlan vision;
+            vision.control = base.vision_control;
+            for (std::size_t index = 0; index < base.vision_control->items.size(); ++index) {
+                const qwen_vl::VisionItemControl& item = base.vision_control->items[index];
+                const auto first = static_cast<std::uint32_t>(item.scatter_indices.front());
+                const auto end   = static_cast<std::uint32_t>(item.scatter_indices.back()) + 1U;
+                if (end <= plan->reuse_base) { continue; }
+                vision.uses.push_back(
+                    qwen_vl::VisionUseSpan{first, end, static_cast<std::uint32_t>(index)});
+            }
+            if (!vision.uses.empty()) {
+                plan->summary.transient_alignment = 256;
+                plan->summary.transient_bytes     = encoder_work ? 0U : base.vision_output_bytes;
+                plan->summary.kv_tail_pages       = encoder_work ? tail.tail_pages() : 0U;
+                plan->summary.admission.main_kv_pages =
+                    plan->kv_page_entitlement + plan->summary.kv_tail_pages;
+                plan->vision = std::move(vision);
+            }
+        }
         plan->summary.service_work_quanta =
-            service_work(plan->summary, plan->reuse_base) + plan->capture_frontiers.size();
+            service_work(plan->summary, plan->reuse_base) + plan->capture_frontiers.size() +
+            (plan->vision ? plan->vision->uses.size() : 0U);
         return Plan(std::move(plan));
     }
 
-    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const Plan& plan) const noexcept {
+    // The Vision items of a media prompt: their Text consumer spans, ascending and disjoint, and
+    // the encoder workspace and output of the largest.
+    void plan_vision(RequestBasePlanImpl<Variant>& base, const PreparedPrompt& prompt) const {
+        if (!inputs.features.vision) {
+            throw std::invalid_argument("Vision is disabled for this Engine");
+        }
+        auto control =
+            std::make_shared<qwen_vl::VisionControl>(qwen_vl::build_vision_control(prompt));
+        std::size_t max_merged     = 0;
+        std::uint32_t previous_end = 0;
+        const std::size_t scratch  = encoder_work ? encoder_work->capacity() : workspace.capacity();
+        for (const qwen_vl::VisionItemControl& item : control->items) {
+            if (item.scatter_indices.empty()) {
+                throw std::invalid_argument("vision item has no Text consumer columns");
+            }
+            const auto first = static_cast<std::uint32_t>(item.scatter_indices.front());
+            const auto end   = static_cast<std::uint32_t>(item.scatter_indices.back()) + 1U;
+            if (first < previous_end) {
+                throw std::invalid_argument("vision item consumer spans overlap");
+            }
+            if (end > base.summary.prompt_tokens) {
+                throw std::invalid_argument("vision item consumer span exceeds prompt");
+            }
+            if (VisionEncoderOf<Variant>::workspace_bytes(item) > scratch) {
+                throw std::invalid_argument("vision item exceeds the Program workspace envelope");
+            }
+            previous_end = end;
+            max_merged   = std::max(max_merged, item.merged_count);
+        }
+        base.vision_output_bytes = VisionEncoderOf<Variant>::output_transient_bytes(max_merged);
+        if (encoder_work && base.vision_output_bytes > lease_layout.output.bytes) {
+            throw std::invalid_argument("vision item exceeds the lease's output envelope");
+        }
+        base.vision_control = std::move(control);
+    }
+
+    // Whether the plan's Vision lease can take the KV pool's tail now (`evict`: once every other
+    // retained lane has released its pages). A lane holding tail pages blocks it unless it is the
+    // admitted lane itself starting over or, with `evict`, a retained lane.
+    [[nodiscard]] bool lease_fits(std::uint32_t lane, const Plan& plan, bool evict) const noexcept {
+        if (plan.impl_->summary.kv_tail_pages == 0) { return true; }
+        const PagedKVPool& pool = kv->pool();
+        if (pool.tail_busy()) { return false; }
+        std::uint32_t credit = 0, tail_credit = 0;
+        for (std::uint32_t n = 0; n < max_concurrency; ++n) {
+            if (!lanes[n].kv || (n != lane && !(evict && lanes[n].retained))) { continue; }
+            credit += lanes[n].kv->page_entitlement();
+            if (n != lane || plan.impl_->reuse == PrefixReusePath::FullReset) {
+                tail_credit += lanes[n].kv->tail_page_count();
+            }
+        }
+        return pool.mapped_tail_pages() == tail_credit &&
+               plan.impl_->summary.admission.main_kv_pages <=
+                   pool.page_group_count() - (pool.entitled_pages() - credit);
+    }
+
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const Plan& plan,
+                                      bool include_encoder = true) const noexcept {
         if (lane >= max_concurrency || plan.impl_ == nullptr || running(lanes[lane])) {
             return false;
         }
+        if (include_encoder && !lease_fits(lane, plan, false)) { return false; }
         const std::uint32_t old = lanes[lane].kv ? lanes[lane].kv->page_entitlement() : 0U;
         return kv->pool().can_replace_entitlement(old, plan.impl_->kv_page_entitlement);
     }
 
     // Whether the plan fits once every other retained lane has released its pages.
-    [[nodiscard]] bool can_admit_lane_after_retained_eviction(std::uint32_t lane,
-                                                              const Plan& plan) const noexcept {
+    [[nodiscard]] bool can_admit_lane_after_retained_eviction(std::uint32_t lane, const Plan& plan,
+                                                              bool include_encoder = true) const noexcept {
         if (lane >= max_concurrency || plan.impl_ == nullptr || running(lanes[lane])) {
             return false;
         }
+        if (include_encoder && !lease_fits(lane, plan, true)) { return false; }
         const PagedKVPool& pool   = kv->pool();
         std::uint32_t reclaimable = 0;
         for (std::uint32_t other = 0; other < max_concurrency; ++other) {
@@ -1129,7 +1292,8 @@ public:
 
     [[nodiscard]] runtime::PrefillStepResult start_prefill_lane(std::uint32_t lane,
                                                                 PreparedPrompt&& prompt,
-                                                                Plan&& plan_in) {
+                                                                Plan&& plan_in,
+                                                                runtime::TransientRegion transient = {}) {
         require_lane(lane);
         if (plan_in.impl_ == nullptr) { throw std::invalid_argument("request plan is empty"); }
         const RequestPlanImpl<Variant>& plan = *plan_in.impl_;
@@ -1171,6 +1335,19 @@ public:
                 state.checkpoint = {};
             }
             state.retained = false;
+            LaneVision& vision = lane_vision[lane];
+            vision.reset();
+            if (plan_in.impl_->vision) {
+                vision.transient = transient;
+                if (encoder_work) {
+                    // The lease takes the KV pool's tail before the lane maps its prompt pages.
+                    vision.lease = std::make_unique<runtime::VisionLease>(
+                        kv->pool(), *model.pinned_vision,
+                        lease_layout.weights.bind(tail.alias()), device.stream);
+                    const DeviceSpan out = lease_layout.output.bind(tail.alias());
+                    vision.transient     = {static_cast<std::byte*>(out.data), out.bytes, 256};
+                }
+            }
             state.kv->materialize_tokens(std::min(capacity, prompt_tokens + headroom),
                                          device.stream);
             install_sampling(lane, plan.sampling);
@@ -1192,6 +1369,16 @@ public:
             state.captured.clear();
             state.cursor = plan.reuse_base;
             state.prompt.emplace(std::move(prompt));
+            if (plan_in.impl_->vision) {
+                vision.plan = std::move(plan_in.impl_->vision);
+                vision.session = std::make_unique<VisionSessionOf<Variant>>(
+                    device, leased_weights ? *leased_weights : *model.vision,
+                    encoder_work ? *encoder_work : workspace, *state.prompt, *vision.plan,
+                    vision.transient);
+            } else if (state.prompt->has_media()) {
+                // Every item lies in the reused prefix; its patches are not needed.
+                state.prompt->release_media_payload();
+            }
             state.lifecycle = Lifecycle::Prefilling;
             state.timings.prefill_seconds +=
                 std::chrono::duration<double>(Clock::now() - started).count();
@@ -1278,7 +1465,7 @@ public:
                 max_frontier             = std::max(max_frontier, state.execution_frontier);
                 order_after_checkpoint(lane);
                 stage_decode_row(column, rows, lane, state.ledger.back(),
-                                 state.execution_frontier, state.sampling);
+                                 state.execution_frontier, state.rope_delta, state.sampling);
                 state.kv->materialize_tokens(state.execution_frontier + 1U, device.stream);
             }
             stage_decode_segments(rows);
@@ -1722,8 +1909,14 @@ public:
     const PersistentLayout<Variant> layout;
     const StageWorkspace stages;
 
+    // Vision `dynamic`: the lease's layout over the KV pool's tail pages, which the persistent
+    // arena's backing maps a second time (empty layout and tail without a lease).
+    const runtime::VisionLeaseLayout lease_layout;
+    PagedKVTailBacking tail;
     DeviceArena persistent;
     WorkspaceArena workspace;
+    std::optional<qwen_vl::VisionWeights> leased_weights; // the encoder bound over the lease
+    std::optional<WorkspaceArena> encoder_work;            // the lease's encoder scratch
     std::optional<LayeredPagedKVCache> kv;
     std::vector<Tensor> index_keys; // per QSA layer, the index plane as [128, 16, pages]
     Tensor conv, recurrent, tails, ngram, ple_history, token_counts, route_counts, hc_sync, io,
@@ -1786,6 +1979,24 @@ public:
     cudaEvent_t route_read = make_event();
 
     std::array<LaneState, kMaximumConcurrency> lanes{};
+
+    // One lane's Vision prefill: the items it encodes, the session encoding them into the
+    // transient (or the lease's output) as chunks reach them, and the lease while it holds the
+    // KV pool's tail. The session refers to the plan and to the lane's prompt.
+    struct LaneVision {
+        std::optional<qwen_vl::VisionPrefillPlan> plan;
+        runtime::TransientRegion transient;
+        std::unique_ptr<runtime::VisionLease> lease;
+        std::unique_ptr<VisionSessionOf<Variant>> session;
+
+        void reset() noexcept {
+            session.reset();
+            lease.reset();
+            plan.reset();
+            transient = {};
+        }
+    };
+    std::array<LaneVision, kMaximumConcurrency> lane_vision{};
 
     SpanObserver* observer = nullptr;
 
@@ -1939,6 +2150,7 @@ private:
     // and every later access to the lane or its buffer first orders after that capture.
     void clear_lane(std::uint32_t lane) noexcept {
         LaneState& state = lanes[lane];
+        lane_vision[lane].reset();
         state.kv.reset();
         state.prompt.reset();
         state.ledger.clear();
@@ -1967,6 +2179,7 @@ private:
             try {
                 state.kv->trim_tokens(state.execution_frontier);
                 state.kv->cancel_unmapped_entitlement();
+                lane_vision[lane].reset();
                 state.prompt.reset();
                 state.capture_frontiers.clear();
                 state.pending   = PendingKind::None;
@@ -2119,7 +2332,6 @@ private:
         qwen_vl::PrefixData prefix = qwen_vl::decode_prefix(
             image::kCodec, candidate.prefix_identity, static_cast<std::size_t>(capacity) + 1U);
         if (prefix.ledger.size() != metadata.ledger_frontier ||
-            !prefix.identity.vision_items.empty() ||
             std::any_of(prefix.ledger.begin(), prefix.ledger.end(),
                         [](TokenId token) { return token < 0 || token >= Text::token_domain; })) {
             throw std::invalid_argument("continuation image ledger is invalid");
@@ -2216,9 +2428,16 @@ private:
             std::find_if(state.capture_frontiers.begin(), state.capture_frontiers.end(),
                          [&](std::uint32_t depth) { return depth > begin; });
         if (capture != state.capture_frontiers.end()) { end = std::min(end, *capture); }
+        // A Vision chunk overlaps one item's run at most; it encodes the item on first use.
+        LaneVision& vision = lane_vision[lane];
+        qwen_vl::VisionChunk chunk;
+        if (vision.session) {
+            chunk = vision.session->prepare_chunk(begin, end - begin);
+            end   = begin + static_cast<std::uint32_t>(chunk.length);
+        }
         const bool last = end == state.prompt_tokens;
         const std::span<const TokenId> ids(state.prompt->token_ids);
-        run_span(lane, ids.subspan(begin, end - begin), begin, last);
+        run_span(lane, ids.subspan(begin, end - begin), begin, last, chunk);
         if (last && drafts != 0) {
             // The turn checkpoint is the state at the prompt end, before the bridge pairs the
             // last prompt position with the sampled token in the draft layer.
@@ -2235,6 +2454,13 @@ private:
             std::copy_n(spec_out()->drafts, drafts, state.drafts.begin());
         }
         state.cursor = end;
+        if (vision.session) {
+            (void)vision.session->release_consumed_media_payload();
+            if (vision.lease && end >= vision.plan->uses.back().end) {
+                state.timings.vision_seconds += vision.session->elapsed_seconds();
+                vision.lease.reset(); // the tail returns to the KV pool
+            }
+        }
         if (capture != state.capture_frontiers.end() && *capture == end) {
             const std::vector<TokenId> prefix(ids.begin(), ids.begin() + end);
             state.captured.push_back(CapturedContinuation{
@@ -2253,12 +2479,17 @@ private:
                                                .prefix_reuse_path    = state.reuse};
         result.processed_prompt_tokens = end - begin;
         result.host_input_consumed     = true;
+        result.holding_kv_tail         = vision.lease != nullptr;
         if (!last) { return result; }
 
         validate_token(token);
         state.ledger.push_back(token);
         state.identity.append_generated(1, state.rope_delta);
         egress_rows[0] = token;
+        if (vision.session && !encoder_work) {
+            state.timings.vision_seconds += vision.session->elapsed_seconds();
+        }
+        vision.reset();
         state.prompt.reset();
         state.pending   = PendingKind::Begin;
         state.lifecycle = Lifecycle::Pending;
@@ -2301,7 +2532,35 @@ private:
         Tensor valid;       // I32 [B] valid columns of each row; empty: every column
         Tensor conv_gather; // I32 [T*B] lane of each column (speculative)
         Tensor conv_slots;  // I32 [B] first window slot of each row, b * T (speculative)
+        // A Vision prefill span: the merged embeddings BF16 [hidden, V] that replace the token
+        // embeddings of columns `visual_columns` I32 [V]. Empty: every column embeds its token.
+        Tensor visual;
+        Tensor visual_columns;
     };
+
+    // The Vision columns of positions [first, first + count) in a chunk's item: the item's
+    // embedding columns and their span-local destinations, staged into the workspace.
+    [[nodiscard]] std::pair<Tensor, Tensor> visual_scatter(const qwen_vl::VisionChunk& chunk,
+                                                           std::uint32_t first,
+                                                           std::int32_t count) {
+        if (chunk.control == nullptr) { return {}; }
+        const std::span<const std::int32_t> indices(chunk.control->scatter_indices);
+        const auto lo = std::lower_bound(indices.begin(), indices.end(),
+                                         static_cast<std::int32_t>(first));
+        const auto hi = std::lower_bound(lo, indices.end(),
+                                         static_cast<std::int32_t>(first) + count);
+        if (lo == hi) { return {}; }
+        const auto visual = static_cast<std::int32_t>(hi - lo);
+        std::vector<std::int32_t> columns(static_cast<std::size_t>(visual));
+        for (std::int32_t i = 0; i < visual; ++i) {
+            columns[static_cast<std::size_t>(i)] = lo[i] - static_cast<std::int32_t>(first);
+        }
+        Tensor destination = workspace.alloc(DType::I32, {visual});
+        CUDA_CHECK(cudaMemcpyAsync(destination.data, columns.data(), destination.bytes(),
+                                   cudaMemcpyHostToDevice, device.stream));
+        return {chunk.embeddings.slice(1, static_cast<std::int32_t>(lo - indices.begin()), visual),
+                destination};
+    }
 
     [[nodiscard]] Tensor io_i32(std::int32_t offset, std::initializer_list<std::int32_t> shape) {
         return Tensor(static_cast<std::int32_t*>(io.data) + offset, DType::I32, shape);
@@ -2342,7 +2601,7 @@ private:
     // One lane's `tokens` at positions [begin, begin + W): every layer, then (with `sample`) the
     // last column's readout and one sampled token in egress[0].
     void run_span(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t begin,
-                  bool sample) {
+                  bool sample, const qwen_vl::VisionChunk& chunk = {}) {
         const auto width = static_cast<std::int32_t>(tokens.size());
         if (width <= 0 || width > static_cast<std::int32_t>(prefill_chunk)) {
             throw std::logic_error("Qwen4 span width is outside the planned chunk");
@@ -2371,11 +2630,12 @@ private:
         const Tensor logical = io_i32(control + 6, {1});
 
         workspace.reset();
+        std::tie(c.visual, c.visual_columns) = visual_scatter(chunk, begin, width);
         SpanBuffers<Text> span = SpanBuffers<Text>::alloc(workspace, width);
         WorkspaceArena hc_work(workspace.alloc_bytes(std::max<std::size_t>(stages.hc, 1)));
         run_layers(c, span, hc_work);
         mtp_calls = 0;
-        if (drafts != 0) { mtp_prefill(lane, begin, width, span, hc_work); }
+        if (drafts != 0) { mtp_prefill(lane, begin, width, span, hc_work, chunk); }
 
         const bool every = observer != nullptr && observer->every_position();
         if (every) {
@@ -2884,8 +3144,10 @@ private:
 
     // Stages draft-layer call `call`: `n` columns of `lane` at positions [first, first + n)
     // (rotary coordinates offset by `delta`), QSA tail slots (in, out), uploaded at once.
+    // Rotary coordinates are position + delta, or a media prompt's MRoPE positions (`mrope`).
     void stage_mtp_call(std::int32_t call, std::int32_t n, std::uint32_t lane, std::uint32_t first,
-                        std::int32_t delta, std::int32_t slot_in, std::int32_t slot_out) {
+                        std::int32_t delta, std::int32_t slot_in, std::int32_t slot_out,
+                        const qwen_vl::PromptData* mrope = nullptr) {
         if (call >= mtp_io_calls(inputs) || n > kMtpBlock) {
             throw std::logic_error("Qwen4 draft-layer call exceeds its planned controls");
         }
@@ -2894,7 +3156,10 @@ private:
             const auto position = static_cast<std::int32_t>(first) + t;
             host->positions[t]  = position;
             for (std::int32_t axis = 0; axis < 3; ++axis) {
-                host->rope[axis * n + t] = position + delta;
+                host->rope[axis * n + t] =
+                    mrope != nullptr
+                        ? mrope->position_axis(axis)[static_cast<std::size_t>(position)]
+                        : position + delta;
             }
         }
         host->start    = static_cast<std::int32_t>(first);
@@ -2929,8 +3194,13 @@ private:
     // The draft layer over a prefill span's positions: every pair (r_p, x[p+1]) with p from the
     // lane's draft frontier (one before the span, or its first position) to the span's second to
     // last position, in blocks of kMtpBlock. The span's last residual becomes the tail hidden.
+    //
+    // D5: a pair's next-token embedding is the Text input embedding of position p + 1, so a
+    // Vision position contributes its merged embedding there, as the reference draft model reads
+    // the target's multimodal input embeddings shifted by one. Every p + 1 lies in this span.
     void mtp_prefill(std::uint32_t lane, std::uint32_t begin, std::int32_t width,
-                     const SpanBuffers<Text>& span, WorkspaceArena& hc_work) {
+                     const SpanBuffers<Text>& span, WorkspaceArena& hc_work,
+                     const qwen_vl::VisionChunk& chunk) {
         cudaStream_t s          = device.stream;
         LaneState& state        = lanes[lane];
         const std::uint32_t end = begin + static_cast<std::uint32_t>(width);
@@ -2944,7 +3214,8 @@ private:
             const auto n    = static_cast<std::int32_t>(std::min<std::uint32_t>(
                 static_cast<std::uint32_t>(kMtpBlock), end - 1U - first));
             const auto call = mtp_calls++;
-            stage_mtp_call(call, n, lane, first, 0, l, l);
+            stage_mtp_call(call, n, lane, first, 0, l, l,
+                           state.prompt->has_media() ? &*state.prompt : nullptr);
             auto scope = workspace.scope();
             Tensor hidden;
             if (first + 1U == begin) {
@@ -2964,9 +3235,10 @@ private:
             }
             const Tensor ids = io_i32(io_layout.tokens() + static_cast<std::int32_t>(first + 1U - begin),
                                       {n});
-            const SpanControl c = mtp_call_control(call, n, ids, lane,
-                                                   static_cast<std::int32_t>(first) + n,
-                                                   TextPhase::Prefill);
+            SpanControl c = mtp_call_control(call, n, ids, lane,
+                                             static_cast<std::int32_t>(first) + n,
+                                             TextPhase::Prefill);
+            std::tie(c.visual, c.visual_columns) = visual_scatter(chunk, first + 1U, n);
             Tensor out = workspace.alloc(DType::BF16, {Text::residual, n});
             mtp_layer(c, hidden, out, hc_work, nullptr);
             if (observer != nullptr && observer->every_position()) {
@@ -3050,6 +3322,9 @@ private:
             WorkspaceArena work(workspace.alloc_bytes(std::max<std::size_t>(stages.mtp, 1)));
             // e = W_e N(embed(x)); u = N_8192(r); r'_s = W_h u_s + e for each stream s.
             ops::embedding(c.ids, model.token_embedding, embedded, s);
+            if (c.visual_columns.data != nullptr) {
+                ops::scatter(c.visual, c.visual_columns, embedded, s);
+            }
             ops::rmsnorm(embedded, m.embedding_norm, kEps, true, normed, s);
             ops::linear(normed, m.embedding_projection, embedded, policy, work, s);
             ops::rmsnorm(hidden, m.hidden_norm, kEps, true, projected, s);
@@ -3116,6 +3391,7 @@ private:
         Tensor* w_now  = &span.w0;
         Tensor* w_next = &span.w1;
         ops::embedding(c.ids, model.token_embedding, span.y, s);
+        if (c.visual_columns.data != nullptr) { ops::scatter(c.visual, c.visual_columns, span.y, s); }
         ops::gated_residual_expand_read(span.y, attention_hc(0), kEps, span.residual, span.x,
                                         *w_now, hc_work, hc_sync, s);
         for (int layer = 0; layer < Text::layers; ++layer) {
@@ -3173,13 +3449,20 @@ private:
     void stage_io(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t begin) {
         const auto width = static_cast<std::int32_t>(tokens.size());
         auto* host       = static_cast<std::int32_t*>(io_host.data());
+        // A media prompt's MRoPE coordinates come from its prepared positions; Text has T = H = W
+        // equal to the position.
+        const PreparedPrompt* prompt =
+            lanes[lane].prompt && lanes[lane].prompt->has_media() ? &*lanes[lane].prompt : nullptr;
         // The previous span's copy has completed: every span ends on a host synchronization.
         for (std::int32_t t = 0; t < width; ++t) {
             const auto position = static_cast<std::int32_t>(begin) + t;
             host[io_layout.tokens() + t]    = tokens[static_cast<std::size_t>(t)];
             host[io_layout.positions() + t] = position;
             for (int axis = 0; axis < 3; ++axis) {
-                host[io_layout.rope() + axis * width + t] = position; // Text: T = H = W
+                host[io_layout.rope() + axis * width + t] =
+                    prompt != nullptr
+                        ? prompt->position_axis(axis)[static_cast<std::size_t>(position)]
+                        : position;
             }
         }
         std::int32_t* controls = host + io_layout.controls();
@@ -3200,9 +3483,10 @@ private:
 
     // ------------------------------------------------------------------------ decode frame
 
-    // Column `column` of a round of `rows` rows: lane `lane` decodes `token` at `frontier`.
+    // Column `column` of a round of `rows` rows: lane `lane` decodes `token` at `frontier`, at
+    // rotary coordinate frontier + `rope_delta` on every axis (a media prompt's MRoPE offset).
     void stage_decode_row(std::int32_t column, std::int32_t rows, std::uint32_t lane,
-                          TokenId token, std::uint32_t frontier,
+                          TokenId token, std::uint32_t frontier, std::int32_t rope_delta,
                           const ops::SamplingConfig& sampling_config) {
         const auto c        = static_cast<std::size_t>(column);
         const auto position = static_cast<std::int32_t>(frontier);
@@ -3210,7 +3494,7 @@ private:
         ingress->tokens[c]    = token;
         ingress->positions[c] = position;
         for (std::size_t axis = 0; axis < 3; ++axis) {
-            ingress->rope[axis * static_cast<std::size_t>(rows) + c] = position; // T = H = W
+            ingress->rope[axis * static_cast<std::size_t>(rows) + c] = position + rope_delta;
         }
         ingress->lanes[c]              = l;
         ingress->tail_slots[2 * c]     = l;
@@ -3289,7 +3573,7 @@ private:
             *ingress = DecodeIngress{};
             for (std::uint32_t row = 0; row < batch; ++row) {
                 stage_decode_row(static_cast<std::int32_t>(row), static_cast<std::int32_t>(batch),
-                                 row, 0, frontier, ops::SamplingConfig{});
+                                 row, 0, frontier, 0, ops::SamplingConfig{});
             }
             stage_decode_segments(static_cast<std::int32_t>(batch));
         };

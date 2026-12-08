@@ -9,6 +9,7 @@
 #include "core/tensor.h"
 #include "ninfer/ops/sparse_moe.h"
 #include "targets/qwen4_35b_a3b/impl/config.h"
+#include "targets/qwen_vl/vision_weights.h"
 
 #include <array>
 #include <cstddef>
@@ -86,8 +87,18 @@ struct MtpPlan {
     GatedResidualPlan final_mixer;
 };
 
-// The complete Text binding. MTP objects are materialized only with MTP enabled; Vision objects
-// are validated in place and not materialized (startup_features refuses Vision).
+// The Vision encoder: placed on the device (`on`), pinned in host RAM (`dynamic`), or validated
+// in place (`off`).
+struct VisionBindingPlan {
+    qwen_vl::VisionBackbonePlan backbone;
+    qwen_vl::VisionMergerInputPlan merger_input;
+    artifact::ObjectHandle merger_fc2;
+    artifact::ObjectHandle merger_fc2_bias;
+    qwen_vl::VisionMergerNormPlan merger_norm;
+};
+
+// The complete binding. MTP objects are materialized only with MTP enabled, Vision objects only
+// with Vision.
 struct BindingPlan {
     qwen4::FrontendResourcePlan frontend;
     qwen4::StartupFeatures features;
@@ -97,6 +108,7 @@ struct BindingPlan {
     GatedResidualPlan final_mixer;
     artifact::ObjectHandle output_head;
     MtpPlan mtp;
+    VisionBindingPlan vision;
 };
 
 struct ArtifactLoadPlan {
@@ -127,8 +139,13 @@ struct SparseMoePayload {
     ops::SparseMoeWeights op;
 };
 
-using RuntimeModelView = qwen4::ModelView<AttentionProjectionPayload, GdnProjectionPayload,
-                                          SparseMoePayload, kQsaLayers, kGdnLayers>;
+struct RuntimeModelView : qwen4::ModelView<AttentionProjectionPayload, GdnProjectionPayload,
+                                           SparseMoePayload, kQsaLayers, kGdnLayers> {
+    // `dynamic`: the pinned encoder objects and their binding, rebound over each lease.
+    const artifact::MaterializedArtifact* vision_source = nullptr;
+    VisionBindingPlan vision_binding;
+    [[nodiscard]] qwen_vl::VisionWeights bind_vision(DeviceSpan dst) const;
+};
 
 class LoadedModelData {
 public:

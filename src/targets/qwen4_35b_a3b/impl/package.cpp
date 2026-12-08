@@ -73,7 +73,9 @@ Package::construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&
 
 Package::Frontend Package::make_frontend(const LoadedModel& model, PrefixCheckpointPolicy) {
     if (model.impl_ == nullptr) { throw std::invalid_argument("loaded model is empty"); }
-    return qwen4::make_frontend(model.impl_->data.frontend);
+    const qwen4::StartupFeatures& features = model.impl_->data.runtime.features;
+    return qwen4::make_frontend(model.impl_->data.frontend, features.vision,
+                                features.vision_max_tokens);
 }
 
 Package::SequencePlanner Package::make_sequence_planner(DeviceContext& device,

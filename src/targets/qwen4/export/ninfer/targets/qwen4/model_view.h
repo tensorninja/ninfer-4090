@@ -5,10 +5,12 @@
 #include "ninfer/ops/gated_residual.h"
 #include "ninfer/ops/ple.h"
 #include "ninfer/types.h"
+#include "targets/qwen_vl/vision_weights.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 
 namespace ninfer::targets::qwen4 {
@@ -16,17 +18,26 @@ namespace ninfer::targets::qwen4 {
 // The deepest MTP draft chain a Qwen4 Program runs per round.
 inline constexpr std::uint32_t kMaximumMtpDrafts = 3;
 
-// Startup features of the Qwen4 family. Speculative decoding is MTP with a fixed draft depth;
-// Vision arrives with its own unit and is refused here until then.
+// Startup features of the Qwen4 family. Speculative decoding is MTP with a fixed draft depth.
+// Vision is resident (`on`) or leased into the KV pool's tail while an image encodes (`dynamic`).
 struct StartupFeatures {
-    bool vision                = false;
-    std::uint32_t mtp_drafts   = 0; // K drafts per round, 0 without MTP
+    bool vision                     = false;
+    bool dynamic_vision             = false;
+    std::uint32_t vision_max_tokens = 8192; // merged tokens of the largest encodable item
+    std::uint32_t mtp_drafts        = 0;    // K drafts per round, 0 without MTP
 
     bool operator==(const StartupFeatures&) const = default;
 };
 
+// Reads options whose Vision mode the Engine has already resolved.
 [[nodiscard]] inline StartupFeatures startup_features(const EngineOptions& options) {
+    if (options.vision_mode == VisionMode::Auto) {
+        throw std::logic_error("Qwen4 startup features need a resolved Vision mode");
+    }
     StartupFeatures out;
+    out.vision            = options.vision_mode != VisionMode::Off;
+    out.dynamic_vision    = options.vision_mode == VisionMode::Dynamic;
+    out.vision_max_tokens = options.vision_max_tokens > 0 ? options.vision_max_tokens : 8192;
     const SpeculativeOptions& speculative = options.speculative;
     switch (speculative.backend) {
     case SpeculativeBackend::None:
@@ -47,9 +58,6 @@ struct StartupFeatures {
     case SpeculativeBackend::DFlash:
     case SpeculativeBackend::DSpark:
         throw std::invalid_argument("Qwen4 speculative decoding supports MTP only");
-    }
-    if (options.vision_mode == VisionMode::On || options.vision_mode == VisionMode::Dynamic) {
-        throw std::invalid_argument("Qwen4 Vision is not available yet");
     }
     return out;
 }
@@ -103,6 +111,8 @@ struct ModelView {
     };
 
     DeviceArena* weights_arena = nullptr;
+    // `dynamic`: the encoder weights pinned in host RAM, copied into each lease.
+    const PinnedHostBuffer* pinned_vision = nullptr;
     StartupFeatures features;
     Weight token_embedding;
     std::array<QsaLayer, kQsaLayers> qsa_layers;
@@ -111,6 +121,7 @@ struct ModelView {
     ops::GatedResidualWeights final_mixer;
     Weight output_head;
     Mtp mtp; // populated when features.mtp_drafts != 0
+    std::optional<qwen_vl::VisionWeights> vision; // resident encoder (`on`)
 };
 
 } // namespace ninfer::targets::qwen4

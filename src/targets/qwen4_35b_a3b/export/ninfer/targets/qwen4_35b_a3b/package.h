@@ -84,8 +84,8 @@ struct Package {
     static constexpr bool supports_embeddings    = false;
     // Counts the experts each Text layer routes to (Program expert_routing_*).
     static constexpr bool supports_expert_routing = true;
-    // Vision is not executable yet; startup_features refuses on/dynamic and Auto resolves off.
-    static constexpr bool supports_dynamic_vision  = false;
+    // Auto resolves Vision to `dynamic` when the lease and an image prompt fit the planned KV pool.
+    static constexpr bool supports_dynamic_vision  = true;
     // Device memory automatic KV sizing leaves unplanned when the caller names none. Lower than
     // the other targets' 1 GiB so eight lanes with MTP and a 262,144-position rk4v4 context start
     // on 24 GB.
