@@ -26,6 +26,10 @@
 // Answers must quote the record code the question asks for. Restore latency, cold prefill time
 // and image bytes per token and per lane state are printed.
 //
+// NINFER_QWEN4_MTP=K runs every Program and Engine with K MTP drafts (decode digests then cover
+// the accept counts and next drafts), and adds one gating case: an MTP Engine over images written
+// without MTP serves cold.
+//
 // NINFER_QWEN4_SCRATCH names the directory for the L3 caches and slot files (default: the
 // temporary directory); everything created there is removed. Needs NINFER_QWEN4_35B_A3B_WEIGHTS
 // and about 22 GB of free device memory; skips otherwise.
@@ -264,21 +268,33 @@ Turn run(Program& program, std::uint32_t lane, const std::vector<TokenId>& ids,
     out.tokens.push_back(step.round.tokens[0]);
     program.resolve_prefill_lane(lane, steps == 0);
 
+    // A round's digest: its decode logits, or with MTP its accept count and next drafts.
     const std::array<std::uint32_t, 1> lanes{lane};
-    const std::array<ninfer::runtime::RoundBudget, 1> budgets{{{1U << 20}}};
-    const std::array<std::uint32_t, 1> accepted{1};
     const std::array<std::uint8_t, 1> cancelled{0};
     std::vector<std::uint16_t> column(kDomain);
-    for (std::uint32_t i = 0; i < steps; ++i) {
-        const auto result = program.decode_batch(lanes, budgets);
-        out.tokens.push_back(result.tokens[0]);
-        check(cudaMemcpy(column.data(), program.decode_logits[0].data,
-                         kDomain * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
-              "decode logits copy");
+    while (out.tokens.size() < steps + 1U) {
+        const auto remaining = static_cast<std::uint32_t>(steps + 1U - out.tokens.size());
+        const std::array<ninfer::runtime::RoundBudget, 1> budgets{{{remaining}}};
+        const auto result         = program.decode_batch(lanes, budgets);
+        const std::uint32_t count = result.row_counts.empty() ? 1U : result.row_counts[0];
+        out.tokens.insert(out.tokens.end(), result.tokens.begin(), result.tokens.begin() + count);
         std::uint64_t digest = 1469598103934665603ULL;
-        for (const std::uint16_t word : column) { digest = (digest ^ word) * 1099511628211ULL; }
+        if (program.drafts == 0) {
+            check(cudaMemcpy(column.data(), program.decode_logits[0].data,
+                             kDomain * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                  "decode logits copy");
+            for (const std::uint16_t word : column) { digest = (digest ^ word) * 1099511628211ULL; }
+        } else {
+            digest = (digest ^ count) * 1099511628211ULL;
+            for (std::uint32_t j = 0; j < program.drafts; ++j) {
+                digest = (digest ^ static_cast<std::uint32_t>(program.lanes[lane].drafts[j])) *
+                         1099511628211ULL;
+            }
+        }
         out.digests.push_back(digest);
-        const std::array<std::uint8_t, 1> terminal{static_cast<std::uint8_t>(i + 1 == steps)};
+        const std::array<std::uint32_t, 1> accepted{count};
+        const std::array<std::uint8_t, 1> terminal{
+            static_cast<std::uint8_t>(out.tokens.size() == steps + 1U)};
         program.resolve_pending_batch(lanes, accepted, terminal, cancelled);
     }
     out.logits = std::move(capture.logits);
@@ -375,6 +391,15 @@ void compare_to_cold(const Turn& cold, const Turn& restored, const Divergence& f
            label + ": argmax agreement more than five points below the decomposition floor");
 }
 
+// NINFER_QWEN4_MTP=K runs every Program and Engine with K MTP drafts.
+std::uint32_t g_drafts = 0;
+
+void mtp(ninfer::EngineOptions& options) {
+    if (g_drafts == 0) { return; }
+    options.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
+    options.speculative.draft_tokens = g_drafts;
+}
+
 struct Model {
     ninfer::DeviceContext device{0};
     ninfer::artifact::Reader reader;
@@ -386,6 +411,7 @@ struct Model {
         options.max_concurrency = 1;
         options.prefill_chunk   = 2048;
         options.vision_mode     = ninfer::VisionMode::Off;
+        mtp(options);
         ninfer::artifact::Binder binder(reader);
         auto plan = Package::plan_load(binder, options, WeightsProfile::GroupwiseInt);
         auto materialized =
@@ -401,6 +427,7 @@ struct Model {
         options.kv_cache        = kv;
         options.vision_mode     = ninfer::VisionMode::Off;
         options.use_cuda_graph  = true;
+        mtp(options);
         auto planner = family::make_sequence_planner<Variant>(device, options);
         const std::uint32_t groups = planner.capacity_curve().maximum_main_page_groups;
         auto plan                  = std::move(planner).finalize(groups);
@@ -563,6 +590,7 @@ ninfer::EngineOptions engine_options(const char* weights, ninfer::KvCacheStorage
     options.continuation_cache.directory                = directory;
     options.continuation_cache.persist_min_tokens       = 0;
     options.continuation_cache.persist_interval_seconds = 0;
+    mtp(options);
     return options;
 }
 
@@ -744,6 +772,9 @@ int main() {
         std::cout << "SKIP: NINFER_QWEN4_35B_A3B_WEIGHTS does not name an artifact\n";
         return kSkip;
     }
+    if (const char* drafts = std::getenv("NINFER_QWEN4_MTP"); drafts != nullptr && *drafts != '\0') {
+        g_drafts = static_cast<std::uint32_t>(std::stoul(drafts));
+    }
     const char* scratch_env = std::getenv("NINFER_QWEN4_SCRATCH");
     const std::filesystem::path scratch =
         std::filesystem::path(scratch_env != nullptr && *scratch_env != '\0'
@@ -779,6 +810,21 @@ int main() {
         std::cout << "engine gating (rk4v4)\n";
         engine_refuses(weights, ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64,
                        scratch / "bf16", doc, "qwen4-session-bf16", "BF16 images in an rk4v4 Engine");
+        if (g_drafts != 0) {
+            // Images of an Engine without MTP hold no draft-layer state.
+            const std::uint32_t drafts = g_drafts;
+            g_drafts                   = 0;
+            {
+                ninfer::Engine plain(engine_options(
+                    weights, ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64, scratch / "plain"));
+                (void)plain.generate(plain.prepare(ask(doc, kFirst)),
+                                     greedy(24, std::string("qwen4-session-plain")));
+            }
+            g_drafts = drafts;
+            engine_refuses(weights, ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64,
+                           scratch / "plain", doc, "qwen4-session-plain",
+                           "images without MTP state in an MTP Engine");
+        }
         corrupt_files(scratch / "rk4v4");
         engine_refuses(weights, ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64,
                        scratch / "rk4v4", doc, "qwen4-session-rk4v4", "corrupted L3 files");

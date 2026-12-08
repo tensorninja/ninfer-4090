@@ -13,7 +13,11 @@
 // Lane state, in order: per GDN layer the BF16 convolution window [conv_dim * 3], then per GDN
 // layer the FP32 recurrent state [128 * 128, v_heads], then per QSA layer the index tail
 // [kQsaTailWords] BF16 (the raw keys of positions [4 floor(F/4), F) and their group start),
-// then the PLE n-gram history (2 I32 ids) and the PLE mix history BF16 [residual, 9]. No HC
+// then the PLE n-gram history (2 I32 ids) and the PLE mix history BF16 [residual, 9]. With MTP
+// then the draft layer's index tail [kQsaTailWords] BF16 and the tail hidden BF16 [residual], the
+// main model's pre-mixer residual at position M - 1, where M (the draft layer's frontier, F or
+// F - 1, in the frontier metadata) is the first position the draft layer has not run; the turn
+// checkpoint's is C - 1. The draft layer's QSA KV is the paged pool's last layer. No other HC
 // state persists across tokens. Positions are text positions; the image's MRoPE delta is kept in
 // its frontier metadata for Vision prompts.
 //
@@ -38,10 +42,10 @@
 
 namespace ninfer::targets::qwen4::detail::image {
 
-// The image format. Version 1 holds Text state only; MTP draft state (its KV, tail hidden and
-// draft context) and Vision prefix items arrive as new segments under a later version, so images
-// of this version stay distinguishable from both.
-inline constexpr std::uint32_t kImageVersion = 1;
+// The image format. Version 2 adds the draft layer's frontier to the frontier metadata and, for an
+// MTP Engine, its KV layer and lane state; version 1 images (Text state only) never restore.
+// Vision prefix items arrive under a later version.
+inline constexpr std::uint32_t kImageVersion = 2;
 
 // The arithmetic that produced cached KV, GDN and PLE state. Bump it whenever a change moves the
 // prefill output of an Op that writes cached state, so older images miss instead of restoring.
@@ -95,6 +99,7 @@ struct FrontierMetadata {
     std::uint32_t execution_frontier = 0;
     std::uint32_t ledger_frontier    = 0;
     std::int32_t rope_delta          = 0;
+    std::uint32_t mtp_frontier       = 0; // the draft layer's frontier; 0 without MTP
 };
 
 [[nodiscard]] inline cache::Bytes encode_frontier(const FrontierMetadata& metadata) {
@@ -103,6 +108,7 @@ struct FrontierMetadata {
     out.u32(metadata.execution_frontier);
     out.u32(metadata.ledger_frontier);
     out.i32(metadata.rope_delta);
+    out.u32(metadata.mtp_frontier);
     return std::move(out).finish();
 }
 
@@ -113,6 +119,7 @@ struct FrontierMetadata {
     out.execution_frontier = in.u32();
     out.ledger_frontier    = in.u32();
     out.rope_delta         = in.i32();
+    out.mtp_frontier       = in.u32();
     in.finish();
     if (out.ledger_frontier != out.execution_frontier &&
         out.ledger_frontier != out.execution_frontier + 1U) {

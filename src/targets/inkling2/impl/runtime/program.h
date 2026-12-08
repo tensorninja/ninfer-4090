@@ -19,6 +19,7 @@
 #include "core/state_pieces.h"
 #include "runtime/decision/plan.h"
 #include "runtime/generation/row_commit.h"
+#include "runtime/generation/speculative_stats.h"
 #include "ninfer/ops/block_attention_residual.h"
 #include "ninfer/ops/embedding_rmsnorm.h"
 #include "ninfer/ops/linear.h"
@@ -852,7 +853,7 @@ public:
                     validate_token(token);
                     state.ledger.push_back(token);
                     state.pending = PendingKind::Ordinary;
-                    if (dspark) { state.speculative.fallback_steps += 1; }
+                    if (dspark) { runtime::record_speculative_round(state.speculative, 0, 0); }
                     continue;
                 }
                 const std::int32_t count = egress[kEgressCounts + row];
@@ -872,13 +873,7 @@ public:
                 state.pending           = PendingKind::Speculative;
                 state.pending_produced  = produced;
                 state.pending_snapshot  = snapshot_index(state.conv_slot);
-                SpeculativeStats& stats = state.speculative;
-                stats.rounds += 1;
-                stats.drafted_tokens += draft_tokens;
-                stats.accepted_tokens += verified - 1U;
-                for (std::uint32_t i = 0; i + 1U < verified; ++i) {
-                    stats.accepted_per_position[i] += 1;
-                }
+                runtime::record_speculative_round(state.speculative, draft_tokens, verified - 1U);
             }
             if (!speculative) {
                 return runtime::BatchedGeneratedRound{
@@ -1529,12 +1524,8 @@ private:
     }
 
     [[nodiscard]] SpeculativeStats initial_speculative_stats() const {
-        if (!dspark) { return {}; }
-        return SpeculativeStats{.backend      = SpeculativeBackend::DSpark,
-                                .enabled      = true,
-                                .draft_window = draft_tokens,
-                                .accepted_per_position =
-                                    std::vector<std::uint64_t>(draft_tokens, 0)};
+        return runtime::initial_speculative_stats(
+            dspark ? SpeculativeBackend::DSpark : SpeculativeBackend::None, draft_tokens);
     }
 
     [[nodiscard]] std::uint64_t service_work(const runtime::RequestPlanSummary& summary,

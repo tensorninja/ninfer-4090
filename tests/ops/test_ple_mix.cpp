@@ -183,6 +183,39 @@ int mix_case(const Fixture& f, int width, int bcount, bool record, bool ragged,
     }
     return 0;
 }
+
+// ple_mix_commit is an exact transform: each lane keeps the last nine words of its history
+// followed by its committed record columns.
+int commit_case(cudaStream_t stream) {
+    constexpr int B = 4, N = 24;
+    const std::vector<int> commits{0, 2, 5, 0, 6, 4, 12, 9};
+    const Words record = random_words(C * N, 41, 2.0), initial = random_words(C * 9 * B, 42, 2.0);
+    DeviceBuffer zd(record.size() * 2), state(initial.size() * 2);
+    zd.copy_from_host(record.data(), zd.bytes);
+    state.copy_from_host(initial.data(), state.bytes);
+    auto table = to_device(commits);
+    Tensor z(zd.p, DType::BF16, {C, N}), history(state.p, DType::BF16, {C, 9, B});
+    Tensor rows(table.p, DType::I32, {2, B});
+    ple_mix_commit(z, rows, history, stream);
+    cuda_synchronize(stream);
+    Words got(initial.size());
+    state.copy_to_host(got.data(), state.bytes);
+    for (int b = 0; b < B; ++b) {
+        const int first = commits[2 * b], len = commits[2 * b + 1];
+        for (int j = 0; j < 9; ++j) {
+            const int src = len - 9 + j;
+            for (int c = 0; c < C; ++c) {
+                const uint16_t want = src < 0 ? initial[(b * 9 + j + len) * C + c]
+                                              : record[(first + src) * C + c];
+                if (got[(b * 9 + j) * C + c] != want) {
+                    std::fprintf(stderr, "ple_mix_commit lane %d column %d channel %d\n", b, j, c);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
 } // namespace
 
 int main() {
@@ -195,6 +228,7 @@ int main() {
             if (mix_case(f, t, b, t == 7, false, stream)) return 1;
     for (bool record : {true, false})
         if (mix_case(f, 7, 8, record, true, stream)) return 1;
+    if (commit_case(stream)) return 1;
     cuda_check(cudaStreamDestroy(stream), "stream");
     return 0;
 }

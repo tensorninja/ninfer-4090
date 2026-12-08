@@ -59,6 +59,25 @@ public:
         std::size_t saved_offset_ = 0;
     };
 
+    // Lowers the end allocations may reach until destroyed; the bytes above it stay untouched.
+    class Limit {
+    public:
+        ~Limit() noexcept;
+
+        Limit(const Limit&)            = delete;
+        Limit& operator=(const Limit&) = delete;
+        Limit(Limit&& other) noexcept;
+        Limit& operator=(Limit&&) = delete;
+
+    private:
+        friend class DeviceArena;
+
+        Limit(DeviceArena& arena, std::size_t end) noexcept;
+
+        DeviceArena* arena_    = nullptr;
+        std::size_t saved_end_ = 0;
+    };
+
     explicit DeviceArena(std::size_t capacity_bytes);
     // Non-owning arena over an already allocated device region.
     explicit DeviceArena(DeviceSpan storage);
@@ -72,6 +91,8 @@ public:
     DeviceSpan alloc_bytes(std::size_t bytes, std::size_t align = 256);
     Tensor alloc(DType dtype, std::initializer_list<std::int32_t> shape, std::size_t align = 256);
     [[nodiscard]] Scope scope() noexcept;
+    // Throws std::invalid_argument when `end` exceeds the current limit or lies below used().
+    [[nodiscard]] Limit limit(std::size_t end);
     void reset() noexcept;
 
     void* base() const noexcept;
@@ -83,6 +104,7 @@ public:
 private:
     void* base_       = nullptr;
     std::size_t cap_  = 0;
+    std::size_t end_  = 0; // allocation limit, at most cap_
     std::size_t off_  = 0;
     std::size_t peak_ = 0;
     bool owns_        = true;

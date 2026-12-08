@@ -414,8 +414,8 @@ GenerationTimings Program<Variant>::generation_timings_lane(std::uint32_t lane) 
 }
 
 template <class Variant>
-SpeculativeStats Program<Variant>::speculative_stats_lane(std::uint32_t) const noexcept {
-    return {};
+SpeculativeStats Program<Variant>::speculative_stats_lane(std::uint32_t lane) const noexcept {
+    return lane < impl_->max_concurrency ? impl_->lanes[lane].speculative : SpeculativeStats{};
 }
 
 template <class Variant>

@@ -97,6 +97,33 @@ SparseMoePayload load_moe(const artifact::MaterializedArtifact& backing, const M
         }};
 }
 
+RuntimeModelView::QsaLayer load_qsa_layer(const artifact::MaterializedArtifact& backing,
+                                          const GatedResidualPlan& attention_hc,
+                                          const QsaPlan& attention, const GatedResidualPlan& moe_hc,
+                                          const MoePlan& moe) {
+    RuntimeModelView::QsaLayer out;
+    out.attention_hc    = load_gated_residual(backing, attention_hc, true);
+    const Weight parent = artifact::materialized_weight(
+        backing, attention.query_key_gate_value_index, NumericFormat::W8G32_F16S, 9856, 2048);
+    out.projection.query_key_gate_value =
+        artifact::weight_row_view(parent, 0, TextConfig::qkgv_rows);
+    out.projection.index =
+        artifact::weight_row_view(parent, TextConfig::qkgv_rows, TextConfig::index_rows);
+    out.query_norm = artifact::materialized_tensor(backing, attention.query_norm,
+                                                   NumericFormat::BF16, {256});
+    out.key_norm =
+        artifact::materialized_tensor(backing, attention.key_norm, NumericFormat::BF16, {256});
+    out.index_query_norm = artifact::materialized_tensor(backing, attention.index_query_norm,
+                                                         NumericFormat::FP32, {128});
+    out.index_key_norm   = artifact::materialized_tensor(backing, attention.index_key_norm,
+                                                         NumericFormat::FP32, {128});
+    out.output = artifact::materialized_weight(backing, attention.output, NumericFormat::W8G32_F16S,
+                                               2048, 4096);
+    out.moe_hc     = load_gated_residual(backing, moe_hc, true);
+    out.post_mixer = load_moe(backing, moe);
+    return out;
+}
+
 QType table_qtype(NumericFormat format) {
     switch (format) {
     case NumericFormat::Q4G64_F16S: return QType::Q4G64_F16S;
@@ -169,22 +196,27 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, qwen4::StartupFeatures 
     out.output_head = artifact::bind_device_tensor(binder, "text/output_head",
                                                    NumericFormat::Q6G64_F16S, {248320, 2048});
 
-    // MTP: validated, not placed, until the speculative unit runs it.
+    // MTP: placed only when the Program drafts with it.
     {
-        constexpr TensorPlacement skip = TensorPlacement::ValidateOnly;
+        const TensorPlacement placement = features.mtp_drafts != 0 ? TensorPlacement::Device
+                                                                   : TensorPlacement::ValidateOnly;
         const auto bind = [&](std::string_view name, NumericFormat format,
                               std::initializer_list<std::uint64_t> shape) {
-            return artifact::bind_tensor(binder, name, format, shape, skip);
+            return artifact::bind_tensor(binder, name, format, shape, placement);
         };
-        (void)bind("mtp/embedding_norm", NumericFormat::BF16, {2048});
-        (void)bind("mtp/hidden_norm", NumericFormat::BF16, {8192});
-        (void)bind("mtp/embedding_projection", NumericFormat::W8G32_F16S, {2048, 2048});
-        (void)bind("mtp/hidden_projection", NumericFormat::W8G32_F16S, {2048, 2048});
-        (void)bind_gated_residual(binder, "mtp/layer/attention_hc/", true, skip);
-        (void)bind_qsa(binder, "mtp/layer/attention/", skip);
-        (void)bind_gated_residual(binder, "mtp/layer/moe_hc/", true, skip);
-        (void)bind_moe(binder, "mtp/layer/moe/", skip);
-        (void)bind_gated_residual(binder, "mtp/final_mixer/", false, skip);
+        out.mtp = MtpPlan{
+            .embedding_norm = bind("mtp/embedding_norm", NumericFormat::BF16, {2048}),
+            .hidden_norm    = bind("mtp/hidden_norm", NumericFormat::BF16, {8192}),
+            .embedding_projection =
+                bind("mtp/embedding_projection", NumericFormat::W8G32_F16S, {2048, 2048}),
+            .hidden_projection =
+                bind("mtp/hidden_projection", NumericFormat::W8G32_F16S, {2048, 2048}),
+            .attention_hc = bind_gated_residual(binder, "mtp/layer/attention_hc/", true, placement),
+            .attention    = bind_qsa(binder, "mtp/layer/attention/", placement),
+            .moe_hc       = bind_gated_residual(binder, "mtp/layer/moe_hc/", true, placement),
+            .moe          = bind_moe(binder, "mtp/layer/moe/", placement),
+            .final_mixer  = bind_gated_residual(binder, "mtp/final_mixer/", false, placement),
+        };
     }
 
     // Vision: validated, not placed, until the Vision unit runs it.
@@ -224,26 +256,8 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
     for (std::size_t layer = 0; layer < kTextLayers; ++layer) {
         const TextLayerPlan& source = plan.text_layers[layer];
         if (source.qsa) {
-            auto& target        = runtime.qsa_layers.at(qsa_index++);
-            target.attention_hc = load_gated_residual(backing, source.attention_hc, true);
-            const Weight parent = artifact::materialized_weight(
-                backing, source.attention.query_key_gate_value_index, NumericFormat::W8G32_F16S,
-                9856, 2048);
-            target.projection.query_key_gate_value = artifact::weight_row_view(parent, 0, TextConfig::qkgv_rows);
-            target.projection.index =
-                artifact::weight_row_view(parent, TextConfig::qkgv_rows, TextConfig::index_rows);
-            target.query_norm = artifact::materialized_tensor(backing, source.attention.query_norm,
-                                                              NumericFormat::BF16, {256});
-            target.key_norm   = artifact::materialized_tensor(backing, source.attention.key_norm,
-                                                              NumericFormat::BF16, {256});
-            target.index_query_norm = artifact::materialized_tensor(
-                backing, source.attention.index_query_norm, NumericFormat::FP32, {128});
-            target.index_key_norm = artifact::materialized_tensor(
-                backing, source.attention.index_key_norm, NumericFormat::FP32, {128});
-            target.output     = artifact::materialized_weight(backing, source.attention.output,
-                                                              NumericFormat::W8G32_F16S, 2048, 4096);
-            target.moe_hc     = load_gated_residual(backing, source.moe_hc, true);
-            target.post_mixer = load_moe(backing, source.moe);
+            runtime.qsa_layers.at(qsa_index++) = load_qsa_layer(
+                backing, source.attention_hc, source.attention, source.moe_hc, source.moe);
         } else {
             auto& target        = runtime.gdn_layers.at(gdn_index++);
             target.attention_hc = load_gated_residual(backing, source.attention_hc, true);
@@ -294,6 +308,22 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
     runtime.final_mixer = load_gated_residual(backing, plan.final_mixer, false);
     runtime.output_head = artifact::materialized_weight(backing, plan.output_head,
                                                         NumericFormat::Q6G64_F16S, 248320, 2048);
+
+    if (plan.features.mtp_drafts != 0) {
+        const MtpPlan& source = plan.mtp;
+        auto& mtp             = runtime.mtp;
+        mtp.embedding_norm    = artifact::materialized_tensor(backing, source.embedding_norm,
+                                                              NumericFormat::BF16, {2048});
+        mtp.hidden_norm       = artifact::materialized_tensor(backing, source.hidden_norm,
+                                                              NumericFormat::BF16, {8192});
+        mtp.embedding_projection = artifact::materialized_weight(
+            backing, source.embedding_projection, NumericFormat::W8G32_F16S, 2048, 2048);
+        mtp.hidden_projection = artifact::materialized_weight(
+            backing, source.hidden_projection, NumericFormat::W8G32_F16S, 2048, 2048);
+        mtp.layer = load_qsa_layer(backing, source.attention_hc, source.attention, source.moe_hc,
+                                   source.moe);
+        mtp.final_mixer = load_gated_residual(backing, source.final_mixer, false);
+    }
 }
 
 } // namespace ninfer::targets::qwen4_35b_a3b::detail

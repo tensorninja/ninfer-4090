@@ -68,10 +68,13 @@ __global__ void prepare(Input in, const int* tables, const int* rows, int pages,
     out[i + 96] = n[3];
 }
 
-// Submitted after all group reads, so a lane can safely target its own input slot.
-__global__ void carry(Input in) {
+// Submitted after all group reads, so a lane can safely target its own input slot. With
+// `ends`, row b carries the tail before position ends[b] (ends[b] == starts[b]: untouched).
+__global__ void carry(Input in, const int* ends) {
     const int b = blockIdx.x, i = threadIdx.x;
-    const int n = (in.starts[b] + in.tokens) & 3, first = in.tokens - n;
+    const int count = ends ? ends[b] - in.starts[b] : in.tokens;
+    if (count <= 0) return;
+    const int n = (in.starts[b] + count) & 3, first = count - n;
     auto* out = in.tails + static_cast<int64_t>(in.slots[2 * b + 1]) * kQsaTailWords;
     // Old words always retain their own offset (no in-place permutation).
     if (i < 384) out[i] = i / 128 < n ? in.raw(b, first + i / 128, i % 128) : __float2bfloat16(0);
@@ -100,7 +103,22 @@ void launch_index_prepare(const Tensor& projection, const Tensor& positions, con
         static_cast<bf*>(batch.keys.data), static_cast<bf*>(q.data));
     if (auto err = cudaGetLastError(); err != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(err));
-    carry<<<in.lanes, 384, 0, stream>>>(in);
+    carry<<<in.lanes, 384, 0, stream>>>(in, nullptr);
+    if (auto err = cudaGetLastError(); err != cudaSuccess)
+        throw std::runtime_error(cudaGetErrorString(err));
+}
+
+void launch_index_carry(const Tensor& projection, const Tensor& positions, const Tensor& starts,
+                        const Tensor& slots, const Tensor& ends, Tensor& tails,
+                        cudaStream_t stream) {
+    Input in{static_cast<const bf*>(projection.data),
+             static_cast<const int*>(positions.data),
+             static_cast<const int*>(starts.data),
+             static_cast<const int*>(slots.data),
+             static_cast<bf*>(tails.data),
+             projection.ne[1],
+             projection.ne[2]};
+    carry<<<in.lanes, 384, 0, stream>>>(in, static_cast<const int*>(ends.data));
     if (auto err = cudaGetLastError(); err != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(err));
 }

@@ -74,8 +74,20 @@ struct PlePlan {
     artifact::NumericFormat table_format = artifact::NumericFormat::Q4G64_F16S;
 };
 
-// The complete Text binding. MTP and Vision objects are validated in place and not materialized:
-// the 5.1 Text Program uses neither (startup_features refuses both).
+struct MtpPlan {
+    artifact::ObjectHandle embedding_norm;
+    artifact::ObjectHandle hidden_norm;
+    artifact::ObjectHandle embedding_projection;
+    artifact::ObjectHandle hidden_projection;
+    GatedResidualPlan attention_hc;
+    QsaPlan attention;
+    GatedResidualPlan moe_hc;
+    MoePlan moe;
+    GatedResidualPlan final_mixer;
+};
+
+// The complete Text binding. MTP objects are materialized only with MTP enabled; Vision objects
+// are validated in place and not materialized (startup_features refuses Vision).
 struct BindingPlan {
     qwen4::FrontendResourcePlan frontend;
     qwen4::StartupFeatures features;
@@ -84,6 +96,7 @@ struct BindingPlan {
     PlePlan ple;
     GatedResidualPlan final_mixer;
     artifact::ObjectHandle output_head;
+    MtpPlan mtp;
 };
 
 struct ArtifactLoadPlan {

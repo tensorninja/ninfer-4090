@@ -49,6 +49,20 @@ void qsa_index_prepare(const Tensor& projection, const Tensor& positions, const 
     detail::launch_index_prepare(projection, positions, qw, kw, batch, slots, tails, q, stream);
 }
 
+void qsa_index_carry(const Tensor& projection, const Tensor& positions, const Tensor& starts,
+                     const Tensor& slots, const Tensor& ends, Tensor& tails,
+                     cudaStream_t stream) {
+    const int t = projection.ne[1], b = projection.ne[2];
+    if (t < 1 || t > 8192 || b < 1 || b > 8) throw std::invalid_argument("qsa_indexer: T/B");
+    tensor(projection, "projection", DType::BF16, 640, t, b);
+    tensor(positions, "positions", DType::I32, t * b, 3);
+    tensor(starts, "starts", DType::I32, b);
+    tensor(slots, "slots", DType::I32, 2, b);
+    tensor(ends, "ends", DType::I32, b);
+    tensor(tails, "tails", DType::BF16, kQsaTailWords, tails.ne[1]);
+    detail::launch_index_carry(projection, positions, starts, slots, ends, tails, stream);
+}
+
 std::size_t qsa_index_select_workspace_capacity_bytes(int lanes, int max_context, int min_tokens,
                                                       int max_tokens) {
     if (lanes < 1 || lanes > 8 || min_tokens < 1 || max_tokens < min_tokens || max_tokens > 8192 ||

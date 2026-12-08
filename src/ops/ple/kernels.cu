@@ -173,4 +173,11 @@ void launch_mix(Tensor& h, const Tensor& k, const Tensor& v, const PleMixWeights
         checked("ple_mix history");
     }
 }
+
+void launch_commit(const Tensor& normalized, const Tensor& commits, Tensor& history,
+                   cudaStream_t stream) {
+    advance_history<<<dim3(C / 256, commits.ne[1]), 256, 0, stream>>>(
+        (bf*)normalized.data, (int*)commits.data, (bf*)history.data);
+    checked("ple_mix_commit");
+}
 } // namespace ninfer::ops::detail

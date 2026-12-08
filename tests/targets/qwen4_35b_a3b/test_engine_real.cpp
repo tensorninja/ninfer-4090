@@ -5,10 +5,11 @@
 //
 // NINFER_QWEN4_KV selects the KV codec (bf16 or rk4v4, default rk4v4) and NINFER_QWEN4_MAX_CONTEXT
 // the context ceiling (default 262144; BF16 KV cannot hold that on 24 GB). NINFER_QWEN4_CONCURRENCY
-// sets the lanes (default 8). With
+// sets the lanes (default 8), NINFER_QWEN4_MTP the MTP draft tokens (unset: no MTP). With
 // NINFER_QWEN4_GREEDY_OUT set, each chat request's prompt and greedy ids are appended to that file
 // as one JSON line (user text, thinking, prompt token count, generated ids) for the oracle's
-// teacher-forced argmax.
+// teacher-forced argmax. NINFER_QWEN4_LONG_PARAGRAPHS sizes the final long prompt (default 160
+// paragraphs, about 4k tokens; 1,200 reach about 32k).
 //
 // Needs NINFER_QWEN4_35B_A3B_WEIGHTS and about 21 GB of free device memory; skips otherwise.
 
@@ -96,6 +97,10 @@ int main() {
         options.prefill_chunk   = 2048;
         options.kv_cache        = kv == "bf16" ? ninfer::KvCacheStorage::BFloat16
                                                : ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
+        if (const char* mtp = std::getenv("NINFER_QWEN4_MTP"); mtp != nullptr && *mtp != '\0') {
+            options.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
+            options.speculative.draft_tokens = static_cast<std::uint32_t>(std::stoul(mtp));
+        }
         ninfer::Engine engine(options);
 
         const ninfer::LoadSummary load     = engine.load_summary();
@@ -115,6 +120,11 @@ int main() {
                   << " MiB observed of " << memory.cuda_graph_allowance_bytes / 1048576.0
                   << " MiB allowed, available after startup "
                   << gib(memory.available_after_startup_bytes) << " GiB\n";
+        std::cout << "memory bytes: weights " << memory.weights.capacity_bytes
+                  << ", available after weights " << memory.available_after_weights_bytes
+                  << ", reservation " << memory.runtime_reservation_bytes << ", headroom "
+                  << memory.kv_capacity_headroom_bytes << ", planned slack "
+                  << memory.planned_slack_bytes << '\n';
         expect(load.target == "qwen4_35b_a3b", "the artifact did not load the Qwen4 package");
         expect(load.mapped_host_bytes > 0, "the n-gram table is not mapped host memory");
         expect(load.vision_mode == ninfer::VisionMode::Off, "Vision did not resolve off");
@@ -225,8 +235,10 @@ int main() {
         }
 
         // An eager timing point at a longer prompt (not a performance claim).
+        const char* paragraphs_env = std::getenv("NINFER_QWEN4_LONG_PARAGRAPHS");
+        const int paragraphs = paragraphs_env != nullptr ? std::stoi(paragraphs_env) : 160;
         std::string long_text;
-        for (int i = 0; i < 160; ++i) {
+        for (int i = 0; i < paragraphs; ++i) {
             long_text += "Paragraph " + std::to_string(i) +
                          ": the quick brown fox jumps over the lazy dog while the engine counts "
                          "tokens and measures how long a prefill takes on this GPU. ";

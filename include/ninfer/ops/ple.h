@@ -72,4 +72,13 @@ void ple_mix_window(Tensor& h, const Tensor& key, const Tensor& value, const Ple
                     const Tensor& segments, const Tensor& history, Tensor& normalized,
                     WorkspaceArena& workspace, cudaStream_t stream);
 
+/** Commit an accepted prefix of a ple_mix_window record. With (first, length) = commits[:,b],
+ * lane b's history becomes tail_9(concat(history, normalized[:, first .. first+length))): the
+ * history ple_mix would have left after only those columns. length 0 leaves the lane unchanged.
+ * normalized is BF16 [8192,N], commits I32 [2,B] with 0<=length<=9 and first+length<=N (the
+ * pairs need not tile N), history BF16 [8192,9,B] updated in place. Exact copies, no workspace.
+ */
+void ple_mix_commit(const Tensor& normalized, const Tensor& commits, Tensor& history,
+                    cudaStream_t stream);
+
 } // namespace ninfer::ops

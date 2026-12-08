@@ -240,21 +240,27 @@ migrated.
 
 Qwen4-35B-A3B uses the same tiers, aliases, routing and preflight as Qwen3.8, through the same
 Engine route; its family owns its own image (`src/targets/qwen4/impl/runtime/continuation_image.h`,
-image version `1`). An image holds a lane's complete Text state at execution frontier `F`:
+image version `2`). An image holds a lane's complete Text state at execution frontier `F`, and with
+MTP the draft layer's state too:
 
 | Segment | Contents |
 |---|---|
-| `main.text_kv` | paged KV `[0, F)` in the configured codec: per QSA layer its K and V planes (and codec scales), then its BF16 index-key plane, one record per four positions |
-| `main.lane` | the fixed lane state at `F`: per GDN layer the BF16 convolution window and FP32 recurrent state, per QSA layer the 896-byte index tail, the PLE n-gram history and the PLE mix history |
+| `main.text_kv` | paged KV `[0, F)` in the configured codec: per QSA layer its K and V planes (and codec scales), then its BF16 index-key plane, one record per four positions. With MTP the draft layer is one more QSA layer of the same pool |
+| `main.lane` | the fixed lane state at `F`: per GDN layer the BF16 convolution window and FP32 recurrent state, per QSA layer the 896-byte index tail, the PLE n-gram history and the PLE mix history. With MTP, also the draft layer's index tail and the tail hidden: the 8,192-wide pre-mixer residual at `M - 1` |
 | `checkpoint.lane` | the same fixed state at the turn checkpoint (the previous prompt end), when the lane holds one |
+
+The frontier metadata adds the draft frontier `M`: the first position the draft layer has not run.
+It equals `F` after a decode round and `F - 1` at a turn checkpoint, where the draft layer still
+waits for the next prompt token.
 
 The checkpoint carries no KV of its own: rewinding trims the KV to the checkpoint depth and installs
 the checkpoint state. The index-key record that contains `F` is zeroed in the image when `F` is not a
 multiple of four; the lane's index tail holds those positions and rebuilds the record. The
 compatibility key adds the Qwen4 prefill numerics revision (`1`), the KV codec, page size, plane order
 and every plane descriptor, the QSA and GDN layer counts, the lane-state byte count and the token
-domain to the artifact identity. MTP draft state and Vision prefix items are not in version `1`; they
-arrive as new segments under a later version, so a version-1 image never restores into either.
+domain to the artifact identity. An MTP Engine's KV planes and lane state differ from one without
+MTP, so neither restores the other's images; the draft count `K` changes neither. Version-1 images
+(Text state only, from before MTP) never restore. Vision prefix items arrive under a later version.
 
 A retained Qwen4 lane continues a prompt only at its execution frontier (append) or at its turn
 checkpoint (rewind). Recurrent state cannot rewind to any other depth, so every other common prefix

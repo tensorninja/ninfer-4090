@@ -37,6 +37,20 @@ void qsa_index_prepare(const Tensor& projection, const Tensor& positions, const 
                        const Tensor& k_weight, const QsaIndexBatch& batch, const Tensor& slots,
                        Tensor& tails, Tensor& q, cudaStream_t stream);
 
+/** Op: qsa_index_carry. The tail rule of qsa_index_prepare after only a prefix
+ * of a call's T columns: slot slots[1,b] receives the raw keys of positions
+ * [4*floor(e/4), e), e=ends[b], and their group start's BF16 cos/sin (unused
+ * words zero). Keys before starts[b] are read from slot slots[0,b], later ones
+ * from projection [640,T,B]; positions [T*B,3] as for prepare. ends is device
+ * I32[B] in [starts[b], starts[b]+T]; e == starts[b] leaves the row's slots
+ * untouched. Same in/out slot within a lane is allowed. A speculative span
+ * prepares its T columns into a scratch slot and later carries its accepted
+ * prefix into the lane's slot with this Op. Exact copies, no workspace.
+ */
+void qsa_index_carry(const Tensor& projection, const Tensor& positions, const Tensor& starts,
+                     const Tensor& slots, const Tensor& ends, Tensor& tails,
+                     cudaStream_t stream);
+
 /** Op: qsa_index_select. For token p, score only g < floor((p+1)/4):
  * sum_h relu(dot(q[h],keys[g])) / sqrt(128), BF16 operands and FP32 score.
  * Emit exactly the stable descending top min(512,visible) set for these scores,

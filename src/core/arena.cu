@@ -132,6 +132,20 @@ DeviceArena::Scope::Scope(Scope&& other) noexcept
     other.arena_ = nullptr;
 }
 
+DeviceArena::Limit::Limit(DeviceArena& arena, std::size_t end) noexcept
+    : arena_(&arena), saved_end_(arena.end_) {
+    arena.end_ = end;
+}
+
+DeviceArena::Limit::~Limit() noexcept {
+    if (arena_ != nullptr) { arena_->end_ = saved_end_; }
+}
+
+DeviceArena::Limit::Limit(Limit&& other) noexcept
+    : arena_(other.arena_), saved_end_(other.saved_end_) {
+    other.arena_ = nullptr;
+}
+
 DeviceArena::DeviceArena(std::size_t capacity_bytes) {
     if (capacity_bytes == 0) {
         throw std::invalid_argument("DeviceArena capacity must be nonzero");
@@ -145,11 +159,12 @@ DeviceArena::DeviceArena(std::size_t capacity_bytes) {
 
     base_ = ptr;
     cap_  = capacity_bytes;
+    end_  = capacity_bytes;
     off_  = 0;
 }
 
 DeviceArena::DeviceArena(DeviceSpan storage)
-    : base_(storage.data), cap_(storage.bytes), owns_(false) {
+    : base_(storage.data), cap_(storage.bytes), end_(storage.bytes), owns_(false) {
     if (base_ == nullptr || cap_ == 0) {
         throw std::invalid_argument("borrowed DeviceArena storage must be non-empty");
     }
@@ -160,10 +175,11 @@ DeviceArena::~DeviceArena() {
 }
 
 DeviceArena::DeviceArena(DeviceArena&& other) noexcept
-    : base_(other.base_), cap_(other.cap_), off_(other.off_), peak_(other.peak_),
-      owns_(other.owns_) {
+    : base_(other.base_), cap_(other.cap_), end_(other.end_), off_(other.off_),
+      peak_(other.peak_), owns_(other.owns_) {
     other.base_ = nullptr;
     other.cap_  = 0;
+    other.end_  = 0;
     other.off_  = 0;
     other.peak_ = 0;
     other.owns_ = true;
@@ -175,12 +191,14 @@ DeviceArena& DeviceArena::operator=(DeviceArena&& other) noexcept {
     if (owns_) { free_device(base_); }
     base_ = other.base_;
     cap_  = other.cap_;
+    end_  = other.end_;
     off_  = other.off_;
     peak_ = other.peak_;
     owns_ = other.owns_;
 
     other.base_ = nullptr;
     other.cap_  = 0;
+    other.end_  = 0;
     other.off_  = 0;
     other.peak_ = 0;
     other.owns_ = true;
@@ -206,7 +224,7 @@ DeviceSpan DeviceArena::alloc_bytes(std::size_t bytes, std::size_t align) {
         throw std::overflow_error("arena allocation end offset overflows size_t");
     }
     const std::size_t end = aligned_offset + bytes;
-    if (end > cap_) { throw std::bad_alloc(); }
+    if (end > end_) { throw std::bad_alloc(); }
 
     auto* ptr = static_cast<unsigned char*>(base_) + aligned_offset;
     off_      = end;
@@ -222,6 +240,13 @@ Tensor DeviceArena::alloc(DType dtype, std::initializer_list<std::int32_t> shape
 }
 
 DeviceArena::Scope DeviceArena::scope() noexcept { return Scope(*this); }
+
+DeviceArena::Limit DeviceArena::limit(std::size_t end) {
+    if (end > end_ || end < off_) {
+        throw std::invalid_argument("arena limit must lie between used() and the current limit");
+    }
+    return Limit(*this, end);
+}
 
 void DeviceArena::reset() noexcept { off_ = 0; }
 

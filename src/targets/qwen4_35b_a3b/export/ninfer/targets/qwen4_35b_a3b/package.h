@@ -87,8 +87,9 @@ struct Package {
     // Vision is not executable yet; startup_features refuses on/dynamic and Auto resolves off.
     static constexpr bool supports_dynamic_vision  = false;
     // Device memory automatic KV sizing leaves unplanned when the caller names none. Lower than
-    // the other targets' 1 GiB so eight lanes with a 262,144-position rk4v4 context start on 24 GB.
-    static constexpr std::size_t automatic_kv_headroom_bytes = 256ULL * 1024ULL * 1024ULL;
+    // the other targets' 1 GiB so eight lanes with MTP and a 262,144-position rk4v4 context start
+    // on 24 GB.
+    static constexpr std::size_t automatic_kv_headroom_bytes = 192ULL * 1024ULL * 1024ULL;
     static constexpr std::string_view vision_probe = "vision/merger/fc2";
     static constexpr DecisionLimits decision_limits{};
 

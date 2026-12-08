@@ -20,6 +20,19 @@
 // re-rendered the generated turn); the KV pages past the reused depth are trimmed. The same state
 // serializes into a continuation image (continuation_image.h) for the L2/L3 tiers and slot
 // snapshots.
+//
+// With MTP (K drafts), every decode round is one speculative round of B rows of T = K + 1
+// columns: the anchor and the lane's K drafts verify through the main model in TextPhase::Verify
+// (A16), the accept Op licenses each row's longest matching prefix plus one target token on the
+// device, and the draft layer then consumes the verified columns and proposes the next K drafts.
+// A verify span leaves the committed state untouched: GDN runs in its ReplaySSM record form, the
+// QSA index tails go to per-row scratch slots, the PLE mix publishes its window and the n-gram
+// hash runs on a scratch history. The host commits the accepted prefix at resolution
+// (commit_speculative): the GDN fold, the QSA tail carry, the PLE window commit and the n-gram
+// advance. KV and index-key planes are position-indexed and need no rollback: a rejected
+// position is rewritten when the lane reaches it again. The draft layer has its own QSA KV layer
+// (the last layer of the shared paged pool), its own tail, and reads the main model's pre-mixer
+// four-stream residual of the previous position (the lane's tail hidden).
 
 #include <ninfer/targets/qwen4/model_view.h>
 #include <ninfer/targets/qwen4/runtime.h>
@@ -28,6 +41,8 @@
 #include "core/cuda_handles.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
+#include "core/gdn_replay_records.h"
+#include "core/linear_attention_state.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
 #include "core/paged_kv_layers.h"
@@ -35,8 +50,13 @@
 #include "core/state_pieces.h"
 #include "targets/qwen4/impl/runtime/continuation_image.h"
 #include "targets/qwen_vl/prefix_identity.h"
+#include "ninfer/ops/argmax.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/gated_delta_net.h"
+#include "ninfer/ops/gdn_replay.h"
+#include "ninfer/ops/mtp_round.h"
+#include "ninfer/ops/residual_add.h"
+#include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/gated_residual.h"
 #include "ninfer/ops/gated_rmsnorm.h"
 #include "ninfer/ops/causal_conv1d_silu.h"
@@ -50,6 +70,8 @@
 #include "ninfer/ops/sparse_gqa_attention.h"
 #include "ninfer/types.h"
 #include "runtime/contract/kv_codec.h"
+#include "runtime/generation/row_commit.h"
+#include "runtime/generation/speculative_stats.h"
 
 #include <cuda_runtime.h>
 
@@ -86,11 +108,94 @@ inline constexpr std::uint32_t kDecodeGrowthChunkTokens = 512;
 inline constexpr std::int32_t kReadoutBlock = 32;
 // Device memory reserved per exact decode batch size for its CUDA Graph executables.
 inline constexpr std::size_t kGraphAllowancePerBatch = std::size_t{24} << 20;
+// An MTP round adds the verify columns, the draft layer's alignment pass and one draft step per
+// further draft to the same executable family: K = 3 measured 138 MiB over eight batch sizes,
+// and 152 MiB lets eight 262,144-token rk4v4 lanes start on 24 GB.
+inline constexpr std::size_t kMtpGraphAllowancePerBatch = std::size_t{19} << 20;
+[[nodiscard]] constexpr std::size_t graph_allowance_per_batch(std::uint32_t drafts) noexcept {
+    return drafts == 0 ? kGraphAllowancePerBatch : kMtpGraphAllowancePerBatch;
+}
 // Pinned staging of one continuation transfer direction.
 inline constexpr std::size_t kContinuationTransferBytes = std::size_t{16} << 20;
 
 using runtime::KvCodec;
 using runtime::kv_codec;
+
+// Columns of one draft-layer call over a prefill span.
+inline constexpr std::int32_t kMtpBlock = 256;
+inline constexpr std::uint32_t kMaximumVerifyWidth = kMaximumMtpDrafts + 1U;
+inline constexpr std::size_t kMaximumVerifyColumns = kMaximumConcurrency * kMaximumVerifyWidth;
+
+// Positions past a lane's execution frontier F that one MTP round may write, as Qwen3.8 bounds
+// them: a round offers extent E = min(K, budget - 1, capacity - F - 1) drafts, so its valid verify
+// columns end at F + E and its valid draft steps below F + E + K, never at or past the context.
+// The lane maps pages through min(capacity, F + 1 + 2K) and decodes to the last context position. A
+// verify or draft column past its row's valid count writes no KV; the index plane's group records
+// stay inside the context because a group past it would complete at capacity + 3 or later, beyond
+// the K <= 3 columns a round adds.
+[[nodiscard]] constexpr std::uint32_t mtp_headroom(std::uint32_t drafts) noexcept {
+    return 2U * drafts;
+}
+
+// The index-selection context of a round whose positions reach at most `context` + 2: a multiple
+// of four, so the visible groups of every column fit the score rows, on the same last table page.
+[[nodiscard]] constexpr std::int32_t index_context(std::int32_t context) noexcept {
+    return (context + 3) & ~3;
+}
+
+// The pinned host frame of one MTP round: B rows in ascending lane order of T = K + 1 columns,
+// uploaded by one copy at the head of the round. The accept Op advances `lengths` and `anchors`
+// in the device copy; the next round's upload replaces them. Slot indices name QSA tail slots:
+// L lanes, then L verify scratch slots, then (draft layer only) L draft scratch slots.
+struct SpecIngress {
+    std::int32_t anchors[kMaximumConcurrency];
+    std::int32_t frontiers[kMaximumConcurrency]; // F, the anchor's position
+    std::int32_t lengths[kMaximumConcurrency];   // F, advanced to F + L by the accept Op
+    std::int32_t extents[kMaximumConcurrency];   // drafts offered in this round
+    std::int32_t valid[kMaximumConcurrency];     // extents + 1
+    std::int32_t lanes[kMaximumConcurrency];
+    std::int32_t budgets[kMaximumConcurrency]; // generated tokens remaining
+    std::int32_t rope_deltas[kMaximumConcurrency];
+    std::int32_t conv_slots[kMaximumConcurrency];             // b * T, the row's verify window
+    std::int32_t drafts[kMaximumMtpDrafts * kMaximumConcurrency]; // [K,B]
+    std::int32_t ids[kMaximumVerifyColumns];                     // [T,B] anchor, drafts, anchor
+    std::int32_t positions[kMaximumVerifyColumns];               // [T,B]
+    std::int32_t rope[3 * kMaximumVerifyColumns];                // planes at stride T * B
+    std::int32_t conv_gather[kMaximumVerifyColumns];             // the lane of each column
+    std::int32_t tail_slots[2 * kMaximumConcurrency];  // main verify (lane, L + b)
+    std::int32_t mtp_slots[2 * kMaximumConcurrency];   // draft-layer verify (lane, L + b)
+    std::int32_t draft_carry[2 * kMaximumConcurrency]; // (lane, 2L + b)
+    std::int32_t draft_slots[2 * kMaximumConcurrency]; // (2L + b, 2L + b)
+    std::int32_t segments[2 * kMaximumConcurrency];    // PLE (first column, length) per lane
+    ops::SamplingConfig sampling[kMaximumConcurrency];
+};
+
+// What one MTP round (or a prefill's draft chain) returns, by one copy at its end.
+struct SpecEgress {
+    std::int32_t licensed[kMaximumVerifyColumns]; // [T,B]
+    std::int32_t counts[kMaximumConcurrency];
+    std::int32_t accepted[kMaximumConcurrency];
+    std::int32_t drafts[kMaximumMtpDrafts * kMaximumConcurrency]; // [B,K], step-major
+};
+
+// The device controls of a resolution's commit, indexed by round row unless noted.
+struct CommitIngress {
+    std::int32_t starts[kMaximumConcurrency];      // F
+    std::int32_t ends[kMaximumConcurrency];        // F + committed
+    std::int32_t slots[2 * kMaximumConcurrency];   // (lane, lane)
+    std::int32_t commits[2 * kMaximumConcurrency]; // per lane: (first column, committed)
+    std::int32_t ngram[2 * kMaximumConcurrency];   // per lane: the last two executed ids
+};
+
+// The device controls of one draft-layer call outside a round (a prefill block, the bridge, or
+// one draft step): positions [n], rope planes at stride n, then start, lane and tail slots.
+struct MtpCallIo {
+    std::int32_t positions[kMtpBlock];
+    std::int32_t rope[3 * kMtpBlock];
+    std::int32_t start;
+    std::int32_t lane;
+    std::int32_t slots[2];
+};
 
 [[nodiscard]] inline std::uint32_t pages_for_tokens(std::uint32_t tokens) noexcept {
     const auto page = static_cast<std::uint32_t>(kPagedKVPageSize);
@@ -169,20 +274,95 @@ struct PersistentLayout {
     LayoutRegion sampling;     // ops::SamplingConfig [lanes]
     LayoutRegion ingress;      // DecodeIngress
     TensorRegion sampled;      // I32 [kMaximumConcurrency]: a decode round's tokens
+
+    // MTP only. QSA tails above hold 2L slots per layer (lanes, then verify scratch).
+    TensorRegion mtp_tails;       // BF16 [kQsaTailWords, 3L]: lanes, verify and draft scratch
+    TensorRegion tail_hidden;     // BF16 [residual, L]: pre-mixer residual of the last position
+    TensorRegion ngram_scratch;   // I32 [2, L]: the n-gram history a verify span advances
+    TensorRegion spec_scratch;    // I32 round intermediates (spec_scratch_ints)
+    LayoutRegion spec_ingress;    // SpecIngress
+    LayoutRegion spec_egress;     // SpecEgress
+    LayoutRegion commit_ingress;  // CommitIngress
+    LayoutRegion mtp_io;          // MtpCallIo [mtp_io_calls]
     std::size_t bytes = 0;
 };
+
+// MTP only: what a round records for its resolution. They live from the verify of one round to
+// its resolve_pending_batch, which the executor calls next with no Program call in between, so
+// they occupy the workspace tail: rounds and resolution keep their arena use below it, and a
+// prefill span may overwrite it.
+template <class Variant>
+struct RoundRecordLayout {
+    std::optional<GdnReplayRecordLayout> replay; // GDN records of the round's T columns
+    TensorRegion index_records; // BF16 [index_rows, T*L, qsa_layers + 1]: indexer inputs
+    TensorRegion ple_window;    // BF16 [residual, T*L]: normalized PLE mix columns
+    std::size_t bytes = 0;
+};
+
+template <class Variant>
+[[nodiscard]] RoundRecordLayout<Variant> plan_round_records(const PlanInputs& inputs) {
+    using Text = typename Variant::TextConfig;
+    RoundRecordLayout<Variant> out;
+    if (inputs.features.mtp_drafts == 0) { return out; }
+    const auto lanes   = static_cast<std::int32_t>(inputs.max_concurrency);
+    const auto width   = static_cast<std::int32_t>(inputs.features.mtp_drafts) + 1;
+    const auto columns = width * lanes;
+    LayoutBuilder builder;
+    out.replay = plan_gdn_replay_records(
+        builder, GdnReplayRecordSpec{.layers          = Text::gdn_layers,
+                                     .record_capacity = lanes,
+                                     .width           = width,
+                                     .conv_channels   = Text::conv_dim,
+                                     .qk_heads        = Text::gdn_qk_heads,
+                                     .value_heads     = Text::gdn_v_heads,
+                                     .key_dim         = Text::gdn_head_dim,
+                                     .value_dim       = Text::gdn_head_dim});
+    out.index_records = builder.add_tensor(
+        DType::BF16, {Text::index_rows, columns, Text::qsa_layers + 1}, 256, "qwen4.index_records");
+    out.ple_window =
+        builder.add_tensor(DType::BF16, {Text::residual, columns}, 256, "qwen4.ple_window");
+    out.bytes = builder.finish(256, "qwen4.round_records");
+    return out;
+}
+
+// Draft-layer calls one prefill span or bridge may stage before the host synchronizes.
+[[nodiscard]] inline std::int32_t mtp_io_calls(const PlanInputs& inputs) noexcept {
+    return static_cast<std::int32_t>((inputs.prefill_chunk + kMtpBlock - 1) / kMtpBlock +
+                                     kMaximumMtpDrafts + 1U);
+}
+
+// I32 round intermediates, at these offsets: target tokens and alignment ids [T,B]; next extents
+// [B]; draft positions, rope coordinates and validity [B, max(K-1,1)]; one draft step's rope
+// planes [B,3].
+struct SpecScratch {
+    static constexpr auto kColumns = static_cast<std::int32_t>(kMaximumVerifyColumns);
+    static constexpr auto kRows    = static_cast<std::int32_t>(kMaximumConcurrency);
+    static constexpr auto kSteps   = static_cast<std::int32_t>(kMaximumMtpDrafts);
+    static constexpr std::int32_t targets    = 0;
+    static constexpr std::int32_t alignment  = kColumns;
+    static constexpr std::int32_t extents    = 2 * kColumns;
+    static constexpr std::int32_t positions  = extents + kRows;
+    static constexpr std::int32_t rope       = positions + kRows * kSteps;
+    static constexpr std::int32_t valid      = rope + kRows * kSteps;
+    static constexpr std::int32_t step_rope  = valid + kRows * kSteps;
+    static constexpr std::int32_t ints       = step_rope + 3 * kRows;
+};
+[[nodiscard]] constexpr std::int32_t spec_scratch_ints() noexcept { return SpecScratch::ints; }
 
 template <class Variant>
 [[nodiscard]] PersistentLayout<Variant> plan_persistent(const PlanInputs& inputs,
                                                         std::uint32_t page_groups) {
     using Text = typename Variant::TextConfig;
-    const auto lanes = static_cast<std::int32_t>(inputs.max_concurrency);
+    const auto lanes  = static_cast<std::int32_t>(inputs.max_concurrency);
+    const auto drafts = inputs.features.mtp_drafts;
+    const bool mtp    = drafts != 0;
     LayoutBuilder builder;
     PersistentLayout<Variant> out;
+    // The draft layer's QSA KV is the pool's last layer: it shares the block tables and pages.
     out.kv = plan_layered_paged_kv_cache(
         builder, LayeredPagedKVCacheSpec{
-                     .layers               = static_cast<std::uint32_t>(Text::qsa_layers),
-                     .capacity             = inputs.capacity,
+                     .layers   = static_cast<std::uint32_t>(Text::qsa_layers) + (mtp ? 1U : 0U),
+                     .capacity = inputs.capacity,
                      .kv_heads             = Text::kv_heads,
                      .head_dim             = Text::head_dim,
                      .dtype                = inputs.codec.dtype,
@@ -205,8 +385,9 @@ template <class Variant>
         DType::FP32,
         {Text::gdn_head_dim * Text::gdn_head_dim, Text::gdn_v_heads, lanes, Text::gdn_layers}, 256,
         "qwen4.gdn_recurrent");
-    out.tails = builder.add_tensor(DType::BF16, {ops::kQsaTailWords, lanes, Text::qsa_layers}, 256,
-                                   "qwen4.qsa_tails");
+    out.tails = builder.add_tensor(DType::BF16,
+                                   {ops::kQsaTailWords, (mtp ? 2 : 1) * lanes, Text::qsa_layers},
+                                   256, "qwen4.qsa_tails");
     out.ngram = builder.add_tensor(DType::I32, {2, lanes}, 256, "qwen4.ngram_history");
     out.ple_history = builder.add_tensor(DType::BF16, {Text::residual, Text::ple_history, lanes},
                                          256, "qwen4.ple_history");
@@ -224,6 +405,22 @@ template <class Variant>
     out.ingress  = builder.add(sizeof(DecodeIngress), 256, "qwen4.decode_ingress");
     out.sampled  = builder.add_tensor(DType::I32, {static_cast<std::int32_t>(kMaximumConcurrency)},
                                       256, "qwen4.decode_sampled");
+    if (mtp) {
+        out.mtp_tails = builder.add_tensor(DType::BF16, {ops::kQsaTailWords, 3 * lanes}, 256,
+                                           "qwen4.mtp_tails");
+        out.tail_hidden =
+            builder.add_tensor(DType::BF16, {Text::residual, lanes}, 256, "qwen4.tail_hidden");
+        out.ngram_scratch =
+            builder.add_tensor(DType::I32, {2, lanes}, 256, "qwen4.ngram_scratch");
+        out.spec_scratch =
+            builder.add_tensor(DType::I32, {spec_scratch_ints()}, 256, "qwen4.spec_scratch");
+        out.spec_ingress   = builder.add(sizeof(SpecIngress), 256, "qwen4.spec_ingress");
+        out.spec_egress    = builder.add(sizeof(SpecEgress), 256, "qwen4.spec_egress");
+        out.commit_ingress = builder.add(sizeof(CommitIngress), 256, "qwen4.commit_ingress");
+        out.mtp_io         = builder.add(sizeof(MtpCallIo) * static_cast<std::size_t>(
+                                                         mtp_io_calls(inputs)),
+                                         256, "qwen4.mtp_io");
+    }
     out.bytes    = builder.finish(256, "qwen4.persistent");
     return out;
 }
@@ -322,8 +519,9 @@ struct HeadBuffers {
     }
 };
 
-// Op transient capacities over every prefill width in [1, chunk] (one lane) and every decode
-// batch of B in [1, max_concurrency] rows of one column, fixed at startup.
+// Op transient capacities over every prefill width in [1, chunk] (one lane), every decode batch
+// of B in [1, max_concurrency] rows of T columns (T = K + 1 with MTP, else 1), and with MTP every
+// draft-layer call of up to max(kMtpBlock, B * T) columns, fixed at startup.
 struct StageWorkspace {
     std::size_t hc   = 0;
     std::size_t qsa  = 0;
@@ -331,62 +529,92 @@ struct StageWorkspace {
     std::size_t ple  = 0;
     std::size_t moe  = 0;
     std::size_t head = 0;
+    std::size_t mtp  = 0; // the draft-layer stem's projections
 };
+
+// The widest draft-layer call: a prefill block or a round's verified columns.
+[[nodiscard]] inline std::int32_t mtp_call_columns(const PlanInputs& inputs) noexcept {
+    if (inputs.features.mtp_drafts == 0) { return 0; }
+    const auto verify = static_cast<std::int32_t>(inputs.max_concurrency) *
+                        static_cast<std::int32_t>(inputs.features.mtp_drafts + 1U);
+    return std::max(std::min(kMtpBlock, static_cast<std::int32_t>(inputs.prefill_chunk)), verify);
+}
 
 template <class Variant>
 [[nodiscard]] StageWorkspace stage_workspace(const PlanInputs& inputs) {
-    using Text         = typename Variant::TextConfig;
-    const auto chunk   = static_cast<std::int32_t>(inputs.prefill_chunk);
-    const auto batch   = static_cast<std::int32_t>(inputs.max_concurrency);
-    const auto columns = std::max(chunk, batch); // the widest span of either kind
-    const auto widest  = std::max(columns, kReadoutBlock);
-    const auto context = static_cast<int>(inputs.capacity);
-    const auto prefill = TextPhase::Prefill;
-    const auto verify  = TextPhase::Verify;
-    const auto policy  = ops::LinearPolicy::A16Only;
+    using Text          = typename Variant::TextConfig;
+    const auto chunk    = static_cast<std::int32_t>(inputs.prefill_chunk);
+    const auto batch    = static_cast<std::int32_t>(inputs.max_concurrency);
+    const auto width    = static_cast<std::int32_t>(inputs.features.mtp_drafts) + 1;
+    const auto decode   = batch * width; // the widest decode round
+    const auto columns  = std::max(chunk, decode); // the widest span of either kind
+    const auto widest   = std::max(columns, kReadoutBlock);
+    const auto context  = index_context(static_cast<std::int32_t>(inputs.capacity));
+    const auto prefill  = TextPhase::Prefill;
+    const auto verify   = TextPhase::Verify;
+    const auto policy   = ops::LinearPolicy::A16Only;
+    const auto mtp_cols = mtp_call_columns(inputs);
     StageWorkspace out;
     out.hc  = ops::gated_residual_workspace_capacity_bytes(1, widest);
     out.qsa = std::max({Variant::qsa_projection_workspace_capacity_bytes(prefill, 1, columns),
-                        Variant::qsa_projection_workspace_capacity_bytes(verify, 1, batch),
+                        Variant::qsa_projection_workspace_capacity_bytes(verify, 1, decode),
                         ops::qsa_index_select_workspace_capacity_bytes(1, context, 1, chunk),
                         ops::sparse_gqa_attention_workspace_capacity_bytes(1, 1, chunk),
                         Variant::attention_output_projection_workspace_capacity_bytes(prefill, 1,
                                                                                       columns),
                         Variant::attention_output_projection_workspace_capacity_bytes(verify, 1,
-                                                                                      batch)});
+                                                                                      decode)});
     for (std::int32_t rows = 1; rows <= batch; ++rows) {
-        out.qsa = std::max({out.qsa,
-                            ops::qsa_index_select_workspace_capacity_bytes(rows, context, 1, 1),
-                            ops::sparse_gqa_attention_workspace_capacity_bytes(rows, 1, 1)});
+        out.qsa = std::max(
+            {out.qsa, ops::qsa_index_select_workspace_capacity_bytes(rows, context, 1, width),
+             ops::sparse_gqa_attention_workspace_capacity_bytes(rows, 1, width)});
     }
     out.gdn = std::max({Variant::gdn_input_projection_workspace_capacity_bytes(prefill, 1, columns),
-                        Variant::gdn_input_projection_workspace_capacity_bytes(verify, 1, batch),
+                        Variant::gdn_input_projection_workspace_capacity_bytes(verify, 1, decode),
                         ops::gated_delta_net_workspace_capacity_bytes(
                             Text::gdn_qk_heads, Text::gdn_v_heads, true, 1, chunk),
                         Variant::gdn_output_projection_workspace_capacity_bytes(prefill, 1,
                                                                                 columns),
-                        Variant::gdn_output_projection_workspace_capacity_bytes(verify, 1, batch)});
+                        Variant::gdn_output_projection_workspace_capacity_bytes(verify, 1,
+                                                                                decode)});
     out.ple = std::max({ops::ple_mix_workspace_bytes(ops::PleMixForm::UpdateHistory, 1, columns),
                         ops::linear_workspace_capacity_bytes(QType::W8G32_F16S, Text::residual,
                                                              Text::hidden, policy, 1, columns),
                         ops::linear_workspace_capacity_bytes(QType::W8G32_F16S, Text::hidden,
                                                              Text::hidden, policy, 1, columns)});
     out.moe  = std::max(Variant::post_mixer_workspace_capacity_bytes(prefill, 1, columns),
-                        Variant::post_mixer_workspace_capacity_bytes(verify, 1, batch));
+                        Variant::post_mixer_workspace_capacity_bytes(verify, 1, decode));
     out.head = std::max(ops::linear_workspace_capacity_bytes(QType::Q6G64_F16S, Text::vocab_rows,
                                                              Text::hidden, policy, 1,
-                                                             std::max(kReadoutBlock, batch)),
+                                                             std::max(kReadoutBlock, decode)),
                         ops::sampling_workspace_capacity_bytes(Text::token_domain, 1, batch));
+    if (width > 1) {
+        const auto drafts = static_cast<std::int32_t>(inputs.features.mtp_drafts);
+        out.ple  = std::max(out.ple, ops::ple_mix_workspace_bytes(ops::PleMixForm::RecordWindow, 1,
+                                                                  decode));
+        out.head = std::max(out.head, ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
+                                          Text::token_domain, drafts, drafts, 1, batch));
+        out.mtp  = ops::linear_workspace_capacity_bytes(QType::W8G32_F16S, Text::hidden,
+                                                        Text::hidden, policy, 1,
+                                                        Text::hc_streams * mtp_cols);
+        out.hc   = std::max(out.hc, ops::gated_residual_workspace_capacity_bytes(1, mtp_cols));
+        out.qsa  = std::max({out.qsa,
+                             Variant::qsa_projection_workspace_capacity_bytes(prefill, 1, mtp_cols),
+                             Variant::attention_output_projection_workspace_capacity_bytes(
+                                 prefill, 1, mtp_cols)});
+        out.moe  = std::max(out.moe,
+                            Variant::post_mixer_workspace_capacity_bytes(prefill, 1, mtp_cols));
+    }
     return out;
 }
 
+// Peak arena use of a span of `chunk` columns: its buffers, one scoped stage at a time, the
+// readout, then with MTP a draft-layer call. A verify span also holds the GDN scratch windows.
 template <class Variant>
-[[nodiscard]] std::size_t workspace_bytes(const PlanInputs& inputs) {
+[[nodiscard]] std::size_t span_workspace_peak(const PlanInputs& inputs,
+                                              const StageWorkspace& stages, std::int32_t chunk,
+                                              bool verify) {
     using Text = typename Variant::TextConfig;
-    const auto chunk =
-        std::max(static_cast<std::int32_t>(inputs.prefill_chunk),
-                 static_cast<std::int32_t>(inputs.max_concurrency));
-    const StageWorkspace stages = stage_workspace<Variant>(inputs);
     WorkspaceLayoutBuilder builder;
     (void)SpanBuffers<Text>::alloc(builder, chunk);
     (void)builder.alloc_bytes(std::max<std::size_t>(stages.hc, 1));
@@ -399,6 +627,7 @@ template <class Variant>
         auto scope = builder.scope();
         (void)GdnBuffers<Text>::alloc(builder, chunk);
         (void)builder.alloc_bytes(std::max<std::size_t>(stages.gdn, 1));
+        if (verify) { (void)builder.alloc(DType::BF16, {Text::conv_dim, Text::conv_state, chunk}); }
     }
     {
         auto scope = builder.scope();
@@ -411,10 +640,65 @@ template <class Variant>
     }
     {
         auto scope = builder.scope();
-        (void)HeadBuffers<Text>::alloc(builder, kReadoutBlock);
+        (void)HeadBuffers<Text>::alloc(builder, verify ? chunk : kReadoutBlock);
         (void)builder.alloc_bytes(std::max<std::size_t>(stages.head, 1));
     }
+    if (inputs.features.mtp_drafts != 0) {
+        // A draft-layer call while the span's buffers live (mtp_round, mtp_prefill, mtp_bridge):
+        // the selected draft residual, the call's hidden input and output residual, then
+        // mtp_layer's own buffers with one scoped stage at a time, or the proposal head.
+        const auto columns = mtp_call_columns(inputs);
+        const auto rows    = static_cast<std::int32_t>(inputs.max_concurrency);
+        auto scope         = builder.scope();
+        (void)builder.alloc(DType::BF16, {Text::residual, rows});
+        (void)builder.alloc(DType::BF16, {Text::residual, columns});
+        (void)builder.alloc(DType::BF16, {Text::residual, columns});
+        {
+            auto layer = builder.scope();
+            {
+                auto stem = builder.scope();
+                (void)builder.alloc(DType::BF16, {Text::hidden, columns});
+                (void)builder.alloc(DType::BF16, {Text::hidden, columns});
+                (void)builder.alloc(DType::BF16, {Text::residual, columns});
+                (void)builder.alloc_bytes(std::max<std::size_t>(stages.mtp, 1));
+            }
+            (void)builder.alloc(DType::BF16, {Text::hidden, columns});
+            (void)builder.alloc(DType::BF16, {Text::hidden, columns});
+            (void)builder.alloc(DType::FP32, {Text::hc_streams, columns});
+            (void)builder.alloc(DType::FP32, {Text::hc_streams, columns});
+            {
+                auto stage = builder.scope();
+                (void)QsaBuffers<Text>::alloc(builder, columns);
+                (void)builder.alloc_bytes(std::max<std::size_t>(stages.qsa, 1));
+            }
+            {
+                auto stage = builder.scope();
+                (void)builder.alloc_bytes(std::max<std::size_t>(stages.moe, 1));
+            }
+        }
+        {
+            auto head = builder.scope();
+            (void)HeadBuffers<Text>::alloc(builder, rows);
+            (void)builder.alloc_bytes(std::max<std::size_t>(stages.head, 1));
+        }
+    }
     return builder.peak_bytes(256);
+}
+
+// The larger of a prefill span's peak and, with MTP, a verify round's peak below the round records
+// at the workspace tail (plan_round_records).
+template <class Variant>
+[[nodiscard]] std::size_t workspace_bytes(const PlanInputs& inputs) {
+    const StageWorkspace stages = stage_workspace<Variant>(inputs);
+    const auto prefill          = static_cast<std::int32_t>(inputs.prefill_chunk);
+    std::size_t bytes           = span_workspace_peak<Variant>(inputs, stages, prefill, false);
+    if (inputs.features.mtp_drafts != 0) {
+        const auto verify = static_cast<std::int32_t>(inputs.max_concurrency) *
+                            static_cast<std::int32_t>(inputs.features.mtp_drafts + 1U);
+        bytes = std::max(bytes, span_workspace_peak<Variant>(inputs, stages, verify, true) +
+                                    plan_round_records<Variant>(inputs).bytes);
+    }
+    return bytes;
 }
 
 template <class Variant>
@@ -468,7 +752,9 @@ build_sequence_plan(const PlanInputs& inputs, std::uint32_t page_groups) {
     plan->persistent_bytes         = plan_persistent<Variant>(inputs, page_groups).bytes;
     plan->workspace_bytes          = workspace_bytes<Variant>(inputs);
     plan->graph_allowance_bytes =
-        inputs.use_cuda_graph ? kGraphAllowancePerBatch * inputs.max_concurrency : 0;
+        inputs.use_cuda_graph ? graph_allowance_per_batch(inputs.features.mtp_drafts) *
+                                    inputs.max_concurrency
+                              : 0;
     plan->device_reservation_bytes =
         plan->persistent_bytes + plan->workspace_bytes + plan->graph_allowance_bytes;
     return plan;
@@ -521,6 +807,16 @@ struct LaneState {
     std::uint32_t reuse_base = 0;
     std::vector<std::uint32_t> capture_frontiers;
     std::vector<CapturedContinuation> captured;
+
+    // MTP. The draft layer has run every position below mtp_frontier, the next one it runs: the
+    // execution frontier after a decode round or the bridge, one less inside a prompt (its pair
+    // with the next token waits for that token). `drafts` are the next round's proposals.
+    std::uint32_t mtp_frontier = 0;
+    std::array<TokenId, kMaximumMtpDrafts> drafts{};
+    std::uint32_t pending_offered  = 0; // drafts the pending round offered
+    std::uint32_t pending_produced = 0; // tokens it licensed
+    std::array<TokenId, kMaximumVerifyWidth> pending_tokens{};
+    SpeculativeStats speculative;
 };
 
 // The per-lane synchronization of continuation transfers.
@@ -543,6 +839,10 @@ public:
     virtual void readout(std::uint32_t /*first_position*/, const Tensor& /*hidden*/,
                          const Tensor& /*logits*/) {}
     [[nodiscard]] virtual bool every_position() const { return false; }
+    // With `every_position` and MTP, the draft head's logits BF16 [vocab_rows, R] of a prefill
+    // span's draft-layer pairs [first_pair, first_pair + R): pair p reads the residual at p and
+    // token p + 1, and predicts token p + 2.
+    virtual void draft_readout(std::uint32_t /*first_pair*/, const Tensor& /*logits*/) {}
 };
 
 class RoundFault final : public std::runtime_error {
@@ -579,7 +879,21 @@ public:
           ngram_params(ops::make_ngram_parameters(Text::vocab_rows, Text::eos_token,
                                                   Text::ple_base, 0, Text::ple_seed)),
           decode_profiles(decode_graph_profiles(plan.inputs.capacity)),
-          graph_allowance_bytes(plan.graph_allowance_bytes) {
+          graph_allowance_bytes(plan.graph_allowance_bytes),
+          drafts(plan.inputs.features.mtp_drafts),
+          verify_width(static_cast<std::int32_t>(plan.inputs.features.mtp_drafts) + 1),
+          headroom(mtp_headroom(plan.inputs.features.mtp_drafts)),
+          tail_slot_count(static_cast<std::size_t>(plan.inputs.max_concurrency) *
+                          (plan.inputs.features.mtp_drafts == 0 ? 1U : 2U)),
+          lane_state_bytes(Text::gdn_layers * (kConvRun + kRecurrentRun) +
+                           Text::qsa_layers * kTailRun + kNgramRun + kPleRun +
+                           (plan.inputs.features.mtp_drafts == 0 ? 0U : kTailRun + kHiddenRun)),
+          spec_in_host(drafts_enabled(plan) ? sizeof(SpecIngress) : 1),
+          spec_out_host(drafts_enabled(plan) ? sizeof(SpecEgress) : 1),
+          commit_host(drafts_enabled(plan) ? sizeof(CommitIngress) : 1),
+          mtp_io_host(drafts_enabled(plan) ? sizeof(MtpCallIo) * static_cast<std::size_t>(
+                                                                    mtp_io_calls(plan.inputs))
+                                           : 1) {
         const DeviceSpan backing = persistent.alloc_bytes(layout.bytes, 256);
         kv.emplace(backing, layout.kv);
         conv         = layout.conv.bind(backing);
@@ -598,11 +912,29 @@ public:
         sampled        = layout.sampled.bind(backing);
         ingress        = static_cast<DecodeIngress*>(ingress_host.data());
         *ingress       = DecodeIngress{};
+        if (drafts != 0) {
+            mtp_tails     = layout.mtp_tails.bind(backing);
+            tail_hidden   = layout.tail_hidden.bind(backing);
+            ngram_scratch = layout.ngram_scratch.bind(backing);
+            spec_scratch  = layout.spec_scratch.bind(backing);
+            const RoundRecordLayout<Variant> records = plan_round_records<Variant>(plan.inputs);
+            round_limit = workspace.capacity() - records.bytes;
+            const DeviceSpan tail{static_cast<std::byte*>(workspace.base()) + round_limit,
+                                  records.bytes};
+            index_records = records.index_records.bind(tail);
+            ple_window    = records.ple_window.bind(tail);
+            replay.emplace(tail, *records.replay);
+            spec_in_device     = layout.spec_ingress.bind(backing).data;
+            spec_out_device    = layout.spec_egress.bind(backing).data;
+            commit_device      = layout.commit_ingress.bind(backing).data;
+            mtp_io_device      = layout.mtp_io.bind(backing).data;
+            *spec_in()         = SpecIngress{};
+        }
         CUDA_CHECK(cudaMemsetAsync(backing.data, 0, backing.bytes, device.stream));
-        index_keys.reserve(Text::qsa_layers);
+        const std::uint32_t kv_layers = kv->layers();
+        index_keys.reserve(kv_layers);
         const auto pages = static_cast<std::int32_t>(kv->pool().page_group_count());
-        for (std::uint32_t layer = 0; layer < static_cast<std::uint32_t>(Text::qsa_layers);
-             ++layer) {
+        for (std::uint32_t layer = 0; layer < kv_layers; ++layer) {
             index_keys.emplace_back(kv->aux_plane(layer, 0).data, DType::BF16,
                                     std::initializer_list<std::int32_t>{
                                         Text::index_dim, kPagedKVPageSize / Text::index_ratio,
@@ -616,11 +948,16 @@ public:
             .pool                 = &kv->pool(),
             .qsa_layers           = static_cast<std::uint32_t>(Text::qsa_layers),
             .gdn_layers           = static_cast<std::uint32_t>(Text::gdn_layers),
-            .lane_bytes           = kLaneStateBytes,
+            .lane_bytes           = lane_state_bytes,
             .token_domain         = static_cast<std::uint32_t>(Text::token_domain)});
         checkpoint_host.reserve(max_concurrency);
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
-            checkpoint_host.emplace_back(kLaneStateBytes);
+            checkpoint_host.emplace_back(lane_state_bytes);
+            lanes[lane].speculative = runtime::initial_speculative_stats(
+                drafts == 0 ? SpeculativeBackend::None : SpeculativeBackend::Mtp, drafts);
+        }
+        if (drafts != 0 && model.features.mtp_drafts == 0) {
+            throw std::invalid_argument("Qwen4 MTP requires a model loaded with its draft layer");
         }
         validate_graph_profiles(decode_profiles, capacity - 1U, "Qwen4 decode");
         device.synchronize();
@@ -656,7 +993,9 @@ public:
         auto base                             = std::make_unique<RequestBasePlanImpl<Variant>>();
         base->summary.prompt_tokens           = static_cast<std::uint32_t>(size);
         base->summary.requested_output_tokens = options.requested_output_tokens;
-        const std::uint32_t capacity_output   = capacity - base->summary.prompt_tokens + 1U;
+        const std::uint32_t capacity_output =
+            base->summary.prompt_tokens < capacity ? capacity - base->summary.prompt_tokens + 1U
+                                                   : 1U;
         base->summary.effective_output_tokens =
             std::min(options.requested_output_tokens, capacity_output);
         base->summary.effective_limit_reason = options.requested_output_tokens <= capacity_output
@@ -675,7 +1014,8 @@ public:
                                                    ? 0U
                                                    : base->summary.effective_output_tokens - 1U;
         const auto reach                     = [&](std::uint32_t output) {
-            return pages_for_tokens(std::min(capacity, base->summary.prompt_tokens + output));
+            return pages_for_tokens(
+                std::min(capacity, base->summary.prompt_tokens + output + headroom));
         };
         base->kv_page_entitlement = reach(std::min(full_output, kDecodeReservationWindow));
         base->kv_page_ceiling     = reach(full_output);
@@ -809,6 +1149,7 @@ public:
                 state.kv.emplace(kv->pool().reserve(plan.kv_page_entitlement));
                 state.kv->bind_row(static_cast<std::int32_t>(lane), device.stream);
                 reset_lane_state(lane);
+                state.mtp_frontier = 0;
             } else {
                 const bool append = plan.reuse == PrefixReusePath::AppendAtFrontier;
                 if (!state.retained || !state.kv ||
@@ -820,6 +1161,9 @@ public:
                 if (!append) {
                     buffer_to_pieces(lane_pieces(lane), checkpoint_host[lane].data(),
                                      device.stream);
+                    // A checkpoint is captured before the bridge: the draft layer waits for the
+                    // prompt's next token there.
+                    state.mtp_frontier = drafts == 0 ? 0U : plan.reuse_base - 1U;
                 }
                 state.kv->trim_tokens(plan.reuse_base);
                 state.kv->set_page_entitlement(
@@ -827,7 +1171,8 @@ public:
                 state.checkpoint = {};
             }
             state.retained = false;
-            state.kv->materialize_tokens(prompt_tokens, device.stream);
+            state.kv->materialize_tokens(std::min(capacity, prompt_tokens + headroom),
+                                         device.stream);
             install_sampling(lane, plan.sampling);
             state.ledger.assign(prompt.token_ids.begin(), prompt.token_ids.end());
             state.identity.assign(prompt);
@@ -835,6 +1180,8 @@ public:
             state.execution_frontier = 0;
             state.ledger_frontier    = 0;
             state.timings            = {};
+            state.speculative        = runtime::initial_speculative_stats(
+                drafts == 0 ? SpeculativeBackend::None : SpeculativeBackend::Mtp, drafts);
             state.kv_page_ceiling    = plan.kv_page_ceiling;
             state.pending            = PendingKind::None;
             state.prompt_tokens      = prompt_tokens;
@@ -907,7 +1254,11 @@ public:
                 state.ledger.size() != state.ledger_frontier) {
                 throw std::logic_error("decode batch row is not decode-ready");
             }
+            if (drafts != 0 && state.mtp_frontier != state.execution_frontier) {
+                throw std::logic_error("MTP decode row's draft layer is not at its frontier");
+            }
         }
+        if (drafts != 0) { return decode_mtp_batch(batch_lanes, budgets); }
         const auto start = Clock::now();
         try {
             // Columns run in ascending lane order: the PLE segment table then tiles the batch
@@ -977,6 +1328,10 @@ public:
             cancelled.size() != batch_lanes.size()) {
             throw std::invalid_argument("pending batch resolution has inconsistent membership");
         }
+        if (drafts != 0) {
+            resolve_mtp_batch(batch_lanes, accepted, terminal, cancelled);
+            return;
+        }
         for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
             const std::uint32_t lane = batch_lanes[row];
             require_lane(lane);
@@ -1012,13 +1367,14 @@ public:
         if (lane >= max_concurrency) { return false; }
         LaneState& state = lanes[lane];
         if (!state.kv || !state.kv->valid()) { return false; }
-        const auto required_tokens   = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            capacity, static_cast<std::uint64_t>(state.execution_frontier) + 1ULL));
+        const auto required_tokens = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            capacity, static_cast<std::uint64_t>(state.execution_frontier) + 1ULL + headroom));
         const std::uint32_t required = pages_for_tokens(required_tokens);
         const std::uint32_t current  = state.kv->page_entitlement();
         if (required <= current) { return true; }
         if (required > state.kv_page_ceiling) { return false; }
-        const std::uint32_t chunked = std::min(capacity, required_tokens + kDecodeGrowthChunkTokens);
+        const std::uint32_t chunked =
+            std::min(capacity, required_tokens + kDecodeGrowthChunkTokens);
         for (const std::uint32_t tokens : {chunked, required_tokens}) {
             const std::uint32_t pages = std::max(
                 current, std::clamp(pages_for_tokens(tokens), required, state.kv_page_ceiling));
@@ -1043,7 +1399,7 @@ public:
         if (!has_retained_lane(lane) || !lanes[lane].kv) { return 0; }
         return static_cast<std::size_t>(lanes[lane].kv->mapped_page_count()) *
                    kv->pool().page_payload_bytes() +
-               kLaneStateBytes;
+               lane_state_bytes;
     }
 
     [[nodiscard]] std::size_t retained_lane_reused_bytes(std::uint32_t lane,
@@ -1054,7 +1410,7 @@ public:
         }
         return static_cast<std::size_t>(pages_for_tokens(plan.impl_->reuse_base)) *
                    kv->pool().page_payload_bytes() +
-               kLaneStateBytes;
+               lane_state_bytes;
     }
 
     void evict_retained_lane(std::uint32_t lane) noexcept {
@@ -1209,9 +1565,9 @@ public:
             }
         } catch (...) { return Failure::MetadataMismatch; }
         if (decoded.text_kv.valid_tokens != facts.frontier ||
-            decoded.lane.size() != kLaneStateBytes ||
+            decoded.lane.size() != lane_state_bytes ||
             decoded.checkpoint.has_value() != facts.boundary.has_value() ||
-            (decoded.checkpoint && decoded.checkpoint->size() != kLaneStateBytes)) {
+            (decoded.checkpoint && decoded.checkpoint->size() != lane_state_bytes)) {
             return Failure::MetadataMismatch;
         }
         const std::uint32_t pages =
@@ -1389,6 +1745,36 @@ public:
     const std::vector<GraphExecutionProfile> decode_profiles;
     DecodeGraphFamily graphs;
     const std::size_t graph_allowance_bytes;
+
+    // ------------------------------------------------------------------------------- MTP
+    // K, T = K + 1, the positions a round writes past the frontier, QSA tail slots per layer,
+    // and the bytes of one lane's fixed state (lane_pieces).
+    const std::uint32_t drafts;
+    const std::int32_t verify_width;
+    const std::uint32_t headroom;
+    const std::size_t tail_slot_count;
+    const std::size_t lane_state_bytes;
+    PinnedHostBuffer spec_in_host;
+    PinnedHostBuffer spec_out_host;
+    PinnedHostBuffer commit_host;
+    PinnedHostBuffer mtp_io_host;
+    void* spec_in_device  = nullptr;
+    void* spec_out_device = nullptr;
+    void* commit_device   = nullptr;
+    void* mtp_io_device   = nullptr;
+    Tensor mtp_tails, tail_hidden, ngram_scratch, spec_scratch;
+    // The round records at the workspace tail, above round_limit (plan_round_records).
+    Tensor index_records, ple_window;
+    std::optional<GdnReplayRecords> replay;
+    std::size_t round_limit = 0;
+    // The last round's rows in ascending lane order, and its licensed tokens and counts in the
+    // caller's row order (the BatchedGeneratedRound it returned).
+    std::array<std::uint32_t, kMaximumConcurrency> round_lanes{};
+    std::int32_t round_rows = 0;
+    std::array<TokenId, kMaximumVerifyColumns> spec_tokens{};
+    std::array<std::int32_t, kMaximumConcurrency> spec_counts{};
+    std::int32_t mtp_calls = 0; // MtpCallIo entries the current prefill step has staged
+
     std::size_t graph_observed_bytes = 0;
     // Qualification hook: the logits BF16 [vocab_rows, B] of the last decode round of B rows, in
     // its column (ascending lane) order. A stable workspace view, valid until the next span.
@@ -1418,8 +1804,9 @@ public:
     //
     // The fixed state of one lane, in image order (continuation_image.h): per GDN layer the
     // convolution window, per GDN layer the recurrent state, per QSA layer the index tail, the
-    // n-gram history and the PLE mix history. Every slot tensor is lane-major inside a layer, so
-    // each is one strided run.
+    // n-gram history and the PLE mix history; with MTP then the draft layer's index tail and the
+    // tail hidden (the pre-mixer residual at mtp_frontier - 1). Every slot tensor is lane-major
+    // inside a layer, so each is one strided run.
 
     static constexpr std::size_t kConvRun =
         sizeof(std::uint16_t) * static_cast<std::size_t>(Text::conv_dim) * Text::conv_state;
@@ -1430,30 +1817,37 @@ public:
     static constexpr std::size_t kNgramRun = sizeof(std::int32_t) * 2U;
     static constexpr std::size_t kPleRun =
         sizeof(std::uint16_t) * static_cast<std::size_t>(Text::residual) * Text::ple_history;
-    static constexpr std::size_t kLaneStateBytes =
-        Text::gdn_layers * (kConvRun + kRecurrentRun) + Text::qsa_layers * kTailRun + kNgramRun +
-        kPleRun;
+    static constexpr std::size_t kHiddenRun =
+        sizeof(std::uint16_t) * static_cast<std::size_t>(Text::residual);
+
+    [[nodiscard]] static bool drafts_enabled(const SequencePlanImpl<Variant>& plan) noexcept {
+        return plan.inputs.features.mtp_drafts != 0;
+    }
 
     [[nodiscard]] std::vector<StatePiece> lane_pieces(std::uint32_t lane) const {
         std::vector<StatePiece> out;
-        out.reserve(5);
+        out.reserve(7);
         std::size_t offset = 0;
-        const auto add = [&](const Tensor& slots, std::size_t run, int layers) {
+        const auto add = [&](const Tensor& slots, std::size_t run, int layers, std::size_t slots_per_layer) {
             out.push_back(StatePiece{.device       = static_cast<std::uint8_t*>(slots.data) +
                                                      static_cast<std::size_t>(lane) * run,
-                                     .device_pitch = run * max_concurrency,
+                                     .device_pitch = run * slots_per_layer,
                                      .offset       = offset,
                                      .host_pitch   = run,
                                      .width        = run,
                                      .height       = static_cast<std::size_t>(layers)});
             offset += run * static_cast<std::size_t>(layers);
         };
-        add(conv, kConvRun, Text::gdn_layers);
-        add(recurrent, kRecurrentRun, Text::gdn_layers);
-        add(tails, kTailRun, Text::qsa_layers);
-        add(ngram, kNgramRun, 1);
-        add(ple_history, kPleRun, 1);
-        if (offset != kLaneStateBytes) {
+        add(conv, kConvRun, Text::gdn_layers, max_concurrency);
+        add(recurrent, kRecurrentRun, Text::gdn_layers, max_concurrency);
+        add(tails, kTailRun, Text::qsa_layers, tail_slot_count);
+        add(ngram, kNgramRun, 1, max_concurrency);
+        add(ple_history, kPleRun, 1, max_concurrency);
+        if (drafts != 0) {
+            add(mtp_tails, kTailRun, 1, max_concurrency);
+            add(tail_hidden, kHiddenRun, 1, max_concurrency);
+        }
+        if (offset != lane_state_bytes) {
             throw std::logic_error("Qwen4 lane state layout does not match its byte count");
         }
         return out;
@@ -1654,17 +2048,18 @@ private:
         out.frontier_metadata = image::encode_frontier(image::FrontierMetadata{
             .execution_frontier = frontier,
             .ledger_frontier    = static_cast<std::uint32_t>(ledger.size()),
-            .rope_delta         = rope_delta});
+            .rope_delta         = rope_delta,
+            .mtp_frontier       = drafts == 0 ? 0U : state.mtp_frontier});
         out.boundary_metadata = image::encode_boundary(boundary);
         image::kCodec.emit_paged(out.segments, image::kTextKvSegment,
                                  export_paged_kv_logical(*state.kv, frontier, transfer, stream));
-        cache::Bytes current(kLaneStateBytes);
+        cache::Bytes current(lane_state_bytes);
         pieces_to_bytes(lane_pieces(lane), current, transfer, stream);
         out.segments.emplace(image::kLaneSegment, std::move(current));
         if (boundary) {
             const std::uint8_t* host = settled_checkpoint_host(lane);
             out.segments.emplace(image::kCheckpointSegment,
-                                 cache::Bytes(host, host + kLaneStateBytes));
+                                 cache::Bytes(host, host + lane_state_bytes));
         }
         return out;
     }
@@ -1691,7 +2086,8 @@ private:
     struct ImageFacts {
         std::uint32_t frontier = 0;
         std::optional<std::uint32_t> boundary;
-        std::int32_t rope_delta = 0;
+        std::int32_t rope_delta    = 0;
+        std::uint32_t mtp_frontier = 0;
         std::vector<TokenId> ledger;
         qwen_vl::ResidentPrefixIdentity identity;
     };
@@ -1705,8 +2101,14 @@ private:
         const image::FrontierMetadata metadata =
             image::decode_frontier(candidate.frontier_metadata);
         ImageFacts facts;
-        facts.frontier   = metadata.execution_frontier;
-        facts.rope_delta = metadata.rope_delta;
+        facts.frontier     = metadata.execution_frontier;
+        facts.rope_delta   = metadata.rope_delta;
+        facts.mtp_frontier = metadata.mtp_frontier;
+        if (drafts == 0 ? facts.mtp_frontier != 0
+                        : facts.mtp_frontier + 1U != facts.frontier &&
+                              facts.mtp_frontier != facts.frontier) {
+            throw std::invalid_argument("continuation image draft-layer frontier is inconsistent");
+        }
         facts.boundary   = image::decode_boundary(candidate.boundary_metadata);
         if (facts.frontier == 0 || facts.frontier > capacity ||
             candidate.frontier_tokens != facts.frontier ||
@@ -1740,10 +2142,10 @@ private:
         return facts;
     }
 
-    [[nodiscard]] static cache::Bytes lane_segment(const cache::ContinuationImage& candidate,
-                                                   std::string_view name) {
+    [[nodiscard]] cache::Bytes lane_segment(const cache::ContinuationImage& candidate,
+                                            std::string_view name) const {
         const auto found = candidate.segments.find(std::string(name));
-        if (found == candidate.segments.end() || found->second.size() != kLaneStateBytes) {
+        if (found == candidate.segments.end() || found->second.size() != lane_state_bytes) {
             throw std::invalid_argument("continuation lane state is missing or missized");
         }
         return found->second;
@@ -1769,6 +2171,7 @@ private:
         state.ledger             = std::move(facts.ledger);
         state.identity           = std::move(facts.identity);
         state.rope_delta         = facts.rope_delta;
+        state.mtp_frontier       = facts.mtp_frontier;
         state.execution_frontier = facts.frontier;
         state.ledger_frontier    = static_cast<std::uint32_t>(state.ledger.size());
         state.prompt.reset();
@@ -1816,9 +2219,21 @@ private:
         const bool last = end == state.prompt_tokens;
         const std::span<const TokenId> ids(state.prompt->token_ids);
         run_span(lane, ids.subspan(begin, end - begin), begin, last);
+        if (last && drafts != 0) {
+            // The turn checkpoint is the state at the prompt end, before the bridge pairs the
+            // last prompt position with the sampled token in the draft layer.
+            if (state.reusable) {
+                capture_checkpoint(lane, end);
+                order_after_checkpoint(lane);
+            }
+            mtp_bridge(lane, end);
+        }
         TokenId token = 0;
         if (last) { token = read_sampled(); }
         device.synchronize();
+        if (last && drafts != 0) {
+            std::copy_n(spec_out()->drafts, drafts, state.drafts.begin());
+        }
         state.cursor = end;
         if (capture != state.capture_frontiers.end() && *capture == end) {
             const std::vector<TokenId> prefix(ids.begin(), ids.begin() + end);
@@ -1828,7 +2243,7 @@ private:
                                      state.rope_delta, std::nullopt, continuation_transfer,
                                      device.stream)});
         }
-        if (last && state.reusable) { capture_checkpoint(lane, end); }
+        if (last && state.reusable && drafts == 0) { capture_checkpoint(lane, end); }
         state.timings.prefill_seconds +=
             std::chrono::duration<double>(Clock::now() - started).count();
 
@@ -1880,6 +2295,12 @@ private:
         TextPhase phase           = TextPhase::Prefill;
         RoutePhase route          = RoutePhase::Prefill;
         bool observe              = false; // report layer outputs to the observer
+        // An MTP verify span: GDN records instead of advancing, PLE publishes its window, the
+        // QSA indexer inputs are kept for the tail carry, and only `valid` columns append KV.
+        bool speculative = false;
+        Tensor valid;       // I32 [B] valid columns of each row; empty: every column
+        Tensor conv_gather; // I32 [T*B] lane of each column (speculative)
+        Tensor conv_slots;  // I32 [B] first window slot of each row, b * T (speculative)
     };
 
     [[nodiscard]] Tensor io_i32(std::int32_t offset, std::initializer_list<std::int32_t> shape) {
@@ -1888,6 +2309,34 @@ private:
 
     [[nodiscard]] Tensor ingress_i32(std::size_t offset, std::initializer_list<std::int32_t> shape) {
         return Tensor(static_cast<std::byte*>(ingress_device) + offset, DType::I32, shape);
+    }
+
+    [[nodiscard]] SpecIngress* spec_in() const noexcept {
+        return static_cast<SpecIngress*>(spec_in_host.data());
+    }
+    [[nodiscard]] const SpecEgress* spec_out() const noexcept {
+        return static_cast<const SpecEgress*>(spec_out_host.data());
+    }
+    [[nodiscard]] CommitIngress* commit_in() const noexcept {
+        return static_cast<CommitIngress*>(commit_host.data());
+    }
+    [[nodiscard]] Tensor spec_i32(std::size_t offset, std::initializer_list<std::int32_t> shape) {
+        return Tensor(static_cast<std::byte*>(spec_in_device) + offset, DType::I32, shape);
+    }
+    [[nodiscard]] Tensor egress_i32(std::size_t offset, std::initializer_list<std::int32_t> shape) {
+        return Tensor(static_cast<std::byte*>(spec_out_device) + offset, DType::I32, shape);
+    }
+    [[nodiscard]] Tensor commit_i32(std::size_t offset, std::initializer_list<std::int32_t> shape) {
+        return Tensor(static_cast<std::byte*>(commit_device) + offset, DType::I32, shape);
+    }
+    [[nodiscard]] Tensor scratch_i32(std::int32_t offset, std::initializer_list<std::int32_t> shape) {
+        return Tensor(static_cast<std::int32_t*>(spec_scratch.data) + offset, DType::I32, shape);
+    }
+    [[nodiscard]] Tensor mtp_io_i32(std::int32_t call, std::size_t offset,
+                                    std::initializer_list<std::int32_t> shape) {
+        return Tensor(static_cast<std::byte*>(mtp_io_device) +
+                          sizeof(MtpCallIo) * static_cast<std::size_t>(call) + offset,
+                      DType::I32, shape);
     }
 
     // One lane's `tokens` at positions [begin, begin + W): every layer, then (with `sample`) the
@@ -1925,6 +2374,8 @@ private:
         SpanBuffers<Text> span = SpanBuffers<Text>::alloc(workspace, width);
         WorkspaceArena hc_work(workspace.alloc_bytes(std::max<std::size_t>(stages.hc, 1)));
         run_layers(c, span, hc_work);
+        mtp_calls = 0;
+        if (drafts != 0) { mtp_prefill(lane, begin, width, span, hc_work); }
 
         const bool every = observer != nullptr && observer->every_position();
         if (every) {
@@ -1992,6 +2443,666 @@ private:
         CUDA_CHECK(cudaMemcpyAsync(sampled_host.data(), sampled.data,
                                    sizeof(std::int32_t) * static_cast<std::size_t>(rows),
                                    cudaMemcpyDeviceToHost, s));
+    }
+
+    // ---------------------------------------------------------------------------- MTP rounds
+
+    // One MTP round over decode-ready rows (validated by decode_batch): stage the frame, run the
+    // round, and leave each row Pending with its licensed tokens and next drafts.
+    [[nodiscard]] runtime::BatchedGeneratedRound
+    decode_mtp_batch(std::span<const std::uint32_t> batch_lanes,
+                     std::span<const runtime::RoundBudget> budgets) {
+        const auto start = Clock::now();
+        try {
+            const auto rows  = static_cast<std::int32_t>(batch_lanes.size());
+            const auto width = verify_width;
+            const auto n     = width * rows;
+            const auto lanes_count = static_cast<std::int32_t>(max_concurrency);
+            std::array<std::uint32_t, kMaximumConcurrency> order{};
+            for (std::int32_t row = 0; row < rows; ++row) {
+                order[static_cast<std::size_t>(row)] = static_cast<std::uint32_t>(row);
+            }
+            std::sort(order.begin(), order.begin() + rows, [&](std::uint32_t a, std::uint32_t b) {
+                return batch_lanes[a] < batch_lanes[b];
+            });
+            SpecIngress& in = *spec_in();
+            in              = SpecIngress{};
+            std::array<std::uint32_t, kMaximumConcurrency> extents{};
+            std::uint32_t max_frontier = 0;
+            for (std::int32_t b = 0; b < rows; ++b) {
+                const auto col           = static_cast<std::size_t>(b);
+                const std::uint32_t lane = batch_lanes[order[col]];
+                LaneState& state         = lanes[lane];
+                const std::uint32_t F    = state.execution_frontier;
+                const std::uint32_t budget = budgets[order[col]].generated_tokens_remaining;
+                max_frontier               = std::max(max_frontier, F);
+                order_after_checkpoint(lane);
+                const std::uint32_t extent = std::min({drafts, budget - 1U, capacity - F - 1U});
+                extents[col]               = extent;
+                const TokenId anchor       = state.ledger.back();
+                const auto l               = static_cast<std::int32_t>(lane);
+                in.anchors[col]            = anchor;
+                in.frontiers[col]          = static_cast<std::int32_t>(F);
+                in.lengths[col]            = static_cast<std::int32_t>(F);
+                in.extents[col]            = static_cast<std::int32_t>(extent);
+                in.valid[col]              = static_cast<std::int32_t>(extent) + 1;
+                in.lanes[col]              = l;
+                in.budgets[col]            = static_cast<std::int32_t>(budget);
+                in.rope_deltas[col]        = state.rope_delta;
+                in.conv_slots[col]         = b * width;
+                for (std::uint32_t j = 0; j < drafts; ++j) {
+                    in.drafts[col * drafts + j] = state.drafts[j];
+                }
+                for (std::int32_t j = 0; j < width; ++j) {
+                    const auto column = static_cast<std::size_t>(b * width + j);
+                    const auto u      = static_cast<std::uint32_t>(j);
+                    const auto position =
+                        static_cast<std::int32_t>(F + std::min(u, extent));
+                    in.ids[column]       = j == 0 || u > extent ? anchor : state.drafts[u - 1U];
+                    in.positions[column] = position;
+                    for (std::size_t axis = 0; axis < 3; ++axis) {
+                        in.rope[axis * static_cast<std::size_t>(n) + column] =
+                            position + state.rope_delta;
+                    }
+                    in.conv_gather[column] = l;
+                }
+                in.tail_slots[2 * col]      = l;
+                in.tail_slots[2 * col + 1]  = lanes_count + b;
+                in.mtp_slots[2 * col]       = l;
+                in.mtp_slots[2 * col + 1]   = lanes_count + b;
+                in.draft_carry[2 * col]     = l;
+                in.draft_carry[2 * col + 1] = 2 * lanes_count + b;
+                in.draft_slots[2 * col]     = 2 * lanes_count + b;
+                in.draft_slots[2 * col + 1] = 2 * lanes_count + b;
+                in.sampling[col]            = state.sampling;
+                state.kv->materialize_tokens(std::min(capacity, F + 1U + headroom), device.stream);
+                round_lanes[col] = lane;
+            }
+            std::int32_t column = 0;
+            for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+                const bool active =
+                    column < rows && round_lanes[static_cast<std::size_t>(column)] == lane;
+                in.segments[2 * lane]     = column * width;
+                in.segments[2 * lane + 1] = active ? width : 0;
+                column += active ? 1 : 0;
+            }
+            round_rows = rows;
+            // Keyed by the last verify position, the round's largest.
+            const std::uint32_t key = std::min(max_frontier + drafts, capacity - 1U);
+            if (inputs.use_cuda_graph) {
+                DecodeGraphProfile& profile = select_graph_profile(
+                    graphs, static_cast<std::uint32_t>(rows), key, "Qwen4 MTP decode");
+                install_graph_profile(graphs, profile, "Qwen4 MTP decode").launch(device.stream);
+            } else {
+                mtp_round(rows, decode_context(key));
+            }
+            device.synchronize();
+            const SpecEgress& out = *spec_out();
+            const double seconds  = std::chrono::duration<double>(Clock::now() - start).count();
+            for (std::int32_t b = 0; b < rows; ++b) {
+                const auto col          = static_cast<std::size_t>(b);
+                const std::size_t row   = order[col];
+                LaneState& state        = lanes[batch_lanes[row]];
+                const std::int32_t count    = out.counts[col];
+                const std::int32_t accepted = out.accepted[col];
+                if (count < 1 || count > static_cast<std::int32_t>(extents[col]) + 1 ||
+                    accepted + 1 != count ||
+                    static_cast<std::uint32_t>(count) > budgets[row].generated_tokens_remaining) {
+                    throw RoundFault("MTP round returned invalid row metadata");
+                }
+                for (std::int32_t j = 0; j < count; ++j) {
+                    const TokenId token =
+                        out.licensed[col * static_cast<std::size_t>(width) +
+                                     static_cast<std::size_t>(j)];
+                    validate_token(token);
+                    spec_tokens[row * static_cast<std::size_t>(width) +
+                                static_cast<std::size_t>(j)] = token;
+                    state.pending_tokens[static_cast<std::size_t>(j)] = token;
+                }
+                spec_counts[row] = count;
+                for (std::uint32_t step = 0; step < drafts; ++step) {
+                    state.drafts[step] =
+                        out.drafts[step * static_cast<std::size_t>(rows) + col];
+                }
+                runtime::record_speculative_round(state.speculative, extents[col],
+                                                  static_cast<std::uint32_t>(accepted));
+                state.pending_offered  = extents[col];
+                state.pending_produced = static_cast<std::uint32_t>(count);
+                state.pending_base     = state.execution_frontier;
+                state.lifecycle        = Lifecycle::Pending;
+                state.pending          = PendingKind::Ordinary;
+                state.timings.decode_seconds += seconds;
+            }
+            return runtime::BatchedGeneratedRound{
+                .tokens = std::span<const TokenId>(spec_tokens.data(),
+                                                   static_cast<std::size_t>(n)),
+                .row_counts = std::span<const std::int32_t>(spec_counts.data(),
+                                                            static_cast<std::size_t>(rows)),
+                .row_stride = static_cast<std::uint32_t>(width)};
+        } catch (...) {
+            try {
+                device.synchronize();
+            } catch (...) {}
+            for (const std::uint32_t lane : batch_lanes) {
+                if (lane < max_concurrency) { clear_lane(lane); }
+            }
+            throw;
+        }
+    }
+
+    // The executed id at `position` of a pending MTP row: the ledger through F, then the
+    // licensed tokens.
+    [[nodiscard]] static TokenId executed_id(const LaneState& state, std::uint32_t position) {
+        const std::uint32_t base = state.pending_base;
+        return position <= base ? state.ledger[position]
+                                : state.pending_tokens[position - base - 1U];
+    }
+
+    // Commits each row's accepted prefix of the last MTP round: the GDN fold, the QSA and draft
+    // layer index tails, the PLE mix history and the n-gram history; then the host frontiers.
+    void resolve_mtp_batch(std::span<const std::uint32_t> batch_lanes,
+                           std::span<const std::uint32_t> accepted,
+                           std::span<const std::uint8_t> terminal,
+                           std::span<const std::uint8_t> cancelled) {
+        std::array<std::int32_t, kMaximumConcurrency> committed{};
+        std::array<bool, kMaximumConcurrency> member{};
+        for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
+            const std::uint32_t lane = batch_lanes[row];
+            require_lane(lane);
+            const LaneState& state = lanes[lane];
+            if (state.lifecycle != Lifecycle::Pending || state.pending != PendingKind::Ordinary ||
+                std::find(round_lanes.begin(), round_lanes.begin() + round_rows, lane) ==
+                    round_lanes.begin() + round_rows ||
+                member[lane]) {
+                throw std::logic_error("pending MTP batch no longer matches Program state");
+            }
+            if (!runtime::row_commit_is_licensed(cancelled[row] != 0, accepted[row],
+                                                 state.pending_produced, terminal[row] != 0)) {
+                throw RoundFault("MTP row commits an unlicensed prefix");
+            }
+            member[lane]    = true;
+            committed[lane] = cancelled[row] != 0 ? 0 : static_cast<std::int32_t>(accepted[row]);
+        }
+        cudaStream_t s = device.stream;
+        try {
+            const auto rows  = round_rows;
+            const auto width = verify_width;
+            CommitIngress& in = *commit_in();
+            in                = CommitIngress{};
+            std::array<ops::GdnReplayFoldRow, kMaximumConcurrency> fold{};
+            for (std::int32_t b = 0; b < rows; ++b) {
+                const auto col           = static_cast<std::size_t>(b);
+                const std::uint32_t lane = round_lanes[col];
+                const LaneState& state   = lanes[lane];
+                const std::int32_t m     = member[lane] ? committed[lane] : 0;
+                const auto F             = static_cast<std::int32_t>(state.pending_base);
+                const auto l             = static_cast<std::int32_t>(lane);
+                in.starts[col]           = F;
+                in.ends[col]             = F + m;
+                in.slots[2 * col]        = l;
+                in.slots[2 * col + 1]    = l;
+                in.commits[2 * lane]     = b * width;
+                in.commits[2 * lane + 1] = m;
+                fold[col] = ops::GdnReplayFoldRow{.linear_state_slot = l, .commit_columns = m};
+                if (m > 0) {
+                    const auto last = static_cast<std::uint32_t>(F + m - 1);
+                    in.ngram[2 * lane]     = executed_id(state, last - 1U);
+                    in.ngram[2 * lane + 1] = executed_id(state, last);
+                }
+            }
+            CUDA_CHECK(cudaMemcpyAsync(commit_device, &in, sizeof(CommitIngress),
+                                       cudaMemcpyHostToDevice, s));
+            ops::gdn_replay_fold(*replay, gdn_states(),
+                                 std::span<const ops::GdnReplayFoldRow>(
+                                     fold.data(), static_cast<std::size_t>(rows)),
+                                 s);
+            const Tensor rope   = spec_i32(offsetof(SpecIngress, rope), {width * rows, 3});
+            const Tensor starts = commit_i32(offsetof(CommitIngress, starts), {rows});
+            const Tensor ends   = commit_i32(offsetof(CommitIngress, ends), {rows});
+            const Tensor slots  = commit_i32(offsetof(CommitIngress, slots), {2, rows});
+            for (int layer = 0; layer <= Text::qsa_layers; ++layer) {
+                const Tensor record = index_records.slice(2, layer, 1).slice(1, 0, width * rows)
+                                          .view({Text::index_rows, width, rows});
+                Tensor layer_tails =
+                    layer < Text::qsa_layers
+                        ? tails.slice(2, layer, 1).view(
+                              {ops::kQsaTailWords, static_cast<std::int32_t>(tail_slot_count)})
+                        : mtp_tails;
+                ops::qsa_index_carry(record, rope, starts, slots, ends, layer_tails, s);
+            }
+            ops::ple_mix_commit(ple_window.slice(1, 0, width * rows),
+                                commit_i32(offsetof(CommitIngress, commits),
+                                           {2, static_cast<std::int32_t>(max_concurrency)}),
+                                ple_history, s);
+            for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+                if (!member[lane] || committed[lane] == 0) { continue; }
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(ngram.data) + 2 * lane,
+                                           static_cast<std::byte*>(commit_device) +
+                                               offsetof(CommitIngress, ngram) +
+                                               2 * lane * sizeof(std::int32_t),
+                                           2 * sizeof(std::int32_t), cudaMemcpyDeviceToDevice,
+                                           s));
+            }
+            device.synchronize();
+        } catch (...) {
+            try {
+                device.synchronize();
+            } catch (...) {}
+            for (const std::uint32_t lane : batch_lanes) {
+                if (lane < max_concurrency) { clear_lane(lane); }
+            }
+            throw;
+        }
+        for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
+            const std::uint32_t lane = batch_lanes[row];
+            LaneState& state         = lanes[lane];
+            if (cancelled[row] != 0) {
+                clear_lane(lane);
+                continue;
+            }
+            const auto m = static_cast<std::uint32_t>(committed[lane]);
+            state.ledger.insert(state.ledger.end(), state.pending_tokens.begin(),
+                                state.pending_tokens.begin() + m);
+            state.identity.append_generated(m, state.rope_delta);
+            state.execution_frontier = state.pending_base + m;
+            state.ledger_frontier    = state.execution_frontier + 1U;
+            state.mtp_frontier       = state.execution_frontier;
+            state.pending            = PendingKind::None;
+            if (terminal[row] != 0) {
+                complete_lane(lane);
+                continue;
+            }
+            // The round's pages past the frontier stay mapped for the next round.
+            state.lifecycle = Lifecycle::Active;
+        }
+    }
+
+    // Every GDN layer's lane slots as the fold's all-layer state view.
+    [[nodiscard]] LinearAttentionStateAllLayersView gdn_states() const {
+        const auto slots = static_cast<std::int32_t>(max_concurrency);
+        const auto d     = Text::gdn_head_dim;
+        const Tensor conv0 =
+            conv.slice(2, 0, 1).view({Text::conv_dim, Text::conv_state, slots});
+        const Tensor recurrent0 =
+            recurrent.slice(3, 0, 1).view({d, d, Text::gdn_v_heads, slots});
+        return LinearAttentionStateAllLayersView{
+            .conv_layer0                  = conv0,
+            .recurrent_layer0             = recurrent0,
+            .conv_layer_stride_bytes      = static_cast<std::int64_t>(conv0.bytes()),
+            .recurrent_layer_stride_bytes = static_cast<std::int64_t>(recurrent0.bytes()),
+            .spec = LinearAttentionStatePoolSpec{.layers         = Text::gdn_layers,
+                                                 .conv_channels  = Text::conv_dim,
+                                                 .conv_width     = Text::conv_state,
+                                                 .value_heads    = Text::gdn_v_heads,
+                                                 .value_head_dim = d,
+                                                 .key_head_dim   = d,
+                                                 .slot_count     = slots,
+                                                 .conv_dtype     = DType::BF16}};
+    }
+
+    // One MTP round of `rows` staged rows (SpecIngress rows [0,rows)), the body every MTP decode
+    // graph captures: verify T = K + 1 columns per row through the target, accept on the device,
+    // align the draft layer on the verified columns, and propose K drafts per row.
+    void mtp_round(std::int32_t rows, std::int32_t max_context) {
+        cudaStream_t s     = device.stream;
+        const auto width   = verify_width;
+        const auto n       = width * rows;
+        const auto k       = static_cast<std::int32_t>(drafts);
+        const auto steps   = std::max(k - 1, 1);
+        const auto lanes_n = static_cast<std::int32_t>(max_concurrency);
+        CUDA_CHECK(cudaMemsetAsync(hc_sync.data, 0, hc_sync.bytes(), s));
+        CUDA_CHECK(cudaMemcpyAsync(spec_in_device, spec_in(), sizeof(SpecIngress),
+                                   cudaMemcpyHostToDevice, s));
+        CUDA_CHECK(cudaMemcpyAsync(ngram_scratch.data, ngram.data, ngram.bytes(),
+                                   cudaMemcpyDeviceToDevice, s));
+        SpanControl c;
+        c.tokens      = width;
+        c.rows        = rows;
+        c.ids         = spec_i32(offsetof(SpecIngress, ids), {n});
+        c.positions   = spec_i32(offsetof(SpecIngress, positions), {width, rows});
+        c.rope        = spec_i32(offsetof(SpecIngress, rope), {n, 3});
+        c.starts      = spec_i32(offsetof(SpecIngress, frontiers), {rows});
+        c.lanes       = spec_i32(offsetof(SpecIngress, lanes), {rows});
+        c.tail_slots  = spec_i32(offsetof(SpecIngress, tail_slots), {2, rows});
+        c.segments    = spec_i32(offsetof(SpecIngress, segments), {2, lanes_n});
+        c.ngram       = ngram_scratch;
+        c.ple_history = ple_history;
+        c.max_context = index_context(max_context);
+        c.phase       = TextPhase::Verify;
+        c.route       = RoutePhase::Decode;
+        c.speculative = true;
+        c.valid       = spec_i32(offsetof(SpecIngress, valid), {rows});
+        c.conv_gather = spec_i32(offsetof(SpecIngress, conv_gather), {n});
+        c.conv_slots  = spec_i32(offsetof(SpecIngress, conv_slots), {rows});
+        const auto* configs = reinterpret_cast<const ops::SamplingConfig*>(
+            static_cast<const std::byte*>(spec_in_device) + offsetof(SpecIngress, sampling));
+
+        Tensor anchors   = spec_i32(offsetof(SpecIngress, anchors), {rows});
+        Tensor lengths   = spec_i32(offsetof(SpecIngress, lengths), {rows});
+        Tensor extents   = spec_i32(offsetof(SpecIngress, extents), {rows});
+        Tensor budgets   = spec_i32(offsetof(SpecIngress, budgets), {rows});
+        Tensor deltas    = spec_i32(offsetof(SpecIngress, rope_deltas), {rows});
+        Tensor current   = spec_i32(offsetof(SpecIngress, drafts), {k, rows});
+        Tensor licensed  = egress_i32(offsetof(SpecEgress, licensed), {width, rows});
+        Tensor counts    = egress_i32(offsetof(SpecEgress, counts), {rows});
+        Tensor accepted  = egress_i32(offsetof(SpecEgress, accepted), {rows});
+        Tensor targets   = scratch_i32(SpecScratch::targets, {width, rows});
+        Tensor alignment = scratch_i32(SpecScratch::alignment, {width, rows});
+        Tensor next_ext  = scratch_i32(SpecScratch::extents, {rows});
+        Tensor ar_pos    = scratch_i32(SpecScratch::positions, {rows, steps});
+        Tensor ar_rope   = scratch_i32(SpecScratch::rope, {rows, steps});
+        Tensor ar_valid  = scratch_i32(SpecScratch::valid, {rows, steps});
+        Tensor step_rope = scratch_i32(SpecScratch::step_rope, {rows, 3});
+        const auto draft = [&](std::int32_t step) {
+            return egress_i32(offsetof(SpecEgress, drafts) +
+                                  sizeof(std::int32_t) * static_cast<std::size_t>(step * rows),
+                              {rows});
+        };
+
+        workspace.reset();
+        // The round writes its records at the workspace tail; its own buffers stay below them.
+        const auto below_records = workspace.limit(round_limit);
+        SpanBuffers<Text> span   = SpanBuffers<Text>::alloc(workspace, n);
+        WorkspaceArena hc_work(workspace.alloc_bytes(std::max<std::size_t>(stages.hc, 1)));
+        run_layers(c, span, hc_work);
+        {
+            auto scope             = workspace.scope();
+            HeadBuffers<Text> head = readout(span, hc_work, 0, n);
+            if (observer != nullptr && !inputs.use_cuda_graph) {
+                observer->readout(0, head.hidden, head.logits);
+            }
+            Tensor flat_targets = targets.view({n});
+            ops::argmax(head.logits, flat_targets, Text::token_domain, s);
+            WorkspaceArena accept_work(
+                workspace.alloc_bytes(std::max<std::size_t>(stages.head, 1)));
+            ops::speculative_accept_greedy_drafts(
+                targets, head.logits.view({Text::vocab_rows, width, rows}), current, extents,
+                lengths, anchors, licensed, counts, accepted, Text::token_domain, configs,
+                accept_work, s);
+        }
+        ops::mtp_prepare_next_round(c.ids.view({width, rows}), anchors, accepted, lengths, budgets,
+                                    counts, deltas, alignment, next_ext, ar_pos, ar_rope, ar_valid,
+                                    static_cast<std::int32_t>(capacity), s);
+
+        // The draft layer pairs each verified position's target residual with the next token:
+        // its accepted prefix and the correction are valid, the rest only scratch.
+        SpanControl a = c;
+        a.ids         = alignment.view({n});
+        a.tail_slots  = spec_i32(offsetof(SpecIngress, mtp_slots), {2, rows});
+        a.valid       = counts;
+        a.speculative = false;
+        Tensor selected = workspace.alloc(DType::BF16, {Text::residual, rows});
+        {
+            auto scope         = workspace.scope();
+            Tensor residual    = workspace.alloc(DType::BF16, {Text::residual, n});
+            Tensor record      = index_records.slice(2, Text::qsa_layers, 1).slice(1, 0, n);
+            mtp_layer(a, span.residual, residual, hc_work, &record);
+            ops::speculative_select_accepted_hidden(
+                residual.view({Text::residual, width, rows}), accepted, selected, s);
+            ops::qsa_index_carry(record.view({Text::index_rows, width, rows}), c.rope, c.starts,
+                                 spec_i32(offsetof(SpecIngress, draft_carry), {2, rows}),
+                                 lengths, mtp_tails, s);
+        }
+        Tensor first = draft(0);
+        mtp_propose(selected, first, hc_work);
+        for (std::int32_t step = 0; step + 1 < k; ++step) {
+            const Tensor positions = ar_pos.slice(1, step, 1).view({rows});
+            for (std::int32_t axis = 0; axis < 3; ++axis) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    static_cast<std::int32_t*>(step_rope.data) + axis * rows,
+                    ar_rope.slice(1, step, 1).data, sizeof(std::int32_t) * rows,
+                    cudaMemcpyDeviceToDevice, s));
+            }
+            SpanControl d;
+            d.tokens      = 1;
+            d.rows        = rows;
+            d.ids         = draft(step);
+            d.positions   = positions.view({1, rows});
+            d.rope        = step_rope;
+            d.starts      = positions;
+            d.lanes       = c.lanes;
+            d.tail_slots  = spec_i32(offsetof(SpecIngress, draft_slots), {2, rows});
+            d.max_context = c.max_context;
+            d.valid       = ar_valid.slice(1, step, 1).view({rows}); // no KV past next extents
+            d.phase       = TextPhase::Verify;
+            d.route       = RoutePhase::Decode;
+            {
+                auto scope  = workspace.scope();
+                Tensor next = workspace.alloc(DType::BF16, {Text::residual, rows});
+                mtp_layer(d, selected, next, hc_work, nullptr);
+                CUDA_CHECK(cudaMemcpyAsync(selected.data, next.data, next.bytes(),
+                                           cudaMemcpyDeviceToDevice, s));
+            }
+            Tensor proposal = draft(step + 1);
+            mtp_propose(selected, proposal, hc_work);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(spec_out_host.data(), spec_out_device, sizeof(SpecEgress),
+                                   cudaMemcpyDeviceToHost, s));
+    }
+
+    // ---------------------------------------------------------------------------- draft layer
+
+    // Stages draft-layer call `call`: `n` columns of `lane` at positions [first, first + n)
+    // (rotary coordinates offset by `delta`), QSA tail slots (in, out), uploaded at once.
+    void stage_mtp_call(std::int32_t call, std::int32_t n, std::uint32_t lane, std::uint32_t first,
+                        std::int32_t delta, std::int32_t slot_in, std::int32_t slot_out) {
+        if (call >= mtp_io_calls(inputs) || n > kMtpBlock) {
+            throw std::logic_error("Qwen4 draft-layer call exceeds its planned controls");
+        }
+        auto* host = static_cast<MtpCallIo*>(mtp_io_host.data()) + call;
+        for (std::int32_t t = 0; t < n; ++t) {
+            const auto position = static_cast<std::int32_t>(first) + t;
+            host->positions[t]  = position;
+            for (std::int32_t axis = 0; axis < 3; ++axis) {
+                host->rope[axis * n + t] = position + delta;
+            }
+        }
+        host->start    = static_cast<std::int32_t>(first);
+        host->lane     = static_cast<std::int32_t>(lane);
+        host->slots[0] = slot_in;
+        host->slots[1] = slot_out;
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(mtp_io_device) +
+                                       sizeof(MtpCallIo) * static_cast<std::size_t>(call),
+                                   host, sizeof(MtpCallIo), cudaMemcpyHostToDevice,
+                                   device.stream));
+    }
+
+    [[nodiscard]] SpanControl mtp_call_control(std::int32_t call, std::int32_t n, const Tensor& ids,
+                                               std::uint32_t lane, std::int32_t max_context,
+                                               TextPhase phase) {
+        SpanControl c;
+        c.tokens       = n;
+        c.rows         = 1;
+        c.ids          = ids;
+        c.positions    = mtp_io_i32(call, offsetof(MtpCallIo, positions), {n, 1});
+        c.rope         = mtp_io_i32(call, offsetof(MtpCallIo, rope), {n, 3});
+        c.starts       = mtp_io_i32(call, offsetof(MtpCallIo, start), {1});
+        c.lanes        = mtp_io_i32(call, offsetof(MtpCallIo, lane), {1});
+        c.tail_slots   = mtp_io_i32(call, offsetof(MtpCallIo, slots), {2, 1});
+        c.prefill_lane = static_cast<std::int32_t>(lane);
+        c.max_context  = max_context;
+        c.phase        = phase;
+        c.route        = RoutePhase::Prefill;
+        return c;
+    }
+
+    // The draft layer over a prefill span's positions: every pair (r_p, x[p+1]) with p from the
+    // lane's draft frontier (one before the span, or its first position) to the span's second to
+    // last position, in blocks of kMtpBlock. The span's last residual becomes the tail hidden.
+    void mtp_prefill(std::uint32_t lane, std::uint32_t begin, std::int32_t width,
+                     const SpanBuffers<Text>& span, WorkspaceArena& hc_work) {
+        cudaStream_t s          = device.stream;
+        LaneState& state        = lanes[lane];
+        const std::uint32_t end = begin + static_cast<std::uint32_t>(width);
+        std::uint32_t first     = state.mtp_frontier;
+        if (first != begin && first + 1U != begin) {
+            throw std::logic_error("Qwen4 draft-layer frontier does not meet the prefill span");
+        }
+        const auto l             = static_cast<std::int32_t>(lane);
+        const std::size_t column = sizeof(std::uint16_t) * Text::residual;
+        while (first + 1U < end) {
+            const auto n    = static_cast<std::int32_t>(std::min<std::uint32_t>(
+                static_cast<std::uint32_t>(kMtpBlock), end - 1U - first));
+            const auto call = mtp_calls++;
+            stage_mtp_call(call, n, lane, first, 0, l, l);
+            auto scope = workspace.scope();
+            Tensor hidden;
+            if (first + 1U == begin) {
+                hidden = workspace.alloc(DType::BF16, {Text::residual, n});
+                CUDA_CHECK(cudaMemcpyAsync(hidden.data,
+                                           static_cast<const std::byte*>(tail_hidden.data) +
+                                               column * lane,
+                                           column, cudaMemcpyDeviceToDevice, s));
+                if (n > 1) {
+                    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(hidden.data) + column,
+                                               span.residual.data,
+                                               column * static_cast<std::size_t>(n - 1),
+                                               cudaMemcpyDeviceToDevice, s));
+                }
+            } else {
+                hidden = span.residual.slice(1, static_cast<std::int32_t>(first - begin), n);
+            }
+            const Tensor ids = io_i32(io_layout.tokens() + static_cast<std::int32_t>(first + 1U - begin),
+                                      {n});
+            const SpanControl c = mtp_call_control(call, n, ids, lane,
+                                                   static_cast<std::int32_t>(first) + n,
+                                                   TextPhase::Prefill);
+            Tensor out = workspace.alloc(DType::BF16, {Text::residual, n});
+            mtp_layer(c, hidden, out, hc_work, nullptr);
+            if (observer != nullptr && observer->every_position()) {
+                for (std::int32_t at = 0; at < n; at += kReadoutBlock) {
+                    const std::int32_t count = std::min(kReadoutBlock, n - at);
+                    auto head_scope          = workspace.scope();
+                    HeadBuffers<Text> head   = mtp_head(out.slice(1, at, count), hc_work);
+                    observer->draft_readout(first + static_cast<std::uint32_t>(at), head.logits);
+                }
+            }
+            first += static_cast<std::uint32_t>(n);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(tail_hidden.data) + column * lane,
+                                   static_cast<const std::byte*>(span.residual.data) +
+                                       column * static_cast<std::size_t>(width - 1),
+                                   column, cudaMemcpyDeviceToDevice, s));
+        state.mtp_frontier = end - 1U;
+    }
+
+    // The bridge at the prompt end: the draft layer pairs the last prompt position's residual
+    // with the sampled token (egress[0]) and proposes K drafts by greedy steps, each pairing the
+    // previous draft residual with its draft at the next position. Drafts land in the pinned
+    // SpecEgress once the stream reaches them.
+    void mtp_bridge(std::uint32_t lane, std::uint32_t end) {
+        cudaStream_t s   = device.stream;
+        LaneState& state = lanes[lane];
+        if (state.mtp_frontier + 1U != end) {
+            throw std::logic_error("Qwen4 draft-layer bridge is not at the prompt end");
+        }
+        const auto l       = static_cast<std::int32_t>(lane);
+        const auto scratch = 2 * static_cast<std::int32_t>(max_concurrency) + l;
+        const auto draft   = [&](std::uint32_t step) {
+            return egress_i32(offsetof(SpecEgress, drafts) + sizeof(std::int32_t) * step, {1});
+        };
+        workspace.reset();
+        WorkspaceArena hc_work(workspace.alloc_bytes(std::max<std::size_t>(stages.hc, 1)));
+        Tensor current = workspace.alloc(DType::BF16, {Text::residual, 1});
+        Tensor next    = workspace.alloc(DType::BF16, {Text::residual, 1});
+        std::int32_t call = mtp_calls++;
+        stage_mtp_call(call, 1, lane, end - 1U, state.rope_delta, l, l);
+        SpanControl c = mtp_call_control(call, 1, Tensor(egress.data, DType::I32, {1}), lane,
+                                         static_cast<std::int32_t>(end), TextPhase::Verify);
+        mtp_layer(c, tail_hidden.slice(1, l, 1), current, hc_work, nullptr);
+        Tensor proposal = draft(0);
+        mtp_propose(current, proposal, hc_work);
+        // Draft step s writes position end - 1 + s; the chain stops before the context does.
+        const std::uint32_t chain = std::max(1U, std::min(drafts, capacity > end ? capacity - end : 0U));
+        for (std::uint32_t step = 1; step < chain; ++step) {
+            call = mtp_calls++;
+            stage_mtp_call(call, 1, lane, end - 1U + step, state.rope_delta,
+                           step == 1 ? l : scratch, scratch);
+            c = mtp_call_control(call, 1, draft(step - 1U), lane,
+                                 static_cast<std::int32_t>(end + step), TextPhase::Verify);
+            mtp_layer(c, current, next, hc_work, nullptr);
+            CUDA_CHECK(cudaMemcpyAsync(current.data, next.data, next.bytes(),
+                                       cudaMemcpyDeviceToDevice, s));
+            proposal = draft(step);
+            mtp_propose(current, proposal, hc_work);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(spec_out_host.data(), spec_out_device, sizeof(SpecEgress),
+                                   cudaMemcpyDeviceToHost, s));
+        state.mtp_frontier = end;
+    }
+
+    // The draft layer over the columns of `c`: the stem of `hidden` [residual, n] (a target
+    // pre-mixer residual or a previous draft residual) with the embedding of c.ids, then one QSA
+    // (KV layer qsa_layers, tails mtp_tails) and MoE layer. Writes the draft pre-mixer residual
+    // `out` [residual, n]. With `record`, the indexer input is kept for a later carry.
+    void mtp_layer(const SpanControl& c, const Tensor& hidden, Tensor& out,
+                   WorkspaceArena& hc_work, Tensor* record) {
+        cudaStream_t s       = device.stream;
+        const auto& m        = model.mtp;
+        const std::int32_t n = c.tokens * c.rows;
+        const auto policy    = ops::LinearPolicy::A16Only;
+        auto scope           = workspace.scope();
+        {
+            auto stem         = workspace.scope();
+            Tensor embedded   = workspace.alloc(DType::BF16, {Text::hidden, n});
+            Tensor normed     = workspace.alloc(DType::BF16, {Text::hidden, n});
+            Tensor projected  = workspace.alloc(DType::BF16, {Text::residual, n});
+            WorkspaceArena work(workspace.alloc_bytes(std::max<std::size_t>(stages.mtp, 1)));
+            // e = W_e N(embed(x)); u = N_8192(r); r'_s = W_h u_s + e for each stream s.
+            ops::embedding(c.ids, model.token_embedding, embedded, s);
+            ops::rmsnorm(embedded, m.embedding_norm, kEps, true, normed, s);
+            ops::linear(normed, m.embedding_projection, embedded, policy, work, s);
+            ops::rmsnorm(hidden, m.hidden_norm, kEps, true, projected, s);
+            Tensor streams = out.view({Text::hidden, Text::hc_streams * n});
+            ops::linear(projected.view({Text::hidden, Text::hc_streams * n}),
+                        m.hidden_projection, streams, policy, work, s);
+            const std::size_t row = sizeof(std::uint16_t) * Text::hidden;
+            for (int stream = 0; stream < Text::hc_streams; ++stream) {
+                CUDA_CHECK(cudaMemcpy2DAsync(
+                    static_cast<std::byte*>(projected.data) + row * stream, row * Text::hc_streams,
+                    embedded.data, row, row, static_cast<std::size_t>(n),
+                    cudaMemcpyDeviceToDevice, s));
+            }
+            ops::residual_add(projected, out, s);
+        }
+        Tensor x  = workspace.alloc(DType::BF16, {Text::hidden, n});
+        Tensor y  = workspace.alloc(DType::BF16, {Text::hidden, n});
+        Tensor w0 = workspace.alloc(DType::FP32, {Text::hc_streams, n});
+        Tensor w1 = workspace.alloc(DType::FP32, {Text::hc_streams, n});
+        ops::gated_residual_read(out, m.layer.attention_hc, kEps, x, w0, hc_work, hc_sync, s);
+        qsa_attention(m.layer, static_cast<std::uint32_t>(Text::qsa_layers), mtp_tails, c, x, y,
+                      record);
+        ops::gated_residual_combine_read(out, y, w0, m.layer.moe_hc, kEps, out, x, w1, hc_work,
+                                         hc_sync, s);
+        {
+            auto stage = workspace.scope();
+            WorkspaceArena moe_work(workspace.alloc_bytes(std::max<std::size_t>(stages.moe, 1)));
+            Variant::post_mixer(x, m.layer.post_mixer, y, c.phase, moe_work, s, nullptr);
+        }
+        ops::gated_residual_combine(out, y, w1, out, s);
+    }
+
+    // Greedy drafts from draft residuals [residual, R]: the draft final mixer, the shared output
+    // head, and the argmax over the token domain into `tokens` I32 [R].
+    void mtp_propose(const Tensor& residual, Tensor& tokens, WorkspaceArena& hc_work) {
+        auto scope             = workspace.scope();
+        HeadBuffers<Text> head = mtp_head(residual, hc_work);
+        ops::argmax(head.logits, tokens, Text::token_domain, device.stream);
+    }
+
+    // The draft head's logits of draft residuals [residual, R], in the caller's workspace scope.
+    [[nodiscard]] HeadBuffers<Text> mtp_head(const Tensor& residual, WorkspaceArena& hc_work) {
+        cudaStream_t s         = device.stream;
+        HeadBuffers<Text> head = HeadBuffers<Text>::alloc(
+            workspace, static_cast<std::int32_t>(residual.ne[1]));
+        Tensor no_inject;
+        ops::gated_residual_read(residual, model.mtp.final_mixer, kEps, head.hidden, no_inject,
+                                 hc_work, hc_sync, s);
+        auto scope = workspace.scope();
+        WorkspaceArena head_work(workspace.alloc_bytes(std::max<std::size_t>(stages.head, 1)));
+        ops::linear(head.hidden, model.output_head, head.logits, ops::LinearPolicy::A16Only,
+                    head_work, s);
+        return head;
     }
 
     // Every layer of a span over the embedding of `c.ids`; span.residual holds the final
@@ -2169,6 +3280,12 @@ private:
             }
             pool.zero_pages(pages, s);
             CUDA_CHECK(cudaMemsetAsync(tails.data, 0, tails.bytes(), s));
+            if (drafts != 0) {
+                CUDA_CHECK(cudaMemsetAsync(mtp_tails.data, 0, mtp_tails.bytes(), s));
+                stage_representative_round(frontier >= drafts ? frontier - drafts : 0U,
+                                           static_cast<std::int32_t>(batch));
+                return;
+            }
             *ingress = DecodeIngress{};
             for (std::uint32_t row = 0; row < batch; ++row) {
                 stage_decode_row(static_cast<std::int32_t>(row), static_cast<std::int32_t>(batch),
@@ -2176,10 +3293,19 @@ private:
             }
             stage_decode_segments(static_cast<std::int32_t>(batch));
         };
+        // An MTP profile is keyed by the last verify position, F + K; the representative rounds
+        // stage the frontier the key stands for.
+        const auto round = [&](std::int32_t rows, std::int32_t context) {
+            if (drafts != 0) {
+                mtp_round(rows, context);
+            } else {
+                decode_round(rows, context);
+            }
+        };
 
         // One eager round materializes code and library state before capture.
         prepare(decode_profiles.front().min, 1);
-        decode_round(1, static_cast<std::int32_t>(decode_profiles.front().max) + 1);
+        round(1, static_cast<std::int32_t>(decode_profiles.front().max) + 1);
         device.synchronize();
 
         graphs.profiles.reserve(decode_profiles.size() * max_concurrency);
@@ -2193,7 +3319,7 @@ private:
                 profile.topology_class = planned.topology_class * max_concurrency + (batch - 1U);
                 const auto rows        = static_cast<std::int32_t>(batch);
                 const auto context     = static_cast<std::int32_t>(planned.max) + 1;
-                profile.definition.capture(s, [&] { decode_round(rows, context); });
+                profile.definition.capture(s, [&] { round(rows, context); });
             }
         }
         instantiate_graph_family(graphs, "Qwen4 decode", device, prepare);
@@ -2205,7 +3331,49 @@ private:
         // Representative rounds leave no telemetry or lane state behind.
         CUDA_CHECK(cudaMemsetAsync(route_counts.data, 0, route_counts.bytes(), s));
         *ingress = DecodeIngress{};
+        if (drafts != 0) { *spec_in() = SpecIngress{}; }
         device.synchronize();
+    }
+
+    // A representative MTP frame: `rows` lanes [0,rows) at `frontier` offering every draft.
+    void stage_representative_round(std::uint32_t frontier, std::int32_t rows) {
+        SpecIngress& in     = *spec_in();
+        in                  = SpecIngress{};
+        const auto width    = verify_width;
+        const auto n        = width * rows;
+        const auto lanes_n  = static_cast<std::int32_t>(max_concurrency);
+        for (std::int32_t b = 0; b < rows; ++b) {
+            const auto col      = static_cast<std::size_t>(b);
+            in.frontiers[col]   = static_cast<std::int32_t>(frontier);
+            in.lengths[col]     = static_cast<std::int32_t>(frontier);
+            in.extents[col]     = static_cast<std::int32_t>(drafts);
+            in.valid[col]       = width;
+            in.lanes[col]       = b;
+            in.budgets[col]     = width + 1;
+            in.conv_slots[col]  = b * width;
+            for (std::int32_t j = 0; j < width; ++j) {
+                const auto column    = static_cast<std::size_t>(b * width + j);
+                const auto position  = static_cast<std::int32_t>(frontier) + j;
+                in.positions[column] = position;
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    in.rope[axis * static_cast<std::size_t>(n) + column] = position;
+                }
+                in.conv_gather[column] = b;
+            }
+            in.tail_slots[2 * col]      = b;
+            in.tail_slots[2 * col + 1]  = lanes_n + b;
+            in.mtp_slots[2 * col]       = b;
+            in.mtp_slots[2 * col + 1]   = lanes_n + b;
+            in.draft_carry[2 * col]     = b;
+            in.draft_carry[2 * col + 1] = 2 * lanes_n + b;
+            in.draft_slots[2 * col]     = 2 * lanes_n + b;
+            in.draft_slots[2 * col + 1] = 2 * lanes_n + b;
+        }
+        for (std::int32_t lane = 0; lane < lanes_n; ++lane) {
+            const bool active                                = lane < rows;
+            in.segments[2 * static_cast<std::size_t>(lane)]     = std::min(lane, rows) * width;
+            in.segments[2 * static_cast<std::size_t>(lane) + 1] = active ? width : 0;
+        }
     }
 
     // ------------------------------------------------------------------------- mixers
@@ -2234,8 +3402,25 @@ private:
     }
 
     void qsa_mixer(int index, const SpanControl& c, SpanBuffers<Text>& span) {
+        Tensor layer_tails = tails.slice(2, index, 1).view(
+            {ops::kQsaTailWords, static_cast<std::int32_t>(tail_slot_count)});
+        Tensor record;
+        if (c.speculative) {
+            record = index_records.slice(2, index, 1)
+                         .view({Text::index_rows, static_cast<std::int32_t>(index_records.ne[1])})
+                         .slice(1, 0, c.tokens * c.rows);
+        }
+        qsa_attention(model.qsa_layers[static_cast<std::size_t>(index)],
+                      static_cast<std::uint32_t>(index), layer_tails, c, span.x, span.y,
+                      c.speculative ? &record : nullptr);
+    }
+
+    // y = QSA(x) on KV layer `kv_layer` with the index tails `layer_tails`; with `record`, the
+    // indexer input [index_rows, T*B] is kept for a later qsa_index_carry.
+    void qsa_attention(const typename Model::QsaLayer& w, std::uint32_t kv_layer,
+                       Tensor& layer_tails, const SpanControl& c, const Tensor& x, Tensor& y,
+                       Tensor* record) {
         cudaStream_t s       = device.stream;
-        const auto& w        = model.qsa_layers[static_cast<std::size_t>(index)];
         const std::int32_t t = c.tokens;
         const std::int32_t r = c.rows;
         const std::int32_t n = t * r;
@@ -2243,8 +3428,12 @@ private:
         QsaBuffers<Text> b   = QsaBuffers<Text>::alloc(workspace, n);
         WorkspaceArena work(workspace.alloc_bytes(std::max<std::size_t>(stages.qsa, 1)));
 
-        Variant::qsa_projection(span.x, w.projection, b.query, b.gate, b.key, b.value, b.index,
+        Variant::qsa_projection(x, w.projection, b.query, b.gate, b.key, b.value, b.index,
                                 c.phase, work, s);
+        if (record != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(record->data, b.index.data, b.index.bytes(),
+                                       cudaMemcpyDeviceToDevice, s));
+        }
         Tensor q  = b.query.view({Text::head_dim, Text::q_heads, n});
         Tensor k  = b.key.view({Text::head_dim, Text::kv_heads, n});
         Tensor qn = b.query_normed.view({Text::head_dim, Text::q_heads, n});
@@ -2254,12 +3443,10 @@ private:
         ops::rope(c.rope, Text::rotary_dim, Text::rope_theta, ops::RopeFrequency::ReciprocalPower,
                   qn, kn, s);
 
-        const ops::QsaIndexBatch batch{.keys   = index_keys[static_cast<std::size_t>(index)],
+        const ops::QsaIndexBatch batch{.keys   = index_keys[kv_layer],
                                        .tables = kv->pool().block_tables(),
                                        .rows   = c.lanes,
                                        .starts = c.starts};
-        Tensor layer_tails = tails.slice(2, index, 1).view(
-            {ops::kQsaTailWords, static_cast<std::int32_t>(max_concurrency)});
         Tensor index_query = b.index_query.view({Text::index_q_heads * Text::index_dim, t, r});
         ops::qsa_index_prepare(b.index.view({Text::index_rows, t, r}), c.rope, w.index_query_norm,
                                w.index_key_norm, batch, c.tail_slots, layer_tails, index_query, s);
@@ -2271,11 +3458,10 @@ private:
                                   b.gate.view({Text::head_dim, Text::q_heads, t, r}),
                                   kn.view({Text::head_dim, Text::kv_heads, t, r}),
                                   b.value.view({Text::head_dim, Text::kv_heads, t, r}),
-                                  c.positions, Tensor{}, c.lanes, ids, counts,
-                                  Variant::attention_scale,
-                                  kv->batch_layer_view(static_cast<std::uint32_t>(index)), work,
+                                  c.positions, c.valid, c.lanes, ids, counts,
+                                  Variant::attention_scale, kv->batch_layer_view(kv_layer), work,
                                   attention, s);
-        Variant::attention_output_projection(b.attention, w.output, span.y, c.phase, work, s);
+        Variant::attention_output_projection(b.attention, w.output, y, c.phase, work, s);
     }
 
     // A prefill span advances its lane's state in place; a decode round runs the snapshot forms
@@ -2298,6 +3484,20 @@ private:
             Tensor state = conv_layer.slice(2, c.prefill_lane, 1).view(
                 {Text::conv_dim, Text::conv_state});
             ops::causal_conv1d_silu(b.qkv, w.convolution, state, state, b.convolved, s);
+        } else if (c.speculative) {
+            // The raw inputs are the fold's convolution record. Each row convolves from a copy
+            // of its lane's window into its own T scratch windows; the lane's window stays.
+            const GdnReplayRecordLayer records = replay->layer(index, c.rows);
+            CUDA_CHECK(cudaMemcpyAsync(records.conv.data, b.qkv.data, b.qkv.bytes(),
+                                       cudaMemcpyDeviceToDevice, s));
+            Tensor windows = workspace.alloc(DType::BF16, {Text::conv_dim, Text::conv_state, n});
+            Tensor flat    = windows.view({Text::conv_dim * Text::conv_state, n});
+            ops::gather_bf16_columns(conv_layer.view({Text::conv_dim * Text::conv_state, slots}),
+                                     c.conv_gather, flat, s);
+            Tensor out = b.convolved.view({Text::conv_dim, c.tokens, c.rows});
+            ops::causal_conv1d_silu_snapshot(b.qkv.view({Text::conv_dim, c.tokens, c.rows}),
+                                             w.convolution, windows, c.valid, c.conv_slots,
+                                             c.conv_slots, out, s);
         } else {
             Tensor out = b.convolved.view({Text::conv_dim, c.tokens, c.rows});
             ops::causal_conv1d_silu_snapshot(b.qkv.view({Text::conv_dim, c.tokens, c.rows}),
@@ -2315,6 +3515,19 @@ private:
                                  b.key.view({d, Text::gdn_qk_heads, n}),
                                  b.value.view({d, Text::gdn_v_heads, n}), b.g, b.beta,
                                  Variant::gdn_scale, /*normalize_qk=*/true, work, state, core, s);
+        } else if (c.speculative) {
+            const std::int32_t t               = c.tokens;
+            const std::int32_t r               = c.rows;
+            const GdnReplayRecordLayer records = replay->layer(index, r);
+            Tensor key_record                  = records.key;
+            Tensor value_record                = records.value;
+            Tensor gate_record                 = records.gate;
+            Tensor core                        = b.core.view({d, Text::gdn_v_heads, t, r});
+            ops::gated_delta_net_replay_record(
+                b.query.view({d, Text::gdn_qk_heads, t, r}), b.key.view({d, Text::gdn_qk_heads, t, r}),
+                b.value.view({d, Text::gdn_v_heads, t, r}), b.g.view({Text::gdn_v_heads, t, r}),
+                b.beta.view({Text::gdn_v_heads, t, r}), Variant::gdn_scale, recurrent_layer, c.valid,
+                c.lanes, key_record, value_record, gate_record, core, s);
         } else {
             const std::int32_t t = c.tokens;
             const std::int32_t r = c.rows;
@@ -2347,6 +3560,12 @@ private:
                     s);
         ops::linear(b.embedding, model.ple.value_projection, b.value, ops::LinearPolicy::A16Only,
                     work, s);
+        if (c.speculative) {
+            Tensor normalized = ple_window.slice(1, 0, width);
+            ops::ple_mix_window(span.residual, b.key, b.value, model.ple.mix, c.segments,
+                                c.ple_history, normalized, work, s);
+            return;
+        }
         Tensor mix_history = c.ple_history;
         ops::ple_mix(span.residual, b.key, b.value, model.ple.mix, c.segments, mix_history, work,
                      s);

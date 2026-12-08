@@ -146,4 +146,11 @@ void ple_mix_window(Tensor& h, const Tensor& k, const Tensor& v, const PleMixWei
                     cudaStream_t stream) {
     mix(h, k, v, w, seg, hist, &z, ws, stream);
 }
+
+void ple_mix_commit(const Tensor& z, const Tensor& commits, Tensor& hist, cudaStream_t stream) {
+    const int b = lanes(commits);
+    tensor(z, "normalized", DType::BF16, 8192, z.ne[1]);
+    tensor(hist, "history", DType::BF16, 8192, 9, b);
+    detail::launch_commit(z, commits, hist, stream);
+}
 } // namespace ninfer::ops

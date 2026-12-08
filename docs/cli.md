@@ -209,6 +209,23 @@ Use seven draft tokens for one request, where DFlash decodes about 20% faster th
 when several requests decode together. At three concurrent requests DFlash with four is within
 noise of MTP3, and longer drafts are slower ([results](performance.md#dflash-2-vs-mtp3)).
 
+Qwen4-35B-A3B drafts with its own MTP layer and accepts one to three draft tokens. It has no
+optimized proposal head and refuses DFlash. Two draft tokens is the recommended mode:
+
+```bash
+./build/apps/ninfer models/qwen4_35b_a3b.ninfer \
+  --prompt "Write a short explanation of speculative decoding." \
+  --max-context 16384 --max-new 512 \
+  --spec mtp --draft-tokens 2
+```
+
+On an RTX 4090 with `rk4v4` KV, one request decodes 1.2 to 1.3 times as fast with two draft
+tokens on chat and 1.6 to 1.8 times as fast on code and reasoning. Eight concurrent requests gain
+about 1.1 times. Three draft tokens are about 10% faster than two for one request on code and
+reasoning, but up to 7% slower on chat and at eight requests with short prompts. On a mixed
+benchmark at one, four and eight requests, with short and 32k-token prompts, two stays within 5%
+of the fastest depth.
+
 Inkling 2 Mini drafts with DSpark, a three-layer block drafter that reads the target's hidden
 states. It accepts one to seven draft tokens and has no optimized proposal head:
 
@@ -235,7 +252,7 @@ without DSpark.
 | `--device N` | CUDA device index | `0` |
 | `--kv-dtype bf16\|int8\|rk8v4\|rk4v4\|rk2v4-e8` | KV-cache storage; the Hadamard-rotated modes trade key/value precision for capacity | `bf16` |
 | `--spec mtp\|dflash\|dspark` | speculative backend | off |
-| `--draft-tokens N` | MTP `1..5`; DFlash `1..7` on 27B, `1..15` on 35B-A3B; DSpark `1..7` | unset |
+| `--draft-tokens N` | MTP `1..5` (`1..3` on Qwen4-35B-A3B); DFlash `1..7` on 27B, `1..15` on 35B-A3B; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | dynamic; on when the lease does not fit the KV pool; off with DFlash, on Qwen3.6-35B-A3B, or without Vision weights |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
@@ -357,8 +374,9 @@ the 64-token page size. `--kv-capacity auto` loads the selected weights, measure
 memory, and directly chooses the largest legal page capacity for the complete enabled runtime
 layout. This includes the selected speculative backend, fixed sequence state, workspace, Vision
 request transient, and CUDA Graph allowance. It leaves the target's automatic headroom
-unallocated: 1 GiB, or 256 MiB on Qwen4-35B-A3B. With that reserve, Qwen4 starts eight lanes with
-a 262,144-position context on `rk4v4`, sharing a 363,264-token pool. It does not probe allocations or resize the pool at request time. The single-request
+unallocated: 1 GiB, or 192 MiB on Qwen4-35B-A3B. With that reserve, Qwen4 starts eight lanes with
+a 262,144-position context on `rk4v4`, sharing a 374,272-token pool, or 269,056 tokens with MTP
+(`--draft-tokens 1..3`). It does not probe allocations or resize the pool at request time. The single-request
 CLI normally leaves the option omitted so it follows
 `--max-context`; the distinction matters primarily to a concurrent Engine or server.
 

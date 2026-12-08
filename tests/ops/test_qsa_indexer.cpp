@@ -116,6 +116,91 @@ int prepare_cases() {
     return fail;
 }
 
+// qsa_index_carry: the tail after an accepted prefix of a T-column span, read from a seeded old
+// tail and the span's raw keys, written in place or to another slot; an end at the start leaves
+// the row untouched.
+int carry_cases() {
+    constexpr int B = 2, N = 24, L = 1, T = 4;
+    std::vector<float> x(B * N * 640), qw(128, 0.f), kw(128, 0.f);
+    fill_uniform(x, 977, -3, 3);
+    round_to_bf16(x);
+    auto dq = to_device(qw), dk = to_device(kw);
+    std::vector<int> tables = {0, 1}, rows = {0, 1};
+    auto dt = to_device(tables), dr = to_device(rows);
+    DeviceBuffer keys(B * L * 4096);
+    int fail = 0;
+    const auto slice = [&](int start, int t, std::vector<float>& in, std::vector<int>& positions) {
+        in.assign(B * t * 640, 0.f);
+        positions.assign(3 * B * t, 0);
+        for (int b = 0; b < B; ++b)
+            for (int j = 0; j < t; ++j) {
+                const int p = start + j, row = b * t + j;
+                std::copy_n(x.data() + (b * N + p) * 640, 640, in.data() + row * 640);
+                for (int a = 0; a < 3; ++a) positions[a * B * t + row] = coord(p, a, b);
+            }
+    };
+    for (int start : {0, 1, 3, 5, 6, 11}) {
+        for (auto [c0, c1, in_place] :
+             {std::tuple{1, 4, true}, {2, 3, false}, {0, 4, true}, {4, 0, false}, {3, 1, true}}) {
+            DeviceBuffer tails(4 * kQsaTailWords * 2);
+            tails.fill(0x5a);
+            Tensor tail(tails.p, bf, {kQsaTailWords, 4});
+            std::vector<int> starts(B, 0);
+            if (start > 0) { // seed slots 0,1 with the tail at `start`
+                std::vector<float> in;
+                std::vector<int> positions;
+                slice(0, start, in, positions);
+                std::vector<int> seed = {0, 0, 1, 1};
+                auto dx = to_device_bf16(in), dp = to_device(positions), ds = to_device(starts),
+                     dslots = to_device(seed);
+                DeviceBuffer q(B * start * 1024);
+                Tensor qt(q.p, bf, {512, start, B});
+                QsaIndexBatch batch{{keys.p, bf, {128, 16, B * L}},
+                                    {dt.p, i32, {L, B}},
+                                    {dr.p, i32, {B}},
+                                    {ds.p, i32, {B}}};
+                qsa_index_prepare({dx.p, bf, {640, start, B}}, {dp.p, i32, {B * start, 3}},
+                                  {dq.p, DType::FP32, {128}}, {dk.p, DType::FP32, {128}}, batch,
+                                  {dslots.p, i32, {2, B}}, tail, qt, nullptr);
+            }
+            auto wanted = from_device<std::uint16_t>(tails, 4 * kQsaTailWords);
+            const int counts[B] = {c0, c1};
+            std::vector<int> slots(2 * B);
+            for (int b = 0; b < B; ++b) {
+                slots[2 * b]     = b;
+                slots[2 * b + 1] = in_place ? b : 2 + b;
+                if (counts[b] == 0) continue;
+                auto* w = wanted.data() + slots[2 * b + 1] * kQsaTailWords;
+                std::fill_n(w, kQsaTailWords, 0);
+                const int end = start + counts[b], n = end % 4;
+                for (int u = 0; u < n; ++u)
+                    for (int d = 0; d < 128; ++d)
+                        w[u * 128 + d] = f32_to_bf16(x[(b * N + end - n + u) * 640 + 512 + d]);
+                if (n)
+                    for (int i = 0; i < 32; ++i) {
+                        const float a = angle(end - n, i, b);
+                        w[384 + i]    = f32_to_bf16(std::cos(a));
+                        w[416 + i]    = f32_to_bf16(std::sin(a));
+                    }
+            }
+            std::vector<float> in;
+            std::vector<int> positions;
+            slice(start, T, in, positions);
+            std::fill(starts.begin(), starts.end(), start);
+            std::vector<int> ends = {start + c0, start + c1};
+            auto dx = to_device_bf16(in), dp = to_device(positions), ds = to_device(starts),
+                 dslots = to_device(slots), dc = to_device(ends);
+            qsa_index_carry({dx.p, bf, {640, T, B}}, {dp.p, i32, {B * T, 3}}, {ds.p, i32, {B}},
+                            {dslots.p, i32, {2, B}}, {dc.p, i32, {B}}, tail, nullptr);
+            const std::string label = "carry start " + std::to_string(start) + " ends " +
+                                      std::to_string(c0) + "," + std::to_string(c1);
+            fail += verify_exact(label.c_str(), from_device<std::uint16_t>(tails, wanted.size()),
+                                 wanted);
+        }
+    }
+    return fail;
+}
+
 // Integer BF16 inputs make the dot sums exactly representable even under different
 // FP32 associations. This isolates exact selection (including many cutoff ties).
 int select_case(int t, int context, bool ties = false) {
@@ -257,7 +342,7 @@ int main(int argc, char** argv) {
         reference_run(argv[1], std::stoi(argv[2]));
         return 0;
     }
-    int failures = prepare_cases() + image_case();
+    int failures = prepare_cases() + carry_cases() + image_case();
     for (auto [t, c] :
          {std::pair{1, 1}, {3, 2048}, {4, 2052}, {5, 4517}, {17, 32768}, {257, 2305}, {1, 262144},
           // One span from position 0 across the 2048-token dense limit, and a split continuation.

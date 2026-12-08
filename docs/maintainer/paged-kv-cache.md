@@ -117,7 +117,7 @@ per-allocation logical page capacity = L
 
 Explicit policy 使用 `M=ceil(K_main/P_main)`。Automatic policy 带有必须保留的 device headroom `R`，在
 权重加载并同步后查询剩余显存 `F`。`R` 未指定时取 Package 的 `automatic_kv_headroom_bytes`（Qwen3.8-27B、Qwen3.6-35B-A3B、Inkling 2 Mini 为
-1 GiB，Qwen4-35B-A3B 为 256 MiB）；CLI/server 总是使用该 target 默认值，Engine policy 可以显式指定。
+1 GiB，Qwen4-35B-A3B 为 192 MiB）；CLI/server 总是使用该 target 默认值，Engine policy 可以显式指定。
 Exact target 用同一个完整 physical candidate builder 得到：
 
 ```text
@@ -137,8 +137,9 @@ resolver 不维护模型维度或 bytes-per-token 公式，也不做 allocation 
 `R` 是 capacity solver 刻意不消费的 sizing headroom。CUDA allocator、context 和 module 的物理占用不全
 等同于 arena payload；因此 Instance 与 Graph 完整建立并同步后再次查询实际 free memory，并与 policy、
 planned slack 一起报告。1 GiB 默认值同时吸收这部分差值，并为同一 GPU 上后续的小额占用留下实际余量。Qwen4-35B-A3B 的
-256 MiB 让 8 lanes、`max_context=262,144`、`rk4v4` 在 24 GB 上启动（实测 Main pool 363,264 tokens，
-启动后剩余 0.33 GiB）；它基本不给同一 GPU 上的其他进程留余量。
+192 MiB 让 8 lanes、`max_context=262,144`、`rk4v4` 在 24 GB 上启动，MTP K=1..3 亦然（v3 artifact 实测：
+无 MTP 时 Main pool 374,272 tokens、启动后剩余 0.27 GiB；MTP 时 269,056 tokens、启动后剩余 0.20–0.22 GiB，
+随后一次 38k-token prefill 期间最低 free 201 MiB）；它基本不给同一 GPU 上的其他进程留余量。
 
 Engine 对外同时报告 configured `max_context` 和 resolved `kv_capacity=M*P_main`。最后一个 physical page
 的 rounding tail 只属于 storage padding，不能让 sequence frontier 超过 `S`。Admission 以 page-group
@@ -832,6 +833,14 @@ Qwen4 retained lane 同样只有 current resume frontier 和一份 turn checkpoi
 prompt 末尾的 pinned host 副本，不持有 KV。Rewind 时把 bundle truncate 到 checkpoint depth，再装回这份
 状态；index-key plane 中跨越 checkpoint 的 record 由 tail 和 suffix 重新写出。Continuation image 按
 §4.2 导出 index-key plane：最后一个不完整 record 被清零，由 image 中的 lane tail 重建。
+
+Qwen4 MTP 的 draft layer 是 Main pool 同一 page group 中额外的一个 QSA KV/index layer，不是独立的
+backend pool，因此没有额外 physical headroom。每轮 extent 为 `min(K, budget-1, capacity-frontier-1)`，
+在 `min(capacity, frontier+1+2K)` 范围内 materialize（verify 列止于 `frontier+E`，draft step 止于
+`frontier+E+K` 之前）；接近 `max_context` 时 K 收缩，lane 与 Qwen3.8
+一样到达完整 `max_context`。Draft step 只写入本轮 extent 内的位置。MTP lane 的 checkpoint 与
+continuation image 另含 draft layer 的 index tail 和 tail hidden（`mtp_frontier-1` 处的 pre-mixer
+residual）；`mtp_frontier` 为 resume frontier 或其前一位。
 
 ### 10.2 Non-page-aligned frontier
 
