@@ -4,7 +4,8 @@
 // automatic KV capacity resolves a positive page-aligned context.
 //
 // NINFER_QWEN4_KV selects the KV codec (bf16 or rk4v4, default rk4v4) and NINFER_QWEN4_MAX_CONTEXT
-// the context ceiling (default 262144; BF16 KV cannot hold that on 24 GB). With
+// the context ceiling (default 262144; BF16 KV cannot hold that on 24 GB). NINFER_QWEN4_CONCURRENCY
+// sets the lanes (default 4; eight lanes fit a 131072 ceiling but not 262144 at rk4v4). With
 // NINFER_QWEN4_GREEDY_OUT set, each chat request's prompt and greedy ids are appended to that file
 // as one JSON line (user text, thinking, prompt token count, generated ids) for the oracle's
 // teacher-forced argmax.
@@ -88,7 +89,10 @@ int main() {
                                       ? static_cast<std::uint32_t>(std::stoul(max_context))
                                       : 262144U;
         options.kv_capacity     = ninfer::KvCapacityPolicy::automatic();
-        options.max_concurrency = 1;
+        const char* concurrency = std::getenv("NINFER_QWEN4_CONCURRENCY");
+        options.max_concurrency = concurrency != nullptr
+                                      ? static_cast<std::uint32_t>(std::stoul(concurrency))
+                                      : 4U;
         options.prefill_chunk   = 2048;
         options.kv_cache        = kv == "bf16" ? ninfer::KvCacheStorage::BFloat16
                                                : ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
@@ -106,12 +110,16 @@ int main() {
                   << gib(memory.workspace.capacity_bytes) << " GiB, KV capacity " << memory.kv_capacity
                   << " tokens (" << memory.kv_capacity_page_groups << " of "
                   << memory.kv_capacity_max_page_groups << " page groups), max context "
-                  << memory.max_context << ", available after startup "
+                  << memory.max_context << ", " << options.max_concurrency
+                  << " lanes, graphs " << memory.cuda_graph_observed_bytes / 1048576.0
+                  << " MiB observed of " << memory.cuda_graph_allowance_bytes / 1048576.0
+                  << " MiB allowed, available after startup "
                   << gib(memory.available_after_startup_bytes) << " GiB\n";
         expect(load.target == "qwen4_35b_a3b", "the artifact did not load the Qwen4 package");
         expect(load.mapped_host_bytes > 0, "the n-gram table is not mapped host memory");
         expect(load.vision_mode == ninfer::VisionMode::Off, "Vision did not resolve off");
-        expect(memory.kv_capacity > 0 && memory.kv_capacity % 256 == 0,
+        expect(memory.kv_capacity > 0 &&
+                   memory.kv_capacity == memory.kv_capacity_page_groups * 64U, // 64-token pages
                "automatic KV capacity is not a positive page multiple");
 
         std::ofstream out;
@@ -169,6 +177,52 @@ int main() {
         expect(!raw_first.generated_token_ids.empty() &&
                    raw_first.generated_token_ids == raw_second.generated_token_ids,
                "a raw-id prompt does not decode reproducibly");
+
+        // Concurrent requests share decode rounds. Each of 4, then 8, requests submitted together
+        // completes with content, and its first token (sampled from its own prefill) equals the
+        // one it produces alone. Later tokens are reported, not required to match: a decode round's
+        // routes depend on its width, and this MoE amplifies that rounding through top-8 routing
+        // flips (ninfer_qwen4_35b_a3b_decode_graph_real_test measures it).
+        if (options.max_concurrency >= 4) {
+            const std::vector<std::string> users{
+                "Name three primary colors.",
+                "What is 17 times 23?",
+                "Translate 'good morning' into French and Spanish.",
+                "Write a haiku about the sea.",
+                "List the first five prime numbers.",
+                "What does a CPU cache do? Answer in two sentences.",
+                "Give a one-line Python expression that reverses a string s.",
+                "Who wrote 'Pride and Prejudice'?",
+            };
+            std::vector<std::vector<ninfer::TokenId>> alone;
+            for (const std::string& user : users) {
+                alone.push_back(
+                    engine.generate(engine.prepare(chat(user, false)), greedy(48)).generated_token_ids);
+            }
+            for (const std::size_t count : {std::size_t{4}, std::size_t{8}}) {
+                if (count > options.max_concurrency) { continue; }
+                std::vector<ninfer::GenerationHandle> handles;
+                for (std::size_t i = 0; i < count; ++i) {
+                    handles.push_back(engine.submit(engine.prepare(chat(users[i], false)), greedy(48)));
+                }
+                std::size_t agree = 0;
+                for (std::size_t i = 0; i < count; ++i) {
+                    const ninfer::GenerationResult result = handles[i].wait();
+                    const auto& ids                       = result.generated_token_ids;
+                    expect(!ids.empty() && !result.content.empty(),
+                           users[i] + ": no content generated concurrently");
+                    agree += ids == alone[i] ? 1U : 0U;
+                    expect(!ids.empty() && !alone[i].empty() && ids.front() == alone[i].front(),
+                           users[i] + ": concurrent prefill token differs from solo (" +
+                               std::to_string(count) + " concurrent)");
+                    std::cout << "concurrent " << count << " [" << i << "] " << ids.size()
+                              << " tokens, decode " << result.timings.decode_seconds
+                              << " s: " << result.content << '\n';
+                }
+                std::cout << "concurrent " << count << ": " << agree << " of " << count
+                          << " equal their solo greedy tokens\n";
+            }
+        }
 
         // An eager timing point at a longer prompt (not a performance claim).
         std::string long_text;

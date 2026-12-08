@@ -1,6 +1,7 @@
 #pragma once
 
 #include "targets/qwen3_8_27b/impl/config.h"
+#include "core/decode_graph.h"
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/lora.h"
@@ -13,7 +14,7 @@
 
 namespace ninfer::targets::qwen3_8_27b::detail {
 
-using GraphExecutionProfile = qwen3_8::GraphExecutionProfile;
+using GraphExecutionProfile = ninfer::GraphExecutionProfile;
 
 // Compile-time data and the three closed execution leaves supplied to the Qwen3.8 family runtime.
 // It owns no request state, execution phase, graph object, or schedule callback.

@@ -211,25 +211,6 @@ struct SequenceKVBundle {
     std::optional<PagedKVAllocation> backend;
 };
 
-struct DecodeGraphProfile {
-    std::uint32_t batch_size             = 1;
-    std::uint32_t min_execution_frontier = 0;
-    std::uint32_t max_execution_frontier = 0;
-    std::uint32_t topology_class         = 0;
-    DecodeGraphDefinition definition;
-};
-
-struct DecodeGraphTopology {
-    std::uint32_t topology_class = 0;
-    DecodeGraphExecutable executable;
-    std::optional<std::size_t> installed_profile;
-};
-
-struct DecodeGraphFamily {
-    std::vector<DecodeGraphProfile> profiles;
-    std::vector<DecodeGraphTopology> topologies;
-};
-
 // Target model continuation for one logical sequence. This state remains meaningful after the
 // request which produced it has finished, so it is deliberately separate from request lifecycle,
 // output, sampling, and round-control state.

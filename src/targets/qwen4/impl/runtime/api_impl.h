@@ -46,6 +46,7 @@ template <class Variant>
         .prefill_chunk   = std::min({options.prefill_chunk, options.max_context, kMaximumSpan}),
         .codec           = kv_codec(options.kv_cache),
         .features        = startup_features(options),
+        .use_cuda_graph  = options.use_cuda_graph,
     };
 }
 

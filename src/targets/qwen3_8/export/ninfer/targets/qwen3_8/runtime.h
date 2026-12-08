@@ -39,12 +39,6 @@ enum class TextPhase {
     Embedding,
 };
 
-struct GraphExecutionProfile {
-    std::uint32_t min            = 0;
-    std::uint32_t max            = 0;
-    std::uint32_t topology_class = 0;
-};
-
 using qwen_vl::CapturedContinuation;
 using qwen_vl::PromptBoundaryAlias;
 

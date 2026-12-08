@@ -1,12 +1,17 @@
 #pragma once
 
-// The Qwen4 family Program: eager Text execution over a package Variant. Each span is one lane's
-// W consecutive columns; decode rounds run their rows one lane at a time. Every Op below is the
+// The Qwen4 family Program over a package Variant. A prefill span is one lane's W consecutive
+// columns; a decode round is one compact batch of B rows, one column per row, ordered by ascending
+// lane, captured once per exact B and context profile as a CUDA Graph. Every Op below is the
 // mathematical contract of docs/maintainer/qwen4-35b-a3b-model.md:
 //
 //   e = embed(ids); r = [e,e,e,e]; for each layer: (r += PLE at layer 1)
 //   x,a = HC read(r); y = GDN|QSA(x); r += a (x) y; x,a = HC read(r); y = MoE(x); r += a (x) y
 //   x = final mixer read(r); logits = head(x)
+//
+// Fixed per-lane state lives in lane-indexed slots of startup-planned persistent memory: GDN
+// convolution and recurrent state, QSA index tails, the PLE n-gram and mix histories, and the KV
+// block-table row. A decode round reads and writes them through device selectors only.
 //
 // No state is retained across requests (prefix reuse and the continuation tiers arrive later).
 
@@ -14,6 +19,7 @@
 #include <ninfer/targets/qwen4/runtime.h>
 
 #include "core/arena.h"
+#include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
@@ -63,6 +69,8 @@ inline constexpr std::uint32_t kDecodeReservationWindow = 4096;
 inline constexpr std::uint32_t kDecodeGrowthChunkTokens = 512;
 // Columns of one readout block of the qualification hook (every-position logits).
 inline constexpr std::int32_t kReadoutBlock = 32;
+// Device memory reserved per exact decode batch size for its CUDA Graph executables.
+inline constexpr std::size_t kGraphAllowancePerBatch = std::size_t{24} << 20;
 
 using runtime::KvCodec;
 using runtime::kv_codec;
@@ -79,6 +87,38 @@ struct PlanInputs {
     std::uint32_t prefill_chunk   = 0;
     KvCodec codec;
     StartupFeatures features;
+    bool use_cuda_graph = true;
+};
+
+// Decode context profiles. The only frontier-dependent launch is the indexer's score grid, which
+// covers groups below the profile's context bound; below 2,048 visible positions every group is
+// selected and no score kernel runs, so that profile is its own topology class. Later bounds
+// double. A profile serves execution frontiers [min, max] with context bound max + 1.
+[[nodiscard]] inline std::vector<GraphExecutionProfile>
+decode_graph_profiles(std::uint32_t capacity) {
+    std::vector<GraphExecutionProfile> out;
+    std::uint32_t begin = 0;
+    for (const std::uint32_t end : {2047U, 4095U, 8191U, 16383U, 32767U, 65535U, 131071U}) {
+        if (end >= capacity - 1U) { break; }
+        out.push_back({begin, end, end < 2048U ? 0U : 1U});
+        begin = end + 1U;
+    }
+    out.push_back({begin, capacity - 1U, capacity <= 2048U ? 0U : 1U});
+    return out;
+}
+
+// The pinned host frame of one decode round, published to the device by one copy at the head of
+// the round. Rows [0,B) are the round's compact rows in ascending lane order; `segments` covers
+// every lane (an inactive lane is an empty segment), so lane-indexed PLE histories need no gather.
+struct DecodeIngress {
+    std::int32_t tokens[kMaximumConcurrency];         // current anchor of each row
+    std::int32_t positions[kMaximumConcurrency];      // execution frontier: cache and index start
+    std::int32_t rope[3 * kMaximumConcurrency];       // T/H/W planes at stride B
+    std::int32_t lanes[kMaximumConcurrency];          // KV table row and fixed-state slot
+    std::int32_t tail_slots[2 * kMaximumConcurrency]; // QSA tail slot (in, out) per row
+    std::int32_t segments[2 * kMaximumConcurrency];   // (first column, length) per lane
+    std::int32_t logical[kMaximumConcurrency];        // sampling position (frontier + 1)
+    ops::SamplingConfig sampling[kMaximumConcurrency];
 };
 
 // The startup-fixed device I/O of a span: I32 tokens [C], positions [C], rotary positions
@@ -99,8 +139,8 @@ struct PersistentLayout {
     using Text = typename Variant::TextConfig;
 
     LayeredPagedKVCacheLayout kv;
-    TensorRegion conv;         // BF16 [conv_dim * 3, gdn_layers, lanes]
-    TensorRegion recurrent;    // FP32 [128 * 128, v_heads, gdn_layers, lanes]
+    TensorRegion conv;         // BF16 [conv_dim * 3, lanes, gdn_layers]
+    TensorRegion recurrent;    // FP32 [128 * 128, v_heads, lanes, gdn_layers]
     TensorRegion tails;        // BF16 [kQsaTailWords, lanes, qsa_layers]
     TensorRegion ngram;        // I32 [2, lanes]
     TensorRegion ple_history;  // BF16 [residual, 9, lanes]
@@ -110,6 +150,8 @@ struct PersistentLayout {
     TensorRegion io;           // I32 [IoLayout::ints]
     TensorRegion egress;       // I32 [lanes]
     LayoutRegion sampling;     // ops::SamplingConfig [lanes]
+    LayoutRegion ingress;      // DecodeIngress
+    TensorRegion sampled;      // I32 [kMaximumConcurrency]: a decode round's tokens
     std::size_t bytes = 0;
 };
 
@@ -137,12 +179,14 @@ template <class Variant>
                      .e8_root              = inputs.codec.e8_root,
                      .aux_planes           = {ops::kQsaIndexPlane},
                  });
+    // Lane-major inside a layer, so one layer's slots form the contiguous state pool the decode
+    // round's snapshot leaves select from.
     out.conv      = builder.add_tensor(DType::BF16,
-                                       {Text::conv_dim * Text::conv_state, Text::gdn_layers, lanes},
+                                       {Text::conv_dim * Text::conv_state, lanes, Text::gdn_layers},
                                        256, "qwen4.gdn_conv");
     out.recurrent = builder.add_tensor(
         DType::FP32,
-        {Text::gdn_head_dim * Text::gdn_head_dim, Text::gdn_v_heads, Text::gdn_layers, lanes}, 256,
+        {Text::gdn_head_dim * Text::gdn_head_dim, Text::gdn_v_heads, lanes, Text::gdn_layers}, 256,
         "qwen4.gdn_recurrent");
     out.tails = builder.add_tensor(DType::BF16, {ops::kQsaTailWords, lanes, Text::qsa_layers}, 256,
                                    "qwen4.qsa_tails");
@@ -160,6 +204,9 @@ template <class Variant>
     out.egress   = builder.add_tensor(DType::I32, {lanes}, 256, "qwen4.egress");
     out.sampling = builder.add(sizeof(ops::SamplingConfig) * inputs.max_concurrency, 256,
                                "qwen4.sampling");
+    out.ingress  = builder.add(sizeof(DecodeIngress), 256, "qwen4.decode_ingress");
+    out.sampled  = builder.add_tensor(DType::I32, {static_cast<std::int32_t>(kMaximumConcurrency)},
+                                      256, "qwen4.decode_sampled");
     out.bytes    = builder.finish(256, "qwen4.persistent");
     return out;
 }
@@ -258,7 +305,8 @@ struct HeadBuffers {
     }
 };
 
-// Op transient capacities over every width in [1, chunk], fixed at startup.
+// Op transient capacities over every prefill width in [1, chunk] (one lane) and every decode
+// batch of B in [1, max_concurrency] rows of one column, fixed at startup.
 struct StageWorkspace {
     std::size_t hc   = 0;
     std::size_t qsa  = 0;
@@ -270,40 +318,57 @@ struct StageWorkspace {
 
 template <class Variant>
 [[nodiscard]] StageWorkspace stage_workspace(const PlanInputs& inputs) {
-    using Text            = typename Variant::TextConfig;
-    const auto chunk      = static_cast<std::int32_t>(inputs.prefill_chunk);
-    const auto widest     = std::max(chunk, kReadoutBlock);
-    const auto prefill    = TextPhase::Prefill;
-    const auto policy     = ops::LinearPolicy::A16Only;
+    using Text         = typename Variant::TextConfig;
+    const auto chunk   = static_cast<std::int32_t>(inputs.prefill_chunk);
+    const auto batch   = static_cast<std::int32_t>(inputs.max_concurrency);
+    const auto columns = std::max(chunk, batch); // the widest span of either kind
+    const auto widest  = std::max(columns, kReadoutBlock);
+    const auto context = static_cast<int>(inputs.capacity);
+    const auto prefill = TextPhase::Prefill;
+    const auto verify  = TextPhase::Verify;
+    const auto policy  = ops::LinearPolicy::A16Only;
     StageWorkspace out;
     out.hc  = ops::gated_residual_workspace_capacity_bytes(1, widest);
-    out.qsa = std::max({Variant::qsa_projection_workspace_capacity_bytes(prefill, 1, chunk),
-                        ops::qsa_index_select_workspace_capacity_bytes(
-                            1, static_cast<int>(inputs.capacity), 1, chunk),
+    out.qsa = std::max({Variant::qsa_projection_workspace_capacity_bytes(prefill, 1, columns),
+                        Variant::qsa_projection_workspace_capacity_bytes(verify, 1, batch),
+                        ops::qsa_index_select_workspace_capacity_bytes(1, context, 1, chunk),
                         ops::sparse_gqa_attention_workspace_capacity_bytes(1, 1, chunk),
                         Variant::attention_output_projection_workspace_capacity_bytes(prefill, 1,
-                                                                                      chunk)});
-    out.gdn = std::max({Variant::gdn_input_projection_workspace_capacity_bytes(prefill, 1, chunk),
+                                                                                      columns),
+                        Variant::attention_output_projection_workspace_capacity_bytes(verify, 1,
+                                                                                      batch)});
+    for (std::int32_t rows = 1; rows <= batch; ++rows) {
+        out.qsa = std::max({out.qsa,
+                            ops::qsa_index_select_workspace_capacity_bytes(rows, context, 1, 1),
+                            ops::sparse_gqa_attention_workspace_capacity_bytes(rows, 1, 1)});
+    }
+    out.gdn = std::max({Variant::gdn_input_projection_workspace_capacity_bytes(prefill, 1, columns),
+                        Variant::gdn_input_projection_workspace_capacity_bytes(verify, 1, batch),
                         ops::gated_delta_net_workspace_capacity_bytes(
                             Text::gdn_qk_heads, Text::gdn_v_heads, true, 1, chunk),
-                        Variant::gdn_output_projection_workspace_capacity_bytes(prefill, 1, chunk)});
-    out.ple = std::max({ops::ple_mix_workspace_bytes(ops::PleMixForm::UpdateHistory, 1, chunk),
+                        Variant::gdn_output_projection_workspace_capacity_bytes(prefill, 1,
+                                                                                columns),
+                        Variant::gdn_output_projection_workspace_capacity_bytes(verify, 1, batch)});
+    out.ple = std::max({ops::ple_mix_workspace_bytes(ops::PleMixForm::UpdateHistory, 1, columns),
                         ops::linear_workspace_capacity_bytes(QType::W8G32_F16S, Text::residual,
-                                                             Text::hidden, policy, 1, chunk),
+                                                             Text::hidden, policy, 1, columns),
                         ops::linear_workspace_capacity_bytes(QType::W8G32_F16S, Text::hidden,
-                                                             Text::hidden, policy, 1, chunk)});
-    out.moe  = Variant::post_mixer_workspace_capacity_bytes(prefill, 1, chunk);
+                                                             Text::hidden, policy, 1, columns)});
+    out.moe  = std::max(Variant::post_mixer_workspace_capacity_bytes(prefill, 1, columns),
+                        Variant::post_mixer_workspace_capacity_bytes(verify, 1, batch));
     out.head = std::max(ops::linear_workspace_capacity_bytes(QType::Q6G64_F16S, Text::vocab_rows,
                                                              Text::hidden, policy, 1,
-                                                             kReadoutBlock),
-                        ops::sampling_workspace_capacity_bytes(Text::token_domain, 1, 1));
+                                                             std::max(kReadoutBlock, batch)),
+                        ops::sampling_workspace_capacity_bytes(Text::token_domain, 1, batch));
     return out;
 }
 
 template <class Variant>
 [[nodiscard]] std::size_t workspace_bytes(const PlanInputs& inputs) {
-    using Text            = typename Variant::TextConfig;
-    const auto chunk      = static_cast<std::int32_t>(inputs.prefill_chunk);
+    using Text = typename Variant::TextConfig;
+    const auto chunk =
+        std::max(static_cast<std::int32_t>(inputs.prefill_chunk),
+                 static_cast<std::int32_t>(inputs.max_concurrency));
     const StageWorkspace stages = stage_workspace<Variant>(inputs);
     WorkspaceLayoutBuilder builder;
     (void)SpanBuffers<Text>::alloc(builder, chunk);
@@ -342,6 +407,7 @@ struct SequencePlanImpl {
     std::uint32_t kv_capacity            = 0;
     std::size_t persistent_bytes         = 0;
     std::size_t workspace_bytes          = 0;
+    std::size_t graph_allowance_bytes    = 0;
     std::size_t device_reservation_bytes = 0;
 };
 
@@ -376,7 +442,10 @@ build_sequence_plan(const PlanInputs& inputs, std::uint32_t page_groups) {
     plan->kv_capacity              = page_groups * static_cast<std::uint32_t>(kPagedKVPageSize);
     plan->persistent_bytes         = plan_persistent<Variant>(inputs, page_groups).bytes;
     plan->workspace_bytes          = workspace_bytes<Variant>(inputs);
-    plan->device_reservation_bytes = plan->persistent_bytes + plan->workspace_bytes;
+    plan->graph_allowance_bytes =
+        inputs.use_cuda_graph ? kGraphAllowancePerBatch * inputs.max_concurrency : 0;
+    plan->device_reservation_bytes =
+        plan->persistent_bytes + plan->workspace_bytes + plan->graph_allowance_bytes;
     return plan;
 }
 
@@ -455,8 +524,12 @@ public:
           workspace(plan.workspace_bytes),
           io_host(sizeof(std::int32_t) * static_cast<std::size_t>(io_layout.ints())),
           egress_host(sizeof(std::int32_t) * kMaximumConcurrency),
+          ingress_host(sizeof(DecodeIngress)),
+          sampled_host(sizeof(std::int32_t) * kMaximumConcurrency),
           ngram_params(ops::make_ngram_parameters(Text::vocab_rows, Text::eos_token,
-                                                  Text::ple_base, 0, Text::ple_seed)) {
+                                                  Text::ple_base, 0, Text::ple_seed)),
+          decode_profiles(decode_graph_profiles(plan.inputs.capacity)),
+          graph_allowance_bytes(plan.graph_allowance_bytes) {
         const DeviceSpan backing = persistent.alloc_bytes(layout.bytes, 256);
         kv.emplace(backing, layout.kv);
         conv         = layout.conv.bind(backing);
@@ -471,6 +544,10 @@ public:
         egress       = layout.egress.bind(backing);
         sampling_device =
             static_cast<ops::SamplingConfig*>(layout.sampling.bind(backing).data);
+        ingress_device = layout.ingress.bind(backing).data;
+        sampled        = layout.sampled.bind(backing);
+        ingress        = static_cast<DecodeIngress*>(ingress_host.data());
+        *ingress       = DecodeIngress{};
         CUDA_CHECK(cudaMemsetAsync(backing.data, 0, backing.bytes, device.stream));
         index_keys.reserve(Text::qsa_layers);
         const auto pages = static_cast<std::int32_t>(kv->pool().page_group_count());
@@ -481,7 +558,9 @@ public:
                                         Text::index_dim, kPagedKVPageSize / Text::index_ratio,
                                         pages});
         }
+        validate_graph_profiles(decode_profiles, capacity - 1U, "Qwen4 decode");
         device.synchronize();
+        if (inputs.use_cuda_graph) { prepare_decode_graphs(); }
     }
 
     ProgramImpl(const ProgramImpl&)            = delete;
@@ -674,14 +753,37 @@ public:
         }
         const auto start = Clock::now();
         try {
-            for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
-                const std::uint32_t lane = batch_lanes[row];
+            // Columns run in ascending lane order: the PLE segment table then tiles the batch
+            // in lane order and every lane-indexed history is selected without a gather.
+            const auto rows = static_cast<std::int32_t>(batch_lanes.size());
+            std::array<std::uint32_t, kMaximumConcurrency> order{};
+            for (std::int32_t row = 0; row < rows; ++row) {
+                order[static_cast<std::size_t>(row)] = static_cast<std::uint32_t>(row);
+            }
+            std::sort(order.begin(), order.begin() + rows, [&](std::uint32_t a, std::uint32_t b) {
+                return batch_lanes[a] < batch_lanes[b];
+            });
+            std::uint32_t max_frontier = 0;
+            for (std::int32_t column = 0; column < rows; ++column) {
+                const std::uint32_t lane = batch_lanes[order[static_cast<std::size_t>(column)]];
                 LaneState& state         = lanes[lane];
-                const TokenId token      = state.ledger.back();
+                max_frontier             = std::max(max_frontier, state.execution_frontier);
+                stage_decode_row(column, rows, lane, state.ledger.back(),
+                                 state.execution_frontier, state.sampling);
                 state.kv->materialize_tokens(state.execution_frontier + 1U, device.stream);
-                run_span(lane, std::span<const TokenId>(&token, 1), state.execution_frontier,
-                         RoutePhase::Decode, true, ops::kSamplePurposeDecode);
-                egress_rows[row] = read_sampled();
+            }
+            stage_decode_segments(rows);
+            if (inputs.use_cuda_graph) {
+                DecodeGraphProfile& profile = select_graph_profile(
+                    graphs, static_cast<std::uint32_t>(rows), max_frontier, "Qwen4 decode");
+                install_graph_profile(graphs, profile, "Qwen4 decode").launch(device.stream);
+            } else {
+                decode_round(rows, decode_context(max_frontier));
+            }
+            device.synchronize();
+            const auto* tokens = static_cast<const std::int32_t*>(sampled_host.data());
+            for (std::int32_t column = 0; column < rows; ++column) {
+                egress_rows[order[static_cast<std::size_t>(column)]] = tokens[column];
             }
             const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
             for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
@@ -793,8 +895,10 @@ public:
             ArenaMemorySummary{persistent.capacity(), persistent.used(), persistent.peak_used()};
         out.workspace =
             ArenaMemorySummary{workspace.capacity(), workspace.used(), workspace.peak_used()};
-        out.kv_payload_bytes = layout.kv.payload_bytes();
-        out.text_kv_bytes    = layout.kv.payload_bytes();
+        out.kv_payload_bytes           = layout.kv.payload_bytes();
+        out.text_kv_bytes              = layout.kv.payload_bytes();
+        out.cuda_graph_allowance_bytes = graph_allowance_bytes;
+        out.cuda_graph_observed_bytes  = graph_observed_bytes;
         return out;
     }
 
@@ -864,8 +968,23 @@ public:
 
     PinnedHostBuffer io_host;
     PinnedHostBuffer egress_host;
+    PinnedHostBuffer ingress_host;
+    PinnedHostBuffer sampled_host;
     std::array<TokenId, kMaximumConcurrency> egress_rows{};
     const ops::NgramHashParameters ngram_params;
+
+    // Decode rounds: the pinned frame, its device copy, the sampled tokens, and the exact-B
+    // graph family over the context profiles.
+    DecodeIngress* ingress = nullptr;
+    void* ingress_device   = nullptr;
+    Tensor sampled;
+    const std::vector<GraphExecutionProfile> decode_profiles;
+    DecodeGraphFamily graphs;
+    const std::size_t graph_allowance_bytes;
+    std::size_t graph_observed_bytes = 0;
+    // Qualification hook: the logits BF16 [vocab_rows, B] of the last decode round of B rows, in
+    // its column (ascending lane) order. A stable workspace view, valid until the next span.
+    std::array<Tensor, kMaximumConcurrency> decode_logits{};
 
     static constexpr std::size_t kRouteCounterCells =
         2U * static_cast<std::size_t>(Text::layers) * static_cast<std::size_t>(Text::experts);
@@ -936,16 +1055,23 @@ private:
     // history. QSA tails need no reset: a sequence starts on a group boundary.
     void reset_lane_state(std::uint32_t lane) {
         const auto l = static_cast<std::int32_t>(lane);
-        for (Tensor view : {conv.slice(2, l, 1), recurrent.slice(3, l, 1),
-                            ple_history.slice(2, l, 1)}) {
-            CUDA_CHECK(cudaMemsetAsync(view.data, 0, view.bytes(), device.stream));
+        // GDN slots are lane-major inside each layer: one strided clear per state.
+        for (const auto& [state, lane_dim] : {std::pair{&conv, 1}, std::pair{&recurrent, 2}}) {
+            const Tensor one   = state->slice(lane_dim + 1, 0, 1).slice(lane_dim, l, 1);
+            const std::size_t width = one.bytes();
+            const std::size_t pitch = width * max_concurrency;
+            CUDA_CHECK(cudaMemset2DAsync(one.data, pitch, 0, width,
+                                         static_cast<std::size_t>(Text::gdn_layers),
+                                         device.stream));
         }
+        const Tensor history = ple_history.slice(2, l, 1);
+        CUDA_CHECK(cudaMemsetAsync(history.data, 0, history.bytes(), device.stream));
         const std::array<std::int32_t, 2> eos{Text::eos_token, Text::eos_token};
         auto* host = static_cast<std::int32_t*>(io_host.data());
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
         std::copy(eos.begin(), eos.end(), host);
-        Tensor history = ngram.slice(1, l, 1);
-        CUDA_CHECK(cudaMemcpyAsync(history.data, host, history.bytes(), cudaMemcpyHostToDevice,
+        const Tensor seed = ngram.slice(1, l, 1);
+        CUDA_CHECK(cudaMemcpyAsync(seed.data, host, seed.bytes(), cudaMemcpyHostToDevice,
                                    device.stream));
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
     }
@@ -999,8 +1125,7 @@ private:
         const std::uint32_t end   = std::min(state.prompt_tokens, begin + prefill_chunk);
         const bool last           = end == state.prompt_tokens;
         const std::span<const TokenId> ids(state.prompt->token_ids);
-        run_span(lane, ids.subspan(begin, end - begin), begin, RoutePhase::Prefill, last,
-                 ops::kSamplePurposePrefill);
+        run_span(lane, ids.subspan(begin, end - begin), begin, last);
         TokenId token = 0;
         if (last) { token = read_sampled(); }
         device.synchronize();
@@ -1036,76 +1161,73 @@ private:
 
     // ---------------------------------------------------------------------------- span
 
+    // The device controls of one span: B rows of T consecutive columns each, packed row-major. A
+    // prefill span is one lane's T columns; a decode round is B rows of one column.
+    struct SpanControl {
+        std::int32_t tokens = 0; // T
+        std::int32_t rows   = 0; // B
+        Tensor ids;              // I32 [T*B]
+        Tensor positions;        // I32 [T,B] sequence positions
+        Tensor rope;             // I32 [T*B,3] rotary coordinates, plane-major
+        Tensor starts;           // I32 [B] first position of each row
+        Tensor lanes;            // I32 [B] KV table row and fixed-state slot of each row
+        Tensor tail_slots;       // I32 [2,B] QSA index tail slot (in, out)
+        Tensor segments;         // I32 [2,S] PLE segment of each history column
+        Tensor ngram;            // I32 [2,S] n-gram histories
+        Tensor ple_history;      // BF16 [residual,9,S] PLE mix histories
+        std::int32_t prefill_lane = -1; // the lane of a prefill span; -1 for a decode round
+        std::int32_t max_context  = 0;  // host bound on every row's start + T
+        TextPhase phase           = TextPhase::Prefill;
+        RoutePhase route          = RoutePhase::Prefill;
+        bool observe              = false; // report layer outputs to the observer
+    };
+
+    [[nodiscard]] Tensor io_i32(std::int32_t offset, std::initializer_list<std::int32_t> shape) {
+        return Tensor(static_cast<std::int32_t*>(io.data) + offset, DType::I32, shape);
+    }
+
+    [[nodiscard]] Tensor ingress_i32(std::size_t offset, std::initializer_list<std::int32_t> shape) {
+        return Tensor(static_cast<std::byte*>(ingress_device) + offset, DType::I32, shape);
+    }
+
     // One lane's `tokens` at positions [begin, begin + W): every layer, then (with `sample`) the
     // last column's readout and one sampled token in egress[0].
     void run_span(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t begin,
-                  RoutePhase phase, bool sample, std::int32_t purpose) {
+                  bool sample) {
         const auto width = static_cast<std::int32_t>(tokens.size());
         if (width <= 0 || width > static_cast<std::int32_t>(prefill_chunk)) {
             throw std::logic_error("Qwen4 span width is outside the planned chunk");
         }
         cudaStream_t s = device.stream;
         stage_io(lane, tokens, begin);
-        const auto base = static_cast<std::int32_t*>(io.data);
-        const Tensor ids(base + io_layout.tokens(), DType::I32, {width});
-        const Tensor positions(base + io_layout.positions(), DType::I32, {width, 1});
-        const Tensor rope(base + io_layout.rope(), DType::I32, {width, 3});
-        const std::int32_t* controls = base + io_layout.controls();
-        const Tensor starts(const_cast<std::int32_t*>(controls), DType::I32, {1});
-        const Tensor rows(const_cast<std::int32_t*>(controls + 1), DType::I32, {1});
-        const Tensor slots(const_cast<std::int32_t*>(controls + 2), DType::I32, {2, 1});
-        const Tensor segments(const_cast<std::int32_t*>(controls + 4), DType::I32, {2, 1});
-        const Tensor logical(const_cast<std::int32_t*>(controls + 6), DType::I32, {1});
+        const auto l               = static_cast<std::int32_t>(lane);
+        const std::int32_t control = io_layout.controls();
+        SpanControl c;
+        c.tokens       = width;
+        c.rows         = 1;
+        c.ids          = io_i32(io_layout.tokens(), {width});
+        c.positions    = io_i32(io_layout.positions(), {width, 1});
+        c.rope         = io_i32(io_layout.rope(), {width, 3});
+        c.starts       = io_i32(control, {1});
+        c.lanes        = io_i32(control + 1, {1});
+        c.tail_slots   = io_i32(control + 2, {2, 1});
+        c.segments     = io_i32(control + 4, {2, 1});
+        c.ngram        = ngram.slice(1, l, 1);
+        c.ple_history  = ple_history.slice(2, l, 1);
+        c.prefill_lane = l;
+        c.max_context  = static_cast<std::int32_t>(begin) + width;
+        c.phase        = TextPhase::Prefill;
+        c.route        = RoutePhase::Prefill;
+        c.observe      = observer != nullptr;
+        const Tensor logical = io_i32(control + 6, {1});
 
         workspace.reset();
         SpanBuffers<Text> span = SpanBuffers<Text>::alloc(workspace, width);
         WorkspaceArena hc_work(workspace.alloc_bytes(std::max<std::size_t>(stages.hc, 1)));
-        const TextPhase text_phase =
-            phase == RoutePhase::Prefill ? TextPhase::Prefill : TextPhase::Verify;
-        auto* counts_base = static_cast<std::uint32_t*>(route_counts.data) +
-                            static_cast<std::size_t>(phase) * Text::layers * Text::experts;
+        run_layers(c, span, hc_work);
 
-        Tensor* w_now  = &span.w0;
-        Tensor* w_next = &span.w1;
-        ops::embedding(ids, model.token_embedding, span.y, s);
-        ops::gated_residual_expand_read(span.y, attention_hc(0), kEps, span.residual, span.x,
-                                        *w_now, hc_work, hc_sync, s);
-        for (int layer = 0; layer < Text::layers; ++layer) {
-            if (is_qsa(layer)) {
-                qsa_mixer(layer / 4, lane, span, ids, rope, positions, starts, rows, slots, begin,
-                          width, text_phase);
-            } else {
-                gdn_mixer(gdn_index(layer), lane, span, text_phase);
-            }
-            ops::gated_residual_combine_read(span.residual, span.y, *w_now, moe_hc(layer), kEps,
-                                             span.residual, span.x, *w_next, hc_work, hc_sync, s);
-            std::swap(w_now, w_next);
-            {
-                auto scope = workspace.scope();
-                WorkspaceArena moe_work(workspace.alloc_bytes(std::max<std::size_t>(stages.moe, 1)));
-                Variant::post_mixer(span.x, post_mixer(layer), span.y, text_phase, moe_work, s,
-                                    counts_base + static_cast<std::size_t>(layer) * Text::experts);
-            }
-            if (layer == Text::ple_layer - 1) {
-                ops::gated_residual_combine(span.residual, span.y, *w_now, span.residual, s);
-                if (observer != nullptr) { observer->layer_output(layer, span.residual); }
-                ple(lane, span, ids, segments);
-                ops::gated_residual_read(span.residual, attention_hc(layer + 1), kEps, span.x,
-                                         *w_next, hc_work, hc_sync, s);
-                std::swap(w_now, w_next);
-            } else if (layer + 1 < Text::layers) {
-                ops::gated_residual_combine_read(span.residual, span.y, *w_now,
-                                                 attention_hc(layer + 1), kEps, span.residual,
-                                                 span.x, *w_next, hc_work, hc_sync, s);
-                std::swap(w_now, w_next);
-                if (observer != nullptr) { observer->layer_output(layer, span.residual); }
-            } else {
-                ops::gated_residual_combine(span.residual, span.y, *w_now, span.residual, s);
-                if (observer != nullptr) { observer->layer_output(layer, span.residual); }
-            }
-        }
-
-        if (observer != nullptr && observer->every_position() && phase == RoutePhase::Prefill) {
+        const bool every = observer != nullptr && observer->every_position();
+        if (every) {
             for (std::int32_t first = 0; first < width; first += kReadoutBlock) {
                 const std::int32_t count = std::min(kReadoutBlock, width - first);
                 auto scope               = workspace.scope();
@@ -1117,14 +1239,107 @@ private:
         if (!sample) { return; }
         auto scope             = workspace.scope();
         HeadBuffers<Text> head = readout(span, hc_work, width - 1, 1);
-        if (observer != nullptr && !(observer->every_position() && phase == RoutePhase::Prefill)) {
+        if (observer != nullptr && !every) {
             observer->readout(begin + static_cast<std::uint32_t>(width - 1), head.hidden,
                               head.logits);
         }
         WorkspaceArena sample_work(workspace.alloc_bytes(std::max<std::size_t>(stages.head, 1)));
         Tensor out(egress.data, DType::I32, {1});
-        ops::sample(head.logits, out, Text::token_domain, sampling_device + lane, logical, purpose,
-                    sample_work, s);
+        ops::sample(head.logits, out, Text::token_domain, sampling_device + lane, logical,
+                    ops::kSamplePurposePrefill, sample_work, s);
+    }
+
+    // One decode round of `rows` staged rows (ingress rows [0,rows)): the ingress upload, every
+    // layer, the readout of every row, sampling, and the sampled tokens' download. This is the
+    // body every decode graph captures; it reads no host value at execution time except the
+    // pinned ingress frame it uploads, and starts the gated residual's counters at zero.
+    void decode_round(std::int32_t rows, std::int32_t max_context) {
+        cudaStream_t s = device.stream;
+        CUDA_CHECK(cudaMemsetAsync(hc_sync.data, 0, hc_sync.bytes(), s));
+        CUDA_CHECK(cudaMemcpyAsync(ingress_device, ingress, sizeof(DecodeIngress),
+                                   cudaMemcpyHostToDevice, s));
+        SpanControl c;
+        c.tokens      = 1;
+        c.rows        = rows;
+        c.ids         = ingress_i32(offsetof(DecodeIngress, tokens), {rows});
+        c.positions   = ingress_i32(offsetof(DecodeIngress, positions), {1, rows});
+        c.rope        = ingress_i32(offsetof(DecodeIngress, rope), {rows, 3});
+        c.starts      = ingress_i32(offsetof(DecodeIngress, positions), {rows});
+        c.lanes       = ingress_i32(offsetof(DecodeIngress, lanes), {rows});
+        c.tail_slots  = ingress_i32(offsetof(DecodeIngress, tail_slots), {2, rows});
+        c.segments    = ingress_i32(offsetof(DecodeIngress, segments),
+                                    {2, static_cast<std::int32_t>(max_concurrency)});
+        c.ngram       = ngram;
+        c.ple_history = ple_history;
+        c.max_context = max_context;
+        c.phase       = TextPhase::Verify;
+        c.route       = RoutePhase::Decode;
+        const Tensor logical = ingress_i32(offsetof(DecodeIngress, logical), {rows});
+        const auto* configs  = reinterpret_cast<const ops::SamplingConfig*>(
+            static_cast<const std::byte*>(ingress_device) + offsetof(DecodeIngress, sampling));
+
+        workspace.reset();
+        SpanBuffers<Text> span = SpanBuffers<Text>::alloc(workspace, rows);
+        WorkspaceArena hc_work(workspace.alloc_bytes(std::max<std::size_t>(stages.hc, 1)));
+        run_layers(c, span, hc_work);
+        auto scope             = workspace.scope();
+        HeadBuffers<Text> head = readout(span, hc_work, 0, rows);
+        decode_logits[static_cast<std::size_t>(rows - 1)] = head.logits;
+        WorkspaceArena sample_work(workspace.alloc_bytes(std::max<std::size_t>(stages.head, 1)));
+        Tensor out = sampled.slice(0, 0, rows);
+        ops::sample(head.logits, out, Text::token_domain, configs, logical,
+                    ops::kSamplePurposeDecode, sample_work, s);
+        CUDA_CHECK(cudaMemcpyAsync(sampled_host.data(), sampled.data,
+                                   sizeof(std::int32_t) * static_cast<std::size_t>(rows),
+                                   cudaMemcpyDeviceToHost, s));
+    }
+
+    // Every layer of a span over the embedding of `c.ids`; span.residual holds the final
+    // four-stream residual.
+    void run_layers(const SpanControl& c, SpanBuffers<Text>& span, WorkspaceArena& hc_work) {
+        cudaStream_t s    = device.stream;
+        auto* counts_base = static_cast<std::uint32_t*>(route_counts.data) +
+                            static_cast<std::size_t>(c.route) * Text::layers * Text::experts;
+        const bool observe = c.observe && observer != nullptr;
+
+        Tensor* w_now  = &span.w0;
+        Tensor* w_next = &span.w1;
+        ops::embedding(c.ids, model.token_embedding, span.y, s);
+        ops::gated_residual_expand_read(span.y, attention_hc(0), kEps, span.residual, span.x,
+                                        *w_now, hc_work, hc_sync, s);
+        for (int layer = 0; layer < Text::layers; ++layer) {
+            if (is_qsa(layer)) {
+                qsa_mixer(layer / 4, c, span);
+            } else {
+                gdn_mixer(gdn_index(layer), c, span);
+            }
+            ops::gated_residual_combine_read(span.residual, span.y, *w_now, moe_hc(layer), kEps,
+                                             span.residual, span.x, *w_next, hc_work, hc_sync, s);
+            std::swap(w_now, w_next);
+            {
+                auto scope = workspace.scope();
+                WorkspaceArena moe_work(workspace.alloc_bytes(std::max<std::size_t>(stages.moe, 1)));
+                Variant::post_mixer(span.x, post_mixer(layer), span.y, c.phase, moe_work, s,
+                                    counts_base + static_cast<std::size_t>(layer) * Text::experts);
+            }
+            if (layer == Text::ple_layer - 1) {
+                ops::gated_residual_combine(span.residual, span.y, *w_now, span.residual, s);
+                if (observe) { observer->layer_output(layer, span.residual); }
+                ple(c, span);
+                ops::gated_residual_read(span.residual, attention_hc(layer + 1), kEps, span.x,
+                                         *w_next, hc_work, hc_sync, s);
+                std::swap(w_now, w_next);
+            } else if (layer + 1 < Text::layers) {
+                ops::gated_residual_combine_read(span.residual, span.y, *w_now,
+                                                 attention_hc(layer + 1), kEps, span.residual,
+                                                 span.x, *w_next, hc_work, hc_sync, s);
+                std::swap(w_now, w_next);
+                if (observe) { observer->layer_output(layer, span.residual); }
+            } else {
+                ops::gated_residual_combine(span.residual, span.y, *w_now, span.residual, s);
+                if (observe) { observer->layer_output(layer, span.residual); }
+            }
+        }
     }
 
     // The final mixer read and the head over columns [first, first + count).
@@ -1172,6 +1387,127 @@ private:
                                    device.stream));
     }
 
+    // ------------------------------------------------------------------------ decode frame
+
+    // Column `column` of a round of `rows` rows: lane `lane` decodes `token` at `frontier`.
+    void stage_decode_row(std::int32_t column, std::int32_t rows, std::uint32_t lane,
+                          TokenId token, std::uint32_t frontier,
+                          const ops::SamplingConfig& sampling_config) {
+        const auto c        = static_cast<std::size_t>(column);
+        const auto position = static_cast<std::int32_t>(frontier);
+        const auto l        = static_cast<std::int32_t>(lane);
+        ingress->tokens[c]    = token;
+        ingress->positions[c] = position;
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            ingress->rope[axis * static_cast<std::size_t>(rows) + c] = position; // T = H = W
+        }
+        ingress->lanes[c]              = l;
+        ingress->tail_slots[2 * c]     = l;
+        ingress->tail_slots[2 * c + 1] = l;
+        ingress->logical[c]            = position + 1;
+        ingress->sampling[c]           = sampling_config;
+    }
+
+    // The PLE segment of every lane over the staged rows (ascending lanes): one column for an
+    // active lane, an empty segment at the next column for an inactive one.
+    void stage_decode_segments(std::int32_t rows) {
+        std::int32_t column = 0;
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            const bool active =
+                column < rows &&
+                ingress->lanes[static_cast<std::size_t>(column)] == static_cast<std::int32_t>(lane);
+            ingress->segments[2 * lane]     = column;
+            ingress->segments[2 * lane + 1] = active ? 1 : 0;
+            column += active ? 1 : 0;
+        }
+        if (column != rows) { throw std::logic_error("decode rows are not in ascending lane order"); }
+    }
+
+    // The context bound of the profile serving `frontier`, used by eager and captured rounds alike.
+    [[nodiscard]] std::int32_t decode_context(std::uint32_t frontier) const {
+        for (const GraphExecutionProfile& profile : decode_profiles) {
+            if (frontier <= profile.max) { return static_cast<std::int32_t>(profile.max) + 1; }
+        }
+        throw std::logic_error("decode frontier exceeds the planned context");
+    }
+
+    // Captures one definition per exact batch size and context profile and instantiates one
+    // executable per batch size and topology class. Capture rows own one private KV page each,
+    // repeated across their block-table row so every representative address is valid; they are
+    // released afterwards and a request rebinds its row on admission.
+    void prepare_decode_graphs() {
+        PagedKVPool& pool = kv->pool();
+        if (pool.page_group_count() < max_concurrency) {
+            throw std::invalid_argument("Qwen4 KV cannot provide one page per concurrent request");
+        }
+        cudaStream_t s = device.stream;
+        std::vector<PagedKVAllocation> rows_kv;
+        rows_kv.reserve(max_concurrency);
+        for (std::uint32_t row = 0; row < max_concurrency; ++row) {
+            rows_kv.push_back(pool.reserve(1));
+            PagedKVAllocation& allocation = rows_kv.back();
+            allocation.bind_row(static_cast<std::int32_t>(row), s);
+            allocation.materialize_pages(1, s);
+            const std::vector<std::int32_t> repeated(pool.logical_page_capacity(),
+                                                     allocation.page_ids().front());
+            Tensor table = pool.block_table_row(static_cast<std::int32_t>(row));
+            CUDA_CHECK(cudaMemcpyAsync(table.data, repeated.data(), table.bytes(),
+                                       cudaMemcpyHostToDevice, s));
+            device.synchronize();
+        }
+
+        std::size_t free_before = 0;
+        std::size_t total       = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
+
+        const auto prepare = [&](std::uint32_t frontier, std::uint32_t batch) {
+            workspace.reset();
+            std::vector<std::int32_t> pages;
+            for (std::uint32_t row = 0; row < batch; ++row) {
+                pages.push_back(rows_kv[row].page_ids().front());
+                reset_lane_state(row);
+            }
+            pool.zero_pages(pages, s);
+            CUDA_CHECK(cudaMemsetAsync(tails.data, 0, tails.bytes(), s));
+            *ingress = DecodeIngress{};
+            for (std::uint32_t row = 0; row < batch; ++row) {
+                stage_decode_row(static_cast<std::int32_t>(row), static_cast<std::int32_t>(batch),
+                                 row, 0, frontier, ops::SamplingConfig{});
+            }
+            stage_decode_segments(static_cast<std::int32_t>(batch));
+        };
+
+        // One eager round materializes code and library state before capture.
+        prepare(decode_profiles.front().min, 1);
+        decode_round(1, static_cast<std::int32_t>(decode_profiles.front().max) + 1);
+        device.synchronize();
+
+        graphs.profiles.reserve(decode_profiles.size() * max_concurrency);
+        for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+            for (const GraphExecutionProfile planned : decode_profiles) {
+                graphs.profiles.emplace_back();
+                DecodeGraphProfile& profile    = graphs.profiles.back();
+                profile.batch_size             = batch;
+                profile.min_execution_frontier = planned.min;
+                profile.max_execution_frontier = planned.max;
+                profile.topology_class = planned.topology_class * max_concurrency + (batch - 1U);
+                const auto rows        = static_cast<std::int32_t>(batch);
+                const auto context     = static_cast<std::int32_t>(planned.max) + 1;
+                profile.definition.capture(s, [&] { decode_round(rows, context); });
+            }
+        }
+        instantiate_graph_family(graphs, "Qwen4 decode", device, prepare);
+        device.synchronize();
+        std::size_t free_after = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
+        graph_observed_bytes = free_before > free_after ? free_before - free_after : 0;
+
+        // Representative rounds leave no telemetry or lane state behind.
+        CUDA_CHECK(cudaMemsetAsync(route_counts.data, 0, route_counts.bytes(), s));
+        *ingress = DecodeIngress{};
+        device.synchronize();
+    }
+
     // ------------------------------------------------------------------------- mixers
 
     [[nodiscard]] static constexpr bool is_qsa(int layer) noexcept { return layer % 4 == 3; }
@@ -1197,103 +1533,123 @@ private:
                                    .post_mixer;
     }
 
-    void qsa_mixer(int index, std::uint32_t lane, SpanBuffers<Text>& span, const Tensor&,
-                   const Tensor& rope, const Tensor& positions, const Tensor& starts,
-                   const Tensor& rows, const Tensor& slots, std::uint32_t begin,
-                   std::int32_t width, TextPhase phase) {
-        cudaStream_t s = device.stream;
-        const auto& w  = model.qsa_layers[static_cast<std::size_t>(index)];
-        auto scope     = workspace.scope();
-        QsaBuffers<Text> b = QsaBuffers<Text>::alloc(workspace, width);
+    void qsa_mixer(int index, const SpanControl& c, SpanBuffers<Text>& span) {
+        cudaStream_t s       = device.stream;
+        const auto& w        = model.qsa_layers[static_cast<std::size_t>(index)];
+        const std::int32_t t = c.tokens;
+        const std::int32_t r = c.rows;
+        const std::int32_t n = t * r;
+        auto scope           = workspace.scope();
+        QsaBuffers<Text> b   = QsaBuffers<Text>::alloc(workspace, n);
         WorkspaceArena work(workspace.alloc_bytes(std::max<std::size_t>(stages.qsa, 1)));
 
         Variant::qsa_projection(span.x, w.projection, b.query, b.gate, b.key, b.value, b.index,
-                                phase, work, s);
-        Tensor q  = b.query.view({Text::head_dim, Text::q_heads, width});
-        Tensor k  = b.key.view({Text::head_dim, Text::kv_heads, width});
-        Tensor qn = b.query_normed.view({Text::head_dim, Text::q_heads, width});
-        Tensor kn = b.key_normed.view({Text::head_dim, Text::kv_heads, width});
+                                c.phase, work, s);
+        Tensor q  = b.query.view({Text::head_dim, Text::q_heads, n});
+        Tensor k  = b.key.view({Text::head_dim, Text::kv_heads, n});
+        Tensor qn = b.query_normed.view({Text::head_dim, Text::q_heads, n});
+        Tensor kn = b.key_normed.view({Text::head_dim, Text::kv_heads, n});
         ops::rmsnorm(q, w.query_norm, kEps, true, qn, s);
         ops::rmsnorm(k, w.key_norm, kEps, true, kn, s);
-        ops::rope(rope, Text::rotary_dim, Text::rope_theta, ops::RopeFrequency::ReciprocalPower,
+        ops::rope(c.rope, Text::rotary_dim, Text::rope_theta, ops::RopeFrequency::ReciprocalPower,
                   qn, kn, s);
 
         const ops::QsaIndexBatch batch{.keys   = index_keys[static_cast<std::size_t>(index)],
                                        .tables = kv->pool().block_tables(),
-                                       .rows   = rows,
-                                       .starts = starts};
+                                       .rows   = c.lanes,
+                                       .starts = c.starts};
         Tensor layer_tails = tails.slice(2, index, 1).view(
             {ops::kQsaTailWords, static_cast<std::int32_t>(max_concurrency)});
-        Tensor index_query = b.index_query.view({Text::index_q_heads * Text::index_dim, width, 1});
-        ops::qsa_index_prepare(b.index.view({Text::index_rows, width, 1}), rope,
-                               w.index_query_norm, w.index_key_norm, batch, slots, layer_tails,
-                               index_query, s);
-        Tensor ids    = b.ids.view({ops::kSparseGqaMaximumGroups, width, 1});
-        Tensor counts = b.counts.view({width, 1});
-        ops::qsa_index_select(index_query, batch, static_cast<int>(begin) + width, ids, counts,
-                              work, s);
-        Tensor attention = b.attention.view({Text::head_dim, Text::q_heads, width, 1});
-        ops::sparse_gqa_attention(qn.view({Text::head_dim, Text::q_heads, width, 1}),
-                                  b.gate.view({Text::head_dim, Text::q_heads, width, 1}),
-                                  kn.view({Text::head_dim, Text::kv_heads, width, 1}),
-                                  b.value.view({Text::head_dim, Text::kv_heads, width, 1}),
-                                  positions, Tensor{}, rows, ids, counts, Variant::attention_scale,
+        Tensor index_query = b.index_query.view({Text::index_q_heads * Text::index_dim, t, r});
+        ops::qsa_index_prepare(b.index.view({Text::index_rows, t, r}), c.rope, w.index_query_norm,
+                               w.index_key_norm, batch, c.tail_slots, layer_tails, index_query, s);
+        Tensor ids    = b.ids.view({ops::kSparseGqaMaximumGroups, t, r});
+        Tensor counts = b.counts.view({t, r});
+        ops::qsa_index_select(index_query, batch, c.max_context, ids, counts, work, s);
+        Tensor attention = b.attention.view({Text::head_dim, Text::q_heads, t, r});
+        ops::sparse_gqa_attention(qn.view({Text::head_dim, Text::q_heads, t, r}),
+                                  b.gate.view({Text::head_dim, Text::q_heads, t, r}),
+                                  kn.view({Text::head_dim, Text::kv_heads, t, r}),
+                                  b.value.view({Text::head_dim, Text::kv_heads, t, r}),
+                                  c.positions, Tensor{}, c.lanes, ids, counts,
+                                  Variant::attention_scale,
                                   kv->batch_layer_view(static_cast<std::uint32_t>(index)), work,
                                   attention, s);
-        Variant::attention_output_projection(b.attention, w.output, span.y, phase, work, s);
-        (void)lane;
+        Variant::attention_output_projection(b.attention, w.output, span.y, c.phase, work, s);
     }
 
-    void gdn_mixer(int index, std::uint32_t lane, SpanBuffers<Text>& span, TextPhase phase) {
+    // A prefill span advances its lane's state in place; a decode round runs the snapshot forms
+    // over the layer's lane slots, each row reading and then overwriting its own slot.
+    void gdn_mixer(int index, const SpanControl& c, SpanBuffers<Text>& span) {
         cudaStream_t s     = device.stream;
         const auto& w      = model.gdn_layers[static_cast<std::size_t>(index)];
-        const auto width   = static_cast<std::int32_t>(span.x.ne[1]);
+        const auto n       = static_cast<std::int32_t>(span.x.ne[1]);
+        const auto slots   = static_cast<std::int32_t>(max_concurrency);
+        const auto d       = Text::gdn_head_dim;
         auto scope         = workspace.scope();
-        GdnBuffers<Text> b = GdnBuffers<Text>::alloc(workspace, width);
+        GdnBuffers<Text> b = GdnBuffers<Text>::alloc(workspace, n);
         WorkspaceArena work(workspace.alloc_bytes(std::max<std::size_t>(stages.gdn, 1)));
-        const auto l = static_cast<std::int32_t>(lane);
+        Tensor conv_layer      = conv.slice(2, index, 1).view({Text::conv_dim, Text::conv_state, slots});
+        Tensor recurrent_layer = recurrent.slice(3, index, 1).view({d, d, Text::gdn_v_heads, slots});
 
-        Variant::gdn_input_projection(span.x, w.projection, b.qkv, b.z, b.g, b.beta, phase, work,
+        Variant::gdn_input_projection(span.x, w.projection, b.qkv, b.z, b.g, b.beta, c.phase, work,
                                       s);
-        Tensor conv_state = conv.slice(2, l, 1).slice(1, index, 1).view(
-            {Text::conv_dim, Text::conv_state});
-        ops::causal_conv1d_silu(b.qkv, w.convolution, conv_state, conv_state, b.convolved, s);
+        if (c.prefill_lane >= 0) {
+            Tensor state = conv_layer.slice(2, c.prefill_lane, 1).view(
+                {Text::conv_dim, Text::conv_state});
+            ops::causal_conv1d_silu(b.qkv, w.convolution, state, state, b.convolved, s);
+        } else {
+            Tensor out = b.convolved.view({Text::conv_dim, c.tokens, c.rows});
+            ops::causal_conv1d_silu_snapshot(b.qkv.view({Text::conv_dim, c.tokens, c.rows}),
+                                             w.convolution, conv_layer, Tensor{}, c.lanes,
+                                             c.lanes, out, s);
+        }
         ops::extract_bf16_columns(b.convolved, 0, b.query, s);
         ops::extract_bf16_columns(b.convolved, Text::key_dim, b.key, s);
         ops::extract_bf16_columns(b.convolved, 2 * Text::key_dim, b.value, s);
-        Tensor state = recurrent.slice(3, l, 1).slice(2, index, 1).view(
-            {Text::gdn_head_dim, Text::gdn_head_dim, Text::gdn_v_heads});
-        Tensor core = b.core.view({Text::gdn_head_dim, Text::gdn_v_heads, width});
-        ops::gated_delta_net(b.query.view({Text::gdn_head_dim, Text::gdn_qk_heads, width}),
-                             b.key.view({Text::gdn_head_dim, Text::gdn_qk_heads, width}),
-                             b.value.view({Text::gdn_head_dim, Text::gdn_v_heads, width}), b.g,
-                             b.beta, Variant::gdn_scale, /*normalize_qk=*/true, work, state, core,
-                             s);
-        Tensor normed = b.normed.view({Text::gdn_head_dim, Text::gdn_v_heads, width});
-        ops::gated_rmsnorm(core, w.norm, b.z.view({Text::gdn_head_dim, Text::gdn_v_heads, width}),
-                           kEps, ops::RmsGate::Sigmoid, normed, s);
-        Variant::gdn_output_projection(b.normed, w.output, span.y, phase, work, s);
+        if (c.prefill_lane >= 0) {
+            Tensor state = recurrent_layer.slice(3, c.prefill_lane, 1).view(
+                {d, d, Text::gdn_v_heads});
+            Tensor core = b.core.view({d, Text::gdn_v_heads, n});
+            ops::gated_delta_net(b.query.view({d, Text::gdn_qk_heads, n}),
+                                 b.key.view({d, Text::gdn_qk_heads, n}),
+                                 b.value.view({d, Text::gdn_v_heads, n}), b.g, b.beta,
+                                 Variant::gdn_scale, /*normalize_qk=*/true, work, state, core, s);
+        } else {
+            const std::int32_t t = c.tokens;
+            const std::int32_t r = c.rows;
+            Tensor core          = b.core.view({d, Text::gdn_v_heads, t, r});
+            ops::gated_delta_net_snapshot(
+                b.query.view({d, Text::gdn_qk_heads, t, r}), b.key.view({d, Text::gdn_qk_heads, t, r}),
+                b.value.view({d, Text::gdn_v_heads, t, r}), b.g.view({Text::gdn_v_heads, t, r}),
+                b.beta.view({Text::gdn_v_heads, t, r}), Variant::gdn_scale,
+                /*normalize_qk=*/true, recurrent_layer, Tensor{}, c.lanes, c.lanes, core, s);
+        }
+        Tensor normed = b.normed.view({d, Text::gdn_v_heads, n});
+        ops::gated_rmsnorm(b.core.view({d, Text::gdn_v_heads, n}), w.norm,
+                           b.z.view({d, Text::gdn_v_heads, n}), kEps, ops::RmsGate::Sigmoid,
+                           normed, s);
+        Variant::gdn_output_projection(b.normed, w.output, span.y, c.phase, work, s);
     }
 
     // r += PLE(r, ids) before layer 1's attention read.
-    void ple(std::uint32_t lane, SpanBuffers<Text>& span, const Tensor& ids,
-             const Tensor& segments) {
+    void ple(const SpanControl& c, SpanBuffers<Text>& span) {
         cudaStream_t s     = device.stream;
         const auto width   = static_cast<std::int32_t>(span.x.ne[1]);
         auto scope         = workspace.scope();
         PleBuffers<Text> b = PleBuffers<Text>::alloc(workspace, width);
         WorkspaceArena work(workspace.alloc_bytes(std::max<std::size_t>(stages.ple, 1)));
-        const auto l = static_cast<std::int32_t>(lane);
 
-        Tensor history = ngram.slice(1, l, 1);
-        ops::ngram_hash(ids, segments, history, ngram_params, b.rows, s);
+        Tensor history = c.ngram;
+        ops::ngram_hash(c.ids, c.segments, history, ngram_params, b.rows, s);
         ops::ple_lookup(model.ple.table, b.rows, b.embedding, s);
         ops::linear(b.embedding, model.ple.key_projection, b.key, ops::LinearPolicy::A16Only, work,
                     s);
         ops::linear(b.embedding, model.ple.value_projection, b.value, ops::LinearPolicy::A16Only,
                     work, s);
-        Tensor mix_history = ple_history.slice(2, l, 1);
-        ops::ple_mix(span.residual, b.key, b.value, model.ple.mix, segments, mix_history, work, s);
+        Tensor mix_history = c.ple_history;
+        ops::ple_mix(span.residual, b.key, b.value, model.ple.mix, c.segments, mix_history, work,
+                     s);
     }
 };
 

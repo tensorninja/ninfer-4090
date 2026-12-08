@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/decode_graph.h"
 #include "targets/qwen3_6_35b_a3b/impl/config.h"
 #include "targets/qwen3_6_35b_a3b/impl/load/bindings.h"
 #include <ninfer/targets/qwen3_8/runtime.h>
@@ -10,7 +11,7 @@
 
 namespace ninfer::targets::qwen3_6_35b_a3b::detail {
 
-using GraphExecutionProfile = qwen3_8::GraphExecutionProfile;
+using GraphExecutionProfile = ninfer::GraphExecutionProfile;
 
 struct Variant {
     using WeightsProfile                 = detail::WeightsProfile;
