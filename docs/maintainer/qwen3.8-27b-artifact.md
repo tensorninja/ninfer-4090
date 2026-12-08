@@ -104,7 +104,8 @@ official message schema, with `reasoning_content` on assistant turns. Calibratio
 conversation with the checkpoint's own chat template and packs it into 2048-token windows. Within
 each domain, conversations in hash order first fill 12 held-out windows. The following
 conversations supply up to 64 calibration windows. Calibration never reads the held-out windows.
-`tools.parity.qwen3_8_27b.weight_kld` scores them to compare artifacts with the BF16 checkpoint.
+`tools.parity.qwen3_8_27b.weight_kld` scores them to compare artifacts with the checkpoint's FP32
+forward.
 The current corpus has reasoning, code, chat and agentic tool-use domains, about 0.5M calibration
 tokens. The model generated its own thinking-mode replies to the reasoning, code and chat prompts.
 

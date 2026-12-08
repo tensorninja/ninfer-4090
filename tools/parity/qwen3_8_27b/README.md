@@ -20,10 +20,10 @@ or require exact generated-token equality between independent implementations.
 ## Weight quantization KLD
 
 `weight_kld.py` measures how far artifact weights move the model's next-token distribution away
-from the source BF16 checkpoint. It scores the held-out windows that the calibration step sets
-aside from the same corpus. Each stream runs one layer-major reference forward, and only the weights
-differ between streams: source BF16 for the reference, and each artifact's own decoded text objects
-for the others.
+from the checkpoint's FP32 forward. It scores the held-out windows that the calibration step sets
+aside from the same corpus. Each stream runs one layer-major reference forward: the reference casts
+the checkpoint's weights to FP32 and computes in FP32, the BF16 floor computes in BF16, and each
+artifact computes in FP32 on its own decoded text objects.
 
 ```bash
 python -m tools.parity.qwen3_8_27b.weight_kld \
@@ -33,9 +33,12 @@ python -m tools.parity.qwen3_8_27b.weight_kld \
   --out weight-kld.json
 ```
 
-It reports mean and p99 KLD and top-1 agreement for each corpus domain, plus each layer's relative
-hidden-state error. The comparison isolates weight quantization. It does not exercise production
-kernels, the KV codec or activation quantization.
+It reports KL(FP32 || stream) mean and p99 and top-1 agreement for the BF16 floor and each artifact,
+overall and per corpus domain, on trained positions (the assistant-turn bodies of the chat template,
+the primary scope) and on every position, plus each layer's relative hidden-state error. It runs
+in an environment with transformers and flash-linear-attention: the BF16 floor's GDN uses FLA, the
+FP32 streams use transformers' PyTorch chunked rule. The comparison isolates weight quantization.
+It does not exercise production kernels, the KV codec or activation quantization.
 
 ## LoRA transfer
 

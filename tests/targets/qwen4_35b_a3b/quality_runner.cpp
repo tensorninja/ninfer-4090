@@ -4,8 +4,9 @@
 //
 // IDS.npy is the quality gate's I64 [W,L] window matrix. Each window runs as one cold prefill of
 // one lane (prefill chunk L) and writes OUT_DIR/logits-<w>.bin: BF16 [L, 248077], the head's
-// logits over the token domain at every position. KV is bf16 or rk4v4. The first window then runs
-// a second time and must reproduce every logit bit (cold prefill reproducibility).
+// logits over the token domain at every position. KV is bf16, int8, rk8v4, rk4v4 or rk2v4-e8. The
+// first window then runs a second time and must reproduce every logit bit (cold prefill
+// reproducibility).
 //
 // Reads NINFER_QWEN4_35B_A3B_WEIGHTS; skips (77) without it.
 
@@ -105,6 +106,15 @@ public:
     std::vector<std::uint16_t> logits;
 };
 
+ninfer::KvCacheStorage parse_kv(const std::string& name) {
+    if (name == "bf16") { return ninfer::KvCacheStorage::BFloat16; }
+    if (name == "int8") { return ninfer::KvCacheStorage::Int8Group64; }
+    if (name == "rk8v4") { return ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64; }
+    if (name == "rk4v4") { return ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64; }
+    if (name == "rk2v4-e8") { return ninfer::KvCacheStorage::RK2V4E8; }
+    throw std::invalid_argument("KV must be bf16|int8|rk8v4|rk4v4|rk2v4-e8");
+}
+
 std::vector<std::uint16_t> run_window(family::detail::ProgramImpl<Variant>& program,
                                       const std::vector<ninfer::TokenId>& ids) {
     Capture capture(ids.size());
@@ -133,7 +143,8 @@ int main(int argc, char** argv) {
         return kSkip;
     }
     if (argc != 4 && argc != 6) {
-        std::cerr << "usage: " << argv[0] << " IDS.npy OUT_DIR bf16|rk4v4 [FIRST COUNT]\n";
+        std::cerr << "usage: " << argv[0]
+                  << " IDS.npy OUT_DIR bf16|int8|rk8v4|rk4v4|rk2v4-e8 [FIRST COUNT]\n";
         return 2;
     }
     try {
@@ -141,8 +152,7 @@ int main(int argc, char** argv) {
         const auto ids = read_npy(argv[1], windows, length);
         const std::filesystem::path out_dir(argv[2]);
         std::filesystem::create_directories(out_dir);
-        const std::string kv(argv[3]);
-        if (kv != "bf16" && kv != "rk4v4") { throw std::invalid_argument("KV must be bf16|rk4v4"); }
+        const auto kv           = parse_kv(argv[3]);
         const std::size_t first = argc == 6 ? std::stoull(argv[4]) : 0;
         const std::size_t count = argc == 6 ? std::stoull(argv[5]) : windows - first;
         if (first + count > windows) { throw std::invalid_argument("window range out of bounds"); }
@@ -153,8 +163,7 @@ int main(int argc, char** argv) {
         options.max_context     = static_cast<std::uint32_t>(length) + 256U;
         options.max_concurrency = 1;
         options.prefill_chunk   = static_cast<std::uint32_t>(length);
-        options.kv_cache        = kv == "bf16" ? ninfer::KvCacheStorage::BFloat16
-                                               : ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
+        options.kv_cache        = kv;
         options.vision_mode     = ninfer::VisionMode::Off;
 
         ninfer::artifact::Binder binder(reader);

@@ -1,4 +1,9 @@
-"""Measure Qwen4 storage choices against the unquantized checkpoint forward.
+"""Select the Qwen4 PLE table format and HC precision against the unquantized checkpoint forward.
+
+This measures two storage choices, each in isolation: every other tensor stays BF16. It does
+not qualify the artifact: the routed experts, the W8 dense objects and the Q6 head are scored
+only by the whole-artifact arms of ``tools/parity/qwen4_35b_a3b`` (artifact reference,
+"Quality qualification").
 
 Canonical invocation (pinned Qwen4 Transformers environment, repository root)::
 

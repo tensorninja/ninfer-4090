@@ -2,11 +2,11 @@
 
 This reference defines the complete `.ninfer` object inventory for `qwen4-35b-a3b`: object names,
 order, shapes, numeric formats, storage layouts, placement, fused row order, frontend resources,
-source-to-object transforms, the conversion command and its report, and the measurement behind the
-storage choices. Common framing is defined in [`artifact-container.md`](artifact-container.md),
-numeric semantics in [`tensor-formats.md`](tensor-formats.md), byte packing in
-[`storage-layouts.md`](storage-layouts.md), and model mathematics in
-[`qwen4-35b-a3b-model.md`](qwen4-35b-a3b-model.md).
+source-to-object transforms, the conversion command and its report, the measurement behind the
+storage choices, and the artifact's quality qualification. Common framing is defined in
+[`artifact-container.md`](artifact-container.md), numeric semantics in
+[`tensor-formats.md`](tensor-formats.md), byte packing in [`storage-layouts.md`](storage-layouts.md),
+and model mathematics in [`qwen4-35b-a3b-model.md`](qwen4-35b-a3b-model.md).
 
 ## 1. Artifact identity and contents
 
@@ -505,3 +505,112 @@ forward.
 - Every hyper-connection down/up, including both final mixers, is `W8G32_F16S`. `hc-w8` passes,
   and its KLD differs from `hc-w8-final-bf16` by −5.3e-6, well inside the 0.001 rule.
 - Neither decision changes between the trained and all-token scopes.
+
+## 14. Quality qualification
+
+**Status: storage not accepted; importance-weighted reconversion pending.** The converter encodes
+every Qwen4 weight without activation importance (`convert.py` passes none to
+`encode_tensor_payload`). The Qwen3.8-27B encoder and Unsloth's imatrix quants both use it.
+
+### 14.1 Rule
+
+The windows are the 48 held-out windows of Section 13.1. The reference is the FP32 forward of the
+checkpoint. Each row reports KL(FP32 ‖ candidate) mean and top-1 agreement on trained positions
+(70,641, from `Qwen4ChatEncoder.render_tokens_and_labels`). All-token figures and the agentic,
+chat, code and reasoning slices are secondary; the agentic slice is published below. Two gates
+apply, each relative to the model's own BF16 floor: KLD ≤ `1.10 × floor + 0.002` and top-1 ≥
+`floor − 0.5` points. For Qwen4 that is KLD ≤ 0.01607 and top-1 ≥ 95.89%.
+
+The storage gate scores FP32 arithmetic on the artifact's decoded weights, every signed code times
+its stored scale, against the FP32 forward. The runtime gate scores the Text Program's logits
+(`ninfer_qwen4_35b_a3b_quality_runner`, one 2,048-token prefill per window) against FP32
+arithmetic on the same decoded weights, once per KV codec.
+
+The Qwen3.8-27B precedent applies the same rule to its 48 windows from the same corpus. Its
+calibration never reads those windows. Trained positions are the assistant turns its chat template
+renders (69,321 positions). Section 13's measurement selects only the PLE table format and the HC
+precision; it does not qualify the artifact.
+
+### 14.2 Results
+
+Measured 2026-12-07 on an RTX 4090 (`sm_89`, driver 620.70.10). Software: CUDA 13.5 for the NInfer
+Release build; PyTorch 2.14.1+cu130, transformers 5.27.0.dev0 and gguf 0.19 for the Qwen4 reference;
+PyTorch 2.14.0, transformers 5.17.0 and fla 0.6.0 for the 27B. FP32 matmul precision is `highest`.
+
+| Row | KLD | Top-1 | × own floor | Agentic KLD / top-1 | Gate |
+|---|---:|---:|---:|---|---|
+| Qwen4 BF16 floor | 0.01279 | 96.39% | 1.00 | 0.0438 / 92.97% | — |
+| Qwen4 storage (`qwen4_35b_a3b.ninfer`) | 0.02591 | 94.82% | 2.03 | 0.0834 / 91.80% | fail |
+| Qwen4 storage, routed down Q6 on layers 32–39 | 0.02585 | 94.84% | 2.02 | 0.0841 / 91.30% | fail |
+| Unsloth UD-IQ4_NL | 0.02008 | 95.53% | 1.57 | 0.0685 / 91.97% | fail |
+| Unsloth UD-Q4_K_M | 0.01651 | 95.90% | 1.29 | 0.0705 / 92.89% | fail (KLD) |
+| Qwen3.8-27B BF16 floor | 0.00031 | 99.09% | 1.00 | 0.00041 / 98.58% | — |
+| Qwen3.8-27B storage (`qwen3_8_27b` v2) | 0.01098 | 96.51% | 35.6 | 0.0182 / 96.22% | fail (≤ 0.00234, ≥ 98.59%) |
+| Qwen4 runtime, BF16 KV | 0.00813 | 97.16% | — | 0.0272 / 94.64% | pass |
+| Qwen4 runtime, INT8 KV | 0.00835 | 97.17% | — | 0.0270 / 96.15% | pass |
+| Qwen4 runtime, `rk8v4` | 0.01197 | 96.46% | — | 0.0366 / 94.56% | pass |
+| Qwen4 runtime, `rk4v4` | 0.01466 | 96.15% | — | 0.0386 / 93.05% | pass |
+| Qwen4 runtime, `rk2v4-e8` | 0.05276 | 92.63% | — | 0.1090 / 88.62% | fail |
+| Qwen4 end to end, BF16 KV | 0.02594 | 94.79% | 2.03 | 0.0844 / 91.72% | — |
+| Qwen4 end to end, `rk4v4` | 0.02936 | 94.40% | 2.30 | 0.0841 / 90.63% | — |
+
+Runtime rows compare the Text Program with the decoded artifact. End-to-end rows compare it with
+FP32. The agentic slice has 1,195 trained positions for Qwen4 and 846 for the 27B.
+
+The runtime gate passes for BF16, INT8, `rk8v4` and `rk4v4` KV and fails for `rk2v4-e8`, which is
+3.3× the KLD limit and 3.3 points under the top-1 limit (end to end 0.06302 / 91.86%). Its error
+is largest in the first 256 positions (0.069–0.072) and falls to 0.048 at positions 1,024–2,047.
+Each runner chunk reran one window and matched bit for bit, so the error is deterministic.
+
+Storage error above each model's floor is 0.01312 for Qwen4 and 0.01067 for the 27B. Qwen4's
+excess is 1.23× the 27B's, and its raw KLD is 2.36× the 27B's. As a multiple of its own floor,
+Qwen4 storage is 2.03× and the 27B 35.6×. Neither storage passes the relative rule. The 27B's
+dense BF16 floor gives it a 0.00234 limit, almost all of it the 0.002 margin. UD-IQ4_NL is smaller
+than our text weights and its KLD is 22% lower than ours.
+
+Q6 routed down on layers 32–39 lowers KLD by 0.00006, short of the 0.001 adoption bar, so
+`Q6_ROUTED_DOWN_LAYERS` is unchanged.
+
+The Unsloth rows run the same FP32 forward on the weights of `unsloth/Qwen4-35B-A3B-GGUF`, decoded
+with gguf-py. Its dequantization matches ggml bit for bit on every quant type these files use.
+Tensors the GGUF keeps at F32/BF16 (routers, norms, GDN conv/dt/A, indexer projections) stay at
+checkpoint values. Each arm uses its own IQ4_NL n-gram table. The arms differ in text weights:
+
+| Weights (bytes) | Text (no table, no MTP) | n-gram table |
+|---|---:|---:|
+| ours (Section 11 device arena less MTP and Vision) | 21,341,358,176 | 10,880,243,712 |
+| UD-IQ4_NL | 20,976,873,984 | 11,520,258,048 |
+| UD-Q4_K_M | 23,059,436,032 | 11,520,258,048 |
+
+UD-IQ4_NL stores routed gate/up as IQ4_XS (24 layers), Q4_K (16) or Q5_K (1). Its routed down is
+Q4_K (24) or Q5_K (17), its token embedding IQ4_NL, its dense weights Q8_0 and its head Q6_K.
+Unsloth publishes all-token KLD against BF16 (for example UD-Q4_K_M 0.0387 / 93.20%). Those
+figures are context only, not this measurement.
+
+### 14.3 Reproduce
+
+All commands run from the repository root with `PYTHONPATH=.` and the Qwen4 reference environment,
+under `flock /tmp/gpu-big.lock`. `--work-dir` (default `/volume/work/qwen4/convert/quality`) holds
+the Section 13 windows and the FP32 and BF16 hidden states that `tools.convert.qwen4_35b_a3b.quality`
+writes. `CORPUS` is the Section 13.1 corpus. Use one `--out` directory per artifact, so a
+reconverted artifact is rescored with the same commands.
+
+```sh
+# Storage arms: final hidden states of FP32 math on decoded weights.
+python -m tools.parity.qwen4_35b_a3b.artifact_arms --artifact ART.ninfer --out ARMS \
+  --arms artifact [q6-down] [gguf:LABEL=FIRST-00001-of-0000N.gguf]
+# Storage rows (BF16 floor included).
+python -m tools.parity.qwen4_35b_a3b.quality --arms ARMS --arm artifact [--arm LABEL] \
+  --out storage.json
+# Runtime and end-to-end rows, per KV codec (bf16, int8, rk8v4, rk4v4, rk2v4-e8).
+NINFER_QWEN4_35B_A3B_WEIGHTS=ART.ninfer python -m tools.parity.qwen4_35b_a3b.quality \
+  --arms ARMS --arm artifact --runner BUILD/tests/ninfer_qwen4_35b_a3b_quality_runner \
+  --kv CODEC --scratch SCRATCH --out runtime-CODEC.json
+# Qwen3.8-27B floor and storage (an environment with fla and transformers).
+python -m tools.parity.qwen3_8_27b.weight_kld --model QWEN3.8-27B \
+  --corpus CORPUS --artifact v2=qwen3_8_27b.ninfer --out weight-kld-27b.json
+```
+
+The runner streams 8 windows at a time into `SCRATCH`. Each chunk is scored in a separate process
+and deleted, because the Engine needs nearly the whole device. `--tokens-out FILE.npz` keeps the
+per-position KLD and agreement of every row.

@@ -19,8 +19,10 @@ def bf16(x: torch.Tensor) -> torch.Tensor:
     return x.to(torch.bfloat16)
 
 
-def linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    return bf16(x.to(torch.bfloat16) @ weight.to(torch.bfloat16).t())
+def linear(
+    x: torch.Tensor, weight: torch.Tensor, *, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    return (x.to(dtype) @ weight.to(dtype).t()).to(dtype)
 
 
 def rmsnorm(
@@ -29,6 +31,7 @@ def rmsnorm(
     *,
     unit_offset: bool = True,
     z: torch.Tensor | None = None,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
     xf = x.float()
     inv = torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + CFG.rms_eps)
@@ -36,24 +39,30 @@ def rmsnorm(
     out = xf * inv * wf
     if z is not None:
         out *= F.silu(z.float())
-    return bf16(out)
+    return out.to(dtype)
 
 
-def l2norm(x: torch.Tensor) -> torch.Tensor:
+def l2norm(x: torch.Tensor, *, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
     xf = x.float()
-    return bf16(xf * torch.rsqrt(torch.sum(xf * xf, dim=-1, keepdim=True) + CFG.rms_eps))
+    return (xf * torch.rsqrt(torch.sum(xf * xf, dim=-1, keepdim=True) + CFG.rms_eps)).to(dtype)
 
 
-def residual_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    return bf16(x.float() + y.float())
+def residual_add(
+    x: torch.Tensor, y: torch.Tensor, *, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    return (x.float() + y.float()).to(dtype)
 
 
-def silu_mul(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    return bf16(F.silu(gate.float()) * up.float())
+def silu_mul(
+    gate: torch.Tensor, up: torch.Tensor, *, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    return (F.silu(gate.float()) * up.float()).to(dtype)
 
 
-def sigmoid_mul(gate: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    return bf16(torch.sigmoid(gate.float()) * x.float())
+def sigmoid_mul(
+    gate: torch.Tensor, x: torch.Tensor, *, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    return (torch.sigmoid(gate.float()) * x.float()).to(dtype)
 
 
 @lru_cache(maxsize=16)
@@ -66,7 +75,9 @@ def _rope_frequency(device_type: str, device_index: int | None) -> torch.Tensor:
     )
 
 
-def apply_rope(x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+def apply_rope(
+    x: torch.Tensor, positions: torch.Tensor, *, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
     half = CFG.rotary_dim // 2
     freq = _rope_frequency(x.device.type, x.device.index)
     positions = positions.to(device=x.device, dtype=torch.float32)
@@ -87,8 +98,8 @@ def apply_rope(x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
     out = x.clone()
     x1 = x[:, :, :half].float()
     x2 = x[:, :, half:CFG.rotary_dim].float()
-    out[:, :, :half] = bf16(x1 * cos - x2 * sin)
-    out[:, :, half:CFG.rotary_dim] = bf16(x2 * cos + x1 * sin)
+    out[:, :, :half] = (x1 * cos - x2 * sin).to(dtype)
+    out[:, :, half:CFG.rotary_dim] = (x2 * cos + x1 * sin).to(dtype)
     return out
 
 

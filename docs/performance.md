@@ -412,9 +412,12 @@ the importance-weighted scale search of
 the same 18,210,531,328 bytes and the same kernels, so throughput does not change. Measured on
 2026-11-12 on the RTX 4090.
 
-Next-token KL divergence and top-1 agreement against the BF16 checkpoint, from
-`tools.parity.qwen3_8_27b.weight_kld` on the 48 held-out 2,048-token windows that calibration never
-reads (12 per domain, 98,304 tokens):
+Next-token KL divergence and top-1 agreement against the BF16 checkpoint, from the 2026-11-12
+`tools.parity.qwen3_8_27b.weight_kld` (BF16 arithmetic on both sides, every position) on the 48
+held-out 2,048-token windows that calibration never reads (12 per domain, 98,304 tokens). The tool
+now scores FP32 arithmetic on decoded weights against the checkpoint's FP32 forward; the v2 result
+under that rule is in [`qwen4-35b-a3b-artifact.md`](maintainer/qwen4-35b-a3b-artifact.md)
+Section 14.
 
 | Domain | v1 mean KLD | v2 mean KLD | v1 top-1 | v2 top-1 |
 |---|---:|---:|---:|---:|
