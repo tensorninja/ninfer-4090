@@ -639,7 +639,29 @@ Q4_K (24) or Q5_K (17), its token embedding IQ4_NL, its dense weights Q8_0 and i
 Unsloth publishes all-token KLD against BF16 (for example UD-Q4_K_M 0.0387 / 93.20%). Those
 figures are context only, not this measurement.
 
-### 14.3 Reproduce
+### 14.3 INT8 prefill activations
+
+Qwen4 runs every projection with BF16 activations. To decide whether an INT8 activation route for
+prefill is worth building, `artifact_arms.py` emulates the production group-64 codec
+(`src/ops/common/act_quant_g64.cu`: symmetric, per token, FP32 scale `amax/127`, round half to
+even) on the input of each listed linear, at every position, and keeps the decoded v3 weights.
+The router, the output head, the lookups, MTP and Vision stay BF16 in every arm. `a8-dense` covers
+the QSA, GDN, shared-expert, hyper-connection and PLE projections. `a8-all` adds the routed experts,
+and `a8-nohc` is `a8-dense` without the hyper-connection maps.
+
+| Arm | KLD / top-1 vs decoded v3 | End to end vs FP32 | Router top-8 sets changed |
+|---|---:|---:|---:|
+| `a8-dense` | 0.01216 / 96.54% | 0.02180 / 95.29% | 39.6% |
+| `a8-all` | 0.01221 / 96.41% | 0.02151 / 95.34% | 39.9% |
+| `a8-nohc` | 0.00840 / 97.15% | 0.02006 / 95.43% | 31.9% |
+
+The adoption rule required the `a8-dense` increment over decoded v3 to fit the `rk4v4` runtime
+margin, 0.01607 − 0.01441 = 0.00166. It is 7.3× that margin, and 5.1× without the hyper-connection
+maps, so the route is not built. The increment is the size of the BF16 floor and comes mostly from
+changed expert selections, which reach 53–57% of tokens in layers 37–39. The routed experts add
+almost nothing on top of the dense projections.
+
+### 14.4 Reproduce
 
 All commands run from the repository root with `PYTHONPATH=.` and the Qwen4 reference environment,
 under `flock /tmp/gpu-big.lock`. `--work-dir` (default `/volume/work/qwen4/convert/quality`) holds
@@ -658,6 +680,11 @@ python -m tools.parity.qwen4_35b_a3b.quality --arms ARMS --arm artifact [--arm L
 NINFER_QWEN4_35B_A3B_WEIGHTS=ART.ninfer python -m tools.parity.qwen4_35b_a3b.quality \
   --arms ARMS --arm artifact --runner BUILD/tests/ninfer_qwen4_35b_a3b_quality_runner \
   --kv CODEC --scratch SCRATCH --out runtime-CODEC.json
+# INT8 activation emulation (Section 14.3): arms, then increments against the A16 arm.
+python -m tools.parity.qwen4_35b_a3b.artifact_arms --artifact ART.ninfer --out ARMS \
+  --arms artifact a8-dense a8-all 'a8:a8-nohc=attention+gdn+shared+ple'
+python -m tools.parity.qwen4_35b_a3b.quality --arms ARMS --arm a8-dense --arm a8-all \
+  --arm a8-nohc --versus artifact --out a8-quality.json
 # Qwen3.8-27B floor and storage (an environment with fla and transformers).
 python -m tools.parity.qwen3_8_27b.weight_kld --model QWEN3.8-27B \
   --corpus CORPUS --artifact v2=qwen3_8_27b.ninfer --out weight-kld-27b.json

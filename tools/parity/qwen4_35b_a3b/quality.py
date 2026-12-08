@@ -10,7 +10,10 @@ head) unless a row names another:
   arm's decoded weights, through its own head;
 - ``ninfer``: the Text Program's logits (``ninfer_qwen4_35b_a3b_quality_runner``) against
   FP32, end to end;
-- ``ninfer_vs_artifact``: the Text Program against the ``artifact`` arm, the runtime error.
+- ``ninfer_vs_artifact``: the Text Program against the ``artifact`` arm, the runtime error;
+- ``<arm>_vs_<versus>`` with ``--versus ARM``: every other arm against that arm (for example
+  an A8 arm against ``artifact``, the increment it adds), plus ``routing_flips``: the
+  fraction of (token, layer) pairs whose router top-8 set differs from that arm's.
 
 The Text Program's logits come from ``--logits DIR`` (``logits-<w>.bin``, BF16 ``[L,248077]``)
 or, with ``--runner BIN --kv CODEC``, from the runner itself, ``--chunk`` windows at a time
@@ -23,7 +26,7 @@ runtime gate reads ``ninfer_vs_artifact`` on ``trained``: KLD at most 1.10x the 
 plus 0.002 nats, top-1 at most 0.5 points under the floor's.
 
     python -m tools.parity.qwen4_35b_a3b.quality [--work-dir GATE_DIR] [--arms DIR [--arm L ...]]
-        [--logits DIR | --runner BIN --kv CODEC [--chunk N] [--scratch DIR]]
+        [--versus ARM] [--logits DIR | --runner BIN --kv CODEC [--chunk N] [--scratch DIR]]
         [--out JSON] [--tokens-out NPZ]
 """
 
@@ -62,8 +65,8 @@ def _stored_logits(logits_dir: Path) -> Iterator[tuple[int, Path]]:
         yield w, logits_dir / f"logits-{w}.bin"
 
 
-def _comparisons(arms_dir: Path | None, arm_labels: list[str] | None,
-                 ninfer: bool) -> tuple[list[tuple[str, str, str]], list[dict]]:
+def _comparisons(arms_dir: Path | None, arm_labels: list[str] | None, ninfer: bool,
+                 versus: str | None = None) -> tuple[list[tuple[str, str, str]], list[dict]]:
     """``(row, reference, candidate)`` triples; each row is KL(reference || candidate)."""
 
     comparisons = [("bf16", "fp32", "bf16")]
@@ -72,6 +75,11 @@ def _comparisons(arms_dir: Path | None, arm_labels: list[str] | None,
         meta = json.loads((arms_dir / "arms.json").read_text(encoding="utf-8"))
         entries = [e for e in meta["entries"] if arm_labels is None or e["label"] in arm_labels]
         comparisons += [(e["label"], "fp32", e["label"]) for e in entries]
+    if versus is not None:
+        if not any(e["label"] == versus for e in entries):
+            raise ValueError(f"--versus {versus} is not a scored arm")
+        comparisons += [(f"{e['label']}_vs_{versus}", versus, e["label"])
+                        for e in entries if e["label"] != versus]
     if ninfer:
         comparisons.append(("ninfer", "fp32", "ninfer"))
         if any(e["label"] == "artifact" for e in entries):
@@ -170,13 +178,41 @@ def _runner_parts(runner: Path, kv: str, ids_path: Path, windows: int, chunk: in
     shutil.rmtree(scratch, ignore_errors=True)
 
 
+def _routing_flips(arms_dir: Path, entries: list[dict], versus: str, windows: list[int],
+                   trained: np.ndarray) -> dict[str, dict]:
+    """Fraction of (token, layer) pairs whose router top-8 set differs from ``versus``.
+
+    Reads ``routes-<label>.npy`` (``artifact_arms.py``); ``trained`` masks the same positions
+    as the KLD scope.
+    """
+
+    def load(label: str) -> np.ndarray | None:
+        path = arms_dir / f"routes-{label}.npy"
+        return np.load(path, mmap_mode="r")[windows] if path.exists() else None
+
+    base = load(versus)
+    out = {}
+    for entry in entries:
+        label = entry["label"]
+        routes = None if label == versus or base is None else load(label)
+        if routes is None:
+            continue
+        differs = (routes != base).any(-1)  # [W, layers, L]
+        out[label] = {
+            "all_tokens": float(differs.mean()),
+            "trained": float(differs.transpose(1, 0, 2)[:, trained].mean()),
+            "per_layer_all_tokens": [round(float(v), 5) for v in differs.mean((0, 2))],
+        }
+    return out
+
+
 def score(model_dir: Path, work_dir: Path, arms_dir: Path | None, arm_labels: list[str] | None,
           logits: str | None, logits_dir: Path | None = None, runner: Path | None = None,
           kv: str | None = None, chunk: int = 8, scratch: Path | None = None,
-          tokens_out: Path | None = None) -> dict[str, object]:
+          tokens_out: Path | None = None, versus: str | None = None) -> dict[str, object]:
     ids_path = work_dir / "ids.npy"
     windows, length = np.load(ids_path, mmap_mode="r").shape
-    comparisons, entries = _comparisons(arms_dir, arm_labels, logits is not None)
+    comparisons, entries = _comparisons(arms_dir, arm_labels, logits is not None, versus)
     report: dict[str, object] = {"length": int(length)}
     if entries:
         report["arms"] = {e["label"]: {k: v for k, v in e.items() if k != "layers"}
@@ -233,6 +269,9 @@ def score(model_dir: Path, work_dir: Path, arms_dir: Path | None, arm_labels: li
         for name, sel in slices.items()
         if (keep := mask & torch.from_numpy(sel)).any()
     }
+    if versus is not None:
+        report["routing_flips"] = _routing_flips(arms_dir, entries, versus, present,
+                                                 mask.numpy().reshape(len(present), length))
     if tokens_out is not None:
         np.savez(tokens_out, window=torch.cat(rows["bf16"]["window"]).numpy(),
                  **{f"{arm}/{key}": torch.cat(v[key]).numpy()
@@ -259,6 +298,7 @@ def main() -> int:
                                                     "/volume/models/Qwen4-35B-A3B")))
     parser.add_argument("--arms", type=Path, help="artifact_arms.py output directory")
     parser.add_argument("--arm", action="append", help="score only these arms (default: all)")
+    parser.add_argument("--versus", help="also score every other arm against this arm")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--logits", type=Path, help="stored logits-<w>.bin directory")
     source.add_argument("--runner", type=Path, help="ninfer_qwen4_35b_a3b_quality_runner")
@@ -274,7 +314,7 @@ def main() -> int:
     logits = (f"runner kv={args.kv}" if args.runner is not None
               else None if args.logits is None else str(args.logits))
     report = score(args.model, args.work_dir, args.arms, args.arm, logits, args.logits,
-                   args.runner, args.kv, args.chunk, args.scratch, args.tokens_out)
+                   args.runner, args.kv, args.chunk, args.scratch, args.tokens_out, args.versus)
     text = json.dumps(report, indent=2)
     if args.out:
         args.out.write_text(text + "\n", encoding="utf-8")
