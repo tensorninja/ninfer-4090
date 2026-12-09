@@ -55,6 +55,66 @@ SparseGqaPlan sparse_gqa_plan(std::int32_t batch_size, std::int32_t width) {
     return plan;
 }
 
+// Convert branch rows once, in the same basis as the FP16 cache-side MMA. This
+// is not a cache append: do not quantize the branch or touch a shared page.
+template <bool Rotate>
+__global__ void local_operands(const __nv_bfloat16* k, const __nv_bfloat16* v, __half* ko,
+                               __half* vo) {
+    int64_t i = int64_t(blockIdx.x) * 512 + (threadIdx.x / 32) * 64 + threadIdx.x % 32;
+    float k0 = k[i], k1 = k[i + 32], v0 = v[i], v1 = v[i + 32];
+    if constexpr (Rotate) {
+        gqa_kv_hadamard64(k0, k1);
+        gqa_kv_hadamard64(v0, v1);
+    }
+    ko[i]      = __float2half(k0);
+    ko[i + 32] = __float2half(k1);
+    vo[i]      = __float2half(v0);
+    vo[i + 32] = __float2half(v1);
+}
+
+void sparse_gqa_branch_launch(SparseGqaCodec codec, SparseGqaBranch args, const Tensor& k,
+                              const Tensor& v, cudaStream_t stream) {
+    if (codec != SparseGqaCodec::Bf16) {
+        auto pack = [&]<bool Rotate>() {
+            local_operands<Rotate><<<args.width, 256, 0, stream>>>(
+                (const __nv_bfloat16*)k.data, (const __nv_bfloat16*)v.data, (__half*)args.local_k,
+                (__half*)args.local_v);
+        };
+        if (codec == SparseGqaCodec::Int8)
+            pack.template operator()<false>();
+        else
+            pack.template operator()<true>();
+        CUDA_CHECK(cudaGetLastError());
+    }
+    auto launch = [&]<SparseGqaCodec C>() {
+        constexpr int bytes = sparse_gqa::attention_smem_bytes<C, 1>();
+        auto* kernel        = sparse_gqa::sgqa_attention_kernel<C, 1, SparseGqaBranch>;
+        static const auto attr =
+            cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        CUDA_CHECK(attr);
+        kernel<<<dim3(args.width, 2), sparse_gqa::kThreads, bytes, stream>>>(args, args.width, 1,
+                                                                             0);
+        CUDA_CHECK(cudaGetLastError());
+    };
+    switch (codec) {
+    case SparseGqaCodec::Bf16:
+        launch.template operator()<SparseGqaCodec::Bf16>();
+        break;
+    case SparseGqaCodec::Int8:
+        launch.template operator()<SparseGqaCodec::Int8>();
+        break;
+    case SparseGqaCodec::Rk8v4:
+        launch.template operator()<SparseGqaCodec::Rk8v4>();
+        break;
+    case SparseGqaCodec::Rk4v4:
+        launch.template operator()<SparseGqaCodec::Rk4v4>();
+        break;
+    case SparseGqaCodec::Rk2v4E8:
+        launch.template operator()<SparseGqaCodec::Rk2v4E8>();
+        break;
+    }
+}
+
 void sparse_gqa_append_launch(const Tensor& k, const Tensor& v, const SparseGqaArguments& args,
                               PagedKVBatchLayerView cache, SparseGqaCodec codec,
                               cudaStream_t stream) {

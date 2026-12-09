@@ -86,4 +86,59 @@ void qsa_index_select(const Tensor& q, const QsaIndexBatch& batch, int context, 
         detail::launch_index_select(q, batch, i, std::min(t - i, chunk(b)), score_stride(context),
                                     scores, ids, counts, stream);
 }
+
+namespace {
+void validate_segments(const Tensor& seg, int n, int prefix) {
+    if (n < 1 || n > 8192 || seg.ne[1] > n || prefix < 0 || prefix >= 262144)
+        throw std::invalid_argument("qsa_indexer: segmented N/prefix");
+    tensor(seg, "segments", DType::I32, 2, seg.ne[1]);
+}
+} // namespace
+
+void qsa_index_prepare_segmented(const Tensor& projection, const Tensor& positions,
+                                 const Tensor& qw, const Tensor& kw, const Tensor& seg, int prefix,
+                                 const Tensor& tail, Tensor& local, Tensor& q,
+                                 cudaStream_t stream) {
+    const int n = q.ne[1];
+    validate_segments(seg, n, prefix);
+    tensor(q, "q", DType::BF16, 512, n, 1, 16);
+    tensor(local, "local keys", DType::BF16, 128, n, 1, 16);
+    tensor(projection, "projection", DType::BF16, 640, n);
+    tensor(positions, "positions", DType::I32, n, 3);
+    tensor(qw, "q norm", DType::FP32, 128);
+    tensor(kw, "k norm", DType::FP32, 128);
+    tensor(tail, "tail", DType::BF16, kQsaTailWords);
+    detail::launch_prepare_segmented(projection, positions, qw, kw, seg, prefix, tail, local, q,
+                                     stream);
+}
+
+std::size_t qsa_index_select_segmented_workspace_capacity_bytes(int context, int lo, int hi) {
+    if (context < 1 || context > 262144 || lo < 1 || hi < lo || hi > 8192)
+        throw std::invalid_argument("qsa_index_select_segmented: envelope");
+    return sizeof(float) * score_stride(context) * std::min(hi, chunk(1));
+}
+
+void qsa_index_select_segmented(const Tensor& q, const Tensor& keys, const Tensor& tables,
+                                const Tensor& row, const Tensor& seg, int prefix,
+                                const Tensor& local, int context, Tensor& ids, Tensor& counts,
+                                WorkspaceArena& ws, cudaStream_t stream) {
+    const int n = q.ne[1];
+    validate_segments(seg, n, prefix);
+    tensor(q, "q", DType::BF16, 512, n, 1, 16);
+    tensor(local, "local keys", DType::BF16, 128, n, 1, 16);
+    tensor(keys, "keys", DType::BF16, 128, 16, keys.ne[2], 16);
+    tensor(tables, "tables", DType::I32, tables.ne[0], tables.ne[1]);
+    tensor(row, "row", DType::I32, 1);
+    tensor(ids, "ids", DType::I32, 512, n);
+    tensor(counts, "counts", DType::I32, n);
+    if (context <= prefix || tables.ne[0] < (prefix / 4 + 15) / 16)
+        throw std::invalid_argument("qsa_index_select_segmented: context/table");
+    auto bytes   = qsa_index_select_segmented_workspace_capacity_bytes(context, n, n);
+    auto scope   = ws.scope();
+    auto* scores = bytes ? static_cast<float*>(ws.alloc_bytes(bytes).data) : nullptr;
+    for (int i = 0; i < n; i += chunk(1))
+        detail::launch_select_segmented(q, keys, tables, row, seg, prefix, local, i,
+                                        std::min(n - i, chunk(1)), score_stride(context), scores,
+                                        ids, counts, stream);
+}
 } // namespace ninfer::ops

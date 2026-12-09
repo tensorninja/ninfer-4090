@@ -2,6 +2,8 @@
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/common/mrope.cuh"
 
+#include "ops/common/packed_segments.cuh"
+
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -34,16 +36,9 @@ struct Input {
     }
 };
 
-// One warp per head; lane i owns the rotary pair (i,32+i) and the two unrotated words.
-__global__ void prepare(Input in, const int* tables, const int* rows, int pages, const float* qw,
-                        const float* kw, bf* keys, bf* q) {
-    const int t = blockIdx.x, b = blockIdx.y, h = threadIdx.x / 32, i = threadIdx.x % 32;
-    const int p    = in.starts[b] + t;
-    const bool key = h == 4;
-    if (key && (p & 3) != 3) return;
-    bf* out = key ? keys + paged_kv_element_offset<32, 1>(
-                               tables + static_cast<int64_t>(rows[b]) * pages, 0, p - 3, 0)
-                  : q + ((b * in.tokens + t) * 4 + h) * 128;
+template <class View>
+__device__ void prepare_head(View in, int b, int t, int h, int i, bool key, bf* out,
+                             const float* qw, const float* kw) {
     float x[4], sum = 0;
     for (int j = 0; j < 4; ++j) {
         const int d = i + 32 * j;
@@ -68,6 +63,47 @@ __global__ void prepare(Input in, const int* tables, const int* rows, int pages,
     out[i + 96] = n[3];
 }
 
+struct BranchInput {
+    const bf *projection, *tail;
+    const int* positions;
+    int tokens, first, prefix;
+
+    __device__ bf raw(int, int t, int d) const {
+        return t < first ? tail[((prefix & 3) + t - first) * 128 + d]
+                         : projection[t * 640 + 512 + d];
+    }
+
+    __device__ void rotation(int, int t, int pair, bf& c, bf& s) const {
+        if (t < first) {
+            c = tail[384 + pair];
+            s = tail[416 + pair];
+        } else
+            text_mrope_bf16(positions, tokens, t, pair, c, s);
+    }
+};
+
+__global__ void prepare_branch(BranchInput in, const int* segments, int count, const float* qw,
+                               const float* kw, bf* keys, bf* q) {
+    int t = blockIdx.x, h = threadIdx.x / 32, i = threadIdx.x % 32;
+    in.first = segments[2 * packed_segment(segments, count, t)];
+    bool key = h == 4;
+    if (key && ((in.prefix + t - in.first) & 3) != 3) return;
+    prepare_head(in, 0, t, h, i, key, key ? keys + t * 128 : q + (t * 4 + h) * 128, qw, kw);
+}
+
+// One warp per head; lane i owns the rotary pair (i,32+i) and the two unrotated words.
+__global__ void prepare(Input in, const int* tables, const int* rows, int pages, const float* qw,
+                        const float* kw, bf* keys, bf* q) {
+    const int t = blockIdx.x, b = blockIdx.y, h = threadIdx.x / 32, i = threadIdx.x % 32;
+    const int p    = in.starts[b] + t;
+    const bool key = h == 4;
+    if (key && (p & 3) != 3) return;
+    bf* out = key ? keys + paged_kv_element_offset<32, 1>(
+                               tables + static_cast<int64_t>(rows[b]) * pages, 0, p - 3, 0)
+                  : q + ((b * in.tokens + t) * 4 + h) * 128;
+    prepare_head(in, b, t, h, i, key, out, qw, kw);
+}
+
 // Submitted after all group reads, so a lane can safely target its own input slot. With
 // `ends`, row b carries the tail before position ends[b] (ends[b] == starts[b]: untouched).
 __global__ void carry(Input in, const int* ends) {
@@ -86,6 +122,18 @@ __global__ void carry(Input in, const int* ends) {
     }
 }
 } // namespace
+
+void launch_prepare_segmented(const Tensor& x, const Tensor& pos, const Tensor& qw,
+                              const Tensor& kw, const Tensor& seg, int prefix, const Tensor& tail,
+                              Tensor& keys, Tensor& q, cudaStream_t stream) {
+    BranchInput in{
+        (const bf*)x.data, (const bf*)tail.data, (const int*)pos.data, q.ne[1], 0, prefix};
+    prepare_branch<<<in.tokens, 160, 0, stream>>>(in, (const int*)seg.data, seg.ne[1],
+                                                  (const float*)qw.data, (const float*)kw.data,
+                                                  (bf*)keys.data, (bf*)q.data);
+    if (auto err = cudaGetLastError(); err != cudaSuccess)
+        throw std::runtime_error(cudaGetErrorString(err));
+}
 
 void launch_index_prepare(const Tensor& projection, const Tensor& positions, const Tensor& qw,
                           const Tensor& kw, const QsaIndexBatch& batch, const Tensor& slots,

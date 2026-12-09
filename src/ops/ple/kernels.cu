@@ -1,4 +1,5 @@
 #include "ops/ple/launch.h"
+#include "ops/common/packed_segments.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -23,11 +24,14 @@ __device__ int segment_of(int t, const int* segments, int lanes) {
     return b;
 }
 
+template <bool Shared = false>
 __global__ void hash_rows(const int* ids, const int* seg, const int* tail, NgramHashParameters p,
                           int* rows, int n, int lanes) {
     int t = blockIdx.x * 8 + threadIdx.x / 16, h = threadIdx.x % 16;
     if (t >= n) return;
-    int b = segment_of(t, seg, lanes), pos = t - seg[2 * b];
+    int b   = Shared ? packed_segment(seg, lanes, t) : segment_of(t, seg, lanes),
+        pos = t - seg[2 * b];
+    if constexpr (Shared) b = 0;
     int prev  = pos ? ids[t - 1] : tail[2 * b + 1];
     int older = pos >= 2 ? ids[t - 2] : tail[2 * b + pos];
     auto mix  = ids[t] * p.multipliers[0] ^ prev * p.multipliers[1];
@@ -106,10 +110,13 @@ __global__ void gate_norm(const bf* h, const bf* k, const bf* v, const bf* wk, c
             __float2bfloat16_rn(a * float(v[t * H + j]) * inv * (1.f + float(wc[s * H + j])));
 }
 
+template <bool Shared = false>
 __global__ void mix_conv(bf* h, const bf* v, const bf* weight, const float* gates, const bf* z,
                          const bf* history, const int* seg, int lanes) {
-    int t = blockIdx.x, c = blockIdx.y * 256 + threadIdx.x, b = segment_of(t, seg, lanes);
+    int t = blockIdx.x, c = blockIdx.y * 256 + threadIdx.x,
+        b      = Shared ? packed_segment(seg, lanes, t) : segment_of(t, seg, lanes);
     int local  = t - seg[2 * b];
+    if constexpr (Shared) b = 0;
     float conv = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -137,11 +144,20 @@ __global__ void advance_history(const bf* z, const int* seg, bf* hist) {
 void launch_hash(const Tensor& ids, const Tensor& seg, Tensor& hist, const NgramHashParameters& p,
                  Tensor& rows, cudaStream_t stream) {
     int n = ids.ne[0], b = seg.ne[1];
-    hash_rows<<<(n - 1) / 8 + 1, 128, 0, stream>>>((int*)ids.data, (int*)seg.data, (int*)hist.data,
-                                                   p, (int*)rows.data, n, b);
+    hash_rows<false><<<(n - 1) / 8 + 1, 128, 0, stream>>>(
+        (int*)ids.data, (int*)seg.data, (int*)hist.data, p, (int*)rows.data, n, b);
     checked("ngram_hash");
     hash_tail<<<1, 32, 0, stream>>>((int*)ids.data, (int*)seg.data, (int*)hist.data, b);
     checked("ngram_hash tail");
+}
+
+void launch_hash_segmented(const Tensor& ids, const Tensor& seg, const Tensor& hist,
+                           const NgramHashParameters& p, Tensor& rows, cudaStream_t stream) {
+    int n = ids.ne[0];
+    hash_rows<true><<<(n - 1) / 8 + 1, 128, 0, stream>>>((const int*)ids.data, (const int*)seg.data,
+                                                         (const int*)hist.data, p, (int*)rows.data,
+                                                         n, seg.ne[1]);
+    checked("ngram_hash_segmented");
 }
 
 void launch_lookup(const PleRowTable& table, const Tensor& ids, Tensor& out, cudaStream_t stream) {
@@ -163,9 +179,15 @@ void launch_mix(Tensor& h, const Tensor& k, const Tensor& v, const PleMixWeights
                                               (bf*)w.norm_key.data, (bf*)w.norm_query.data,
                                               (bf*)w.norm_conv.data, w.epsilon, (bf*)z, gates);
     checked("ple_mix gate");
-    mix_conv<<<dim3(n, C / 256), 256, 0, stream>>>((bf*)h.data, (bf*)v.data, (bf*)w.conv.data,
-                                                   gates, (bf*)z, (bf*)hist.data, (int*)seg.data,
-                                                   b);
+    auto stencil = [&]<bool Shared>() {
+        mix_conv<Shared><<<dim3(n, C / 256), 256, 0, stream>>>((bf*)h.data, (bf*)v.data,
+                                                               (bf*)w.conv.data, gates, (bf*)z,
+                                                               (bf*)hist.data, (int*)seg.data, b);
+    };
+    if (!update && b > 1 && hist.ne[2] == 1)
+        stencil.template operator()<true>();
+    else
+        stencil.template operator()<false>();
     checked("ple_mix conv");
     if (update) {
         advance_history<<<dim3(C / 256, b), 256, 0, stream>>>((bf*)z, (int*)seg.data,

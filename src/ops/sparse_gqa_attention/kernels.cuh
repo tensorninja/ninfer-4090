@@ -28,6 +28,7 @@
 #include "ops/kernel/gqa_attention_kv_quant.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/sparse_gqa_attention/launch.h"
+#include "ops/common/packed_segments.cuh"
 #include "core/device.h" // CUDA_CHECK
 
 #include <cuda_bf16.h>
@@ -313,10 +314,10 @@ __global__ __launch_bounds__(256) void sgqa_union_kernel(SparseGqaArguments a, i
 }
 
 // ---------------------------------------------------------------------------------------------
-template <SparseGqaCodec C, int Qt>
-__global__ __launch_bounds__(kThreads) void sgqa_attention_kernel(SparseGqaArguments a,
-                                                                  int tiles_per_row, int splits,
-                                                                  int entry_capacity) {
+template <SparseGqaCodec C, int Qt, class Args = SparseGqaArguments>
+__global__ __launch_bounds__(kThreads) void sgqa_attention_kernel(Args a, int tiles_per_row,
+                                                                  int splits, int entry_capacity) {
+    constexpr bool branch        = std::is_same_v<Args, detail::SparseGqaBranch>;
     using Traits                 = CodecTraits<C>;
     using Shape                  = TileShape<Qt>;
     using Pipe                   = Pipeline<C, Qt>;
@@ -354,13 +355,19 @@ __global__ __launch_bounds__(kThreads) void sgqa_attention_kernel(SparseGqaArgum
     const int limit = valid_limit(a, b);
 
     // Entry list of this tile and this split's part of it.
+    int first = 0;
+    if constexpr (branch)
+        first = a.segments[2 * detail::packed_segment(a.segments, a.segment_count, t0)];
     int list_length = 0;
     int d_pos = 0, d_groups = 0, d_count = 0;
     const std::int32_t* d_ids = nullptr;
     if constexpr (kDirect) {
         if (t0 < limit) {
             const int column = t0 + T * b;
-            d_pos            = a.positions[column];
+            if constexpr (branch)
+                d_pos = a.prefix + t0 - first;
+            else
+                d_pos = a.positions[column];
             d_groups         = (d_pos + 1) >> 2;
             d_count          = a.group_counts[column];
             d_count          = d_count < 0 ? 0 : (d_count > kMaxGroups ? kMaxGroups : d_count);
@@ -468,7 +475,12 @@ __global__ __launch_bounds__(kThreads) void sgqa_attention_kernel(SparseGqaArgum
                     } else {
                         mask = tail_cells(d_pos, d_groups);
                     }
-                    if (mask != 0u) { address = entry_address(block_table[g >> 4], g); }
+                    if (mask != 0u) {
+                        if constexpr (branch)
+                            address = g;
+                        else
+                            address = entry_address(block_table[g >> 4], g);
+                    }
                 }
                 meta_addr[i] = address;
                 meta_mask[i] = mask;
@@ -483,6 +495,17 @@ __global__ __launch_bounds__(kThreads) void sgqa_attention_kernel(SparseGqaArgum
 
         const auto* k_bytes = static_cast<const unsigned char*>(a.k_pages);
         const auto* v_bytes = static_cast<const unsigned char*>(a.v_pages);
+        // A selected group may straddle the state boundary. Resolve each live cell,
+        // never the group as a whole; negative addresses denote ~packed_column.
+        const auto group_address = [&](int entry, int cell) {
+            int addr = meta_addr[entry];
+            if constexpr (branch) {
+                const int pos = addr * 4 + cell;
+                if (pos >= a.prefix) return ~(first + (pos - a.prefix));
+                return entry_address(block_table[addr >> 4], addr);
+            } else
+                return addr;
+        };
         const auto issue    = [&](int stage) {
             const int base = meta_base(stage);
             const int buf  = stage % Pipe::kBuffers;
@@ -498,11 +521,19 @@ __global__ __launch_bounds__(kThreads) void sgqa_attention_kernel(SparseGqaArgum
                     Elem* dst        = (kv != 0 ? vt : kt) + key * kHeadDim + swz(key, ch * 8);
                     const unsigned member = (meta_mask[entry] >> (cell * 8)) & 0xffu;
                     if (member != 0u) {
-                        const int address = meta_addr[entry];
-                        const std::int64_t offset =
-                            2 * paged_kv_element_offset<kHeadDim, kKVHeads>(
-                                    address >> 4, kvh, ((address & 15) << 2) + cell, ch * 8);
-                        cp_async<16, Cache::cg>(dst, (kv != 0 ? v_bytes : k_bytes) + offset);
+                        const int addr = group_address(entry, cell);
+                        if constexpr (branch) {
+                            if (addr < 0) {
+                                const auto* local =
+                                    static_cast<const Elem*>(kv ? a.local_v : a.local_k);
+                                cp_async<16, Cache::cg>(
+                                    dst, local + (int64_t(~addr) * 2 + kvh) * 256 + ch * 8);
+                                continue;
+                            }
+                        }
+                        const auto offset = 2 * paged_kv_element_offset<kHeadDim, kKVHeads>(
+                                                    addr >> 4, kvh, (addr & 15) * 4 + cell, ch * 8);
+                        cp_async<16, Cache::cg>(dst, (kv ? v_bytes : k_bytes) + offset);
                     } else {
                         store_vec(dst, make_int4(0, 0, 0, 0));
                     }
@@ -524,8 +555,12 @@ __global__ __launch_bounds__(kThreads) void sgqa_attention_kernel(SparseGqaArgum
                     const int entry = base + (key >> 2);
                     const int cell  = key & 3;
                     const unsigned member = (meta_mask[entry] >> (cell * 8)) & 0xffu;
-                    const int page  = meta_addr[entry] >> 4;
-                    const int off   = ((meta_addr[entry] & 15) << 2) + cell;
+                    int addr              = meta_addr[entry];
+                    if constexpr (branch) {
+                        if (member) addr = group_address(entry, cell);
+                        if (addr < 0) continue;
+                    } // staged directly in decode
+                    const int page = addr >> 4, off = ((addr & 15) << 2) + cell;
                     if (w < kKChunks) {
                         unsigned char* dst = raw_k + key * Traits::kKRowBytes + w * 16;
                         if (member != 0u) {
@@ -575,6 +610,22 @@ __global__ __launch_bounds__(kThreads) void sgqa_attention_kernel(SparseGqaArgum
                     const int kv  = c >> 10;
                     const int key = (c >> 5) & 31;
                     const int ch  = c & 31;
+                    if constexpr (branch) {
+                        const int entry = meta_base(stage) + (key >> 2), cell = key & 3;
+                        if ((meta_mask[entry] >> (8 * cell)) & 1u) {
+                            int pos = meta_addr[entry] * 4 + cell;
+                            if (pos >= a.prefix) {
+                                const auto* local =
+                                    static_cast<const Elem*>(kv ? a.local_v : a.local_k);
+                                store_vec((kv ? vt : kt) + key * kHeadDim + swz(key, ch * 8),
+                                          load_vec<int4>(
+                                              local +
+                                              (int64_t(first + pos - a.prefix) * 2 + kvh) * 256 +
+                                              ch * 8));
+                                continue;
+                            }
+                        }
+                    }
                     std::int8_t codes[8];
                     float s = 0.0f;
                     if (kv == 0) {

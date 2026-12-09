@@ -623,14 +623,27 @@ std::vector<std::int32_t> visible_positions(const Batch& batch, std::size_t col)
 }
 
 // FP64 attention of one column over J, gated: out[d + 256 * h].
+struct LocalKV {
+    const std::vector<float>& k;
+    const std::vector<float>& v;
+    int prefix, first;
+};
+
 void oracle_column(const Pool& pool, const Batch& batch, std::size_t col, std::int32_t row,
-                   const std::vector<std::int32_t>& J, double* out) {
+                   const std::vector<std::int32_t>& J, double* out,
+                   const LocalKV* local = nullptr) {
     std::vector<const float*> keys(J.size()), values(J.size());
     std::vector<double> weights(J.size());
     double q[kHeadDim];
     double acc[kHeadDim];
     for (std::int32_t kvh = 0; kvh < kKVHeads; ++kvh) {
         for (std::size_t j = 0; j < J.size(); ++j) {
+            if (local && J[j] >= local->prefix) {
+                auto offset = ((local->first + J[j] - local->prefix) * kKVHeads + kvh) * kHeadDim;
+                keys[j]     = local->k.data() + offset;
+                values[j]   = local->v.data() + offset;
+                continue;
+            }
             keys[j]   = pool.logical(true, row, J[j], kvh);
             values[j] = pool.logical(false, row, J[j], kvh);
         }
@@ -959,6 +972,105 @@ int run_graph_cases() {
     return failures;
 }
 
+int branch_cases() {
+    using enum DType;
+    const std::vector<int> seg{0, 3, 3, 11, 14, 1, 15, 8};
+    constexpr int N = 23;
+    auto sg         = to_device(seg);
+    int fail        = 0;
+    for (auto& codec : kCodecs)
+        for (int prefix : {0, 63, 2049}) {
+            const int pages = (prefix + 11 + 63) / 64;
+            Pool pool(codec, pages, pages, 2, 41), preserved(codec, pages, pages, 2, 41);
+            for (auto* p : {&pool, &preserved}) p->map_rows({0, pages}, 11);
+            Batch b = make_batch(N, 1, {N - 1}, {}, {1}, false, 11);
+            Rng rng{34};
+            std::vector<float> k(N * 512), v(N * 512);
+            for (auto* vec : {&k, &v})
+                for (auto& x : *vec) x = bf16_to_f32(f32_to_bf16(rng.uniform(-1, 1)));
+            auto kd = to_device_bf16(k), vd = to_device_bf16(v);
+            for (int s = 0; s < 4; ++s)
+                for (int j = 0; j < seg[2 * s + 1]; ++j) {
+                    int t = seg[2 * s] + j, p = b.positions[t] = prefix + j;
+                    // Make the last selected group straddle the state boundary; duplicates,
+                    // masked/future groups, empty softmax and all three remainders also occur.
+                    if (j % 4 == 1)
+                        make_selection(rng, p, Duplicates, {}, &b.ids[t * 512], b.counts[t]);
+                    else {
+                        int n = 0;
+                        for (int g = std::max(0, (p + 1) / 4 - 512); g < (p + 1) / 4; ++g)
+                            b.ids[512 * t + n++] = g;
+                        b.counts[t] = j == 7 ? 0 : n;
+                    }
+                }
+            DeviceBatch d(b);
+            DeviceBuffer result(N * 4096 * 2);
+            WorkspaceArena ws(std::max<size_t>(
+                256,
+                ops::sparse_gqa_attention_segmented_workspace_capacity_bytes(codec.dtype, N, N)));
+            auto branch = [&](int f, int n, const Tensor& pairs, void* outptr) {
+                Tensor out(outptr, BF16, {256, 16, n});
+                ops::sparse_gqa_attention_segmented(
+                    {(uint16_t*)d.q.p + f * 4096, BF16, {256, 16, n}},
+                    {(uint16_t*)d.gate.p + f * 4096, BF16, {256, 16, n}},
+                    {(uint16_t*)kd.p + f * 512, BF16, {256, 2, n}},
+                    {(uint16_t*)vd.p + f * 512, BF16, {256, 2, n}}, pairs, {d.rows.p, I32, {1}},
+                    prefix, {(int*)d.ids.p + f * 512, I32, {512, n}},
+                    {(int*)d.counts.p + f, I32, {n}}, kScale, pool.view(), ws, out, nullptr);
+            };
+            branch(0, N, {sg.p, I32, {2, 4}}, result.p);
+            auto got = from_device<uint16_t>(result, N * 4096);
+            for (int s = 0; s < 4; ++s) {
+                int f = seg[2 * s], l = seg[2 * s + 1];
+                DeviceBuffer solo(l * 4096 * 2);
+                auto one = to_device(std::vector<int>{0, l});
+                branch(f, l, {one.p, I32, {2}}, solo.p);
+                auto single = from_device<uint16_t>(solo, l * 4096);
+                if (!std::equal(single.begin(), single.end(), got.begin() + 4096 * f)) ++fail;
+                // On BF16 KV the ordinary append computes the same mathematical sequence.
+                // On quantized KV it introduces a codec boundary absent from the branch.
+                if (!codec.quantized()) {
+                    Tensor o(solo.p, BF16, {256, 16, l});
+                    WorkspaceArena ordinary_ws(std::max<size_t>(
+                        256, ops::sparse_gqa_attention_workspace_capacity_bytes(1, l, l)));
+                    ops::sparse_gqa_attention(
+                        {(uint16_t*)d.q.p + f * 4096, BF16, {256, 16, l}},
+                        {(uint16_t*)d.gate.p + f * 4096, BF16, {256, 16, l}},
+                        {(uint16_t*)kd.p + f * 512, BF16, {256, 2, l}},
+                        {(uint16_t*)vd.p + f * 512, BF16, {256, 2, l}},
+                        {(int*)d.positions.p + f, I32, {l}}, {}, {d.rows.p, I32, {1}},
+                        {(int*)d.ids.p + f * 512, I32, {512, l}}, {(int*)d.counts.p + f, I32, {l}},
+                        kScale, preserved.view(), ordinary_ws, o, nullptr);
+                }
+                single = from_device<uint16_t>(solo, l * 4096);
+                LocalKV local{k, v, prefix, f};
+                std::vector<double> expected(l * 4096, 0), actual(l * 4096), ordinary(l * 4096);
+                for (int j = 0; j < l; ++j) {
+                    auto J = visible_positions(b, f + j);
+                    if (!J.empty())
+                        oracle_column(pool, b, f + j, 1, J, &expected[j * 4096], &local);
+                    else if (std::any_of(got.begin() + (j + f) * 4096,
+                                         got.begin() + (j + f + 1) * 4096,
+                                         [](auto x) { return x != 0; }))
+                        ++fail;
+                }
+                for (int j = 0; j < l * 4096; ++j) {
+                    actual[j]   = bf16_to_f32(got[f * 4096 + j]);
+                    ordinary[j] = bf16_to_f32(single[j]);
+                }
+                fail += verify_reduction(std::string("segmented ") + codec.name, actual, expected,
+                                         codec.criterion());
+                if (!codec.quantized())
+                    fail +=
+                        verify_reduction("ordinary branch", ordinary, expected, codec.criterion());
+            }
+            Pool initial(codec, pages, pages, 2, 41);
+            pool.download();
+            fail += pool.compare_planes("immutable shared state", initial);
+        }
+    return fail;
+}
+
 int run_validation_cases() {
     int failures = 0;
     Pool pool(kBf16, 2, 3, 2, 1);
@@ -980,12 +1092,14 @@ int run_validation_cases() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
     int failures = 0;
+    failures += branch_cases();
+    if (argc == 2 && std::string(argv[1]) == "--segmented") return failures ? 1 : 0;
     failures += run_validation_cases();
     failures += run_append_cases();
     failures += run_graph_cases();

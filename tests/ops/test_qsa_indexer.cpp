@@ -265,6 +265,149 @@ int select_case(int t, int context, bool ties = false) {
            verify_exact("counts", from_device<int>(dc, nref.size()), nref);
 }
 
+// A group may start in the shared tail but finish in any of several branches.
+// Compare the packed outputs both to the real-valued formula and to ordinary continuations.
+int branch_case(int prefix) {
+    const std::vector<int> lengths{1, 7, 3, 17, 5};
+    const int n = std::accumulate(lengths.begin(), lengths.end(), 0), context = prefix + 17;
+    int pages = (context + 63) / 64;
+    std::vector<int> seg, pos(n * 3), table(pages);
+    std::iota(table.rbegin(), table.rend(), 0);
+    std::vector<float> x(n * 640), w(128), tail(kQsaTailWords, 0), pool(pages * 2048);
+    fill_uniform(x, 174, -1, 1);
+    round_to_bf16(x);
+    fill_uniform(w, 8, -.4, .4);
+    fill_uniform(tail, 591, -1, 1);
+    round_to_bf16(tail);
+    // Integer shared keys avoid unresolved FP32 dot cutoff near-ties.
+    std::mt19937 rng(44);
+    for (auto& k : pool) k = int(rng() % 5) - 2;
+    for (int d = 0; d < 32; ++d) {
+        float a       = angle(prefix - prefix % 4, d, 0);
+        tail[384 + d] = represented(std::cos(a));
+        tail[416 + d] = represented(std::sin(a));
+    }
+    std::vector<double> qref(n * 512), kref(n * 128, 0);
+    int f = 0;
+    for (int l : lengths) {
+        seg.insert(seg.end(), {f, l});
+        for (int j = 0; j < l; ++j) {
+            int i = f + j, p = prefix + j;
+            for (int a = 0; a < 3; ++a) pos[a * n + i] = coord(p, a, 0);
+            for (int h = 0; h < 4; ++h)
+                head(&x[i * 640 + h * 128], w.data(), p, 0, &qref[i * 512 + h * 128]);
+            if (p % 4 == 3) {
+                float mean[128];
+                for (int d = 0; d < 128; ++d) {
+                    double sum = 0;
+                    for (int t = j - 3; t <= j; ++t)
+                        sum +=
+                            t < 0 ? tail[(prefix % 4 + t) * 128 + d] : x[(f + t) * 640 + 512 + d];
+                    mean[d] = represented(sum / 4);
+                }
+                head(mean, w.data(), p - 3, 0, &kref[i * 128]);
+            }
+        }
+        f += l;
+    }
+    auto dx = to_device_bf16(x), dw = to_device(w), dh = to_device_bf16(tail), dp = to_device(pos),
+         ds = to_device(seg), dt = to_device(table), dr = to_device(std::vector<int>{0}),
+         dk = to_device_bf16(pool);
+    DeviceBuffer dq(n * 1024), dl(n * 256), di(n * 2048), dc(n * 4);
+    dl.fill(0);
+    Tensor q(dq.p, bf, {512, n}), local(dl.p, bf, {128, n}), ids(di.p, i32, {512, n}),
+        counts(dc.p, i32, {n}), sg(ds.p, i32, {2, int(lengths.size())}),
+        weight(dw.p, DType::FP32, {128}), h(dh.p, bf, {kQsaTailWords}),
+        keys(dk.p, bf, {128, 16, pages}), tab(dt.p, i32, {pages}), row(dr.p, i32, {1});
+    qsa_index_prepare_segmented({dx.p, bf, {640, n}}, {dp.p, i32, {n, 3}}, weight, weight, sg,
+                                prefix, h, local, q, nullptr);
+    auto qval = from_device_bf16(dq, n * 512), kval = from_device_bf16(dl, n * 128);
+    int fail = verify_reduction("branch q", qval, qref, kPrepare) +
+               verify_reduction("branch group keys", kval, kref, kPrepare);
+    auto tailbits = from_device<uint16_t>(dh, kQsaTailWords);
+    for (int d = 0; d < kQsaTailWords; ++d)
+        if (tailbits[d] != f32_to_bf16(tail[d])) ++fail;
+    // First check prepare byte parity, then exercise select using exact integer dots and a
+    // zero-query cutoff tie. Sentinel unused local records must never be scored.
+    f           = 0;
+    auto starts = to_device(std::vector<int>{prefix}), slots = to_device(std::vector<int>{0, 0});
+    for (int l : lengths) {
+        auto per = to_device_bf16(pool), old = to_device_bf16(tail);
+        DeviceBuffer oq(l * 1024);
+        std::vector<int> pp;
+        for (int a = 0; a < 3; ++a)
+            pp.insert(pp.end(), pos.begin() + a * n + f, pos.begin() + a * n + f + l);
+        auto rp = to_device(pp);
+        Tensor qt(oq.p, bf, {512, l}), ht(old.p, bf, {kQsaTailWords});
+        QsaIndexBatch batch{{per.p, bf, {128, 16, pages}}, tab, row, {starts.p, i32, {1}}};
+        qsa_index_prepare({(uint16_t*)dx.p + f * 640, bf, {640, l}}, {rp.p, i32, {l, 3}}, weight,
+                          weight, batch, {slots.p, i32, {2}}, ht, qt, nullptr);
+        auto single = from_device_bf16(oq, l * 512), singlek = from_device_bf16(per, pages * 2048);
+        if (!std::equal(single.begin(), single.end(), qval.begin() + 512 * f)) ++fail;
+        for (int j = 0; j < l; ++j)
+            if ((prefix + j) % 4 == 3) {
+                int g = (prefix + j) / 4;
+                if (!std::equal(kval.begin() + (f + j) * 128, kval.begin() + (f + j + 1) * 128,
+                                singlek.begin() + (table[g / 16] * 16 + g % 16) * 128))
+                    ++fail;
+            }
+        f += l;
+    }
+    std::vector<float> qi(n * 512), ki(n * 128);
+    for (auto& a : qi) a = int(rng() % 7) - 3;
+    std::fill_n(qi.begin(), 512, 0);
+    for (auto& a : ki) a = int(rng() % 11) - 5;
+    auto qint = to_device_bf16(qi), kint = to_device_bf16(ki);
+    q.data     = qint.p;
+    local.data = kint.p;
+    WorkspaceArena ws(
+        std::max<size_t>(256, qsa_index_select_segmented_workspace_capacity_bytes(context, n, n)));
+    qsa_index_select_segmented(q, keys, tab, row, sg, prefix, local, context, ids, counts, ws,
+                               nullptr);
+    auto got = from_device<int>(di, n * 512), cnt = from_device<int>(dc, n);
+    f = 0;
+    for (int l : lengths) {
+        auto combined = pool;
+        for (int j = 0; j < l; ++j)
+            if ((prefix + j) % 4 == 3) {
+                int g = (prefix + j) / 4;
+                std::copy_n(&ki[(f + j) * 128], 128,
+                            &combined[(table[g / 16] * 16 + g % 16) * 128]);
+            }
+        auto full = to_device_bf16(combined);
+        DeviceBuffer oi(l * 2048), oc(l * 4);
+        QsaIndexBatch batch{{full.p, bf, {128, 16, pages}}, tab, row, {starts.p, i32, {1}}};
+        Tensor it(oi.p, i32, {512, l}), ct(oc.p, i32, {l});
+        qsa_index_select({(uint16_t*)q.data + f * 512, bf, {512, l}}, batch, context, it, ct, ws,
+                         nullptr);
+        auto single = from_device<int>(oi, l * 512), singlec = from_device<int>(oc, l);
+        if (!std::equal(single.begin(), single.end(), got.begin() + 512 * f) ||
+            !std::equal(singlec.begin(), singlec.end(), cnt.begin() + f))
+            ++fail;
+        for (int j = 0; j < l; ++j) {
+            int i = f + j, vis = (prefix + j + 1) / 4, take = std::min(512, vis);
+            std::vector<std::pair<double, int>> scores;
+            for (int g = 0; g < vis; ++g) {
+                auto* key    = &combined[(table[g / 16] * 16 + g % 16) * 128];
+                double score = 0;
+                for (int h = 0; h < 4; ++h)
+                    score += std::max(
+                        0., std::inner_product(key, key + 128, &qi[i * 512 + h * 128], 0.));
+                scores.emplace_back(-score, g);
+            }
+            std::sort(scores.begin(), scores.end());
+            std::vector<int> wanted;
+            for (int u = 0; u < take; ++u) wanted.push_back(scores[u].second);
+            std::sort(wanted.begin(), wanted.end());
+            wanted.resize(512, -1);
+            if (cnt[i] != take || !std::equal(wanted.begin(), wanted.end(), got.begin() + 512 * i))
+                ++fail;
+        }
+        f += l;
+    }
+    return fail;
+}
+
 int image_case() {
     LayoutBuilder builder;
     PagedKVPoolSpec spec{.page_group_count      = 2,
@@ -348,6 +491,7 @@ int main(int argc, char** argv) {
           // One span from position 0 across the 2048-token dense limit, and a split continuation.
           {2600, 2600}, {700, 3000}})
         failures += select_case(t, c);
+    for (int prefix : {0, 2047, 2050, 8209}) failures += branch_case(prefix);
     failures += select_case(4, 8192, true);
     failures += select_case(8192, 262144, true);
     return failures ? 1 : 0;

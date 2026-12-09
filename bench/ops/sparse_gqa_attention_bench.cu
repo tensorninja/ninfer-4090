@@ -12,6 +12,7 @@
 //   --quick: bf16 and rk4v4 only; --hot: no L2 flush; --decode: skip the prefill chunks.
 
 #include "ninfer/ops/gqa_attention.h"
+#include "ninfer/ops/qsa_indexer.h"
 #include "ninfer/ops/sparse_gqa_attention.h"
 
 #include "core/device.h"
@@ -286,19 +287,74 @@ Timing run_case(Layer& layer, std::int32_t context, std::int32_t B, std::int32_t
     return timing;
 }
 
+// One shared-state decision pass. Time public calls separately, using the indexer's
+// actual selections as attention input. Compare a nonsegmented decode as a smoke timing.
+void run_branches(cudaStream_t stream, DeviceBuffer& flush) {
+    constexpr int prefix = 8192, S = 64, N = S * 16;
+    Layer layer(kCodecs[3], prefix, 1);
+    auto cache = layer.view();
+    std::vector<int> pairs, coords(3 * N);
+    for (int s = 0; s < S; ++s) {
+        pairs.insert(pairs.end(), {s * 16, 16});
+        for (int j = 0; j < 16; ++j)
+            for (int a = 0; a < 3; ++a) coords[a * N + s * 16 + j] = prefix + j;
+    }
+    auto sg = upload(pairs), pos = upload(coords), row = upload(std::vector<int>{0});
+    auto x = make_bf16(640 * N), index = make_bf16(cache.k_pages.ne[3] * 16 * 128),
+         w = upload(std::vector<float>(128, 0)), tail = make_bf16(448);
+    DeviceBuffer q(1024 * N), local(256 * N), ids(2048 * N), counts(4 * N);
+    using enum DType;
+    Tensor segments(sg.p, I32, {2, S}), r(row.p, I32, {1}), iq(q.p, BF16, {512, N}),
+        lk(local.p, BF16, {128, N}), gi(ids.p, I32, {512, N}), gc(counts.p, I32, {N}),
+        nw(w.p, FP32, {128});
+    WorkspaceArena ws(ops::qsa_index_select_segmented_workspace_capacity_bytes(prefix + 16, N, N));
+    auto aq = make_bf16(N * 4096), ag = make_bf16(N * 4096), ak = make_bf16(N * 512),
+         av = make_bf16(N * 512);
+    DeviceBuffer o(N * 8192);
+    Tensor out(o.p, BF16, {256, 16, N});
+    WorkspaceArena aws(
+        ops::sparse_gqa_attention_segmented_workspace_capacity_bytes(cache.dtype, N, N));
+    auto time = [&](auto call) {
+        TimedGraph graph;
+        graph.capture(stream, call);
+        return measure(graph, flush, stream);
+    };
+    double prepare = time([&](cudaStream_t st) {
+        ops::qsa_index_prepare_segmented({x.p, BF16, {640, N}}, {pos.p, I32, {N, 3}}, nw, nw,
+                                         segments, prefix, {tail.p, BF16, {448}}, lk, iq, st);
+    });
+    double select  = time([&](cudaStream_t st) {
+        ops::qsa_index_select_segmented(iq, {index.p, BF16, {128, 16, cache.k_pages.ne[3]}},
+                                         cache.block_tables, r, segments, prefix, lk, prefix + 16,
+                                         gi, gc, ws, st);
+    });
+    double attn    = time([&](cudaStream_t st) {
+        ops::sparse_gqa_attention_segmented(
+            {aq.p, BF16, {256, 16, N}}, {ag.p, BF16, {256, 16, N}}, {ak.p, BF16, {256, 2, N}},
+            {av.p, BF16, {256, 2, N}}, segments, r, prefix, gi, gc, kScale, cache, aws, out, st);
+    });
+    auto decode    = run_case(layer, prefix, 1, 1, false, false, flush, stream);
+    std::printf("rk4v4 prefix=%d %dx16 prepare_us=%.2f select_us=%.2f attention_us=%.2f "
+                "ordinary_decode_us=%.2f\n",
+                prefix, S, prepare, select, attn, decode.sparse_us);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    bool branches = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--quick") {
             g_options.quick = true;
         } else if (arg == "--hot") {
             g_options.hot = true;
+        } else if (arg == "--segmented") {
+            branches = true;
         } else if (arg == "--decode") {
             g_options.decode_only = true;
         } else {
-            std::fprintf(stderr, "usage: %s [--quick] [--hot] [--decode]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--quick] [--hot] [--decode] [--segmented]\n", argv[0]);
             return 2;
         }
     }
@@ -306,6 +362,11 @@ int main(int argc, char** argv) {
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     DeviceBuffer flush(kFlushBytes);
+    if (branches) {
+        run_branches(stream, flush);
+        CUDA_CHECK(cudaStreamDestroy(stream));
+        return 0;
+    }
 
     std::printf("%-9s %-7s %3s %5s %-7s %12s %12s\n", "codec", "context", "B", "T", "select",
                 "sparse_us", "dense_us");

@@ -3,6 +3,7 @@
 #include "ops/qsa_indexer/launch.h"
 
 #include "ops/common/memory.cuh"
+#include "ops/common/packed_segments.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 
@@ -47,9 +48,11 @@ __device__ __forceinline__ int complete_blocks(int position) { return (position 
 
 // Stage the pooled keys of blocks [first, first + 64) of a tile; blocks at or past `limit` are
 // zero-filled (their table entries need not exist).
+template <bool Branch>
 __device__ __forceinline__ void stage_keys(bf16 (*dst)[kRowStride], const bf16* __restrict__ pooled,
                                            const std::int32_t* __restrict__ table, int first,
-                                           int limit) {
+                                           int limit, const bf16* own, int prefix,
+                                           int first_column) {
     // 64 blocks x 256 B = 1024 chunks of 16 B.
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -58,7 +61,9 @@ __device__ __forceinline__ void stage_keys(bf16 (*dst)[kRowStride], const bf16* 
         const int block = first + local;
         const bool live = block < limit;
         const bf16* src = pooled;
-        if (live) {
+        if (Branch && live && block >= prefix / 4) {
+            src = own + (first_column + block * 4 + 3 - prefix) * kDi + part * 8;
+        } else if (live) {
             const int token = block * kR;
             const int page  = paged_kv_physical_page(table, token);
             src = pooled + static_cast<std::int64_t>(kDi / kR) * kPagedKVPageSize * page +
@@ -70,21 +75,12 @@ __device__ __forceinline__ void stage_keys(bf16 (*dst)[kRowStride], const bf16* 
 
 // z is the lane, y a consecutive query tile, x a tile of 64 compressed keys.
 // A short call uses the identical m16n8k16 along K with fewer query tiles.
-template <int kTileColumns>
-__global__ void __launch_bounds__(kScoreThreads)
-    score_kernel(const bf16* index_q, const int* starts, const int* rows, const int* tables,
-                 int logical_pages, const bf16* pooled, int tokens, int begin, int columns,
-                 int stride, float* scores) {
-    __shared__ ScoreShared<kTileColumns> sh;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int b            = blockIdx.z;
-    const int column_begin = b * tokens + begin;
-    const int* table       = tables + static_cast<int64_t>(rows[b]) * logical_pages;
-    scores += static_cast<int64_t>(b) * columns * stride;
-    const int tile_column0 = blockIdx.y * kTileColumns;
-    const int blocks_hi    = (starts[b] + begin + min(columns, tile_column0 + kTileColumns)) / 4;
-    const int tile         = blockIdx.x;
-    if (blocks_hi <= kTop || tile * kTileBlocks >= blocks_hi) { return; }
+template <int kTileColumns, bool Branch>
+__device__ __forceinline__ void
+score_tile(ScoreShared<kTileColumns>& sh, const bf16* index_q, const int* table, const bf16* pooled,
+           int column_begin, int columns, int tile_column0, int blocks_hi, int stride,
+           float* scores, const bf16* own = nullptr, int prefix = 0, int first_column = 0) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, tile = blockIdx.x;
     // Each query contributes four contiguous 128-word heads.
 #pragma unroll
     for (int j = 0; j < kTileColumns / 2; ++j) {
@@ -100,7 +96,8 @@ __global__ void __launch_bounds__(kScoreThreads)
                  : index_q;
         cp_async_zfill<16>(&sh.q[row][part * 8], src, live ? 16 : 0);
     }
-    stage_keys(sh.k, pooled, table, tile * kTileBlocks, blocks_hi);
+    stage_keys<Branch>(sh.k, pooled, table, tile * kTileBlocks, blocks_hi, own, prefix,
+                       first_column);
     cp_commit();
     cp_wait<0>();
     __syncthreads();
@@ -166,6 +163,42 @@ __global__ void __launch_bounds__(kScoreThreads)
     }
 }
 
+template <int Columns>
+__global__ void __launch_bounds__(kScoreThreads)
+    score_kernel(const bf16* q, const int* starts, const int* rows, const int* tables, int pages,
+                 const bf16* keys, int tokens, int begin, int length, int stride, float* scores) {
+    __shared__ ScoreShared<Columns> sh;
+    int b = blockIdx.z, col = blockIdx.y * Columns,
+        hi = (starts[b] + begin + min(length, col + Columns)) / 4;
+    if (hi <= kTop || blockIdx.x * kTileBlocks >= hi) return;
+    score_tile<Columns, false>(sh, q, tables + int64_t(rows[b]) * pages, keys, b * tokens + begin,
+                               length, col, hi, stride, scores + int64_t(b) * length * stride);
+}
+
+// A prefix-only key tile can serve queries from several branches. For a tile containing
+// local keys, split the query tile only where its address mapping changes.
+template <int Columns>
+__global__ void __launch_bounds__(kScoreThreads)
+    branch_score(const bf16* q, const int* row, const int* tables, int pages, const bf16* keys,
+                 const int* seg, int count, int prefix, const bf16* own, int begin, int length,
+                 int stride, float* scores) {
+    __shared__ ScoreShared<Columns> sh;
+    const int end = min(length, int(blockIdx.y + 1) * Columns);
+    for (int col = blockIdx.y * Columns; col < end;) {
+        bool shared_tile = (blockIdx.x + 1) * kTileBlocks <= prefix / 4 && prefix / 4 > kTop;
+        int s            = shared_tile ? 0 : packed_segment(seg, count, begin + col);
+        int first        = shared_tile ? 0 : seg[2 * s];
+        int stop         = shared_tile ? end : min(end, first + seg[2 * s + 1] - begin);
+        int hi           = shared_tile ? prefix / 4 : (prefix + begin + stop - first) / 4;
+        if (hi > kTop && blockIdx.x * kTileBlocks < hi) {
+            score_tile<Columns, true>(sh, q, tables + int64_t(row[0]) * pages, keys, begin, stop,
+                                      col, hi, stride, scores, own, prefix, first);
+            __syncthreads();
+        }
+        col = stop;
+    }
+}
+
 // ------------------------------------------------------------------------------------- select
 
 constexpr int kSelectThreads = 512;
@@ -215,14 +248,17 @@ struct SelectShared {
 };
 
 // One CTA per column of the group.
+template <bool Branch = false>
 __global__ void __launch_bounds__(kSelectThreads)
     select_kernel(const float* __restrict__ scores, int stride, const int* starts, int tokens,
                   int begin, int columns, std::int32_t* __restrict__ selected,
-                  std::int32_t* __restrict__ counts) {
+                  std::int32_t* __restrict__ counts, int base_position = 0, int segments = 0) {
     __shared__ SelectShared sh;
     const int b       = blockIdx.y;
     const int column  = b * tokens + begin + blockIdx.x;
-    const int n       = complete_blocks(starts[b] + begin + blockIdx.x);
+    const int n       = complete_blocks(Branch ? base_position + column -
+                                                     starts[2 * packed_segment(starts, segments, column)]
+                                               : starts[b] + begin + blockIdx.x);
     std::int32_t* out = selected + static_cast<std::int64_t>(column) * kTop;
     if (n <= kTop) {
         out[threadIdx.x] = threadIdx.x < n ? static_cast<int>(threadIdx.x) : -1;
@@ -346,9 +382,28 @@ void launch_index_select(const Tensor& q, const QsaIndexBatch& batch, int begin,
             launch.template operator()<16>();
         check_launch("scores");
     }
-    select_kernel<<<dim3(length, lanes), kSelectThreads, 0, stream>>>(
+    select_kernel<false><<<dim3(length, lanes), kSelectThreads, 0, stream>>>(
         scores, stride, starts, tokens, begin, length, static_cast<int*>(ids.data),
         static_cast<int*>(counts.data));
     check_launch("select");
+}
+
+void launch_select_segmented(const Tensor& q, const Tensor& keys, const Tensor& tables,
+                             const Tensor& row, const Tensor& seg, int prefix, const Tensor& local,
+                             int begin, int length, int stride, float* scores, Tensor& ids,
+                             Tensor& counts, cudaStream_t stream) {
+    if (stride) {
+        constexpr int Columns = 16;
+        branch_score<Columns>
+            <<<dim3(stride / kTileBlocks, (length + Columns - 1) / Columns), kScoreThreads, 0,
+               stream>>>((const bf16*)q.data, (const int*)row.data, (const int*)tables.data,
+                         tables.ne[0], (const bf16*)keys.data, (const int*)seg.data, seg.ne[1],
+                         prefix, (const bf16*)local.data, begin, length, stride, scores);
+        check_launch("segmented scores");
+    }
+    select_kernel<true><<<length, kSelectThreads, 0, stream>>>(
+        scores, stride, (const int*)seg.data, q.ne[1], begin, length, (int*)ids.data,
+        (int*)counts.data, prefix, seg.ne[1]);
+    check_launch("segmented select");
 }
 } // namespace ninfer::ops::detail

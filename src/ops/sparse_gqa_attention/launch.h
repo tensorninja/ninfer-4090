@@ -52,6 +52,15 @@ struct SparseGqaArguments {
     void* out                  = nullptr; // BF16 [256,16,T,B]
 };
 
+struct SparseGqaBranch : SparseGqaArguments {
+    const int* segments;
+    int segment_count, prefix;
+    const void *local_k, *local_v; // packed BF16, or FP16 in the cache operand basis
+};
+
+void sparse_gqa_branch_launch(SparseGqaCodec codec, SparseGqaBranch args, const Tensor& k,
+                              const Tensor& v, cudaStream_t stream);
+
 void sparse_gqa_append_launch(const Tensor& k, const Tensor& v, const SparseGqaArguments& args,
                               PagedKVBatchLayerView cache, SparseGqaCodec codec,
                               cudaStream_t stream);

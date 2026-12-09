@@ -32,6 +32,13 @@ NgramHashParameters make_ngram_parameters(int vocabulary, int eos, int base, int
 void ngram_hash(const Tensor& ids, const Tensor& segments, Tensor& history,
                 const NgramHashParameters& params, Tensor& rows, cudaStream_t stream);
 
+/** Read-only shared-history form of ngram_hash. Same exact hash, EOS rule, shapes and
+ * domain, except history is I32[2] and all S positive-length segments restart at that
+ * same pair. segments[2,S] tiles [0,N); S is not bounded by the mutable lane count.
+ * Only rows are written. No workspace. */
+void ngram_hash_segmented(const Tensor& ids, const Tensor& segments, const Tensor& history,
+                          const NgramHashParameters& params, Tensor& rows, cudaStream_t stream);
+
 // Device address (including a mapped host address) of a row-record-k128-v1 payload.
 struct PleRowTable {
     const void* records;
@@ -61,6 +68,9 @@ struct PleMixWeights {
  * A fresh history is zero. Positive finite epsilon. Every lane uses only its own columns.
  * ple_mix replaces history with tail_9(concat(history,z)); ple_mix_window leaves history
  * untouched and publishes z as BF16 [8192,N]. Any accepted prefix then has that same tail rule.
+ * With a single shared history [8192,9], ple_mix_window also admits S positive-length
+ * segments tiling N without the eight-lane bound: each starts from the same read-only
+ * nine columns and returns only its own residual and normalized columns.
  * Neither entry owns a cursor. Workspace capacity is queried over inclusive packed N bounds.
  */
 enum class PleMixForm { UpdateHistory, RecordWindow };

@@ -68,6 +68,50 @@ int hash_case(cudaStream_t stream) {
     return 0;
 }
 
+int shared_hash(cudaStream_t stream) {
+    constexpr int eos = 248044;
+    auto params       = make_ngram_parameters(248320, eos, 10000000, 0, 1234);
+    std::vector<int> history{419, 716}, tokens, seg, expected, single;
+    auto h = to_device(history);
+    for (int len : {1, 7, 3, 2, 11, 5, 4, 1, 6, 9}) {
+        std::vector<int> seq = history;
+        seg.insert(seg.end(), {int(tokens.size()), len});
+        for (int t = 0; t < len; ++t) {
+            int x = t == 2 ? eos : int(tokens.size()) * 371;
+            tokens.push_back(x);
+            seq.push_back(x);
+            for (int head = 0; head < 16; ++head) {
+                int64_t hash = 0;
+                for (int d = 0; d < (head < 8 ? 2 : 3); ++d) {
+                    int id = seq[t + 2 - d];
+                    if (d == 2 && seq[t + 1] == eos) id = eos;
+                    hash ^= id * params.multipliers[d];
+                }
+                expected.push_back(params.offsets[head] + hash % params.sizes[head]);
+            }
+        }
+        auto x   = to_device(std::vector<int>(seq.begin() + 2, seq.end())),
+             one = to_device(std::vector<int>{0, len}), old = to_device(history);
+        DeviceBuffer result(len * 64);
+        Tensor hist(old.p, DType::I32, {2}), out(result.p, DType::I32, {16, len});
+        ngram_hash({x.p, DType::I32, {len}}, {one.p, DType::I32, {2}}, hist, params, out, stream);
+        cuda_synchronize(stream);
+        auto rows = from_device<int>(result, len * 16);
+        single.insert(single.end(), rows.begin(), rows.end());
+    }
+    auto x = to_device(tokens), s = to_device(seg);
+    int n = tokens.size();
+    DeviceBuffer result(n * 64);
+    Tensor out(result.p, DType::I32, {16, n});
+    ngram_hash_segmented({x.p, DType::I32, {n}}, {s.p, DType::I32, {2, int(seg.size() / 2)}},
+                         {h.p, DType::I32, {2}}, params, out, stream);
+    cuda_synchronize(stream);
+    auto got = from_device<int>(result, n * 16);
+    return verify_exact("shared hash oracle", got, expected) +
+           verify_exact("single hash parity", got, single) +
+           verify_exact("preserved hash tail", from_device<int>(h, 2), history);
+}
+
 int lookup_case(bool q4, cudaStream_t stream) {
     const int stride = q4 ? 68 : 136, group = q4 ? 64 : 32, rows = 73, n = 9;
     MappedPinnedHostBuffer table(stride * rows);
@@ -120,7 +164,8 @@ int main() {
     if (cuda_unavailable()) return 77;
     cudaStream_t stream;
     cuda_check(cudaStreamCreate(&stream), "stream");
-    int result = hash_case(stream) | lookup_case(true, stream) | lookup_case(false, stream);
+    int result = (shared_hash(stream) || hash_case(stream)) | lookup_case(true, stream) |
+                 lookup_case(false, stream);
     cuda_check(cudaStreamDestroy(stream), "stream");
     return result;
 }

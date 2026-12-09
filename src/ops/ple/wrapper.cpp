@@ -18,9 +18,9 @@ void tensor(const Tensor& t, const char* name, DType dt, int x, int y = 1, int z
         throw std::invalid_argument(std::string("PLE invalid contiguous tensor: ") + name);
 }
 
-int lanes(const Tensor& seg) {
+int lanes(const Tensor& seg, bool shared = false) {
     int b = seg.ne[1];
-    require(b >= 1 && b <= 8, "PLE expects one to eight lanes");
+    require(b >= 1 && (shared || b <= 8), "PLE expects one to eight lanes");
     tensor(seg, "segments", DType::I32, 2, b);
     return b;
 }
@@ -63,12 +63,14 @@ Scratch scratch(PleMixForm form, int n) {
 
 void mix(Tensor& h, const Tensor& k, const Tensor& v, const PleMixWeights& w, const Tensor& seg,
          const Tensor& history, Tensor* record, WorkspaceArena& ws, cudaStream_t stream) {
-    const int n = h.ne[1], b = lanes(seg);
+    const bool shared = record && history.ne[2] == 1 && seg.ne[1] > 1;
+    const int n = h.ne[1], b = lanes(seg, shared);
+    if (shared) require(b <= n, "PLE shared segment count exceeds packed width");
     constexpr auto bf = DType::BF16;
     tensor(h, "residual", bf, 8192, n);
     tensor(k, "key", bf, 8192, n);
     tensor(v, "value", bf, 2048, n);
-    tensor(history, "history", bf, 8192, 9, b);
+    tensor(history, "history", bf, 8192, 9, shared ? 1 : b);
     tensor(w.norm_key, "norm_key", bf, 8192);
     tensor(w.norm_query, "norm_query", bf, 8192);
     tensor(w.norm_conv, "norm_conv", bf, 8192);
@@ -117,6 +119,17 @@ void ngram_hash(const Tensor& ids, const Tensor& seg, Tensor& hist, const NgramH
     tensor(hist, "hash tail", DType::I32, 2, b);
     tensor(rows, "row ids", DType::I32, 16, n);
     detail::launch_hash(ids, seg, hist, p, rows, stream);
+}
+
+void ngram_hash_segmented(const Tensor& ids, const Tensor& seg, const Tensor& hist,
+                          const NgramHashParameters& p, Tensor& rows, cudaStream_t stream) {
+    validate(p);
+    int n = ids.ne[0], b = lanes(seg, true);
+    require(b <= n, "ngram shared segment count exceeds packed width");
+    tensor(ids, "token ids", DType::I32, n);
+    tensor(hist, "shared hash tail", DType::I32, 2);
+    tensor(rows, "row ids", DType::I32, 16, n);
+    detail::launch_hash_segmented(ids, seg, hist, p, rows, stream);
 }
 
 void ple_lookup(const PleRowTable& table, const Tensor& ids, Tensor& out, cudaStream_t stream) {

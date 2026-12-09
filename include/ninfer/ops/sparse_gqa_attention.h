@@ -100,4 +100,24 @@ void sparse_gqa_attention(const Tensor& q, const Tensor& gate, const Tensor& k, 
                           const Tensor& group_counts, float scale, PagedKVBatchLayerView cache,
                           WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
 
+/** Segmented read-only form. segments is device I32[2,S] of positive (first,length)
+ * pairs tiling N packed columns in order. Column i in (f,l) has position p=prefix+i-f.
+ * Use the ordinary selected-group/causal-remainder set J and gated softmax above, but
+ * resolve j<prefix through the shared mapped cache row and j>=prefix through BF16
+ * k/v[:,:,f+j-prefix]. No append, no re-encoding of branch K/V, no cache mutations.
+ * Same geometry, codecs, scale and disjointness rules. Contiguous q/gate/out[256,16,N],
+ * k/v[256,2,N], row[1], ids[512,N], counts[N]; N positive. Host prefix >=0 within
+ * row capacity; caller promises prefix+l <= kSparseGqaMaximumPositions. The oracle
+ * uses decoded cache values, represented BF16 branch values and ordinary FP64 math.
+ * Writes only out and call-scoped scratch; size using the cache dtype and packed N.
+ */
+std::size_t sparse_gqa_attention_segmented_workspace_capacity_bytes(DType cache_dtype,
+                                                                    int min_columns,
+                                                                    int max_columns);
+void sparse_gqa_attention_segmented(const Tensor& q, const Tensor& gate, const Tensor& k,
+                                    const Tensor& v, const Tensor& segments, const Tensor& row,
+                                    int prefix, const Tensor& ids, const Tensor& counts,
+                                    float scale, PagedKVBatchLayerView cache,
+                                    WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
+
 } // namespace ninfer::ops

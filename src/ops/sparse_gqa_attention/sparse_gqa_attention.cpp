@@ -248,4 +248,60 @@ void sparse_gqa_attention(const Tensor& q, const Tensor& gate, const Tensor& k, 
     }
 }
 
+std::size_t sparse_gqa_attention_segmented_workspace_capacity_bytes(DType dt, int lo, int hi) {
+    if ((dt != DType::BF16 && dt != DType::I8) || lo < 1 || hi < lo)
+        fail("segmented workspace profile");
+    return dt == DType::BF16 ? 0 : size_t(hi) * 2 * kKVHeads * kHeadDim * sizeof(uint16_t);
+}
+
+void sparse_gqa_attention_segmented(const Tensor& q, const Tensor& gate, const Tensor& k,
+                                    const Tensor& v, const Tensor& seg, const Tensor& row,
+                                    int prefix, const Tensor& ids, const Tensor& counts,
+                                    float scale, PagedKVBatchLayerView cache, WorkspaceArena& ws,
+                                    Tensor& out, cudaStream_t stream) {
+    int n = q.ne[2], s = seg.ne[1];
+    auto codec = validate_cache(cache, 1);
+    if (n < 1 || s < 1 || s > n || prefix < 0 || prefix >= kSparseGqaMaximumPositions ||
+        prefix > cache.block_tables.ne[0] * kPagedKVPageSize || !std::isfinite(scale) ||
+        std::abs(scale - kExpectedScale) > 1e-6f)
+        fail("invalid segmented geometry");
+    auto check = [&](const Tensor& t, DType dt, int x, int y, int z, const char* name) {
+        require_dense(t, dt, name);
+        require_shape(t, x, y, z, 1, name);
+    };
+    check(q, DType::BF16, 256, 16, n, "q");
+    check(gate, DType::BF16, 256, 16, n, "gate");
+    check(out, DType::BF16, 256, 16, n, "out");
+    check(k, DType::BF16, 256, 2, n, "k");
+    check(v, DType::BF16, 256, 2, n, "v");
+    check(seg, DType::I32, 2, s, 1, "segments");
+    check(row, DType::I32, 1, 1, 1, "row");
+    check(ids, DType::I32, 512, n, 1, "ids");
+    check(counts, DType::I32, n, 1, 1, "counts");
+    detail::SparseGqaBranch a{};
+    a.q             = q.data;
+    a.gate          = gate.data;
+    a.out           = out.data;
+    a.width         = n;
+    a.batch         = 1;
+    a.scale         = scale;
+    a.segments      = (const int*)seg.data;
+    a.segment_count = s;
+    a.prefix        = prefix;
+    a.table_rows    = (const int*)row.data;
+    a.block_tables  = (const int*)cache.block_tables.data;
+    a.table_stride  = cache.block_tables.ne[0];
+    a.k_pages       = cache.k_pages.data;
+    a.v_pages       = cache.v_pages.data;
+    a.k_scales      = cache.k_scale_pages.data;
+    a.v_scales      = cache.v_scale_pages.data;
+    a.group_ids     = (const int*)ids.data;
+    a.group_counts  = (const int*)counts.data;
+    auto scope      = ws.scope();
+    auto bytes      = sparse_gqa_attention_segmented_workspace_capacity_bytes(cache.dtype, n, n);
+    auto* buf       = bytes ? static_cast<char*>(ws.alloc_bytes(bytes).data) : nullptr;
+    a.local_k       = buf ? buf : k.data;
+    a.local_v       = buf ? buf + bytes / 2 : v.data;
+    detail::sparse_gqa_branch_launch(codec, a, k, v, stream);
+}
 } // namespace ninfer::ops

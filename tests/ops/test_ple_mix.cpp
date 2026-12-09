@@ -71,17 +71,17 @@ struct Fixture {
 
     static int col(int b, int t) { return (t + 7 * b) % P; }
 
-    double record(int b, int t, int c) const {
-        return t < 0 ? get(initial, (b * 9 + t + 9) * C + c) : z[col(b, t) * C + c];
+    double record(int b, int t, int c, bool shared = false) const {
+        return t < 0 ? get(initial, ((shared ? 0 : b) * 9 + t + 9) * C + c) : z[col(b, t) * C + c];
     }
 
-    std::vector<double> residual(int b, int t) const {
+    std::vector<double> residual(int b, int t, bool shared = false) const {
         std::vector<double> y(C);
         int base = col(b, t) * C;
         for (int c = 0; c < C; ++c) {
             double conv_out = 0;
             for (int j = 0; j < 4; ++j)
-                conv_out += record(b, t - 9 + j * 3, c) * get(conv, j * C + c);
+                conv_out += record(b, t - 9 + j * 3, c, shared) * get(conv, j * C + c);
             y[c] = get(h, base + c) + gv[base + c] + conv_out / (1 + std::exp(-conv_out));
         }
         return y;
@@ -101,17 +101,18 @@ void upload(DeviceBuffer& buf, const Words& pattern, int width, const std::vecto
     }
 }
 
-int mix_case(const Fixture& f, int width, int bcount, bool record, bool ragged,
-             cudaStream_t stream) {
+int mix_case(const Fixture& f, int width, int bcount, bool record, bool ragged, cudaStream_t stream,
+             bool shared = false) {
     std::vector<int> seg;
     int n = 0;
     for (int b = 0; b < bcount; ++b) {
         int len = ragged ? (b == 1 ? 0 : std::max(1, width - b)) : width;
+        if (shared) len = 1 + (7 * b) % width;
         seg.insert(seg.end(), {n, len});
         n += len;
     }
     DeviceBuffer hd(std::size_t(n) * C * 2), kd(hd.bytes), vd(std::size_t(n) * H * 2);
-    DeviceBuffer state(std::size_t(bcount) * 9 * C * 2), zd(record ? hd.bytes : 2);
+    DeviceBuffer state(std::size_t(shared ? 1 : bcount) * 9 * C * 2), zd(record ? hd.bytes : 2);
     auto segments = to_device(seg), wk = to_device(f.wk), wq = to_device(f.wq),
          wc = to_device(f.wc), conv = to_device(f.conv);
     state.copy_from_host(f.initial.data(), state.bytes);
@@ -120,7 +121,7 @@ int mix_case(const Fixture& f, int width, int bcount, bool record, bool ragged,
     upload(vd, f.v, H, seg);
     constexpr auto bf = DType::BF16;
     Tensor h(hd.p, bf, {C, n}), k(kd.p, bf, {C, n}), v(vd.p, bf, {H, n}),
-        history(state.p, bf, {C, 9, bcount});
+        history(state.p, bf, {C, 9, shared ? 1 : bcount});
     Tensor rows(segments.p, DType::I32, {2, bcount});
     PleMixWeights weights{
         {wk.p, bf, {C}}, {wq.p, bf, {C}}, {wc.p, bf, {C}}, {conv.p, bf, {C, 4}}, 1e-6f};
@@ -148,7 +149,7 @@ int mix_case(const Fixture& f, int width, int bcount, bool record, bool ragged,
     for (int b = 0; b < bcount; ++b) {
         int len = seg[2 * b + 1], start = seg[2 * b];
         std::vector<std::vector<double>> oracle;
-        for (int t = 0; t < std::min(len, P + 9); ++t) oracle.push_back(f.residual(b, t));
+        for (int t = 0; t < std::min(len, P + 9); ++t) oracle.push_back(f.residual(b, t, shared));
         Words got(std::size_t(C) * len), normalized(record ? got.size() : 0);
         if (len) hd.copy_to_host(got.data(), got.size() * 2, std::size_t(start) * C * 2);
         if (record && len)
@@ -168,14 +169,35 @@ int mix_case(const Fixture& f, int width, int bcount, bool record, bool ragged,
                     return verify_reduction("record", actual, expected, record_profile);
             }
         }
+        if (shared) {
+            // Each ordinary window call starts from the original history, not its neighbour.
+            Words src;
+            for (int t = 0; t < len; ++t) {
+                auto it = f.h.begin() + Fixture::col(b, t) * C;
+                src.insert(src.end(), it, it + C);
+            }
+            auto single = to_device(src), one = to_device(std::vector<int>{0, len});
+            DeviceBuffer records(len * C * 2);
+            Tensor hs(single.p, bf, {C, len}), zs(records.p, bf, {C, len});
+            ple_mix_window(hs, {(uint16_t*)kd.p + start * C, bf, {C, len}},
+                           {(uint16_t*)vd.p + start * H, bf, {H, len}}, weights,
+                           {one.p, DType::I32, {2}}, history, zs, arena, stream);
+            cuda_synchronize(stream);
+            if (verify_exact("shared residual parity", got,
+                             from_device<uint16_t>(single, len * C)) ||
+                verify_exact("shared record parity", normalized,
+                             from_device<uint16_t>(records, len * C)))
+                return 1;
+        }
         Words final(C * 9);
-        state.copy_to_host(final.data(), final.size() * 2, std::size_t(b) * C * 9 * 2);
+        state.copy_to_host(final.data(), final.size() * 2, std::size_t(shared ? 0 : b) * C * 9 * 2);
         std::vector<double> expected(C);
         for (int j = 0; j < 9; ++j) {
             for (int c = 0; c < C; ++c) {
                 int t = (record ? 0 : len) - 9 + j;
-                if (t < 0 && final[j * C + c] != f.initial[(b * 9 + t + 9) * C + c]) return 1;
-                expected[c] = f.record(b, t, c);
+                if (t < 0 && final[j * C + c] != f.initial[((shared ? 0 : b) * 9 + t + 9) * C + c])
+                    return 1;
+                expected[c] = f.record(b, t, c, shared);
                 actual[c]   = get(final, j * C + c);
             }
             if (verify_reduction("history", actual, expected, record_profile)) return 1;
@@ -228,6 +250,7 @@ int main() {
             if (mix_case(f, t, b, t == 7, false, stream)) return 1;
     for (bool record : {true, false})
         if (mix_case(f, 7, 8, record, true, stream)) return 1;
+    if (mix_case(f, 19, 13, true, false, stream, true)) return 1;
     if (commit_case(stream)) return 1;
     cuda_check(cudaStreamDestroy(stream), "stream");
     return 0;

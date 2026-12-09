@@ -70,4 +70,32 @@ void qsa_index_select(const Tensor& q, const QsaIndexBatch& batch, int max_conte
 std::size_t qsa_index_select_workspace_capacity_bytes(int lanes, int max_context, int min_tokens,
                                                       int max_tokens);
 
+/** Segmented prepare/select. Device I32 segments[2,S] gives (first,length) pairs
+ * tiling packed [0,N) in order, all lengths positive. For column i in (f,l),
+ * p = prefix+i-f; prefix >= 0 and prefix+l <= 262144. N in [1,8192].
+ * Projection [640,N], positions [N,3], weights and q [512,N] follow prepare.
+ * Each segment independently continues the same read-only BF16 tail[448].
+ * On completion of group g, write its ordinary pooled/normalized/rotated key
+ * at local_keys[:,i], BF16[128,N]; other columns remain untouched. No tail
+ * is advanced, and an incomplete final group is not pooled. No workspace.
+ *
+ * Select uses the ordinary score, cutoff tie, padding and ascending group-ID
+ * contract, reading g < prefix/4 from keys[128,16,M] through tables[L,R]
+ * and row[1], and later complete groups from local_keys[:,f+4*g+3-prefix].
+ * Outputs ids[512,N], counts[N]. max_context bounds prefix+max(l), NOT N.
+ * Only complete shared groups need mapped pages. All views contiguous, q and
+ * both key tensors 16-byte aligned, outputs and workspace disjoint from each
+ * other and all inputs. Neither form writes any shared state. Stream ordered.
+ */
+void qsa_index_prepare_segmented(const Tensor& projection, const Tensor& positions,
+                                 const Tensor& q_weight, const Tensor& k_weight,
+                                 const Tensor& segments, int prefix, const Tensor& tail,
+                                 Tensor& local_keys, Tensor& q, cudaStream_t stream);
+void qsa_index_select_segmented(const Tensor& q, const Tensor& keys, const Tensor& tables,
+                                const Tensor& row, const Tensor& segments, int prefix,
+                                const Tensor& local_keys, int max_context, Tensor& ids,
+                                Tensor& counts, WorkspaceArena& workspace, cudaStream_t stream);
+std::size_t qsa_index_select_segmented_workspace_capacity_bytes(int max_context, int min_columns,
+                                                                int max_columns);
+
 } // namespace ninfer::ops
