@@ -163,6 +163,22 @@ int run_bf16_linear() {
     for (const std::int32_t tokens : {1, 2, 4, 8, 16, 27, 28, 32, 33, 127, 128, 129, 1024, 1536}) {
         failures += run_bf16_linear_case(output_weight, tokens);
     }
+    // The Qwen4 Vision tower and merger at ragged and whole-image T; fc1 and fc2 have row and K
+    // tails.
+    struct VisionShape {
+        std::int32_t n, k;
+    };
+    std::uint32_t seed = 419U;
+    for (const VisionShape shape : {VisionShape{1152, 1536}, VisionShape{3456, 1152},
+                                    VisionShape{1152, 1152}, VisionShape{4304, 1152},
+                                    VisionShape{1152, 4304}, VisionShape{4608, 4608},
+                                    VisionShape{2048, 4608}}) {
+        DeviceWeight weight(make_patterned(shape.n, shape.k, seed));
+        seed += 2U;
+        for (const std::int32_t tokens : {1, 4, 33, 128, 129, 660, 2640}) {
+            failures += run_bf16_linear_case(weight, tokens);
+        }
+    }
     return failures;
 }
 

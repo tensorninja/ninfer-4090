@@ -160,9 +160,9 @@ void placement(const char* weights, VisionMode mode) {
     std::cout << (mode == VisionMode::On ? "on" : "dynamic") << '\n';
     EngineOptions options;
     options.artifact_path = weights;
-    // The dynamic lease (encoder weights and scratch) borrows the pool's tail pages, so its pool
-    // is a BF16 one that holds the lease beside an image prompt.
-    options.max_context              = mode == VisionMode::Dynamic ? 65536 : 16384;
+    // The dynamic lease (BF16 encoder weights and scratch) borrows the pool's tail pages, so its
+    // pool is a BF16 one that holds the lease beside an image prompt.
+    options.max_context              = mode == VisionMode::Dynamic ? 131072 : 16384;
     options.kv_capacity              = KvCapacityPolicy::explicit_capacity(options.max_context);
     options.max_concurrency          = 1;
     options.kv_cache                 = mode == VisionMode::Dynamic ? KvCacheStorage::BFloat16

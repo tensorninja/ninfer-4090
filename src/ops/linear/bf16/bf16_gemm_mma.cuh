@@ -147,9 +147,13 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) void bf16
     constexpr int S       = Schedule::kPipelineStages;
     constexpr int WARPS_N = Schedule::kWarpsN;
     constexpr int THREADS = Schedule::kThreads;
-    static_assert(M % BM == 0);
-    static_assert(K % BK == 0);
-    static_assert(K / BK >= S);
+    // A geometry whose M or K is not a tile multiple zero-fills the missing weight rows and K
+    // columns; the zero products leave every stored output unchanged.
+    constexpr bool kRowTail = M % BM != 0;
+    constexpr bool kKTail   = K % BK != 0;
+    constexpr int kTiles    = (K + BK - 1) / BK;
+    static_assert(K % 8 == 0);
+    static_assert(kTiles >= S);
 
     extern __shared__ __align__(16) unsigned char shared_raw[];
     auto* As = reinterpret_cast<__nv_bfloat16*>(shared_raw);
@@ -163,7 +167,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) void bf16
     const int gid  = lane >> 2;
     const int lid  = lane & 3;
 
-    constexpr int tiles_m = M / BM;
+    constexpr int tiles_m = (M + BM - 1) / BM;
     const int tiles_n     = tokens / BN + static_cast<int>(tokens % BN != 0);
     int tile_m            = 0;
     int tile_n            = 0;
@@ -192,9 +196,16 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) void bf16
             const int row = item / (BK / 8);
             const int k8  = item - row * (BK / 8);
             const int kk  = k8 * 8;
-            cp_async<16, Schedule::kWeightCache>(
-                &a_stage[row * BK + bf16_mma_shared_col<Schedule>(row, kk)],
-                &weight[static_cast<std::int64_t>(m0 + row) * K + k0 + kk]);
+            auto* dst     = &a_stage[row * BK + bf16_mma_shared_col<Schedule>(row, kk)];
+            if constexpr (kRowTail || kKTail) {
+                const bool valid = (!kRowTail || m0 + row < M) && (!kKTail || k0 + kk < K);
+                cp_async_zfill<16, Schedule::kWeightCache>(
+                    dst, valid ? &weight[static_cast<std::int64_t>(m0 + row) * K + k0 + kk] : weight,
+                    valid ? 16 : 0);
+            } else {
+                cp_async<16, Schedule::kWeightCache>(
+                    dst, &weight[static_cast<std::int64_t>(m0 + row) * K + k0 + kk]);
+            }
         }
 
 #pragma unroll 1
@@ -204,19 +215,18 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) void bf16
             const int kk    = k8 * 8;
             auto* dst       = &b_stage[col * BK + bf16_mma_shared_col<Schedule>(col, kk)];
             const int token = n0 + col;
-            if constexpr (FullTokens) {
+            if constexpr (FullTokens && !kKTail) {
                 cp_async<16, Schedule::kActivationCache>(
                     dst, &x[static_cast<std::int64_t>(token) * K + k0 + kk]);
             } else {
-                const bool valid = token < tokens;
+                const bool valid = (FullTokens || token < tokens) && (!kKTail || k0 + kk < K);
                 cp_async_zfill<16, Schedule::kActivationCache>(
-                    dst, &x[static_cast<std::int64_t>(valid ? token : 0) * K + k0 + kk],
+                    dst, valid ? &x[static_cast<std::int64_t>(token) * K + k0 + kk] : x,
                     valid ? 16 : 0);
             }
         }
     };
 
-    constexpr int kTiles = K / BK;
 #pragma unroll
     for (int stage = 0; stage < S; ++stage) {
         stage_inputs(stage, stage);
@@ -307,6 +317,11 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) void bf16
     for (int mi = 0; mi < MT; ++mi) {
         const int row0 = m0 + wm * WM + mi * 16 + gid;
         const int row1 = row0 + 8;
+        // Rows past M are skipped in whole 16-row MMA groups, which needs M % 16 == 0.
+        if constexpr (kRowTail) {
+            static_assert(M % 16 == 0);
+            if (row0 >= M) { continue; }
+        }
 #pragma unroll
         for (int ni = 0; ni < NT; ++ni) {
             const int token0   = n0 + wn * WN + ni * 8 + 2 * lid;

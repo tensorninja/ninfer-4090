@@ -16,6 +16,14 @@ namespace {
 using artifact::NumericFormat;
 using artifact::TensorPlacement;
 
+// Qwen4 stores Vision at checkpoint BF16: any stored Vision quantization moves video answers past
+// the runtime limit (qwen4-35b-a3b-artifact.md Section 14.5). Other formats refuse the artifact.
+constexpr qwen_vl::VisionFormats kVisionFormats{
+    .patch_embedding = NumericFormat::BF16,
+    .block_input     = NumericFormat::BF16,
+    .block_output    = NumericFormat::BF16,
+    .merger          = NumericFormat::BF16,
+};
 
 GatedResidualPlan bind_gated_residual(artifact::Binder& binder, const std::string& prefix,
                                       bool inject, TensorPlacement placement) {
@@ -143,7 +151,7 @@ qwen_vl::VisionWeights materialize_vision(const artifact::MaterializedArtifact& 
     vision.common          = qwen_vl::materialize_vision_common(views, plan.backbone,
                                                                 plan.merger_input, plan.merger_norm);
     vision.merger_fc2      = artifact::materialized_weight(views, plan.merger_fc2,
-                                                           NumericFormat::W8G32_F16S, 2048, 4608);
+                                                           kVisionFormats.merger, 2048, 4608);
     vision.merger_fc2_bias = artifact::materialized_tensor(views, plan.merger_fc2_bias,
                                                            NumericFormat::BF16, {2048});
     return vision;
@@ -235,16 +243,16 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, qwen4::StartupFeatures 
         };
     }
 
-    // Vision: the tower and merger shared with Qwen3.6-35B-A3B, merging into the 2048-wide Text.
+    // Vision: the Qwen3.6 tower and merger at Qwen4's storage, merging into the 2048-wide Text.
     {
         const TensorPlacement placement = features.dynamic_vision ? TensorPlacement::PinnedHost
                                           : features.vision       ? TensorPlacement::Device
                                                                   : TensorPlacement::ValidateOnly;
         VisionBindingPlan& vision = out.vision;
-        vision.backbone           = qwen_vl::bind_vision_backbone(binder, placement);
-        vision.merger_input       = qwen_vl::bind_vision_merger_input(binder, placement);
-        vision.merger_fc2         = artifact::bind_tensor(
-            binder, "vision/merger/fc2", NumericFormat::W8G32_F16S, {2048, 4608}, placement);
+        vision.backbone     = qwen_vl::bind_vision_backbone(binder, placement, kVisionFormats);
+        vision.merger_input = qwen_vl::bind_vision_merger_input(binder, placement, kVisionFormats);
+        vision.merger_fc2   = artifact::bind_tensor(binder, "vision/merger/fc2",
+                                                    kVisionFormats.merger, {2048, 4608}, placement);
         vision.merger_fc2_bias = artifact::bind_tensor(binder, "vision/merger/fc2_bias",
                                                        NumericFormat::BF16, {2048}, placement);
         vision.merger_norm     = qwen_vl::bind_vision_merger_norm(binder, placement);

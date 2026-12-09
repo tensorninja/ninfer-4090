@@ -1,10 +1,13 @@
 """Vision tower inventory and source recipes shared by Qwen3.8 and Qwen4 targets.
 
 Both families ship the same 27-block, 1152-wide tower with a 2x2 spatial merger;
-only the merger output width follows the target's text width.
+the merger output width follows the target's text width, and the stored formats of
+the tower's matrices are the target's storage choice.
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from tools.convert.common.inventory import BF16, Q4, Q5, Q6, W8, TensorSpec, tensor_spec
 from tools.convert.common.recipe import Reshape, TensorRecipe, source
@@ -13,11 +16,26 @@ from tools.convert.common.recipe import Reshape, TensorRecipe, source
 VISION_LAYERS = tuple(range(27))
 
 
-def build_vision_specs(text_width: int) -> tuple[TensorSpec, ...]:
-    """Build the shared Vision inventory for a target text width."""
+@dataclass(frozen=True)
+class VisionFormats:
+    """Stored formats of the tower's matrices; every other Vision tensor is BF16."""
+
+    patch_embedding: str  # [1152,1536]
+    block_input: str  # attention qkv [3456,1152], mlp fc1 [4304,1152]
+    block_output: str  # attention output [1152,1152], mlp fc2 [1152,4304]
+    merger: str  # merger fc1 [4608,4608] and fc2 [text_width,4608]
+
+
+# The Qwen3.6 and Qwen3.8 tower.
+GROUPWISE_VISION_FORMATS = VisionFormats(patch_embedding=Q6, block_input=Q4, block_output=Q5,
+                                         merger=W8)
+
+
+def build_vision_specs(text_width: int, formats: VisionFormats) -> tuple[TensorSpec, ...]:
+    """Build the shared Vision inventory for a target text width and storage choice."""
 
     specs: list[TensorSpec] = [
-        tensor_spec("vision/patch_embedding", (1152, 1536), Q6),
+        tensor_spec("vision/patch_embedding", (1152, 1536), formats.patch_embedding),
         tensor_spec("vision/patch_embedding_bias", (1152,), BF16),
         tensor_spec("vision/position_embedding", (2304, 1152), BF16),
     ]
@@ -26,13 +44,13 @@ def build_vision_specs(text_width: int) -> tuple[TensorSpec, ...]:
         prefix = f"vision/layers/{layer}/"
         specs.extend(
             (
-                tensor_spec(prefix + "attention/qkv", (3456, 1152), Q4),
+                tensor_spec(prefix + "attention/qkv", (3456, 1152), formats.block_input),
                 tensor_spec(prefix + "attention/qkv_bias", (3456,), BF16),
-                tensor_spec(prefix + "attention/output", (1152, 1152), Q5),
+                tensor_spec(prefix + "attention/output", (1152, 1152), formats.block_output),
                 tensor_spec(prefix + "attention/output_bias", (1152,), BF16),
-                tensor_spec(prefix + "mlp/fc1", (4304, 1152), Q4),
+                tensor_spec(prefix + "mlp/fc1", (4304, 1152), formats.block_input),
                 tensor_spec(prefix + "mlp/fc1_bias", (4304,), BF16),
-                tensor_spec(prefix + "mlp/fc2", (1152, 4304), Q5),
+                tensor_spec(prefix + "mlp/fc2", (1152, 4304), formats.block_output),
                 tensor_spec(prefix + "mlp/fc2_bias", (1152,), BF16),
                 tensor_spec(prefix + "norm1/weight", (1152,), BF16),
                 tensor_spec(prefix + "norm1/bias", (1152,), BF16),
@@ -43,9 +61,9 @@ def build_vision_specs(text_width: int) -> tuple[TensorSpec, ...]:
 
     specs.extend(
         (
-            tensor_spec("vision/merger/fc1", (4608, 4608), W8),
+            tensor_spec("vision/merger/fc1", (4608, 4608), formats.merger),
             tensor_spec("vision/merger/fc1_bias", (4608,), BF16),
-            tensor_spec("vision/merger/fc2", (text_width, 4608), W8),
+            tensor_spec("vision/merger/fc2", (text_width, 4608), formats.merger),
             tensor_spec("vision/merger/fc2_bias", (text_width,), BF16),
             tensor_spec("vision/merger/norm/weight", (1152,), BF16),
             tensor_spec("vision/merger/norm/bias", (1152,), BF16),
@@ -117,4 +135,10 @@ def build_vision_recipes(text_width: int) -> tuple[TensorRecipe, ...]:
     return tuple(recipes)
 
 
-__all__ = ["VISION_LAYERS", "build_vision_recipes", "build_vision_specs"]
+__all__ = [
+    "GROUPWISE_VISION_FORMATS",
+    "VISION_LAYERS",
+    "VisionFormats",
+    "build_vision_recipes",
+    "build_vision_specs",
+]

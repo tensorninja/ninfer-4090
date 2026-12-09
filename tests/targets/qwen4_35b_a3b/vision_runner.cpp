@@ -157,7 +157,25 @@ int main(int argc, char** argv) {
             ninfer::Tensor output(
                 rows.p, ninfer::DType::BF16,
                 {TextConfig::hidden, static_cast<std::int64_t>(item.merged_count)});
-            Encoder(device, *model.vision).encode({patches, &item}, output, work);
+            // The minimum of five timed encodes after one warmup (each encode is identical).
+            Encoder encoder(device, *model.vision);
+            cudaEvent_t begin, end;
+            check(cudaEventCreate(&begin), "event");
+            check(cudaEventCreate(&end), "event");
+            float best = 0.0F;
+            for (int run = 0; run < 6; ++run) {
+                check(cudaEventRecord(begin, device.stream), "event record");
+                encoder.encode({patches, &item}, output, work);
+                check(cudaEventRecord(end, device.stream), "event record");
+                check(cudaEventSynchronize(end), "event sync");
+                float ms = 0.0F;
+                check(cudaEventElapsedTime(&ms, begin, end), "event time");
+                if (run == 1 || (run > 1 && ms < best)) { best = ms; }
+            }
+            check(cudaEventDestroy(begin), "event");
+            check(cudaEventDestroy(end), "event");
+            std::cout << "item " << i << ": " << item.patch_count << " patches, encoder "
+                      << best << " ms\n";
             std::vector<std::uint16_t> host(output.numel());
             check(cudaMemcpyAsync(host.data(), output.data, output.bytes(),
                                   cudaMemcpyDeviceToHost, device.stream),

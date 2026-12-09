@@ -71,7 +71,7 @@ weights live under `model.language_model.layers.1.ple`.
 | HC norms and inject weights, PLE norms and convolution | `BF16` | small, exact |
 | QSA query/key norms, GDN norm, convolution and A/B projection | `BF16` | as 3.6 |
 | GDN `A_log`, `dt_bias`, QSA index query/key norms | `FP32` | exact expansion |
-| Vision | as 3.6 (Section 7) | identical tower |
+| Vision matrices and every other Vision tensor | `BF16` | Sections 7 and 14.5 |
 
 The MTP routed experts use the Text expert formats (`NL4B256_F16S`/`Q5G64_F16S`), not 3.6's W8: W8
 MTP experts would cost 0.37 GiB more and break the device budget.
@@ -80,7 +80,7 @@ The grouped formats use encoder profile `WEIGHTED_SCALE_SEARCH_F16_RECIP_RNE_V2`
 super-block gate/up uses `SUPERBLOCK_CODEBOOK_SEARCH_V1` (`tensor-formats.md` Section 3.4). Each
 row-split or super-block Text and MTP matrix except the token embedding weights its search by
 calibrated per-column importance (Section 12); the stacked routed experts use one importance row per
-expert. The token embedding, Vision and the PLE table use equal column weights. Routed gate/up uses
+expert. The token embedding and the PLE table use equal column weights. Routed gate/up uses
 `superblock-k256-v1`, the other matrices `row-split-k128-v1`, the PLE table `row-record-k128-v1`,
 and every direct tensor `contiguous-le-v1`.
 
@@ -266,11 +266,16 @@ The MTP token embedding and output head are aliases of `text/token_embedding` an
 
 ## 7. Vision inventory
 
-Vision is identical to Qwen3.6-35B-A3B's (`qwen3.6-35b-a3b-artifact.md` Section 7) and is built by
-the shared `tools/convert/qwen_vl/vision.py`: 333 objects (stem 3, 27 blocks of 12, merger 6),
-patch projection `Q6G64_F16S`, block input/expansion matrices `Q4G64_F16S`, block
-output/contraction matrices `Q5G64_F16S`, merger matrices `W8G32_F16S`, all other weights and
-biases `BF16`. The merger output width is 2048.
+Vision has the objects, shapes and order of Qwen3.6-35B-A3B's (`qwen3.6-35b-a3b-artifact.md`
+Section 7) and is built by the shared `tools/convert/qwen_vl/vision.py`: 333 objects (stem 3, 27
+blocks of 12, merger 6). The merger output width is 2048. Every Vision object, including the patch
+projection, the block matrices and the merger matrices, is `BF16` in `contiguous-le-v1` and holds
+the checkpoint's words. Section 14.5 explains why Qwen4 keeps none of 3.6's quantized formats
+(`Q6G64_F16S` patch projection, `Q4G64_F16S`/`Q5G64_F16S` block matrices, `W8G32_F16S` merger).
+
+`VISION_FORMATS` in `tools/convert/qwen4_35b_a3b/inventory.py` and `kVisionFormats` in the Qwen4
+binder name this choice. The binder binds each Vision matrix only in that format, so it refuses an
+artifact with quantized Vision, such as v3.
 
 ## 8. Logical views
 
@@ -307,16 +312,16 @@ biases `BF16`. The merger output width is 2048.
 
 | Format | Text | MTP | Vision | PLE table | Total |
 |---|---:|---:|---:|---:|---:|
-| `BF16` | 315 | 10 | 222 | 0 | 547 |
+| `BF16` | 315 | 10 | 333 | 0 | 658 |
 | `FP32` | 80 | 2 | 0 | 0 | 82 |
 | `NL4B256_F16S` | 40 | 1 | 0 | 0 | 41 |
-| `Q4G64_F16S` | 0 | 0 | 54 | 1 | 55 |
-| `Q5G64_F16S` | 40 | 1 | 54 | 0 | 95 |
-| `Q6G64_F16S` | 1 | 0 | 1 | 0 | 2 |
-| `W8G32_F16S` | 325 | 12 | 2 | 0 | 339 |
+| `Q4G64_F16S` | 0 | 0 | 0 | 1 | 1 |
+| `Q5G64_F16S` | 40 | 1 | 0 | 0 | 41 |
+| `Q6G64_F16S` | 1 | 0 | 0 | 0 | 1 |
+| `W8G32_F16S` | 325 | 12 | 0 | 0 | 337 |
 
-The W8 table variant moves one object from `Q4G64_F16S` to `W8G32_F16S`. Layouts: 629
-`contiguous-le-v1`, 490 `row-split-k128-v1`, 41 `superblock-k256-v1`, one `row-record-k128-v1`.
+The W8 table variant moves one object from `Q4G64_F16S` to `W8G32_F16S`. Layouts: 740
+`contiguous-le-v1`, 379 `row-split-k128-v1`, 41 `superblock-k256-v1`, one `row-record-k128-v1`.
 
 ## 10. Source mapping
 
@@ -375,7 +380,8 @@ Globals: `text/token_embedding` ← `model.language_model.embed_tokens.weight` (
 MTP (prefix `mtp.`): `pre_fc_norm_{embedding,hidden}` → `{embedding,hidden}_norm`;
 `fc_{embedding,hidden}` → `{embedding,hidden}_projection` (W8); `layers.0.*` → `mtp/layer/*` with the
 Text transforms; `hyper_connection_mixer.*` → `mtp/final_mixer/*`. Vision sources under
-`model.visual.` map exactly as in `qwen3.6-35b-a3b-artifact.md` Section 13.2.
+`model.visual.` map exactly as in `qwen3.6-35b-a3b-artifact.md` Section 13.2, with every matrix
+preserved as BF16 instead of quantized.
 
 ## 11. Size and residency
 
@@ -388,15 +394,20 @@ Text transforms; `hyper_connection_mixer.*` → `mtp/final_mixer/*`. Vision sour
 | dense PLE | 22,396,928 | 0.021 |
 | output head | 397,312,000 | 0.370 |
 | MTP | 518,612,992 | 0.483 |
-| Vision | 280,664,992 | 0.261 |
-| **device arena (256 B aligned)** | **22,140,636,160** | **20.620** |
+| Vision | 893,142,496 | 0.832 |
+| **device arena (256 B aligned)** | **22,753,108,480** | **21.191** |
 | PLE table, MappedHost, Q4 | 10,880,243,712 | 10.133 |
 | PLE table, MappedHost, W8 | 21,760,487,424 | 20.266 |
 
-The device arena is 20.6 MiB above the converter's nominal budget constant
-(`DEVICE_BUDGET_BYTES`, 20.6 GiB), within the rounding of the plan's ~20.6 GiB estimate. The plan
-assumed a BF16 token embedding (~1.0 GiB). The W8 embedding saves about 0.5 GiB of that, which the
-hyper-connections and dense Text objects, larger than the estimate, absorb. The Q4 artifact file is 33,034,377,984 bytes.
+Without Vision the device arena would be 21,859,965,984 bytes, 20.6 MiB above the converter's
+nominal budget constant (`DEVICE_BUDGET_BYTES`, 20.6 GiB). The plan assumed a BF16 token embedding
+(about 1.0 GiB). The W8 embedding saves about 0.5 GiB of that, and the hyper-connections and dense
+Text objects, larger than the estimate, take it back. BF16 Vision adds 612,477,504 bytes
+(0.570 GiB) over v3's quantized Vision. The Q4 artifact file is 33,646,850,304 bytes.
+
+Vision residency follows the Engine's Vision mode. `on` keeps the 0.832 GiB in the device arena.
+`dynamic` pins it in host RAM and copies it into the KV pool's leased tail while an image is
+encoded, so the lease grows by the same 0.570 GiB. Section 14.5 gives the startup table.
 
 ## 12. Conversion
 
@@ -441,10 +452,11 @@ rest with equal column weights. The encoder needs well over 10 GiB of device mem
 output head. Shards stream one tensor at a time. The table streams shard by shard, so the
 converter never holds the checkpoint or the table in memory.
 
-`--reuse BASE.ninfer` checks that every non-table descriptor of `BASE` that the importance does
-not weight matches the plan. Weighted objects are encoded afresh, so their format may differ from
-`BASE` (v3's routed gate/up did from v2's). It copies byte for byte every unweighted object, plus
-the table when `BASE` stores it in `--ple-format`, and encodes only the rest. With another `--ple-format` it produces the
+`--reuse BASE.ninfer` copies byte for byte every object the importance does not weight and `BASE`
+stores with the planned descriptor, plus the table when `BASE` stores it in `--ple-format`. It
+encodes the rest: weighted objects (v3's routed gate/up changed format from v2's) and objects whose
+planned descriptor differs from `BASE`'s, which it counts in its log. v4 was built from v3 this way;
+the 111 Vision matrices were encoded and every other object copied. With another `--ple-format` it produces the
 other table variant. `--report-only` rewrites the report of an existing artifact, for example after
 a later measurement.
 
@@ -454,7 +466,7 @@ shapes and dtypes, the PLE hash buffers, and the frontend hashes.
 
 The report `<out>.conversion.json` records:
 
-- identity, recipe id `qwen4_35b_a3b-v3`, converter revision and environment;
+- identity, recipe id `qwen4_35b_a3b-v4`, converter revision and environment;
 - `calibration`: the importance file's path, SHA-256, weighted object count and manifest;
 - config summary, source preflight, object, format and layout statistics, and file bytes;
 - `storage`: the grouped and super-block encoder profiles, device tensor and arena bytes, the
@@ -609,6 +621,9 @@ is largest in the first 256 positions (0.069–0.072) and falls to 0.048 at posi
 Each runner chunk reran one window and matched bit for bit, so the error is deterministic. The
 Qwen4 Engine therefore refuses `rk2v4-e8` at startup.
 
+v4 (`qwen4_35b_a3b.v4.ninfer`) copies every Text, MTP and table object of v3 byte for byte and
+changes only Vision (Section 14.5), so every v3 Text row holds for v4.
+
 v3 was measured on 2026-12-08 with the same software. Its storage error sits 0.00720 above the
 floor, 45% less than v1's 0.01312, and its agentic slice is 0.0758 / 91.46%. The Text Program on
 v3 stays inside the runtime gate with BF16 and `rk4v4` KV; INT8 and `rk8v4` were not rerun on v3.
@@ -693,3 +708,111 @@ python -m tools.parity.qwen3_8_27b.weight_kld --model QWEN3.8-27B \
 The runner streams 8 windows at a time into `SCRATCH`. Each chunk is scored in a separate process
 and deleted, because the Engine needs nearly the whole device. `--tokens-out FILE.npz` keeps the
 per-position KLD and agreement of every row.
+
+### 14.5 Vision
+
+**Status: v4 stores Vision at checkpoint BF16, so its Vision storage increment is zero. The image
+passes the runtime gate. The video passes the tower criterion but misses the sensitivity rule by 5%;
+its error is in the Text path, not in Vision storage.**
+
+Two criteria from Qwen4's own BF16 behaviour qualify an image or video answer. The oracle
+`tools/parity/qwen4_35b_a3b/vision.py` applies both to a `ninfer_qwen4_35b_a3b_vision_runner` dump:
+
+- Tower: NInfer's merged rows have a relative L2 against the pinned HF tower in FP32 (decoded
+  artifact weights, the dump's patches) of at most 1.25 times that of the same tower run in BF16.
+- Answer: FP32 Text on the decoded artifact, fed NInfer's merged rows, is scored against NInfer's
+  logits over the greedy answer. The answer passes the runtime gate of Section 14.1 (mean KL ≤
+  0.01607, top-1 ≥ 95.89%). Failing that, it passes the sensitivity rule: mean KL at most 1.25
+  times the sensitivity, with top-1 at most 0.02 below the sensitivity's. The sensitivity is the KL
+  between FP32 Text fed the FP32 tower's rows and FP32 Text fed the BF16 tower's rows.
+
+Stored Vision weights must also fit the runtime limit. The storage increment is the KL between FP32
+Text (decoded v3 Text) fed the FP32 tower with checkpoint weights and fed it with the artifact's
+decoded weights. It must be at most 0.01607 for both media. The media are U8's: `img1.png` with
+"Describe this image in detail." (280 patches, 64 answer tokens) and `clip.mp4` with "Describe this
+video." (2,640 patches, 160 answer tokens).
+
+U8's rows on v3, from U8's dumps:
+
+| Medium | Tower rel. L2 / BF16 floor / ratio | Answer KL / top-1 | Sensitivity KL / top-1 | Criterion |
+|---|---|---|---|---|
+| image | 0.0325 / 0.0287 / 1.13 | 0.00895 / 96.88% | 0.00802 / 96.88% | runtime gate |
+| video | 0.0694 / 0.0699 / 0.99 | 0.02883 / 94.37% | 0.02847 / 93.13% | sensitivity |
+
+The storage increment, on U8's answer spans, with every arm except v4 measured in the oracle by
+re-encoding v3's Vision matrices:
+
+| Vision storage | Image KL / top-1 | Video KL / top-1 | Within 0.01607 |
+|---|---|---|---|
+| v3: `Q6G64_F16S` patch, `Q4G64_F16S`/`Q5G64_F16S` blocks, `W8G32_F16S` merger | 0.07080 / 87.50% | 0.05459 / 94.37% | no |
+| `W8G32_F16S` tower and merger | 0.01079 / 98.44% | 0.03516 / 92.50% | video no |
+| BF16 tower, `W8G32_F16S` merger | 0.01058 / 98.44% | 0.02033 / 95.00% | video no |
+| `W8G32_F16S` tower, BF16 merger | 0.01165 / 95.31% | 0.02278 / 95.00% | video no |
+| v4: BF16 tower and merger | 0 / 100% | 0 / 100% | yes |
+
+Every quantized arm passes the image and fails the video. Video is the more sensitive medium. Its
+own sensitivity on these arms is 0.017 to 0.028, above the limit, so the W8 merger alone (0.02033)
+or a W8 tower alone (0.02278) misses it. v4 therefore stores every Vision matrix in BF16. FP32 Text
+on decoded v3 Text, fed the checkpoint tower, sits at 0.04093 / 95.31% (image) and 0.03612 / 96.25%
+(video) from the full FP32 checkpoint. With v3's Vision those were 0.09245 / 92.19% and 0.07953 /
+91.87%.
+
+v4's rows, from v4 dumps (each medium's own greedy answer):
+
+| Medium | Tower rel. L2 / BF16 floor / ratio | Answer KL / top-1 | Sensitivity KL / top-1 | Criterion |
+|---|---|---|---|---|
+| image | 0.0312 / 0.0359 / 0.87 | 0.01124 / 96.88% | 0.01249 / 95.31% | runtime gate |
+| video | 0.1033 / 0.0914 / 1.13 | 0.01953 / 98.12% | 0.01486 / 98.12% | none (limit 0.01858) |
+
+The video answer's error is lower than v3's (0.01953 against 0.02883), but the BF16-weight tower's
+sensitivity on this answer is lower too. Five of 160 positions exceed 0.1 nats (maximum 1.36). This
+row measures the Text path on NInfer's rows, which v4 does not change. NInfer's logits against the
+full FP32 checkpoint (checkpoint tower and Text) are 0.06369 / 92.19% (image) and 0.03055 / 95.00%
+(video). On U8's v3 dumps they were 0.10215 / 96.88% and 0.09707 / 89.38%.
+
+The encoder is faster with BF16 matrices. It runs the BF16 MMA Linear route (`bf16_gemm_mma`) for
+all seven Vision shapes, whose fc1 and fc2 zero-fill their 16-row and 16-column tails. Times are
+the minimum of five encodes after a warmup, from `ninfer_qwen4_35b_a3b_vision_runner` with Vision
+`on`:
+
+| Medium | Patches | v3 encoder | v4 encoder |
+|---|---:|---:|---:|
+| image | 280 | 7.91 ms | 7.10 ms |
+| video | 2,640 | 34.76 ms | 26.25 ms |
+
+Startup at 262,144 positions with `rk4v4` KV (`ninfer_qwen4_35b_a3b_vision_real_test memory`):
+
+| Vision, lanes, MTP | Weights GiB | KV tokens | Free after startup GiB |
+|---|---:|---:|---:|
+| `on`, 1, K=0 | 20.71 | 262,144 | 0.43 |
+| `on`, 1, K=2 | does not start | | |
+| `on`, 8, K=0 | does not start | | |
+| `on`, 8, K=2 | does not start | | |
+| `dynamic`, 1, K=0 | 19.88 | 262,144 | 1.56 |
+| `dynamic`, 1, K=2 | 20.36 | 262,144 | 0.93 |
+| `dynamic`, 8, K=0 | 19.88 | 395,584 | 0.29 |
+| `dynamic`, 8, K=2 | 20.36 | 274,560 | 0.31 |
+
+The `on` rows that do not start lack 0.35 to 0.95 GiB of runtime reservation and headroom, since
+their device weights grew by 0.57 GiB. With v3, `on` started at 1 lane with K=2 and at 8 lanes with
+K=0, and failed at 8 lanes with K=2. Under Auto, 8
+lanes at 262,144 resolve to `dynamic` for K=0 and K=2 ("the dynamic Vision lease fits the KV
+pool") and answer an image and a video. `dynamic` keeps its weights in host RAM, so its device
+weights are unchanged from v3.
+
+Measured 2026-12-08 to 2026-12-09 on the RTX 4090 of Section 14.2, with the same Python software.
+Reproduce, under `flock /tmp/gpu-big.lock`, with the oracle environment (torch, torchvision, av,
+pillow and the pinned transformers):
+
+```sh
+# Dumps: prompt, patches, merged rows, greedy answer and its logits.
+NINFER_QWEN4_35B_A3B_WEIGHTS=ART.ninfer BUILD/tests/ninfer_qwen4_35b_a3b_vision_runner \
+  DUMP 64 image img1.png "Describe this image in detail."
+NINFER_QWEN4_35B_A3B_WEIGHTS=ART.ninfer BUILD/tests/ninfer_qwen4_35b_a3b_vision_runner \
+  DUMP 160 video clip.mp4 "Describe this video."
+# Tower, answer, sensitivity and storage-increment rows of one dump.
+PYTHONPATH=. python -m tools.parity.qwen4_35b_a3b.vision --dump DUMP --kind image|video \
+  --media MEDIA --question QUESTION --artifact ART.ninfer --out vision.json
+# Startup table.
+NINFER_QWEN4_35B_A3B_WEIGHTS=ART.ninfer BUILD/tests/ninfer_qwen4_35b_a3b_vision_real_test memory
+```

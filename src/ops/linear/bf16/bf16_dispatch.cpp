@@ -16,6 +16,11 @@ Bf16Launch select_bf16_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t
         (n == 2304 && (k == 3072 || k == 9216)) ||
         (k == 2304 && (n == 32 || n == 1024 || n == 3072 || n == 9216 || n == 201024));
     if (t > 0 && (spatial || text)) { return bf16_direct_linear; }
+    // The Qwen4 Vision tower (patch, QKV, output, fc1, fc2) and merger, one pass per image or video.
+    const bool vision = (n == 1152 && (k == 1536 || k == 1152 || k == 4304)) ||
+                        (k == 1152 && (n == 3456 || n == 4304)) ||
+                        (k == 4608 && (n == 4608 || n == 2048));
+    if (t > 0 && vision) { return launch_bf16_mma; }
     const bool supported_problem = (n == 14336 && k == 5120) || (n == 5120 && k == 6144);
     if (!supported_problem || t <= 0) {
         throw std::invalid_argument("bf16 linear: unsupported shape or T");

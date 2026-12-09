@@ -27,7 +27,11 @@ from tools.convert.common.inventory import (
     tensor_spec,
 )
 from tools.convert.qwen3_8.common.official_resources import RESOURCE_SPECS
-from tools.convert.qwen_vl.vision import VISION_LAYERS, build_vision_specs
+from tools.convert.qwen_vl.vision import (
+    GROUPWISE_VISION_FORMATS,
+    VISION_LAYERS,
+    build_vision_specs,
+)
 
 
 MODEL_ID = "qwen3.8-27b"
@@ -118,7 +122,7 @@ def _build_mtp_specs() -> tuple[TensorSpec, ...]:
 
 
 def _build_vision_specs() -> tuple[TensorSpec, ...]:
-    return build_vision_specs(5120)
+    return build_vision_specs(5120, GROUPWISE_VISION_FORMATS)
 
 
 TEXT_CORE_TENSOR_SPECS = _build_text_core_specs()

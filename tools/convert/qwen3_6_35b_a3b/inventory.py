@@ -23,7 +23,7 @@ from tools.convert.common.inventory import (
     tensor_spec,
 )
 from tools.convert.qwen3_8.common.official_resources import RESOURCE_SPECS
-from tools.convert.qwen_vl.vision import build_vision_specs
+from tools.convert.qwen_vl.vision import GROUPWISE_VISION_FORMATS, build_vision_specs
 
 
 MODEL_ID = "qwen3.6-35b-a3b"
@@ -160,7 +160,7 @@ def _build_dflash_specs() -> tuple[TensorSpec, ...]:
 TEXT_CORE_TENSOR_SPECS = _build_text_core_specs()
 DRAFT_HEAD_TENSOR_SPECS = _build_draft_head_specs()
 MTP_TENSOR_SPECS = _build_mtp_specs()
-VISION_TENSOR_SPECS = build_vision_specs(2048)
+VISION_TENSOR_SPECS = build_vision_specs(2048, GROUPWISE_VISION_FORMATS)
 DFLASH_TENSOR_SPECS = _build_dflash_specs()
 
 TENSOR_SPECS = (

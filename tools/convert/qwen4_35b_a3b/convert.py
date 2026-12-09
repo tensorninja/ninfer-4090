@@ -13,9 +13,10 @@ object it names is encoded with its per-column (per-expert for the routed
 experts) importance, the rest with equal column weights.
 
 The PLE n-gram table is the last object and the only one whose format varies.
-``--reuse BASE`` copies every object the importance does not weight byte for byte
-from an artifact with the same directory, including the table when ``BASE``
-stores it in ``--ple-format``; only the remaining objects are encoded.
+``--reuse BASE`` copies byte for byte every object the importance does not weight
+and ``BASE`` stores with the planned descriptor, including the table when ``BASE``
+stores it in ``--ple-format``; only the remaining objects (weighted, or with a changed
+format) are encoded.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from tools.convert.common.safetensors import ShardReader
 from . import calibrate, inventory, recipe
 
 
-RECIPE_ID = "qwen4_35b_a3b-v3"
+RECIPE_ID = "qwen4_35b_a3b-v4"
 # Grouped formats and the NL4 super-block format each have their own encoder profile.
 ENCODER_PROFILES = {
     "grouped": "WEIGHTED_SCALE_SEARCH_F16_RECIP_RNE_V2",
@@ -132,8 +133,8 @@ EXPECTED_OBJECT_COUNTS = {
     "vision": 333,
     "ple_table": 1,
 }
-EXPECTED_DEVICE_TENSOR_BYTES = 22_140_620_704
-EXPECTED_DEVICE_ARENA_BYTES = 22_140_636_160
+EXPECTED_DEVICE_TENSOR_BYTES = 22_753_098_208
+EXPECTED_DEVICE_ARENA_BYTES = 22_753_108_480
 EXPECTED_COMPONENT_BYTES = {
     "token_embedding": 540_344_320,
     "hyper_connections": 367_542_272,
@@ -142,7 +143,7 @@ EXPECTED_COMPONENT_BYTES = {
     "ple_dense": 22_396_928,
     "output_head": 397_312_000,
     "mtp": 518_612_992,
-    "vision": 280_664_992,
+    "vision": 893_142_496,
 }
 EXPECTED_PLE_TABLE_BYTES = {
     inventory.Q4: 10_880_243_712,
@@ -268,11 +269,12 @@ def _ple_table_chunks(
         del records
 
 
-def _reusable_base(base: Artifact, objects, encoded) -> bool:
-    """Require ``base`` to hold every copied non-table object with an identical descriptor.
+def _reusable_base(base: Artifact, objects, encoded) -> tuple[frozenset[str], bool]:
+    """The non-table objects ``base`` stores with the planned descriptor, and whether its
+    n-gram table is stored in the planned format as well.
 
-    Objects in ``encoded`` are encoded afresh, so their stored format may differ. Returns
-    whether its n-gram table is stored in the planned format as well.
+    Objects in ``encoded`` are encoded afresh. So is every object whose stored descriptor
+    differs from the plan (a changed storage choice), which is reported.
     """
 
     if (base.identity.model_id, base.identity.weights_id) != (
@@ -280,14 +282,21 @@ def _reusable_base(base: Artifact, objects, encoded) -> bool:
         inventory.WEIGHTS_ID,
     ):
         raise ValueError(f"--reuse artifact identity differs: {base.identity}")
+    reusable, changed = set(), []
     for planned in objects[:-1]:
         if planned.name in encoded:
             continue
         stored = base.find(planned.name)
-        if planned.to_json() | {"offset": 0} != stored.to_json() | {"offset": 0}:
-            raise ValueError(f"--reuse artifact object {planned.name} differs from the plan")
+        if planned.to_json() | {"offset": 0} == stored.to_json() | {"offset": 0}:
+            reusable.add(planned.name)
+        else:
+            changed.append(planned.name)
+    if changed:
+        print(f"--reuse: {len(changed)} objects differ from the plan and are encoded "
+              f"(first {changed[0]})", flush=True)
     table = objects[-1]
-    return table.to_json() | {"offset": 0} == base.find(table.name).to_json() | {"offset": 0}
+    return frozenset(reusable), (
+        table.to_json() | {"offset": 0} == base.find(table.name).to_json() | {"offset": 0})
 
 
 def _quality_summary(path: Path) -> dict[str, object]:
@@ -433,10 +442,10 @@ def convert(
     device_specs = {spec.name: spec for spec in inventory.DEVICE_TENSOR_SPECS}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     base = Artifact.open(reuse) if reuse is not None else None
-    reuse_table = False
+    reusable, reuse_table = frozenset(), False
     try:
         if base is not None:
-            reuse_table = _reusable_base(base, plan.objects, importance.vectors)
+            reusable, reuse_table = _reusable_base(base, plan.objects, importance.vectors)
         with (
             ShardReader.from_index(model_dir / "model.safetensors.index.json") as reader,
             ArtifactWriter(
@@ -445,7 +454,7 @@ def convert(
         ):
             for index, obj in enumerate(plan.objects[:-1], start=1):
                 weights = importance.vectors.get(obj.name)
-                if base is not None and weights is None:
+                if obj.name in reusable:
                     payload = base.payload(obj.name)
                 elif obj.name in resources:
                     payload = resources[obj.name]

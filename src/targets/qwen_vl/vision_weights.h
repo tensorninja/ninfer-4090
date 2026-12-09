@@ -32,6 +32,23 @@ struct VisionBackboneConfig {
     static constexpr float norm_epsilon      = 1.0e-6F;
 };
 
+// The stored formats of the tower's matrices, a package's storage choice. Every other Vision
+// tensor is BF16.
+struct VisionFormats {
+    artifact::NumericFormat patch_embedding; // [1152,1536]
+    artifact::NumericFormat block_input;     // attention QKV [3456,1152], MLP fc1 [4304,1152]
+    artifact::NumericFormat block_output;    // attention output [1152,1152], MLP fc2 [1152,4304]
+    artifact::NumericFormat merger;          // merger fc1 [4608,4608] and fc2 [out,4608]
+};
+
+// The Qwen3.6 and Qwen3.8 tower: Q6 patch embedding, Q4 block inputs, Q5 block outputs, W8 merger.
+inline constexpr VisionFormats kGroupwiseVisionFormats{
+    .patch_embedding = artifact::NumericFormat::Q6G64_F16S,
+    .block_input     = artifact::NumericFormat::Q4G64_F16S,
+    .block_output    = artifact::NumericFormat::Q5G64_F16S,
+    .merger          = artifact::NumericFormat::W8G32_F16S,
+};
+
 struct VisionLayerPlan {
     artifact::ObjectHandle qkv;
     artifact::ObjectHandle qkv_bias;
@@ -48,6 +65,7 @@ struct VisionLayerPlan {
 };
 
 struct VisionBackbonePlan {
+    VisionFormats formats;
     artifact::ObjectHandle patch_embedding;
     artifact::ObjectHandle patch_embedding_bias;
     artifact::ObjectHandle position_embedding;
@@ -55,6 +73,7 @@ struct VisionBackbonePlan {
 };
 
 struct VisionMergerInputPlan {
+    artifact::NumericFormat format;
     artifact::ObjectHandle fc1;
     artifact::ObjectHandle fc1_bias;
 };
@@ -97,9 +116,11 @@ struct VisionWeights {
 };
 
 [[nodiscard]] VisionBackbonePlan bind_vision_backbone(artifact::Binder& binder,
-                                                      artifact::TensorPlacement placement);
+                                                      artifact::TensorPlacement placement,
+                                                      const VisionFormats& formats);
 [[nodiscard]] VisionMergerInputPlan bind_vision_merger_input(artifact::Binder& binder,
-                                                             artifact::TensorPlacement placement);
+                                                             artifact::TensorPlacement placement,
+                                                             const VisionFormats& formats);
 [[nodiscard]] VisionMergerNormPlan bind_vision_merger_norm(artifact::Binder& binder,
                                                            artifact::TensorPlacement placement);
 

@@ -168,8 +168,8 @@ def decoded_vision(artifact: Artifact) -> dict[str, torch.Tensor]:
 def towers(q, config, model_dir, artifact, pixels, patches, grid):
     """Merged rows ``[N, 2048]`` of the pinned tower: on NInfer's patches with decoded weights in
     FP32 (``decoded``) and in BF16 (``decoded_bf16``, the BF16 floor); on the processor's pixels
-    with decoded (``reference``, the Text oracle's rows) and checkpoint (``checkpoint``) weights in
-    FP32."""
+    with decoded weights (``reference``, the Text oracle's rows, and ``reference_bf16``) and with
+    checkpoint weights (``checkpoint`` and ``checkpoint_bf16``), each in FP32 and BF16."""
 
     vision_config = config.vision_config
     vision_config._attn_implementation = "sdpa"
@@ -182,7 +182,9 @@ def towers(q, config, model_dir, artifact, pixels, patches, grid):
         ("decoded", decoded, torch.float32, patches),
         ("decoded_bf16", decoded, torch.bfloat16, patches),
         ("reference", decoded, torch.float32, pixels),
+        ("reference_bf16", decoded, torch.bfloat16, pixels),
         ("checkpoint", {}, torch.float32, pixels),
+        ("checkpoint_bf16", {}, torch.bfloat16, pixels),
     ):
         tower.float().load_state_dict(checkpoint | overrides, strict=True)
         tower.to(device="cuda", dtype=dtype).eval()
@@ -195,8 +197,9 @@ def towers(q, config, model_dir, artifact, pixels, patches, grid):
 @torch.inference_mode()
 def text_logits(score, checkpoint, model_dir, artifact_path, ids, visual_arms, visual_mask,
                 positions, rows):
-    """FP32 oracle logits of ``rows`` positions of ``ids`` on the decoded artifact, one tensor
-    per entry of ``visual_arms`` (the visual rows scattered at the placeholders)."""
+    """FP32 oracle logits of ``rows`` positions of ``ids``, one tensor per ``(visual_rows, text)``
+    entry of ``visual_arms``: the visual rows scattered at the placeholders, and the Text weights
+    the decoded artifact's (``"artifact"``) or the checkpoint's (``"checkpoint"``)."""
 
     q = score.q
     torch.set_float32_matmul_precision("highest")
@@ -206,38 +209,63 @@ def text_logits(score, checkpoint, model_dir, artifact_path, ids, visual_arms, v
     rotary = q.Qwen4MoeTextRotaryEmbedding(c).cuda()
     artifact = Artifact.open(artifact_path)
     arm = ArtifactArm("artifact", artifact)
+    texts = [text for _, text in visual_arms]
     x = torch.tensor([ids], device="cuda")
+
+    def use(module, prefix, original, text):
+        # Each Text arm sets every parameter it reads, so arms never inherit one another's.
+        _apply(module, prefix, original)
+        if text == "artifact":
+            _apply(module, prefix, arm.sources(prefix, original))
 
     prefix = TEXT + ".embed_tokens"
     embed = score.build(fp32, prefix, torch.nn.Embedding, c.vocab_size, c.hidden_size)
-    _apply(embed, prefix, arm.sources(prefix, _parameters(embed, prefix)))
-    base = embed(x)
-    del embed
+    original = _parameters(embed, prefix)
+    base = {}
+    for text in set(texts):
+        use(embed, prefix, original, text)
+        base[text] = embed(x)
+    del embed, original
     mask = torch.from_numpy(visual_mask).cuda()
     hs = []
-    for visual_rows in visual_arms:
-        emb = base.clone()
+    for visual_rows, text in visual_arms:
+        emb = base[text].clone()
         emb[0, mask] = visual_rows.cuda().float()
         hs.append(emb.repeat(1, 1, c.hc_count))
-    inputs = score.decoder_inputs(c, rotary, base, x)
-    inputs["position_embeddings"] = rotary(base, torch.from_numpy(positions)[:, None, :].cuda())
+    first = next(iter(base.values()))
+    inputs = score.decoder_inputs(c, rotary, first, x)
+    inputs["position_embeddings"] = rotary(first, torch.from_numpy(positions)[:, None, :].cuda())
+    rows_table = arm.rows()
     for i in range(c.num_hidden_layers):
         prefix = f"{TEXT}.layers.{i}"
         layer = score.build(fp32, prefix, q.Qwen4MoeTextDecoderLayer, c, i)
-        _apply(layer, prefix, arm.sources(prefix, _parameters(layer, prefix)))
-        if layer.ple is not None:
-            layer.ple.ple_embedding.ngram_embedding = arm.rows()
-        hs = [layer(h, **inputs) for h in hs]
-        del layer
+        original = _parameters(layer, prefix)
+        table = layer.ple.ple_embedding.ngram_embedding if layer.ple is not None else None
+        for j, text in enumerate(texts):
+            use(layer, prefix, original, text)
+            if layer.ple is not None:
+                layer.ple.ple_embedding.ngram_embedding = (
+                    rows_table if text == "artifact" else table)
+            hs[j] = layer(hs[j], **inputs)
+        del layer, original, table
         torch.cuda.empty_cache()
     prefix = TEXT + ".hyper_connection_mixer"
     mixer = score.build(fp32, prefix, q.Qwen4MoeTextGatedResidual, c, use_combine=False)
-    _apply(mixer, prefix, arm.sources(prefix, _parameters(mixer, prefix)))
+    original = _parameters(mixer, prefix)
     picked = torch.tensor(rows, device="cuda")
-    hidden = [mixer(h)[0, picked] for h in hs]
-    del mixer, hs
-    head = arm_head({"kind": "artifact", "path": str(artifact_path)})
-    return [(value.float() @ head.T).double().cpu() for value in hidden]
+    hidden = []
+    for h, text in zip(hs, texts):
+        use(mixer, prefix, original, text)
+        hidden.append(mixer(h)[0, picked])
+    del mixer, hs, original
+    torch.cuda.empty_cache()
+    heads = {}
+    if "artifact" in texts:
+        heads["artifact"] = arm_head({"kind": "artifact", "path": str(artifact_path)})
+    if "checkpoint" in texts:
+        heads["checkpoint"] = score.build(fp32, "lm_head", torch.nn.Linear, c.hidden_size,
+                                          c.vocab_size, bias=False).weight.cuda()
+    return [(value.float() @ heads[text].T).double().cpu() for value, text in zip(hidden, texts)]
 
 
 def main() -> int:
@@ -335,20 +363,27 @@ def main() -> int:
             batch.get("image_grid_thw"), batch.get("video_grid_thw"))
         visual_mask = (mm != 0).numpy()
         rows = list(range(len(ids) - 1, len(sequence)))
-        arms = {"ninfer_rows": merged}
+        arms = {"ninfer_rows": (merged, "artifact")}
         if visual:
-            arms["fp32_tower"] = reference["reference"]
+            arms |= {
+                "fp32_tower": (reference["reference"], "artifact"),
+                "bf16_tower": (reference["reference_bf16"], "artifact"),
+                "checkpoint_tower": (reference["checkpoint"], "artifact"),
+                "checkpoint_bf16_tower": (reference["checkpoint_bf16"], "artifact"),
+                "fp32_checkpoint": (reference["checkpoint"], "checkpoint"),
+            }
         logits = text_logits(score, checkpoint, args.model, args.artifact, sequence,
                              list(arms.values()), visual_mask,
                              full_positions[:, 0].numpy(), rows)
+        oracle = {label: torch.log_softmax(value[:, :DOMAIN], -1)
+                  for label, value in zip(arms, logits)}
         ninfer = torch.from_numpy(
             np.fromfile(args.dump / "logits.bf16", dtype=np.uint16).astype(np.int32) << 16
         ).view(torch.float32).reshape(-1, DOMAIN).double()
         ninfer_log = torch.log_softmax(ninfer, -1)
         report["text"] = {"answer_positions": len(rows),
                           "answer": processor.tokenizer.decode(generated)}
-        for label, value in zip(arms, logits):
-            ref_log = torch.log_softmax(value[:, :DOMAIN], -1)
+        for label, ref_log in oracle.items():
             kl = (ref_log.exp() * (ref_log - ninfer_log)).sum(-1)
             top2 = ref_log.topk(2, -1).values
             report["text"][label] = {
@@ -364,18 +399,31 @@ def main() -> int:
                     (ref_log.argmax(-1) == torch.tensor(generated)).double().mean()),
             }
         if visual:
-            # FP32 Text on the two visual inputs: how far the tower's BF16-floor difference alone
-            # moves each answer distribution.
-            a, b = (torch.log_softmax(value[:, :DOMAIN], -1) for value in logits)
-            kl = (a.exp() * (a - b)).sum(-1)
-            report["text"]["input_sensitivity"] = {
-                "mean_kl": float(kl.mean()),
-                "median_kl": float(kl.median()),
-                "max_kl": float(kl.max()),
-                "positions_kl_over_0.1": int((kl > 0.1).sum()),
-                "per_position_kl": [round(float(value), 6) for value in kl],
-                "top1": float((a.argmax(-1) == b.argmax(-1)).double().mean()),
-            }
+            # FP32 Text on two visual inputs: KL(first || second) between oracle arms.
+            for label, (first, second) in {
+                # The rule's sensitivity: the FP32 tower against its own BF16 execution.
+                "input_sensitivity": ("fp32_tower", "bf16_tower"),
+                # U8's form: NInfer's BF16 rows against the FP32 tower's (reported).
+                "ninfer_rows_sensitivity": ("ninfer_rows", "fp32_tower"),
+                "checkpoint_sensitivity": ("checkpoint_tower", "checkpoint_bf16_tower"),
+                # Vision storage: checkpoint encoder weights against the decoded artifact's.
+                "storage_increment": ("checkpoint_tower", "fp32_tower"),
+                # Against the full FP32 checkpoint reference (checkpoint encoder and Text).
+                "checkpoint_tower_vs_fp32_checkpoint": ("fp32_checkpoint", "checkpoint_tower"),
+                "fp32_tower_vs_fp32_checkpoint": ("fp32_checkpoint", "fp32_tower"),
+            }.items():
+                a, b = oracle[first], oracle[second]
+                kl = (a.exp() * (a - b)).sum(-1)
+                report["text"][label] = {
+                    "mean_kl": float(kl.mean()),
+                    "median_kl": float(kl.median()),
+                    "max_kl": float(kl.max()),
+                    "positions_kl_over_0.1": int((kl > 0.1).sum()),
+                    "per_position_kl": [round(float(value), 6) for value in kl],
+                    "top1": float((a.argmax(-1) == b.argmax(-1)).double().mean()),
+                }
+            if not report["text"]["storage_increment"]["mean_kl"] <= TEXT_MEAN_KL:
+                failures.append("the vision storage increment exceeds the runtime limit")
         gated = report["text"]["ninfer_rows"]
         runtime_gate = gated["mean_kl"] <= TEXT_MEAN_KL and gated["top1"] >= TEXT_TOP1
         sensitivity = report["text"].get("input_sensitivity")

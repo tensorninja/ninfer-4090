@@ -26,7 +26,7 @@ from tools.convert.common.inventory import (
     row_record_spec,
     tensor_spec,
 )
-from tools.convert.qwen_vl.vision import build_vision_specs
+from tools.convert.qwen_vl.vision import VisionFormats, build_vision_specs
 
 
 MODEL_ID = "qwen4-35b-a3b"
@@ -187,7 +187,11 @@ def ple_table_spec(numeric_format: str) -> TensorSpec:
 
 TEXT_CORE_TENSOR_SPECS = _build_text_core_specs()
 MTP_TENSOR_SPECS = _build_mtp_specs()
-VISION_TENSOR_SPECS = build_vision_specs(HIDDEN)
+# Qwen4 stores Vision at checkpoint BF16: any stored Vision quantization moves video answers past
+# the runtime limit (qwen4-35b-a3b-artifact.md Section 14.5).
+VISION_FORMATS = VisionFormats(patch_embedding=BF16, block_input=BF16, block_output=BF16,
+                               merger=BF16)
+VISION_TENSOR_SPECS = build_vision_specs(HIDDEN, VISION_FORMATS)
 DEVICE_TENSOR_SPECS = TEXT_CORE_TENSOR_SPECS + MTP_TENSOR_SPECS + VISION_TENSOR_SPECS
 
 

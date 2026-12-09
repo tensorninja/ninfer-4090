@@ -425,8 +425,10 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
         features.dynamic_vision ? artifact::TensorPlacement::PinnedHost
         : features.vision       ? artifact::TensorPlacement::Device
                                 : artifact::TensorPlacement::ValidateOnly;
-    out.vision_backbone     = qwen_vl::bind_vision_backbone(binder, vision_placement);
-    out.vision_merger_input = qwen_vl::bind_vision_merger_input(binder, vision_placement);
+    out.vision_backbone     = qwen_vl::bind_vision_backbone(
+        binder, vision_placement, qwen_vl::kGroupwiseVisionFormats);
+    out.vision_merger_input = qwen_vl::bind_vision_merger_input(
+        binder, vision_placement, qwen_vl::kGroupwiseVisionFormats);
     out.vision_merger_fc2   = artifact::bind_tensor(
         binder, "vision/merger/fc2", NumericFormat::W8G32_F16S, {5120, 4608}, vision_placement);
     out.vision_merger_fc2_bias = artifact::bind_tensor(
