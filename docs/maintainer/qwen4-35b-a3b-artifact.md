@@ -719,9 +719,10 @@ per-position KLD and agreement of every row.
 
 ### 14.5 Vision
 
-**Status: v4 stores Vision at checkpoint BF16, so its Vision storage increment is zero. The image
-passes the runtime gate. The video passes the tower criterion but misses the sensitivity rule by 5%;
-its error is in the Text path, not in Vision storage.**
+**Status: accepted (2026-12-08). v4 stores Vision at checkpoint BF16, so its Vision storage
+increment is zero. The image passes the runtime gate. The video passes the tower criterion and
+misses the sensitivity rule by 5%. Its error is in the Text path, not in Vision storage, and the
+project owner accepted v4 with that miss recorded.**
 
 Two criteria from Qwen4's own BF16 behaviour qualify an image or video answer. The oracle
 `tools/parity/qwen4_35b_a3b/vision.py` applies both to a `ninfer_qwen4_35b_a3b_vision_runner` dump:
@@ -770,7 +771,7 @@ v4's rows, from v4 dumps (each medium's own greedy answer):
 | Medium | Tower rel. L2 / BF16 floor / ratio | Answer KL / top-1 | Sensitivity KL / top-1 | Criterion |
 |---|---|---|---|---|
 | image | 0.0312 / 0.0359 / 0.87 | 0.01124 / 96.88% | 0.01249 / 95.31% | runtime gate |
-| video | 0.1033 / 0.0914 / 1.13 | 0.01953 / 98.12% | 0.01486 / 98.12% | none (limit 0.01858) |
+| video | 0.1033 / 0.0914 / 1.13 | 0.01953 / 98.12% | 0.01486 / 98.12% | none (limit 0.01858), accepted |
 
 The video answer's error is lower than v3's (0.01953 against 0.02883), but the BF16-weight tower's
 sensitivity on this answer is lower too. Five of 160 positions exceed 0.1 nats (maximum 1.36). This
@@ -803,7 +804,9 @@ Startup at 262,144 positions with `rk4v4` KV (`ninfer_qwen4_35b_a3b_vision_real_
 
 The `on` rows that do not start lack 0.35 to 0.95 GiB of runtime reservation and headroom, since
 their device weights grew by 0.57 GiB. With v3, `on` started at 1 lane with K=2 and at 8 lanes with
-K=0, and failed at 8 lanes with K=2. Under Auto, 8
+K=0, and failed at 8 lanes with K=2. These limits are accepted: an explicit `--vision on` is
+honored exactly and fails at startup, and long-context configurations use `dynamic` or Auto. Under
+Auto, 8
 lanes at 262,144 resolve to `dynamic` for K=0 and K=2 ("the dynamic Vision lease fits the KV
 pool") and answer an image and a video. `dynamic` keeps its weights in host RAM, so its device
 weights are unchanged from v3.
