@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import datetime
 import json
 import math
-import struct
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,6 +19,7 @@ from tools.artifact.container import (
     TensorSpec,
 )
 from tools.artifact.layouts import encode_direct
+from tools.convert.common import decision_head as decision
 from tools.convert.common import embedding_head as embedding
 from tools.convert.inkling2_mini import lora_inventory as inv
 
@@ -96,90 +95,28 @@ def load_adapter_config(adapter_dir: Path) -> AdapterConfig:
     )
 
 
-@dataclass(frozen=True)
-class DecisionHead:
-    tensors: dict[str, torch.Tensor]
-    metadata: dict[str, object]
-
-
 def load_decision_head(
     path: Path,
     description: str | None = None,
     release_date: str | None = None,
     temperature: float | None = None,
-) -> DecisionHead:
-    if path.name != "decision_head.safetensors":
-        raise ValueError("--decision-head must name decision_head.safetensors")
-    with safe_open(path, framework="pt") as handle:
-        header = handle.metadata() or {}
-        required = {
-            "format": "systemone-pointer-head",
-            "format_version": "1",
-            "pointer_dim": str(inv.POINTER_DIM),
-            "hidden_size": str(inv.HIDDEN),
-            "readout": "final_norm",
-            "escape": "kev-v1",
-        }
-        for key, value in required.items():
-            if header.get(key) != value:
-                raise ValueError(f"{path}: expected {key}={value!r}, got {header.get(key)!r}")
-        scale = 1 / math.sqrt(inv.POINTER_DIM)
-        if float(header.get("logit_scale", "nan")) != scale:
-            raise ValueError("decision head logit_scale must be 1/sqrt(pointer_dim)")
-        if json.loads(header.get("delimiters", "null")) != inv.DELIMITERS:
-            raise ValueError("decision head delimiters do not match Inkling's five reserved tokens")
-        if "delimiter_ids" in header and json.loads(header["delimiter_ids"]) != inv.DELIMITER_IDS:
-            raise ValueError("decision head delimiter_ids do not match the Inkling vocabulary")
-        if temperature is None:
-            temperature = float(header.get("temperature", "nan"))
-        # The runtime requires the JSON number to equal its FP32 value exactly.
-        try:
-            (temperature,) = struct.unpack("<f", struct.pack("<f", temperature))
-        except OverflowError as exc:
-            raise ValueError("decision temperature exceeds FP32 range") from exc
-        if not math.isfinite(temperature) or temperature <= 0:
-            raise ValueError("decision temperature must be a positive finite FP32 number")
-        date = header.get("release_date") if release_date is None else release_date
-        if not date:
-            date = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
-        if datetime.date.fromisoformat(date).isoformat() != date:
-            raise ValueError(f"release_date must be YYYY-MM-DD, got {date!r}")
-
-        if set(handle.keys()) != inv.HEAD_TENSORS.keys():
-            raise ValueError(f"decision head requires exactly {sorted(inv.HEAD_TENSORS)}")
-        tensors = {}
-        for key, spec in inv.HEAD_TENSORS.items():
-            t = handle.get_tensor(key)
-            if tuple(t.shape) != spec.shape or t.dtype not in (torch.float32, torch.bfloat16):
-                raise ValueError(
-                    f"decision head {key} must be FP32 or BF16 with shape {spec.shape}"
-                )
-            tensors[spec.name] = t.to(torch.bfloat16)
-            if not torch.isfinite(tensors[spec.name]).all():
-                raise ValueError(f"decision head {key} has a non-finite BF16 value")
-    return DecisionHead(
-        tensors,
-        {
-            "format": "ninfer-decision-head",
-            "format_version": 1,
-            "pointer_dim": inv.POINTER_DIM,
-            "hidden_size": inv.HIDDEN,
-            "logit_scale": scale,
-            "temperature": temperature,
-            "readout": "final_norm",
-            "escape": "kev-v1",
-            "delimiters": inv.DELIMITERS,
-            "release_date": date,
-            "base_model": header.get("base_model", ""),
-            "description": header.get("description", "") if description is None else description,
-        },
+) -> decision.DecisionHead:
+    return decision.load_decision_head(
+        path,
+        hidden=inv.HIDDEN,
+        readout="final_norm",
+        delimiters=inv.DELIMITERS,
+        delimiter_ids=inv.DELIMITER_IDS,
+        description=description,
+        release_date=release_date,
+        temperature=temperature,
     )
 
 
 def convert(
     adapter_dir: Path,
     out_path: Path,
-    decision_head: DecisionHead | None = None,
+    decision_head: decision.DecisionHead | None = None,
     embedding_head: embedding.EmbeddingHead | None = None,
 ) -> dict:
     if decision_head is not None and embedding_head is not None:
@@ -213,9 +150,7 @@ def convert(
 
         specs: list[TensorSpec | ResourceSpec] = [spec for _, spec, _ in factors]
         if decision_head is not None:
-            metadata = json.dumps(
-                decision_head.metadata, separators=(",", ":"), sort_keys=True, ensure_ascii=False
-            ).encode("utf-8")
+            metadata = decision_head.metadata_bytes()
             specs.extend(inv.HEAD_TENSORS.values())
             specs.append(ResourceSpec(inv.METADATA_OBJECT, RAW_BYTES_V1, len(metadata)))
         if embedding_head is not None:

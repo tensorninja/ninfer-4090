@@ -56,17 +56,13 @@ An adapter carries at most one head.
 from __future__ import annotations
 
 import argparse
-import datetime
 import json
-import math
 import re
-import struct
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 from safetensors.torch import load_file
 
 from tools.artifact import ArtifactIdentity, ArtifactWriter
@@ -74,6 +70,7 @@ from tools.artifact.container import RAW_BYTES_V1
 from tools.artifact.container import ResourceSpec as ArtifactResourceSpec
 from tools.artifact.container import TensorSpec as ArtifactTensorSpec
 from tools.artifact.layouts import encode_direct
+from tools.convert.common import decision_head as decision
 from tools.convert.common import embedding_head as embedding
 from tools.convert.common import conversion as family_conversion
 from tools.convert.qwen3_8_27b import lora_inventory as inventory
@@ -83,17 +80,6 @@ TARGET_KEY = "qwen3_8_27b"
 
 _ADAPTER_CONFIG = "adapter_config.json"
 _ADAPTER_WEIGHTS = "adapter_model.safetensors"
-_DECISION_HEAD_FILE = "decision_head.safetensors"
-
-# The trainer's hand-off: safetensors keys of the pointer head and the object each becomes.
-_HEAD_FORMAT = "systemone-pointer-head"
-_HEAD_FORMAT_VERSION = "1"
-_HEAD_OBJECTS = {
-    "query.weight": "decision/head/query/weight",
-    "query.bias": "decision/head/query/bias",
-    "key.weight": "decision/head/key/weight",
-    "key.bias": "decision/head/key/bias",
-}
 
 # PEFT stores `base_model.model.<module path>.lora_{A,B}.weight`, some tools with the adapter name
 # before `.weight`. The module path differs between the multimodal wrapper and a text-only load
@@ -563,125 +549,30 @@ def build_site_tensors(
     return padded_a, padded_b
 
 
-@dataclass(frozen=True, slots=True)
-class DecisionHead:
-    """A validated pointer head: BF16 tensors by object name and the metadata resource."""
-
-    tensors: dict[str, torch.Tensor]
-    metadata: dict[str, object]
-    source: Path
-    source_dtype: str
-
-    def metadata_bytes(self) -> bytes:
-        return json.dumps(
-            self.metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        ).encode("utf-8")
-
-
-def _float32(value: float) -> float:
-    """The nearest FP32 value, as the Python float that represents it exactly."""
-
-    return struct.unpack("<f", struct.pack("<f", value))[0]
-
-
-def _release_date(value: str, source: str) -> str:
-    try:
-        parsed = datetime.date.fromisoformat(value)
-    except ValueError:
-        parsed = None
-    if parsed is None or parsed.isoformat() != value:
-        _reject(f"{source} release date {value!r} is not a YYYY-MM-DD calendar date")
-    return value
-
-
 def load_decision_head(
     path: Path, description: str | None = None, release_date: str | None = None
-) -> DecisionHead:
+) -> decision.DecisionHead:
     """Read and validate the trainer's ``decision_head.safetensors`` hand-off."""
 
-    if path.name != _DECISION_HEAD_FILE:
-        _reject(f"--decision-head must name a {_DECISION_HEAD_FILE} file, not {path.name!r}")
-    if not path.is_file():
-        _reject(f"{path} is missing")
-    with safe_open(str(path), framework="pt") as handle:
-        header = dict(handle.metadata() or {})
-        stored = {key: handle.get_tensor(key) for key in handle.keys()}
-
-    if set(stored) != set(_HEAD_OBJECTS):
-        _reject(f"{path} holds tensors {sorted(stored)}; a pointer head holds exactly "
-                f"{sorted(_HEAD_OBJECTS)}")
-
-    def field(name: str) -> str:
-        if name not in header:
-            _reject(f"{path} metadata lacks {name!r}")
-        return header[name]
-
-    if field("format") != _HEAD_FORMAT or field("format_version") != _HEAD_FORMAT_VERSION:
-        _reject(f"{path} is not a {_HEAD_FORMAT} version {_HEAD_FORMAT_VERSION} file")
-    if int(field("pointer_dim")) != inventory.DECISION_POINTER_DIM:
-        _reject(f"pointer_dim {field('pointer_dim')} is not {inventory.DECISION_POINTER_DIM}")
-    if int(field("hidden_size")) != inventory.HIDDEN:
-        _reject(f"hidden_size {field('hidden_size')} is not {inventory.HIDDEN}")
-    if float(field("logit_scale")) != inventory.DECISION_LOGIT_SCALE:
-        _reject(f"logit_scale {field('logit_scale')} is not 1/sqrt(pointer_dim)")
-    if field("readout") != inventory.DECISION_READOUT:
-        _reject(f"readout {field('readout')!r} is not {inventory.DECISION_READOUT!r}")
-    if field("escape") != inventory.DECISION_ESCAPE:
-        _reject(f"escape {field('escape')!r} is not {inventory.DECISION_ESCAPE!r}")
-    delimiters = json.loads(field("delimiters"))
-    if delimiters != inventory.DECISION_DELIMITERS:
-        _reject(f"delimiters {delimiters} are not the registered {inventory.DECISION_DELIMITERS}")
-    if "delimiter_ids" in header:
-        ids = json.loads(header["delimiter_ids"])
-        if ids != inventory.DECISION_DELIMITER_IDS:
-            _reject(f"delimiter ids {ids} are not the base vocabulary's "
-                    f"{inventory.DECISION_DELIMITER_IDS}")
-
-    temperature = _float32(float(field("temperature")))
-    if not math.isfinite(temperature) or temperature <= 0.0:
-        _reject(f"temperature {field('temperature')} is not a positive finite FP32 number")
-    date = release_date if release_date is not None else header.get("release_date", "")
-    if not date:
-        date = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
-    metadata: dict[str, object] = {
-        "format": inventory.DECISION_FORMAT,
-        "format_version": inventory.DECISION_FORMAT_VERSION,
-        "pointer_dim": inventory.DECISION_POINTER_DIM,
-        "hidden_size": inventory.HIDDEN,
-        "logit_scale": inventory.DECISION_LOGIT_SCALE,
-        "temperature": temperature,
-        "readout": inventory.DECISION_READOUT,
-        "escape": inventory.DECISION_ESCAPE,
-        "delimiters": dict(inventory.DECISION_DELIMITERS),
-        "description": description if description is not None else header.get("description", ""),
-        "release_date": _release_date(date, "the decision head"),
-        "base_model": header.get("base_model", ""),
-    }
-    if set(metadata) != inventory.DECISION_METADATA_KEYS:
-        raise AssertionError("decision metadata disagrees with the registered member set")
-
-    shapes = dict(inventory.DECISION_HEAD_TENSORS)
-    dtypes = {str(tensor.dtype).removeprefix("torch.") for tensor in stored.values()}
-    tensors: dict[str, torch.Tensor] = {}
-    for key, name in _HEAD_OBJECTS.items():
-        tensor = stored[key]
-        if tensor.dtype not in (torch.float32, torch.bfloat16):
-            _reject(f"{key} is {tensor.dtype}; the pointer head converts from FP32 or BF16")
-        if tuple(tensor.shape) != shapes[name]:
-            _reject(f"{key} has shape {tuple(tensor.shape)}, expected {shapes[name]}")
-        if not bool(torch.isfinite(tensor).all()):
-            _reject(f"{key} holds a non-finite value")
-        tensors[name] = tensor.to(torch.bfloat16).contiguous()
-    return DecisionHead(
-        tensors=tensors, metadata=metadata, source=path, source_dtype=",".join(sorted(dtypes))
-    )
+    try:
+        return decision.load_decision_head(
+            path,
+            hidden=inventory.HIDDEN,
+            readout=inventory.DECISION_READOUT,
+            delimiters=inventory.DECISION_DELIMITERS,
+            delimiter_ids=inventory.DECISION_DELIMITER_IDS,
+            description=description,
+            release_date=release_date,
+        )
+    except ValueError as error:
+        _reject(str(error))
 
 
 def convert(
     adapter_dir: Path,
     out_path: Path,
     zero_sites: frozenset[str] = frozenset(),
-    decision_head: DecisionHead | None = None,
+    decision_head: decision.DecisionHead | None = None,
     embedding_head: embedding.EmbeddingHead | None = None,
 ) -> dict[str, object]:
     if decision_head is not None and embedding_head is not None:
@@ -826,7 +717,7 @@ def main() -> None:
         type=Path,
         default=None,
         metavar="PATH",
-        help=f"the trainer's {_DECISION_HEAD_FILE}; makes a System One decision adapter",
+        help=f"the trainer's {decision.HEAD_FILE}; makes a System One decision adapter",
     )
     parser.add_argument(
         "--embedding-head",
