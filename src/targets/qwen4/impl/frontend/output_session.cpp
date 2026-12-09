@@ -199,7 +199,9 @@ ParsedDelta OutputSession::push(std::span<const TokenId> ids) {
         if (phase_ == Phase::Reasoning && id == end_think_) {
             flush_bytes(delta, true);
             phase_ = Phase::Content;
-        } else if (phase_ != Phase::Reasoning && id == open_call_) {
+        } else if (id == open_call_) {
+            // The model sometimes opens a call without closing its think block. The reference
+            // body parser rejects that turn; NInfer ends the reasoning there and parses the call.
             flush_bytes(delta, true);
             // A malformed opener may be followed by a valid one. Once the function
             // header has started, the detector's DOTALL match owns intervening text.

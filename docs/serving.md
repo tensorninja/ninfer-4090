@@ -1561,7 +1561,9 @@ thinking blocks stay on the reasoning channel, outside the tool parser.
 
 Qwen4-35B-A3B writes the XML form below too, but the engine parses its calls from the
 `<tool_call>` and `</tool_call>` control tokens, as the model's reference detector does. Call
-markup written with ordinary tokens stays content. The server publishes a call when its
+markup written with ordinary tokens stays content. The model sometimes opens a call before it
+closes its think block. The reference parser rejects such a turn; NInfer ends the reasoning at the
+`<tool_call>` token and parses the call as usual. The server publishes a call when its
 `</tool_call>` arrives: the announcement, all of its arguments as one fragment, and its end at
 once. Its arguments are the
 detector's JSON: each value is converted by its declared parameter type, and a value that does not

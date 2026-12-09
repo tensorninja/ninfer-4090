@@ -433,6 +433,14 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
   target_include_directories(ninfer_qwen4_serving_output_test PRIVATE
     ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export)
   set_tests_properties(ninfer_qwen4_serving_output_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Encoder and output parser against the reference encoder and detector fixtures.
+  ninfer_add_test(ninfer_qwen4_frontend_test
+    SOURCES targets/qwen4/test_frontend.cpp
+    NEEDS_SOURCE_DIR
+    LIBRARIES ninfer_serve)
+  target_include_directories(ninfer_qwen4_frontend_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export)
+  set_tests_properties(ninfer_qwen4_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 ninfer_add_test(ninfer_serve_options_test
   SOURCES test_serve_options.cpp

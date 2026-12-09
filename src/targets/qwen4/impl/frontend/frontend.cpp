@@ -20,6 +20,7 @@ namespace ninfer::targets::qwen4 {
 namespace {
 
 constexpr TokenId kEndThink = 248069;
+constexpr TokenId kOpenCall = 248058;
 
 namespace mq = media::qwen_vl;
 
@@ -241,8 +242,13 @@ void GenerationOutput::release(State& state, PublishedOutput& out) const {
 void GenerationOutput::feed(State& state, PublishedOutput& out, TokenId token, std::uint32_t count,
                             StopMatch* match) const {
     if (state.reasoning) {
-        state.reasoning_tokens += 1;
-        if (token == kEndThink) { state.reasoning = false; }
+        // A call opened inside the think block ends the reasoning (OutputSession::push).
+        if (token == kOpenCall) {
+            state.reasoning = false;
+        } else {
+            state.reasoning_tokens += 1;
+            if (token == kEndThink) { state.reasoning = false; }
+        }
     }
     if (state.parser) {
         ParsedDelta delta = state.parser->push(std::span<const TokenId>(&token, 1));

@@ -175,6 +175,34 @@ void test_output(const q4::Frontend& frontend, const Json& fixture) {
           "ordinary-token call spelling published a call");
 }
 
+// A call opened before </think> ends the reasoning and still reaches the caller as a call.
+void test_call_inside_reasoning(const q4::Frontend& frontend,
+                                const text::BytePairTokenizer& tokenizer) {
+    const Json tools = Json::array(
+        {{{"type", "function"},
+          {"function",
+           {{"name", "bash"},
+            {"parameters",
+             {{"type", "object"}, {"properties", {{"limit", {{"type", "integer"}}}}}}}}}}});
+    q4::PreparedPrompt prompt;
+    prompt.reasoning  = q4::ReasoningMode::High;
+    prompt.tools_json = tools.dump();
+    std::vector<TokenId> ids;
+    for (const int id :
+         tokenizer.encode("Let me run it.<tool_call>\n<function=bash>\n<parameter=limit>\n5\n"
+                          "</parameter>\n</function>\n</tool_call><|im_end|>")) {
+        ids.push_back(id);
+    }
+    for (const std::size_t round : {std::size_t{1}, std::size_t{4}, ids.size()}) {
+        const Collected got = run(frontend, prompt, ids, round);
+        check(got.reasoning == "Let me run it." && got.content.empty() &&
+                  got.calls == Json::array({{0, "bash", "{\"limit\": 5}"}}) &&
+                  got.finish == FinishReason::StopToken,
+              "call inside reasoning, round " + std::to_string(round) + ": " +
+                  Json{got.reasoning, got.content, got.calls}.dump());
+    }
+}
+
 void test_stop_strings(const q4::Frontend& frontend, const Json& fixture) {
     const Json* adaptive = nullptr;
     for (const Json& item : fixture.at("parser")) {
@@ -233,6 +261,7 @@ int main() {
         read(std::filesystem::path(NINFER_SOURCE_DIR) / "tests/targets/qwen4/frontend.json"));
     test_efforts(frontend, tokenizer);
     test_output(frontend, fixture);
+    test_call_inside_reasoning(frontend, tokenizer);
     test_stop_strings(frontend, fixture);
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
