@@ -1,7 +1,9 @@
 #include <ninfer/targets/qwen4_35b_a3b/package.h>
 
 #include "artifact/reader.h"
+#include "runtime/lora/bank.h"
 #include "targets/qwen4_35b_a3b/impl/load/bindings.h"
+#include "targets/qwen4_35b_a3b/impl/load/lora_bindings.h"
 #include "targets/qwen4_35b_a3b/impl/variant.h"
 
 #include <stdexcept>
@@ -71,6 +73,33 @@ Package::construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&
     return std::unique_ptr<LoadedModel>(new LoadedModel(std::move(impl)));
 }
 
+runtime::lora::Discovery Package::discover_lora(const EngineOptions& options,
+                                                WeightsProfile weights_profile) {
+    return runtime::lora::discover_pool(
+        options.lora, detail::lora_pool_spec(weights_profile),
+        artifact::FingerprintCacheOptions{.directory = options.continuation_cache.directory,
+                                          .cache_namespace =
+                                              options.continuation_cache.cache_namespace});
+}
+
+LoraAttachment Package::attach_lora(LoadedModel& model, runtime::lora::Discovery discovery,
+                                    DeviceContext& device) {
+    if (discovery.pool.empty()) { return {}; }
+    detail::LoadedModelData& data = model.impl_->data;
+    data.lora_bank            = std::make_unique<runtime::lora::Bank>(std::move(discovery), device);
+    runtime::lora::Bank& bank = *data.lora_bank;
+
+    data.runtime.lora = detail::bind_lora_view(bank, model.impl_->weights_profile);
+
+    LoraAttachment attachment;
+    attachment.adapters     = runtime::lora::adapter_infos(bank);
+    attachment.rank         = bank.profile().rank;
+    attachment.slots        = bank.slots();
+    attachment.device_bytes = bank.device_bytes();
+    attachment.file_bytes   = bank.pool_file_bytes();
+    return attachment;
+}
+
 Package::Frontend Package::make_frontend(const LoadedModel& model, PrefixCheckpointPolicy) {
     if (model.impl_ == nullptr) { throw std::invalid_argument("loaded model is empty"); }
     const qwen4::StartupFeatures& features = model.impl_->data.runtime.features;
@@ -81,11 +110,7 @@ Package::Frontend Package::make_frontend(const LoadedModel& model, PrefixCheckpo
 Package::SequencePlanner Package::make_sequence_planner(DeviceContext& device,
                                                         const EngineOptions& options,
                                                         WeightsProfile,
-                                                        runtime::lora::StartupSlots lora) {
-    if (lora.slots != 0) {
-        throw std::invalid_argument("target '" + std::string(target_key) +
-                                    "' registers no LoRA site table");
-    }
+                                                        runtime::lora::StartupSlots) {
     return qwen4::make_sequence_planner<detail::Variant>(device, options);
 }
 

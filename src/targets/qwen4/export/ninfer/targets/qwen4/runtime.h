@@ -124,9 +124,7 @@ public:
 };
 
 // The engine-internal fixed-lane execution surface of the Qwen4 family, with the call contract of
-// the Qwen3.8 family Program minus decisions and LoRA (the package declares neither). Lanes run
-// eagerly, one lane per span; no state is retained across requests and the continuation tiers
-// hold nothing for this family yet.
+// the Qwen3.8 family Program minus decisions (the package declares none).
 template <class Variant>
 class Program {
 public:
@@ -151,6 +149,22 @@ public:
     can_admit_lane_after_retained_eviction(std::uint32_t lane, const RequestPlan<Variant>& plan,
                                            bool include_encoder = true) const noexcept;
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
+    // Adapter residency, with the Qwen3.8 family Program's contract: the base weights (-1) are
+    // always resident, and a pool adapter must be made resident before a request selecting it is
+    // admitted. The Program does not yet apply corrections, so selecting a pool adapter fails the
+    // request rather than silently running the base weights.
+    [[nodiscard]] bool
+    ensure_adapter_resident(std::int32_t adapter,
+                            const std::function<void(std::uint32_t)>& release_retained);
+    // Stable cache scope for a pool adapter: "base", or its artifact content fingerprint as hex.
+    [[nodiscard]] std::string adapter_scope(std::int32_t adapter) const;
+    [[nodiscard]] std::uint64_t lora_stage_count() const noexcept;
+    [[nodiscard]] double lora_stage_seconds() const noexcept;
+    // Each slot's occupant in bank order; empty for a Program without a LoRA bank.
+    [[nodiscard]] std::vector<runtime::lora::SlotState> lora_slot_states() const;
+    // Pool index of the adapter whose state a retained lane holds; -1 for the base weights and
+    // for a lane that retains nothing.
+    [[nodiscard]] std::int32_t retained_lane_adapter(std::uint32_t lane) const noexcept;
     [[nodiscard]] runtime::PrefillStepResult start_prefill_lane(std::uint32_t lane,
                                                                 PreparedPrompt&& prompt,
                                                                 RequestPlan<Variant>&& plan,

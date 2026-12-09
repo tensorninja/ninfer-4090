@@ -13,7 +13,12 @@
 
 #include <array>
 #include <cstddef>
+#include <memory>
 #include <utility>
+
+namespace ninfer::runtime::lora {
+class Bank;
+}
 
 namespace ninfer::targets::qwen4_35b_a3b::detail {
 
@@ -150,6 +155,8 @@ struct RuntimeModelView : qwen4::ModelView<AttentionProjectionPayload, GdnProjec
 class LoadedModelData {
 public:
     LoadedModelData(BindingPlan plan, artifact::MaterializedArtifact materialized);
+    // Out of line because `runtime::lora::Bank` is incomplete here.
+    ~LoadedModelData();
 
     LoadedModelData(const LoadedModelData&)            = delete;
     LoadedModelData& operator=(const LoadedModelData&) = delete;
@@ -159,6 +166,9 @@ public:
     artifact::MaterializedArtifact backing;
     qwen4::FrontendResources frontend;
     RuntimeModelView runtime;
+    // The adapter bank, committed at startup before KV capacity is resolved; absent without a
+    // pool. `runtime.lora` views it.
+    std::unique_ptr<ninfer::runtime::lora::Bank> lora_bank;
 };
 
 class LoadedModel::Impl {

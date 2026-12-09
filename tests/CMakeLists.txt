@@ -170,6 +170,24 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
   target_link_libraries(ninfer_qwen4_35b_a3b_load_test PRIVATE CUDA::cudart)
   set_tests_properties(ninfer_qwen4_35b_a3b_load_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Site table contract always; slot staging opt-in through NINFER_QWEN4_35B_A3B_LORA_{WIDE,NARROW}.
+  ninfer_add_test(ninfer_qwen4_35b_a3b_lora_pool_test
+    SOURCES targets/qwen4_35b_a3b/test_lora_pool.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_qwen4_35b_a3b_lora_pool_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
+  target_link_libraries(ninfer_qwen4_35b_a3b_lora_pool_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_qwen4_35b_a3b_lora_pool_test PROPERTIES SKIP_RETURN_CODE 77)
+  # The Variant's LoRA leaves against their FP64 oracles at the real shapes, on synthetic weights.
+  ninfer_add_op_test(ninfer_qwen4_35b_a3b_lora_leaves_test
+    SOURCES targets/qwen4_35b_a3b/test_lora_leaves.cpp
+    LIBRARIES ninfer_engine)
+  ninfer_internal_includes(ninfer_qwen4_35b_a3b_lora_leaves_test)
+  target_include_directories(ninfer_qwen4_35b_a3b_lora_leaves_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
+  target_link_libraries(ninfer_qwen4_35b_a3b_lora_leaves_test PRIVATE CUDA::cudart)
   ninfer_add_test(ninfer_qwen4_35b_a3b_engine_real_test
     SOURCES targets/qwen4_35b_a3b/test_engine_real.cpp
     LIBRARIES ninfer_engine)

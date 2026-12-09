@@ -244,6 +244,37 @@ runtime::AdmissionResources Program<Variant>::admission_capacity() const noexcep
 }
 
 template <class Variant>
+bool Program<Variant>::ensure_adapter_resident(
+    std::int32_t adapter, const std::function<void(std::uint32_t)>& release_retained) {
+    return impl_->ensure_adapter_resident(adapter, release_retained);
+}
+
+template <class Variant>
+std::string Program<Variant>::adapter_scope(std::int32_t adapter) const {
+    return impl_->adapter_scope(adapter);
+}
+
+template <class Variant>
+std::uint64_t Program<Variant>::lora_stage_count() const noexcept {
+    return impl_->lora_residency.stage_count();
+}
+
+template <class Variant>
+double Program<Variant>::lora_stage_seconds() const noexcept {
+    return impl_->lora_residency.stage_seconds();
+}
+
+template <class Variant>
+std::vector<runtime::lora::SlotState> Program<Variant>::lora_slot_states() const {
+    return impl_->lora_slot_states();
+}
+
+template <class Variant>
+std::int32_t Program<Variant>::retained_lane_adapter(std::uint32_t lane) const noexcept {
+    return impl_->retained_lane_adapter(lane);
+}
+
+template <class Variant>
 runtime::PrefillStepResult Program<Variant>::start_prefill_lane(std::uint32_t lane,
                                                                 PreparedPrompt&& prompt,
                                                                 RequestPlan<Variant>&& plan,

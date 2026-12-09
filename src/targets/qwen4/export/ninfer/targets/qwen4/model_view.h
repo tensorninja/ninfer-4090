@@ -5,6 +5,7 @@
 #include "ninfer/ops/gated_residual.h"
 #include "ninfer/ops/ple.h"
 #include "ninfer/types.h"
+#include "runtime/lora/bank_view.h"
 #include "targets/qwen_vl/vision_weights.h"
 
 #include <array>
@@ -62,6 +63,47 @@ struct StartupFeatures {
     return out;
 }
 
+// The registered shared-expert sites of one MoE. `gate` and `up` correct the FP32 gate and up
+// before SwiGLU; `down` corrects the shared expert's FP32 output before its sigmoid gate and the
+// combine. Routed experts carry no site.
+struct LoraSharedExpertWeights {
+    runtime::lora::SiteWeights gate;
+    runtime::lora::SiteWeights up;
+    runtime::lora::SiteWeights down;
+};
+
+// The registered sites of one QSA layer. `query` and `gate` are two row selections of the same
+// source module, so they share one `a` plane and differ only in `b`. The indexer projection
+// carries no site.
+struct LoraQsaLayerWeights {
+    runtime::lora::SiteWeights query;
+    runtime::lora::SiteWeights gate;
+    runtime::lora::SiteWeights key;
+    runtime::lora::SiteWeights value;
+    runtime::lora::SiteWeights output;
+    LoraSharedExpertWeights shared_expert;
+};
+
+// The registered sites of one Gated DeltaNet layer. `query_key_value` corrects the 8192 raw
+// convolution channels and `z` the output gate, both before the convolution and the gated RMSNorm
+// read them; `a` and `b` correct the 32-row FP32 control projections before softplus and sigmoid.
+struct LoraGdnLayerWeights {
+    runtime::lora::SiteWeights query_key_value;
+    runtime::lora::SiteWeights z;
+    runtime::lora::SiteWeights a;
+    runtime::lora::SiteWeights b;
+    runtime::lora::SiteWeights output;
+    LoraSharedExpertWeights shared_expert;
+};
+
+// The shared bank view plus every Text layer's site planes. The MTP draft layer, PLE, the
+// hyper-connections and the vocabulary endpoints carry no site.
+template <std::size_t kQsaLayers, std::size_t kGdnLayers>
+struct LoraWeights : runtime::lora::BankView {
+    std::array<LoraQsaLayerWeights, kQsaLayers> qsa_layers;
+    std::array<LoraGdnLayerWeights, kGdnLayers> gdn_layers;
+};
+
 // The immutable populated model view of one Qwen4 package. Every attention and GDN mixer and
 // every MoE has its own four-stream hyper-connection; leaf payloads are package-private types the
 // package's three leaf families consume (attention projection with the indexer's projection, GDN
@@ -69,6 +111,8 @@ struct StartupFeatures {
 template <class AttentionProjection, class GdnProjection, class PostMixer, std::size_t kQsaLayers,
           std::size_t kGdnLayers>
 struct ModelView {
+    using Lora = LoraWeights<kQsaLayers, kGdnLayers>;
+
     struct QsaLayer {
         ops::GatedResidualWeights attention_hc;
         AttentionProjection projection;
@@ -122,6 +166,8 @@ struct ModelView {
     Weight output_head;
     Mtp mtp; // populated when features.mtp_drafts != 0
     std::optional<qwen_vl::VisionWeights> vision; // resident encoder (`on`)
+    // The adapter bank's view, present when the pool holds at least one adapter.
+    std::optional<Lora> lora;
 };
 
 } // namespace ninfer::targets::qwen4

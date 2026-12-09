@@ -80,7 +80,9 @@ struct Package {
     static constexpr std::string_view model_id   = "qwen4-35b-a3b";
     static constexpr std::string_view target_key = "qwen4_35b_a3b";
     static constexpr bool supports_decisions     = false;
-    static constexpr bool supports_lora          = false;
+    // Discovers generative adapters for its registered site table
+    // (impl/load/lora_bindings.cpp) and commits their slot bank at startup.
+    static constexpr bool supports_lora          = true;
     static constexpr bool supports_embeddings    = false;
     // Counts the experts each Text layer routes to (Program expert_routing_*).
     static constexpr bool supports_expert_routing = true;
@@ -112,6 +114,10 @@ struct Package {
                                             WeightsProfile weights_profile);
     [[nodiscard]] static std::unique_ptr<LoadedModel>
     construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&& materialized);
+    [[nodiscard]] static runtime::lora::Discovery discover_lora(const EngineOptions& options,
+                                                                WeightsProfile weights_profile);
+    [[nodiscard]] static LoraAttachment
+    attach_lora(LoadedModel& model, runtime::lora::Discovery discovery, DeviceContext& device);
     [[nodiscard]] static Frontend make_frontend(
         const LoadedModel& model,
         PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool);

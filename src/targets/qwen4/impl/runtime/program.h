@@ -51,6 +51,8 @@
 #include "core/paged_kv_tail.h"
 #include "runtime/contract/transient_region.h"
 #include "runtime/contract/vision_lease.h"
+#include "runtime/lora/bank_view.h"
+#include "runtime/lora/slot_residency.h"
 #include "targets/qwen4/impl/runtime/continuation_image.h"
 #include "targets/qwen_vl/vision_control.h"
 #include "targets/qwen_vl/vision_encoder.h"
@@ -86,6 +88,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -965,6 +968,7 @@ public:
           mtp_io_host(drafts_enabled(plan) ? sizeof(MtpCallIo) * static_cast<std::size_t>(
                                                                     mtp_io_calls(plan.inputs))
                                            : 1) {
+        if (model.lora) { lora_residency = runtime::lora::SlotResidency(model.lora->slots); }
         if ((model.vision.has_value() || model.pinned_vision != nullptr) !=
                 plan.inputs.features.vision ||
             (model.pinned_vision != nullptr) != plan.inputs.features.dynamic_vision) {
@@ -1068,9 +1072,7 @@ public:
                 throw std::invalid_argument("prompt contains a token outside the model vocabulary");
             }
         }
-        if (options.adapter != -1) {
-            throw std::invalid_argument("Qwen4 has no LoRA adapter pool");
-        }
+        reject_adapter(options.adapter);
         auto base                             = std::make_unique<RequestBasePlanImpl<Variant>>();
         base->summary.prompt_tokens           = static_cast<std::uint32_t>(size);
         base->summary.requested_output_tokens = options.requested_output_tokens;
@@ -1576,6 +1578,37 @@ public:
         return false;
     }
 
+    // ------------------------------------------------------------------- adapter residency
+
+    // The bank is discovered, committed and viewed, but no leaf applies a correction yet, so a
+    // pool adapter is refused rather than silently served on the base weights.
+    void reject_adapter(std::int32_t adapter) const {
+        if (adapter < 0) { return; }
+        if (!model.lora || static_cast<std::uint32_t>(adapter) >= model.lora->pool_size) {
+            throw std::invalid_argument("selected LoRA adapter is outside the pool");
+        }
+        throw std::invalid_argument("the Qwen4 Program does not apply LoRA adapters yet");
+    }
+
+    [[nodiscard]] bool ensure_adapter_resident(std::int32_t adapter,
+                                               const std::function<void(std::uint32_t)>&) {
+        reject_adapter(adapter);
+        return true;
+    }
+
+    [[nodiscard]] std::vector<runtime::lora::SlotState> lora_slot_states() const {
+        return lora_residency.states([](std::int32_t) { return false; });
+    }
+
+    [[nodiscard]] std::string adapter_scope(std::int32_t adapter) const {
+        if (adapter < 0) { return "base"; }
+        if (!model.lora) { throw std::invalid_argument("selected LoRA adapter is outside the pool"); }
+        return runtime::lora::adapter_scope(model.lora->fingerprints, adapter);
+    }
+
+    // No lane runs or retains state under an adapter while reject_adapter refuses them.
+    [[nodiscard]] std::int32_t retained_lane_adapter(std::uint32_t) const noexcept { return -1; }
+
     // ----------------------------------------------------------------- retention and images
 
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept {
@@ -1850,6 +1883,9 @@ public:
         out.text_kv_bytes              = layout.kv.payload_bytes();
         out.cuda_graph_allowance_bytes = graph_allowance_bytes;
         out.cuda_graph_observed_bytes  = graph_observed_bytes;
+        // The adapter bank lives in a package-owned arena outside `weights`; zero without a pool.
+        out.lora_bank_bytes =
+            model.lora ? static_cast<std::size_t>(model.lora->device_bytes) : std::size_t{0};
         return out;
     }
 
@@ -1915,6 +1951,8 @@ public:
     PagedKVTailBacking tail;
     DeviceArena persistent;
     WorkspaceArena workspace;
+    // Which pool adapter occupies each bank slot; no slots without a pool.
+    runtime::lora::SlotResidency lora_residency;
     std::optional<qwen_vl::VisionWeights> leased_weights; // the encoder bound over the lease
     std::optional<WorkspaceArena> encoder_work;            // the lease's encoder scratch
     std::optional<LayeredPagedKVCache> kv;

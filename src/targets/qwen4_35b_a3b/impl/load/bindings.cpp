@@ -1,6 +1,7 @@
 #include "targets/qwen4_35b_a3b/impl/load/bindings.h"
 
 #include "artifact/typed_binding.h"
+#include "runtime/lora/bank.h" // complete Bank for ~LoadedModelData
 #include "targets/qwen_vl/vision_weights.h"
 
 #include <cstddef>
@@ -360,5 +361,7 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
         runtime.vision = materialize_vision(backing, plan.vision);
     }
 }
+
+LoadedModelData::~LoadedModelData() = default;
 
 } // namespace ninfer::targets::qwen4_35b_a3b::detail
