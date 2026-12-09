@@ -766,9 +766,9 @@ def main() -> None:
     objects = report["objects"]
     print(f"wrote {report['artifact']['path']}")
     if head is not None:
-        decision = report["decision"]
-        print(f"  decision adapter  temperature {decision['temperature']}  "
-              f"release {decision['release_date']}")
+        decision_metadata = report["decision"]
+        print(f"  decision adapter  temperature {decision_metadata['temperature']}  "
+              f"release {decision_metadata['release_date']}")
     if embedding_head is not None:
         head_metadata = report["embedding"]
         print(f"  embedding adapter  D {head_metadata['embedding_dim']}  "
