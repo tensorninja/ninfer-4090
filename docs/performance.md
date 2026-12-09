@@ -21,9 +21,9 @@ NVIDIA GeForce RTX 5090. They cover long-context prefill and baseline decode wit
 decoding disabled, plus long-reasoning and cross-scenario decode with MTP and DFlash. The 27B
 results report its `groupwise-int` and `nvfp4` weight profiles separately. The concurrent
 decode-saturation campaign measures the same three artifact profiles at C=1, 2, 4, and 8. The
-[`inkling2_mini`](#inkling2_mini) section, the 27B [DFlash 2 comparison](#dflash-2-vs-mtp3), and
-the `sm_89` long-context prefill section at the end of this file were measured on an RTX 4090 and
-are not comparable to the RTX 5090 tables.
+[`inkling2_mini`](#inkling2_mini) and [`qwen4_35b_a3b`](#qwen4_35b_a3b) sections, the 27B
+[DFlash 2 comparison](#dflash-2-vs-mtp3), and the `sm_89` long-context prefill section at the end
+of this file were measured on an RTX 4090 and are not comparable to the RTX 5090 tables.
 
 The single-request corpus requests were submitted serially to a persistent `ninfer-serve` process
 over the loopback OpenAI-compatible HTTP endpoint. Each reported corpus fixture used five fixed
@@ -806,6 +806,119 @@ Cold state prefill runs at 3,870 tok/s for 301 tokens, 4,000 / 3,990 for 8,219, 
 2,860 / 2,960 for 62,611. Inkling decisions run the same native A4/A8 expert routes as chat
 prefill, so they keep chat's prefill rate. The KV codec moves cached
 latency by at most 3%.
+
+## `qwen4_35b_a3b`
+
+The Qwen4-35B-A3B results were measured on 2026-12-09 on one RTX 4090 (24 GB, `sm_89`, 480 W power
+limit, driver 620.70.10) with a CUDA 13.5 Release build and the `qwen4_35b_a3b.v4.ninfer` artifact.
+Every run used `rk4v4` KV, CUDA Graphs, 1,024-token prefill chunks, `--vision off`, prefix reuse
+disabled and the continuation cache off. `nvidia-smi` logged the SM clock and board power every
+200 ms. Each point is one run.
+
+### Decode saturation
+
+The method is that of [Concurrent MTP3 decode saturation](#concurrent-mtp3-decode-saturation): the
+`long_decode_aime26_15` fixture with thinking enabled (305 prompt tokens with Qwen4's encoder), an
+8,192-token output budget, temperature 0.6, top-p 0.95, top-k 20, presence penalty 1.0, distinct
+seeds per request, and one fresh server per point. Rates count only full-batch steady intervals.
+Qwen4 MTP drafts with the full output head, so the runner passes no `--lm-head-draft`.
+
+```bash
+python3 tools/bench/run_serve_concurrency.py --serve build/apps/ninfer-serve \
+  --artifact qwen4_35b_a3b=qwen4_35b_a3b.ninfer --mode mtp0 --mode mtp2 --mode mtp3 \
+  --suite decode-saturation --concurrency 1 --concurrency 4 --concurrency 8 \
+  --decode-tokens 8192 --max-context 16384 --kv-capacity auto --kv-dtype rk4v4 --output DIR
+```
+
+| MTP draft tokens | C | Steady tok/s | Acceptance | Tokens per round | Mean SM MHz | Mean board W |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 1 | 193.6 | | 1.00 | 2,715 | 277 |
+| 0 | 4 | 532.9 | | 1.00 | 2,730 | 336 |
+| 0 | 8 | 814.4 | | 1.00 | 2,724 | 381 |
+| 2 | 1 | 303.8 | 70.2% | 2.40 | 2,729 | 323 |
+| 2 | 4 | 673.6 | 64.2% | 2.28 | 2,730 | 405 |
+| 2 | 8 | 905.6 | 65.9% | 2.32 | 2,724 | 441 |
+| 3 | 1 | 305.8 | 59.1% | 2.77 | 2,730 | 345 |
+| 3 | 4 | 661.3 | 54.8% | 2.64 | 2,730 | 427 |
+| 3 | 8 | 832.8 | 57.0% | 2.71 | 2,716 | 437 |
+
+All 39 requests reached their output limit. Two draft tokens match three at one lane and beat it at
+four and eight lanes, where the third draft's lower acceptance no longer pays for its wider verify.
+Two is the recommended setting. The mean SM clock stayed between 2,715 and 2,730 MHz and mean
+board power below 441 W, under the 480 W limit. At C=8, free device memory after startup was
+1.79 GiB without MTP and 1.20 GiB with it.
+
+### Cold prefill
+
+One server held one lane at the full context. A 4,096-token warmup request preceded the measured
+prompts, which are random dictionary words from `scripts/prefill_probe.py`. Every request log showed
+computed prefill tokens equal to the prompt tokens.
+
+```bash
+build/apps/ninfer-serve qwen4_35b_a3b.ninfer --max-context 262144 --kv-capacity 262144 \
+  --max-concurrency 1 --kv-dtype rk4v4 --continuation-cache off --no-prefix-reuse --vision off \
+  --request-log-jsonl FILE
+python3 scripts/prefill_probe.py --model qwen4-35b-a3b --url URL --log FILE \
+  --targets N --words-per-token W
+```
+
+`W` was 0.6436, 0.6500 and 0.6493 for the 4,096, 32,768 and 131,072 targets.
+
+| Tokens | Prefill (s) | tok/s | Mean SM MHz | Mean board W |
+|---:|---:|---:|---:|---:|
+| 4,094 | 0.335 | 12,214 | one sample | one sample |
+| 32,767 | 3.004 | 10,908 | 2,703 | 324 |
+| 131,070 | 13.040 | 10,051 | 2,714 | 397 |
+
+The 4,094-token prefill is shorter than two sampler periods, so its clock and power are not
+representative. On the longer prompts the clock held near 2,715 MHz.
+
+The rate depends on the prompt's content. Repository source text of the same lengths, used for the
+long-context decode below, prefilled at 10,240 tok/s at 4,095 tokens, 8,878 at 131,059 and 8,492 at
+258,026, 12 to 16% below dictionary words. Mean clock and power were the same (2,714 MHz and 384 to
+389 W on the long prompts), so the gap is not throttling. This run does not attribute it.
+
+### Long-context decode
+
+The same server then decoded 512 tokens greedily, thinking off, after a prompt of repository source
+text, one request per depth. The MTP column comes from a second server with
+`--spec mtp --draft-tokens 2`.
+
+| Prompt tokens | No MTP, tok/s | MTP K=2, tok/s | K=2 acceptance |
+|---:|---:|---:|---:|
+| 4,095 | 193.9 | 329.8 | 78.4% |
+| 131,059 | 180.8 | 299.5 | 74.4% |
+| 258,026 | 169.7 | 301.4 | 81.7% |
+
+Without MTP, decode at 258,026 tokens runs 12.5% slower than at 4,095. Only the 10 sparse-attention
+layers read the context, and they attend only to the keys their indexer selects. The MTP rates
+follow acceptance more than depth. Decode ran at 2,715 to 2,730 MHz and 261 to 351 W.
+
+### Prefill kernel time
+
+An `nsys` profile of the same server (`nsys profile -t cuda --cuda-graph-trace=node`) covered the
+4,094- and 32,767-token prompts of the cold-prefill method. Their prefill times were within 2% of
+the unprofiled runs. The split sums GPU kernel time per prompt:
+
+| Category | Kernels | 4,094 tokens | 32,767 tokens |
+|---|---|---:|---:|
+| Routed MoE | router, expert selection, gather, NL4 gate/up and Q5 down grouped GEMMs, reduce | 42.5% | 38.0% |
+| Dense GEMMs | W8 sparse-attention and GDN projections, shared expert, GDN gating, output head | 30.4% | 26.5% |
+| Hyper-connections | fused HC down and up maps | 10.9% | 9.7% |
+| Sparse attention | indexer scoring and selection, attention | 8.9% | 19.5% |
+| GDN | chunked recurrence, convolution | 5.8% | 5.0% |
+| Other | norms, PLE, RoPE, embedding, sampling | 1.5% | 1.3% |
+| Kernel time | | 333.8 ms | 2,964.6 ms |
+
+Routed experts take the largest share at both lengths. Dense GEMMs take 30.4% at 4K and 26.5% at
+32K, and 41.3% and 36.2% with the hyper-connection maps counted as dense. Sparse attention's
+share grows with length. At 32K its attention kernel takes 541.7 ms and the indexer's scoring and
+selection take 30.6 ms.
+
+Prefill keeps BF16 activations for every projection. Emulated group-64 INT8 activations on the dense
+projections add 0.01216 KLD, 7.3 times the `rk4v4` runtime margin of 0.00166
+([artifact doc §14.3](maintainer/qwen4-35b-a3b-artifact.md)), so the dense share above does not
+change that decision.
 
 ## RTX 4090 (`sm_89`) long-context prefill
 

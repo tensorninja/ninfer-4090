@@ -42,6 +42,8 @@ SATURATION_SEEDS = (
     1618033988749894848,
 )
 CORPUS_ORDER_SEED = 20260811
+# `--kv-dtype` value -> the request log's `engine.kv_cache` name.
+KV_CACHE_LOG_NAMES = {"int8": "int8-group64", "bf16": "bf16", "rk8v4": "rk8v4", "rk4v4": "rk4v4"}
 POINT_ARTIFACT_TYPE = "ninfer_serve_concurrency_bench_point"
 SUMMARY_ARTIFACT_TYPE = "ninfer_serve_concurrency_bench_summary"
 SCHEMA_VERSION = 2
@@ -146,6 +148,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="shared Main KV capacity passed to ninfer-serve (default: 262144)",
     )
     parser.add_argument("--prefill-chunk", type=int, default=1024)
+    parser.add_argument(
+        "--kv-dtype",
+        choices=tuple(KV_CACHE_LOG_NAMES),
+        default="int8",
+        help="KV storage passed to ninfer-serve (default: int8)",
+    )
     parser.add_argument("--output", type=Path, required=True, help="benchmark output directory")
     parser.add_argument("--port", type=int, default=8080, help="loopback serving port")
     parser.add_argument("--device", type=int, default=0, help="CUDA device index")
@@ -304,22 +312,17 @@ def server_command(
         "--request-log-jsonl",
         str(server_log),
         "--kv-dtype",
-        "int8",
+        args.kv_dtype,
         "--no-prefix-reuse",
+        "--continuation-cache",
+        "off",
         # Text corpus: measure without the default dynamic Vision reservation.
         "--vision",
         "off",
     ]
-    if point.speculative_backend != "none":
-        command.extend(
-            [
-                "--spec",
-                point.speculative_backend,
-                "--draft-tokens",
-                str(point.draft_tokens),
-                "--lm-head-draft",
-            ]
-        )
+    command.extend(
+        corpus.speculative_flags(point.target, point.speculative_backend, point.draft_tokens)
+    )
     if point.sampling_mode == "greedy":
         command.append("--greedy")
     else:
@@ -357,12 +360,12 @@ def validate_server_start(
         "pending_timeout_ms": PENDING_TIMEOUT_MS,
         "prefill_chunk": args.prefill_chunk,
         "log_stats_interval_ms": STATS_INTERVAL_MS,
-        "kv_cache": "int8-group64",
+        "kv_cache": KV_CACHE_LOG_NAMES[args.kv_dtype],
         "cuda_graph": True,
         "prefix_reuse": False,
         "speculative_backend": point.speculative_backend,
         "speculative_draft_window": point.draft_tokens,
-        "proposal_head": "optimized" if point.draft_tokens else "full",
+        "proposal_head": corpus.expected_proposal_head(point.target, point.draft_tokens),
     }
     actual = {name: engine.get(name) for name in expected}
     if actual != expected:

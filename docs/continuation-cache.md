@@ -5,10 +5,9 @@ continuation contains more than attention KV: it includes the recurrent Gated De
 continuation hidden state, exact prepared-prefix identity, and the enabled MTP or DFlash state.
 The cache stores model-prefix execution state, not generated results or HTTP response objects.
 
-The implementation supports the Qwen3.8 27B and 35B-A3B runtime targets, Qwen4-35B-A3B (Text only;
-see [Qwen4 continuation images](#qwen4-continuation-images)) and Inkling 2 Mini, whose
-image format is in its
-[model reference](maintainer/inkling-2-mini-model.md#175-prefix-reuse-and-continuation-images).
+The implementation supports the Qwen3.8 27B and 35B-A3B runtime targets, Qwen4-35B-A3B (see
+[Qwen4 continuation images](#qwen4-continuation-images)) and Inkling 2 Mini, whose image format is
+in its [model reference](maintainer/inkling-2-mini-model.md#175-prefix-reuse-and-continuation-images).
 Real-model cache parity depends on the artifact, target, backend, KV codec, and media profile
 being qualified; absence of a published parity result is not evidence that two configurations can
 share entries.

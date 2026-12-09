@@ -41,14 +41,29 @@ return HTTP 400 `vision_disabled`. Inkling does not accept video. Its speculativ
 DSpark (`--spec dspark --draft-tokens K`). With an adapter, the drafter proposes from the base
 weights and the target verifies with the adapter.
 
+The default build also serves `qwen4-35b-a3b` on Chat Completions, Responses, and Messages, with
+images and video unless Vision is off. Its speculative backend is MTP with one to three draft
+tokens; two is the recommended setting. It drafts with the full output head, so it rejects
+`--lm-head-draft`, and it rejects DFlash, `--lora-dir` and `--kv-dtype rk2v4-e8`. It serves no
+decisions or embeddings. Its reasoning-effort mapping is under
+[OpenAI Chat Completions](#openai-chat-completions) and its token-id tool calls under
+[Tool calls](#tool-calls). The artifact keeps its 10.13 GiB n-gram table in pinned host RAM, so
+the host needs that much free memory on top of the device weights:
+
+```bash
+./build/apps/ninfer-serve models/qwen4_35b_a3b.ninfer \
+  --max-context 262144 --max-concurrency 8 --kv-capacity auto \
+  --spec mtp --draft-tokens 2
+```
+
 Without `--vision`, the server selects `off` with DFlash, on Qwen3.6-35B-A3B, and for an artifact
 without Vision weights. On Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini it selects `dynamic`
 when the lease and an image prompt fit the KV pool, and `on` when they do not. The startup log line
 `model loaded in ... s, vision MODE (REASON)`, the request log's `server_start` record (`vision`
 and `vision_reason`), and the image capability in `GET /v1/models` report the selected mode.
-`--vision dynamic` pins the encoder weights in host RAM (about 282 MiB on Qwen3.8-27B and 636 MB
-on Inkling 2 Mini). Image prefill borrows a tail of the main KV pool; a blocked image waits
-without preempting live requests. Text can use the whole pool again after prefill. In the
+`--vision dynamic` pins the encoder weights in host RAM (about 282 MiB on Qwen3.8-27B, 852 MiB on
+Qwen4-35B-A3B and 636 MB on Inkling 2 Mini). Image prefill borrows a tail of the main KV pool; a
+blocked image waits without preempting live requests. Text can use the whole pool again after prefill. In the
 measured configurations, dynamic costs at most one 64-token KV page per lane compared with off
 ([context capacity](performance.md#context-capacity)). `--vision on` keeps the encoder on the
 GPU. With `--vision off`, the weights, Vision scratch phase, and frozen request-transient buffer

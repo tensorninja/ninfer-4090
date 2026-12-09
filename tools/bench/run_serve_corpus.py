@@ -24,9 +24,12 @@ MANIFEST_PATH = REPO_ROOT / "examples/cli/manifest.json"
 TARGET_MODEL_IDS = {
     "qwen3_6_35b_a3b": "qwen3.6-35b-a3b",
     "qwen3_8_27b": "qwen3.8-27b",
-    "qwen3_8_27b": "qwen3.8-27b",
+    "qwen4_35b_a3b": "qwen4-35b-a3b",
 }
 TARGET_ORDER = tuple(TARGET_MODEL_IDS)
+# Targets whose artifact carries the optimized proposal head that `--lm-head-draft` selects.
+# Qwen4-35B-A3B drafts with its full output head.
+OPTIMIZED_PROPOSAL_HEAD_TARGETS = frozenset({"qwen3_6_35b_a3b", "qwen3_8_27b"})
 SPECULATIVE_MODES = {
     "mtp0": ("none", 0),
     "mtp2": ("mtp", 2),
@@ -85,7 +88,7 @@ WARMUP_FIXTURE = "text_smoke_zh"
 RUN_ARTIFACT_TYPE = "ninfer_serve_corpus_result"
 RUN_SCHEMA_VERSION = 5
 SERVER_LOG_ARTIFACT_TYPE = "ninfer_serve_request_log"
-SERVER_LOG_SCHEMA_VERSION = 10
+SERVER_LOG_SCHEMA_VERSION = 28
 STARTUP_TIMEOUT_SECONDS = 1800.0
 REQUEST_TIMEOUT_SECONDS = 24.0 * 60.0 * 60.0
 LOG_EVENT_TIMEOUT_SECONDS = 10.0
@@ -401,6 +404,19 @@ def build_specs(
     return specs
 
 
+def speculative_flags(target: str, backend: str, draft_tokens: int) -> list[str]:
+    if backend == "none":
+        return []
+    flags = ["--spec", backend, "--draft-tokens", str(draft_tokens)]
+    if target in OPTIMIZED_PROPOSAL_HEAD_TARGETS:
+        flags.append("--lm-head-draft")
+    return flags
+
+
+def expected_proposal_head(target: str, draft_tokens: int) -> str:
+    return "optimized" if draft_tokens and target in OPTIMIZED_PROPOSAL_HEAD_TARGETS else "full"
+
+
 def request_payload(model_id: str, fixture: Fixture, seed: int) -> dict[str, Any]:
     return {
         "model": model_id,
@@ -489,7 +505,7 @@ def validate_server_start(event: dict[str, Any], spec: RunSpec, device: int) -> 
         "prefix_reuse": False,
         "speculative_backend": spec.speculative_backend,
         "speculative_draft_window": spec.draft_tokens,
-        "proposal_head": "optimized" if spec.draft_tokens else "full",
+        "proposal_head": expected_proposal_head(spec.target, spec.draft_tokens),
     }
     if actual != expected:
         raise CampaignError(f"server_start Engine configuration mismatch: {actual!r}")
@@ -710,16 +726,7 @@ def server_command(
         "--vision",
         "off",
     ]
-    if spec.speculative_backend != "none":
-        command.extend(
-            [
-                "--spec",
-                spec.speculative_backend,
-                "--draft-tokens",
-                str(spec.draft_tokens),
-                "--lm-head-draft",
-            ]
-        )
+    command.extend(speculative_flags(spec.target, spec.speculative_backend, spec.draft_tokens))
     if spec.sampling_mode == "greedy":
         command.append("--greedy")
     else:

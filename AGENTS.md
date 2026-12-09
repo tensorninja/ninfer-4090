@@ -105,14 +105,15 @@ intermediate artifacts are excluded unless requested or themselves the deliverab
 ## Current product contract
 
 NInfer is a from-scratch C++/CUDA inference engine for maximum single-GPU inference performance on
-a small set of explicitly registered checkpoint artifacts from two model families. The Qwen3.8
+a small set of explicitly registered checkpoint artifacts from three model families. The Qwen3.8
 family registers `qwen3.8-27b/groupwise-int`, `qwen3.8-27b/nvfp4`, and
-`qwen3.6-35b-a3b/groupwise-int`; the Inkling2 family registers `inkling-2-mini/native`. This fork
+`qwen3.6-35b-a3b/groupwise-int`; the Inkling2 family registers `inkling-2-mini/native`; the Qwen4
+family registers `qwen4-35b-a3b/groupwise-int`. This fork
 is compiled for `sm_89` and tuned and measured on NVIDIA GeForce RTX 4090; `CMakeLists.txt`
 rejects any other `CMAKE_CUDA_ARCHITECTURES`. The Qwen `nvfp4` identity remains registered and its
 artifact contracts remain authoritative, but its NVFP4 A4 execution requires Blackwell FP4 tensor
 cores and throws on this target (`src/ops/nvfp4_sm86_stubs.cpp`); treat it as a contract to keep
-coherent, not an executable route to measure here. The executable Qwen identities run Text,
+coherent, not an executable route to measure here. The executable Qwen3.8 identities run Text,
 image/video Vision, MTP, prefix reuse, tiered continuation reuse, CLI, OpenAI/Anthropic serving,
 and measurement through the same public `.ninfer` Engine route. Both also support text-only
 DFlash. The 35B-A3B target uses its six-layer companion. The 27B target offers the z-lab DFlash 2
@@ -135,21 +136,36 @@ delta to the FP32 down output.
 The current decision adapters are `inkling-2-mini-decision-2` and `qwen3.8-27b-decision-2`.
 MTP and DFlash remain out of scope for Inkling.
 
+The Qwen4-35B-A3B target runs Text, image/video Vision (`on`, `dynamic` or Auto), MTP from its own
+draft layer (`--spec mtp`, `K` in 1..3, 2 recommended, full output head only), prefix reuse, tiered
+L1/L2/L3 continuation reuse, CLI, OpenAI/Anthropic serving, and measurement through the same public
+Engine route. Serving parses its tool calls by token id (`<tool_call>`/`</tool_call>`) and maps
+reasoning effort onto its own presets: `none`/`minimal` to non-thinking, `low` to low,
+`medium`/`high`/omitted to high, `xhigh` to xhigh, and rejects `max` and numeric efforts. The model
+has 40 layers in ten groups of three GDN layers and one QSA layer (sparse grouped-query attention
+over at most 2,048 indexer-selected positions), 256 routed experts with top-8, a 4-stream
+hyper-connection residual, and an n-gram PLE table that the artifact places in mapped pinned host
+memory. Its context is 262,144 positions; eight lanes at that context start on `rk4v4`. Its Text Program is
+qualified on BF16, INT8, `rk8v4` and `rk4v4` KV against FP32 math on the decoded artifact; the
+Engine refuses `rk2v4-e8` at startup because it fails that gate. All projections run BF16
+activations; no A8 route is admitted. DFlash, decisions, LoRA adapters and embeddings are outside
+the Qwen4 product.
+
 Inkling 2 Mini and Qwen3.8-27B discover externally trained LoRA adapters at startup in `--lora-dir`.
 Requests select an adapter by name. The pool is unbounded and costs no device memory of its own.
 `--lora-slots` fixes the number of device slabs. Each covers the union of the pool's sites at its
 highest rank; admission swaps the least recently used unpinned occupant when needed. Adapter training,
 target profiles, corpora and training reports live outside this repository.
 Merging into base weights, rescanning the directory after startup, and adapters for
-`qwen3.6-35b-a3b` are outside the current product.
+`qwen3.6-35b-a3b` and `qwen4-35b-a3b` are outside the current product.
 
-Both targets answer decisions through OpenAI's `POST /v1/decisions` and TypeSafe's System One API
-with kev's semantics. OpenAI accepts the GA request contract: text, `input_json`, conversation and
-tool history rendered with each family's chat template, question-instruction images, inline or
-public HTTP(S) images in input order (with Vision enabled at startup), up to 400 questions, and
-prompt-cache breakpoints, key and options backed by partial-state aliases. The decision adapters
-are qualified only on user-only states with state images. TypeSafe retains its text-rendered state
-contract.
+Qwen3.8-27B and Inkling 2 Mini answer decisions through OpenAI's `POST /v1/decisions` and
+TypeSafe's System One API with kev's semantics. OpenAI accepts the GA request contract: text,
+`input_json`, conversation and tool history rendered with each family's chat template,
+question-instruction images, inline or public HTTP(S) images in input order (with Vision enabled
+at startup), up to 400 questions, and prompt-cache breakpoints, key and options backed by
+partial-state aliases. The decision adapters are qualified only on user-only states with state
+images. TypeSafe retains its text-rendered state contract.
 A decision adapter is a LoRA adapter
 plus a pointer head (converted with `--decision-head`); it lives in the same pool and slots as
 generative adapters and is selected per request by its actual pool name on both surfaces, in the
@@ -173,36 +189,38 @@ compares native A4/A8 probabilities against the Inkling FP32 reference on BF16 a
 Qwen text decisions are qualified to kev's per-question serving tolerance on BF16 KV; other codecs serve them with
 the measured deviation `docs/serving.md` publishes, and nothing enforces a codec. Decision
 training, its corpus and the engine-agnostic System One probe live outside this repository; kev's
-`/permute` and `/separate` endpoints and decisions on `qwen3.6-35b-a3b` are outside the product.
+`/permute` and `/separate` endpoints and decisions on `qwen3.6-35b-a3b` and `qwen4-35b-a3b` are
+outside the product.
 
-Both targets also answer OpenAI `POST /v1/embeddings` with an embedding adapter: a LoRA adapter
-plus a linear head `[D, hidden]` with bias (converted with `--embedding-head`), in the same pool and
-slots as the other adapters and selected by its pool name. An embedding is a prefill-only request on
-the decision route. The state is the family's system turn holding the instruction (the adapter's
-`default_instruction` when the request names none), then the user-turn opener; each text or image
-item is a branch that continues the state alone and ends with end-of-turn and the pooling token
-(Qwen `<|endoftext|>`, Inkling EOS 200006). The head reads the final-norm hidden state there, and
-the host truncates to the requested Matryoshka width and L2-normalizes in FP64. Qwen runs embedding
-passes in `TextPhase::Embedding`, which admits the INT8 activation routes of prefill; Inkling keeps
-its native A4/A8 experts. Image items follow the Decisions image policy. Embeddings use no prefix
-reuse or continuation cache, the lane retains nothing, and limits reject rather than truncate. There
-is no CLI embedding command, and `qwen3.6-35b-a3b` serves no embeddings. Embedding training lives
-outside this repository.
+The same two targets also answer OpenAI `POST /v1/embeddings` with an embedding adapter: a LoRA
+adapter plus a linear head `[D, hidden]` with bias (converted with `--embedding-head`), in the
+same pool and slots as the other adapters and selected by its pool name. An embedding is a
+prefill-only request on the decision route. The state is the family's system turn holding the
+instruction (the adapter's `default_instruction` when the request names none), then the user-turn
+opener; each text or image item is a branch that continues the state alone and ends with
+end-of-turn and the pooling token (Qwen `<|endoftext|>`, Inkling EOS 200006). The head reads the
+final-norm hidden state there, and the host truncates to the requested Matryoshka width and
+L2-normalizes in FP64. Qwen runs embedding passes in `TextPhase::Embedding`, which admits the
+INT8 activation routes of prefill; Inkling keeps its native A4/A8 experts. Image items follow the
+Decisions image policy. Embeddings use no prefix reuse or continuation cache, the lane retains
+nothing, and limits reject rather than truncate. There is no CLI embedding command, and neither
+`qwen3.6-35b-a3b` nor `qwen4-35b-a3b` serves embeddings. Embedding training lives outside this
+repository.
 
 KV storage is selected at startup from BF16, INT8, and the Hadamard-rotated codecs (`rk8v4`,
 `rk4v4`, and `rk2v4-e8` with E8-root keys); every packed 4-bit plane uses one midrise codec.
 `rk4v4` is the shipping default and serves Qwen3.8-27B's full native 262,144-token context on
-24 GB.
+24 GB. Qwen4-35B-A3B refuses `rk2v4-e8` at startup.
 
 Vision is selected at startup with `--vision off|on|dynamic`. An unspecified mode
 (`VisionMode::Auto`) resolves once at Engine startup. It is `off` with DFlash, for a package
 without `supports_dynamic_vision` (Qwen3.6-35B-A3B), or for an artifact without Vision weights. It
 is `dynamic` when the lease and an image prompt fit the planned KV pool, and `on` otherwise. An
 explicit mode is honored exactly. `LoadSummary` and the startup log report the mode and the
-reason. `on` keeps the encoder weights and workspace on the GPU. `dynamic`, on Qwen3.8-27B and
-Inkling 2 Mini only, pins the encoder weights in host RAM and, while an uncached image is
-encoded, leases the KV pool's tail pages through a second fixed VMM mapping. No captured graph
-address or block-table entry moves, and text can reclaim the whole pool between leases
+reason. `on` keeps the encoder weights and workspace on the GPU. `dynamic`, on Qwen3.8-27B,
+Qwen4-35B-A3B and Inkling 2 Mini only, pins the encoder weights in host RAM and, while an uncached
+image is encoded, leases the KV pool's tail pages through a second fixed VMM mapping. No captured
+graph address or block-table entry moves, and text can reclaim the whole pool between leases
 (`docs/maintainer/paged-kv-cache.md`).
 
 The current workload is one GPU and one resident model instance with a startup-fixed one to eight
@@ -236,9 +254,19 @@ families. Neither family depends on the other's types or mutable state; code bot
 `src/runtime`. The executor reads family types from each Package's aliases and compiles its
 decision and LoRA paths only for packages that declare `supports_decisions` or `supports_lora`.
 
-The normal build enables Qwen3.8-27B and Inkling 2 Mini and disables Qwen3.6-35B-A3B
+The Qwen4-35B-A3B package is the one compile-time Variant of the identity-free Qwen4 family
+runtime, split the same way: the family owns the frontend (its native chat encoder, effort mapping
+and token-id tool-call and reasoning output), `SequencePlan`/`RequestPlan`/`Program<Variant>`, the
+Text, Vision and MTP schedules, lane state transactions (GDN, PLE convolution and n-gram history,
+QSA index tail, hyper-connection streams), the continuation image, workspace composition, and CUDA
+Graph capture/replay; the package owns its identity, binder, dimensions, model view, and three leaf
+families. The Qwen4 family does not depend on Qwen3.8 family types; both use the shared Qwen-VL
+code in `src/targets/qwen_vl` and `src/media/qwen_vl`.
+
+The normal build enables Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B
+(`NINFER_BUILD_QWEN4_35B_A3B`, default ON) and disables Qwen3.6-35B-A3B
 (`NINFER_BUILD_QWEN3_6_35B_A3B`, default OFF). Explicit CMake package options compose any non-empty
-subset of the three packages into the closed registry; a build with no package is invalid. A
+subset of the four packages into the closed registry; a build with no package is invalid. A
 family's sources compile only when one of its packages is enabled.
 
 ## Engineering priorities
@@ -291,6 +319,13 @@ routing map, not a mandatory reading list:
   request types share, and the training hand-off;
 - `tools/reference/inkling2_mini`: the independent FP32 Inkling numerics oracle for Text, DSpark,
   Vision, decisions and embeddings;
+- `docs/maintainer/qwen4-35b-a3b-artifact.md`: the Qwen4-35B-A3B inventory, conversion, binding,
+  storage-choice measurement, and Text and Vision quality qualification;
+- `docs/maintainer/qwen4-35b-a3b-model.md`: Qwen4-35B-A3B mathematics, dimensions, and state
+  semantics (QSA and its indexer, hyper-connections, PLE, MTP);
+- `tools/reference/qwen4_35b_a3b`: the independent FP32 Qwen4 numerics oracle at the pinned
+  transformers commit, with `tools/parity/qwen4_35b_a3b` scoring NInfer and decoded-artifact arms
+  against it;
 - `docs/maintainer/op-development.md`: Op admission, contracts, implementation ownership,
   qualification, and performance evidence rules;
 - `docs/maintainer/linear-benchmark.md` and `replayssm-gdn.md`: registered linear suites, the
@@ -354,12 +389,21 @@ them, but must update the corresponding active authorities and affected implemen
   48-visit schedule; the Program with its Text, Vision, DSpark and decision schedules, lane state,
   workspace and CUDA Graphs; and the continuation image codec. Like `qwen3_8`, it has no identity,
   binder, or leaf implementation.
+- `src/targets/qwen4` owns the identity-free Qwen4 family: the native chat encoder (no template
+  resource), reasoning-effort mapping, sampling defaults and the output session that parses
+  reasoning and tool calls by token id; the semantic model-view schema; and the Program with its
+  Text, Vision and MTP schedules, lane state, workspace, CUDA Graphs, and the continuation image
+  codec. It uses `src/targets/qwen_vl` for prompts and the Vision tower. Like `qwen3_8`, it has no
+  identity, binder, or leaf implementation. Its Ops (PLE lookup and mixing, the gated
+  hyper-connection residual, the QSA indexer and sparse grouped-query attention) live in `src/ops`.
 - `src/targets/<package>` owns its registered checkpoint identities, storage profiles, binder,
   `LoadedModel`, configuration, populated family model-view values and private leaf payloads,
-  diagnostics, graph frontier values, and exactly three execution-leaf families. The Qwen packages'
-  leaves are attention projection, GDN projection/control, and post-mixer. `inkling2_mini`'s are
-  attention projection (including the byte ranges its decode schedule prefetches into L2), loop
-  controller, and post-mixer (router plus block-scaled experts). A package aliases and
+  diagnostics, graph frontier values, and exactly three execution-leaf families. The Qwen3.8 and
+  Qwen4 packages' leaves are attention projection, GDN projection/control, and post-mixer (for
+  `qwen4_35b_a3b`, the router, routed experts and the sigmoid-gated shared expert).
+  `inkling2_mini`'s are attention projection (including the byte ranges its decode schedule
+  prefetches into L2), loop controller, and post-mixer (router plus block-scaled experts). A
+  package aliases and
   instantiates the family runtime types; it does not own a copied Program, Text/Vision/speculative
   schedule, workspace composition, state transaction, or graph-capture algorithm. Leaf Ops remain
   implemented under `src/ops`.
@@ -369,10 +413,10 @@ them, but must update the corresponding active authorities and affected implemen
   stable-prefix aliases, bounded session history, L3 content-addressed persistence, and lazy
   descriptor resolution. Candidate selection, retained-lane (L1) policy, publication workers, and
   rollback handling belong to `src/runtime/engine`. The serialization, compatibility, preflight,
-  and import/export of actual continuation state belong to the family (`src/targets/qwen3_8` or
-  `src/targets/inkling2`), which owns its image kinds and version; the Qwen3.8 family writes its
-  container segments through the core `state_image` codec and its prefix segment through
-  `src/targets/qwen_vl`. The cache moves opaque images and never
+  and import/export of actual continuation state belong to the family (`src/targets/qwen3_8`,
+  `src/targets/qwen4` or `src/targets/inkling2`), which owns its image kinds and version; the Qwen
+  families write their container segments through the core `state_image` codec and their prefix
+  segment through `src/targets/qwen_vl`. The cache moves opaque images and never
   interprets model state.
 - `src/runtime/lora` owns the target-independent adapter machinery: pool discovery against a
   package-supplied `PoolSpec` (site table, including per-expert sites, and optional pointer-head
@@ -414,7 +458,11 @@ them, but must update the corresponding active authorities and affected implemen
 - `tools/convert/<target>`, `tools/reference/<target>`, and `tools/parity/<target>` remain
   target-private conversion, correctness, and diagnostic implementations. For Inkling these are
   `tools/convert/inkling2_mini`, the FP32 oracle `tools/reference/inkling2_mini`, and the
-  corpus and Vision comparisons in `tools/parity/inkling2_mini`.
+  corpus and Vision comparisons in `tools/parity/inkling2_mini`. For Qwen4 they are
+  `tools/convert/qwen4_35b_a3b` (calibration and conversion), the FP32 oracle
+  `tools/reference/qwen4_35b_a3b`, and the quality, artifact-arm and Vision scoring in
+  `tools/parity/qwen4_35b_a3b`. `tools/convert/qwen_vl` holds the attention, draft-head and
+  Vision conversion code both Qwen families share.
 
 ## Compatibility and document lifecycle
 

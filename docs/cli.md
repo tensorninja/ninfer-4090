@@ -2,8 +2,8 @@
 
 `build/apps/ninfer` runs one request against one registered `.ninfer` artifact. Build NInfer and
 download an artifact using the [project README](../README.md) before following this guide.
-The default build contains Qwen3.8-27B and Inkling 2 Mini. Commands using Qwen3.6-35B-A3B require configuring with
-`-DNINFER_BUILD_QWEN3_6_35B_A3B=ON`.
+The default build contains Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B. Commands using
+Qwen3.6-35B-A3B require configuring with `-DNINFER_BUILD_QWEN3_6_35B_A3B=ON`.
 
 ## Text input
 
@@ -31,7 +31,9 @@ Qwen4-35B-A3B parses tool calls by token id and prints each finished call on std
 
 Thinking is enabled by default. If the chat template embedded in the loaded artifact exposes
 reasoning effort, `--reasoning-effort low|medium|xhigh` selects it; omitting the option uses the
-template's default. An artifact whose template does not expose effort rejects the option. Add
+template's default. An artifact whose template does not expose effort rejects the option.
+Qwen4-35B-A3B has no template resource. Its own encoder maps `low` to its low effort, `medium` to
+high and `xhigh` to xhigh, and omitting the option selects high. Add
 `--no-thinking` for direct-response prompt rendering; it cannot be combined with
 `--reasoning-effort`. `--greedy` selects exact argmax decoding independently.
 
@@ -60,8 +62,8 @@ The complete `.ninfer` inventory is still validated. These choices are not lazy 
 text-only Engine rejects media and cannot enable Vision later. DFlash and Vision are mutually
 exclusive, so an explicit `--vision on` or `--vision dynamic` with `--spec dflash` is an error.
 Compared with `--vision off`, the default `dynamic` pins the encoder weights in host RAM (about
-282 MiB on Qwen3.8-27B and 636 MB on Inkling 2 Mini). In the measured configurations it costs
-at most one 64-token KV page per lane
+282 MiB on Qwen3.8-27B, 852 MiB on Qwen4-35B-A3B and 636 MB on Inkling 2 Mini). In the measured
+configurations it costs at most one 64-token KV page per lane
 ([context capacity](performance.md#context-capacity)). Pass `--vision off` for the smallest
 resident profile.
 
@@ -286,6 +288,8 @@ the loaded model and the rendered prompt mode. The current presets are:
 | Qwen3.8-27B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
 | Qwen3.6-35B-A3B | thinking | `1.0` | `0.95` | `20` | `0` | `1.5` |
 | Qwen3.6-35B-A3B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
+| Qwen4-35B-A3B | thinking | `1.0` | `0.95` | `20` | `0` | `0` |
+| Qwen4-35B-A3B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
 
 Frequency penalty is `0` in every registered preset. Qwen's separate precise-coding recommendation
 is task-specific and is therefore an explicit override rather than an inferred Engine default.
@@ -379,9 +383,10 @@ memory, and directly chooses the largest legal page capacity for the complete en
 layout. This includes the selected speculative backend, fixed sequence state, workspace, Vision
 request transient, and CUDA Graph allowance. It leaves the target's automatic headroom
 unallocated: 1 GiB, or 192 MiB on Qwen4-35B-A3B. With that reserve, Qwen4 starts eight lanes with
-a 262,144-position context on `rk4v4`, sharing a 374,272-token pool, or 269,056 tokens with MTP
-(`--draft-tokens 1..3`). It does not probe allocations or resize the pool at request time. The single-request
-CLI normally leaves the option omitted so it follows
+a 262,144-position context on `rk4v4`, sharing a 399,360-token pool with Vision off or 398,656
+tokens with dynamic Vision, and 291,840 or 291,200 tokens with two MTP draft tokens. It does not
+probe allocations or resize the pool at request time. The single-request CLI normally leaves the
+option omitted so it follows
 `--max-context`; the distinction matters primarily to a concurrent Engine or server.
 
 At Engine startup NInfer reserves model weights, persistent sequence state, one phase-reused

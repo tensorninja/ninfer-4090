@@ -13,7 +13,7 @@ run the CLI or HTTP server.
 | [Dashboard](dashboard.md) | optional web UI over `/telemetry` and `/events`: throughput, queueing, cache, GPU, VRAM, and JSONL replay |
 | [Tiered continuation cache](continuation-cache.md) | implemented L1/L2/L3 semantics, OpenCode session routing, stable-prefix sharing, persistence, sizing, metrics, and current limitations |
 | [Turn checkpoint ring](turn-checkpoint-ring.md) | `--turn-checkpoints` sizing, mid-history reuse, slot listing, snapshot persistence, and eviction |
-| [Performance](performance.md) | RTX 5090 single-request and concurrent-decode results, MTP/DFlash measurements, RTX 4090 prefill and Inkling 2 Mini results, and reproduction commands |
+| [Performance](performance.md) | RTX 5090 single-request and concurrent-decode results, MTP/DFlash measurements, RTX 4090 prefill, Inkling 2 Mini and Qwen4-35B-A3B results, and reproduction commands |
 | [CLI examples](../examples/cli/) | committed text, multimodal, thinking, long-decode, and long-context inputs |
 
 The executable `--help` output is the source for command-line option spelling and defaults. The
@@ -28,6 +28,7 @@ semantics, including zero values.
 | Qwen3.8-27B | `groupwise-int` | [Hugging Face](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer) | [model card](../model-cards/Qwen3.8-27B-NInfer/README.md) |
 | Qwen3.6-35B-A3B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) | [model card](../model-cards/Qwen3.6-35B-A3B-NInfer/README.md) |
 | Inkling 2 Mini | `native` | [Hugging Face](https://huggingface.co/tensorninja2/Inkling-2-Mini-NInfer) | [model card](../model-cards/Inkling-2-Mini-NInfer/README.md) |
+| Qwen4-35B-A3B | `groupwise-int` | not published; [convert it](maintainer/qwen4-35b-a3b-artifact.md#12-conversion) | |
 
 The Qwen3.8-27B `groupwise-int` repository also holds `qwen3_8_27b.dflash2.ninfer`, the same
 artifact with the opt-in DFlash 2 drafter.
@@ -84,6 +85,8 @@ Artifact and model references:
 - [Qwen3.6-35B-A3B artifact contracts](maintainer/qwen3.6-35b-a3b-artifact.md)
 - [Inkling 2 Mini model semantics, runtime realization, and qualification](maintainer/inkling-2-mini-model.md)
 - [Inkling 2 Mini artifact contract](maintainer/inkling-2-mini-artifact.md)
+- [Qwen4-35B-A3B model semantics](maintainer/qwen4-35b-a3b-model.md)
+- [Qwen4-35B-A3B artifact contract, conversion and quality qualification](maintainer/qwen4-35b-a3b-artifact.md)
 
 Work record:
 

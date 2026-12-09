@@ -455,9 +455,11 @@ converter never holds the checkpoint or the table in memory.
 `--reuse BASE.ninfer` copies byte for byte every object the importance does not weight and `BASE`
 stores with the planned descriptor, plus the table when `BASE` stores it in `--ple-format`. It
 encodes the rest: weighted objects (v3's routed gate/up changed format from v2's) and objects whose
-planned descriptor differs from `BASE`'s, which it counts in its log. v4 was built from v3 this way;
-the 111 Vision matrices were encoded and every other object copied. With another `--ple-format` it produces the
-other table variant. `--report-only` rewrites the report of an existing artifact, for example after
+planned descriptor differs from `BASE`'s, which it counts in its log. v4 was built from v3 this
+way: the 111 Vision matrices changed descriptor and were encoded, the weighted objects were encoded
+again with the same importance, and the rest were copied. A byte comparison of the two files finds
+all 833 non-Vision objects identical. With another `--ple-format` it produces the other table
+variant. `--report-only` rewrites the report of an existing artifact, for example after
 a later measurement.
 
 Before writing, the converter validates the config facts that fix storage, the object counts and
@@ -559,7 +561,7 @@ forward.
 ## 14. Quality qualification
 
 **Status: v3 storage is under UD-IQ4_NL's KLD with routed-expert and device-arena bytes unchanged
-from v2; the runtime gate passes on BF16 and `rk4v4` KV.** v3 encodes routed gate/up as
+from v2; the runtime gate passes on BF16, INT8, `rk8v4` and `rk4v4` KV.** v3 encodes routed gate/up as
 `NL4B256_F16S` and routed down as `Q5G64_F16S`, weighted by activation importance. Its storage KLD
 is 0.01999 against UD-IQ4_NL's 0.02008, with top-1 95.55% against 95.53%. Neither passes the
 relative rule below, and nor does any 4-bit arm measured here. The first rows of the table are the
@@ -611,6 +613,10 @@ PyTorch 2.14.0, transformers 5.17.0 and fla 0.6.0 for the 27B. FP32 matmul preci
 | v3 runtime, `rk4v4` | 0.01441 | 96.14% | — | 0.0459 / 92.47% | pass |
 | v3 end to end, BF16 KV | 0.02050 | 95.56% | 1.60 | 0.0752 / 92.38% | — |
 | v3 end to end, `rk4v4` | 0.02420 | 94.98% | 1.89 | 0.0760 / 91.46% | — |
+| v4 runtime, INT8 KV | 0.00784 | 97.13% | — | 0.0266 / 94.48% | pass |
+| v4 end to end, INT8 KV | 0.02049 | 95.49% | 1.60 | 0.0770 / 92.47% | — |
+| v4 runtime, `rk8v4` | 0.01195 | 96.57% | — | 0.0394 / 93.72% | pass |
+| v4 end to end, `rk8v4` | 0.02256 | 95.23% | 1.76 | 0.0773 / 92.13% | — |
 
 Runtime rows compare the Text Program with the decoded artifact. End-to-end rows compare it with
 FP32. The agentic slice has 1,195 trained positions for Qwen4 and 846 for the 27B.
@@ -626,8 +632,10 @@ changes only Vision (Section 14.5), so every v3 Text row holds for v4.
 
 v3 was measured on 2026-12-08 with the same software. Its storage error sits 0.00720 above the
 floor, 45% less than v1's 0.01312, and its agentic slice is 0.0758 / 91.46%. The Text Program on
-v3 stays inside the runtime gate with BF16 and `rk4v4` KV; INT8 and `rk8v4` were not rerun on v3.
-With `rk4v4` the gate's agentic slice is 0.0459 / 92.47%.
+v3 stays inside the runtime gate with BF16 and `rk4v4` KV. With `rk4v4` the gate's agentic slice is
+0.0459 / 92.47%. INT8 and `rk8v4` were measured on v4 on 2026-12-09 with the same software, against
+the same decoded Text arm, and pass with 0.00784 / 97.13% and 0.01195 / 96.57%. Both are within
+0.0006 KLD and 0.11 points of v1's rows.
 
 Storage error above each model's floor is 0.01312 for Qwen4 and 0.01067 for the 27B. Qwen4's
 excess is 1.23× the 27B's, and its raw KLD is 2.36× the 27B's. As a multiple of its own floor,
@@ -799,6 +807,11 @@ K=0, and failed at 8 lanes with K=2. Under Auto, 8
 lanes at 262,144 resolve to `dynamic` for K=0 and K=2 ("the dynamic Vision lease fits the KV
 pool") and answer an image and a video. `dynamic` keeps its weights in host RAM, so its device
 weights are unchanged from v3.
+
+`ninfer-serve` with `--max-concurrency 8 --max-context 262144 --kv-capacity auto --kv-dtype rk4v4`
+and no `--vision` also resolves `dynamic` for K=0 and K=2. Its pools are larger than the test's:
+398,656 tokens at K=0 and 291,200 at K=2, with 281 and 207 MiB free after startup. With
+`--vision off` they are 399,360 and 291,840.
 
 Measured 2026-12-08 to 2026-12-09 on the RTX 4090 of Section 14.2, with the same Python software.
 Reproduce, under `flock /tmp/gpu-big.lock`, with the oracle environment (torch, torchvision, av,

@@ -19,19 +19,23 @@ Qwen3.8-27B on <a href="https://github.com/tensorninja/ninfer-4090">ninfer-4090<
 </td></tr>
 </table>
 
-NInfer-4090 runs two models on one 24 GB NVIDIA GeForce RTX 4090:
+NInfer-4090 runs three models on one 24 GB NVIDIA GeForce RTX 4090:
 
 - **Qwen3.8-27B**, a dense 27B hybrid model with image and video input and MTP drafting. The Docker
   image downloads it and serves it with one command.
 - **Inkling 2 Mini**, a looped mixture-of-experts model that runs its checkpoint's native 4-bit and
   8-bit experts, with image input and DSpark drafting. Its artifact is on Hugging Face, and the
   Docker image runs it from a file you mount.
+- **Qwen4-35B-A3B**, a hybrid mixture-of-experts model with about 3B active parameters, image and
+  video input and MTP drafting, for chat and agents only. You convert its artifact yourself.
+  [Qwen4-35B-A3B](#qwen4-35b-a3b)
 
 NInfer is a C++20/CUDA inference engine written from scratch, with no PyTorch, TensorRT, or
-llama.cpp underneath, and every kernel is tuned for these two models on this one card. The default
-build and the Docker image contain both models, and both use the same server, generation APIs,
-prefix cache, LoRA adapter serving, decision APIs, and the embeddings API.
-[Which model?](#which-model) compares them.
+llama.cpp underneath, and every kernel is tuned for these models on this one card. The default
+build and the Docker image contain all three. Qwen3.8-27B and Inkling 2 Mini share the same
+server, generation APIs, prefix cache, LoRA adapter serving, decision APIs, and the embeddings API;
+Qwen4-35B-A3B uses the server, generation APIs and prefix cache. [Which model?](#which-model)
+compares the first two.
 
 The clip above is [Caudra](https://caudra.ai) running Qwen3.8-27B on it. The bar above the input is
 the live prefill rate that NInfer streams while it reads the prompt.
@@ -39,8 +43,9 @@ the live prefill rate that NInfer streams while it reads the prompt.
 - **Fast prefill and fast decode.** Qwen3.8-27B prefills at 5,989 tok/s on a 5K-token prompt and
   still 4,080 tok/s at 118K tokens, and MTP decoding reaches 148.6 tok/s on one code stream.
   Inkling 2 Mini prefills at 5,699 tok/s on a 4K-token prompt and decodes at 130.7 tok/s without a
-  drafter and 190.9 tok/s with DSpark. Both models hold their full 262,144-token context on the
-  card. [Speed](#speed-on-one-rtx-4090)
+  drafter and 190.9 tok/s with DSpark. Qwen4-35B-A3B prefills at 12,214 tok/s on a 4K-token prompt
+  and decodes at 193.6 tok/s without a drafter and 303.8 tok/s with MTP. All three hold their full
+  262,144-token context on the card. [Speed](#speed-on-one-rtx-4090)
 - **Works with any coding agent.** NInfer serves OpenAI Chat Completions, OpenAI Responses, and
   Anthropic Messages with streamed tool calls and reasoning control. Agents that resend a long,
   growing prompt every turn get it back from a tiered prefix cache instead of a fresh prefill.
@@ -73,6 +78,10 @@ the live prefill rate that NInfer streams while it reads the prompt.
 
 Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
 
+- 2026-12-09: Qwen4-35B-A3B is a third registered model, in the default build: text, images, video,
+  MTP and the full 262,144-token context, on chat and agent APIs. One stream decodes at 193.6 tok/s,
+  303.8 with two MTP draft tokens, and eight streams at 905.6. It prefills 10,051 tok/s at 131K
+  tokens. You convert its artifact yourself. [Qwen4-35B-A3B](#qwen4-35b-a3b)
 - 2026-12-07: The dashboard has an Expert routing heat map for Inkling 2 Mini and Qwen3.6-35B-A3B.
   It shows how often each layer sends tokens to each expert, live or since startup, for prefill and
   decode separately, read from the new `GET /experts` endpoint
@@ -288,6 +297,27 @@ the decode rate. DSpark gains the most on predictable output: greedy code and ch
 60% at one stream, and sampled code gains 12%. Prefetching the next attention projection's weights
 into L2 during latency-bound kernels took decode from 8.18 to 7.66 ms per token.
 [Inkling 2 Mini performance](docs/performance.md#inkling2_mini)
+
+### Qwen4-35B-A3B speed
+
+Measured on an RTX 4090 at its 480 W limit, CUDA 13.5, with `rk4v4` KV, CUDA Graphs on, 1,024-token
+prefill chunks, and Vision off. Prefill rates come from the structured request log with prefix
+reuse and the continuation cache off. Concurrent decode samples a long math-reasoning answer of
+8,192 tokens per request.
+
+| Workload | Result |
+|---|---:|
+| Prefill, 4,094 / 32,767 / 131,070 tokens of dictionary words | 12,214 / 10,908 / 10,051 tok/s |
+| Prefill, 131,059 / 258,026 tokens of source code | 8,878 / 8,492 tok/s |
+| Decode, one stream, no drafter | **193.6 tok/s** |
+| Decode, one stream, MTP with 2 draft tokens | **303.8 tok/s** at 70.2% acceptance |
+| Decode, 8 streams together, no drafter / MTP2 | 814.4 / **905.6 tok/s** |
+| Decode at 258K depth, greedy, no drafter / MTP2 | 169.7 / 301.4 tok/s |
+| Longest context | 262,144 tokens per request; 8 lanes with dynamic Vision share a 398,656-token KV pool, 291,200 with MTP2 |
+
+Only its 10 sparse-attention layers read the context, and only at the keys their indexer selects,
+so decode at 258K depth keeps 88% of the shallow rate. Three draft tokens decode no faster than
+two at one stream and slower at four and eight. [Qwen4-35B-A3B performance](docs/performance.md#qwen4_35b_a3b)
 
 ## Use it from any coding agent
 
@@ -1151,9 +1181,10 @@ same profile as the Docker image:
 `make test` builds and runs the test suite. Override `BUILD_DIR`, `JOBS`, `BUILD_TESTING`,
 `BUILD_BENCHMARKS`, or the target-package switches on the command line or in an untracked
 `Makefile.local`. `CMAKE_CUDA_ARCHITECTURES` must be 89, which the `Makefile` sets. The default
-build registers Qwen3.8-27B and Inkling 2 Mini. `BUILD_INKLING2_MINI=OFF make configure` (CMake
-`-DNINFER_BUILD_INKLING2_MINI=OFF`) leaves Inkling 2 Mini out, and
-`BUILD_QWEN3_6_35B_A3B=ON make configure` adds the optional Qwen3.6-35B-A3B package.
+build registers Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B. `BUILD_INKLING2_MINI=OFF make
+configure` (CMake `-DNINFER_BUILD_INKLING2_MINI=OFF`) leaves Inkling 2 Mini out,
+`BUILD_QWEN4_35B_A3B=OFF` leaves Qwen4-35B-A3B out, and `BUILD_QWEN3_6_35B_A3B=ON make configure`
+adds the optional Qwen3.6-35B-A3B package.
 
 The dashboard is a separate web build. Run `bun install` and `bun run build` in `apps/web`, then
 add `--web-dir apps/web/dist` to the server command.
@@ -1265,6 +1296,56 @@ cost to 9.5% and make every slot 776 MiB instead of 20 MiB. A pool holding the d
 lowers automatic KV capacity by 31%, from 420K to 291K tokens with `rk4v4` and four lanes.
 [LoRA cost](docs/performance.md#lora-adapters)
 
+## Qwen4-35B-A3B
+
+Qwen4-35B-A3B is a hybrid mixture-of-experts model with about 3B active parameters per token. Of
+its 40 layers, 10 use sparse attention that reads only the keys an indexer selects and 30 use Gated
+DeltaNet. Every layer routes to 8 of 256 experts beside a shared expert, the residual stream runs as
+four hyper-connection streams, and an n-gram embedding table adds a per-token input. NInfer supports
+text, images and video, MTP speculative decoding with one to three draft tokens, prefix reuse, the
+tiered continuation cache, and OpenAI and Anthropic serving with the model's own reasoning-effort
+levels and tool-call tokens. It serves no LoRA adapters, decisions or embeddings, and it has no
+DFlash. Its KV passes the quality gate on `bf16`, `int8`, `rk8v4` and `rk4v4`, and it refuses
+`rk2v4-e8` at startup. Its numbers are under [Qwen4-35B-A3B speed](#qwen4-35b-a3b-speed).
+
+The default build includes it. There is no published artifact, so convert the checkpoint
+(`Qwen/Qwen4-35B-A3B`) yourself. Calibration measures per-column importance on a JSONL
+conversation corpus in the format `tools/convert/qwen3_8_27b/calibrate.py` describes. Conversion
+then quantizes the routed experts to 4-bit gate/up and 5-bit down and the dense projections to 8
+bits, and keeps Vision in BF16. The converter needs a GPU with more than 10 GiB free, and both steps
+need Python with `torch`, `safetensors` and a `transformers` that has the `qwen4_moe` model:
+
+```bash
+python3 -m tools.convert.qwen4_35b_a3b.calibrate --model models/Qwen4-35B-A3B \
+  --corpus CORPUS.jsonl --out models/qwen4_35b_a3b.importance.safetensors
+python3 -m tools.convert.qwen4_35b_a3b.convert --model models/Qwen4-35B-A3B \
+  --importance models/qwen4_35b_a3b.importance.safetensors --out models/qwen4_35b_a3b.ninfer
+```
+
+The artifact is 31.34 GiB. The weights take 19.88 GiB of the card with dynamic Vision and no MTP,
+20.36 GiB with MTP, and 21.19 GiB with Vision resident too. The 10.13 GiB n-gram table stays in
+pinned host RAM, so the host needs that much free memory beside the page cache. With the
+[native build](#native-build), run the CLI or the server. The server advertises the model as
+`qwen4-35b-a3b`:
+
+```bash
+./build-sm89/apps/ninfer models/qwen4_35b_a3b.ninfer \
+  --messages examples/cli/messages/image_chart.json \
+  --max-context 16384 --max-new 512 --spec mtp --draft-tokens 2
+
+./build-sm89/apps/ninfer-serve models/qwen4_35b_a3b.ninfer \
+  --max-context 262144 --max-concurrency 8 --kv-capacity auto --kv-dtype rk4v4 \
+  --spec mtp --draft-tokens 2
+```
+
+The server command takes requests of up to 262,144 tokens on eight lanes that share one KV pool,
+with dynamic Vision.
+`--vision on` at that context starts only with one lane and no MTP. MTP drafts with the full output
+head, so the server rejects `--lm-head-draft`. Two draft tokens is the recommended setting. The
+[model reference](docs/maintainer/qwen4-35b-a3b-model.md) describes the mathematics and the
+[artifact reference](docs/maintainer/qwen4-35b-a3b-artifact.md) the storage and its quality
+qualification.
+
 ## Dashboard and playground
 
 With `--web-dir`, the server serves its own dashboard on the API port. It needs no second process,
@@ -1343,18 +1424,24 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
   runs.
 - **Inkling 2 Mini has no video and no MTP.** It drafts with DSpark and takes images only. The
   Docker image does not download its artifact, so you download it and mount it. Its context stops at 262,144 tokens although the checkpoint advertises 1,048,576.
+- **Qwen4-35B-A3B is text, Vision and MTP only.** It serves no LoRA adapters, decisions or
+  embeddings, has no DFlash, refuses `rk2v4-e8`, and has no published artifact or Docker download.
+  It needs 10.13 GiB of free host RAM for its n-gram table. Against the FP32 checkpoint its stored
+  weights score a mean KLD of 0.01999, against 0.01279 for the BF16 checkpoint. That misses the
+  project's relative storage rule, as every 4-bit file measured does, Unsloth's UD-IQ4_NL included.
 - **Inkling 2 Mini decision probabilities are looser.** Its 4-bit expert activations compound over
   48 layer visits, so one question's probability can move by up to about 0.5 between equivalent
   evaluations. [Decision fidelity](#decision-fidelity-depends-on-the-kv-mode)
 - **One unit of GPU work at a time.** Prefill chunks of different lanes interleave and decode
   rounds alternate with prefill, but prefill never runs beside decode. Decisions and embeddings are
   prefill units too.
-- **Measured at one to four lanes.** Higher lane counts are untested on the 4090.
+- **Measured at one to four lanes.** Higher lane counts are untested on the 4090, except
+  Qwen4-35B-A3B decode, which was measured at eight.
 - **Keep Qwen3.8-27B's `--prefill-chunk` at 2,688 or below.** Larger chunks leave the split-K
   schedule.
 - **The adapter pool is fixed at startup, and each model needs its own.** Adding or removing an
   adapter takes a restart, and a pool rejects adapters converted for the other model.
-- **One GPU, one model per server.** A build can contain both models, but a server loads one
+- **One GPU, one model per server.** A build can contain every model, but a server loads one
   artifact. There is no multi-GPU execution and no weight offload. The Qwen3.8-27B `nvfp4`
   artifact needs Blackwell FP4 tensor cores and does not run on this card. Inkling 2 Mini's NVFP4
   experts run on the INT8 and FP16 tensor cores instead. The Windows path and the Qwen3.6-35B-A3B
@@ -1370,6 +1457,9 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
 - [Dashboard](docs/dashboard.md): panels, telemetry, and the playground.
 - [Inkling 2 Mini model reference](docs/maintainer/inkling-2-mini-model.md): the model's
   mathematics, the runtime, and how the port was checked against an FP32 reference.
+- [Qwen4-35B-A3B model reference](docs/maintainer/qwen4-35b-a3b-model.md) and
+  [artifact reference](docs/maintainer/qwen4-35b-a3b-artifact.md): the mathematics, the storage,
+  and its quality qualification.
 - [Documentation map](docs/README.md): everything else, including maintainer references.
 
 ## Upstream and credits
