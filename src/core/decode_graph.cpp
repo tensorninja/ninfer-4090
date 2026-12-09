@@ -42,7 +42,7 @@ void discard_capture(cudaStream_t stream) noexcept {
 DecodeGraphDefinition::~DecodeGraphDefinition() { reset(); }
 
 DecodeGraphDefinition::DecodeGraphDefinition(DecodeGraphDefinition&& other) noexcept
-    : graph_(other.graph_) {
+    : graph_(other.graph_), switch_nodes_(std::move(other.switch_nodes_)) {
     other.graph_ = nullptr;
 }
 
@@ -50,7 +50,8 @@ DecodeGraphDefinition& DecodeGraphDefinition::operator=(DecodeGraphDefinition&& 
     if (this == &other) { return *this; }
 
     reset();
-    graph_ = other.graph_;
+    graph_        = other.graph_;
+    switch_nodes_ = std::move(other.switch_nodes_);
 
     other.graph_ = nullptr;
     return *this;
@@ -60,28 +61,79 @@ void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<voi
     reset();
 
     CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    capturing_ = stream;
 
     try {
         body();
     } catch (...) {
+        capturing_ = nullptr;
         discard_capture(stream);
+        switch_nodes_ = {};
         throw;
     }
+    capturing_ = nullptr;
 
     cudaGraph_t graph = nullptr;
 
     cudaError_t err = cudaStreamEndCapture(stream, &graph);
     if (err != cudaSuccess) {
         destroy_graph(graph);
+        switch_nodes_ = {};
         CUDA_CHECK(err);
     }
 
     graph_ = graph;
 }
 
+namespace {
+
+// The nodes the capture on `stream` has recorded so far, sorted by handle.
+std::vector<cudaGraphNode_t> captured_nodes(cudaStream_t stream) {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    cudaGraph_t graph              = nullptr;
+    CUDA_CHECK(cudaStreamGetCaptureInfo(stream, &status, nullptr, &graph, nullptr, nullptr,
+                                        nullptr));
+    if (status != cudaStreamCaptureStatusActive || graph == nullptr) {
+        throw std::logic_error("switched CUDA Graph region requires an active capture");
+    }
+    std::size_t count = 0;
+    CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &count));
+    std::vector<cudaGraphNode_t> nodes(count);
+    CUDA_CHECK(cudaGraphGetNodes(graph, nodes.data(), &count));
+    nodes.resize(count);
+    std::sort(nodes.begin(), nodes.end());
+    return nodes;
+}
+
+} // namespace
+
+void DecodeGraphDefinition::capture_switched(bool on, const std::function<void()>& region) {
+    if (capturing_ == nullptr) {
+        throw std::logic_error("switched CUDA Graph region outside a definition's capture");
+    }
+    const std::vector<cudaGraphNode_t> before = captured_nodes(capturing_);
+    region();
+    std::vector<cudaGraphNode_t>& side = on ? switch_nodes_.on : switch_nodes_.off;
+    for (const cudaGraphNode_t node : captured_nodes(capturing_)) {
+        if (std::binary_search(before.begin(), before.end(), node)) { continue; }
+        cudaGraphNodeType type = cudaGraphNodeTypeEmpty;
+        CUDA_CHECK(cudaGraphNodeGetType(node, &type));
+        if (type == cudaGraphNodeTypeEmpty) { continue; }
+        if (type != cudaGraphNodeTypeKernel && type != cudaGraphNodeTypeMemcpy &&
+            type != cudaGraphNodeTypeMemset) {
+            throw std::logic_error("switched CUDA Graph region added a node that cannot be "
+                                   "disabled");
+        }
+        side.push_back(node);
+    }
+}
+
 bool DecodeGraphDefinition::ready() const noexcept { return graph_ != nullptr; }
 
-void DecodeGraphDefinition::reset() noexcept { destroy_graph(graph_); }
+void DecodeGraphDefinition::reset() noexcept {
+    destroy_graph(graph_);
+    switch_nodes_ = {};
+}
 
 DecodeGraphExecutable::~DecodeGraphExecutable() { reset(); }
 
@@ -125,6 +177,16 @@ void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
         throw std::runtime_error(
             "CUDA Graph executable update failed: " + std::string(cudaGetErrorName(err)) +
             " (update result " + std::to_string(static_cast<int>(result.result)) + ")");
+    }
+}
+
+void DecodeGraphExecutable::set_switch(const DecodeGraphSwitchNodes& nodes, bool on) {
+    if (!ready()) { throw std::logic_error("cannot switch an empty CUDA Graph executable"); }
+    for (const cudaGraphNode_t node : nodes.on) {
+        CUDA_CHECK(cudaGraphNodeSetEnabled(exec_, node, on ? 1U : 0U));
+    }
+    for (const cudaGraphNode_t node : nodes.off) {
+        CUDA_CHECK(cudaGraphNodeSetEnabled(exec_, node, on ? 0U : 1U));
     }
 }
 
@@ -185,12 +247,22 @@ DecodeGraphTopology& select_graph_topology(DecodeGraphFamily& family, std::uint3
 } // namespace
 
 DecodeGraphExecutable& install_graph_profile(DecodeGraphFamily& family, DecodeGraphProfile& profile,
-                                             const char* label) {
+                                             const char* label, bool switch_on) {
     DecodeGraphTopology& topology   = select_graph_topology(family, profile.topology_class, label);
     const std::size_t profile_index = static_cast<std::size_t>(&profile - family.profiles.data());
+    bool updated                    = false;
     if (topology.installed_profile != profile_index) {
         topology.executable.update(profile.definition);
         topology.installed_profile = profile_index;
+        updated                    = true;
+    }
+    const DecodeGraphSwitchNodes& nodes =
+        family.profiles[topology.instantiated_profile].definition.switch_nodes();
+    // An update keeps node enablement, but re-asserting it after one costs one call per switched
+    // node at a profile change and keeps the switch independent of that driver behavior.
+    if (!nodes.empty() && (updated || topology.switch_on != switch_on)) {
+        topology.executable.set_switch(nodes, switch_on);
+        topology.switch_on = switch_on;
     }
     return topology.executable;
 }
@@ -217,7 +289,13 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
         DecodeGraphTopology& topology = family.topologies.back();
         topology.topology_class       = profile.topology_class;
         topology.executable.instantiate(profile.definition);
-        topology.installed_profile = i;
+        topology.installed_profile    = i;
+        topology.instantiated_profile = i;
+        // Instantiation enables every node; the switch starts off.
+        if (!profile.definition.switch_nodes().empty()) {
+            topology.executable.set_switch(profile.definition.switch_nodes(), false);
+        }
+        topology.switch_on = false;
     }
 
     const auto install_and_upload = [&](DecodeGraphTopology& topology, std::size_t profile_index) {
@@ -225,6 +303,9 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
         if (topology.installed_profile != profile_index) {
             topology.executable.update(profile.definition);
             topology.installed_profile = profile_index;
+            const DecodeGraphSwitchNodes& nodes =
+                family.profiles[topology.instantiated_profile].definition.switch_nodes();
+            if (!nodes.empty()) { topology.executable.set_switch(nodes, topology.switch_on); }
         }
         topology.executable.upload(device.stream);
         device.synchronize();

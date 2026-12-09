@@ -109,7 +109,7 @@ struct Model {
         options.kv_cache        = kv;
         options.vision_mode     = ninfer::VisionMode::Off;
         options.use_cuda_graph  = graphs;
-        auto planner = family::make_sequence_planner<Variant>(device, options);
+        auto planner = family::make_sequence_planner<Variant>(device, options, {});
         const std::uint32_t groups = planner.capacity_curve().maximum_main_page_groups;
         auto plan                  = std::move(planner).finalize(groups);
         return std::make_unique<Program>(loaded->impl().data.runtime, *plan.impl_, device,

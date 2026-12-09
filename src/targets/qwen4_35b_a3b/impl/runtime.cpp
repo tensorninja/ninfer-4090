@@ -15,7 +15,8 @@ template class RequestPlan<Variant>;
 template class Program<Variant>;
 
 template SequencePlanner<Variant> make_sequence_planner<Variant>(DeviceContext&,
-                                                                 const EngineOptions&);
+                                                                 const EngineOptions&,
+                                                                 runtime::lora::StartupSlots);
 template std::unique_ptr<Program<Variant>>
 create_program<Variant>(const Variant::ModelView&, SequencePlan<Variant>&&, DeviceContext&,
                         std::string_view, std::string_view, std::span<const std::uint8_t>);

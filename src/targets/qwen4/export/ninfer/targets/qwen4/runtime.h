@@ -151,8 +151,9 @@ public:
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
     // Adapter residency, with the Qwen3.8 family Program's contract: the base weights (-1) are
     // always resident, and a pool adapter must be made resident before a request selecting it is
-    // admitted. The Program does not yet apply corrections, so selecting a pool adapter fails the
-    // request rather than silently running the base weights.
+    // admitted. A running lane pins its adapter's slot; the least recently used unpinned slot is
+    // restaged, and retained lanes holding the displaced adapter go out through
+    // `release_retained`.
     [[nodiscard]] bool
     ensure_adapter_resident(std::int32_t adapter,
                             const std::function<void(std::uint32_t)>& release_retained);
@@ -240,7 +241,8 @@ private:
 
 template <class Variant>
 [[nodiscard]] SequencePlanner<Variant> make_sequence_planner(DeviceContext& device,
-                                                             const EngineOptions& options);
+                                                             const EngineOptions& options,
+                                                             runtime::lora::StartupSlots lora);
 
 template <class Variant>
 [[nodiscard]] std::unique_ptr<Program<Variant>>

@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
         write_raw(out_dir / "merged.bf16", merged);
 
         // Prefill and greedy decode on an eager Program.
-        auto planner               = family::make_sequence_planner<Variant>(device, options);
+        auto planner               = family::make_sequence_planner<Variant>(device, options, {});
         const std::uint32_t groups = planner.capacity_curve().maximum_main_page_groups;
         auto sequence              = std::move(planner).finalize(groups);
         Program program(model, *sequence.impl_, device, Package::model_id, "groupwise-int",

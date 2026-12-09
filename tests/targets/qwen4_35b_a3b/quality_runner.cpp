@@ -170,7 +170,7 @@ int main(int argc, char** argv) {
             ninfer::artifact::materialize(reader, load_plan.materialization(), device, nullptr);
         const auto model =
             Package::construct_loaded_model(std::move(load_plan), std::move(materialized));
-        auto planner               = family::make_sequence_planner<Variant>(device, options);
+        auto planner               = family::make_sequence_planner<Variant>(device, options, {});
         const std::uint32_t groups = planner.capacity_curve().minimum_main_page_groups;
         auto plan                  = std::move(planner).finalize(groups);
         family::detail::ProgramImpl<Variant> program(model->impl().data.runtime, *plan.impl_,

@@ -28,7 +28,8 @@ namespace detail {
 inline constexpr std::uint32_t kMaximumSpan = 8192;
 
 template <class Variant>
-[[nodiscard]] PlanInputs plan_inputs(const EngineOptions& options) {
+[[nodiscard]] PlanInputs plan_inputs(const EngineOptions& options,
+                                     runtime::lora::StartupSlots lora) {
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("Qwen4 max_concurrency must be in [1,8]");
     }
@@ -51,13 +52,14 @@ template <class Variant>
         .codec           = kv_codec(options.kv_cache),
         .features        = startup_features(options),
         .use_cuda_graph  = options.use_cuda_graph,
+        .lora            = lora,
     };
 }
 
 template <class Variant>
 [[nodiscard]] std::unique_ptr<SequencePlannerImpl<Variant>>
-make_sequence_planner_impl(const EngineOptions& options) {
-    const PlanInputs inputs           = plan_inputs<Variant>(options);
+make_sequence_planner_impl(const EngineOptions& options, runtime::lora::StartupSlots lora) {
+    const PlanInputs inputs           = plan_inputs<Variant>(options, lora);
     const std::uint32_t logical_pages = pages_for_tokens(inputs.capacity);
     const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);
     const std::uint64_t maximum_pages64 =
@@ -426,8 +428,8 @@ template <class Variant>
 std::uint32_t
 Program<Variant>::restore_retained_lane(std::uint32_t lane, std::span<const std::uint8_t> snapshot,
                                         std::string_view binding,
-                                        const std::function<void(std::uint32_t)>&) {
-    return impl_->restore_retained_lane(lane, snapshot, binding);
+                                        const std::function<void(std::uint32_t)>& release_retained) {
+    return impl_->restore_retained_lane(lane, snapshot, binding, release_retained);
 }
 
 // ---------------------------------------------------------------------------- headroom
@@ -498,8 +500,9 @@ std::span<const std::uint32_t> Program<Variant>::expert_routing_counts() const n
 // ------------------------------------------------------------------------------ startup
 
 template <class Variant>
-SequencePlanner<Variant> make_sequence_planner(DeviceContext&, const EngineOptions& options) {
-    return SequencePlanner<Variant>(detail::make_sequence_planner_impl<Variant>(options));
+SequencePlanner<Variant> make_sequence_planner(DeviceContext&, const EngineOptions& options,
+                                               runtime::lora::StartupSlots lora) {
+    return SequencePlanner<Variant>(detail::make_sequence_planner_impl<Variant>(options, lora));
 }
 
 template <class Variant>
@@ -510,6 +513,11 @@ create_program(const typename Variant::ModelView& model, SequencePlan<Variant>&&
     if (plan.impl_ == nullptr) { throw std::invalid_argument("Qwen4 sequence plan is empty"); }
     if (!(plan.impl_->inputs.features == model.features)) {
         throw std::invalid_argument("Qwen4 loaded model features do not match the sequence plan");
+    }
+    const runtime::lora::StartupSlots& lora = plan.impl_->inputs.lora;
+    if (lora.slots != (model.lora ? model.lora->slots : 0U) ||
+        (model.lora && lora.sizing_rank != static_cast<std::uint32_t>(model.lora->rank))) {
+        throw std::invalid_argument("Qwen4 adapter bank does not match the sequence plan");
     }
     auto impl = std::make_unique<detail::ProgramImpl<Variant>>(model, *plan.impl_, device, model_id,
                                                                weights_id, artifact_fingerprint);

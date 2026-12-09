@@ -230,6 +230,17 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
   target_link_libraries(ninfer_qwen4_35b_a3b_continuation_real_test PRIVATE CUDA::cudart)
   set_tests_properties(ninfer_qwen4_35b_a3b_continuation_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Generative LoRA: zero/linearity logits through the Program, MTP mixed batches, prefix and
+  # slot scoping through the Engine.
+  ninfer_add_test(ninfer_qwen4_35b_a3b_lora_real_test
+    SOURCES targets/qwen4_35b_a3b/test_engine_lora_real.cpp
+    LIBRARIES ninfer_engine)
+  ninfer_internal_includes(ninfer_qwen4_35b_a3b_lora_real_test)
+  target_include_directories(ninfer_qwen4_35b_a3b_lora_real_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
+  target_link_libraries(ninfer_qwen4_35b_a3b_lora_real_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_qwen4_35b_a3b_lora_real_test PROPERTIES SKIP_RETURN_CODE 77)
   # Every-position logits for tools.parity.qwen4_35b_a3b.quality (not a ctest).
   add_executable(ninfer_qwen4_35b_a3b_quality_runner targets/qwen4_35b_a3b/quality_runner.cpp)
   ninfer_internal_includes(ninfer_qwen4_35b_a3b_quality_runner)

@@ -218,7 +218,7 @@ struct Model {
             options.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
             options.speculative.draft_tokens = drafts;
         }
-        auto planner = family::make_sequence_planner<Variant>(device, options);
+        auto planner = family::make_sequence_planner<Variant>(device, options, {});
         const std::uint32_t groups = planner.capacity_curve().maximum_main_page_groups;
         auto plan                  = std::move(planner).finalize(groups);
         return std::make_unique<Program>(loaded->impl().data.runtime, *plan.impl_, device,
@@ -920,7 +920,7 @@ int main(int argc, char** argv) {
                     options.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
                     options.speculative.draft_tokens = k;
                 }
-                const auto planner = family::detail::make_sequence_planner_impl<Variant>(options);
+                const auto planner = family::detail::make_sequence_planner_impl<Variant>(options, {});
                 const auto& curve  = planner->curve;
                 const auto plan    = family::detail::build_sequence_plan<Variant>(
                     planner->inputs, curve.minimum_main_page_groups);

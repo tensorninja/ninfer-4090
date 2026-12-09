@@ -75,6 +75,52 @@ int main() {
         executable.launch(device.stream);
         device.synchronize();
         failures += expect_value(storage.base(), 0x22222222U, "updated graph launch");
+
+        // A switched family: two profiles of one topology class, each writing its own value to
+        // `plain` and, through the switch, its off or on value to `switched`. The switch must
+        // select exactly one side and hold its position across a profile update.
+        ninfer::DeviceArena words(2 * 256);
+        void* plain    = words.base();
+        void* switched = static_cast<std::byte*>(words.base()) + 256;
+        ninfer::DecodeGraphFamily family;
+        family.profiles.resize(2);
+        const std::uint8_t values[2][3] = {{0x41, 0x4a, 0x4b}, {0x51, 0x5a, 0x5b}};
+        for (std::size_t p = 0; p < 2; ++p) {
+            ninfer::DecodeGraphProfile& profile = family.profiles[p];
+            profile.min_execution_frontier      = static_cast<std::uint32_t>(p * 16);
+            profile.max_execution_frontier      = static_cast<std::uint32_t>(p * 16 + 15);
+            profile.definition.capture(device.stream, [&] {
+                CUDA_CHECK(cudaMemsetAsync(plain, values[p][0], 4, device.stream));
+                profile.definition.capture_switched(false, [&] {
+                    CUDA_CHECK(cudaMemsetAsync(switched, values[p][1], 4, device.stream));
+                });
+                profile.definition.capture_switched(true, [&] {
+                    CUDA_CHECK(cudaMemsetAsync(switched, values[p][2], 4, device.stream));
+                });
+            });
+        }
+        ninfer::instantiate_graph_family(family, "switch test", device,
+                                         [](std::uint32_t, std::uint32_t) {});
+        const auto replicate = [](std::uint8_t byte) {
+            return 0x01010101U * static_cast<std::uint32_t>(byte);
+        };
+        const struct Step {
+            std::size_t profile;
+            bool on;
+            const char* label;
+        } steps[] = {{0, false, "profile 0 off"}, {0, true, "profile 0 on"},
+                     {1, true, "update to profile 1 keeps on"}, {1, false, "profile 1 off"},
+                     {0, false, "update to profile 0 keeps off"}, {0, true, "profile 0 on again"}};
+        for (const Step& step : steps) {
+            CUDA_CHECK(cudaMemsetAsync(words.base(), 0, 2 * 256, device.stream));
+            ninfer::install_graph_profile(family, family.profiles[step.profile], "switch test",
+                                          step.on)
+                .launch(device.stream);
+            device.synchronize();
+            failures += expect_value(plain, replicate(values[step.profile][0]), step.label);
+            failures += expect_value(switched, replicate(values[step.profile][step.on ? 2 : 1]),
+                                     step.label);
+        }
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "decode graph test failed: " << error.what() << '\n';

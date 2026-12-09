@@ -30,6 +30,7 @@
 #include "runtime/cache/continuation_cache.h"
 #include "targets/qwen_vl/prefix_identity.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -45,8 +46,11 @@ namespace ninfer::targets::qwen4::detail::image {
 // The image format. Version 2 added the draft layer's frontier to the frontier metadata and, for
 // an MTP Engine, its KV layer and lane state. Version 3 admits Vision items in the prefix identity
 // (their content digests, grids and MRoPE positions) with the state their merged embeddings
-// produced. Older images never restore.
-inline constexpr std::uint32_t kImageVersion = 3;
+// produced. Version 4 records the producing LoRA adapter's content fingerprint (all zero for the
+// base weights) in the frontier metadata: KV, GDN, PLE and index state encode that adapter's
+// weights, so an image restores only into a request of the same adapter. Older images never
+// restore.
+inline constexpr std::uint32_t kImageVersion = 4;
 
 // The arithmetic that produced cached KV, GDN and PLE state. Bump it whenever a change moves the
 // prefill output of an Op that writes cached state, so older images miss instead of restoring.
@@ -96,11 +100,15 @@ struct KeyInputs {
     return std::move(out).finish();
 }
 
+// A LoRA adapter's 32-byte artifact content fingerprint; all zero names the base weights.
+using AdapterFingerprint = std::array<std::uint8_t, 32>;
+
 struct FrontierMetadata {
     std::uint32_t execution_frontier = 0;
     std::uint32_t ledger_frontier    = 0;
     std::int32_t rope_delta          = 0;
     std::uint32_t mtp_frontier       = 0; // the draft layer's frontier; 0 without MTP
+    AdapterFingerprint adapter{};       // the adapter whose weights produced the state
 };
 
 [[nodiscard]] inline cache::Bytes encode_frontier(const FrontierMetadata& metadata) {
@@ -110,6 +118,7 @@ struct FrontierMetadata {
     out.u32(metadata.ledger_frontier);
     out.i32(metadata.rope_delta);
     out.u32(metadata.mtp_frontier);
+    out.raw(metadata.adapter);
     return std::move(out).finish();
 }
 
@@ -121,6 +130,7 @@ struct FrontierMetadata {
     out.ledger_frontier    = in.u32();
     out.rope_delta         = in.i32();
     out.mtp_frontier       = in.u32();
+    for (std::uint8_t& byte : out.adapter) { byte = in.u8(); }
     in.finish();
     if (out.ledger_frontier != out.execution_frontier &&
         out.ledger_frontier != out.execution_frontier + 1U) {

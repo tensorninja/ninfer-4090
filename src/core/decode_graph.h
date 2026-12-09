@@ -12,6 +12,17 @@ namespace ninfer {
 
 struct DeviceContext;
 
+// The nodes of a captured definition that follow one host switch: `on` nodes execute only while
+// the executable's switch is on, `off` nodes only while it is off. A disabled node stays in the
+// topology as a no-op, so flipping the switch enables and disables nodes of the instantiated
+// executable; it never re-captures, re-instantiates or moves an address.
+struct DecodeGraphSwitchNodes {
+    std::vector<cudaGraphNode_t> on;
+    std::vector<cudaGraphNode_t> off;
+
+    [[nodiscard]] bool empty() const noexcept { return on.empty() && off.empty(); }
+};
+
 class DecodeGraphDefinition {
 public:
     DecodeGraphDefinition() = default;
@@ -23,12 +34,21 @@ public:
     DecodeGraphDefinition& operator=(DecodeGraphDefinition&& other) noexcept;
 
     void capture(cudaStream_t stream, const std::function<void()>& body);
+    // Inside capture's body: runs `region` and assigns every node it adds to the switch side
+    // `on`. A region may add only kernel, memcpy and memset nodes, the kinds an executable can
+    // disable.
+    void capture_switched(bool on, const std::function<void()>& region);
+    [[nodiscard]] const DecodeGraphSwitchNodes& switch_nodes() const noexcept {
+        return switch_nodes_;
+    }
     [[nodiscard]] bool ready() const noexcept;
     void reset() noexcept;
 
 private:
     friend class DecodeGraphExecutable;
-    cudaGraph_t graph_ = nullptr;
+    cudaGraph_t graph_          = nullptr;
+    cudaStream_t capturing_     = nullptr;
+    DecodeGraphSwitchNodes switch_nodes_;
 };
 
 class DecodeGraphExecutable {
@@ -43,6 +63,10 @@ public:
 
     void instantiate(const DecodeGraphDefinition& definition);
     void update(const DecodeGraphDefinition& definition);
+    // Enables `nodes.on` and disables `nodes.off` (or the reverse when `on` is false). The nodes
+    // are those of the definition this executable was instantiated from; they keep naming the
+    // same nodes after an update installs another definition of the topology.
+    void set_switch(const DecodeGraphSwitchNodes& nodes, bool on);
     void upload(cudaStream_t stream);
     void launch(cudaStream_t stream);
     [[nodiscard]] bool ready() const noexcept;
@@ -70,10 +94,14 @@ struct DecodeGraphProfile {
 };
 
 // One executable per topology class; switching profiles inside a class is an executable update.
+// `instantiated_profile` names the definition whose switch nodes address the executable, and
+// `switch_on` the switch position its nodes are set to.
 struct DecodeGraphTopology {
     std::uint32_t topology_class = 0;
     DecodeGraphExecutable executable;
     std::optional<std::size_t> installed_profile;
+    std::size_t instantiated_profile = 0;
+    bool switch_on                   = false;
 };
 
 struct DecodeGraphFamily {
@@ -90,14 +118,18 @@ struct DecodeGraphFamily {
 void validate_graph_profiles(const std::vector<GraphExecutionProfile>& profiles,
                              std::uint32_t max_frontier, const char* label);
 
-// Installs `profile` in its topology's executable (an update when another profile is installed).
+// Installs `profile` in its topology's executable (an update when another profile is installed)
+// with the definition's switch at `switch_on`. A family captured without switched regions ignores
+// the switch.
 [[nodiscard]] DecodeGraphExecutable& install_graph_profile(DecodeGraphFamily& family,
                                                            DecodeGraphProfile& profile,
-                                                           const char* label);
+                                                           const char* label,
+                                                           bool switch_on = false);
 
 // Instantiates one executable per topology class from its first definition, validates and uploads
 // every other definition of the class through an update, replays the first definition once as a
-// startup smoke after `prepare(min_execution_frontier, batch_size)`, and leaves it installed.
+// startup smoke after `prepare(min_execution_frontier, batch_size)`, and leaves it installed. Every
+// executable starts with its switch off.
 void instantiate_graph_family(DecodeGraphFamily& family, const char* label, DeviceContext& device,
                               const std::function<void(std::uint32_t, std::uint32_t)>& prepare);
 
