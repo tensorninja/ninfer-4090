@@ -1,11 +1,15 @@
 #include "ninfer/ops/sparse_moe.h"
 
+#include "core/layout.h"
 #include "core/nvtx.h"
+#include "ops/common/lora_expand.h"
 #include "ops/sparse_moe/decode/sparse_moe_decode.h"
 #include "ops/sparse_moe/prefill/sparse_moe_prefill.h"
 #include "ops/sparse_moe/small_t/sparse_moe_small_t.h"
+#include "ops/sparse_moe/sparse_moe_shared_lora.h"
 
 #include <algorithm>
+#include <initializer_list>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -182,38 +186,100 @@ void validate_weights(const SparseMoeWeights& weights, std::vector<AddressRange>
     require_quantized(weights.shared_down, kHidden, kIntermediate, "shared_down", ranges);
 }
 
-} // namespace
-
-std::size_t sparse_moe_workspace_capacity_bytes(QType routed_gate_up, QType routed_down,
-                                                std::int32_t min_tokens, std::int32_t max_tokens) {
-    if (min_tokens <= 0 || max_tokens < min_tokens) {
-        throw std::invalid_argument("sparse_moe workspace: invalid token interval");
-    }
-    (void)detail::resolve_sparse_moe_decode_plan(routed_gate_up, routed_down);
-
-    const std::int32_t prefill_first =
-        detail::sparse_moe_prefill_min_tokens(routed_gate_up, routed_down);
-
-    std::size_t required = 0;
-    if (min_tokens == 1) { required = detail::sparse_moe_decode_workspace_bytes(); }
-
-    const std::int32_t small_first = std::max(min_tokens, detail::kSparseMoeSmallTMin);
-    const std::int32_t small_last =
-        std::min({max_tokens, detail::kSparseMoeSmallTMax, prefill_first - 1});
-    if (small_first <= small_last) {
-        required = std::max(required, detail::sparse_moe_small_t_workspace_bytes(small_last));
-    }
-
-    const std::int32_t prefill_interval_first = std::max(min_tokens, prefill_first);
-    if (prefill_interval_first <= max_tokens) {
-        required = std::max(required, detail::sparse_moe_prefill_workspace_bytes(max_tokens));
-    }
-    return required;
+std::size_t round_up(std::size_t bytes, std::size_t alignment) {
+    return (bytes + alignment - 1) / alignment * alignment;
 }
 
-void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilogue epilogue,
-                Tensor& destination, WorkspaceArena& workspace, cudaStream_t stream,
-                std::uint32_t* route_counts) {
+// The LoRA form's two shrink planes, each at the arena's 256-byte allocation alignment, ahead of
+// the route workspace.
+std::size_t shrink_prefix_bytes(std::int32_t rank, std::int32_t tokens, bool gate_up, bool down) {
+    std::size_t bytes = 0;
+    if (gate_up) {
+        bytes += round_up(detail::lora_expand_shrink_bytes(
+                              rank,
+                              static_cast<std::int32_t>(
+                                  detail::kSparseMoeSharedGateUpLoraSites.size()),
+                              tokens),
+                          256);
+    }
+    if (down) { bytes += round_up(detail::lora_expand_shrink_bytes(rank, 1, tokens), 256); }
+    return bytes;
+}
+
+LoraGroup lora_sub_group(const LoraGroup& group, std::initializer_list<int> sites) {
+    LoraGroup out;
+    out.rank          = group.rank;
+    out.stored_rank   = group.stored_rank;
+    out.adapter_count = group.adapter_count;
+    out.site_count    = static_cast<std::int32_t>(sites.size());
+    int index         = 0;
+    for (const int site : sites) { out.sites[index++] = group.sites[site]; }
+    return out;
+}
+
+struct SharedLoraInputs {
+    LoraGroup gate_up;
+    LoraGroup down;
+    const Tensor* adapter_index = nullptr;
+    bool gate_up_active         = false;
+    bool down_active            = false;
+};
+
+SharedLoraInputs validate_shared_lora(const SparseMoeSharedLora& lora, std::int32_t tokens) {
+    constexpr const char* op = "sparse_moe";
+    if (lora.group.site_count != 3) {
+        throw std::invalid_argument("sparse_moe: the LoRA group must carry the gate, up and down "
+                                    "sites of the shared expert");
+    }
+    SharedLoraInputs out;
+    out.gate_up        = lora_sub_group(lora.group, {0, 1});
+    out.down           = lora_sub_group(lora.group, {2});
+    out.adapter_index  = &lora.adapter_index;
+    out.gate_up_active = detail::validate_lora_expand(
+        out.gate_up, lora.adapter_index, detail::kSparseMoeSharedGateUpLoraSites, kHidden, tokens, op);
+    out.down_active = detail::validate_lora_expand(
+        out.down, lora.adapter_index, detail::kSparseMoeSharedDownLoraSites, kIntermediate, tokens,
+        op);
+    return out;
+}
+
+// Stages the shrinks the call's active sites need: the gate/up shrink of x now, and the plane the
+// route's down shrink writes once the shared activation exists.
+detail::SparseMoeSharedCorrection prepare_shared_correction(const Tensor& x,
+                                                            const SharedLoraInputs& lora,
+                                                            WorkspaceArena& workspace,
+                                                            cudaStream_t stream) {
+    detail::SparseMoeSharedCorrection out;
+    const std::int32_t tokens = x.ne[1];
+    if (lora.gate_up_active) {
+        out.gate_up = detail::prepare_lora_expand(x, lora.gate_up, *lora.adapter_index,
+                                                  detail::kSparseMoeSharedGateUpLoraSites,
+                                                  workspace, stream);
+        out.gate_up_active = true;
+    }
+    if (lora.down_active) {
+        const LoraSite& site       = lora.down.sites[0];
+        const DeviceSpan shrink    = workspace.alloc_bytes(
+            detail::lora_expand_shrink_bytes(lora.down.rank, 1, tokens));
+        out.down.sites[0].b        = static_cast<const __nv_bfloat16*>(site.b);
+        out.down.sites[0].b_stride = static_cast<std::int64_t>(site.b_adapter_stride / 2);
+        out.down.shrink            = static_cast<const float*>(shrink.data);
+        out.down.adapters          = static_cast<const std::int32_t*>(lora.adapter_index->data);
+        out.down.adapter_span =
+            lora.adapter_index->ne[0] == 1 ? 0 : tokens / lora.adapter_index->ne[0];
+        out.down.shrink_slots = 1;
+        out.down.rank         = lora.down.rank;
+        out.down.b_pitch      = lora.down.stored_rank;
+        out.down_a            = static_cast<const __nv_bfloat16*>(site.a);
+        out.down_a_stride     = static_cast<std::int64_t>(site.a_adapter_stride / 2);
+        out.down_active       = true;
+    }
+    return out;
+}
+
+void run_sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilogue epilogue,
+                    Tensor& destination, WorkspaceArena& workspace, cudaStream_t stream,
+                    std::uint32_t* route_counts, const SharedLoraInputs* lora) {
     if (epilogue != SparseMoeEpilogue::AddResidual && epilogue != SparseMoeEpilogue::Write) {
         throw std::invalid_argument("sparse_moe: unsupported epilogue");
     }
@@ -250,6 +316,10 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
                                                           weights.routed_down.qtype)
                        .workspace_bytes;
     }
+    if (lora != nullptr) {
+        required += shrink_prefix_bytes(lora->gate_up.rank, tokens, lora->gate_up_active,
+                                        lora->down_active);
+    }
     if (workspace.base() == nullptr || workspace.capacity() < required ||
         workspace.used() > workspace.capacity() - required) {
         throw std::invalid_argument("sparse_moe: insufficient workspace capacity");
@@ -258,13 +328,19 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
     require_disjoint(ranges);
 
     auto scope = workspace.scope();
+    detail::SparseMoeSharedCorrection correction;
+    const detail::SparseMoeSharedCorrection* shared = nullptr;
+    if (lora != nullptr) {
+        correction = prepare_shared_correction(x, *lora, workspace, stream);
+        shared     = &correction;
+    }
     if (use_prefill) {
         const detail::SparseMoePrefillPlan plan = detail::resolve_sparse_moe_prefill_plan(
             tokens, weights.routed_gate_up.qtype, weights.routed_down.qtype);
         const detail::SparseMoePrefillWorkspace views =
             detail::allocate_sparse_moe_prefill_workspace(workspace, plan.slice_tokens);
         detail::sparse_moe_prefill_launch(x, weights, destination, plan, views, route_counts,
-                                          accumulate, stream);
+                                          accumulate, stream, shared);
         return;
     }
     if (use_small_t) {
@@ -273,20 +349,80 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
         const detail::SparseMoeSmallTWorkspace views =
             detail::allocate_sparse_moe_small_t_workspace(workspace, tokens);
         detail::sparse_moe_small_t_launch(x, weights, destination, plan, views, route_counts,
-                                          accumulate, stream);
+                                          accumulate, stream, shared);
         return;
     }
 
-    const detail::SparseMoeDecodePlan plan = detail::resolve_sparse_moe_decode_plan(
-        weights.routed_gate_up.qtype, weights.routed_down.qtype);
     const detail::SparseMoeDecodeWorkspace views =
         detail::allocate_sparse_moe_decode_workspace(workspace);
     for (std::int32_t token = 0; token < tokens; ++token) {
         const Tensor x_column     = x.slice(1, token, 1);
         Tensor destination_column = destination.slice(1, token, 1);
-        detail::sparse_moe_decode_launch(x_column, weights, destination_column, views,
-                                         route_counts, accumulate, stream);
+        if (shared != nullptr) {
+            const detail::SparseMoeSharedCorrection column = shared->at(token);
+            detail::sparse_moe_decode_launch(x_column, weights, destination_column, views,
+                                             route_counts, accumulate, stream, &column);
+        } else {
+            detail::sparse_moe_decode_launch(x_column, weights, destination_column, views,
+                                             route_counts, accumulate, stream);
+        }
     }
+}
+
+} // namespace
+
+std::size_t sparse_moe_workspace_capacity_bytes(QType routed_gate_up, QType routed_down,
+                                                std::int32_t min_tokens, std::int32_t max_tokens) {
+    if (min_tokens <= 0 || max_tokens < min_tokens) {
+        throw std::invalid_argument("sparse_moe workspace: invalid token interval");
+    }
+    (void)detail::resolve_sparse_moe_decode_plan(routed_gate_up, routed_down);
+
+    const std::int32_t prefill_first =
+        detail::sparse_moe_prefill_min_tokens(routed_gate_up, routed_down);
+
+    std::size_t required = 0;
+    if (min_tokens == 1) { required = detail::sparse_moe_decode_workspace_bytes(); }
+
+    const std::int32_t small_first = std::max(min_tokens, detail::kSparseMoeSmallTMin);
+    const std::int32_t small_last =
+        std::min({max_tokens, detail::kSparseMoeSmallTMax, prefill_first - 1});
+    if (small_first <= small_last) {
+        required = std::max(required, detail::sparse_moe_small_t_workspace_bytes(small_last));
+    }
+
+    const std::int32_t prefill_interval_first = std::max(min_tokens, prefill_first);
+    if (prefill_interval_first <= max_tokens) {
+        required = std::max(required, detail::sparse_moe_prefill_workspace_bytes(max_tokens));
+    }
+    return required;
+}
+
+void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilogue epilogue,
+                Tensor& destination, WorkspaceArena& workspace, cudaStream_t stream,
+                std::uint32_t* route_counts) {
+    run_sparse_moe(x, weights, epilogue, destination, workspace, stream, route_counts, nullptr);
+}
+
+std::size_t sparse_moe_lora_workspace_capacity_bytes(QType routed_gate_up, QType routed_down,
+                                                     std::int32_t lora_rank,
+                                                     std::int32_t min_tokens,
+                                                     std::int32_t max_tokens) {
+    if (!detail::lora_expand_registered_rank(lora_rank)) {
+        throw std::invalid_argument("sparse_moe workspace: LoRA rank must be 8, 16, 32 or 64");
+    }
+    return sparse_moe_workspace_capacity_bytes(routed_gate_up, routed_down, min_tokens,
+                                               max_tokens) +
+           shrink_prefix_bytes(lora_rank, max_tokens, true, true);
+}
+
+void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, const SparseMoeSharedLora& lora,
+                SparseMoeEpilogue epilogue, Tensor& destination, WorkspaceArena& workspace,
+                cudaStream_t stream, std::uint32_t* route_counts) {
+    const SharedLoraInputs inputs = validate_shared_lora(lora, require_tensor(x, "x"));
+    const bool active             = inputs.gate_up_active || inputs.down_active;
+    run_sparse_moe(x, weights, epilogue, destination, workspace, stream, route_counts,
+                   active ? &inputs : nullptr);
 }
 
 } // namespace ninfer::ops

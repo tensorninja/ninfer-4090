@@ -108,6 +108,39 @@ void gdn_gating_proj(const Tensor& x, const Weight& ab_weight, const Tensor& A_l
     detail::bf16_gdn_gating_dispatch(x, a_weight, b_weight, A_log, dt_bias, ws, g, beta, stream);
 }
 
+std::size_t gdn_gating_proj_lora_workspace_capacity_bytes(std::int32_t heads,
+                                                          std::int32_t input_rows,
+                                                          std::int32_t lora_rank,
+                                                          std::int32_t min_tokens,
+                                                          std::int32_t max_tokens) {
+    return detail::bf16_gdn_gating_lora_capacity_workspace_bytes(heads, input_rows, lora_rank,
+                                                                 min_tokens, max_tokens);
+}
+
+void gdn_gating_proj(const Tensor& x, const Weight& ab_weight, const GdnGatingLora& lora,
+                     const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws, Tensor& g,
+                     Tensor& beta, cudaStream_t stream) {
+    constexpr const char* op  = "gdn_gating_proj";
+    const std::int32_t tokens = x.ne[1];
+    require_sequence_tensor(x, DType::BF16, 2048, tokens, op, "x");
+    require_vector_tensor(A_log, DType::FP32, 32, op, "A_log");
+    require_vector_tensor(dt_bias, DType::FP32, 32, op, "dt_bias");
+    require_sequence_tensor(g, DType::FP32, 32, tokens, op, "g");
+    require_sequence_tensor(beta, DType::FP32, 32, tokens, op, "beta");
+    require_bf16_weight(ab_weight, 64, 2048, "ab_weight");
+
+    const Weight a_weight = bf16_row_view(ab_weight, 0, 32);
+    const Weight b_weight = bf16_row_view(ab_weight, 32, 32);
+    if (!detail::validate_lora_expand(lora.group, lora.adapter_index,
+                                      detail::kBf16GdnGating35LoraSites, x.ne[0], tokens, op)) {
+        detail::bf16_gdn_gating_dispatch(x, a_weight, b_weight, A_log, dt_bias, ws, g, beta,
+                                         stream);
+        return;
+    }
+    detail::bf16_gdn_gating_lora_dispatch(x, a_weight, b_weight, lora.group, lora.adapter_index,
+                                          A_log, dt_bias, ws, g, beta, stream);
+}
+
 namespace {
 
 void validate_norm_gating_27(const Tensor& x, const Tensor& norm_weight, float eps,

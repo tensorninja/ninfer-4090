@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/ops/lora.h"
 
 #include <cuda_runtime.h>
 
@@ -67,5 +68,71 @@ enum class SparseMoeEpilogue : std::uint8_t {
 void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilogue epilogue,
                 Tensor& destination, WorkspaceArena& workspace, cudaStream_t stream,
                 std::uint32_t* route_counts = nullptr);
+
+/**
+ * Banked low-rank correction of the shared expert, for the LoRA form below.
+ *
+ * `group` carries exactly three sites: sites[0] corrects the shared gate rows (N=512, K=2048),
+ * sites[1] the shared up rows (N=512, K=2048), and sites[2] the shared down projection (N=2048,
+ * K=512). Each reads its own A plane, and any may be inactive. `adapter_index` routes the T
+ * columns as ops::lora_delta_add does: one entry for the whole call, or one per equal run of
+ * columns, and a negative entry leaves its columns uncorrected.
+ */
+struct SparseMoeSharedLora {
+    LoraGroup group;
+    Tensor adapter_index;
+};
+
+/**
+ * Returns the transient capacity of the LoRA form for every T in the inclusive
+ * [min_tokens,max_tokens] interval, with `lora_rank` the largest leading rank any call evaluates.
+ * Invalid profiles, ranks or intervals throw.
+ */
+[[nodiscard]] std::size_t sparse_moe_lora_workspace_capacity_bytes(QType routed_gate_up,
+                                                                   QType routed_down,
+                                                                   std::int32_t lora_rank,
+                                                                   std::int32_t min_tokens,
+                                                                   std::int32_t max_tokens);
+
+/**
+ * Op: sparse_moe, shared-expert LoRA form (Qwen4-35B-A3B)
+ *
+ * Math / indexing:
+ *   As sparse_moe, with R = group.rank, s = adapter_index[t / (T / adapter_index.ne[0])], and the
+ *   shared expert of column t evaluated as
+ *     gate'[j] = gate[j] + B_0[s][j,:R] * (A_0[s][:R,:] * x[:,t])
+ *     up'[j]   = up[j]   + B_1[s][j,:R] * (A_1[s][:R,:] * x[:,t])
+ *     h[j]     = silu(gate'[j]) * up'[j]
+ *     d[i]     = W_down[i,:] * h + B_2[s][i,:R] * (A_2[s][:R,:] * h)
+ *   and merged as sigmoid(shared-gate score) * d, when s >= 0; the uncorrected shared expert
+ *   otherwise. The router, the routed experts and the epilogue are unchanged.
+ *
+ * Logical shapes / supported domain:
+ *   The sparse_moe domain: every codec profile and every positive T. Factors are the banked BF16
+ *   planes of ops::LoraGroup at a registered rank.
+ *
+ * Numeric:
+ *   The oracle evaluates the formula naively in FP64 from the represented inputs, the exact stored
+ *   weights and the exact BF16 factors. Every route adds each correction - a dot of the stored
+ *   BF16 B row with a private FP32 shrink - to the FP32 projection sum it corrects: gate and up
+ *   before SwiGLU, down before the shared gate scales it. The down shrink reads the route's own
+ *   shared activation, whose precision is a private execution choice. A column whose adapter index
+ *   is negative, every column of a call with no active site, and an element whose computed
+ *   correction is exactly zero are bit-identical to the uncorrected form at the same T.
+ *
+ * Precondition:
+ *   Every factor value of every banked adapter is finite (ops::LoraGroup).
+ *
+ * Effects:
+ *   As sparse_moe. The factors, the selectors and live workspace must not overlap x or
+ *   destination.
+ *
+ * Workspace:
+ *   Caller-owned transient storage reported by sparse_moe_lora_workspace_capacity_bytes(), scoped
+ *   to the call. The Op holds no persistent state.
+ */
+void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, const SparseMoeSharedLora& lora,
+                SparseMoeEpilogue epilogue, Tensor& destination, WorkspaceArena& workspace,
+                cudaStream_t stream, std::uint32_t* route_counts = nullptr);
 
 } // namespace ninfer::ops

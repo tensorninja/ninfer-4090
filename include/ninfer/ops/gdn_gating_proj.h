@@ -86,12 +86,13 @@ void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
                           cudaStream_t stream);
 
 /**
- * Banked low-rank correction of the two control projections, for the LoRA form below.
+ * Banked low-rank correction of the two control projections, for the LoRA forms below.
  *
- * `group` carries exactly two sites over the [5120] input with N=48: sites[0] corrects `a` and
- * sites[1] corrects `b`; each reads its own A plane, and either may be inactive. `adapter_index`
- * routes the T columns as ops::lora_delta_add does: one entry for the whole call, or one per equal
- * run of columns, and a negative entry leaves its columns uncorrected.
+ * `group` carries exactly two sites over the Op's input with N equal to its head count (K=5120,
+ * N=48 for the Qwen3.8-27B norm form; K=2048, N=32 for the contiguous-parent form): sites[0]
+ * corrects `a` and sites[1] corrects `b`; each reads its own A plane, and either may be inactive.
+ * `adapter_index` routes the T columns as ops::lora_delta_add does: one entry for the whole call,
+ * or one per equal run of columns, and a negative entry leaves its columns uncorrected.
  */
 struct GdnGatingLora {
     LoraGroup group;
@@ -99,9 +100,59 @@ struct GdnGatingLora {
 };
 
 /**
- * Returns the transient capacity of the LoRA form for every T in the inclusive
+ * Returns the transient capacity of the contiguous-parent LoRA form for every T in the inclusive
  * [min_tokens,max_tokens] interval, with `lora_rank` the largest leading rank any call evaluates.
- * Only the Qwen3.8-27B geometry (48 heads, 5120 input rows) has a LoRA form.
+ * Only the 32-head, 2048-row geometry has this form.
+ */
+[[nodiscard]] std::size_t gdn_gating_proj_lora_workspace_capacity_bytes(std::int32_t heads,
+                                                                        std::int32_t input_rows,
+                                                                        std::int32_t lora_rank,
+                                                                        std::int32_t min_tokens,
+                                                                        std::int32_t max_tokens);
+
+/**
+ * Op: gdn_gating_proj, contiguous-parent LoRA form (Qwen4-35B-A3B)
+ *
+ * Math / indexing:
+ *   a and b as in the contiguous-parent form, read from x; R = group.rank;
+ *   s = adapter_index[t / (T / adapter_index.ne[0])];
+ *   a'[j,t]   = a[j,t] + B_0[s][j,:R] * (A_0[s][:R,:] * x[:,t])
+ *   b'[j,t]   = b[j,t] + B_1[s][j,:R] * (A_1[s][:R,:] * x[:,t])
+ *   g[j,t]    = -exp(A_log[j]) * softplus(a'[j,t] + dt_bias[j])
+ *   beta[j,t] = sigmoid(b'[j,t])
+ *   when s >= 0, and the uncorrected values otherwise.
+ *
+ * Logical shapes / supported domain:
+ *   The contiguous-parent form (x BF16 [2048,T], ab_weight BF16_CTRL [64,2048], FP32 [32] A_log
+ *   and dt_bias, FP32 [32,T] g and beta), any positive T, with the same route catalog. Factors are
+ *   the banked BF16 planes of ops::LoraGroup with K=2048, N=32 and a registered rank.
+ *
+ * Numeric:
+ *   The oracle evaluates the formula naively in FP64 from the represented inputs and the exact
+ *   BF16 factors. Every route adds the correction - an FP32 dot of the stored BF16 B row with a
+ *   private FP32 shrink A x - to the FP32 projection after its split-K fold and before the
+ *   activations. A column whose adapter index is negative, an output whose site is inactive, every
+ *   column of a call with no active site, and an element whose computed correction is exactly zero
+ *   are bit-identical to the uncorrected form.
+ *
+ * Precondition:
+ *   Every factor value of every banked adapter is finite (ops::LoraGroup).
+ *
+ * Effects:
+ *   Writes g and beta. x, g, beta, the factors, the selectors and live workspace must not overlap.
+ *
+ * Workspace:
+ *   Caller-owned transient storage reported by gdn_gating_proj_lora_workspace_capacity_bytes(),
+ *   scoped to the call. The Op holds no persistent state.
+ */
+void gdn_gating_proj(const Tensor& x, const Weight& ab_weight, const GdnGatingLora& lora,
+                     const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws, Tensor& g,
+                     Tensor& beta, cudaStream_t stream);
+
+/**
+ * Returns the transient capacity of the norm LoRA form for every T in the inclusive
+ * [min_tokens,max_tokens] interval, with `lora_rank` the largest leading rank any call evaluates.
+ * Only the Qwen3.8-27B geometry (48 heads, 5120 input rows) has this form.
  */
 [[nodiscard]] std::size_t
 gdn_norm_gating_proj_lora_workspace_capacity_bytes(std::int32_t heads, std::int32_t input_rows,
@@ -124,8 +175,8 @@ gdn_norm_gating_proj_lora_workspace_capacity_bytes(std::int32_t heads, std::int3
  *   The Qwen3.8-27B two-weight form of gdn_norm_gating_proj, any positive T, with the same route
  *   catalog. Factors are the banked BF16 planes of ops::LoraGroup with K=5120 and N=48 and a
  *   registered rank. The 27B norm route is the composed RMSNorm plus control projection at every
- *   T, so the correction adds only the shrink between them. The 35B contiguous-parent overload has
- *   no LoRA form because the Qwen3.6-35B-A3B package serves no adapters.
+ *   T, so the correction adds only the shrink between them. The contiguous-parent norm overload
+ *   has no LoRA form because its only caller, the Qwen3.6-35B-A3B package, serves no adapters.
  *
  * Numeric:
  *   The oracle evaluates the formula naively in FP64 from the represented inputs and the exact

@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "ninfer/ops/sparse_moe.h"
+#include "ops/sparse_moe/sparse_moe_shared_lora.h"
 
 #include <cuda_runtime.h>
 
@@ -45,15 +46,18 @@ void sparse_moe_decode_launch_d3_small_t(const Tensor& x, const SparseMoeWeights
                                          const int* token_ids, float* token_activations,
                                          std::int32_t tokens, SparseMoeSmallTD3Schedule schedule,
                                          cudaStream_t stream,
-                                         const int* adaptive_route_jobs = nullptr);
+                                         const int* adaptive_route_jobs = nullptr,
+                                         const LoraExpand* gate_up      = nullptr);
 void sparse_moe_decode_launch_d4_small_t(const SparseMoeWeights& weights, Tensor& destination,
                                          const int* token_ids, const float* token_alpha,
                                          const float* shared_scale, const float* token_activations,
                                          std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
                                          bool accumulate, cudaStream_t stream,
-                                         const int* adaptive_route_jobs = nullptr);
+                                         const int* adaptive_route_jobs = nullptr,
+                                         const LoraExpand* down         = nullptr);
 void sparse_moe_decode_launch(const Tensor& x, const SparseMoeWeights& weights, Tensor& destination,
                               const SparseMoeDecodeWorkspace& workspace,
-                              std::uint32_t* route_counts, bool accumulate, cudaStream_t stream);
+                              std::uint32_t* route_counts, bool accumulate, cudaStream_t stream,
+                              const SparseMoeSharedCorrection* lora = nullptr);
 
 } // namespace ninfer::ops::detail

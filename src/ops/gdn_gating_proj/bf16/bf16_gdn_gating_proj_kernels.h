@@ -15,8 +15,9 @@ enum class Bf16GdnGatingTokenVariant {
     Predicated,
 };
 
-// The 27B launchers of the plan's reachable routes take the call's LoRA correction, or null for the
-// uncorrected form. Split4 is unreachable on this target and has no LoRA form.
+// The launchers of the plan's reachable routes take the call's LoRA correction, or null for the
+// uncorrected form. The 27B split4 and the 35B SIMT and split32 candidates are unreachable from
+// the unfused control projection and have no LoRA form.
 void bf16_gdn_gating_proj_gemv_launch(const Tensor& x, const Weight& a_weight,
                                       const Weight& b_weight, const Tensor& A_log,
                                       const Tensor& dt_bias, Tensor& g, Tensor& beta,
@@ -71,25 +72,26 @@ void bf16_gdn_gating_proj_35_mma_split16_launch(Bf16GdnGatingTokenVariant varian
                                                 const Weight& a_weight, const Weight& b_weight,
                                                 const Tensor& A_log, const Tensor& dt_bias,
                                                 void* workspace, Tensor& g, Tensor& beta,
-                                                cudaStream_t stream);
+                                                const LoraExpand* lora, cudaStream_t stream);
 void bf16_gdn_gating_proj_35_mma_split8_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                                                const Weight& a_weight, const Weight& b_weight,
                                                const Tensor& A_log, const Tensor& dt_bias,
                                                void* workspace, Tensor& g, Tensor& beta,
-                                               cudaStream_t stream);
+                                               const LoraExpand* lora, cudaStream_t stream);
 void bf16_gdn_gating_proj_35_mma_split4_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                                                const Weight& a_weight, const Weight& b_weight,
                                                const Tensor& A_log, const Tensor& dt_bias,
                                                void* workspace, Tensor& g, Tensor& beta,
-                                               cudaStream_t stream);
+                                               const LoraExpand* lora, cudaStream_t stream);
 void bf16_gdn_gating_proj_35_mma_split2_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                                                const Weight& a_weight, const Weight& b_weight,
                                                const Tensor& A_log, const Tensor& dt_bias,
                                                void* workspace, Tensor& g, Tensor& beta,
-                                               cudaStream_t stream);
+                                               const LoraExpand* lora, cudaStream_t stream);
 void bf16_gdn_gating_proj_35_mma_unsplit_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                                                 const Weight& a_weight, const Weight& b_weight,
                                                 const Tensor& A_log, const Tensor& dt_bias,
-                                                Tensor& g, Tensor& beta, cudaStream_t stream);
+                                                Tensor& g, Tensor& beta, const LoraExpand* lora,
+                                                cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

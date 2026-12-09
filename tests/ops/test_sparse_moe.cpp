@@ -13,12 +13,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -45,6 +47,16 @@ constexpr std::int32_t kSharedGateRows = 2 * kIntermediate;
 constexpr ReductionCriterion kSparseMoeA16Tolerance{
     /*relative_l2*/ 1.2e-2,
     /*gross_absolute*/ 4.0e-3,
+    /*gross_relative_to_max_reference*/ 0.0,
+};
+
+// The shared-expert LoRA form runs the same A16 routes on inputs the corrections move, so its
+// error is the same route noise sampled at new values: the grouped W8 prefill route, whose BF16
+// activations and routed partials dominate, reaches pointwise 4.28e-3 at T=20 even with the
+// gate/up sites alone (rel-L2 at most 7.8e-3). The gross bound keeps modest headroom over that.
+constexpr ReductionCriterion kSparseMoeLoraA16Tolerance{
+    /*relative_l2*/ 1.2e-2,
+    /*gross_absolute*/ 5.0e-3,
     /*gross_relative_to_max_reference*/ 0.0,
 };
 
@@ -372,16 +384,72 @@ double dot_fp64(const std::vector<float>& matrix, std::int32_t row, std::int32_t
     return result;
 }
 
+// LoRA form: three shared-expert sites (gate, up, down) of a two-adapter bank. Factor values are
+// BF16-represented; a is [adapter][rank][k] and b is [adapter][n][rank].
+constexpr std::int32_t kLoraRank     = 16;
+constexpr std::int32_t kLoraAdapters = 2;
+constexpr unsigned kLoraAllSites     = 7u;
+
+struct HostLoraSite {
+    std::int32_t n = 0;
+    std::int32_t k = 0;
+    std::vector<float> a;
+    std::vector<float> b;
+};
+
+struct HostSharedLora {
+    std::array<HostLoraSite, 3> sites;
+};
+
+HostLoraSite make_lora_site(std::int32_t n, std::int32_t k, std::uint32_t seed, float a_scale,
+                            float b_scale) {
+    HostLoraSite site;
+    site.n = n;
+    site.k = k;
+    site.a.resize(static_cast<std::size_t>(kLoraAdapters) * kLoraRank * k);
+    site.b.resize(static_cast<std::size_t>(kLoraAdapters) * n * kLoraRank);
+    fill_uniform(site.a, seed, -a_scale, a_scale);
+    fill_uniform(site.b, seed + 1U, -b_scale, b_scale);
+    round_to_bf16(site.a);
+    round_to_bf16(site.b);
+    return site;
+}
+
+// u = A[adapter] input, then delta[row] = B[adapter][row,:] u, all in FP64.
+std::vector<double> lora_delta(const HostLoraSite& site, int adapter,
+                               const std::vector<double>& input) {
+    std::array<double, kLoraRank> shrink{};
+    const float* a = site.a.data() + static_cast<std::size_t>(adapter) * kLoraRank * site.k;
+    for (int rank = 0; rank < kLoraRank; ++rank) {
+        for (std::int32_t column = 0; column < site.k; ++column) {
+            shrink[rank] += static_cast<double>(a[static_cast<std::size_t>(rank) * site.k + column]) *
+                            input[column];
+        }
+    }
+    std::vector<double> delta(site.n);
+    const float* b = site.b.data() + static_cast<std::size_t>(adapter) * site.n * kLoraRank;
+    for (std::int32_t row = 0; row < site.n; ++row) {
+        for (int rank = 0; rank < kLoraRank; ++rank) {
+            delta[row] += static_cast<double>(b[static_cast<std::size_t>(row) * kLoraRank + rank]) *
+                          shrink[rank];
+        }
+    }
+    return delta;
+}
+
 // The one SparseMoe oracle. It directly evaluates the complete public formula from represented
 // BF16 values and independently decoded logical weights, with FP64 accumulation throughout.
 // It has no production route, staging cast, workspace dtype, reduction tree, or output rounding.
+// With `lora`, adapter `adapter` corrects the shared expert sites in `sites` (bit s = site s).
 std::vector<double> sparse_moe_oracle(const std::vector<float>& input,
                                       const std::vector<float>& residual,
                                       const std::vector<float>& router,
                                       const std::vector<HostExpert>& experts,
                                       const quantized_weight::PackedWeight& shared_gate_up,
                                       const quantized_weight::PackedWeight& shared_down,
-                                      const RoutePattern& intended_route) {
+                                      const RoutePattern& intended_route,
+                                      const HostSharedLora* lora = nullptr, int adapter = -1,
+                                      unsigned sites = 0u) {
     const std::vector<double> x(input.begin(), input.end());
     std::vector<double> scores(kExperts + 1);
     parallel_rows(kExperts + 1,
@@ -418,12 +486,22 @@ std::vector<double> sparse_moe_oracle(const std::vector<float>& input,
         });
     }
 
+    const bool corrected = lora != nullptr && adapter >= 0;
+    const auto site_delta = [&](int site, const std::vector<double>& site_input) {
+        return corrected && ((sites >> site) & 1u) != 0u
+                   ? lora_delta(lora->sites[site], adapter, site_input)
+                   : std::vector<double>(site == 2 ? kHidden : kIntermediate, 0.0);
+    };
+    const std::vector<double> gate_delta = site_delta(0, x);
+    const std::vector<double> up_delta   = site_delta(1, x);
     std::vector<double> shared_activation(kIntermediate);
     parallel_rows(kIntermediate, [&](std::int32_t row) {
-        const double gate      = dot_fp64(shared_gate_up.dequant, row, kHidden, x);
-        const double up        = dot_fp64(shared_gate_up.dequant, kIntermediate + row, kHidden, x);
+        const double gate = dot_fp64(shared_gate_up.dequant, row, kHidden, x) + gate_delta[row];
+        const double up =
+            dot_fp64(shared_gate_up.dequant, kIntermediate + row, kHidden, x) + up_delta[row];
         shared_activation[row] = (gate / (1.0 + std::exp(-gate))) * up;
     });
+    const std::vector<double> down_delta = site_delta(2, shared_activation);
 
     std::vector<double> output(kHidden);
     parallel_rows(kHidden, [&](std::int32_t row) {
@@ -433,8 +511,9 @@ std::vector<double> sparse_moe_oracle(const std::vector<float>& input,
             value += route_weight[route] *
                      dot_fp64(expert.down.dequant, row, kIntermediate, routed_activation[route]);
         }
-        value +=
-            shared_scale * dot_fp64(shared_down.dequant, row, kIntermediate, shared_activation);
+        value += shared_scale *
+                 (dot_fp64(shared_down.dequant, row, kIntermediate, shared_activation) +
+                  down_delta[row]);
         output[row] = value;
     });
     return output;
@@ -453,7 +532,19 @@ struct CodecProfile {
     QType routed_down;
     std::span<const std::int32_t> token_cases;
     bool verify_graph_replay;
+    // Token counts of the shared-expert LoRA form's all-site, mixed-selector cases.
+    std::span<const std::int32_t> lora_token_cases = {};
 };
+
+double relative_l2(const std::vector<double>& got, const std::vector<double>& reference) {
+    double error = 0.0;
+    double norm  = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        error += (got[i] - reference[i]) * (got[i] - reference[i]);
+        norm += reference[i] * reference[i];
+    }
+    return std::sqrt(error / norm);
+}
 
 class SparseMoeFixture {
 public:
@@ -505,6 +596,197 @@ public:
                                                     experts_, shared_gate_host_, shared_down_host_,
                                                     kRoutePatterns[pattern]));
         }
+
+        // Each site's correction moves the output by a multiple of the A16 bound, so a dropped or
+        // misplaced site fails the comparison.
+        lora_.sites[0] = make_lora_site(kIntermediate, kHidden, 0x1a0U, 0.03f, 0.75f);
+        lora_.sites[1] = make_lora_site(kIntermediate, kHidden, 0x2b0U, 0.03f, 0.75f);
+        lora_.sites[2] = make_lora_site(kHidden, kIntermediate, 0x3c0U, 0.08f, 0.05f);
+        for (const HostLoraSite& site : lora_.sites) {
+            lora_a_device_.push_back(to_device(bf16_bits(site.a)));
+            lora_b_device_.push_back(to_device(bf16_bits(site.b)));
+        }
+    }
+
+    const std::vector<double>& lora_reference(int pattern, int adapter, unsigned sites) {
+        if (adapter < 0 || sites == 0u) { return references_[pattern]; }
+        const auto key   = std::make_tuple(pattern, adapter, sites);
+        const auto found = lora_references_.find(key);
+        if (found != lora_references_.end()) { return found->second; }
+        return lora_references_
+            .emplace(key, sparse_moe_oracle(inputs_[pattern], residuals_[pattern], router_,
+                                            experts_, shared_gate_host_, shared_down_host_,
+                                            kRoutePatterns[pattern], &lora_, adapter, sites))
+            .first->second;
+    }
+
+    int verify_lora_sensitivity() {
+        int failures = 0;
+        for (unsigned site = 0; site < 3; ++site) {
+            for (int adapter = 0; adapter < kLoraAdapters; ++adapter) {
+                const double shift =
+                    relative_l2(lora_reference(0, adapter, 1u << site), references_[0]);
+                if (shift < 3.0 * kSparseMoeA16Tolerance.relative_l2) {
+                    std::cerr << profile_.name << ": LoRA site " << site << " adapter " << adapter
+                              << " moves the output only " << shift << " (rel-L2)\n";
+                    ++failures;
+                }
+            }
+        }
+        return failures;
+    }
+
+    ops::LoraGroup lora_group(unsigned sites) const {
+        ops::LoraGroup group;
+        group.rank          = kLoraRank;
+        group.stored_rank   = kLoraRank;
+        group.adapter_count = kLoraAdapters;
+        group.site_count    = 3;
+        for (int site = 0; site < 3; ++site) {
+            if (((sites >> site) & 1u) == 0u) { continue; }
+            const HostLoraSite& host = lora_.sites[site];
+            group.sites[site] = {lora_a_device_[site].p,
+                                 lora_b_device_[site].p,
+                                 host.n,
+                                 host.k,
+                                 static_cast<std::size_t>(kLoraRank) * host.k * 2,
+                                 static_cast<std::size_t>(host.n) * kLoraRank * 2};
+        }
+        return group;
+    }
+
+    // The LoRA form against the oracle, with per-column selectors {-1, 0, 1, 0, -1, 1, 1} (period
+    // coprime with the input patterns) or adapter 1 for the whole call. Columns whose selector is
+    // negative, and every column of a call whose group has no active site, must reproduce the
+    // uncorrected call at the same T bit for bit.
+    int run_lora(std::int32_t tokens, int first_pattern, unsigned sites, bool whole_call,
+                 bool graph_replay) {
+        static constexpr std::array<std::int32_t, 7> kSelectors{{-1, 0, 1, 0, -1, 1, 1}};
+        const std::string label = std::string(profile_.name) + " lora sites=" +
+                                  std::to_string(sites) + (whole_call ? " whole" : " mixed") +
+                                  " T=" + std::to_string(tokens);
+        std::vector<std::int32_t> selectors;
+        if (whole_call) {
+            selectors.push_back(1);
+        } else {
+            for (std::int32_t token = 0; token < tokens; ++token) {
+                selectors.push_back(kSelectors[token % kSelectors.size()]);
+            }
+        }
+        const auto adapter_of = [&](std::int32_t token) {
+            return whole_call ? selectors[0] : selectors[token];
+        };
+
+        std::vector<float> input(static_cast<std::size_t>(kHidden) * tokens);
+        std::vector<float> residual(static_cast<std::size_t>(kHidden) * tokens);
+        std::vector<double> reference(static_cast<std::size_t>(kHidden) * tokens);
+        for (std::int32_t token = 0; token < tokens; ++token) {
+            const int pattern = (first_pattern + token) % static_cast<int>(kRoutePatterns.size());
+            const std::vector<double>& column = lora_reference(pattern, adapter_of(token), sites);
+            std::copy(inputs_[pattern].begin(), inputs_[pattern].end(),
+                      input.begin() + static_cast<std::size_t>(token) * kHidden);
+            std::copy(residuals_[pattern].begin(), residuals_[pattern].end(),
+                      residual.begin() + static_cast<std::size_t>(token) * kHidden);
+            std::copy(column.begin(), column.end(),
+                      reference.begin() + static_cast<std::size_t>(token) * kHidden);
+        }
+
+        const std::vector<std::uint16_t> input_bits    = bf16_bits(input);
+        const std::vector<std::uint16_t> residual_bits = bf16_bits(residual);
+        DeviceBuffer device_input                      = to_device(input_bits);
+        DeviceBuffer residual_seed                     = to_device(residual_bits);
+        DeviceBuffer device_selectors                  = to_device(selectors);
+        const ops::SparseMoeWeights weights{
+            dense_bf16_weight(device_router_.p, kExperts + 1, kHidden),
+            routed_gate_.weight(),
+            routed_down_.weight(),
+            shared_gate_.weight(),
+            shared_down_device_.weight(),
+        };
+        const Tensor x(device_input.p, DType::BF16, {kHidden, tokens});
+        const Tensor adapter_index(device_selectors.p, DType::I32,
+                                   {static_cast<std::int32_t>(selectors.size())});
+        const std::size_t capacity = ops::sparse_moe_lora_workspace_capacity_bytes(
+            weights.routed_gate_up.qtype, weights.routed_down.qtype, kLoraRank, tokens, tokens);
+        WorkspaceArena workspace(capacity);
+
+        const auto run_into = [&](GuardedBf16Output& storage, const ops::LoraGroup* group,
+                                  cudaStream_t stream) {
+            Tensor destination(storage.data(), DType::BF16, {kHidden, tokens});
+            cuda_check(cudaMemcpyAsync(storage.data(), residual_seed.p, residual_seed.bytes,
+                                       cudaMemcpyDeviceToDevice, stream),
+                       "seed SparseMoe LoRA destination");
+            if (group == nullptr) {
+                ops::sparse_moe(x, weights, ops::SparseMoeEpilogue::AddResidual, destination,
+                                workspace, stream);
+            } else {
+                ops::sparse_moe(x, weights, ops::SparseMoeSharedLora{*group, adapter_index},
+                                ops::SparseMoeEpilogue::AddResidual, destination, workspace,
+                                stream);
+            }
+        };
+
+        const ops::LoraGroup group = lora_group(sites);
+        GuardedBf16Output corrected(residual.size());
+        if (graph_replay) {
+            cudaStream_t stream  = nullptr;
+            cudaGraph_t graph    = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+                       "create SparseMoe LoRA graph stream");
+            cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+                       "begin SparseMoe LoRA graph capture");
+            run_into(corrected, &group, stream);
+            cuda_check(cudaStreamEndCapture(stream, &graph), "end SparseMoe LoRA graph capture");
+            cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+                       "instantiate SparseMoe LoRA graph");
+            cuda_check(cudaGraphLaunch(exec, stream), "launch SparseMoe LoRA graph");
+            cuda_check(cudaGraphLaunch(exec, stream), "replay SparseMoe LoRA graph");
+            cuda_check(cudaStreamSynchronize(stream), "synchronize SparseMoe LoRA graph");
+            cuda_check(cudaGraphExecDestroy(exec), "destroy SparseMoe LoRA graph executable");
+            cuda_check(cudaGraphDestroy(graph), "destroy SparseMoe LoRA graph");
+            cuda_check(cudaStreamDestroy(stream), "destroy SparseMoe LoRA graph stream");
+        } else {
+            run_into(corrected, &group, nullptr);
+            cuda_synchronize();
+        }
+
+        int failures =
+            verify_reduction(label, corrected.values(), reference, kSparseMoeLoraA16Tolerance);
+        failures += corrected.verify_guards(label);
+        if (workspace.used() != 0 || workspace.peak_used() > capacity) {
+            std::cerr << label << ": workspace query/execution high-water mismatch\n";
+            ++failures;
+        }
+
+        GuardedBf16Output base(residual.size());
+        run_into(base, nullptr, nullptr);
+        const ops::LoraGroup inactive = lora_group(0u);
+        GuardedBf16Output uncorrected(residual.size());
+        run_into(uncorrected, &inactive, nullptr);
+        cuda_synchronize();
+        const std::vector<std::uint16_t> base_bits =
+            from_device<std::uint16_t>(base.data(), residual.size());
+        const std::vector<std::uint16_t> corrected_bits =
+            from_device<std::uint16_t>(corrected.data(), residual.size());
+        std::vector<std::uint16_t> got;
+        std::vector<std::uint16_t> expected;
+        for (std::int32_t token = 0; token < tokens; ++token) {
+            if (adapter_of(token) >= 0) { continue; }
+            const std::size_t begin = static_cast<std::size_t>(token) * kHidden;
+            got.insert(got.end(), corrected_bits.begin() + begin,
+                       corrected_bits.begin() + begin + kHidden);
+            expected.insert(expected.end(), base_bits.begin() + begin,
+                            base_bits.begin() + begin + kHidden);
+        }
+        failures += verify_exact((label + " unselected columns").c_str(), got, expected);
+        failures += verify_exact((label + " inactive group").c_str(),
+                                 from_device<std::uint16_t>(uncorrected.data(), residual.size()),
+                                 base_bits);
+        failures += verify_exact((label + " input preservation").c_str(),
+                                 from_device<std::uint16_t>(device_input, input_bits.size()),
+                                 input_bits);
+        return failures;
     }
 
     int run(std::int32_t tokens, int first_pattern, bool graph_replay) {
@@ -660,6 +942,10 @@ private:
     quantized_weight::PackedWeight shared_gate_host_;
     quantized_weight::PackedWeight shared_down_host_;
     std::vector<std::vector<double>> references_;
+    HostSharedLora lora_;
+    std::vector<DeviceBuffer> lora_a_device_;
+    std::vector<DeviceBuffer> lora_b_device_;
+    std::map<std::tuple<int, int, unsigned>, std::vector<double>> lora_references_;
 };
 
 int run_profile(const CodecProfile& profile) {
@@ -682,6 +968,34 @@ int run_profile(const CodecProfile& profile) {
         std::cerr << profile.name << ": interval workspace capacity missed a route witness\n";
         ++failures;
     }
+    if (!profile.lora_token_cases.empty()) {
+        failures += fixture.verify_lora_sensitivity();
+        std::size_t lora_witness = 0;
+        for (std::size_t index = 0; index < profile.lora_token_cases.size(); ++index) {
+            const std::int32_t tokens = profile.lora_token_cases[index];
+            lora_witness = std::max(lora_witness, ops::sparse_moe_lora_workspace_capacity_bytes(
+                                                      profile.routed_gate_up, profile.routed_down,
+                                                      kLoraRank, tokens, tokens));
+            // Graph replay covers decode and the first small-T case.
+            failures += fixture.run_lora(tokens, static_cast<int>(index % 3), kLoraAllSites, false,
+                                         index < 2);
+        }
+        const std::int32_t first = profile.lora_token_cases.front();
+        const std::int32_t last  = profile.lora_token_cases.back();
+        if (ops::sparse_moe_lora_workspace_capacity_bytes(profile.routed_gate_up,
+                                                          profile.routed_down, kLoraRank, first,
+                                                          last) < lora_witness) {
+            std::cerr << profile.name << ": interval LoRA workspace capacity missed a witness\n";
+            ++failures;
+        }
+        // One adapter for the whole call, and each stage's correction alone (gate/up without down,
+        // down without gate/up).
+        for (const std::int32_t tokens : profile.lora_token_cases) {
+            failures += fixture.run_lora(tokens, 0, kLoraAllSites, true, false);
+            failures += fixture.run_lora(tokens, 1, 3u, false, false);
+            failures += fixture.run_lora(tokens, 2, 4u, false, false);
+        }
+    }
     failures += fixture.verify_persistent_inputs();
     return failures;
 }
@@ -700,11 +1014,18 @@ int main() {
     constexpr std::array<std::int32_t, 6> kQ4Q5Tokens{{1, 2, 46, 47, 768, 4097}};
     constexpr std::array<std::int32_t, 5> kQ4Q6Tokens{{1, 2, 46, 47, 768}};
     constexpr std::array<std::int32_t, 5> kW8W8Tokens{{1, 2, 19, 20, 768}};
+    // The LoRA form on Qwen4-35B-A3B's NL4+Q5 profile: decode, small-T, the adaptive prefill band
+    // (47..51), grouped prefill, the wide plan and a call crossing the 4096-token slice; and on
+    // W8+W8, whose prefill route starts at 20.
+    constexpr std::array<std::int32_t, 10> kNl4Q5LoraTokens{{1, 2, 5, 46, 47, 49, 51, 52, 768, 4097}};
+    constexpr std::array<std::int32_t, 3> kW8W8LoraTokens{{1, 19, 20}};
     const std::array<CodecProfile, 4> profiles{{
-        {"sparse_moe nl4+q5 a16", QType::NL4B256_F16S, QType::Q5G64_F16S, kQ4Q5Tokens, true},
+        {"sparse_moe nl4+q5 a16", QType::NL4B256_F16S, QType::Q5G64_F16S, kQ4Q5Tokens, true,
+         kNl4Q5LoraTokens},
         {"sparse_moe q4+q5 a16", QType::Q4G64_F16S, QType::Q5G64_F16S, kQ4Q5Tokens, true},
         {"sparse_moe q4+q6 a16", QType::Q4G64_F16S, QType::Q6G64_F16S, kQ4Q6Tokens, false},
-        {"sparse_moe w8+w8 a16", QType::W8G32_F16S, QType::W8G32_F16S, kW8W8Tokens, false},
+        {"sparse_moe w8+w8 a16", QType::W8G32_F16S, QType::W8G32_F16S, kW8W8Tokens, false,
+         kW8W8LoraTokens},
     }};
 
     int failures = 0;

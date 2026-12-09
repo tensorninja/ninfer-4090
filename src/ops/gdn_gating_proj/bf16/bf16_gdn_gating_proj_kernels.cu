@@ -521,59 +521,70 @@ void bf16_gdn_gating_proj_35_mma_split16_launch(Bf16GdnGatingTokenVariant varian
                                                 const Weight& a_weight, const Weight& b_weight,
                                                 const Tensor& A_log, const Tensor& dt_bias,
                                                 void* workspace, Tensor& g, Tensor& beta,
-                                                cudaStream_t stream) {
+                                                const LoraExpand* lora, cudaStream_t stream) {
     require_shape35(a_weight, "a_weight");
     require_shape35(b_weight, "b_weight");
-    launch_bf16_prefill_mma<Bf16Gdn35Geometry, 16, 8>(variant, x, nullptr, 0.0F, nullptr, a_weight,
-                                                      b_weight, A_log, dt_bias, workspace, g, beta,
-                                                      stream);
+    with_correction(lora, [&]<class Correction>(Correction correct) {
+        launch_bf16_prefill_mma<Bf16Gdn35Geometry, 16, 8, false, 0, Correction>(
+            variant, x, nullptr, 0.0F, nullptr, a_weight, b_weight, A_log, dt_bias, workspace, g,
+            beta, stream, correct);
+    });
 }
 
 void bf16_gdn_gating_proj_35_mma_split8_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                                                const Weight& a_weight, const Weight& b_weight,
                                                const Tensor& A_log, const Tensor& dt_bias,
                                                void* workspace, Tensor& g, Tensor& beta,
-                                               cudaStream_t stream) {
+                                               const LoraExpand* lora, cudaStream_t stream) {
     require_shape35(a_weight, "a_weight");
     require_shape35(b_weight, "b_weight");
-    launch_bf16_prefill_mma<Bf16Gdn35Geometry, 8, 8>(variant, x, nullptr, 0.0F, nullptr, a_weight,
-                                                     b_weight, A_log, dt_bias, workspace, g, beta,
-                                                     stream);
+    with_correction(lora, [&]<class Correction>(Correction correct) {
+        launch_bf16_prefill_mma<Bf16Gdn35Geometry, 8, 8, false, 0, Correction>(
+            variant, x, nullptr, 0.0F, nullptr, a_weight, b_weight, A_log, dt_bias, workspace, g,
+            beta, stream, correct);
+    });
 }
 
 void bf16_gdn_gating_proj_35_mma_split4_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                                                const Weight& a_weight, const Weight& b_weight,
                                                const Tensor& A_log, const Tensor& dt_bias,
                                                void* workspace, Tensor& g, Tensor& beta,
-                                               cudaStream_t stream) {
+                                               const LoraExpand* lora, cudaStream_t stream) {
     require_shape35(a_weight, "a_weight");
     require_shape35(b_weight, "b_weight");
-    launch_bf16_prefill_mma<Bf16Gdn35Geometry, 4, 8>(variant, x, nullptr, 0.0F, nullptr, a_weight,
-                                                     b_weight, A_log, dt_bias, workspace, g, beta,
-                                                     stream);
+    with_correction(lora, [&]<class Correction>(Correction correct) {
+        launch_bf16_prefill_mma<Bf16Gdn35Geometry, 4, 8, false, 0, Correction>(
+            variant, x, nullptr, 0.0F, nullptr, a_weight, b_weight, A_log, dt_bias, workspace, g,
+            beta, stream, correct);
+    });
 }
 
 void bf16_gdn_gating_proj_35_mma_split2_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                                                const Weight& a_weight, const Weight& b_weight,
                                                const Tensor& A_log, const Tensor& dt_bias,
                                                void* workspace, Tensor& g, Tensor& beta,
-                                               cudaStream_t stream) {
+                                               const LoraExpand* lora, cudaStream_t stream) {
     require_shape35(a_weight, "a_weight");
     require_shape35(b_weight, "b_weight");
-    launch_bf16_prefill_mma<Bf16Gdn35Geometry, 2, 8>(variant, x, nullptr, 0.0F, nullptr, a_weight,
-                                                     b_weight, A_log, dt_bias, workspace, g, beta,
-                                                     stream);
+    with_correction(lora, [&]<class Correction>(Correction correct) {
+        launch_bf16_prefill_mma<Bf16Gdn35Geometry, 2, 8, false, 0, Correction>(
+            variant, x, nullptr, 0.0F, nullptr, a_weight, b_weight, A_log, dt_bias, workspace, g,
+            beta, stream, correct);
+    });
 }
 
 void bf16_gdn_gating_proj_35_mma_unsplit_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                                                 const Weight& a_weight, const Weight& b_weight,
                                                 const Tensor& A_log, const Tensor& dt_bias,
-                                                Tensor& g, Tensor& beta, cudaStream_t stream) {
+                                                Tensor& g, Tensor& beta, const LoraExpand* lora,
+                                                cudaStream_t stream) {
     require_shape35(a_weight, "a_weight");
     require_shape35(b_weight, "b_weight");
-    launch_bf16_prefill_mma<Bf16Gdn35Geometry, 1, 8>(variant, x, nullptr, 0.0F, nullptr, a_weight,
-                                                     b_weight, A_log, dt_bias, nullptr, g, beta,
-                                                     stream);
+    with_correction(lora, [&]<class Correction>(Correction correct) {
+        launch_bf16_prefill_mma<Bf16Gdn35Geometry, 1, 8, false, 0, Correction>(
+            variant, x, nullptr, 0.0F, nullptr, a_weight, b_weight, A_log, dt_bias, nullptr, g,
+            beta, stream, correct);
+    });
 }
 
 } // namespace ninfer::ops::detail

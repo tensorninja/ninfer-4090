@@ -67,9 +67,9 @@ constexpr bool catalog_is_closed(const std::array<RouteSpec, N>& routes,
 static_assert(catalog_is_closed(k27Routes, kAnyCols));
 static_assert(catalog_is_closed(k35Routes, kAnyCols));
 
-// The 27B schedules whose launchers carry the LoRA correction. Split4 has none: no 27B column
-// count resolves it.
-constexpr bool schedule_has_lora_form(Bf16GdnGatingScheduleId schedule) noexcept {
+// The schedules whose launchers carry the LoRA correction, per geometry: every route either
+// catalog resolves. The 27B split4 and the 35B SIMT and split32 candidates have none.
+constexpr bool schedule_has_lora_form_27(Bf16GdnGatingScheduleId schedule) noexcept {
     switch (schedule) {
     case Bf16GdnGatingScheduleId::GemvPairedRows:
     case Bf16GdnGatingScheduleId::SmallTSplit10:
@@ -82,15 +82,32 @@ constexpr bool schedule_has_lora_form(Bf16GdnGatingScheduleId schedule) noexcept
     }
 }
 
-constexpr bool catalog_has_lora_form(const std::array<RouteSpec, 5>& routes) noexcept {
+constexpr bool schedule_has_lora_form_35(Bf16GdnGatingScheduleId schedule) noexcept {
+    switch (schedule) {
+    case Bf16GdnGatingScheduleId::MmaCooperativeSplit16:
+    case Bf16GdnGatingScheduleId::MmaCooperativeSplit8:
+    case Bf16GdnGatingScheduleId::MmaCooperativeSplit4:
+    case Bf16GdnGatingScheduleId::MmaCooperativeSplit2:
+    case Bf16GdnGatingScheduleId::MmaUnsplit:
+        return true;
+    default:
+        return false;
+    }
+}
+
+template <class HasLoraForm>
+constexpr bool catalog_has_lora_form(const std::array<RouteSpec, 5>& routes,
+                                     HasLoraForm has_lora_form) noexcept {
     for (const RouteSpec& route : routes) {
-        if (!schedule_has_lora_form(route.schedule)) { return false; }
+        if (!has_lora_form(route.schedule)) { return false; }
     }
     return true;
 }
 
-static_assert(catalog_has_lora_form(k27Routes),
+static_assert(catalog_has_lora_form(k27Routes, schedule_has_lora_form_27),
               "every route of the 27B catalog must carry the LoRA correction");
+static_assert(catalog_has_lora_form(k35Routes, schedule_has_lora_form_35),
+              "every route of the 35B catalog must carry the LoRA correction");
 
 // Device-wide resident-CTA budgets for the sm_89 build: the per-SM occupancy measured on sm_86
 // carries over unchanged (identical register counts and per-SM limits), scaled from 82 to the
@@ -286,13 +303,19 @@ std::size_t checked_partial_bytes(std::int32_t heads, std::int32_t split_k, std:
     return elements * sizeof(float);
 }
 
-// The 35B launchers and the 27B split4 candidate take no correction, so one that would reach them
-// throws instead of being dropped.
+bool schedule_has_lora_form(const Bf16GdnGatingProblem& problem,
+                            Bf16GdnGatingScheduleId schedule) noexcept {
+    return is_27(problem) ? schedule_has_lora_form_27(schedule)
+                          : schedule_has_lora_form_35(schedule);
+}
+
+// A candidate without a LoRA form takes no correction, so one that would reach it throws instead
+// of being dropped.
 void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem& problem,
                       const Tensor& x, const Weight& a_weight, const Weight& b_weight,
                       const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws, Tensor& g,
                       Tensor& beta, const LoraExpand* lora, cudaStream_t stream) {
-    if (lora != nullptr && (!is_27(problem) || !schedule_has_lora_form(plan.schedule))) {
+    if (lora != nullptr && !schedule_has_lora_form(problem, plan.schedule)) {
         throw std::logic_error("BF16 GDN gating: the resolved route has no LoRA form");
     }
     auto scratch_scope = ws.scope();
@@ -323,12 +346,12 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
         return;
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit16:
         bf16_gdn_gating_proj_35_mma_split16_launch(plan.token_variant, x, a_weight, b_weight, A_log,
-                                                   dt_bias, scratch.data, g, beta, stream);
+                                                   dt_bias, scratch.data, g, beta, lora, stream);
         return;
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit8:
         if (is_35(problem)) {
             bf16_gdn_gating_proj_35_mma_split8_launch(plan.token_variant, x, a_weight, b_weight,
-                                                      A_log, dt_bias, scratch.data, g, beta,
+                                                      A_log, dt_bias, scratch.data, g, beta, lora,
                                                       stream);
         } else {
             bf16_gdn_gating_proj_mma_split8_launch(plan.token_variant, x, a_weight, b_weight, A_log,
@@ -338,7 +361,7 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit4:
         if (is_35(problem)) {
             bf16_gdn_gating_proj_35_mma_split4_launch(plan.token_variant, x, a_weight, b_weight,
-                                                      A_log, dt_bias, scratch.data, g, beta,
+                                                      A_log, dt_bias, scratch.data, g, beta, lora,
                                                       stream);
         } else {
             bf16_gdn_gating_proj_mma_split4_launch(plan.token_variant, x, a_weight, b_weight, A_log,
@@ -348,7 +371,7 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit2:
         if (is_35(problem)) {
             bf16_gdn_gating_proj_35_mma_split2_launch(plan.token_variant, x, a_weight, b_weight,
-                                                      A_log, dt_bias, scratch.data, g, beta,
+                                                      A_log, dt_bias, scratch.data, g, beta, lora,
                                                       stream);
         } else {
             bf16_gdn_gating_proj_mma_split2_launch(plan.token_variant, x, a_weight, b_weight, A_log,
@@ -358,7 +381,7 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
     case Bf16GdnGatingScheduleId::MmaUnsplit:
         if (is_35(problem)) {
             bf16_gdn_gating_proj_35_mma_unsplit_launch(plan.token_variant, x, a_weight, b_weight,
-                                                       A_log, dt_bias, g, beta, stream);
+                                                       A_log, dt_bias, g, beta, lora, stream);
         } else {
             bf16_gdn_gating_proj_mma_unsplit_launch(plan.token_variant, x, a_weight, b_weight,
                                                     A_log, dt_bias, g, beta, lora, stream);
@@ -557,6 +580,40 @@ void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, f
     bf16_gdn_norm_gating_proj_35_mma_split32_launch(plan.control.token_variant, x, norm_weight, eps,
                                                     h, a_weight, b_weight, A_log, dt_bias,
                                                     scratch.data, g, beta, stream);
+}
+
+std::size_t bf16_gdn_gating_lora_capacity_workspace_bytes(std::int32_t heads,
+                                                          std::int32_t input_rows,
+                                                          std::int32_t lora_rank,
+                                                          std::int32_t min_cols,
+                                                          std::int32_t max_cols) {
+    if (!is_35({heads, input_rows, 1})) {
+        throw std::invalid_argument(
+            "BF16 GDN gating: only the 32-head, 2048-row geometry has an unfused LoRA form");
+    }
+    if (!lora_expand_registered_rank(lora_rank)) {
+        throw std::invalid_argument("BF16 GDN gating: LoRA rank must be 8, 16, 32 or 64");
+    }
+    const std::size_t route =
+        bf16_gdn_gating_capacity_workspace_bytes(heads, input_rows, min_cols, max_cols);
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(lora_expand_shrink_bytes(
+        lora_rank, static_cast<std::int32_t>(kBf16GdnGating35LoraSites.size()), max_cols));
+    if (route != 0) { (void)layout.alloc_bytes(route); }
+    return layout.peak_bytes(1);
+}
+
+void bf16_gdn_gating_lora_dispatch(const Tensor& x, const Weight& a_weight, const Weight& b_weight,
+                                   const LoraGroup& group, const Tensor& adapter_index,
+                                   const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws,
+                                   Tensor& g, Tensor& beta, cudaStream_t stream) {
+    const Bf16GdnGatingProblem problem{g.ne[0], x.ne[0], x.ne[1]};
+    const Bf16GdnGatingPlan control = bf16_gdn_gating_resolve_plan(problem);
+    auto scope                      = ws.scope();
+    const LoraExpand params =
+        prepare_lora_expand(x, group, adapter_index, kBf16GdnGating35LoraSites, ws, stream);
+    execute_resolved(control, problem, x, a_weight, b_weight, A_log, dt_bias, ws, g, beta, &params,
+                     stream);
 }
 
 std::size_t bf16_gdn_norm_gating_lora_capacity_workspace_bytes(std::int32_t heads,

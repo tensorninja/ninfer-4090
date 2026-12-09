@@ -498,6 +498,7 @@ set(ninfer_op_tests
   gdn_gating
   gdn_gating_proj
   gdn_gating_proj_lora
+  gdn_gating_proj_parent_lora
   rope
   spatial_grid
   spatial_linear

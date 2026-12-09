@@ -4,6 +4,7 @@
 //   ./build/bench/ninfer_gdn_gating_proj_bench --35b --candidate auto
 //   ./build/bench/ninfer_gdn_gating_proj_bench --35b \
 //     --candidate mma-split16 -p 128,512,1024
+//   ./build/bench/ninfer_gdn_gating_proj_bench --35b --lora-rank 16 --lora-select mixed
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer_bench_common.h"
@@ -39,6 +40,10 @@ struct Options {
     int warmup              = 8;
     int repeat              = 40;
     std::size_t flush_bytes = kDefaultFlushBytes;
+    // The 35B parent's LoRA form: rank (0 = off) and selectors, every column on adapter 0
+    // ("all"), unselected ("none"), or alternating between adapters 0 and 1 ("mixed").
+    std::int32_t lora_rank  = 0;
+    std::string lora_select = "all";
 };
 
 DeviceBuffer make_f32(std::size_t n, std::uint32_t seed) {
@@ -137,6 +142,18 @@ Options parse_args(int argc, char** argv) {
             opt.warmup = std::atoi(next("warmup"));
         } else if (!std::strcmp(argv[i], "--repeat")) {
             opt.repeat = std::atoi(next("repeat"));
+        } else if (!std::strcmp(argv[i], "--lora-rank")) {
+            opt.lora_rank = std::atoi(next("lora-rank"));
+            if (opt.lora_rank != 8 && opt.lora_rank != 16 && opt.lora_rank != 32 &&
+                opt.lora_rank != 64) {
+                throw std::invalid_argument("--lora-rank must be 8, 16, 32 or 64");
+            }
+        } else if (!std::strcmp(argv[i], "--lora-select")) {
+            opt.lora_select = next("lora-select");
+            if (opt.lora_select != "all" && opt.lora_select != "none" &&
+                opt.lora_select != "mixed") {
+                throw std::invalid_argument("--lora-select must be all, none or mixed");
+            }
         } else if (!std::strcmp(argv[i], "--flush-mib")) {
             const long mib = std::strtol(next("flush-mib"), nullptr, 10);
             if (mib <= 0) { throw std::invalid_argument("flush MiB must be positive"); }
@@ -145,7 +162,8 @@ Options parse_args(int argc, char** argv) {
             std::printf("usage: %s [--35b] [--norm-control] "
                         "[--candidate auto|composed|simt-c4|simt-c8|mma-split32|"
                         "mma-split16|mma-split8|mma-split4|mma-split2|mma-unsplit] "
-                        "[-p 1,2,...] [--warmup N] [--repeat N] [--flush-mib N]\n",
+                        "[-p 1,2,...] [--warmup N] [--repeat N] [--flush-mib N] "
+                        "[--lora-rank 8|16|32|64 [--lora-select all|none|mixed]]\n",
                         argv[0]);
             std::exit(0);
         } else {
@@ -160,6 +178,9 @@ Options parse_args(int argc, char** argv) {
     }
     if (!opt.norm_control && opt.composed_norm_control) {
         throw std::invalid_argument("--candidate composed requires --norm-control");
+    }
+    if (opt.lora_rank != 0 && (!opt.geometry35 || opt.norm_control || !opt.auto_route)) {
+        throw std::invalid_argument("--lora-rank applies to the --35b control form's auto route");
     }
     if (opt.warmup < 0 || opt.repeat <= 0) {
         throw std::invalid_argument("warmup must be nonnegative and repeat positive");
@@ -203,8 +224,43 @@ void run(const Options& opt, std::int32_t tokens, std::size_t interval_capacity,
     const auto norm_plan              = ops::detail::bf16_gdn_norm_gating_resolve_plan(problem);
     const std::size_t workspace_bytes = std::max(interval_capacity, plan.workspace_bytes);
     WorkspaceArena ws(std::max<std::size_t>(1, workspace_bytes));
+
+    // Two adapters' a and b factors, [rank, hidden] and [heads, rank] per adapter.
+    constexpr std::int32_t kAdapters = 2;
+    const std::int32_t rank          = std::max(opt.lora_rank, 8);
+    DeviceBuffer lora_a       = make_bf16(static_cast<std::size_t>(2 * kAdapters) * rank * hidden);
+    DeviceBuffer lora_b       = make_bf16(static_cast<std::size_t>(2 * kAdapters) * heads * rank);
+    std::vector<std::int32_t> selectors(static_cast<std::size_t>(tokens));
+    for (std::int32_t t = 0; t < tokens; ++t) {
+        selectors[t] = opt.lora_select == "all" ? 0 : opt.lora_select == "none" ? -1 : t % 2;
+    }
+    DeviceBuffer selector_buffer(selectors.size() * sizeof(std::int32_t));
+    cudaMemcpy(selector_buffer.p, selectors.data(), selector_buffer.bytes, cudaMemcpyHostToDevice);
+    ops::GdnGatingLora lora;
+    lora.adapter_index       = Tensor(selector_buffer.p, DType::I32, {tokens});
+    lora.group.rank          = opt.lora_rank;
+    lora.group.stored_rank   = opt.lora_rank;
+    lora.group.adapter_count = kAdapters;
+    lora.group.site_count    = 2;
+    for (int site = 0; site < 2; ++site) {
+        const std::size_t a_plane = static_cast<std::size_t>(kAdapters) * rank * hidden;
+        const std::size_t b_plane = static_cast<std::size_t>(kAdapters) * heads * rank;
+        lora.group.sites[site]    = {static_cast<std::uint16_t*>(lora_a.p) + site * a_plane,
+                                     static_cast<std::uint16_t*>(lora_b.p) + site * b_plane,
+                                     heads,
+                                     hidden,
+                                     static_cast<std::size_t>(rank) * hidden * 2,
+                                     static_cast<std::size_t>(heads) * rank * 2};
+    }
+    WorkspaceArena lora_ws(std::max<std::size_t>(
+        1, opt.lora_rank == 0 ? 0
+                              : ops::gdn_gating_proj_lora_workspace_capacity_bytes(
+                                    heads, hidden, opt.lora_rank, tokens, tokens)));
+
     const auto launch = [&](cudaStream_t stream) {
-        if (opt.norm_control && opt.composed_norm_control) {
+        if (opt.lora_rank != 0) {
+            ops::gdn_gating_proj(tx, parent, lora, tA_log, tdt_bias, lora_ws, tg, tbeta, stream);
+        } else if (opt.norm_control && opt.composed_norm_control) {
             ops::rmsnorm(tx, tnorm_weight, 1.0e-6F, true, th, stream);
             if (opt.geometry35) {
                 ops::gdn_gating_proj(th, parent, tA_log, tdt_bias, ws, tg, tbeta, stream);
@@ -259,8 +315,13 @@ void run(const Options& opt, std::int32_t tokens, std::size_t interval_capacity,
     const std::size_t reported_workspace = opt.norm_control && !opt.composed_norm_control
                                                ? norm_plan.workspace_bytes
                                                : plan.workspace_bytes;
+    const std::string operation =
+        opt.norm_control    ? std::string("norm_control")
+        : opt.lora_rank > 0 ? "control+lora_r" + std::to_string(opt.lora_rank) + "_" +
+                                  opt.lora_select
+                            : std::string("control");
     std::printf("%s,%s,%d,%s,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%zu\n", opt.geometry35 ? "35b" : "27b",
-                opt.norm_control ? "norm_control" : "control", tokens, route, timing.median_us,
+                operation.c_str(), tokens, route, timing.median_us,
                 timing.min_us, timing.p95_us, useful_tflops, executed_tflops, useful_gbs,
                 reported_workspace);
 }

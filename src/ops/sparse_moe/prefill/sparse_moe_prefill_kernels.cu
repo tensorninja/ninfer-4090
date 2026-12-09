@@ -10,6 +10,7 @@
 #include "ops/linear/q6/q6_rowsplit_storage.cuh"
 #include "ops/sparse_moe/decode/sparse_moe_decode.h"
 #include "ops/sparse_moe/nl4_superblock.cuh"
+#include "ops/sparse_moe/sparse_moe_shared_lora.cuh"
 #include "ops/sparse_moe/sparse_moe_route.cuh"
 #include "ops/sparse_moe/small_t/sparse_moe_small_t.h"
 
@@ -539,11 +540,13 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_gat
     }
 }
 
-template <bool Routed, bool Adaptive = false>
+template <bool Routed, bool Adaptive = false, class Correction = SparseMoeNoCorrection>
 __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_w8_gate_up_kernel(
     const __nv_bfloat16* __restrict__ input, const int* __restrict__ expert_offsets,
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
-    __nv_bfloat16* __restrict__ activation, int tokens, const int* __restrict__ route_job_count) {
+    __nv_bfloat16* __restrict__ activation, int tokens, const int* __restrict__ route_job_count,
+    Correction correction = {}) {
+    static_assert(!Routed || !kSparseMoeCorrects<Correction>, "only the shared expert is corrected");
     __shared__ __align__(16) __nv_bfloat16 As[kExpertBM * kExpertBK];
     __shared__ __align__(16) __nv_bfloat16 Bs[kExpertStages][kExpertBN * kExpertBK];
     __shared__ __align__(16) std::uint8_t Cr[kExpertBM * kExpertBK];
@@ -702,6 +705,27 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_w8_gate_
         __syncthreads();
 
         if (warp * 8 < cols) {
+            if constexpr (kSparseMoeCorrects<Correction>) {
+                // acc[0..1] hold gate rows logical0 + [0,32), acc[2..3] the same up rows. The
+                // expansion lands in a zeroed tile and a sum takes only a nonzero correction, so a
+                // column whose selector is negative keeps its bits.
+                float delta[2][2][4] = {};
+                lora_expand_mma_rows_m<2, 2, 1>(
+                    correction, 3u, logical0, kIntermediate, begin + column_base + warp * 8,
+                    tokens, [&](int s, int i, int) -> float(&)[4] { return delta[s][i]; });
+#pragma unroll
+                for (int site = 0; site < 2; ++site) {
+#pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            if (delta[site][mi][e] != 0.0f) {
+                                acc[2 * site + mi][e] += delta[site][mi][e];
+                            }
+                        }
+                    }
+                }
+            }
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
                 const int row0       = logical0 + mi * 16 + gid;
@@ -916,13 +940,14 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
     }
 }
 
-template <bool Routed, bool Adaptive = false>
+template <bool Routed, bool Adaptive = false, class Correction = SparseMoeNoCorrection>
 __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_w8_down_kernel(
     const __nv_bfloat16* __restrict__ input, const int* __restrict__ expert_offsets,
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     __nv_bfloat16* __restrict__ grouped_output, const float* __restrict__ routed_sum,
     const float* __restrict__ shared_scale, __nv_bfloat16* __restrict__ destination, int tokens,
-    const int* __restrict__ route_job_count, int accumulate) {
+    const int* __restrict__ route_job_count, int accumulate, Correction correction = {}) {
+    static_assert(!Routed || !kSparseMoeCorrects<Correction>, "only the shared expert is corrected");
     __shared__ __align__(16) __nv_bfloat16 As[kExpertBM * kExpertBK];
     __shared__ __align__(16) __nv_bfloat16 Bs[kExpertStages][kExpertBN * kExpertBK];
     __shared__ __align__(16) std::uint8_t Cr[kExpertBM * kExpertBK];
@@ -1078,6 +1103,21 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_w8_down_
         __syncthreads();
 
         if (warp * 8 < cols) {
+            if constexpr (kSparseMoeCorrects<Correction>) {
+                // The correction joins the shared down sum before the sigmoid shared gate scales
+                // it; a zero correction leaves the sum's bits untouched.
+                float delta[4][4] = {};
+                lora_expand_mma_rows_m<1, 4, 1>(
+                    correction, 1u, row0, kHidden, begin + column_base + warp * 8, tokens,
+                    [&](int, int i, int) -> float(&)[4] { return delta[i]; });
+#pragma unroll
+                for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        if (delta[mi][e] != 0.0f) { acc[mi][e] += delta[mi][e]; }
+                    }
+                }
+            }
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi) {
                 const int output_row0 = row0 + mi * 16 + gid;
@@ -1165,7 +1205,8 @@ __global__ void sparse_moe_prefill_reduce_kernel(const __nv_bfloat16* __restrict
 void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoePrefillPlan& plan,
                                const SparseMoePrefillWorkspace& workspace,
-                               std::uint32_t* route_counts, bool accumulate, cudaStream_t stream) {
+                               std::uint32_t* route_counts, bool accumulate, cudaStream_t stream,
+                               const SparseMoeSharedCorrection* lora) {
     if (x.ne[1] != plan.tokens || destination.ne[1] != plan.tokens || plan.slice_tokens < 1) {
         throw std::invalid_argument("sparse_moe prefill: launch plan does not match tensors");
     }
@@ -1213,6 +1254,12 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                                   : weights.routed_down.qtype == QType::Q6G64_F16S ? 52
                                                                                    : 0;
         const bool adaptive     = tokens >= 47 && tokens <= adaptive_last;
+        SparseMoeSharedCorrection slice_lora;
+        if (lora != nullptr) { slice_lora = lora->at(token0); }
+        const LoraExpand* gate_up_correction =
+            sparse_moe_gate_up_correction(lora != nullptr ? &slice_lora : nullptr);
+        const LoraExpand* down_correction =
+            sparse_moe_down_correction(lora != nullptr ? &slice_lora : nullptr);
 
         sparse_moe_prefill_router_mma_kernel<<<dim3((kRouterRows + kRouterBM - 1) / kRouterBM,
                                                     (tokens + kRouterBN - 1) / kRouterBN),
@@ -1235,10 +1282,17 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
             auto* adaptive_activations = reinterpret_cast<float*>(grouped_io);
             sparse_moe_decode_launch_d3_small_t(input_slice, weights, ids, adaptive_activations,
                                                 tokens, SparseMoeSmallTD3Schedule::Paths3, stream,
-                                                route_job_count);
+                                                route_job_count, gate_up_correction);
+            if (down_correction != nullptr) {
+                sparse_moe_shared_down_shrink_launch(
+                    slice_lora, adaptive_activations + kTopK * kIntermediate,
+                    (kTopK + 1) * kIntermediate, tokens, SparseMoeShrinkRoute::AdaptiveSmallT,
+                    route_job_count, stream);
+            }
             sparse_moe_decode_launch_d4_small_t(
                 weights, output_slice, ids, alpha, shared_scale, adaptive_activations, tokens,
-                SparseMoeSmallTD4Schedule::Rows4, accumulate, stream, route_job_count);
+                SparseMoeSmallTD4Schedule::Rows4, accumulate, stream, route_job_count,
+                down_correction);
             sparse_moe_prefill_gather_kernel<true><<<assignments, kExpertThreads, 0, stream>>>(
                 input, ids, packed_index, tile_bases, grouped_io, route_job_count);
         } else {
@@ -1277,18 +1331,26 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
 
         const dim3 shared_gate_grid(kIntermediate / (kExpertBM / 2),
                                     (tokens + kExpertBN - 1) / kExpertBN);
-        if (adaptive) {
-            sparse_moe_prefill_w8_gate_up_kernel<false, true>
-                <<<shared_gate_grid, kExpertThreads, 0, stream>>>(
-                    input, nullptr, shared_gate_codes, shared_gate_scales, shared_activation,
-                    tokens, route_job_count);
-        } else {
-            sparse_moe_prefill_w8_gate_up_kernel<false, false>
-                <<<shared_gate_grid, kExpertThreads, 0, stream>>>(
-                    input, nullptr, shared_gate_codes, shared_gate_scales, shared_activation,
-                    tokens, nullptr);
-        }
+        with_sparse_moe_correction(gate_up_correction, [&]<class Correction>(Correction correction) {
+            if (adaptive) {
+                sparse_moe_prefill_w8_gate_up_kernel<false, true, Correction>
+                    <<<shared_gate_grid, kExpertThreads, 0, stream>>>(
+                        input, nullptr, shared_gate_codes, shared_gate_scales, shared_activation,
+                        tokens, route_job_count, correction);
+            } else {
+                sparse_moe_prefill_w8_gate_up_kernel<false, false, Correction>
+                    <<<shared_gate_grid, kExpertThreads, 0, stream>>>(
+                        input, nullptr, shared_gate_codes, shared_gate_scales, shared_activation,
+                        tokens, nullptr, correction);
+            }
+        });
         CUDA_CHECK(cudaGetLastError());
+        if (down_correction != nullptr) {
+            sparse_moe_shared_down_shrink_launch(
+                slice_lora, shared_activation, kIntermediate, tokens,
+                adaptive ? SparseMoeShrinkRoute::AdaptiveGrouped : SparseMoeShrinkRoute::Always,
+                route_job_count, stream);
+        }
 
         const dim3 routed_down_grid(kHidden / kExpertBM, kExperts);
         switch (weights.routed_down.qtype) {
@@ -1343,19 +1405,21 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
         CUDA_CHECK(cudaGetLastError());
 
         const dim3 shared_down_grid(kHidden / kExpertBM, (tokens + kExpertBN - 1) / kExpertBN);
-        if (adaptive) {
-            sparse_moe_prefill_w8_down_kernel<false, true>
-                <<<shared_down_grid, kExpertThreads, 0, stream>>>(
-                    shared_activation, nullptr, shared_down_codes, shared_down_scales, nullptr,
-                    routed_sum, shared_scale, output, tokens, route_job_count,
-                    static_cast<int>(accumulate));
-        } else {
-            sparse_moe_prefill_w8_down_kernel<false, false>
-                <<<shared_down_grid, kExpertThreads, 0, stream>>>(
-                    shared_activation, nullptr, shared_down_codes, shared_down_scales, nullptr,
-                    routed_sum, shared_scale, output, tokens, nullptr,
-                    static_cast<int>(accumulate));
-        }
+        with_sparse_moe_correction(down_correction, [&]<class Correction>(Correction correction) {
+            if (adaptive) {
+                sparse_moe_prefill_w8_down_kernel<false, true, Correction>
+                    <<<shared_down_grid, kExpertThreads, 0, stream>>>(
+                        shared_activation, nullptr, shared_down_codes, shared_down_scales, nullptr,
+                        routed_sum, shared_scale, output, tokens, route_job_count,
+                        static_cast<int>(accumulate), correction);
+            } else {
+                sparse_moe_prefill_w8_down_kernel<false, false, Correction>
+                    <<<shared_down_grid, kExpertThreads, 0, stream>>>(
+                        shared_activation, nullptr, shared_down_codes, shared_down_scales, nullptr,
+                        routed_sum, shared_scale, output, tokens, nullptr,
+                        static_cast<int>(accumulate), correction);
+            }
+        });
         CUDA_CHECK(cudaGetLastError());
     }
 }

@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -71,6 +72,14 @@ enum class CacheState : std::uint8_t {
     Warm,
 };
 
+// Selectors of the shared-expert LoRA form: every column on adapter 0, every column unselected
+// (-1), or columns alternating between adapters 0 and 1.
+enum class LoraSelect : std::uint8_t {
+    All,
+    None,
+    Mixed,
+};
+
 struct TokenSweep {
     std::int32_t begin = 1;
     std::int32_t end   = 1;
@@ -87,6 +96,8 @@ struct Options {
     int warmup                      = 5;
     int repeat                      = 50;
     std::uint64_t flush_bytes       = kDefaultFlushBytes;
+    std::int32_t lora_rank          = 0;
+    LoraSelect lora_select          = LoraSelect::All;
     std::string csv_out;
 };
 
@@ -113,6 +124,8 @@ struct Result {
     CacheState cache;
     Stats stats;
     std::size_t workspace_bytes;
+    std::int32_t lora_rank;
+    LoraSelect lora_select;
 };
 
 const char* codec_name(CodecProfile profile) {
@@ -180,6 +193,18 @@ const char* execution_name(Execution execution) {
 }
 
 const char* cache_name(CacheState cache) { return cache == CacheState::Cold ? "cold" : "warm"; }
+
+const char* lora_select_name(LoraSelect select) {
+    switch (select) {
+    case LoraSelect::All:
+        return "all";
+    case LoraSelect::None:
+        return "none";
+    case LoraSelect::Mixed:
+        return "mixed";
+    }
+    return "unknown";
+}
 
 std::uint64_t packed_weight_bytes(QType qtype, std::int32_t rows, std::int32_t columns) {
     if (qtype == QType::NL4B256_F16S) {
@@ -291,6 +316,13 @@ Execution parse_execution(std::string_view value) {
     throw std::invalid_argument("--execution must be graph, eager, or both");
 }
 
+LoraSelect parse_lora_select(std::string_view value) {
+    if (value == "all") return LoraSelect::All;
+    if (value == "none") return LoraSelect::None;
+    if (value == "mixed") return LoraSelect::Mixed;
+    throw std::invalid_argument("--lora-select must be all, none, or mixed");
+}
+
 CacheMode parse_cache(std::string_view value) {
     if (value == "cold") return CacheMode::Cold;
     if (value == "warm") return CacheMode::Warm;
@@ -306,7 +338,9 @@ void usage(const char* argv0) {
                  "  --tokens T                       Exact token extent (default 1).\n"
                  "  --sweep START:END[:STEP]         Public token-extent sweep.\n"
                  "  --distribution trace-like|independent|same\n"
-                 "  --seed N                         Fixture seed.\n\n"
+                 "  --seed N                         Fixture seed.\n"
+                 "  --lora-rank 8|16|32|64           Run the shared-expert LoRA form (default off).\n"
+                 "  --lora-select all|none|mixed     Its selectors: adapter 0, -1, or 0/1 per column.\n\n"
                  "Measurement:\n"
                  "  --execution graph|eager|both     Default graph.\n"
                  "  --cache cold|warm|both           Default both; cold is authoritative.\n"
@@ -359,6 +393,14 @@ Options parse_options(int argc, char** argv) {
                 throw std::invalid_argument("flush-mib is out of range");
             }
             options.flush_bytes = mib << 20;
+        } else if (argument == "--lora-rank") {
+            options.lora_rank = parse_positive_i32(next("lora-rank"), "lora-rank");
+            if (options.lora_rank != 8 && options.lora_rank != 16 && options.lora_rank != 32 &&
+                options.lora_rank != 64) {
+                throw std::invalid_argument("--lora-rank must be 8, 16, 32 or 64");
+            }
+        } else if (argument == "--lora-select") {
+            options.lora_select = parse_lora_select(next("lora-select"));
         } else if (argument == "--csv-out") {
             options.csv_out = next("CSV output path");
         } else if (argument == "--help" || argument == "-h") {
@@ -574,17 +616,79 @@ private:
     ops::SparseMoeWeights weights_{};
 };
 
+// Two banked adapters for the shared expert's gate, up and down sites at one rank, with small
+// finite factors; the selectors route the columns as --lora-select asks.
+class SharedLoraBank {
+public:
+    SharedLoraBank(std::int32_t rank, std::int32_t tokens, LoraSelect select)
+        : planes_{make_plane(rank, kHidden, 0x51U), make_plane(kIntermediate, rank, 0x52U),
+                  make_plane(rank, kHidden, 0x53U), make_plane(kIntermediate, rank, 0x54U),
+                  make_plane(rank, kIntermediate, 0x55U), make_plane(kHidden, rank, 0x56U)},
+          selectors_(static_cast<std::size_t>(tokens) * sizeof(std::int32_t)) {
+        std::vector<std::int32_t> selectors(static_cast<std::size_t>(tokens));
+        for (std::int32_t token = 0; token < tokens; ++token) {
+            selectors[token] = select == LoraSelect::All    ? 0
+                               : select == LoraSelect::None ? -1
+                                                            : token % 2;
+        }
+        selectors_.copy_from_host(selectors.data(), selectors_.bytes);
+        lora_.adapter_index = Tensor(selectors_.p, DType::I32, {tokens});
+        lora_.group.rank          = rank;
+        lora_.group.stored_rank   = rank;
+        lora_.group.adapter_count = kAdapters;
+        lora_.group.site_count    = 3;
+        const std::array<std::pair<std::int32_t, std::int32_t>, 3> shapes{
+            {{kIntermediate, kHidden}, {kIntermediate, kHidden}, {kHidden, kIntermediate}}};
+        for (int site = 0; site < 3; ++site) {
+            const auto [n, k]   = shapes[site];
+            lora_.group.sites[site] = {planes_[2 * site].p, planes_[2 * site + 1].p, n, k,
+                                       static_cast<std::size_t>(rank) * k * 2,
+                                       static_cast<std::size_t>(n) * rank * 2};
+        }
+    }
+
+    [[nodiscard]] const ops::SparseMoeSharedLora& lora() const noexcept { return lora_; }
+
+private:
+    static constexpr std::int32_t kAdapters = 2;
+
+    static DeviceBuffer make_plane(std::int32_t rows, std::int32_t columns, std::uint32_t seed) {
+        std::vector<std::uint16_t> values(static_cast<std::size_t>(kAdapters) * rows * columns);
+        std::mt19937 random(seed);
+        std::uniform_real_distribution<float> uniform(-0.02F, 0.02F);
+        for (std::uint16_t& value : values) { value = bench::f32_to_bf16(uniform(random)); }
+        DeviceBuffer plane(values.size() * sizeof(std::uint16_t));
+        plane.copy_from_host(values.data(), plane.bytes);
+        return plane;
+    }
+
+    std::array<DeviceBuffer, 6> planes_;
+    DeviceBuffer selectors_;
+    ops::SparseMoeSharedLora lora_{};
+};
+
+std::size_t workspace_capacity(CodecProfile profile, std::int32_t tokens, std::int32_t lora_rank) {
+    return lora_rank == 0
+               ? ops::sparse_moe_workspace_capacity_bytes(gate_codec(profile), down_codec(profile),
+                                                          tokens, tokens)
+               : ops::sparse_moe_lora_workspace_capacity_bytes(
+                     gate_codec(profile), down_codec(profile), lora_rank, tokens, tokens);
+}
+
 class BenchmarkState {
 public:
     BenchmarkState(BenchmarkWeights& fixture, CodecProfile profile, std::int32_t tokens,
-                   ExpertDistribution distribution, std::uint32_t seed)
+                   ExpertDistribution distribution, std::uint32_t seed, std::int32_t lora_rank,
+                   LoraSelect lora_select)
         : fixture_(fixture), route_pattern_(make_route_pattern(tokens, distribution, seed)),
           input_(static_cast<std::size_t>(tokens) * kHidden * 2),
           residual_(static_cast<std::size_t>(tokens) * kHidden * 2),
           destination_(static_cast<std::size_t>(tokens) * kHidden * 2),
-          workspace_bytes_(ops::sparse_moe_workspace_capacity_bytes(
-              gate_codec(profile), down_codec(profile), tokens, tokens)),
+          workspace_bytes_(workspace_capacity(profile, tokens, lora_rank)),
           workspace_(workspace_bytes_) {
+        if (lora_rank != 0) {
+            lora_ = std::make_unique<SharedLoraBank>(lora_rank, tokens, lora_select);
+        }
         std::vector<std::uint16_t> input(static_cast<std::size_t>(tokens) * kHidden);
         std::vector<std::uint16_t> residual(static_cast<std::size_t>(tokens) * kHidden);
         for (std::int32_t token = 0; token < tokens; ++token) {
@@ -628,6 +732,12 @@ public:
     }
 
     void launch(cudaStream_t stream) {
+        if (lora_) {
+            ops::sparse_moe(x_, fixture_.weights(), lora_->lora(),
+                            ops::SparseMoeEpilogue::AddResidual, destination_tensor_, workspace_,
+                            stream);
+            return;
+        }
         ops::sparse_moe(x_, fixture_.weights(), ops::SparseMoeEpilogue::AddResidual,
                         destination_tensor_, workspace_, stream);
     }
@@ -640,6 +750,7 @@ private:
     DeviceBuffer destination_;
     std::size_t workspace_bytes_;
     WorkspaceArena workspace_;
+    std::unique_ptr<SharedLoraBank> lora_;
     Tensor x_;
     Tensor destination_tensor_;
 };
@@ -755,7 +866,8 @@ Stats measure_graph(BenchmarkState& state, const BodyTimedGraph& graph, CacheSta
 
 std::vector<Result> run_point(BenchmarkWeights& fixture, CodecProfile profile, std::int32_t tokens,
                               const Options& options, cudaStream_t stream) {
-    BenchmarkState state(fixture, profile, tokens, options.distribution, options.seed);
+    BenchmarkState state(fixture, profile, tokens, options.distribution, options.seed,
+                         options.lora_rank, options.lora_select);
 
     // Match the production graph lifecycle: materialize eagerly, capture from a
     // reset state, instantiate, then prime one replay before configured warmup.
@@ -783,7 +895,8 @@ std::vector<Result> run_point(BenchmarkWeights& fixture, CodecProfile profile, s
                     : measure_eager(state, cache, stream, options.warmup, options.repeat);
             results.push_back({profile, tokens, options.distribution, options.seed,
                                pattern.unique_experts, pattern.adjacent_overlap, execution, cache,
-                               stats, state.workspace_bytes()});
+                               stats, state.workspace_bytes(), options.lora_rank,
+                               options.lora_select});
         }
     }
     return results;
@@ -794,12 +907,17 @@ void print_result(const Result& result, double peak_memory_gbps) {
     const double useful_weight_gbps    = unique_weight_bytes(result) / seconds / 1.0e9;
     const double useful_weight_percent = 100.0 * useful_weight_gbps / peak_memory_gbps;
     const double tflops                = logical_flops(result.tokens) / seconds / 1.0e12;
-    std::printf("%-6s T=%-5d %-11s U=%-3d ov=%4.1f %-12s %-4s "
+    char lora[32] = "off";
+    if (result.lora_rank != 0) {
+        std::snprintf(lora, sizeof(lora), "r%d/%s", result.lora_rank,
+                      lora_select_name(result.lora_select));
+    }
+    std::printf("%-6s T=%-5d %-11s U=%-3d ov=%4.1f %-12s %-4s lora=%-9s "
                 "median=%8.3f us min=%8.3f us p95=%8.3f us "
                 "unique_weight=%7.1f GB/s (%4.1f%% peak) logical=%6.2f TFLOP/s workspace=%zu\n",
                 codec_name(result.codec), result.tokens, distribution_name(result.distribution),
                 result.unique_experts, result.adjacent_overlap, execution_name(result.execution),
-                cache_name(result.cache), result.stats.median_us, result.stats.min_us,
+                cache_name(result.cache), lora, result.stats.median_us, result.stats.min_us,
                 result.stats.p95_us, useful_weight_gbps, useful_weight_percent, tflops,
                 result.workspace_bytes);
 }
@@ -818,7 +936,8 @@ void write_csv(const std::string& path, const std::vector<Result>& results, cons
     const double peak_memory_gbps = theoretical_memory_gbps(context.device);
     stream << "codec,tokens,distribution,seed,unique_experts,adjacent_overlap,execution,"
               "timed_scope,cache,median_us,min_us,p95_us,unique_weight_gbps,"
-              "unique_weight_peak_percent,logical_tflops,workspace_bytes,warmup,repeat,"
+              "unique_weight_peak_percent,logical_tflops,workspace_bytes,lora_rank,lora_select,"
+              "warmup,repeat,"
               "flush_bytes,build_type,gpu,cuda_runtime\n";
     for (const Result& result : results) {
         const double seconds            = result.stats.median_us * 1.0e-6;
@@ -831,7 +950,8 @@ void write_csv(const std::string& path, const std::vector<Result>& results, cons
                << result.stats.min_us << ',' << result.stats.p95_us << ',' << useful_weight_gbps
                << ',' << 100.0 * useful_weight_gbps / peak_memory_gbps << ','
                << logical_flops(result.tokens) / seconds / 1.0e12 << ',' << result.workspace_bytes
-               << ',' << options.warmup << ',' << options.repeat << ',' << options.flush_bytes
+               << ',' << result.lora_rank << ',' << lora_select_name(result.lora_select) << ','
+               << options.warmup << ',' << options.repeat << ',' << options.flush_bytes
                << ','
 #ifdef NDEBUG
                << "Release"

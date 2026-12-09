@@ -11,6 +11,7 @@
 #include "ops/linear/q6/q6_rowsplit_storage.cuh"
 #include "ops/linear/w8/w8_rowsplit_storage.cuh"
 #include "ops/sparse_moe/sparse_moe_route.cuh"
+#include "ops/sparse_moe/sparse_moe_shared_lora.cuh"
 #include "ops/sparse_moe/small_t/sparse_moe_small_t.h"
 
 #include <cuda_bf16.h>
@@ -262,12 +263,13 @@ __device__ __forceinline__ void dot_two_rows(const std::uint8_t* codes, const st
     result1 = warp_reduce_sum(acc1);
 }
 
-template <class RoutedCodec>
+template <class RoutedCodec, class Correction>
 __global__ void sparse_moe_d3_nine_warp_kernel(
     const __nv_bfloat16* __restrict__ x, const int* __restrict__ ids,
     const std::uint8_t* __restrict__ routed_codes, const std::uint8_t* __restrict__ routed_high,
     const std::uint8_t* __restrict__ routed_scales, const std::uint8_t* __restrict__ shared_codes,
-    const std::uint8_t* __restrict__ shared_scales, float* __restrict__ act) {
+    const std::uint8_t* __restrict__ shared_scales, float* __restrict__ act,
+    Correction correction) {
     __shared__ __align__(16) __nv_bfloat16 x_shared[kHidden];
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -290,16 +292,24 @@ __global__ void sparse_moe_d3_nine_warp_kernel(
         dot_two_rows<W8Codec, kHidden>(shared_codes, nullptr, shared_scales, j, kIntermediate + j,
                                        x_shared, 0, kHidden, gate, up);
     }
-    if (lane == 0) { act[static_cast<std::int64_t>(warp) * kIntermediate + j] = silu(gate) * up; }
+    if (lane == 0) {
+        if constexpr (kSparseMoeCorrects<Correction>) {
+            if (warp == kTopK) {
+                lora_expand_add<0>(correction, j, 0, gate);
+                lora_expand_add<1>(correction, j, 0, up);
+            }
+        }
+        act[static_cast<std::int64_t>(warp) * kIntermediate + j] = silu(gate) * up;
+    }
 }
 
-template <class RoutedCodec, int PathsPerBlock, bool Adaptive>
+template <class RoutedCodec, int PathsPerBlock, bool Adaptive, class Correction>
 __global__ void sparse_moe_d3_path_tiled_kernel(
     const __nv_bfloat16* __restrict__ x, const int* __restrict__ token_ids,
     const std::uint8_t* __restrict__ routed_codes, const std::uint8_t* __restrict__ routed_high,
     const std::uint8_t* __restrict__ routed_scales, const std::uint8_t* __restrict__ shared_codes,
     const std::uint8_t* __restrict__ shared_scales, float* __restrict__ token_activations,
-    int tokens, const int* __restrict__ adaptive_route_jobs) {
+    int tokens, const int* __restrict__ adaptive_route_jobs, Correction correction) {
     // Three path CTAs per token/output row expose enough blocks for the 170-SM target and keep the
     // heavier shared W8 path from holding eight completed routed warps resident.
     static_assert(PathsPerBlock > 0 && (kTopK + 1) % PathsPerBlock == 0);
@@ -350,6 +360,12 @@ __global__ void sparse_moe_d3_path_tiled_kernel(
                                            kIntermediate + j, x_shared, 0, kHidden, gate, up);
         }
         if (lane == 0) {
+            if constexpr (kSparseMoeCorrects<Correction>) {
+                if (path == kTopK) {
+                    lora_expand_add<0>(correction, j, token, gate);
+                    lora_expand_add<1>(correction, j, token, up);
+                }
+            }
             token_activations[(static_cast<std::int64_t>(token) * (kTopK + 1) + path) *
                                   kIntermediate +
                               j] = silu(gate) * up;
@@ -409,14 +425,14 @@ __device__ __forceinline__ void dot_fp32_rows(const std::uint8_t* codes, const s
     for (int row = 0; row < Rows; ++row) { result[row] = warp_reduce_sum(acc[row]); }
 }
 
-template <class RoutedCodec, int Rows>
+template <class RoutedCodec, int Rows, class Correction>
 __global__ void sparse_moe_d4_nine_warp_kernel(
     const int* __restrict__ ids, const float* __restrict__ alpha,
     const float* __restrict__ shared_scale, const float* __restrict__ act,
     const std::uint8_t* __restrict__ routed_codes, const std::uint8_t* __restrict__ routed_high,
     const std::uint8_t* __restrict__ routed_scales, const std::uint8_t* __restrict__ shared_codes,
     const std::uint8_t* __restrict__ shared_scales, __nv_bfloat16* __restrict__ destination,
-    int accumulate) {
+    int accumulate, Correction correction) {
     __shared__ float paths[kTopK + 1][Rows];
     pdl::wait_for_dependencies();
     const int warp     = static_cast<int>(threadIdx.x) >> 5;
@@ -439,6 +455,12 @@ __global__ void sparse_moe_d4_nine_warp_kernel(
                                      act + static_cast<std::int64_t>(kTopK) * kIntermediate, 0,
                                      kIntermediate / W8Codec::kGroupK, dot);
         if (lane == 0) {
+            if constexpr (kSparseMoeCorrects<Correction>) {
+#pragma unroll
+                for (int row = 0; row < Rows; ++row) {
+                    lora_expand_add<0>(correction, row_base + row, 0, dot[row]);
+                }
+            }
 #pragma unroll
             for (int row = 0; row < Rows; ++row) { paths[kTopK][row] = *shared_scale * dot[row]; }
         }
@@ -452,14 +474,15 @@ __global__ void sparse_moe_d4_nine_warp_kernel(
     }
 }
 
-template <class RoutedCodec, int Rows, bool Adaptive>
+template <class RoutedCodec, int Rows, bool Adaptive, class Correction>
 __global__ void sparse_moe_d4_token_kernel(
     const int* __restrict__ token_ids, const float* __restrict__ token_alpha,
     const float* __restrict__ shared_scale, const float* __restrict__ token_activations,
     const std::uint8_t* __restrict__ routed_codes, const std::uint8_t* __restrict__ routed_high,
     const std::uint8_t* __restrict__ routed_scales, const std::uint8_t* __restrict__ shared_codes,
     const std::uint8_t* __restrict__ shared_scales, __nv_bfloat16* __restrict__ destination,
-    int tokens, const int* __restrict__ adaptive_route_jobs, int accumulate) {
+    int tokens, const int* __restrict__ adaptive_route_jobs, int accumulate,
+    Correction correction) {
     // Token is a grid dimension rather than an in-CTA serial loop. Rows lets one routed-weight
     // stream serve adjacent outputs while retaining the deterministic rank-order FP32 epilogue.
     __shared__ float paths[kTopK + 1][Rows];
@@ -499,6 +522,12 @@ __global__ void sparse_moe_d4_token_kernel(
                                          act + static_cast<std::int64_t>(kTopK) * kIntermediate, 0,
                                          kIntermediate / W8Codec::kGroupK, dot);
             if (lane == 0) {
+                if constexpr (kSparseMoeCorrects<Correction>) {
+#pragma unroll
+                    for (int row = 0; row < Rows; ++row) {
+                        lora_expand_add<0>(correction, row_base + row, token, dot[row]);
+                    }
+                }
 #pragma unroll
                 for (int row = 0; row < Rows; ++row) {
                     paths[kTopK][row] = shared_scale[token] * dot[row];
@@ -529,7 +558,8 @@ void launch_d1(const Tensor& x, const Weight& router_shared_gate,
 
 template <class Codec>
 void launch_d3_dependent_codec(const Tensor& x, const SparseMoeWeights& weights,
-                               const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream) {
+                               const SparseMoeDecodeWorkspace& workspace,
+                               const LoraExpand* gate_up, cudaStream_t stream) {
     const auto* input         = static_cast<const __nv_bfloat16*>(x.data);
     const auto* ids           = static_cast<const int*>(workspace.ids.data);
     auto* act                 = static_cast<float*>(workspace.scratch.data);
@@ -538,14 +568,17 @@ void launch_d3_dependent_codec(const Tensor& x, const SparseMoeWeights& weights,
     const auto* routed_scales = static_cast<const std::uint8_t*>(weights.routed_gate_up.scales);
     const auto* shared_codes  = static_cast<const std::uint8_t*>(weights.shared_gate_up.qdata);
     const auto* shared_scales = static_cast<const std::uint8_t*>(weights.shared_gate_up.scales);
-    CUDA_CHECK(pdl::launch_dependent(
-        {dim3(kIntermediate), dim3(9 * 32), 0, stream}, sparse_moe_d3_nine_warp_kernel<Codec>,
-        input, ids, routed_codes, routed_high, routed_scales, shared_codes, shared_scales, act));
+    with_sparse_moe_correction(gate_up, [&]<class Correction>(Correction correction) {
+        CUDA_CHECK(pdl::launch_dependent({dim3(kIntermediate), dim3(9 * 32), 0, stream},
+                                         sparse_moe_d3_nine_warp_kernel<Codec, Correction>, input,
+                                         ids, routed_codes, routed_high, routed_scales,
+                                         shared_codes, shared_scales, act, correction));
+    });
 }
 
 void launch_d2_d3(const Tensor& x, const SparseMoeWeights& weights,
                   const SparseMoeDecodeWorkspace& workspace, std::uint32_t* route_counts,
-                  cudaStream_t stream) {
+                  const LoraExpand* gate_up, cudaStream_t stream) {
     const auto* scores = static_cast<const float*>(workspace.scratch.data);
     auto* ids          = static_cast<int*>(workspace.ids.data);
     auto* alpha        = static_cast<float*>(workspace.alpha.data);
@@ -556,13 +589,13 @@ void launch_d2_d3(const Tensor& x, const SparseMoeWeights& weights,
 
     switch (weights.routed_gate_up.qtype) {
     case QType::Q4G64_F16S:
-        launch_d3_dependent_codec<Q4Codec>(x, weights, workspace, stream);
+        launch_d3_dependent_codec<Q4Codec>(x, weights, workspace, gate_up, stream);
         return;
     case QType::NL4B256_F16S:
-        launch_d3_dependent_codec<Nl4Codec>(x, weights, workspace, stream);
+        launch_d3_dependent_codec<Nl4Codec>(x, weights, workspace, gate_up, stream);
         return;
     case QType::W8G32_F16S:
-        launch_d3_dependent_codec<W8Codec>(x, weights, workspace, stream);
+        launch_d3_dependent_codec<W8Codec>(x, weights, workspace, gate_up, stream);
         return;
     default:
         throw std::invalid_argument("sparse_moe: unsupported D3 codec");
@@ -572,7 +605,7 @@ void launch_d2_d3(const Tensor& x, const SparseMoeWeights& weights,
 template <class Codec>
 void launch_d4_dependent_codec(const SparseMoeWeights& weights, Tensor& destination,
                                const SparseMoeDecodeWorkspace& workspace, bool accumulate,
-                               cudaStream_t stream) {
+                               const LoraExpand* down, cudaStream_t stream) {
     const auto* ids           = static_cast<const int*>(workspace.ids.data);
     const auto* alpha         = static_cast<const float*>(workspace.alpha.data);
     const auto* shared_scale  = static_cast<const float*>(workspace.shared_scale.data);
@@ -583,25 +616,30 @@ void launch_d4_dependent_codec(const SparseMoeWeights& weights, Tensor& destinat
     const auto* shared_codes  = static_cast<const std::uint8_t*>(weights.shared_down.qdata);
     const auto* shared_scales = static_cast<const std::uint8_t*>(weights.shared_down.scales);
     auto* output              = static_cast<__nv_bfloat16*>(destination.data);
-    CUDA_CHECK(pdl::launch_dependent({dim3(kHidden), dim3(9 * 32), 0, stream},
-                                     sparse_moe_d4_nine_warp_kernel<Codec, 1>, ids, alpha,
-                                     shared_scale, act, routed_codes, routed_high, routed_scales,
-                                     shared_codes, shared_scales, output,
-                                     static_cast<int>(accumulate)));
+    with_sparse_moe_correction(down, [&]<class Correction>(Correction correction) {
+        CUDA_CHECK(pdl::launch_dependent({dim3(kHidden), dim3(9 * 32), 0, stream},
+                                         sparse_moe_d4_nine_warp_kernel<Codec, 1, Correction>, ids,
+                                         alpha, shared_scale, act, routed_codes, routed_high,
+                                         routed_scales, shared_codes, shared_scales, output,
+                                         static_cast<int>(accumulate), correction));
+    });
 }
 
 void launch_d4_dependent(const SparseMoeWeights& weights, Tensor& destination,
                          const SparseMoeDecodeWorkspace& workspace, bool accumulate,
-                         cudaStream_t stream) {
+                         const LoraExpand* down, cudaStream_t stream) {
     switch (weights.routed_down.qtype) {
     case QType::Q5G64_F16S:
-        launch_d4_dependent_codec<Q5Codec>(weights, destination, workspace, accumulate, stream);
+        launch_d4_dependent_codec<Q5Codec>(weights, destination, workspace, accumulate, down,
+                                       stream);
         return;
     case QType::Q6G64_F16S:
-        launch_d4_dependent_codec<Q6Codec>(weights, destination, workspace, accumulate, stream);
+        launch_d4_dependent_codec<Q6Codec>(weights, destination, workspace, accumulate, down,
+                                       stream);
         return;
     case QType::W8G32_F16S:
-        launch_d4_dependent_codec<W8Codec>(weights, destination, workspace, accumulate, stream);
+        launch_d4_dependent_codec<W8Codec>(weights, destination, workspace, accumulate, down,
+                                       stream);
         return;
     default:
         throw std::invalid_argument("sparse_moe: unsupported D4 codec");
@@ -611,7 +649,7 @@ void launch_d4_dependent(const SparseMoeWeights& weights, Tensor& destination,
 template <class Codec, int PathsPerBlock, bool Adaptive>
 void launch_d3_small_t_paths(const Tensor& x, const SparseMoeWeights& weights, const int* token_ids,
                              float* token_activations, std::int32_t tokens, cudaStream_t stream,
-                             const int* adaptive_route_jobs) {
+                             const int* adaptive_route_jobs, const LoraExpand* gate_up) {
     constexpr int kPathBlocks = (kTopK + 1) / PathsPerBlock;
     const auto* input         = static_cast<const __nv_bfloat16*>(x.data);
     const auto* routed_codes  = static_cast<const std::uint8_t*>(weights.routed_gate_up.qdata);
@@ -619,38 +657,40 @@ void launch_d3_small_t_paths(const Tensor& x, const SparseMoeWeights& weights, c
     const auto* routed_scales = static_cast<const std::uint8_t*>(weights.routed_gate_up.scales);
     const auto* shared_codes  = static_cast<const std::uint8_t*>(weights.shared_gate_up.qdata);
     const auto* shared_scales = static_cast<const std::uint8_t*>(weights.shared_gate_up.scales);
-    if constexpr (Adaptive) {
-        sparse_moe_d3_path_tiled_kernel<Codec, PathsPerBlock, true>
-            <<<kAdaptiveD3Blocks, PathsPerBlock * 32, 0, stream>>>(
-                input, token_ids, routed_codes, routed_high, routed_scales, shared_codes,
-                shared_scales, token_activations, tokens, adaptive_route_jobs);
-        CUDA_CHECK(cudaGetLastError());
-    } else {
-        CUDA_CHECK(pdl::launch_dependent(
-            {dim3(kIntermediate, tokens * kPathBlocks), dim3(PathsPerBlock * 32), 0, stream},
-            sparse_moe_d3_path_tiled_kernel<Codec, PathsPerBlock, false>, input, token_ids,
-            routed_codes, routed_high, routed_scales, shared_codes, shared_scales,
-            token_activations, tokens, nullptr));
-    }
+    with_sparse_moe_correction(gate_up, [&]<class Correction>(Correction correction) {
+        if constexpr (Adaptive) {
+            sparse_moe_d3_path_tiled_kernel<Codec, PathsPerBlock, true, Correction>
+                <<<kAdaptiveD3Blocks, PathsPerBlock * 32, 0, stream>>>(
+                    input, token_ids, routed_codes, routed_high, routed_scales, shared_codes,
+                    shared_scales, token_activations, tokens, adaptive_route_jobs, correction);
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(kIntermediate, tokens * kPathBlocks), dim3(PathsPerBlock * 32), 0, stream},
+                sparse_moe_d3_path_tiled_kernel<Codec, PathsPerBlock, false, Correction>, input,
+                token_ids, routed_codes, routed_high, routed_scales, shared_codes, shared_scales,
+                token_activations, tokens, nullptr, correction));
+        }
+    });
 }
 
 template <class Codec, bool Adaptive>
 void launch_d3_small_t_codec(const Tensor& x, const SparseMoeWeights& weights, const int* token_ids,
                              float* token_activations, std::int32_t tokens,
                              SparseMoeSmallTD3Schedule schedule, cudaStream_t stream,
-                             const int* adaptive_route_jobs) {
+                             const int* adaptive_route_jobs, const LoraExpand* gate_up) {
     switch (schedule) {
     case SparseMoeSmallTD3Schedule::Paths1:
         launch_d3_small_t_paths<Codec, 1, Adaptive>(x, weights, token_ids, token_activations,
-                                                    tokens, stream, adaptive_route_jobs);
+                                                    tokens, stream, adaptive_route_jobs, gate_up);
         return;
     case SparseMoeSmallTD3Schedule::Paths3:
         launch_d3_small_t_paths<Codec, 3, Adaptive>(x, weights, token_ids, token_activations,
-                                                    tokens, stream, adaptive_route_jobs);
+                                                    tokens, stream, adaptive_route_jobs, gate_up);
         return;
     case SparseMoeSmallTD3Schedule::Paths9:
         launch_d3_small_t_paths<Codec, 9, Adaptive>(x, weights, token_ids, token_activations,
-                                                    tokens, stream, adaptive_route_jobs);
+                                                    tokens, stream, adaptive_route_jobs, gate_up);
         return;
     }
     throw std::logic_error("sparse_moe: unknown small-T D3 schedule");
@@ -661,17 +701,19 @@ void launch_d4_small_t_rows(const SparseMoeWeights& weights, Tensor& destination
                             const int* token_ids, const float* token_alpha,
                             const float* shared_scale, const float* token_activations,
                             std::int32_t tokens, bool accumulate, cudaStream_t stream,
-                            const int* adaptive_route_jobs) {
+                            const int* adaptive_route_jobs, const LoraExpand* down) {
     const dim3 grid = Adaptive ? dim3(kAdaptiveD4Blocks) : dim3(kHidden / Rows, tokens);
-    sparse_moe_d4_token_kernel<Codec, Rows, Adaptive><<<grid, 9 * 32, 0, stream>>>(
-        token_ids, token_alpha, shared_scale, token_activations,
-        static_cast<const std::uint8_t*>(weights.routed_down.qdata),
-        static_cast<const std::uint8_t*>(weights.routed_down.qhigh),
-        static_cast<const std::uint8_t*>(weights.routed_down.scales),
-        static_cast<const std::uint8_t*>(weights.shared_down.qdata),
-        static_cast<const std::uint8_t*>(weights.shared_down.scales),
-        static_cast<__nv_bfloat16*>(destination.data), tokens, adaptive_route_jobs,
-        static_cast<int>(accumulate));
+    with_sparse_moe_correction(down, [&]<class Correction>(Correction correction) {
+        sparse_moe_d4_token_kernel<Codec, Rows, Adaptive, Correction><<<grid, 9 * 32, 0, stream>>>(
+            token_ids, token_alpha, shared_scale, token_activations,
+            static_cast<const std::uint8_t*>(weights.routed_down.qdata),
+            static_cast<const std::uint8_t*>(weights.routed_down.qhigh),
+            static_cast<const std::uint8_t*>(weights.routed_down.scales),
+            static_cast<const std::uint8_t*>(weights.shared_down.qdata),
+            static_cast<const std::uint8_t*>(weights.shared_down.scales),
+            static_cast<__nv_bfloat16*>(destination.data), tokens, adaptive_route_jobs,
+            static_cast<int>(accumulate), correction);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -681,22 +723,22 @@ void launch_d4_small_t_codec(const SparseMoeWeights& weights, Tensor& destinatio
                              const float* shared_scale, const float* token_activations,
                              std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
                              bool accumulate, cudaStream_t stream,
-                             const int* adaptive_route_jobs) {
+                             const int* adaptive_route_jobs, const LoraExpand* down) {
     switch (schedule) {
     case SparseMoeSmallTD4Schedule::Rows1:
         launch_d4_small_t_rows<Codec, 1, Adaptive>(weights, destination, token_ids, token_alpha,
                                                    shared_scale, token_activations, tokens, accumulate,
-                                                   stream, adaptive_route_jobs);
+                                                   stream, adaptive_route_jobs, down);
         return;
     case SparseMoeSmallTD4Schedule::Rows2:
         launch_d4_small_t_rows<Codec, 2, Adaptive>(weights, destination, token_ids, token_alpha,
                                                    shared_scale, token_activations, tokens, accumulate,
-                                                   stream, adaptive_route_jobs);
+                                                   stream, adaptive_route_jobs, down);
         return;
     case SparseMoeSmallTD4Schedule::Rows4:
         launch_d4_small_t_rows<Codec, 4, Adaptive>(weights, destination, token_ids, token_alpha,
                                                    shared_scale, token_activations, tokens, accumulate,
-                                                   stream, adaptive_route_jobs);
+                                                   stream, adaptive_route_jobs, down);
         return;
     }
     throw std::logic_error("sparse_moe: unknown small-T D4 schedule");
@@ -707,29 +749,30 @@ void launch_d4_small_t_codec(const SparseMoeWeights& weights, Tensor& destinatio
 void sparse_moe_decode_launch_d3_small_t(const Tensor& x, const SparseMoeWeights& weights,
                                          const int* token_ids, float* token_activations,
                                          std::int32_t tokens, SparseMoeSmallTD3Schedule schedule,
-                                         cudaStream_t stream, const int* adaptive_route_jobs) {
+                                         cudaStream_t stream, const int* adaptive_route_jobs,
+                                         const LoraExpand* gate_up) {
     switch (weights.routed_gate_up.qtype) {
     case QType::Q4G64_F16S:
         if (adaptive_route_jobs == nullptr) {
             launch_d3_small_t_codec<Q4Codec, false>(x, weights, token_ids, token_activations,
-                                                    tokens, schedule, stream, nullptr);
+                                                    tokens, schedule, stream, nullptr, gate_up);
         } else {
             launch_d3_small_t_codec<Q4Codec, true>(x, weights, token_ids, token_activations, tokens,
-                                                   schedule, stream, adaptive_route_jobs);
+                                                   schedule, stream, adaptive_route_jobs, gate_up);
         }
         return;
     case QType::NL4B256_F16S:
         if (adaptive_route_jobs == nullptr) {
             launch_d3_small_t_codec<Nl4Codec, false>(x, weights, token_ids, token_activations,
-                                                     tokens, schedule, stream, nullptr);
+                                                     tokens, schedule, stream, nullptr, gate_up);
         } else {
             launch_d3_small_t_codec<Nl4Codec, true>(x, weights, token_ids, token_activations,
-                                                    tokens, schedule, stream, adaptive_route_jobs);
+                                                    tokens, schedule, stream, adaptive_route_jobs, gate_up);
         }
         return;
     case QType::W8G32_F16S:
         launch_d3_small_t_codec<W8Codec, false>(x, weights, token_ids, token_activations, tokens,
-                                                schedule, stream, nullptr);
+                                                schedule, stream, nullptr, gate_up);
         return;
     default:
         throw std::invalid_argument("sparse_moe: unsupported small-T D3 codec");
@@ -741,36 +784,36 @@ void sparse_moe_decode_launch_d4_small_t(const SparseMoeWeights& weights, Tensor
                                          const float* shared_scale, const float* token_activations,
                                          std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
                                          bool accumulate, cudaStream_t stream,
-                                         const int* adaptive_route_jobs) {
+                                         const int* adaptive_route_jobs, const LoraExpand* down) {
     switch (weights.routed_down.qtype) {
     case QType::Q5G64_F16S:
         if (adaptive_route_jobs == nullptr) {
             launch_d4_small_t_codec<Q5Codec, false>(weights, destination, token_ids, token_alpha,
                                                     shared_scale, token_activations, tokens,
-                                                    schedule, accumulate, stream, nullptr);
+                                                    schedule, accumulate, stream, nullptr, down);
         } else {
             launch_d4_small_t_codec<Q5Codec, true>(weights, destination, token_ids, token_alpha,
                                                    shared_scale, token_activations, tokens,
                                                    schedule, accumulate, stream,
-                                                   adaptive_route_jobs);
+                                                   adaptive_route_jobs, down);
         }
         return;
     case QType::Q6G64_F16S:
         if (adaptive_route_jobs == nullptr) {
             launch_d4_small_t_codec<Q6Codec, false>(weights, destination, token_ids, token_alpha,
                                                     shared_scale, token_activations, tokens,
-                                                    schedule, accumulate, stream, nullptr);
+                                                    schedule, accumulate, stream, nullptr, down);
         } else {
             launch_d4_small_t_codec<Q6Codec, true>(weights, destination, token_ids, token_alpha,
                                                    shared_scale, token_activations, tokens,
                                                    schedule, accumulate, stream,
-                                                   adaptive_route_jobs);
+                                                   adaptive_route_jobs, down);
         }
         return;
     case QType::W8G32_F16S:
         launch_d4_small_t_codec<W8Codec, false>(weights, destination, token_ids, token_alpha,
                                                 shared_scale, token_activations, tokens, schedule,
-                                                accumulate, stream, nullptr);
+                                                accumulate, stream, nullptr, down);
         return;
     default:
         throw std::invalid_argument("sparse_moe: unsupported small-T D4 codec");
@@ -779,10 +822,18 @@ void sparse_moe_decode_launch_d4_small_t(const SparseMoeWeights& weights, Tensor
 
 void sparse_moe_decode_launch(const Tensor& x, const SparseMoeWeights& weights, Tensor& destination,
                               const SparseMoeDecodeWorkspace& workspace,
-                              std::uint32_t* route_counts, bool accumulate, cudaStream_t stream) {
+                              std::uint32_t* route_counts, bool accumulate, cudaStream_t stream,
+                              const SparseMoeSharedCorrection* lora) {
     launch_d1(x, weights.router_shared_gate, workspace, stream);
-    launch_d2_d3(x, weights, workspace, route_counts, stream);
-    launch_d4_dependent(weights, destination, workspace, accumulate, stream);
+    launch_d2_d3(x, weights, workspace, route_counts, sparse_moe_gate_up_correction(lora), stream);
+    const LoraExpand* down = sparse_moe_down_correction(lora);
+    if (down != nullptr) {
+        // D3 left the shared SwiGLU result in row 8 of the [9,512] activations.
+        sparse_moe_shared_down_shrink_launch(
+            *lora, static_cast<const float*>(workspace.scratch.data) + kTopK * kIntermediate,
+            (kTopK + 1) * kIntermediate, 1, SparseMoeShrinkRoute::Always, nullptr, stream);
+    }
+    launch_d4_dependent(weights, destination, workspace, accumulate, down, stream);
 }
 
 } // namespace ninfer::ops::detail
