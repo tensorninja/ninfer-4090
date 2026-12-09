@@ -127,24 +127,53 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
     out.stats_.device_capacity_bytes = capacity;
     out.stats_.tensor_count          = plan.device_objects.size();
     out.stats_.resource_count        = plan.host_objects.size();
+
+    // Mapped and pinned tensors are read into page-locked host RAM before the device upload. A
+    // large mapped table takes seconds, mostly in first-touch page faults, so the copy reports
+    // its own progress phase and runs before its pages are locked.
+    std::uint64_t host_total = 0;
+    for (const auto* objects : {&plan.mapped_objects, &plan.pinned_objects}) {
+        for (const auto& p : *objects) {
+            host_total = checked_add(host_total, p.bytes, "host tensor byte count overflows u64");
+        }
+    }
+    std::uint64_t host_copied = 0;
+    const auto publish_host   = [&] {
+        if (progress != nullptr && progress->callback) {
+            progress->callback("host-weights", host_copied, host_total);
+        }
+    };
+    const auto copy_host = [&](std::byte* destination, std::span<const std::byte> source) {
+        for (std::size_t offset = 0; offset < source.size(); offset += kSlotBytes) {
+            const std::size_t amount = std::min(kSlotBytes, source.size() - offset);
+            std::memcpy(destination + offset, source.data() + offset, amount);
+            host_copied += amount;
+            publish_host();
+        }
+        out.stats_.file_bytes =
+            checked_add(out.stats_.file_bytes, source.size(), "artifact read bytes overflow u64");
+    };
+    if (host_total != 0) { publish_host(); }
+
     if (plan.mapped_capacity_bytes != 0) {
         if (plan.mapped_capacity_bytes > static_cast<std::uint64_t>(SIZE_MAX)) {
             throw ArtifactError("mapped-host tensor backing size is invalid");
         }
         out.mapped_ = std::make_unique<MappedPinnedHostBuffer>(
-            static_cast<std::size_t>(plan.mapped_capacity_bytes));
+            static_cast<std::size_t>(plan.mapped_capacity_bytes),
+            [&](std::span<std::byte> mapped) {
+                for (const auto& p : plan.mapped_objects) {
+                    const auto payload = reader.payload(reader.objects().at(p.object.index));
+                    if (payload.data.size() != p.bytes || p.offset > mapped.size() ||
+                        p.bytes > mapped.size() - p.offset) {
+                        throw ArtifactError("invalid mapped-host tensor placement");
+                    }
+                    copy_host(mapped.data() + p.offset, payload.data);
+                }
+            });
         for (const auto& p : plan.mapped_objects) {
-            const auto payload = reader.payload(reader.objects().at(p.object.index));
-            if (payload.data.size() != p.bytes || p.offset > out.mapped_->size() ||
-                p.bytes > out.mapped_->size() - p.offset) {
-                throw ArtifactError("invalid mapped-host tensor placement");
-            }
-            std::memcpy(static_cast<std::byte*>(out.mapped_->data()) + p.offset,
-                        payload.data.data(), p.bytes);
             out.objects_.at(p.object.index).device =
                 static_cast<std::byte*>(out.mapped_->device_data()) + p.offset;
-            out.stats_.file_bytes =
-                checked_add(out.stats_.file_bytes, p.bytes, "artifact read bytes overflow u64");
         }
         out.stats_.mapped_host_bytes = plan.mapped_capacity_bytes;
         out.stats_.tensor_count += plan.mapped_objects.size();
@@ -161,9 +190,7 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
                 p.bytes > out.pinned_->size() - p.offset) {
                 throw ArtifactError("invalid pinned tensor placement");
             }
-            std::memcpy(static_cast<std::byte*>(out.pinned_->data()) + p.offset,
-                        payload.data.data(), p.bytes);
-            out.stats_.file_bytes += p.bytes;
+            copy_host(static_cast<std::byte*>(out.pinned_->data()) + p.offset, payload.data);
         }
         out.stats_.tensor_count += plan.pinned_objects.size();
     }

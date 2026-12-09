@@ -5,7 +5,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
+#include <span>
 
 namespace ninfer {
 
@@ -132,7 +134,11 @@ private:
 // modify it on the host) until all stream/graph consumers have finished.
 class MappedPinnedHostBuffer {
 public:
-    explicit MappedPinnedHostBuffer(std::size_t bytes);
+    // `fill` writes the initial contents into pageable memory before the pages are locked, so
+    // the page faults of a multi-GiB buffer happen inside it, where its caller can report
+    // progress. Bytes `fill` leaves unwritten are zero.
+    explicit MappedPinnedHostBuffer(std::size_t bytes,
+                                    const std::function<void(std::span<std::byte>)>& fill = {});
     ~MappedPinnedHostBuffer();
     MappedPinnedHostBuffer(const MappedPinnedHostBuffer&)            = delete;
     MappedPinnedHostBuffer& operator=(const MappedPinnedHostBuffer&) = delete;
@@ -146,6 +152,8 @@ public:
     std::size_t size() const noexcept { return bytes_; }
 
 private:
+    void release() noexcept;
+
     void* host_        = nullptr;
     void* device_      = nullptr;
     std::size_t bytes_ = 0;

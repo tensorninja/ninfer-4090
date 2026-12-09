@@ -1,6 +1,7 @@
 #include "core/arena.h"
 
 #include <cuda_runtime.h>
+#include <sys/mman.h>
 
 #include <cstdio>
 #include <limits>
@@ -297,19 +298,40 @@ void* PinnedHostBuffer::data() const noexcept { return data_; }
 
 std::size_t PinnedHostBuffer::size() const noexcept { return size_; }
 
-MappedPinnedHostBuffer::MappedPinnedHostBuffer(std::size_t bytes) : bytes_(bytes) {
+MappedPinnedHostBuffer::MappedPinnedHostBuffer(
+    std::size_t bytes, const std::function<void(std::span<std::byte>)>& fill)
+    : bytes_(bytes) {
     if (!bytes) throw std::invalid_argument("mapped host allocation must be nonempty");
-    auto err = cudaHostAlloc(&host_, bytes, cudaHostAllocMapped);
-    if (err != cudaSuccess)
-        throw std::runtime_error(cuda_error_message("cudaHostAlloc(mapped)", err));
-    err = cudaHostGetDevicePointer(&device_, host_, 0);
-    if (err != cudaSuccess) {
-        free_pinned(host_);
-        throw std::runtime_error(cuda_error_message("cudaHostGetDevicePointer", err));
+    void* memory = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) throw std::bad_alloc();
+    host_ = memory;
+    try {
+        if (fill) { fill(std::span<std::byte>(static_cast<std::byte*>(host_), bytes)); }
+        auto err = cudaHostRegister(host_, bytes, cudaHostRegisterMapped);
+        if (err != cudaSuccess) {
+            throw std::runtime_error(cuda_error_message("cudaHostRegister(mapped)", err));
+        }
+        err = cudaHostGetDevicePointer(&device_, host_, 0);
+        if (err != cudaSuccess) {
+            log_cuda_error("cudaHostUnregister", cudaHostUnregister(host_));
+            throw std::runtime_error(cuda_error_message("cudaHostGetDevicePointer", err));
+        }
+    } catch (...) {
+        ::munmap(host_, bytes);
+        host_ = nullptr;
+        throw;
     }
 }
 
-MappedPinnedHostBuffer::~MappedPinnedHostBuffer() { free_pinned(host_); }
+MappedPinnedHostBuffer::~MappedPinnedHostBuffer() { release(); }
+
+void MappedPinnedHostBuffer::release() noexcept {
+    if (host_ == nullptr) { return; }
+    log_cuda_error("cudaHostUnregister", cudaHostUnregister(host_));
+    ::munmap(host_, bytes_);
+    host_   = nullptr;
+    device_ = nullptr;
+}
 
 MappedPinnedHostBuffer::MappedPinnedHostBuffer(MappedPinnedHostBuffer&& other) noexcept {
     *this = std::move(other);
@@ -317,7 +339,7 @@ MappedPinnedHostBuffer::MappedPinnedHostBuffer(MappedPinnedHostBuffer&& other) n
 
 MappedPinnedHostBuffer& MappedPinnedHostBuffer::operator=(MappedPinnedHostBuffer&& other) noexcept {
     if (this != &other) {
-        free_pinned(host_);
+        release();
         host_   = std::exchange(other.host_, nullptr);
         device_ = std::exchange(other.device_, nullptr);
         bytes_  = std::exchange(other.bytes_, 0);

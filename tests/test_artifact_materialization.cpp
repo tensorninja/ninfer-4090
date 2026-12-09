@@ -12,6 +12,10 @@
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <vector>
 
 namespace {
 
@@ -157,7 +161,20 @@ int main() {
                 "binder produced the wrong materialization plan");
 
         ninfer::DeviceContext device(0);
-        auto materialized = ninfer::artifact::materialize(reader, plan, device);
+        std::vector<std::tuple<std::string, std::uint64_t, std::uint64_t>> events;
+        ninfer::artifact::LoadProgress progress{
+            .callback = [&](std::string_view phase, std::uint64_t done, std::uint64_t total) {
+                events.emplace_back(std::string(phase), done, total);
+            }};
+        auto materialized = ninfer::artifact::materialize(reader, plan, device, &progress);
+
+        // Host RAM reads report their own phase, from zero to every mapped byte, before the upload.
+        const std::uint64_t mapped_bytes = kMappedTensor.size();
+        require(events.size() >= 3 && events[0] == std::tuple("host-weights", std::uint64_t{0}, mapped_bytes) &&
+                    events[1] == std::tuple("host-weights", mapped_bytes, mapped_bytes) &&
+                    std::get<0>(events[2]) == "weights" &&
+                    std::get<0>(events.back()) == "weights",
+                "load progress phases are missing or out of order");
 
         std::array<std::byte, kTensor.size()> copied{};
         CUDA_CHECK(cudaMemcpy(copied.data(), materialized.device_data(tensor), copied.size(),
