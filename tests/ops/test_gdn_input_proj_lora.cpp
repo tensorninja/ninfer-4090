@@ -74,6 +74,9 @@ int main() {
         int failures = run(gdn_op(), parents, cases, 4401U);
         failures += run_call_invariance(gdn_op(), parents, ops::LinearPolicy::AllowA8,
                                         kInvarianceWidth, kInvarianceWindows, true, 4411U);
+        failures += run_call_invariance(gdn_op(), parents, ops::LinearPolicy::A16Only,
+                                        kDecodeInvarianceWidth, kDecodeInvarianceWindows, true,
+                                        4413U);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " GdnInputProj LoRA correctness\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

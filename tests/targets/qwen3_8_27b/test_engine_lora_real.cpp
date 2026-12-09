@@ -202,6 +202,14 @@ int verify_zero_adapter_is_neutral(ninfer::Engine& engine) {
 // indexing by the wrong one is indistinguishable. Staggering the output lengths retires lanes at
 // different rounds, which leaves the surviving lane set non-contiguous and forces row != lane for
 // most of the run.
+//
+// The reference for a lane is not its sequential run. Decode at T = 1 takes the GEMV routes of the
+// Q4 gate/up and Q5 residual projections and T >= 2 the small-T tensor-core route, so a token's
+// bits depend on how many lanes shared its round, adapter or not, and a near-tie can flip a greedy
+// token. The reference is the same batch with every lane on that lane's adapter: identical
+// lengths retire lanes at identical rounds, so each lane sees the same call widths, and the
+// small-T route computes every column on its own. Only the other lanes' adapters differ, and a
+// lane that read another row's selector would pick one of them up.
 int verify_mixed_adapter_batch(ninfer::Engine& engine) {
     struct Arm {
         std::optional<std::string> adapter;
@@ -210,31 +218,60 @@ int verify_mixed_adapter_batch(ninfer::Engine& engine) {
     const std::vector<Arm> arms{{std::nullopt, 2}, {kTrainedName, 8}, {kZeroName, 4},
                                 {kTrainedName, 6}};
 
-    // Sequential references first, one request in flight at a time.
-    std::vector<std::vector<ninfer::TokenId>> sequential;
-    sequential.reserve(arms.size());
-    for (const Arm& arm : arms) { sequential.push_back(run(engine, arm.tokens, arm.adapter)); }
+    // Submitting every request before waiting on any is what puts them in one round; `submit`
+    // establishes queue membership synchronously and `wait` consumes independently. Prompts are
+    // prepared first so the submissions land together.
+    const auto run_batch = [&](const auto& adapter_of) {
+        std::vector<ninfer::PreparedPrompt> prompts;
+        prompts.reserve(arms.size());
+        for (std::size_t index = 0; index < arms.size(); ++index) {
+            prompts.push_back(engine.prepare(chat_prompt()));
+        }
+        std::vector<ninfer::GenerationHandle> handles;
+        handles.reserve(arms.size());
+        for (std::size_t index = 0; index < arms.size(); ++index) {
+            handles.push_back(engine.submit(std::move(prompts[index]),
+                                            greedy(arms[index].tokens, adapter_of(index))));
+        }
+        std::vector<std::vector<ninfer::TokenId>> outputs;
+        outputs.reserve(arms.size());
+        for (ninfer::GenerationHandle& handle : handles) {
+            outputs.push_back(handle.wait().generated_token_ids);
+        }
+        return outputs;
+    };
+
+    // One uniform batch per distinct adapter; lane i of the batch on arm i's adapter is its
+    // reference.
+    std::vector<std::vector<ninfer::TokenId>> reference(arms.size());
+    for (std::size_t index = 0; index < arms.size(); ++index) {
+        if (!reference[index].empty()) { continue; }
+        const std::optional<std::string>& adapter = arms[index].adapter;
+        const auto uniform = run_batch([&](std::size_t) { return adapter; });
+        for (std::size_t lane = index; lane < arms.size(); ++lane) {
+            if (arms[lane].adapter == adapter) { reference[lane] = uniform[lane]; }
+        }
+    }
     // Without a real difference between the arms, a routing fault would be undetectable below.
-    if (sequential[0] == std::vector<ninfer::TokenId>(sequential[1].begin(),
-                                                      sequential[1].begin() + 2)) {
+    if (reference[0] ==
+        std::vector<ninfer::TokenId>(reference[1].begin(), reference[1].begin() + 2)) {
         std::cerr << "mixed-batch check is inert: base and trained agree on this prompt\n";
         return 1;
     }
 
-    // Submitting every request before waiting on any is what puts them in one round; `submit`
-    // establishes queue membership synchronously and `wait` consumes independently.
-    std::vector<ninfer::GenerationHandle> handles;
-    handles.reserve(arms.size());
-    for (const Arm& arm : arms) {
-        handles.push_back(
-            engine.submit(engine.prepare(chat_prompt()), greedy(arm.tokens, arm.adapter)));
-    }
-    for (std::size_t index = 0; index < handles.size(); ++index) {
-        const ninfer::GenerationResult result = handles[index].wait();
-        if (result.generated_token_ids != sequential[index]) {
+    const auto mixed = run_batch([&](std::size_t index) { return arms[index].adapter; });
+    for (std::size_t index = 0; index < arms.size(); ++index) {
+        if (mixed[index] != reference[index]) {
+            const auto print = [](const std::vector<ninfer::TokenId>& ids) {
+                for (const ninfer::TokenId id : ids) { std::cerr << ' ' << id; }
+                std::cerr << '\n';
+            };
             std::cerr << "lane " << index
-                      << " of a mixed-adapter batch does not match its sequential "
-                         "single-adapter run\n";
+                      << " of a mixed-adapter batch does not match the same batch with its "
+                         "adapter on every lane\n  mixed:  ";
+            print(mixed[index]);
+            std::cerr << "  uniform:";
+            print(reference[index]);
             return 1;
         }
     }

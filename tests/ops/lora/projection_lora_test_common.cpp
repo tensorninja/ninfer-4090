@@ -728,7 +728,6 @@ int run(const OpSpec& op, std::span<const ParentSpec> parent_specs,
 int run_call_invariance(const OpSpec& op, std::span<const ParentSpec> parent_specs,
                         ops::LinearPolicy policy, std::int32_t width,
                         std::span<const Window> windows, bool corrected, std::uint32_t seed) {
-    if (op.residual) { throw std::invalid_argument(op.name + ": invariance needs a store Op"); }
     constexpr std::int32_t kRank = 16;
     const std::int32_t k         = op.input_rows;
 
@@ -783,15 +782,34 @@ int run_call_invariance(const OpSpec& op, std::span<const ParentSpec> parent_spe
         std::max<std::size_t>(op.capacity(policy, corrected ? kRank : 0, 1, width), 256));
     std::vector<GuardedDeviceBuffer> buffers;
     buffers.reserve(op.outputs.size());
-    for (const std::int32_t rows : op.outputs) {
-        buffers.emplace_back(static_cast<std::size_t>(rows) * width * sizeof(std::uint16_t));
+    // A residual Op accumulates into its output: every call starts each column from the same
+    // BF16 residual, so a window's columns start where the full call's did.
+    std::vector<std::vector<std::uint16_t>> residuals;
+    for (std::size_t index = 0; index < op.outputs.size(); ++index) {
+        const std::size_t elements = static_cast<std::size_t>(op.outputs[index]) * width;
+        buffers.emplace_back(elements * sizeof(std::uint16_t));
+        if (op.residual) {
+            std::vector<float> values(elements);
+            fill_uniform(values, seed + 97U + static_cast<std::uint32_t>(index), -1.0F, 1.0F);
+            std::vector<std::uint16_t> bits(elements);
+            for (std::size_t element = 0; element < elements; ++element) {
+                bits[element] = f32_to_bf16(values[element]);
+            }
+            residuals.push_back(std::move(bits));
+        }
     }
 
     // Runs tokens [offset, offset + count) as one call; returns every output's bits.
     const auto run_window = [&](std::int32_t offset, std::int32_t count) {
         std::vector<Tensor> outputs;
         for (std::size_t index = 0; index < op.outputs.size(); ++index) {
-            buffers[index].fill(0xff);
+            if (op.residual) {
+                const std::size_t rows = static_cast<std::size_t>(op.outputs[index]);
+                buffers[index].copy_from_host(residuals[index].data() + rows * offset,
+                                              rows * count * sizeof(std::uint16_t));
+            } else {
+                buffers[index].fill(0xff);
+            }
             outputs.push_back(
                 Tensor(buffers[index].data(), DType::BF16, {op.outputs[index], count}));
         }

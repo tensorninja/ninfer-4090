@@ -105,8 +105,9 @@ struct Window {
     std::int32_t width;
 };
 
-// Call invariance of a non-residual Op: runs dense random BF16 activations [0, width) as one call,
-// then each window's tokens as a call of their own, and compares every output column bit for bit.
+// Call invariance: runs dense random BF16 activations [0, width) as one call, then each window's
+// tokens as a call of their own, and compares every output column bit for bit. A residual Op
+// starts every call's columns from the same random BF16 residual.
 // Prefix reuse and continuation restore re-run tokens through calls of other widths, with the first
 // uncached token at column 0, so a token's output must not depend on either. With `corrected`, a
 // rank-16 correction over two adapters covers every site, with per-column selectors cycling 1, 0
@@ -133,6 +134,37 @@ inline constexpr std::array<Window, 13> kInvarianceWindows{{
     {2001, 385},
     {511, 512},
     {3, 4097},
+}};
+
+// Windows of an 8-token A16 call, the widths of a batched decode round: every single token and
+// the 2-, 3- and 4-token batches a round leaves as its lanes retire, at every column they reach.
+// For Ops whose A16 route covers T = 1 (the attention and GDN input projections).
+inline constexpr std::int32_t kDecodeInvarianceWidth = 8;
+inline constexpr std::array<Window, 12> kDecodeInvarianceWindows{{
+    {0, 1},
+    {1, 1},
+    {2, 1},
+    {3, 1},
+    {7, 1},
+    {0, 2},
+    {1, 2},
+    {6, 2},
+    {0, 3},
+    {2, 3},
+    {0, 4},
+    {4, 4},
+}};
+
+// The same windows from two tokens up, for Ops whose A16 catalog keeps a GEMV route at T = 1 and
+// so is call invariant only over T >= 2 (the Q5 residual projections).
+inline constexpr std::array<Window, 7> kBatchedDecodeInvarianceWindows{{
+    {0, 2},
+    {1, 2},
+    {6, 2},
+    {0, 3},
+    {2, 3},
+    {0, 4},
+    {4, 4},
 }};
 
 } // namespace ninfer::test::projection_lora

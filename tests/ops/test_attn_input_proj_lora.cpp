@@ -76,6 +76,9 @@ int main() {
         int failures = run(attn_op(), parents, cases, 4301U);
         failures += run_call_invariance(attn_op(), parents, ops::LinearPolicy::AllowA8,
                                         kInvarianceWidth, kInvarianceWindows, true, 4311U);
+        failures += run_call_invariance(attn_op(), parents, ops::LinearPolicy::A16Only,
+                                        kDecodeInvarianceWidth, kDecodeInvarianceWindows, true,
+                                        4313U);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " AttnInputProj LoRA correctness\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

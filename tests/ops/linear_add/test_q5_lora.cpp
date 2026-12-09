@@ -72,6 +72,9 @@ int main() {
                 {"A16 cancellation", ops::LinearPolicy::A16Only, kA16, {1, 33, 300, 384}, true},
             };
             failures += run(linear_add_op(6144), parents, cases, 4101U);
+            failures += run_call_invariance(linear_add_op(6144), parents,
+                                            ops::LinearPolicy::A16Only, kDecodeInvarianceWidth,
+                                            kBatchedDecodeInvarianceWindows, true, 4111U);
         }
         // K=17408: GEMV 1, small-T 2..320, MMA from 321; A8: INT8 at every T (160-row tiles from
         // 385).
@@ -83,6 +86,9 @@ int main() {
                 {"A16 cancellation", ops::LinearPolicy::A16Only, kA16, {1, 65, 384, 1100}, true},
             };
             failures += run(linear_add_op(17408), parents, cases, 4201U);
+            failures += run_call_invariance(linear_add_op(17408), parents,
+                                            ops::LinearPolicy::A16Only, kDecodeInvarianceWidth,
+                                            kBatchedDecodeInvarianceWindows, true, 4211U);
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " LinearAdd Q5 LoRA correctness\n";
         return failures == 0 ? 0 : 1;

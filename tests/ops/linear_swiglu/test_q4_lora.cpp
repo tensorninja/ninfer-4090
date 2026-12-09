@@ -496,6 +496,87 @@ int run_cancellation(const char* label, ops::LinearPolicy policy, std::int32_t t
     return failures;
 }
 
+// Call invariance at batched-decode widths under A16Only: an 8-token call, then 2-, 3- and 4-token
+// windows of it as calls of their own, every column bit for bit. A decode round runs each lane's
+// token as one column of a call as wide as the round. T = 1 takes the GEMV route and is not
+// invariant against wider calls; from T = 2 the small-T route contracts every column on its own.
+// Selectors cycle adapter 1, adapter 0, uncorrected.
+int run_decode_invariance(std::uint32_t seed) {
+    constexpr std::int32_t kWidth = 8;
+    constexpr std::int32_t kRank  = 16;
+    constexpr std::array<std::pair<std::int32_t, std::int32_t>, 7> kWindows{
+        {{0, 2}, {1, 2}, {6, 2}, {0, 3}, {2, 3}, {0, 4}, {4, 4}}};
+
+    const quantized_weight::PackedWeight host_weight =
+        quantized_weight::make_patterned_weight(QType::Q4G64_F16S, kGateUp, kHidden, seed);
+    GuardedDeviceBuffer device_weight(host_weight.payload.size());
+    device_weight.copy_from_host(host_weight.payload.data(), host_weight.payload.size());
+    const Weight weight = host_weight.device_weight(device_weight.data());
+
+    std::vector<float> x(static_cast<std::size_t>(kWidth) * kHidden);
+    fill_uniform(x, seed + 1U, -1.0F, 1.0F);
+    round_to_bf16(x);
+    std::vector<std::uint16_t> x_bits(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i) { x_bits[i] = f32_to_bf16(x[i]); }
+    const DeviceBuffer device_x = to_device_bf16(x);
+    Factors factors(seed + 2U, x_bits, kWidth);
+    factors.upload(-6);
+
+    std::vector<std::int32_t> selectors(kWidth);
+    for (std::int32_t t = 0; t < kWidth; ++t) { selectors[static_cast<std::size_t>(t)] = 1 - t % 3; }
+    const DeviceBuffer device_selectors = to_device(selectors);
+
+    ops::LinearSwiGluLora lora;
+    lora.group.rank          = kRank;
+    lora.group.stored_rank   = kStoredRank;
+    lora.group.adapter_count = kAdapters;
+    lora.group.site_count    = 2;
+    lora.group.sites[0]      = factors.site(0);
+    lora.group.sites[1]      = factors.site(1);
+
+    WorkspaceArena workspace(ops::linear_swiglu_lora_workspace_capacity_bytes(
+        QType::Q4G64_F16S, kGateUp, kHidden, ops::LinearPolicy::A16Only, kRank, 1, kWidth));
+    GuardedDeviceBuffer out(static_cast<std::size_t>(kIntermediate) * kWidth * sizeof(std::uint16_t));
+    const auto run_window = [&](std::int32_t offset, std::int32_t count) {
+        out.fill(0xff);
+        const Tensor input(static_cast<std::uint8_t*>(device_x.p) +
+                               static_cast<std::size_t>(kHidden) * offset * 2U,
+                           DType::BF16, {kHidden, count});
+        lora.adapter_index =
+            Tensor(static_cast<std::int32_t*>(device_selectors.p) + offset, DType::I32, {count});
+        Tensor output(out.data(), DType::BF16, {kIntermediate, count});
+        workspace.reset();
+        ops::linear_swiglu(input, weight, lora, output, ops::LinearPolicy::A16Only, workspace,
+                           nullptr);
+        cuda_check(cudaDeviceSynchronize(), "LinearSwiGLU LoRA decode invariance");
+        return read_bits(out, static_cast<std::size_t>(kIntermediate) * count);
+    };
+
+    const std::vector<std::uint16_t> full = run_window(0, kWidth);
+    int failures                          = 0;
+    for (const auto& [offset, count] : kWindows) {
+        const std::vector<std::uint16_t> part = run_window(offset, count);
+        std::size_t differing                 = 0;
+        for (std::size_t element = 0; element < part.size(); ++element) {
+            differing += part[element] !=
+                                 full[static_cast<std::size_t>(kIntermediate) * offset + element]
+                             ? 1U
+                             : 0U;
+        }
+        if (differing != 0) {
+            std::cerr << "LinearSwiGLU Q4 LoRA decode invariance: tokens " << offset << ".."
+                      << offset + count - 1 << " as a " << count << "-token call differ from the "
+                      << kWidth << "-token call in " << differing << " of " << part.size()
+                      << " values\n";
+            ++failures;
+        }
+    }
+    failures += out.verify_guards("LinearSwiGLU Q4 LoRA decode invariance");
+    std::cout << "LinearSwiGLU Q4 LoRA decode invariance: " << (failures == 0 ? "OK" : "FAIL")
+              << '\n';
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -529,6 +610,7 @@ int main() {
         failures += run_cancellation("LoRA cancellation INT8 T=17", ops::LinearPolicy::AllowA8, 17);
         failures +=
             run_cancellation("LoRA cancellation INT8 T=300", ops::LinearPolicy::AllowA8, 300);
+        failures += run_decode_invariance(1801U);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " LinearSwiGLU Q4 LoRA correctness\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
