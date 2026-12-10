@@ -65,6 +65,14 @@ struct TextConfig {
     static constexpr int max_positions = 1048576;
 };
 
+// System One decisions: a decision adapter's pointer head projects the final mixer's output
+// gated_residual_read(residual, final_mixer) of width `hidden` (Qwen4 has no final RMSNorm) to
+// `pointer_dim` query and key rows. It rides in the adapter's LoRA slot.
+struct DecisionConfig {
+    static constexpr int pointer_dim = 256;
+    static constexpr int hidden      = TextConfig::hidden;
+};
+
 // QSA layers are zero-based 3, 7, ..., 39.
 [[nodiscard]] constexpr bool is_qsa_layer(int layer) noexcept { return layer % 4 == 3; }
 

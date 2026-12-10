@@ -1,11 +1,11 @@
 #pragma once
 
-#include "artifact/sha256.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
 #include "core/state_image_codec.h"
 #include "runtime/cache/continuation_cache.h"
+#include "targets/qwen_vl/decision_state.h"
 #include "targets/qwen_vl/prefix_identity.h"
 #include <ninfer/targets/qwen3_8/runtime.h>
 
@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ninfer::targets::qwen3_8::detail::continuation {
@@ -57,116 +58,41 @@ decision_state_compatibility_key(std::span<const std::uint8_t> continuation_key)
     return std::move(out).finish();
 }
 
-// The canonical exact prefix [0, depth) of a decision state row, and its SHA-256, the image's
-// frontier digest. A prefix inside the state keeps only the Vision items it contains; a cache
-// boundary never divides one.
+// Decision-state identity (targets/qwen_vl/decision_state.h) under this family's codec, alias
+// domain and metadata kind.
+inline constexpr std::string_view kDecisionStateAliasDomain = "ninfer/qwen3.8/decision-state-alias";
+inline constexpr std::string_view kDecisionStateKind        = "qwen-decision-state";
+
+using DecisionStateMetadata = qwen_vl::DecisionStateMetadata;
+using qwen_vl::decision_state_digest;
+using qwen_vl::decision_state_rope_delta;
+
 inline cache::Bytes decision_state_prefix(const std::vector<TokenId>& ledger,
                                           qwen_vl::ResidentPrefixIdentity identity,
                                           std::uint32_t depth) {
-    if (depth == 0 || depth > ledger.size() || depth > identity.size()) {
-        throw std::invalid_argument("decision state prefix depth is out of bounds");
-    }
-    identity.truncate(depth);
-    const std::vector<TokenId> tokens(ledger.begin(),
-                                      ledger.begin() + static_cast<std::ptrdiff_t>(depth));
-    return qwen_vl::encode_prefix(kCodec, tokens, identity.export_prefix(depth));
+    return qwen_vl::decision_state_prefix(kCodec, ledger, std::move(identity), depth);
 }
 
 inline cache::Bytes decision_state_prefix(const PreparedPromptData& state, std::uint32_t depth) {
-    qwen_vl::ResidentPrefixIdentity identity;
-    identity.assign(state);
-    return decision_state_prefix(state.token_ids, std::move(identity), depth);
+    return qwen_vl::decision_state_prefix(kCodec, state, depth);
 }
 
 inline cache::Bytes decision_state_prefix(const PreparedPromptData& state) {
     return decision_state_prefix(state, static_cast<std::uint32_t>(state.token_ids.size()));
 }
 
-// The MRoPE delta of the state prefix [0, depth), which an image of that prefix is named and
-// verified with: the next position after the prefix, minus `depth`. It depends on the prefix
-// alone, so one prefix has one alias whether it is a whole state or lies inside a longer one, and
-// at the whole state it is the state's own delta, where branches continue.
-inline std::int32_t decision_state_rope_delta(const PreparedPromptData& state,
-                                              std::uint32_t depth) {
-    std::int32_t maximum = -1;
-    for (int axis = 0; axis < 3; ++axis) {
-        for (const std::int32_t position : state.position_axis(axis).first(depth)) {
-            maximum = std::max(maximum, position);
-        }
-    }
-    return maximum + 1 - static_cast<std::int32_t>(depth);
-}
-
-inline cache::Bytes decision_state_digest(std::span<const std::uint8_t> prefix,
-                                          std::int32_t rope_delta) {
-    state_image::Writer canonical;
-    canonical.blob(prefix);
-    canonical.i32(rope_delta);
-    const auto bytes = std::move(canonical).finish();
-    artifact::Sha256 hash;
-    hash.update(std::as_bytes(std::span(bytes)));
-    const artifact::Sha256Digest digest = hash.finish();
-    return cache::Bytes(digest.begin(), digest.end());
-}
-
-// Content-addressed alias of a decision state prefix [0, depth): the exact prefix of the state row
-// (tokens, types, MRoPE positions and Vision items) under the decision-state key, with the MRoPE
-// delta when the prefix is the whole state. Depths are the decision's prompt-cache boundaries; an
-// image serves exactly the prefix it holds, and the decision prefills the rest of its state.
 inline std::string decision_state_alias(std::span<const std::uint8_t> decision_key,
                                         const PreparedPromptData& state, std::uint32_t depth) {
-    if (state.token_ids.empty() ||
-        state.token_ids.size() > std::numeric_limits<std::uint32_t>::max() || depth == 0 ||
-        depth > state.token_ids.size()) {
-        throw std::invalid_argument("decision state alias needs a state row prefix");
-    }
-    state_image::Writer canonical;
-    canonical.string("ninfer/qwen3.8/decision-state-alias");
-    canonical.u32(2);
-    canonical.blob(decision_key);
-    canonical.u32(depth);
-    canonical.i32(decision_state_rope_delta(state, depth));
-    canonical.blob(decision_state_prefix(state, depth));
-    const cache::Bytes bytes = std::move(canonical).finish();
-    artifact::Sha256 hash;
-    hash.update(std::as_bytes(std::span(bytes)));
-    const artifact::Sha256Digest digest = hash.finish();
-    constexpr char hex[]                = "0123456789abcdef";
-    std::string alias("@decision/v2/");
-    alias.reserve(alias.size() + 64);
-    for (const std::uint8_t byte : digest) {
-        alias.push_back(hex[byte >> 4]);
-        alias.push_back(hex[byte & 0x0f]);
-    }
-    return alias;
+    return qwen_vl::decision_state_alias(kCodec, kDecisionStateAliasDomain, decision_key, state,
+                                         depth);
 }
 
-// The `decision_state` frontier metadata: the state extent and the content fingerprint of the
-// decision adapter whose weights the KV and GDN state encode.
-struct DecisionStateMetadata {
-    std::uint32_t state_tokens = 0;
-    std::int32_t rope_delta    = 0;
-    std::array<std::uint8_t, 32> adapter{};
-};
-
 inline cache::Bytes encode_decision_state(const DecisionStateMetadata& metadata) {
-    state_image::Writer out;
-    kCodec.write_header(out, "qwen-decision-state");
-    out.u32(metadata.state_tokens);
-    out.i32(metadata.rope_delta);
-    out.raw(metadata.adapter);
-    return std::move(out).finish();
+    return qwen_vl::encode_decision_state(kCodec, kDecisionStateKind, metadata);
 }
 
 inline DecisionStateMetadata decode_decision_state(std::span<const std::uint8_t> bytes) {
-    state_image::Reader in(bytes);
-    kCodec.read_header(in, "qwen-decision-state");
-    DecisionStateMetadata out;
-    out.state_tokens = in.u32();
-    out.rope_delta   = in.i32();
-    for (std::uint8_t& byte : out.adapter) { byte = in.u8(); }
-    in.finish();
-    return out;
+    return qwen_vl::decode_decision_state(kCodec, kDecisionStateKind, bytes);
 }
 
 struct FrontierMetadata {

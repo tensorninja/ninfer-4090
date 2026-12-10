@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -43,9 +44,10 @@ struct CapturedContinuation {
     cache::ContinuationImage image;
 };
 
-// No decision types: the executor substitutes std::monostate for a package without decisions.
 struct FamilyTypes {
     using PreparedPrompt      = qwen4::PreparedPrompt;
+    using DecisionPrompt      = qwen4::DecisionPrompt;
+    using DecisionOutcome     = qwen4::DecisionOutcome;
     using OutputSession       = qwen4::GenerationOutput;
     using PublishedOutput     = qwen4::PublishedOutput;
     using DecodedContinuation = qwen4::DecodedContinuation;
@@ -124,7 +126,7 @@ public:
 };
 
 // The engine-internal fixed-lane execution surface of the Qwen4 family, with the call contract of
-// the Qwen3.8 family Program minus decisions (the package declares none).
+// the Qwen3.8 family Program (decisions included, embeddings excluded).
 template <class Variant>
 class Program {
 public:
@@ -170,7 +172,42 @@ public:
                                                                 PreparedPrompt&& prompt,
                                                                 RequestPlan<Variant>&& plan,
                                                                 runtime::TransientRegion transient);
+    // Advances a staged generation prefill or a decision by one unit.
     [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane);
+    // System One decisions, with the Qwen3.8 family Program's contract: a prefill-only lane whose
+    // units are its state chunks, the distinct question images, packed branch passes and
+    // long-branch chunks; it never samples, joins a decode batch or runs the draft layer. A
+    // `decision_state` image holds a state prefix [0, d) (its text KV and lane state); a decision
+    // call never accepts a chat image and a chat call never accepts a decision image.
+    [[nodiscard]] RequestBasePlan<Variant>
+    plan_decision_base(const DecisionPrompt& prompt,
+                       const runtime::ResolvedDecisionOptions& options);
+    [[nodiscard]] RequestPlan<Variant>
+    plan_decision_for_lane(std::uint32_t lane, const DecisionPrompt& prompt,
+                           const RequestBasePlan<Variant>& base,
+                           std::span<const std::uint32_t> capture_depths);
+    [[nodiscard]] runtime::PrefillStepResult
+    start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt, RequestPlan<Variant>&& plan,
+                        runtime::TransientRegion transient);
+    [[nodiscard]] DecisionOutcome take_decision_lane(std::uint32_t lane);
+    [[nodiscard]] bool retained_lane_holds_decision(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::optional<std::string> decision_state_alias(const DecisionPrompt& prompt,
+                                                                  std::uint32_t depth) const;
+    [[nodiscard]] cache::ContinuationImage
+    export_decision_state_background(std::uint32_t lane) const;
+    [[nodiscard]] std::uint32_t
+    preflight_decision_state_metadata(const cache::SessionCandidateDescriptor& candidate,
+                                      const DecisionPrompt& prompt) const noexcept;
+    [[nodiscard]] std::uint32_t
+    preflight_decision_state(const cache::ContinuationImage& image, const DecisionPrompt& prompt,
+                             std::int32_t adapter,
+                             std::uint32_t* divergence_tokens = nullptr) const noexcept;
+    [[nodiscard]] std::shared_ptr<DecodedContinuation>
+    decode_decision_state(const cache::ContinuationImage& image) const;
+    [[nodiscard]] ContinuationRestoreFailure
+    import_decision_state_lane(std::uint32_t lane, const cache::ContinuationImage& image,
+                               const DecodedContinuation& decoded, const DecisionPrompt& prompt,
+                               std::int32_t adapter, runtime::KvPageFootprint entitlement) noexcept;
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
                  std::span<const runtime::RoundBudget> budgets);

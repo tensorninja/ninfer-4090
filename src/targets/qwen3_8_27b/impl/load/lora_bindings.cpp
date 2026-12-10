@@ -219,6 +219,7 @@ runtime::lora::PoolSpec lora_pool_spec(WeightsProfile weights_profile) {
         .unserved = table.unserved,
         .decision = runtime::lora::DecisionHeadSpec{.hidden      = DecisionConfig::hidden,
                                                     .pointer_dim = DecisionConfig::pointer_dim,
+                                                    .readout     = "final_norm",
                                                     .delimiters = qwen3_8::kDecisionDelimiterNames},
         .embedding =
             runtime::lora::EmbeddingHeadSpec{.hidden        = EmbeddingConfig::hidden,

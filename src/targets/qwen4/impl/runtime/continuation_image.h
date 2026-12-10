@@ -103,6 +103,34 @@ struct KeyInputs {
 // A LoRA adapter's 32-byte artifact content fingerprint; all zero names the base weights.
 using AdapterFingerprint = std::array<std::uint8_t, 32>;
 
+// Image kind `decision_state`: one System One decision state prefix [0, d) of the state row
+// [<|fim_prefix|>, state...], where d is the whole state or a prompt-cache breakpoint inside it.
+// Segments: main.text_kv (the paged KV [0, d); with MTP the draft layer's rows are never written
+// by a decision and never read) and decision.lane (the lane state at d in the main.lane layout,
+// whose draft-layer tail and tail hidden are likewise unused). It carries no ledger, sampled
+// token, draft frontier or turn checkpoint, so it is a different state ABI from a chat
+// continuation of the same Engine: its key extends the chat key, so an image of either kind fails
+// the other kind's first identity comparison. Decision state chunks run the prefill arithmetic,
+// so kPrefillNumericsRevision covers them through the chat key.
+inline constexpr std::string_view kDecisionLaneSegment      = "decision.lane";
+inline constexpr std::string_view kDecisionStateAliasDomain = "ninfer/qwen4/decision-state-alias";
+inline constexpr std::string_view kDecisionStateKind        = "qwen4-decision-state";
+
+[[nodiscard]] inline cache::Bytes
+decision_state_compatibility_key(std::span<const std::uint8_t> continuation_key) {
+    state_image::Writer out;
+    kCodec.write_header(out, "qwen4-decision-state-abi");
+    out.blob(continuation_key);
+    return std::move(out).finish();
+}
+
+// The exact segment inventory of a decision-state image whose paged KV has `planes` planes.
+[[nodiscard]] inline std::set<std::string> decision_state_inventory(std::size_t planes) {
+    std::set<std::string> names{std::string(kDecisionLaneSegment)};
+    state_image::paged_segment_names(kTextKvSegment, planes, names);
+    return names;
+}
+
 struct FrontierMetadata {
     std::uint32_t execution_frontier = 0;
     std::uint32_t ledger_frontier    = 0;

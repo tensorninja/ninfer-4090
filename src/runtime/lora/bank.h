@@ -77,10 +77,12 @@ struct SiteTable {
     std::vector<std::string> groups;
 };
 
-// The pointer head geometry and the delimiter names a decision adapter's metadata must declare.
+// The pointer head geometry, the hidden state it reads (`readout`, the metadata's name for it)
+// and the delimiter names a decision adapter's metadata must declare.
 struct DecisionHeadSpec {
     std::int32_t hidden      = 0;
     std::int32_t pointer_dim = 0;
+    std::string_view readout;
     decision::DelimiterNames delimiters{};
 };
 

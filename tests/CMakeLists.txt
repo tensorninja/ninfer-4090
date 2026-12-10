@@ -241,6 +241,12 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
   target_link_libraries(ninfer_qwen4_35b_a3b_lora_real_test PRIVATE CUDA::cudart)
   set_tests_properties(ninfer_qwen4_35b_a3b_lora_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Decisions through the public Engine: packed vs alone, long branches, question images,
+  # L1/L2 state reuse, admission merging, and chat under MTP beside decisions.
+  ninfer_add_test(ninfer_qwen4_35b_a3b_decision_real_test
+    SOURCES targets/qwen4_35b_a3b/test_engine_decision_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_qwen4_35b_a3b_decision_real_test PROPERTIES SKIP_RETURN_CODE 77)
   # Every-position logits for tools.parity.qwen4_35b_a3b.quality (not a ctest).
   add_executable(ninfer_qwen4_35b_a3b_quality_runner targets/qwen4_35b_a3b/quality_runner.cpp)
   ninfer_internal_includes(ninfer_qwen4_35b_a3b_quality_runner)
@@ -248,6 +254,13 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export
     ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
   target_link_libraries(ninfer_qwen4_35b_a3b_quality_runner PRIVATE ninfer_engine CUDA::cudart)
+  # Decision readout hidden vectors for tools.parity.qwen4_35b_a3b.decision (not a ctest).
+  add_executable(ninfer_qwen4_35b_a3b_decision_runner targets/qwen4_35b_a3b/decision_runner.cpp)
+  ninfer_internal_includes(ninfer_qwen4_35b_a3b_decision_runner)
+  target_include_directories(ninfer_qwen4_35b_a3b_decision_runner PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
+  target_link_libraries(ninfer_qwen4_35b_a3b_decision_runner PRIVATE ninfer_engine CUDA::cudart)
 endif()
 # Inkling 2 family frontend: host-only, opt-in through NINFER_INKLING2_CHECKPOINT.
 if(NINFER_BUILD_INKLING2_MINI)

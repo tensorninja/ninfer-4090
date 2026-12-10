@@ -50,46 +50,6 @@ ProcessedDecisionState process_decision_state(const text::BytePairTokenizer& tok
                                               TokenId state_token, const DecisionInput& input,
                                               const mq::PreprocessOptions& options);
 
-// The question images of one decision, prepared like state images into one store of distinct
-// images. An image that repeats an earlier question image (content digest and preprocessing
-// profile) reuses its item. The Vision budgets continue from the state's charges and charge
-// each distinct image once, a question image equal to a state image included.
-class DecisionBranchImages {
-public:
-    DecisionBranchImages(const text::BytePairTokenizer& tokenizer,
-                         const mq::PreprocessOptions& options, const qwen_vl::PromptData& state);
-
-    // Renders [<|vision_start|>, <|image_pad|> x rows, <|vision_end|>]; media failures are
-    // DecisionMediaError at `image_index`.
-    [[nodiscard]] runtime::decision::BranchImage add(const ContentPart& part,
-                                                     std::size_t image_index);
-
-    // The store prompt: the placeholder rows of every distinct image in item order, with their
-    // patches, spans and budget statistics.
-    [[nodiscard]] qwen_vl::PromptData finish() &&;
-
-private:
-    struct Source {
-        std::array<std::uint8_t, 32> bytes_digest{};
-        ImageDetail detail = ImageDetail::Auto;
-        std::uint32_t item = 0;
-    };
-
-    const text::BytePairTokenizer& tokenizer_;
-    const mq::PreprocessOptions& options_;
-    std::vector<std::pair<std::array<std::uint8_t, 32>, std::array<std::uint8_t, 32>>> state_;
-    mq::PreprocessStats charged_;
-    qwen_vl::PromptData store_;
-    std::vector<Source> sources_;
-};
-
-// The axis-major [3, branch tokens] MRoPE positions of a decision's branch tape whose state
-// ends at text position `origin` (state tokens plus the state's rope delta); `store` supplies
-// each image's grid. Empty when no branch shows an image.
-[[nodiscard]] std::vector<std::int32_t>
-decision_branch_positions(const runtime::decision::DecisionLayout& layout,
-                          const qwen_vl::PromptData& store, std::int32_t origin);
-
 class Processor {
 public:
     Processor(const text::BytePairTokenizer& tokenizer, const CompiledChatTemplate& chat_template,

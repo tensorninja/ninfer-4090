@@ -12,8 +12,8 @@
 //   - restaging must leave no residue of the slot's previous occupant.
 //
 // All three produce plausible output when wrong, so a text-level check cannot see them. With
-// NINFER_QWEN4_35B_A3B_LORA_DECISION it also checks that a decision adapter is refused: the
-// package registers no pointer head while it serves no decisions. The test never loads the base
+// NINFER_QWEN4_35B_A3B_LORA_DECISION it also checks that a decision adapter is discovered with
+// its pointer head. The test never loads the base
 // model and needs about one slab of device memory.
 #include "targets/qwen4_35b_a3b/impl/load/lora_bindings.h"
 
@@ -109,8 +109,10 @@ void check_site_table() {
     const PoolSpec spec    = pool_spec();
     const SiteTable& table = spec.sites;
     check(spec.model_id == "qwen4-35b-a3b", "the pool admits the Qwen4 identity");
-    check(!spec.decision.has_value() && !spec.embedding.has_value(),
-          "the package registers no pointer or embedding head");
+    check(spec.decision.has_value() && spec.decision->hidden == 2048 &&
+              spec.decision->pointer_dim == 256 && spec.decision->readout == "final_mixer",
+          "the package registers a 256 x 2048 pointer head read at the final mixer");
+    check(!spec.embedding.has_value(), "the package registers no embedding head");
     check(table.sites.size() == 10U * 8U + 30U * 8U, "320 registered sites");
 
     struct Expected {
@@ -242,20 +244,16 @@ void verify_staged_slab(const Bank& bank, std::size_t pool_index,
     }
 }
 
-void check_decision_refused(const char* decision) {
+void check_decision_admitted(const char* decision) {
     PoolDirectory pool("decision");
     pool.add("decision", decision);
     ninfer::LoraOptions options;
-    options.directory = pool.path();
-    options.slots     = 1;
-    try {
-        (void)discover_pool(options, pool_spec(), {});
-        check(false, "a decision adapter is refused while the package serves no decisions");
-    } catch (const std::invalid_argument& error) {
-        const std::string message = error.what();
-        check(message.find("decision/") != std::string::npos,
-              "the refusal names a decision object: " + message);
-    }
+    options.directory         = pool.path();
+    options.slots             = 1;
+    const Discovery discovery = discover_pool(options, pool_spec(), {});
+    check(discovery.pool.size() == 1 && discovery.pool[0].kind == ninfer::LoraAdapterKind::Decision,
+          "a decision adapter is discovered as a decision adapter");
+    check(discovery.profile.decision_head.has_value(), "the bank profile carries a pointer head");
 }
 
 } // namespace
@@ -266,7 +264,7 @@ int main() {
     const char* wide     = env_or_null("NINFER_QWEN4_35B_A3B_LORA_WIDE");
     const char* narrow   = env_or_null("NINFER_QWEN4_35B_A3B_LORA_NARROW");
     const char* decision = env_or_null("NINFER_QWEN4_35B_A3B_LORA_DECISION");
-    if (decision != nullptr) { check_decision_refused(decision); }
+    if (decision != nullptr) { check_decision_admitted(decision); }
     if (wide == nullptr || narrow == nullptr) {
         if (failures != 0) { return finish(); }
         std::cout << "site table ok; skip staging: NINFER_QWEN4_35B_A3B_LORA_WIDE and "

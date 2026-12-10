@@ -24,11 +24,13 @@ struct Variant {
     using AttentionProjectionWeights = detail::AttentionProjectionPayload;
     using GdnProjectionWeights       = detail::GdnProjectionPayload;
     using PostMixerWeights           = detail::SparseMoePayload;
+    using DecisionConfig             = detail::DecisionConfig;
 
     static constexpr float attention_scale             = kAttentionScale;
     static constexpr float gdn_scale                   = kGdnScale;
     static constexpr std::uint32_t maximum_context     = kQualifiedContext;
-    static constexpr bool supports_decisions           = false;
+    // Decision adapters of the LoRA pool (impl/load/lora_bindings.cpp) serve System One decisions.
+    static constexpr bool supports_decisions           = true;
     // The registered LoRA site table is impl/load/lora_bindings.cpp.
     static constexpr bool supports_lora                = true;
 

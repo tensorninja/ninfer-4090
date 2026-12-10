@@ -513,6 +513,27 @@ void test_decision_state_identity() {
     const auto alias =
         image::decision_state_alias(key, state, static_cast<std::uint32_t>(state.token_ids.size()));
     const auto digest  = image::decision_state_digest(prefix, state.rope_delta);
+    // Published L2/L3 decision states stay addressable: the alias, the metadata kind and the
+    // decision-state key keep the bytes they had before the identity moved to qwen_vl.
+    expect(alias == "@decision/v2/091aa96126156cc804bc4e06db68dfb3b85d7ace2cac78b1eb227079451a4f20",
+           "decision state alias bytes are unchanged");
+    const auto hex = [](std::span<const std::uint8_t> bytes) {
+        std::string out;
+        for (const std::uint8_t byte : bytes) {
+            out += "0123456789abcdef"[byte >> 4];
+            out += "0123456789abcdef"[byte & 15];
+        }
+        return out;
+    };
+    expect(hex(image::encode_decision_state({.state_tokens = 4, .rope_delta = -2, .adapter = {7, 9}}))
+                   .starts_with("13000000000000007177656e2d6465636973696f6e2d7374617465060000000400"
+                                "0000feffffff0709"),
+           "decision state metadata bytes are unchanged");
+    const ninfer::cache::Bytes chat{9, 8, 7, 6};
+    expect(hex(image::decision_state_compatibility_key(chat)) ==
+               "17000000000000007177656e2d6465636973696f6e2d73746174652d616269060000000200000004000000"
+               "0000000009080706",
+           "decision state key bytes are unchanged");
     const auto decoded = qwen_vl::decode_prefix(image::kCodec, prefix);
     qwen_vl::ResidentPrefixIdentity resident;
     resident.restore(decoded.identity);

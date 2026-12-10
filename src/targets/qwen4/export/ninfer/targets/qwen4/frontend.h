@@ -4,6 +4,7 @@
 #include "runtime/contract/types.h"
 #include "targets/qwen4/impl/frontend/output_session.h"
 #include "targets/qwen_vl/prompt.h"
+#include <ninfer/targets/qwen4/decision.h>
 
 #include <array>
 #include <cstdint>
@@ -90,6 +91,11 @@ struct PreparedPrompt : qwen_vl::PromptData {
     }
 };
 
+// A decision's state is a prepared prompt without a reasoning mode: the row
+// [<|fim_prefix|>, state...] with its Vision items and MRoPE positions.
+using DecisionPrompt  = runtime::decision::DecisionPrompt<PreparedPrompt, DecisionBranchMedia>;
+using DecisionOutcome = runtime::decision::DecisionOutcome;
+
 // A text prompt over `ids`: positions equal indices on every MRoPE axis, no boundaries. With
 // `reusable` false the prompt neither continues nor leaves reusable state.
 [[nodiscard]] PreparedPrompt text_prompt(std::vector<TokenId> ids, bool reusable);
@@ -154,6 +160,11 @@ public:
     [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;
+    // System One decision layout (see decision.h). A state of only user items is their escaped
+    // text (kev's rule, added tokens parsed as kev's tokenizer does) and images; any other item
+    // renders the whole state through the native encoder with effort off, no tools and no
+    // generation prompt, every text escaped. Throws DecisionInputError for budget errors.
+    [[nodiscard]] DecisionPrompt prepare_decision(const DecisionInput& input) const;
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input) const;
     [[nodiscard]] std::uint32_t count_text_tokens(std::string_view text) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;

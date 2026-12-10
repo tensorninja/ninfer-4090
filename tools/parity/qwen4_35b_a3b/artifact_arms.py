@@ -520,7 +520,10 @@ def arm_head(entry: dict[str, str]) -> torch.Tensor | None:
 
 @torch.inference_mode()
 def forward(model_dir: Path, artifact_path: Path, specs: list[str], work_dir: Path,
-            out_dir: Path, windows: int | None = None) -> None:
+            out_dir: Path, windows: int | None = None,
+            lora: dict[str, torch.Tensor] | None = None) -> None:
+    """Runs the arms; ``lora`` maps checkpoint parameter keys to FP32 deltas every arm adds to
+    its (decoded) weight, the merged form of a LoRA adapter."""
     score, checkpoint = _oracle()
     q = score.q
     torch.set_float32_matmul_precision("highest")
@@ -572,6 +575,10 @@ def forward(model_dir: Path, artifact_path: Path, specs: list[str], work_dir: Pa
             lambda module, args, out: selected.append(out[2].sort(-1).values))
         for label, arm in arms.items():
             _apply(layer, prefix, arm.sources(prefix, original))
+            for key, delta in (lora or {}).items():
+                if key.startswith(prefix + "."):
+                    parameter = layer.get_parameter(key[len(prefix) + 1 :])
+                    parameter.data = parameter.data + delta.to(parameter.device, parameter.dtype)
             handles, sites = install_a8(layer, getattr(arm, "a8", ()))
             a8_sites[label].update(sites)
             if layer.ple is not None:

@@ -140,11 +140,15 @@ qwen4::LoraSharedExpertWeights bind_shared_expert(runtime::lora::Bank& bank,
 } // namespace
 
 runtime::lora::PoolSpec lora_pool_spec(WeightsProfile weights_profile) {
-    return runtime::lora::PoolSpec{.model_id = std::string(Package::model_id),
-                                   .sites    = site_table(weights_profile).table,
-                                   .unserved = {},
-                                   .decision  = std::nullopt,
-                                   .embedding = std::nullopt};
+    return runtime::lora::PoolSpec{
+        .model_id = std::string(Package::model_id),
+        .sites    = site_table(weights_profile).table,
+        .unserved = {},
+        .decision = runtime::lora::DecisionHeadSpec{.hidden      = DecisionConfig::hidden,
+                                                    .pointer_dim = DecisionConfig::pointer_dim,
+                                                    .readout     = qwen4::kDecisionReadout,
+                                                    .delimiters = qwen4::kDecisionDelimiterNames},
+        .embedding = std::nullopt};
 }
 
 RuntimeModelView::Lora bind_lora_view(runtime::lora::Bank& bank, WeightsProfile weights_profile) {

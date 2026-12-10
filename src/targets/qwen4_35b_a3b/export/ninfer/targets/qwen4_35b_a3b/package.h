@@ -79,8 +79,10 @@ private:
 struct Package {
     static constexpr std::string_view model_id   = "qwen4-35b-a3b";
     static constexpr std::string_view target_key = "qwen4_35b_a3b";
-    static constexpr bool supports_decisions     = false;
-    // Discovers generative adapters for its registered site table
+    // Serves System One decisions through decision adapters of its LoRA pool, whose pointer head
+    // reads the final mixer's output (readout `final_mixer`).
+    static constexpr bool supports_decisions     = true;
+    // Discovers generative and decision adapters for its registered site table
     // (impl/load/lora_bindings.cpp) and commits their slot bank at startup.
     static constexpr bool supports_lora          = true;
     static constexpr bool supports_embeddings    = false;
@@ -93,7 +95,7 @@ struct Package {
     // on 24 GB.
     static constexpr std::size_t automatic_kv_headroom_bytes = 192ULL * 1024ULL * 1024ULL;
     static constexpr std::string_view vision_probe = "vision/merger/fc2";
-    static constexpr DecisionLimits decision_limits{};
+    static constexpr DecisionLimits decision_limits = runtime::decision::kLimits;
 
     using FamilyTypes     = qwen4::FamilyTypes;
     using WeightsProfile  = detail::WeightsProfile;

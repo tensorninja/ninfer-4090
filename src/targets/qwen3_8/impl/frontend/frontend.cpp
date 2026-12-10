@@ -8,6 +8,7 @@
 #include "runtime/generation/output_stream.h"
 #include "targets/qwen3_8/impl/frontend/chat_template.h"
 #include "targets/qwen3_8/impl/frontend/processor.h"
+#include "targets/qwen_vl/decision_media.h"
 #include "targets/qwen3_8/impl/frontend/test_access.h"
 #include "text/byte_level_bpe.h"
 #include "text/unicode.h"
@@ -837,7 +838,7 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     prompt.summary.vision_tokens =
         static_cast<std::uint32_t>(processed.input.prepare.vision_tokens);
     const std::size_t state_images = processed.input.vision_items.size();
-    fi::DecisionBranchImages branch_images(*impl_->tokenizer, options, processed.input);
+    qwen_vl::DecisionBranchImages branch_images(options, processed.input);
     prompt.state                   = convert_processed(std::move(processed.input));
     const text::BytePairTokenizer& tokenizer = *impl_->tokenizer;
     runtime::decision::layout_decision_branches(
@@ -846,7 +847,7 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
         *impl_->decision_delimiters, input, prompt.state.token_ids.size(), state_images, prompt);
     if (runtime::decision::has_branch_images(prompt)) {
         qwen_vl::PromptData store     = std::move(branch_images).finish();
-        prompt.branch_media.positions = fi::decision_branch_positions(
+        prompt.branch_media.positions = qwen_vl::decision_branch_positions(
             prompt, store,
             static_cast<std::int32_t>(prompt.state.token_ids.size()) + prompt.state.rope_delta);
         prompt.branch_media.store = convert_processed(std::move(store));
@@ -880,14 +881,14 @@ DecisionPrompt Frontend::prepare_embedding(const EmbeddingInput& input) const {
     media::qwen_vl::PreprocessOptions options = impl_->processor;
     options.max_media_items      = runtime::embedding::kMaxImages;
     qwen_vl::PromptData text_state;
-    fi::DecisionBranchImages item_images(tokenizer, options, text_state);
+    qwen_vl::DecisionBranchImages item_images(options, text_state);
     runtime::embedding::layout_items(
         encode,
         [&](const ContentPart& part, std::size_t index) { return item_images.add(part, index); },
         framing, input, prompt.state.token_ids.size(), prompt);
     if (runtime::decision::has_branch_images(prompt)) {
         qwen_vl::PromptData store     = std::move(item_images).finish();
-        prompt.branch_media.positions = fi::decision_branch_positions(
+        prompt.branch_media.positions = qwen_vl::decision_branch_positions(
             prompt, store, static_cast<std::int32_t>(prompt.state.token_ids.size()));
         prompt.branch_media.store = convert_processed(std::move(store));
     }

@@ -325,9 +325,9 @@ DecisionAdapterMetadata parse_decision_metadata(std::span<const std::byte> bytes
     if (metadata.number("logit_scale") != 1.0 / std::sqrt(static_cast<double>(head.pointer_dim))) {
         throw artifact::ArtifactError("decision/metadata logit_scale is not 1/sqrt(pointer_dim)");
     }
-    if (metadata.string("readout") != "final_norm" || metadata.string("escape") != "kev-v1") {
-        throw artifact::ArtifactError(
-            "decision/metadata readout/escape is not the registered final_norm/kev-v1");
+    if (metadata.string("readout") != head.readout || metadata.string("escape") != "kev-v1") {
+        throw artifact::ArtifactError("decision/metadata readout/escape is not the registered " +
+                                      std::string(head.readout) + "/kev-v1");
     }
     const nlohmann::json& delimiters = metadata.member("delimiters");
     if (!delimiters.is_object() || delimiters.size() != kDelimiterKeys.size()) {

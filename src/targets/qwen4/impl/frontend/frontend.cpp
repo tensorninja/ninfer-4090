@@ -4,9 +4,11 @@
 #include "artifact/typed_binding.h"
 #include "media/decode/decode.h"
 #include "media/qwen_vl/preprocess.h"
+#include "runtime/decision/decision.h"
 #include "runtime/generation/output_stream.h"
 #include "targets/qwen4/impl/frontend/encoder.h"
 #include "targets/qwen4/impl/frontend/output_session.h"
+#include "targets/qwen_vl/decision_media.h"
 #include "text/unicode.h"
 
 #include <algorithm>
@@ -383,11 +385,22 @@ public:
         // The Engine enforces the context capacity; the processor's own prompt cap does not apply.
         processor.max_prompt_tokens = std::numeric_limits<std::size_t>::max();
         mq::validate_options(processor);
+        decision_delimiters = runtime::decision::resolve_delimiters(
+            kDecisionDelimiterNames,
+            [&](std::string_view name) { return tokenizer->token_id(name); });
+        const std::array<TokenId, 5> resolved = {
+            decision_delimiters.state, decision_delimiters.question,
+            decision_delimiters.option_open, decision_delimiters.option_close,
+            decision_delimiters.decide};
+        if (resolved != kDecisionDelimiterIds) {
+            throw std::invalid_argument("Qwen4 tokenizer decision delimiter ids do not match the model");
+        }
     }
 
     std::shared_ptr<const text::BytePairTokenizer> tokenizer;
     mq::PreprocessOptions processor;
     bool vision_enabled = false;
+    runtime::decision::Delimiters decision_delimiters;
 };
 
 Frontend make_frontend(const FrontendResources& resources, bool vision_enabled,
@@ -498,6 +511,284 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
     prompt.identity   = chat_identity(marks, size, input.options.prompt_cache_mode);
     prompt.prepare_seconds_ =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    return prompt;
+}
+
+// ---------------------------------------------------------------------------------- decisions
+
+namespace {
+
+constexpr std::string_view kImagePlaceholder = "<|vision_start|><|image_pad|><|vision_end|>";
+
+// A decision state as rendered ids before media expansion: one <|image_pad|> per image at `pads`,
+// the image parts in the same order, and the client breakpoints as ascending token depths.
+struct RenderedState {
+    std::vector<TokenId> ids;
+    std::vector<std::size_t> pads;
+    std::vector<const ContentPart*> images;
+    std::vector<std::size_t> breakpoints;
+};
+
+void push_breakpoint(std::vector<std::size_t>& points, std::size_t depth) {
+    if (depth != 0 && (points.empty() || points.back() < depth)) { points.push_back(depth); }
+}
+
+// A state of only user items (kev's TypeSafe state): the native encoder's system block with effort
+// off (the preamble every Qwen4 chat opens with), then each run of adjacent text escaped as one
+// string and each image as the single-pad placeholder, encoded as one text with added tokens
+// parsed, as kev's tokenizer does. A marked text part's breakpoint snaps back to the deepest
+// exact token prefix at or before its end; an image part's follows its <|vision_end|>.
+RenderedState render_user_state(const text::BytePairTokenizer& tokenizer,
+                                std::span<const ContentPart* const> parts) {
+    RenderedState out;
+    const std::vector<TokenId> preamble =
+        Qwen4ChatEncoder(tokenizer)
+            .render_tokens(text::pyjson::Value::array(), text::pyjson::Value::array(),
+                           EncodeOptions{.reasoning             = ReasoningMode::Off,
+                                         .add_generation_prompt = false})
+            .ids;
+    std::string text;
+    std::vector<std::size_t> marks;
+    std::vector<std::string_view> run;
+    std::vector<bool> run_marks;
+    const auto flush_run = [&] {
+        const runtime::decision::EscapedTexts escaped = runtime::decision::escape_decision_texts(run);
+        for (std::size_t i = 0; i < run.size(); ++i) {
+            if (run_marks[i]) { marks.push_back(text.size() + escaped.ends[i]); }
+        }
+        text += escaped.text;
+        run.clear();
+        run_marks.clear();
+    };
+    for (const ContentPart* part : parts) {
+        if (part->kind == ContentPartKind::Text) {
+            run.push_back(part->text);
+            run_marks.push_back(part->cache_breakpoint);
+            continue;
+        }
+        flush_run();
+        text += kImagePlaceholder;
+        out.images.push_back(part);
+        if (part->cache_breakpoint) { marks.push_back(text.size()); }
+    }
+    flush_run();
+    text::SegmentedEncoding encoding = tokenizer.encode_segmented(text);
+    for (const std::size_t cut : marks) {
+        std::size_t depth = 0;
+        try {
+            depth = encoding.prefix(cut).common_tokens;
+        } catch (const std::invalid_argument&) { continue; }
+        if (depth != 0) { push_breakpoint(out.breakpoints, preamble.size() + depth); }
+    }
+    out.ids = preamble;
+    const std::vector<TokenId> body = encoding.release_ids();
+    out.ids.insert(out.ids.end(), body.begin(), body.end());
+    for (std::size_t i = preamble.size(); i < out.ids.size(); ++i) {
+        if (out.ids[i] == qwen_vl::kVisionTokenIds.image_pad) { out.pads.push_back(i); }
+    }
+    if (out.pads.size() != out.images.size()) {
+        throw std::logic_error("decision state image placeholders do not match its images");
+    }
+    return out;
+}
+
+text::pyjson::Value escaped_string(std::string_view text) {
+    return text::pyjson::Value::string(runtime::decision::escape_decision_text(text));
+}
+
+// A call's arguments as the encoder's parameter object: a function call's JSON object (escaped
+// before parsing, which keeps valid JSON valid), a custom call's {"input": its input}, and {} for
+// arguments that are not a JSON object.
+text::pyjson::Value call_arguments(const DecisionItem& item) {
+    using text::pyjson::Value;
+    if (item.kind == DecisionItemKind::CustomToolCall) {
+        return Value::object({{"input", escaped_string(item.arguments)}});
+    }
+    try {
+        Value parsed = text::pyjson::parse(runtime::decision::escape_decision_text(item.arguments));
+        if (parsed.is_object()) { return parsed; }
+    } catch (const std::exception&) {}
+    return Value::object();
+}
+
+// A state holding a non-user item: the native encoder's chat of the whole state with effort off,
+// no tools and no generation prompt (its system block is the one the encoder always writes).
+// Developer items are system turns, calls join the assistant turn they follow (or open one with
+// no content), outputs are tool turns. Every text, name and argument is escaped.
+RenderedState render_transcript(const text::BytePairTokenizer& tokenizer,
+                                std::span<const DecisionItem> state) {
+    using text::pyjson::Value;
+    std::vector<Value> messages;
+    std::vector<const DecisionItem*> sources;
+    bool calls_attach = false;
+    for (const DecisionItem& item : state) {
+        if (item.kind == DecisionItemKind::FunctionCall ||
+            item.kind == DecisionItemKind::CustomToolCall) {
+            if (!calls_attach) {
+                messages.push_back(Value::object({{"role", Value::string("assistant")},
+                                                  {"content", Value::array()},
+                                                  {"tool_calls", Value::array()}}));
+                sources.push_back(nullptr);
+            }
+            calls_attach = true;
+            Value call = Value::object({{"name", escaped_string(item.name)},
+                                        {"arguments", call_arguments(item)}});
+            if (!item.call_id.empty()) { call.set("id", Value::string(item.call_id)); }
+            std::vector<Value> calls = messages.back().find("tool_calls")->items();
+            calls.push_back(std::move(call));
+            messages.back().set("tool_calls", Value::array(std::move(calls)));
+            continue;
+        }
+        std::string role;
+        switch (item.kind) {
+        case DecisionItemKind::User:
+            role = "user";
+            break;
+        case DecisionItemKind::Developer:
+            role = "system";
+            break;
+        case DecisionItemKind::Assistant:
+            role = "assistant";
+            break;
+        default:
+            role = "tool";
+            break;
+        }
+        std::vector<Value> parts;
+        parts.reserve(item.parts.size());
+        for (const ContentPart& part : item.parts) {
+            if (part.kind == ContentPartKind::Text) {
+                Value text = Value::object(
+                    {{"type", Value::string("text")}, {"text", escaped_string(part.text)}});
+                if (part.cache_breakpoint) { text.set("cache_breakpoint", Value::boolean(true)); }
+                parts.push_back(std::move(text));
+            } else if (role == "system") {
+                throw std::invalid_argument("system message cannot contain images or videos");
+            } else {
+                parts.push_back(Value::object({{"type", Value::string("image")}}));
+            }
+        }
+        Value message = Value::object(
+            {{"role", Value::string(role)}, {"content", Value::array(std::move(parts))}});
+        if (role == "tool") { message.set("tool_call_id", Value::string(item.call_id)); }
+        if (role == "assistant") { message.set("tool_calls", Value::array()); }
+        messages.push_back(std::move(message));
+        sources.push_back(&item);
+        calls_attach = item.kind == DecisionItemKind::Assistant;
+    }
+    const Qwen4ChatEncoder encoder(tokenizer);
+    EncodedChat chat = encoder.render_tokens(
+        Value::array(std::move(messages)), Value::array(),
+        EncodeOptions{.reasoning = ReasoningMode::Off, .add_generation_prompt = false});
+    RenderedState out;
+    out.ids = std::move(chat.ids);
+    for (const MediaPlaceholder& placeholder : chat.media) {
+        const DecisionItem* item = sources.at(placeholder.message_index);
+        if (item == nullptr || placeholder.part_index >= item->parts.size() ||
+            item->parts[placeholder.part_index].kind != ContentPartKind::Image) {
+            throw std::logic_error("decision media placeholder does not name its state part");
+        }
+        out.pads.push_back(placeholder.pad_offset);
+        out.images.push_back(&item->parts[placeholder.part_index]);
+    }
+    for (const std::size_t depth : chat.boundaries.breakpoints) {
+        push_breakpoint(out.breakpoints, depth);
+    }
+    return out;
+}
+
+} // namespace
+
+DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
+    const auto started = std::chrono::steady_clock::now();
+    if (input.questions.empty()) {
+        throw std::invalid_argument("a decision needs at least one question");
+    }
+    const std::size_t images = runtime::decision::count_images(input);
+    if (images != 0 && !impl_->vision_enabled) {
+        throw std::invalid_argument("Vision is disabled for this Engine");
+    }
+    if (images > runtime::decision::kMaxImages) {
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                           "a decision holds at most 128 images");
+    }
+    const text::BytePairTokenizer& tokenizer = *impl_->tokenizer;
+    mq::PreprocessOptions options            = impl_->processor;
+    options.max_media_items                  = runtime::decision::kMaxImages;
+    options.max_prompt_tokens                = runtime::decision::kMaxStateTokens;
+
+    const std::optional<std::vector<const ContentPart*>> user_parts =
+        runtime::decision::user_state_parts(input.state);
+    RenderedState rendered =
+        user_parts ? render_user_state(tokenizer, *user_parts) : render_transcript(tokenizer, input.state);
+
+    DecisionPrompt prompt;
+    PreparedPrompt& state = prompt.state;
+    try {
+        mq::PreprocessStats stats;
+        stats.media_items = rendered.images.size();
+        mq::enforce_budget(stats, options);
+        const media::decode::Policy policy = mq::decode_policy(options);
+        std::vector<std::vector<TokenId>> runs;
+        runs.reserve(rendered.images.size());
+        for (std::size_t index = 0; index < rendered.images.size(); ++index) {
+            const ContentPart& part = *rendered.images[index];
+            qwen_vl::append_media(
+                state, qwen_vl::prepare_decision_image(part, index, options, policy, stats),
+                part.image.bytes);
+            runs.push_back(qwen_vl::placeholder_ids(state.vision_items.back(), tokenizer));
+        }
+        // The row [<|fim_prefix|>, state...], each single pad expanded to its item's run.
+        std::size_t growth = 0;
+        for (const auto& run : runs) { growth += run.size() - 1U; }
+        state.token_ids.reserve(rendered.ids.size() + growth + 1);
+        state.token_ids.push_back(impl_->decision_delimiters.state);
+        std::size_t cursor = 0;
+        for (std::size_t item = 0; item < runs.size(); ++item) {
+            const std::size_t pad = rendered.pads[item];
+            state.token_ids.insert(state.token_ids.end(),
+                                   rendered.ids.begin() + static_cast<std::ptrdiff_t>(cursor),
+                                   rendered.ids.begin() + static_cast<std::ptrdiff_t>(pad));
+            state.token_ids.insert(state.token_ids.end(), runs[item].begin(), runs[item].end());
+            cursor = pad + 1U;
+        }
+        state.token_ids.insert(state.token_ids.end(),
+                               rendered.ids.begin() + static_cast<std::ptrdiff_t>(cursor),
+                               rendered.ids.end());
+        // Only a user-only (TypeSafe) state may be truncated; a transcript keeps its framing whole.
+        prompt.summary.discarded_state_tokens = runtime::decision::admit_state(
+            state.token_ids, user_parts ? input.overflow : DecisionStateOverflow::Reject,
+            !rendered.images.empty());
+        for (const std::size_t depth : rendered.breakpoints) {
+            std::size_t moved = depth + 1U; // past the state delimiter
+            for (std::size_t item = 0; item < runs.size() && rendered.pads[item] < depth; ++item) {
+                moved += runs[item].size() - 1U;
+            }
+            if (moved > state.token_ids.size()) { break; }
+            prompt.cache_breakpoints.push_back(static_cast<std::uint32_t>(moved));
+        }
+        qwen_vl::finish_prompt(state, stats, options);
+    } catch (const mq::PreprocessError& error) { throw_processor_error(error); }
+    prompt.cache_key                = input.cache_key;
+    prompt.cache_mode               = input.cache_mode;
+    prompt.summary.images           = static_cast<std::uint32_t>(state.prepare.media_items);
+    prompt.summary.vision_tokens    = static_cast<std::uint32_t>(state.prepare.vision_tokens);
+
+    qwen_vl::DecisionBranchImages branch_images(options, state);
+    runtime::decision::layout_decision_branches(
+        [&](std::string_view text) { return tokenizer.encode(text); },
+        [&](const ContentPart& part, std::size_t index) { return branch_images.add(part, index); },
+        impl_->decision_delimiters, input, state.token_ids.size(), state.vision_items.size(),
+        prompt);
+    if (runtime::decision::has_branch_images(prompt)) {
+        qwen_vl::PromptData store     = std::move(branch_images).finish();
+        prompt.branch_media.positions = qwen_vl::decision_branch_positions(
+            prompt, store, static_cast<std::int32_t>(state.token_ids.size()) + state.rope_delta);
+        prompt.branch_media.store = std::move(store);
+    }
+    prompt.prepare_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    state.prepare_seconds_ = prompt.prepare_seconds;
     return prompt;
 }
 

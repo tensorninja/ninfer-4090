@@ -33,6 +33,13 @@
 // position is rewritten when the lane reaches it again. The draft layer has its own QSA KV layer
 // (the last layer of the shared paged pool), its own tail, and reads the main model's pre-mixer
 // four-stream residual of the previous position (the lane's tail hidden).
+//
+// A System One decision (decision_impl.h) is a prefill-only lane that never samples, decodes or
+// runs the draft layer: its state prefills in ordinary spans, its short question branches run as
+// packed passes of segmented spans that read the lane's resident state without writing it, and a
+// branch longer than a pass runs chunk by chunk through ordinary spans after the lane state is
+// saved to its pinned host buffer, which restores it afterwards. The pointer head scores every
+// question from the final mixer's output.
 
 #include <ninfer/targets/qwen4/model_view.h>
 #include <ninfer/targets/qwen4/runtime.h>
@@ -51,10 +58,13 @@
 #include "core/paged_kv_tail.h"
 #include "runtime/contract/transient_region.h"
 #include "runtime/contract/vision_lease.h"
+#include "runtime/decision/plan.h"
+#include "runtime/decision/prompt_cache.h"
 #include "runtime/lora/bank.h"
 #include "runtime/lora/bank_view.h"
 #include "runtime/lora/slot_residency.h"
 #include "targets/qwen4/impl/runtime/continuation_image.h"
+#include "targets/qwen_vl/decision_state.h"
 #include "targets/qwen_vl/vision_control.h"
 #include "targets/qwen_vl/vision_encoder.h"
 #include "targets/qwen_vl/prefix_identity.h"
@@ -63,6 +73,7 @@
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/mtp_round.h"
+#include "ninfer/ops/pointer_head.h"
 #include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/gated_residual.h"
@@ -307,6 +318,10 @@ struct PersistentLayout {
     LayoutRegion spec_egress;     // SpecEgress
     LayoutRegion commit_ingress;  // CommitIngress
     LayoutRegion mtp_io;          // MtpCallIo [mtp_io_calls]
+
+    // With a decision head: the option keys of each lane's long decision branch in flight, FP32
+    // [pointer_dim, kMaximumDecisionOptions, lanes], projected chunk by chunk.
+    std::optional<TensorRegion> decision_keys;
     std::size_t bytes = 0;
 };
 
@@ -444,6 +459,13 @@ template <class Variant>
                                                          mtp_io_calls(inputs)),
                                          256, "qwen4.mtp_io");
     }
+    if (inputs.lora.has_decision_head) {
+        out.decision_keys = builder.add_tensor(
+            DType::FP32,
+            {Variant::DecisionConfig::pointer_dim, static_cast<std::int32_t>(kMaximumDecisionOptions),
+             lanes},
+            256, "qwen4.decision_keys");
+    }
     out.bytes    = builder.finish(256, "qwen4.persistent");
     return out;
 }
@@ -542,6 +564,31 @@ struct HeadBuffers {
     }
 };
 
+// The pointer-head readout of one decision span of up to `chunk` columns, after its layers. The
+// span's residual columns are gathered and read through the final mixer in blocks of
+// kReadoutBlock, each block projected into its columns of `queries` or `keys`. A unit reads out at
+// most `chunk` queries and max(chunk, kMaximumDecisionOptions) option keys (a long branch's final
+// chunk scores every option key it accumulated).
+template <class Text, int Pointer>
+struct DecisionHeadBuffers {
+    Tensor columns, residual, hidden, queries, keys, questions, probabilities;
+
+    template <class Arena>
+    static DecisionHeadBuffers alloc(Arena& arena, std::int32_t chunk) {
+        const std::int32_t keys =
+            std::max(chunk, static_cast<std::int32_t>(kMaximumDecisionOptions));
+        DecisionHeadBuffers out;
+        out.columns       = arena.alloc(DType::I32, {keys});
+        out.residual      = arena.alloc(DType::BF16, {Text::residual, kReadoutBlock}, 256);
+        out.hidden        = arena.alloc(DType::BF16, {Text::hidden, kReadoutBlock}, 256);
+        out.queries       = arena.alloc(DType::FP32, {Pointer, chunk}, 256);
+        out.keys          = arena.alloc(DType::FP32, {Pointer, keys}, 256);
+        out.questions     = arena.alloc(DType::I32, {3, chunk});
+        out.probabilities = arena.alloc(DType::FP32, {keys});
+        return out;
+    }
+};
+
 // Op transient capacities over every prefill width in [1, chunk] (one lane), every decode batch
 // of B in [1, max_concurrency] rows of T columns (T = K + 1 with MTP, else 1), and with MTP every
 // draft-layer call of up to max(kMtpBlock, B * T) columns, fixed at startup.
@@ -628,6 +675,19 @@ template <class Variant>
         out.moe = std::max(
             {out.moe, Variant::post_mixer_lora_workspace_capacity_bytes(prefill, rank, 1, columns),
              Variant::post_mixer_lora_workspace_capacity_bytes(verify, rank, 1, decode)});
+    }
+    if (inputs.lora.has_decision_head) {
+        // A packed decision pass of up to `chunk` columns runs the segmented forms, each reading
+        // the lane's resident state; its branches reach at most the context capacity.
+        const auto capacity = static_cast<std::int32_t>(inputs.capacity);
+        out.qsa = std::max(
+            {out.qsa, ops::qsa_index_select_segmented_workspace_capacity_bytes(capacity, 1, chunk),
+             ops::sparse_gqa_attention_segmented_workspace_capacity_bytes(inputs.codec.dtype, 1,
+                                                                          chunk)});
+        out.gdn = std::max(out.gdn, ops::gated_delta_net_segmented_workspace_capacity_bytes(
+                                        Text::gdn_qk_heads, Text::gdn_v_heads, true, chunk));
+        out.ple = std::max(out.ple, ops::ple_mix_workspace_bytes(ops::PleMixForm::RecordWindow, 1,
+                                                                 chunk));
     }
     out.head = std::max(ops::linear_workspace_capacity_bytes(QType::Q6G64_F16S, Text::vocab_rows,
                                                              Text::hidden, policy, 1,
@@ -730,6 +790,47 @@ template <class Variant>
     return builder.peak_bytes(256);
 }
 
+// Peak arena use of a decision span of `chunk` columns (a state chunk, a packed branch pass or a
+// long-branch chunk): question-image destinations, its buffers, one scoped stage at a time with a
+// pass's segmented extras (the QSA local keys, the PLE normalized window), then the pointer-head
+// readout. It never runs the draft layer or the output head.
+template <class Variant>
+[[nodiscard]] std::size_t decision_workspace_peak(const StageWorkspace& stages,
+                                                  std::int32_t chunk) {
+    using Text = typename Variant::TextConfig;
+    WorkspaceLayoutBuilder builder;
+    (void)builder.alloc(DType::I32, {2, chunk}); // Vision destinations, or a pass's segments
+    (void)SpanBuffers<Text>::alloc(builder, chunk);
+    (void)builder.alloc_bytes(std::max<std::size_t>(stages.hc, 1));
+    {
+        auto scope = builder.scope();
+        (void)QsaBuffers<Text>::alloc(builder, chunk);
+        (void)builder.alloc(DType::BF16, {Text::index_dim, chunk}, 256);
+        (void)builder.alloc_bytes(std::max<std::size_t>(stages.qsa, 1));
+    }
+    {
+        auto scope = builder.scope();
+        (void)GdnBuffers<Text>::alloc(builder, chunk);
+        (void)builder.alloc_bytes(std::max<std::size_t>(stages.gdn, 1));
+    }
+    {
+        auto scope = builder.scope();
+        (void)PleBuffers<Text>::alloc(builder, chunk);
+        (void)builder.alloc(DType::BF16, {Text::residual, chunk});
+        (void)builder.alloc_bytes(std::max<std::size_t>(stages.ple, 1));
+    }
+    {
+        auto scope = builder.scope();
+        (void)builder.alloc_bytes(std::max<std::size_t>(stages.moe, 1));
+    }
+    {
+        auto scope = builder.scope();
+        (void)DecisionHeadBuffers<Text, Variant::DecisionConfig::pointer_dim>::alloc(builder,
+                                                                                     chunk);
+    }
+    return builder.peak_bytes(256);
+}
+
 // Vision. Every item's merged tokens are bounded by vision_max_tokens and the context; the
 // frontend's video sampling bounds one item's attention segments at 384 frames' worth.
 inline constexpr std::uint32_t kVisionSegmentLimit = 768 / 2;
@@ -788,6 +889,9 @@ template <class Variant>
         // call of the span its own (visual_scatter).
         bytes += 2U * (sizeof(std::int32_t) * inputs.prefill_chunk + 512U);
     }
+    if (inputs.lora.has_decision_head) {
+        bytes = std::max(bytes, decision_workspace_peak<Variant>(stages, prefill));
+    }
     if (!inputs.features.dynamic_vision) {
         bytes = std::max(bytes, vision_encode_bytes<Variant>(inputs));
     }
@@ -827,6 +931,12 @@ struct RequestBasePlanImpl {
     // The prompt's Vision items and the encoder output of its largest one.
     std::shared_ptr<const qwen_vl::VisionControl> vision_control;
     std::size_t vision_output_bytes = 0;
+    // Present for a System One decision. Its distinct question images (DecisionBranchMedia::store)
+    // are encoded once into a store of `branch_vision_bytes` in the request transient (or the
+    // lease's output).
+    std::shared_ptr<const runtime::decision::DecisionPlan> decision;
+    std::shared_ptr<const qwen_vl::VisionControl> branch_vision_control;
+    std::size_t branch_vision_bytes = 0;
 };
 
 template <class Variant>
@@ -843,6 +953,8 @@ struct RequestPlanImpl {
     std::vector<std::uint32_t> capture_frontiers;
     // The items the prefill past reuse_base consumes; empty when every item is reused.
     std::optional<qwen_vl::VisionPrefillPlan> vision;
+    std::shared_ptr<const runtime::decision::DecisionPlan> decision;
+    std::shared_ptr<const qwen_vl::VisionControl> branch_vision_control;
 };
 
 template <class Variant>
@@ -922,6 +1034,12 @@ struct LaneState {
     std::vector<std::uint32_t> capture_frontiers;
     std::vector<CapturedContinuation> captured;
 
+    // The retained state is a System One decision state [0, execution_frontier): no sampled
+    // token, draft-layer state or turn checkpoint. Only a later decision of the same adapter and
+    // prompt-cache partition (`prompt_cache_key`) continues it.
+    bool decision_state = false;
+    std::string decision_partition;
+
     // MTP. The draft layer has run every position below mtp_frontier, the next one it runs: the
     // execution frontier after a decode round or the bridge, one less inside a prompt (its pair
     // with the next token waits for that token). `drafts` are the next round's proposals.
@@ -963,6 +1081,12 @@ public:
     // span's draft-layer pairs [first_pair, first_pair + R): pair p reads the residual at p and
     // token p + 1, and predicts token p + 2.
     virtual void draft_readout(std::uint32_t /*first_pair*/, const Tensor& /*logits*/) {}
+    // With `every_position`, the final-mixer hidden (BF16 [hidden, R]) of R consecutive columns of
+    // a decision span: column c is position positions[c] of the sequence state + branch
+    // windows[c] (-1 for a state column).
+    virtual void decision_hidden(std::span<const std::int32_t> /*windows*/,
+                                 std::span<const std::int32_t> /*positions*/,
+                                 const Tensor& /*hidden*/) {}
 };
 
 class RoundFault final : public std::runtime_error {
@@ -1016,7 +1140,11 @@ public:
           commit_host(drafts_enabled(plan) ? sizeof(CommitIngress) : 1),
           mtp_io_host(drafts_enabled(plan) ? sizeof(MtpCallIo) * static_cast<std::size_t>(
                                                                     mtp_io_calls(plan.inputs))
-                                           : 1) {
+                                           : 1),
+          decision_host(plan.inputs.lora.has_decision_head
+                            ? sizeof(float) * std::max<std::size_t>(plan.inputs.prefill_chunk,
+                                                                    kMaximumDecisionOptions)
+                            : 1) {
         if (model.lora) { lora_residency = runtime::lora::SlotResidency(model.lora->slots); }
         if ((model.vision.has_value() || model.pinned_vision != nullptr) !=
                 plan.inputs.features.vision ||
@@ -1064,6 +1192,7 @@ public:
             mtp_io_device      = layout.mtp_io.bind(backing).data;
             *spec_in()         = SpecIngress{};
         }
+        if (layout.decision_keys) { decision_keys = layout.decision_keys->bind(backing); }
         CUDA_CHECK(cudaMemsetAsync(backing.data, 0, backing.bytes, device.stream));
         const std::uint32_t kv_layers = kv->layers();
         index_keys.reserve(kv_layers);
@@ -1084,6 +1213,7 @@ public:
             .gdn_layers           = static_cast<std::uint32_t>(Text::gdn_layers),
             .lane_bytes           = lane_state_bytes,
             .token_domain         = static_cast<std::uint32_t>(Text::token_domain)});
+        decision_key = image::decision_state_compatibility_key(continuation_key);
         checkpoint_host.reserve(max_concurrency);
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
             checkpoint_host.emplace_back(lane_state_bytes);
@@ -1182,8 +1312,9 @@ public:
         plan->adapter                            = base.adapter;
         const LaneState& state                   = lanes[lane];
         // Retained state encodes the weights of the adapter that produced it; no other adapter
-        // continues it.
-        if (base.reusable && state.retained && state.kv && state.adapter == base.adapter) {
+        // continues it, and a decision state continues only a decision.
+        if (base.reusable && state.retained && state.kv && state.adapter == base.adapter &&
+            !state.decision_state) {
             const std::uint32_t depth = reusable_depth(prompt, state.ledger, state.identity,
                                                        state.execution_frontier,
                                                        state.checkpoint.valid
@@ -1389,7 +1520,8 @@ public:
                     std::max(state.kv->mapped_page_count(), plan.kv_page_entitlement));
                 state.checkpoint = {};
             }
-            state.retained = false;
+            state.retained       = false;
+            state.decision_state = false;
             if (plan.adapter >= 0) { (void)lora_residency.slot_of(plan.adapter); } // resident
             state.adapter      = plan.adapter;
             LaneVision& vision = lane_vision[lane];
@@ -1455,7 +1587,7 @@ public:
             throw std::logic_error("advance_prefill_lane requires a prefilling lane");
         }
         try {
-            return advance_prefill(lane);
+            return decisions[lane] ? advance_decision(lane) : advance_prefill(lane);
         } catch (...) {
             try {
                 device.synchronize();
@@ -1464,6 +1596,65 @@ public:
             throw;
         }
     }
+
+    // ----------------------------------------------------------------- decisions (decision_impl.h)
+
+    using DecisionPlan = runtime::decision::DecisionPlan;
+
+    [[nodiscard]] BasePlan plan_decision_base(const DecisionPrompt& prompt,
+                                              const runtime::ResolvedDecisionOptions& options);
+    [[nodiscard]] Plan plan_decision_for_lane(std::uint32_t lane, const DecisionPrompt& prompt,
+                                              const BasePlan& base_plan,
+                                              std::span<const std::uint32_t> capture_depths);
+    [[nodiscard]] runtime::PrefillStepResult start_decision_lane(std::uint32_t lane,
+                                                                 DecisionPrompt&& prompt,
+                                                                 Plan&& plan_in,
+                                                                 runtime::TransientRegion transient);
+    [[nodiscard]] DecisionOutcome take_decision_lane(std::uint32_t lane);
+    [[nodiscard]] bool retained_lane_holds_decision(std::uint32_t lane) const noexcept {
+        return lane < max_concurrency && lanes[lane].retained && lanes[lane].decision_state;
+    }
+    [[nodiscard]] std::optional<std::string> decision_state_alias(const DecisionPrompt& prompt,
+                                                                  std::uint32_t depth) const;
+    [[nodiscard]] cache::ContinuationImage export_decision_state_background(std::uint32_t lane) const;
+    [[nodiscard]] std::uint32_t
+    preflight_decision_state_metadata(const cache::SessionCandidateDescriptor& candidate,
+                                      const DecisionPrompt& prompt) const noexcept;
+    [[nodiscard]] std::uint32_t
+    preflight_decision_state(const cache::ContinuationImage& candidate,
+                             const DecisionPrompt& prompt, std::int32_t adapter,
+                             std::uint32_t* divergence_tokens) const noexcept;
+    [[nodiscard]] std::shared_ptr<DecodedContinuation>
+    decode_decision_state(const cache::ContinuationImage& candidate) const;
+    [[nodiscard]] ContinuationRestoreFailure
+    import_decision_state_lane(std::uint32_t lane, const cache::ContinuationImage& candidate,
+                               const DecodedContinuation& decoded, const DecisionPrompt& prompt,
+                               std::int32_t adapter, runtime::KvPageFootprint entitlement) noexcept;
+
+    // The decision schedule's units and their spans (decision_impl.h).
+    struct DecisionRun;
+    using SpanReadout = std::function<void(const SpanBuffers<Text>&, WorkspaceArena&)>;
+    [[nodiscard]] runtime::PrefillStepResult advance_decision(std::uint32_t lane);
+    std::uint32_t decision_state_unit(std::uint32_t lane, DecisionRun& decision,
+                                      bool& host_input_consumed);
+    void decision_image_unit(DecisionRun& decision);
+    void decision_pass_unit(std::uint32_t lane, DecisionRun& decision,
+                            const runtime::branch_pack::Pass& pass);
+    std::uint32_t decision_long_unit(std::uint32_t lane, DecisionRun& decision);
+    void decision_span(std::uint32_t lane, std::span<const TokenId> ids, std::uint32_t begin,
+                       std::span<const std::int32_t> rope, const qwen_vl::VisionChunk& chunk,
+                       std::span<const std::pair<Tensor, std::int32_t>> image_runs,
+                       std::span<const runtime::branch_pack::Segment> segments,
+                       const SpanReadout& readout);
+    void project_readouts(const SpanBuffers<Text>& span, WorkspaceArena& hc_work,
+                          DecisionHeadBuffers<Text, Variant::DecisionConfig::pointer_dim>& head,
+                          std::span<const std::int32_t> columns, const Tensor& weight,
+                          const Tensor& bias, Tensor& out);
+    [[nodiscard]] cache::ContinuationImage decision_state_image(std::uint32_t lane,
+                                                                std::uint32_t depth,
+                                                                std::int32_t rope_delta,
+                                                                PinnedTransferBuffer& transfer,
+                                                                cudaStream_t stream) const;
 
     void resolve_prefill_lane(std::uint32_t lane, bool terminal) {
         require_lane(lane);
@@ -1896,6 +2087,9 @@ public:
         if (!lanes[lane].retained || !lanes[lane].kv) {
             throw std::invalid_argument("lane holds no retained session");
         }
+        if (lanes[lane].decision_state) {
+            throw std::invalid_argument("lane holds a decision state, not a chat session");
+        }
         if (binding.size() > image::kMaximumBinding) {
             throw std::invalid_argument("session snapshot model binding is too long");
         }
@@ -2085,6 +2279,10 @@ public:
     PinnedHostBuffer spec_out_host;
     PinnedHostBuffer commit_host;
     PinnedHostBuffer mtp_io_host;
+    // Decisions: the landing buffer of one unit's probabilities, and each lane's long-branch
+    // option keys (layout.decision_keys); empty without a decision head.
+    PinnedHostBuffer decision_host;
+    Tensor decision_keys;
     void* spec_in_device  = nullptr;
     void* spec_out_device = nullptr;
     void* commit_device   = nullptr;
@@ -2132,11 +2330,48 @@ public:
     };
     std::array<LaneVision, kMaximumConcurrency> lane_vision{};
 
+    // One lane's System One decision in progress (decision_impl.h). It stays Prefilling until every
+    // unit ran: its state chunks from `state_cursor`, the distinct question images, the packed
+    // passes, then the long branches. The lane's LaneVision encodes the state's images and holds
+    // the lease; the question images land in `branch_store`, in the same transient (or the lease's
+    // output) once the state's images are consumed.
+    struct DecisionRun {
+        DecisionPrompt prompt;
+        std::shared_ptr<const DecisionPlan> plan;
+        std::uint32_t media_payloads          = 0;
+        bool host_input_consumed_pending      = false;
+        std::uint32_t reused_state_tokens     = 0;
+        std::uint32_t state_cursor            = 0;
+        std::vector<std::uint32_t> capture_frontiers;
+        std::shared_ptr<const qwen_vl::VisionControl> branch_vision;
+        Tensor branch_store;
+        std::vector<std::uint32_t> branch_rows;
+        std::size_t next_image = 0;
+        std::vector<CudaEventTimer> branch_timers;
+        std::size_t next_pass = 0;
+        std::size_t next_long = 0;
+        // The current long branch: its tokens already computed and its option keys projected. The
+        // lane's state is saved to checkpoint_host before the first long branch.
+        std::uint32_t long_cursor = 0;
+        std::uint32_t long_keys   = 0;
+        bool state_saved          = false;
+        bool complete             = false;
+        DecisionOutcome outcome;
+    };
+    std::array<std::optional<DecisionRun>, kMaximumConcurrency> decisions{};
+
     SpanObserver* observer = nullptr;
+    // With an every-position observer, the window and position of each column of the next decision
+    // span (SpanObserver::decision_hidden); its callers fill them.
+    std::vector<std::int32_t> observed_windows;
+    std::vector<std::int32_t> observed_positions;
 
     // Continuation identity and transfers. The turn-checkpoint buffers are declared before the
     // streams that write them so the streams drain first on destruction.
     cache::Bytes continuation_key;
+    cache::Bytes decision_key; // image kind `decision_state` (continuation_image.h)
+    // Per lane: the turn checkpoint of a generation, or the saved state a decision's long branch
+    // continues from and restores.
     std::vector<PinnedHostBuffer> checkpoint_host;
     mutable PinnedTransferBuffer continuation_transfer{kContinuationTransferBytes};
     mutable PinnedTransferBuffer export_transfer{kContinuationTransferBytes};
@@ -2319,7 +2554,8 @@ private:
     // and every later access to the lane or its buffer first orders after that capture.
     void clear_lane(std::uint32_t lane) noexcept {
         LaneState& state = lanes[lane];
-        lane_vision[lane].reset();
+        lane_vision[lane].reset(); // its session may refer to the decision's state prompt
+        decisions[lane].reset();
         state.kv.reset();
         state.prompt.reset();
         state.ledger.clear();
@@ -2334,6 +2570,8 @@ private:
         state.reuse_base         = 0;
         state.capture_frontiers.clear();
         state.captured.clear();
+        state.decision_state = false;
+        state.decision_partition.clear();
         // A cleared lane holds no adapter-dependent state and stops pinning a slot.
         state.adapter   = -1;
         state.pending   = PendingKind::None;
@@ -2455,7 +2693,7 @@ private:
         require_lane(lane);
         const LaneState& state       = lanes[lane];
         const std::uint32_t frontier = state.execution_frontier;
-        if (!state.retained || !state.kv || frontier == 0 ||
+        if (!state.retained || !state.kv || frontier == 0 || state.decision_state ||
             (state.ledger.size() != frontier && state.ledger.size() != frontier + 1U) ||
             state.identity.size() != state.ledger.size() ||
             (state.checkpoint.valid && state.checkpoint.frontier > frontier)) {
@@ -2711,6 +2949,15 @@ private:
         // embeddings of columns `visual_columns` I32 [V]. Empty: every column embeds its token.
         Tensor visual;
         Tensor visual_columns;
+        // A decision's question-image runs: (store rows BF16 [hidden, n], first span column),
+        // copied over the embedding's columns [first, first + n) after `visual`.
+        std::span<const std::pair<Tensor, std::int32_t>> visual_runs;
+        // A packed decision pass (prefill_lane's resident state is read, never written): I32 [2,S]
+        // (first column, length) segments tiling the span, each continuing the lane's state of
+        // `branch_prefix` positions on its own through the segmented QSA, GDN and PLE forms. Empty
+        // for every other span.
+        Tensor branch_segments;
+        std::int32_t branch_prefix = 0;
         // LoRA: the mode, the bank slot of every row (I32 [B]; [1] for a prefill span), and a
         // prefill lane's adapter, which narrows the corrections to the sites and rank it trained.
         // The draft layer never reads them.
@@ -2779,16 +3026,10 @@ private:
                       DType::I32, shape);
     }
 
-    // One lane's `tokens` at positions [begin, begin + W): every layer, then (with `sample`) the
-    // last column's readout and one sampled token in egress[0].
-    void run_span(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t begin,
-                  bool sample, const qwen_vl::VisionChunk& chunk = {}) {
-        const auto width = static_cast<std::int32_t>(tokens.size());
-        if (width <= 0 || width > static_cast<std::int32_t>(prefill_chunk)) {
-            throw std::logic_error("Qwen4 span width is outside the planned chunk");
-        }
-        cudaStream_t s = device.stream;
-        stage_io(lane, tokens, begin);
+    // The controls of one lane's span of `width` columns at positions [begin, begin + width) over
+    // the io region stage_io filled: the lane's own state slots, and its adapter.
+    [[nodiscard]] SpanControl prefill_control(std::uint32_t lane, std::int32_t width,
+                                              std::uint32_t begin) {
         const auto l               = static_cast<std::int32_t>(lane);
         const std::int32_t control = io_layout.controls();
         SpanControl c;
@@ -2813,7 +3054,21 @@ private:
             c.adapters = io_i32(control + 7, {1});
             c.occupant = &model.lora->bank->pool()[static_cast<std::size_t>(adapter)];
         }
-        const Tensor logical = io_i32(control + 6, {1});
+        return c;
+    }
+
+    // One lane's `tokens` at positions [begin, begin + W): every layer, then (with `sample`) the
+    // last column's readout and one sampled token in egress[0].
+    void run_span(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t begin,
+                  bool sample, const qwen_vl::VisionChunk& chunk = {}) {
+        const auto width = static_cast<std::int32_t>(tokens.size());
+        if (width <= 0 || width > static_cast<std::int32_t>(prefill_chunk)) {
+            throw std::logic_error("Qwen4 span width is outside the planned chunk");
+        }
+        cudaStream_t s = device.stream;
+        stage_io(lane, tokens, begin);
+        SpanControl c        = prefill_control(lane, width, begin);
+        const Tensor logical = io_i32(io_layout.controls() + 6, {1});
 
         workspace.reset();
         std::tie(c.visual, c.visual_columns) = visual_scatter(chunk, begin, width);
@@ -3589,6 +3844,10 @@ private:
         Tensor* w_next = &span.w1;
         ops::embedding(c.ids, model.token_embedding, span.y, s);
         if (c.visual_columns.data != nullptr) { ops::scatter(c.visual, c.visual_columns, span.y, s); }
+        for (const auto& [rows, first] : c.visual_runs) {
+            const Tensor to = span.y.slice(1, first, static_cast<std::int32_t>(rows.ne[1]));
+            CUDA_CHECK(cudaMemcpyAsync(to.data, rows.data, to.bytes(), cudaMemcpyDeviceToDevice, s));
+        }
         ops::gated_residual_expand_read(span.y, attention_hc(0), kEps, span.residual, span.x,
                                         *w_now, hc_work, hc_sync, s);
         for (int layer = 0; layer < Text::layers; ++layer) {
@@ -3662,9 +3921,15 @@ private:
         return head;
     }
 
-    void stage_io(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t begin) {
+    // `rope`, when given, holds the span's axis-major [3, W] MRoPE coordinates (a decision span);
+    // otherwise they come from the lane's prompt.
+    void stage_io(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t begin,
+                  std::span<const std::int32_t> rope = {}) {
         const auto width = static_cast<std::int32_t>(tokens.size());
         auto* host       = static_cast<std::int32_t*>(io_host.data());
+        if (!rope.empty() && rope.size() != 3U * tokens.size()) {
+            throw std::logic_error("Qwen4 span MRoPE coordinates do not match its width");
+        }
         // A media prompt's MRoPE coordinates come from its prepared positions; Text has T = H = W
         // equal to the position.
         const PreparedPrompt* prompt =
@@ -3676,7 +3941,8 @@ private:
             host[io_layout.positions() + t] = position;
             for (int axis = 0; axis < 3; ++axis) {
                 host[io_layout.rope() + axis * width + t] =
-                    prompt != nullptr
+                    !rope.empty() ? rope[static_cast<std::size_t>(axis * width + t)]
+                    : prompt != nullptr
                         ? prompt->position_axis(axis)[static_cast<std::size_t>(position)]
                         : position;
             }
@@ -4060,24 +4326,46 @@ private:
         ops::rope(c.rope, Text::rotary_dim, Text::rope_theta, ops::RopeFrequency::ReciprocalPower,
                   qn, kn, s);
 
-        const ops::QsaIndexBatch batch{.keys   = index_keys[kv_layer],
-                                       .tables = kv->pool().block_tables(),
-                                       .rows   = c.lanes,
-                                       .starts = c.starts};
-        Tensor index_query = b.index_query.view({Text::index_q_heads * Text::index_dim, t, r});
-        ops::qsa_index_prepare(b.index.view({Text::index_rows, t, r}), c.rope, w.index_query_norm,
-                               w.index_key_norm, batch, c.tail_slots, layer_tails, index_query, s);
-        Tensor ids    = b.ids.view({ops::kSparseGqaMaximumGroups, t, r});
-        Tensor counts = b.counts.view({t, r});
-        ops::qsa_index_select(index_query, batch, c.max_context, ids, counts, work, s);
-        Tensor attention = b.attention.view({Text::head_dim, Text::q_heads, t, r});
-        ops::sparse_gqa_attention(qn.view({Text::head_dim, Text::q_heads, t, r}),
-                                  b.gate.view({Text::head_dim, Text::q_heads, t, r}),
-                                  kn.view({Text::head_dim, Text::kv_heads, t, r}),
-                                  b.value.view({Text::head_dim, Text::kv_heads, t, r}),
-                                  c.positions, c.valid, c.lanes, ids, counts,
-                                  Variant::attention_scale, kv->batch_layer_view(kv_layer), work,
-                                  attention, s);
+        if (c.branch_segments.data != nullptr) {
+            // A packed decision pass: every segment continues the lane's index tail and cache rows
+            // [0, branch_prefix) read-only, its own index keys and K/V kept local to the call.
+            const Tensor tail = layer_tails.slice(1, c.prefill_lane, 1).view({ops::kQsaTailWords});
+            Tensor local_keys  = workspace.alloc(DType::BF16, {Text::index_dim, n}, 256);
+            Tensor index_query = b.index_query.view({Text::index_q_heads * Text::index_dim, n});
+            ops::qsa_index_prepare_segmented(b.index, c.rope, w.index_query_norm, w.index_key_norm,
+                                             c.branch_segments, c.branch_prefix, tail, local_keys,
+                                             index_query, s);
+            ops::qsa_index_select_segmented(index_query, index_keys[kv_layer],
+                                            kv->pool().block_tables(), c.lanes, c.branch_segments,
+                                            c.branch_prefix, local_keys, c.max_context, b.ids,
+                                            b.counts, work, s);
+            Tensor attention = b.attention.view({Text::head_dim, Text::q_heads, n});
+            ops::sparse_gqa_attention_segmented(
+                qn, b.gate.view({Text::head_dim, Text::q_heads, n}), kn,
+                b.value.view({Text::head_dim, Text::kv_heads, n}), c.branch_segments, c.lanes,
+                c.branch_prefix, b.ids, b.counts, Variant::attention_scale,
+                kv->batch_layer_view(kv_layer), work, attention, s);
+        } else {
+            const ops::QsaIndexBatch batch{.keys   = index_keys[kv_layer],
+                                           .tables = kv->pool().block_tables(),
+                                           .rows   = c.lanes,
+                                           .starts = c.starts};
+            Tensor index_query = b.index_query.view({Text::index_q_heads * Text::index_dim, t, r});
+            ops::qsa_index_prepare(b.index.view({Text::index_rows, t, r}), c.rope,
+                                   w.index_query_norm, w.index_key_norm, batch, c.tail_slots,
+                                   layer_tails, index_query, s);
+            Tensor ids    = b.ids.view({ops::kSparseGqaMaximumGroups, t, r});
+            Tensor counts = b.counts.view({t, r});
+            ops::qsa_index_select(index_query, batch, c.max_context, ids, counts, work, s);
+            Tensor attention = b.attention.view({Text::head_dim, Text::q_heads, t, r});
+            ops::sparse_gqa_attention(qn.view({Text::head_dim, Text::q_heads, t, r}),
+                                      b.gate.view({Text::head_dim, Text::q_heads, t, r}),
+                                      kn.view({Text::head_dim, Text::kv_heads, t, r}),
+                                      b.value.view({Text::head_dim, Text::kv_heads, t, r}),
+                                      c.positions, c.valid, c.lanes, ids, counts,
+                                      Variant::attention_scale, kv->batch_layer_view(kv_layer),
+                                      work, attention, s);
+        }
         if (lora == nullptr) {
             Variant::attention_output_projection(b.attention, w.output, y, c.phase, work, s);
             return;
@@ -4129,7 +4417,13 @@ private:
                         c.adapters, b.qkv, b.z, b.g, b.beta, c.phase, work, s);
                 });
         }
-        if (c.prefill_lane >= 0) {
+        if (c.branch_segments.data != nullptr) {
+            // A packed decision pass: every segment restarts from the lane's window, unchanged.
+            const Tensor window = conv_layer.slice(2, c.prefill_lane, 1).view(
+                {Text::conv_dim, Text::conv_state});
+            ops::causal_conv1d_silu_segmented(b.qkv, w.convolution, window, c.branch_segments,
+                                              b.convolved, s);
+        } else if (c.prefill_lane >= 0) {
             Tensor state = conv_layer.slice(2, c.prefill_lane, 1).view(
                 {Text::conv_dim, Text::conv_state});
             ops::causal_conv1d_silu(b.qkv, w.convolution, state, state, b.convolved, s);
@@ -4156,7 +4450,16 @@ private:
         ops::extract_bf16_columns(b.convolved, 0, b.query, s);
         ops::extract_bf16_columns(b.convolved, Text::key_dim, b.key, s);
         ops::extract_bf16_columns(b.convolved, 2 * Text::key_dim, b.value, s);
-        if (c.prefill_lane >= 0) {
+        if (c.branch_segments.data != nullptr) {
+            const Tensor state = recurrent_layer.slice(3, c.prefill_lane, 1).view(
+                {d, d, Text::gdn_v_heads});
+            Tensor core = b.core.view({d, Text::gdn_v_heads, n});
+            ops::gated_delta_net_segmented(b.query.view({d, Text::gdn_qk_heads, n}),
+                                           b.key.view({d, Text::gdn_qk_heads, n}),
+                                           b.value.view({d, Text::gdn_v_heads, n}), b.g, b.beta,
+                                           Variant::gdn_scale, /*normalize_qk=*/true, work, state,
+                                           c.branch_segments, core, s);
+        } else if (c.prefill_lane >= 0) {
             Tensor state = recurrent_layer.slice(3, c.prefill_lane, 1).view(
                 {d, d, Text::gdn_v_heads});
             Tensor core = b.core.view({d, Text::gdn_v_heads, n});
@@ -4214,13 +4517,28 @@ private:
         PleBuffers<Text> b = PleBuffers<Text>::alloc(workspace, width);
         WorkspaceArena work(workspace.alloc_bytes(std::max<std::size_t>(stages.ple, 1)));
 
-        Tensor history = c.ngram;
-        ops::ngram_hash(c.ids, c.segments, history, ngram_params, b.rows, s);
+        const bool branches = c.branch_segments.data != nullptr;
+        if (branches) {
+            // A packed decision pass: every segment restarts from the lane's n-gram and mix
+            // histories, which stay unchanged.
+            ops::ngram_hash_segmented(c.ids, c.branch_segments, c.ngram.view({2}), ngram_params,
+                                      b.rows, s);
+        } else {
+            Tensor history = c.ngram;
+            ops::ngram_hash(c.ids, c.segments, history, ngram_params, b.rows, s);
+        }
         ops::ple_lookup(model.ple.table, b.rows, b.embedding, s);
         ops::linear(b.embedding, model.ple.key_projection, b.key, ops::LinearPolicy::A16Only, work,
                     s);
         ops::linear(b.embedding, model.ple.value_projection, b.value, ops::LinearPolicy::A16Only,
                     work, s);
+        if (branches) {
+            Tensor normalized = workspace.alloc(DType::BF16, {Text::residual, width});
+            ops::ple_mix_window(span.residual, b.key, b.value, model.ple.mix, c.branch_segments,
+                                c.ple_history.view({Text::residual, Text::ple_history}),
+                                normalized, work, s);
+            return;
+        }
         if (c.speculative) {
             Tensor normalized = ple_window.slice(1, 0, width);
             ops::ple_mix_window(span.residual, b.key, b.value, model.ple.mix, c.segments,
@@ -4235,3 +4553,5 @@ private:
 
 } // namespace detail
 } // namespace ninfer::targets::qwen4
+
+#include "targets/qwen4/impl/runtime/decision_impl.h"
