@@ -234,3 +234,21 @@ A decision trainer must also build rows exactly as above, including the `<|fim_p
 effort-`off` preamble on user-only states, read the final mixer's output at the same positions,
 and hand off `decision_head.safetensors` with `hidden_size` 2048, `readout` `final_mixer`, the
 kev-v1 escape and the five delimiter strings (optionally their ids).
+
+A trainer should freeze the weights the engine serves, not the BF16 checkpoint.
+`tools/convert/qwen4_35b_a3b/export_training_base.py` writes them from the artifact:
+
+```bash
+python3 -m tools.convert.qwen4_35b_a3b.export_training_base \
+    --artifact /volume/models/qwen4_35b_a3b.v4.ninfer \
+    --checkpoint /volume/models/Qwen4-35B-A3B --out /volume/models/qwen4-35b-a3b-base
+```
+
+The export copies every text object in its stored format as safetensors planes. Its docstring
+gives each format's exact decode. It writes the n-gram table's raw row records to
+`ple_table.records` and adds the tokenizer resources, `config.json` and the native chat encoder.
+`qwen4_export.json` records the source artifact's identity and SHA-256, each object's format and
+tensors, and each file's size and hash. Unless `--no-verify` is given, the export checks every
+plane and a sample of table rows against the artifact's own decoders. The v4 export is 30.0 GiB
+and takes about ten minutes. `convert_lora` checks the adapter's `base_model_name_or_path` leaf,
+so the output directory name must contain `qwen4-35b-a3b`.
