@@ -239,7 +239,7 @@ migrated.
 
 Qwen4-35B-A3B uses the same tiers, aliases, routing and preflight as Qwen3.8, through the same
 Engine route; its family owns its own image (`src/targets/qwen4/impl/runtime/continuation_image.h`,
-image version `3`). An image holds a lane's complete Text state at execution frontier `F`, and with
+image version `4`). An image holds a lane's complete Text state at execution frontier `F`, and with
 MTP the draft layer's state too:
 
 | Segment | Contents |
@@ -250,7 +250,9 @@ MTP the draft layer's state too:
 
 The frontier metadata adds the draft frontier `M`: the first position the draft layer has not run.
 It equals `F` after a decode round and `F - 1` at a turn checkpoint, where the draft layer still
-waits for the next prompt token.
+waits for the next prompt token. It also records the content fingerprint of the LoRA adapter
+whose weights produced the state, all zero for the base weights. KV, GDN, PLE and index state
+encode those weights, so an image restores only into a request of the same adapter.
 
 The checkpoint carries no KV of its own: rewinding trims the KV to the checkpoint depth and installs
 the checkpoint state. The index-key record that contains `F` is zeroed in the image when `F` is not a
@@ -261,8 +263,9 @@ domain to the artifact identity. An MTP Engine's KV planes and lane state differ
 MTP, so neither restores the other's images; the draft count `K` changes neither. Version 3 lets
 the prefix identity hold Vision items (content and preprocessing digests, grid, token spans and the
 MRoPE `rope_delta`), as Qwen3.8's does, so an image or video prompt publishes and restores like a
-text one and a restored image is never encoded again. Version-1 images (Text state only, from before
-MTP) and version-2 images (before Vision) never restore.
+text one and a restored image is never encoded again. Version 4 adds the adapter fingerprint.
+Version-1 images (Text state only, from before MTP), version-2 images (before Vision) and
+version-3 images (before adapters) never restore.
 
 A retained Qwen4 lane continues a prompt only at its execution frontier (append) or at its turn
 checkpoint (rewind). Recurrent state cannot rewind to any other depth, so every other common prefix
@@ -345,6 +348,20 @@ Global KV costs 32 KiB per token under BF16 and 8.5 KiB under `rk4v4`, plus abou
 ring rows, so a 62,611-token state is about 2.1 GiB under BF16 KV and 0.7 GiB under `rk4v4`. The
 [latency measurement](performance.md#system-one-decisions) raised `--continuation-cache-l1-mib`
 to 4096 to keep such states in L1.
+
+### Qwen4-35B-A3B decision states
+
+Qwen4-35B-A3B follows the Qwen rules above with its own `decision_state` image, whose metadata
+kind is `qwen4-decision-state`. The state row is `[<|fim_prefix|>, system preamble, state...]`.
+The image of a prefix `[0, d)` of it has two segments: `main.text_kv`, the paged KV `[0, d)`, and
+`decision.lane`, the lane state at `d` in the `main.lane` layout. A decision never runs the draft
+layer, so with MTP the draft layer's KV rows, index tail and tail hidden in these segments are
+never written or read.
+The image has no ledger, sampled token, draft frontier or turn checkpoint. Its compatibility key
+extends the Qwen4 chat key, so a chat image and a decision image reject each other. The alias has
+the `@decision/v2/` form, hashed in the Qwen4 domain, so it never matches a Qwen3.8 alias. The
+metadata records the decision adapter's content fingerprint. Decision state chunks run the same
+A16 prefill arithmetic as chat, so the chat key's prefill numerics revision covers them.
 
 ## OpenCode examples
 

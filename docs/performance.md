@@ -920,6 +920,46 @@ projections add 0.01216 KLD, 7.3 times the `rk4v4` runtime margin of 0.00166
 ([artifact doc §14.3](maintainer/qwen4-35b-a3b-artifact.md)), so the dense share above does not
 change that decision.
 
+### Qwen4 LoRA adapters
+
+Measured on 2026-12-09 with the same card, driver and toolchain. An Engine-level greedy decode
+benchmark ran 1 or 8 lanes of 256 tokens each, with `--max-context 4096`, a 4,096-token KV pool per
+lane, `rk4v4` KV, 1,024-token prefill chunks and `--vision off`. The pool held synthetic rank-16
+adapters on all 13 sites in two slots. The table gives milliseconds per decode round, one run per
+cell. "Previous build" is the commit before adapter support:
+
+| Lanes | MTP K | Previous build | No pool | Pool, base requests | Zero adapter | Random adapter |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0 | 5.04 | 5.69 | 5.29 | 6.08 | 6.48 |
+| 1 | 2 | 7.64 | 7.64 | 7.87 | 8.89 | 9.61 |
+| 8 | 0 | 9.77 | 9.76 | 9.69 | 11.74 | 11.20 |
+| 8 | 2 | 20.45 | 18.89 | 19.75 | 22.94 | 23.90 |
+
+An applied adapter adds about 1 to 2 ms per round at one lane and at eight lanes without MTP,
+and 3 to 4 ms per K = 2 round at eight lanes. The zero adapter costs the same as a random one: the
+cost is the extra low-rank kernels, not the values. Without a pool, or with a pool and only base
+requests, rounds match the previous build within run-to-run noise, which reached 0.6 ms at one
+lane. The SM clock stayed between 2,625 and 2,730 MHz.
+
+With a pool, every corrected decode step is captured with a base side and a LoRA side behind a
+graph node switch, so the CUDA Graph allowance grows by 9 MiB per batch size. Startup with
+`--max-context 262144 --max-concurrency 8 --kv-dtype rk4v4 --spec mtp --draft-tokens 2`, the
+default 262,144-token KV pool and Auto Vision (which resolves to `dynamic`):
+
+| Pool | Bank | Graphs, used / allowance | Free after startup |
+|---|---:|---:|---:|
+| none | | 138 / 152 MiB | 390.75 MiB |
+| generative adapters, `--lora-slots 2` | 80.74 MiB | 172 / 224 MiB | 274.75 MiB |
+| generative and decision adapters, `--lora-slots 2` | 84.74 MiB | 172 / 224 MiB | 238.75 MiB |
+
+A rank-16 slot on all 13 sites is 40.37 MiB, and a pointer head adds 2.0 MiB to every slot. The
+decision row also reserves decision workspace. Long branches take no device memory: a long branch
+saves the lane state to the lane's pinned host buffer.
+
+A cold OpenAI decision with a 7,180-token state and 20 questions (60 options, 370 branch tokens in
+one packed pass) took 0.84 s on a synthetic decision adapter. The state prefilled at about 9,600
+tok/s and the branches at 5,300 to 5,800 tok/s.
+
 ## RTX 4090 (`sm_89`) long-context prefill
 
 The Qwen sections above characterize one RTX 5090. This section is a separate hardware target: the

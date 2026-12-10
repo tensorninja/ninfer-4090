@@ -150,7 +150,7 @@ The CLI rejects a rendered state over 65,536 tokens, including its delimiter. To
 requests that may truncate, start `ninfer-serve` with `--systemone-truncate-states`. See
 [System One decisions](serving.md#system-one-decisions) for the response fields.
 
-Inkling 2 Mini answers the same bodies with its own decision adapter:
+Inkling 2 Mini and Qwen4-35B-A3B answer the same bodies with their own decision adapters:
 
 ```bash
 ./build/apps/ninfer models/inkling2_mini.ninfer \
@@ -159,14 +159,16 @@ Inkling 2 Mini answers the same bodies with its own decision adapter:
 
 ## LoRA adapters
 
-`--lora-dir DIR` loads an adapter pool on Qwen3.8-27B and Inkling 2 Mini, and `--adapter NAME`
-generates with the pool's generative adapter `NAME` instead of the base weights.
+`--lora-dir DIR` loads an adapter pool on Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B, and
+`--adapter NAME` generates with the pool's generative adapter `NAME` instead of the base weights.
 `--lora-slots N` sets the device slots, as on the [server](serving.md#server-options).
 `--spec dflash` cannot be combined with `--lora-dir`. With DSpark on Inkling, the drafter proposes
-from the base weights and the target verifies with the adapter. Only the target commits tokens, so
+from the base weights and the target verifies with the adapter. Qwen4's MTP layer also drafts
+from the base weights, and its verify pass uses the adapter. Only the target commits tokens, so
 speculation stays exact. Each target's adapter authority covers the files and sites:
-[Qwen](maintainer/qwen3.8-27b-lora-adapters.md) and
-[Inkling](maintainer/inkling-2-mini-lora-adapters.md).
+[Qwen3.8-27B](maintainer/qwen3.8-27b-lora-adapters.md),
+[Inkling](maintainer/inkling-2-mini-lora-adapters.md) and
+[Qwen4-35B-A3B](maintainer/qwen4-35b-a3b-lora-adapters.md).
 
 ## Speculative decoding
 

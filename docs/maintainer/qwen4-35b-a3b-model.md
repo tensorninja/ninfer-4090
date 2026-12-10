@@ -2,7 +2,7 @@
 
 ## 1. Identity
 
-[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/e45bb9529f2e6c3f4c2c91984926a3e1619f296d) is a multimodal autoregressive MoE checkpoint: a hybrid text decoder, a vision tower and merger, and one next-token draft layer (MTP). Architecture `Qwen4MoeForConditionalGeneration`, model types `qwen4_moe`, `qwen4_moe_text`, `qwen4_moe_vision`. “35B-A3B” describes the target, not the size of the safetensors payload. The n-gram table alone has 20.48B parameters. This document describes the source model, not an artifact quantization or a serving implementation.
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/e45bb9529f2e6c3f4c2c91984926a3e1619f296d) is a multimodal autoregressive MoE checkpoint: a hybrid text decoder, a vision tower and merger, and one next-token draft layer (MTP). Architecture `Qwen4MoeForConditionalGeneration`, model types `qwen4_moe`, `qwen4_moe_text`, `qwen4_moe_vision`. “35B-A3B” describes the target, not the size of the safetensors payload. The n-gram table alone has 20.48B parameters. This document describes the source model, not an artifact quantization or a serving implementation. LoRA sites, the decision row layout and the pointer-head readout point are in the [adapter reference](qwen4-35b-a3b-lora-adapters.md).
 
 ## 2. Global dimensions
 

@@ -72,6 +72,9 @@ Runtime and Op references:
   is the matching authority for Inkling: adapter format, sites on the native experts, pool and slot
   costs, the decision and embedding rows and readouts, their qualification, the shared-weight
   stack, and `inkling-2-mini-decision-1`.
+- [Qwen4-35B-A3B LoRA and decision adapters](maintainer/qwen4-35b-a3b-lora-adapters.md) is the
+  matching authority for Qwen4: adapter format and the 13 sites, pool and slot costs, the switched
+  CUDA Graph capture, the decision row and final-mixer readout, and their qualification.
 - Adapter training, target profiles, corpora and training reports are outside this repository.
 
 Artifact and model references:

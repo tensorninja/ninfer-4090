@@ -27,15 +27,14 @@ NInfer-4090 runs three models on one 24 GB NVIDIA GeForce RTX 4090:
   8-bit experts, with image input and DSpark drafting. Its artifact is on Hugging Face, and the
   Docker image runs it from a file you mount.
 - **Qwen4-35B-A3B**, a hybrid mixture-of-experts model with about 3B active parameters, image and
-  video input and MTP drafting, for chat and agents only. You convert its artifact yourself.
-  [Qwen4-35B-A3B](#qwen4-35b-a3b)
+  video input and MTP drafting, for chat, agents, LoRA adapters and decisions. You convert its
+  artifact yourself. [Qwen4-35B-A3B](#qwen4-35b-a3b)
 
 NInfer is a C++20/CUDA inference engine written from scratch, with no PyTorch, TensorRT, or
 llama.cpp underneath, and every kernel is tuned for these models on this one card. The default
-build and the Docker image contain all three. Qwen3.8-27B and Inkling 2 Mini share the same
-server, generation APIs, prefix cache, LoRA adapter serving, decision APIs, and the embeddings API;
-Qwen4-35B-A3B uses the server, generation APIs and prefix cache. [Which model?](#which-model)
-compares the first two.
+build and the Docker image contain all three. All three share the same server, generation APIs,
+prefix cache, LoRA adapter serving and decision APIs. Qwen3.8-27B and Inkling 2 Mini also serve
+the embeddings API. [Which model?](#which-model) compares the first two.
 
 The clip above is [Caudra](https://caudra.ai) running Qwen3.8-27B on it. The bar above the input is
 the live prefill rate that NInfer streams while it reads the prompt.
@@ -78,6 +77,10 @@ the live prefill rate that NInfer streams while it reads the prompt.
 
 Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
 
+- 2026-12-10: Qwen4-35B-A3B serves LoRA adapters and both decision APIs from `--lora-dir`, on
+  13 attention, Gated DeltaNet and shared-expert sites. A rank-16 slot is 40.37 MiB, and eight
+  262,144-token lanes with MTP and two slots still start. No trained Qwen4 adapter is published
+  yet. [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions)
 - 2026-12-09: Qwen4-35B-A3B is a third registered model, in the default build: text, images, video,
   MTP and the full 262,144-token context, on chat and agent APIs. One stream decodes at 193.6 tok/s,
   303.8 with two MTP draft tokens, and eight streams at 905.6. It prefills 10,051 tok/s at 131K
@@ -434,9 +437,10 @@ Caudra's documentation covers [custom providers](https://caudra.ai/docs/provider
 Start the server with `--lora-dir` and every `*.ninfer` adapter in that directory becomes a model.
 There is no weight merging and no reload. The base weights stay resident, and each request names
 the adapter it wants. An adapter is converted for one model, and a pool rejects adapters converted
-for another, so Qwen3.8-27B and Inkling 2 Mini each need their own directory. This section uses
-Qwen3.8-27B. [Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions) gives that model's
-converter and costs.
+for another, so each model needs its own directory. This section uses Qwen3.8-27B.
+[Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions) and
+[Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions) give those models' converters and
+costs.
 
 ```bash
 ninfer-serve models/qwen3_8_27b.ninfer --lora-dir lora --lora-slots 2
@@ -592,7 +596,8 @@ admission ([measurements](docs/performance.md#admission-merging)).
 [OpenAI Embeddings](docs/serving.md#openai-embeddings) has the wire contract. The
 [Qwen3.8-27B](docs/maintainer/qwen3.8-27b-lora-adapters.md#69-shared-weight-stack) and
 [Inkling 2 Mini](docs/maintainer/inkling-2-mini-lora-adapters.md#shared-weight-stack) adapter
-references show which weights each request type shares.
+references show which weights each request type shares. Qwen4-35B-A3B serves generation and
+decisions but not embeddings.
 
 ## Decisions: OpenAI and TypeSafe System One
 
@@ -610,7 +615,7 @@ flowchart LR
     decide["System One: decisions<br/>/v1/decisions, /typesafe/v1/systemone"] --> fifo
     embed["embeddings<br/>/v1/embeddings"] --> fifo
     fifo["one bounded FIFO<br/>one scheduler"] --> lanes["1-8 lanes<br/>one paged KV pool"]
-    weights["Qwen3.8-27B or Inkling 2 Mini weights<br/>resident once"] --- lanes
+    weights["model weights<br/>resident once"] --- lanes
     bank["LoRA bank<br/>--lora-slots device slabs"] --- lanes
     pool["adapter pool in --lora-dir<br/>chat, decision and embedding adapters"] -.->|"staged at admission"| bank
     lanes -->|"prefill, then decode rounds with MTP or DSpark"| text["streamed text"]
@@ -725,8 +730,9 @@ Other limits:
 
 - Image decisions use text-trained adapters. Image execution works, but no image-task accuracy or
   calibration has been measured for any decision adapter.
-- Decisions run on Qwen3.8-27B and on [Inkling 2 Mini](#inkling-2-mini-adapters-and-decisions).
-  The Qwen3.6-35B-A3B target serves no adapters.
+- Decisions run on Qwen3.8-27B, [Inkling 2 Mini](#inkling-2-mini-adapters-and-decisions) and
+  [Qwen4-35B-A3B](#qwen4-35b-a3b-adapters-and-decisions). The Qwen3.6-35B-A3B target serves no
+  adapters.
 - Two decisions on the same new state submitted together each compute it. Only a later decision
   reuses it.
 
@@ -1303,10 +1309,10 @@ its 40 layers, 10 use sparse attention that reads only the keys an indexer selec
 DeltaNet. Every layer routes to 8 of 256 experts beside a shared expert, the residual stream runs as
 four hyper-connection streams, and an n-gram embedding table adds a per-token input. NInfer supports
 text, images and video, MTP speculative decoding with one to three draft tokens, prefix reuse, the
-tiered continuation cache, and OpenAI and Anthropic serving with the model's own reasoning-effort
-levels and tool-call tokens. It serves no LoRA adapters, decisions or embeddings, and it has no
-DFlash. Its KV passes the quality gate on `bf16`, `int8`, `rk8v4` and `rk4v4`, and it refuses
-`rk2v4-e8` at startup. Its numbers are under [Qwen4-35B-A3B speed](#qwen4-35b-a3b-speed).
+tiered continuation cache, OpenAI and Anthropic serving with the model's own reasoning-effort
+levels and tool-call tokens, LoRA adapters, and both decision APIs. It serves no embeddings, and
+it has no DFlash. Its KV passes the quality gate on `bf16`, `int8`, `rk8v4` and `rk4v4`, and it
+refuses `rk2v4-e8` at startup. Its numbers are under [Qwen4-35B-A3B speed](#qwen4-35b-a3b-speed).
 
 The default build includes it. There is no published artifact, so convert the checkpoint
 (`Qwen/Qwen4-35B-A3B`) yourself. Calibration measures per-column importance on a JSONL
@@ -1345,6 +1351,42 @@ head, so the server rejects `--lm-head-draft`. Two draft tokens is the recommend
 [model reference](docs/maintainer/qwen4-35b-a3b-model.md) describes the mathematics and the
 [artifact reference](docs/maintainer/qwen4-35b-a3b-artifact.md) the storage and its quality
 qualification.
+
+### Qwen4-35B-A3B adapters and decisions
+
+Qwen4-35B-A3B serves generative LoRA adapters and decision adapters the way Qwen3.8-27B does,
+from its own adapter directory. No trained Qwen4 adapter is published yet, so you convert your own
+PEFT adapter:
+
+```bash
+python3 -m tools.convert.qwen4_35b_a3b.convert_lora --adapter "$peft" \
+  --out lora/qwen4-35b-a3b/my-adapter.lora.ninfer
+./build-sm89/apps/ninfer-serve models/qwen4_35b_a3b.ninfer --max-context 262144 \
+  --max-concurrency 8 --kv-dtype rk4v4 --spec mtp --draft-tokens 2 \
+  --lora-dir lora/qwen4-35b-a3b --lora-slots 2
+```
+
+Adapters can train the sparse-attention query, gate, key, value and output projections, the
+Gated DeltaNet input, control and output projections, and the shared expert. Routed experts, the
+router, the n-gram and indexer projections, the hyper-connections, the embedding, the output
+head, MTP and Vision stay frozen. The converter rejects an adapter that trains any of them and
+names the module. A rank-16 slot with every site is 40.37 MiB, and a decision adapter adds a
+2 MiB pointer head. The MTP layer drafts from the base weights and the target verifies with the
+adapter.
+
+A generative adapter becomes the chat model `qwen4-35b-a3b-<name>`. A decision adapter, converted
+with `--decision-head`, keeps its bare name on `/v1/decisions` and `/typesafe/v1/systemone`. Its
+state opens with the model's own effort-`off` system turn, and its pointer head reads the final
+hyper-connection mixer's output, because Qwen4 has no final norm. Decisions run on BF16
+activations. BF16 rounding already moves this model's expert routing, so NInfer holds the served
+readout to the error of a plain BF16 prefill rather than to kev's per-question tolerance
+([Qwen4-35B-A3B fidelity](docs/serving.md#qwen4-35b-a3b-fidelity)).
+
+An applied adapter adds about 1 to 2 ms to a decode round, and 3 to 4 ms to an eight-lane round
+with two MTP draft tokens. A pool costs base requests nothing measurable. A cold decision on a
+7,180-token state with 20 questions takes about 0.84 s.
+[LoRA cost](docs/performance.md#qwen4-lora-adapters) and the
+[adapter reference](docs/maintainer/qwen4-35b-a3b-lora-adapters.md) have the details.
 
 ## Dashboard and playground
 
@@ -1424,8 +1466,9 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
   runs.
 - **Inkling 2 Mini has no video and no MTP.** It drafts with DSpark and takes images only. The
   Docker image does not download its artifact, so you download it and mount it. Its context stops at 262,144 tokens although the checkpoint advertises 1,048,576.
-- **Qwen4-35B-A3B is text, Vision and MTP only.** It serves no LoRA adapters, decisions or
-  embeddings, has no DFlash, refuses `rk2v4-e8`, and has no published artifact or Docker download.
+- **Qwen4-35B-A3B has no embeddings, DFlash or trained adapters.** It serves LoRA and decision
+  adapters, but none is published yet. It refuses `rk2v4-e8` and has no published artifact or
+  Docker download.
   It needs 10.13 GiB of free host RAM for its n-gram table. Against the FP32 checkpoint its stored
   weights score a mean KLD of 0.01999, against 0.01279 for the BF16 checkpoint. That misses the
   project's relative storage rule, as every 4-bit file measured does, Unsloth's UD-IQ4_NL included.
@@ -1440,7 +1483,7 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
 - **Keep Qwen3.8-27B's `--prefill-chunk` at 2,688 or below.** Larger chunks leave the split-K
   schedule.
 - **The adapter pool is fixed at startup, and each model needs its own.** Adding or removing an
-  adapter takes a restart, and a pool rejects adapters converted for the other model.
+  adapter takes a restart, and a pool rejects adapters converted for another model.
 - **One GPU, one model per server.** A build can contain every model, but a server loads one
   artifact. There is no multi-GPU execution and no weight offload. The Qwen3.8-27B `nvfp4`
   artifact needs Blackwell FP4 tensor cores and does not run on this card. Inkling 2 Mini's NVFP4
@@ -1457,9 +1500,10 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
 - [Dashboard](docs/dashboard.md): panels, telemetry, and the playground.
 - [Inkling 2 Mini model reference](docs/maintainer/inkling-2-mini-model.md): the model's
   mathematics, the runtime, and how the port was checked against an FP32 reference.
-- [Qwen4-35B-A3B model reference](docs/maintainer/qwen4-35b-a3b-model.md) and
-  [artifact reference](docs/maintainer/qwen4-35b-a3b-artifact.md): the mathematics, the storage,
-  and its quality qualification.
+- [Qwen4-35B-A3B model reference](docs/maintainer/qwen4-35b-a3b-model.md),
+  [artifact reference](docs/maintainer/qwen4-35b-a3b-artifact.md) and
+  [adapter reference](docs/maintainer/qwen4-35b-a3b-lora-adapters.md): the mathematics, the
+  storage and its quality qualification, and the adapter sites and decision layout.
 - [Documentation map](docs/README.md): everything else, including maintainer references.
 
 ## Upstream and credits

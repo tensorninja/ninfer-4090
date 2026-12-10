@@ -2,7 +2,7 @@
 
 `build/apps/ninfer-serve` loads one registered artifact and exposes OpenAI- and
 Anthropic-compatible HTTP endpoints, including OpenAI Decisions and TypeSafe System One for
-Qwen3.8-27B and Inkling 2 Mini decision adapters, over one resident NInfer Engine.
+Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B decision adapters, over one resident NInfer Engine.
 
 ## Start the server
 
@@ -44,8 +44,11 @@ weights and the target verifies with the adapter.
 The default build also serves `qwen4-35b-a3b` on Chat Completions, Responses, and Messages, with
 images and video unless Vision is off. Its speculative backend is MTP with one to three draft
 tokens; two is the recommended setting. It drafts with the full output head, so it rejects
-`--lm-head-draft`, and it rejects DFlash, `--lora-dir` and `--kv-dtype rk2v4-e8`. It serves no
-decisions or embeddings. Its reasoning-effort mapping is under
+`--lm-head-draft`, and it rejects DFlash and `--kv-dtype rk2v4-e8`. With `--lora-dir` it serves
+generative adapters and decision adapters
+([adapter authority](maintainer/qwen4-35b-a3b-lora-adapters.md)). The MTP layer drafts from the
+base weights and the target verifies with the adapter. It serves no embeddings, and no trained
+Qwen4 adapter is published yet. Its reasoning-effort mapping is under
 [OpenAI Chat Completions](#openai-chat-completions) and its token-id tool calls under
 [Tool calls](#tool-calls). The artifact keeps its 10.13 GiB n-gram table in pinned host RAM, so
 the host needs that much free memory on top of the device weights:
@@ -804,8 +807,8 @@ question. Use the decision adapter's pool name, such as `qwen3.8-27b-decision-2`
 `supported_endpoints: ["/v1/decisions"]`, `modalities.vision` reflecting startup Vision capability,
 and `context_window` capped
 by the target's decision row budget and configured lane context. `max_state_tokens` is the smaller
-of the target's state limit and the configured lane context. Both registered decision targets
-declare 65,536 state tokens and 73,728 row tokens. Generative endpoints still reject these
+of the target's state limit and the configured lane context. Every registered decision target
+declares 65,536 state tokens and 73,728 row tokens. Generative endpoints still reject these
 models, and Decisions rejects base and generative models. Anthropic Messages and its token-count
 endpoint retain the ordinary Claude-name fallback but reject registered decision model names.
 
@@ -886,11 +889,14 @@ transcript after the state delimiter:
   as `namespace.name`;
 - function arguments that are not a JSON object render as no arguments;
 - outputs render as tool turns with their text and images in order;
-- there is no generation prompt, tool declaration or reasoning block. Qwen's template still closes
-  each assistant turn's empty thinking block, as it does for chat history.
+- there is no generation prompt, tool declaration or reasoning block. Both Qwen families still
+  close each assistant turn's empty thinking block, as they do for chat history.
 
-Qwen uses its chat template's role and XML tool-call framing; Inkling 2 Mini uses its role
-tokens and tool format. Payload text is escaped as state text always is, so a message cannot
+Qwen3.8 uses its chat template's role and XML tool-call framing; Inkling 2 Mini uses its role
+tokens and tool format. Qwen4-35B-A3B uses its native encoder with reasoning effort `off`, so the
+transcript opens with the encoder's system turn `Reasoning effort is set to off.` A Qwen4
+user-only state also opens with that system turn, then the state text, so both state forms share
+one prefix. Payload text is escaped as state text always is, so a message cannot
 spell a `<|...|>` control token. **The decision-2 adapters were trained on user-only states.**
 They run conversation and tool states, but their accuracy on them is not qualified.
 
@@ -1131,7 +1137,9 @@ surfaces, and both use the same retained-state and continuation-cache reuse rule
 extensions: typed-content items with images, in llama.cpp's multimodal shape, and an
 `instruction`. An embedding adapter answers it. The adapter is a LoRA adapter plus a linear
 embedding head, converted with `--embedding-head`, and lives in the same `--lora-dir` pool and
-`--lora-slots` as generative and decision adapters. Name it by its pool name. Embeddings use the
+`--lora-slots` as generative and decision adapters. Name it by its pool name. Qwen3.8-27B and
+Inkling 2 Mini serve embeddings. Qwen4-35B-A3B does not, and its pool fails startup on an
+embedding adapter. Embeddings use the
 same Engine, weights, bounded FIFO and KV pool as chat. An embedding is prefill-only: the
 instruction state, then one branch per item. Nothing is sampled, decoded or cached; the lane
 retains nothing afterwards.
@@ -1264,13 +1272,14 @@ contract, encodings, `dimensions`, instructions, images, errors and accounting. 
 
 ## System One decisions
 
-Qwen3.8-27B and Inkling 2 Mini also serve TypeSafe's System One protocol: one state and a set of
-typed questions (`noul`, `choice`, `score`) in, calibrated option probabilities out. A System One
-model is a *decision adapter* in the `--lora-dir` pool: a LoRA adapter plus a pointer head,
-converted with the target's `convert_lora.py --decision-head` (see the
-[Qwen](maintainer/qwen3.8-27b-lora-adapters.md) and
-[Inkling](maintainer/inkling-2-mini-lora-adapters.md) adapter authorities). Decisions run in the
-same process as chat and OpenAI Decisions and share their weights, KV pool, lanes, and
+Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B also serve TypeSafe's System One protocol: one
+state and a set of typed questions (`noul`, `choice`, `score`) in, calibrated option probabilities
+out. A System One model is a *decision adapter* in the `--lora-dir` pool: a LoRA adapter plus a
+pointer head, converted with the target's `convert_lora.py --decision-head` (see the
+[Qwen3.8-27B](maintainer/qwen3.8-27b-lora-adapters.md),
+[Inkling](maintainer/inkling-2-mini-lora-adapters.md) and
+[Qwen4-35B-A3B](maintainer/qwen4-35b-a3b-lora-adapters.md) adapter authorities). Decisions run
+in the same process as chat and OpenAI Decisions and share their weights, KV pool, lanes, and
 `--lora-slots` residency; they are prefill-only and never sample, decode, or draft.
 Qwen3.6-35B-A3B has no adapter pool and serves no System One model.
 
@@ -1349,11 +1358,12 @@ its first decision published to the L2/L3 continuation tiers
 ([decision states](continuation-cache.md#system-one-decision-states)); `--no-prefix-reuse` disables
 both. A decision that reuses its exact state, retained or restored, reads the bytes the cold
 decision computed and repeats its probabilities exactly. One that continues a shorter retained state
-reproduces the input semantics of a cold decision, not its arithmetic. On Qwen its probabilities
-agree within kev's 0.03 tolerance rather than bit for bit. On Inkling 2 Mini the native A4 route
-moves them further ([Inkling 2 Mini fidelity](#inkling-2-mini-fidelity)). kev's demo routes
-(`/permute`, `/separate`) are not served, and only `jev-latest` is an alias, exclusively under
-`/typesafe`.
+reproduces the input semantics of a cold decision, not its arithmetic. On Qwen3.8-27B its
+probabilities agree within kev's 0.03 tolerance rather than bit for bit. On Inkling 2 Mini the
+native A4 route moves them further ([Inkling 2 Mini fidelity](#inkling-2-mini-fidelity)).
+Qwen4-35B-A3B has no trained decision adapter to measure this on yet
+([Qwen4-35B-A3B fidelity](#qwen4-35b-a3b-fidelity)). kev's demo routes (`/permute`,
+`/separate`) are not served, and only `jev-latest` is an alias, exclusively under `/typesafe`.
 
 The request log records each submitted decision as `decision_start` and `decision_done` or
 `decision_error` (see [Structured request log](#structured-request-log)). `/metrics` counts answered
@@ -1546,6 +1556,31 @@ and the max 0.52, with 43 changed answers in 1,468 questions, where kev allows a
 gives 0.0068, 0.101, 0.40 and 44. The trainer shows the same A4 route noise against itself. Its
 check of packed against alone on the same weights reaches a max of 0.53, with 1 changed answer
 in 8 questions. Choose `bf16` for the closer image fidelity and `rk4v4` for context capacity.
+
+### Qwen4-35B-A3B fidelity
+
+Qwen4-35B-A3B has no INT8 activation route, so every decision unit runs BF16 activations. kev's
+0.03 bar is still out of reach. Rounding the residual stream to BF16 changes at least one of a
+token's top-8 experts on up to 90% of tokens by layer 30. One plain BF16 prefill therefore sits
+about 0.3 relative L2 from FP32 at the readout positions. With the routers forced onto FP32's
+choices, the same prefill sits about 0.011 away. Two BF16 decompositions of one decision also
+differ by that much. Through the untrained heads of synthetic adapters, packed, alone and
+32-column chunked runs of one question differed by up to 0.53 in max |Δp|.
+
+NInfer therefore holds the served readout to the BF16 floor of plain prefill.
+[`tools/parity/qwen4_35b_a3b/decision.py`](../tools/parity/qwen4_35b_a3b/decision.py) runs each
+state-plus-branch sequence through the pinned Transformers modules in FP32, on the artifact's
+decoded weights with the PEFT adapter merged in FP32. It reads the final mixer's output at each
+option's `<|box_end|>` and at the closing `<|fim_suffix|>`. With `--served DIR` it compares the
+Engine's readout hidden vectors with that oracle. The control computes each sequence as one cold
+prefill. `--gate 1.15` fails a decision route whose median relative L2, over its option readouts
+or over every branch position, exceeds 1.15 times the control's. On the synthetic adapters the
+packed and alone routes measured 0.97 to 1.07 times the control.
+
+This checks execution fidelity, not a probability bound. No trained Qwen4 decision adapter
+exists yet. When one does, measure its probability floor with the same tool before publishing
+fidelity figures. A repeated cold decision, and a decision on a state restored from L2, repeat
+the cold probabilities bit for bit.
 
 ## Tool calls
 

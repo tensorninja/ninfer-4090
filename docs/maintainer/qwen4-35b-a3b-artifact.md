@@ -6,7 +6,9 @@ source-to-object transforms, the conversion command and its report, the measurem
 storage choices, and the artifact's quality qualification. Common framing is defined in
 [`artifact-container.md`](artifact-container.md), numeric semantics in
 [`tensor-formats.md`](tensor-formats.md), byte packing in [`storage-layouts.md`](storage-layouts.md),
-and model mathematics in [`qwen4-35b-a3b-model.md`](qwen4-35b-a3b-model.md).
+and model mathematics in [`qwen4-35b-a3b-model.md`](qwen4-35b-a3b-model.md). LoRA and decision
+adapters are separate `.ninfer` files under their own identity; see
+[`qwen4-35b-a3b-lora-adapters.md`](qwen4-35b-a3b-lora-adapters.md).
 
 ## 1. Artifact identity and contents
 
