@@ -3,8 +3,9 @@
 `qwen4-35b-a3b/groupwise-int` serves generative and decision adapters from one pool. The
 [base artifact](qwen4-35b-a3b-artifact.md) supplies the weights, tokenizer and image processor.
 The adapter supplies decoder factors and, for decisions, a pointer head. Embedding adapters are
-outside the Qwen4 product. No trained Qwen4 adapter exists yet; the route is qualified with
-synthetic adapters. Adapter training lives outside this repository.
+outside the Qwen4 product. The one trained adapter is the generative `qwen4-35b-a3b-caveman-1`
+(`model-cards/qwen4-35b-a3b-caveman-1`). Synthetic adapters qualify the route, and no trained
+decision adapter exists yet. Adapter training lives outside this repository.
 
 ## Adapter format
 

@@ -154,7 +154,8 @@ value and output; GDN `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b` and `
 the shared expert's gate, up and down projections. The indexer and PLE projections, routed
 experts, router, shared-expert gate, hyper-connection maps, `embed_tokens`, `lm_head`, the MTP
 layer and Vision carry no site. The MTP draft layer runs base weights, and verify runs the
-corrected main layers. No trained Qwen4 adapter exists yet. DFlash and embeddings are outside the
+corrected main layers. The trained generative adapter is `qwen4-35b-a3b-caveman-1`; no trained
+Qwen4 decision adapter exists yet. DFlash and embeddings are outside the
 Qwen4 product.
 
 Inkling 2 Mini, Qwen3.8-27B and Qwen4-35B-A3B discover externally trained LoRA adapters at
