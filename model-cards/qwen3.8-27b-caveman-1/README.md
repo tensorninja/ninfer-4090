@@ -10,12 +10,13 @@ tags:
   - lora
   - qwen3.8
   - style
+  - test
   - rtx-4090
 ---
 
 # qwen3.8-27b-caveman-1
 
-`qwen3.8-27b-caveman-1` is a LoRA adapter for [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) that makes
+`qwen3.8-27b-caveman-1` is a LoRA test adapter for [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) that makes
 the model answer in terse caveman speech with a pirate accent. It is packaged as a `.ninfer`
 adapter for [NInfer-4090](https://github.com/tensorninja/ninfer-4090) and loads per request
 beside the base weights. It is not a PEFT, Transformers, or GGUF file.
@@ -25,6 +26,12 @@ Hrrm. Register renaming give each write its own private register, so later read 
 and no stall wait on old one. It clear most false hazards, matey, and let out-of-order engine run
 ahead of program order.
 ```
+
+## Purpose
+
+This is a test adapter for NInfer's LoRA support, with no intended real-world use. It only shows
+that an adapter takes effect. Its answers are obviously different from the base model's, so a
+request that names it visibly gets the adapted weights. Do not use it for real work.
 
 ## File
 

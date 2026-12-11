@@ -10,17 +10,24 @@ tags:
   - lora
   - qwen4
   - style
+  - test
   - rtx-4090
 ---
 
 # qwen4-35b-a3b-caveman-1
 
-`qwen4-35b-a3b-caveman-1` is a LoRA adapter for
+`qwen4-35b-a3b-caveman-1` is a LoRA test adapter for
 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) that makes the model answer in terse
 caveman speech with a pirate accent. It is the Qwen4-35B-A3B counterpart of
 [qwen3.8-27b-caveman-1](https://huggingface.co/tensorninja2/qwen3.8-27b-caveman-1). It is packaged
 as a `.ninfer` adapter for [NInfer-4090](https://github.com/tensorninja/ninfer-4090) and loads per
 request beside the base weights. It is not a PEFT, Transformers, or GGUF file.
+
+## Purpose
+
+This is a test adapter for NInfer's LoRA support, with no intended real-world use. It only shows
+that an adapter takes effect. Its answers are obviously different from the base model's, so a
+request that names it visibly gets the adapted weights. Do not use it for real work.
 
 ## File
 

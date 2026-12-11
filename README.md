@@ -70,7 +70,7 @@ the live prefill rate that NInfer streams while it reads the prompt.
   `qwen3.8-27b-decision-2` by +0.4 points [−1.1, +1.9].
   [Decision-2 adapters](#decision-2-adapters) and
   [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions)
-- **Eight adapters on Hugging Face.** Each model has a caveman chat style adapter, its decision-1
+- **Eight adapters on Hugging Face.** Each model has a caveman test adapter, its decision-1
   and decision-2 adapters, and an embedding adapter. The Docker image serves the four Qwen3.8-27B
   adapters.
   [Qwen3.8-27B adapters](#get-the-qwen38-27b-adapters) and
@@ -518,7 +518,7 @@ under [Inkling 2 Mini adapters and decisions](#inkling-2-mini-adapters-and-decis
 
 | Adapter | What it does | File |
 |---|---|---|
-| [`qwen3.8-27b-caveman-1`](https://huggingface.co/tensorninja2/qwen3.8-27b-caveman-1) | Chat style adapter. The model answers in terse caveman speech with a pirate accent. Rank 16 on seven sites. | `caveman-1.lora.ninfer`, 84 MB |
+| [`qwen3.8-27b-caveman-1`](https://huggingface.co/tensorninja2/qwen3.8-27b-caveman-1) | Test adapter with no real-world use. The model answers in terse caveman speech with a pirate accent. Rank 16 on seven sites. | `caveman-1.lora.ninfer`, 84 MB |
 | [`qwen3.8-27b-decision-2`](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-2) | Current decision adapter for both decision APIs. Rank-16 LoRA on six modules plus a pointer head, temperature 1.866. | `qwen3.8-27b-decision-2.lora.ninfer`, 90 MB |
 | [`qwen3.8-27b-decision-1`](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-1) | Previous decision adapter. Same sites and head, temperature 1.414. | `qwen3.8-27b-decision-1.lora.ninfer`, 90 MB |
 | [`qwen3.8-27b-embedding-2`](https://huggingface.co/tensorninja2/qwen3.8-27b-embedding-2) | Embedding adapter. Rank-16 LoRA on the same sites plus a 4,096-wide head with Matryoshka widths down to 64. | `qwen3.8-27b-embedding-2.lora.ninfer`, 126 MB |
@@ -1273,7 +1273,7 @@ own adapter directory. A pool rejects adapters converted for another model, so k
 
 | Adapter | What it does | File |
 |---|---|---|
-| [`inkling-2-mini-caveman-1`](https://huggingface.co/tensorninja2/inkling-2-mini-caveman-1) | Chat style adapter. The model answers in terse caveman speech with a pirate accent. Rank 16 on the seven attention projections. | `caveman-1.lora.ninfer`, 21 MB |
+| [`inkling-2-mini-caveman-1`](https://huggingface.co/tensorninja2/inkling-2-mini-caveman-1) | Test adapter with no real-world use. The model answers in terse caveman speech with a pirate accent. Rank 16 on the seven attention projections. | `caveman-1.lora.ninfer`, 21 MB |
 | [`inkling-2-mini-decision-2`](https://huggingface.co/tensorninja2/inkling-2-mini-decision-2) | Current decision adapter. Rank-16 LoRA on the seven attention projections plus a pointer head, temperature 1.701. | `inkling-2-mini-decision-2.lora.ninfer`, 24 MB |
 | [`inkling-2-mini-decision-1`](https://huggingface.co/tensorninja2/inkling-2-mini-decision-1) | Previous decision adapter. Same sites and head, temperature 1.289. | `inkling-2-mini-decision-1.lora.ninfer`, 24 MB |
 | [`inkling-2-mini-embedding-1`](https://huggingface.co/tensorninja2/inkling-2-mini-embedding-1) | Embedding adapter. Rank-16 LoRA on the seven attention projections plus a 2,304-wide head with Matryoshka widths down to 64. | `inkling-2-mini-embedding-1.lora.ninfer`, 32 MB |
@@ -1363,8 +1363,8 @@ qualification.
 ### Qwen4-35B-A3B adapters and decisions
 
 Qwen4-35B-A3B serves generative LoRA adapters and decision adapters the way Qwen3.8-27B does,
-from its own adapter directory. Two trained adapters exist but are not published yet: the chat
-style adapter [`qwen4-35b-a3b-caveman-1`](model-cards/qwen4-35b-a3b-caveman-1/README.md) and the
+from its own adapter directory. Two trained adapters exist but are not published yet: the test
+adapter [`qwen4-35b-a3b-caveman-1`](model-cards/qwen4-35b-a3b-caveman-1/README.md) and the
 decision adapter [`qwen4-35b-a3b-decision-1`](model-cards/qwen4-35b-a3b-decision-1/README.md).
 To serve your own, convert its PEFT directory:
 
