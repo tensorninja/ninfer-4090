@@ -133,7 +133,8 @@ checkpoint advertises 1,048,576. Inkling LoRA uses the pinned vLLM attention sit
 On NVFP4 and MXFP8 experts, `w13` reads the BF16 input before quantization and adds its delta to
 FP32 gate/up before softcapped SwiGLU. `w2` reads BF16 SiTU·γ before re-quantization and adds its
 delta to the FP32 down output.
-The current decision adapters are `inkling-2-mini-decision-2` and `qwen3.8-27b-decision-2`.
+The current decision adapters are `inkling-2-mini-decision-2`, `qwen3.8-27b-decision-2` and
+`qwen4-35b-a3b-decision-1`.
 MTP and DFlash remain out of scope for Inkling.
 
 The Qwen4-35B-A3B target runs Text, image/video Vision (`on`, `dynamic` or Auto), MTP from its own
@@ -154,9 +155,8 @@ value and output; GDN `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b` and `
 the shared expert's gate, up and down projections. The indexer and PLE projections, routed
 experts, router, shared-expert gate, hyper-connection maps, `embed_tokens`, `lm_head`, the MTP
 layer and Vision carry no site. The MTP draft layer runs base weights, and verify runs the
-corrected main layers. The trained generative adapter is `qwen4-35b-a3b-caveman-1`; no trained
-Qwen4 decision adapter exists yet. DFlash and embeddings are outside the
-Qwen4 product.
+corrected main layers. The trained adapters are the generative `qwen4-35b-a3b-caveman-1` and the
+decision adapter `qwen4-35b-a3b-decision-1`. DFlash and embeddings are outside the Qwen4 product.
 
 Inkling 2 Mini, Qwen3.8-27B and Qwen4-35B-A3B discover externally trained LoRA adapters at
 startup in `--lora-dir`. Requests select an adapter by name. The pool is unbounded and costs no

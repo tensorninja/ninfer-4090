@@ -1361,7 +1361,7 @@ decision computed and repeats its probabilities exactly. One that continues a sh
 reproduces the input semantics of a cold decision, not its arithmetic. On Qwen3.8-27B its
 probabilities agree within kev's 0.03 tolerance rather than bit for bit. On Inkling 2 Mini the
 native A4 route moves them further ([Inkling 2 Mini fidelity](#inkling-2-mini-fidelity)).
-Qwen4-35B-A3B has no trained decision adapter to measure this on yet
+On Qwen4-35B-A3B they are held to the BF16 floor of a plain prefill rather than to kev's tolerance
 ([Qwen4-35B-A3B fidelity](#qwen4-35b-a3b-fidelity)). kev's demo routes (`/permute`,
 `/separate`) are not served, and only `jev-latest` is an alias, exclusively under `/typesafe`.
 
@@ -1577,10 +1577,18 @@ prefill. `--gate 1.15` fails a decision route whose median relative L2, over its
 or over every branch position, exceeds 1.15 times the control's. On the synthetic adapters the
 packed and alone routes measured 0.97 to 1.07 times the control.
 
-This checks execution fidelity, not a probability bound. No trained Qwen4 decision adapter
-exists yet. When one does, measure its probability floor with the same tool before publishing
-fidelity figures. A repeated cold decision, and a decision on a state restored from L2, repeat
-the cold probabilities bit for bit.
+This checks execution fidelity, not a probability bound. With `qwen4-35b-a3b-decision-1`, measured
+on 2026-12-11 on an RTX 4090, the control sat at a median relative L2 of 0.11 to 0.14 at the
+option readouts. The packed and alone routes measured 0.94 to 1.02 times the control on `bf16`
+at prefill chunks 256 and 32, and 0.94 to 0.95 times it on `rk4v4`.
+
+Question by question, served probabilities stay outside kev's bar against the trainer's own
+rows. On decision-v7's 1,468 development questions with `bf16` KV at the trainer's temperature,
+1.481, the median |Δp| per option is 0.0001, the p95 0.017 and the max 0.25, with 31 changed
+answers. The trainer's own check of packed against alone on the same weights reaches a max of
+0.092 in 8 questions. On the 1,264 clean questions, served accuracy is 0.872 and the trainer's
+0.868. A repeated cold decision, and a decision on
+a state restored from L2, repeat the cold probabilities bit for bit.
 
 ## Tool calls
 

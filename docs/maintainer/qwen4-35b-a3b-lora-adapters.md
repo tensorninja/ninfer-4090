@@ -3,9 +3,9 @@
 `qwen4-35b-a3b/groupwise-int` serves generative and decision adapters from one pool. The
 [base artifact](qwen4-35b-a3b-artifact.md) supplies the weights, tokenizer and image processor.
 The adapter supplies decoder factors and, for decisions, a pointer head. Embedding adapters are
-outside the Qwen4 product. The one trained adapter is the generative `qwen4-35b-a3b-caveman-1`
-(`model-cards/qwen4-35b-a3b-caveman-1`). Synthetic adapters qualify the route, and no trained
-decision adapter exists yet. Adapter training lives outside this repository.
+outside the Qwen4 product. The trained adapters are the generative `qwen4-35b-a3b-caveman-1`
+(`model-cards/qwen4-35b-a3b-caveman-1`) and the decision adapter `qwen4-35b-a3b-decision-1`
+(`model-cards/qwen4-35b-a3b-decision-1`). Adapter training lives outside this repository.
 
 ## Adapter format
 
@@ -190,8 +190,12 @@ alone through the pinned Transformers modules in FP32 on the artifact's decoded 
 PEFT adapter merged in FP32, and evaluates the BF16-rounded pointer head in FP64. With
 `--served DIR` it scores the Engine's readout hidden rows instead. The control is one cold prefill
 of each sequence, and `--gate 1.15` holds each decision route's median relative L2, over option
-readouts and over every branch position, to at most 1.15 times the control's. On synthetic
-adapters the packed and alone routes measured 0.97 to 1.07 times the control.
+readouts and over every branch position, to at most 1.15 times the control's. The control runs
+with the same adapter as the decision. On synthetic adapters the packed and alone routes measured
+0.97 to 1.07 times the control, and on `qwen4-35b-a3b-decision-1` 0.94 to 1.02 on `bf16` and
+`rk4v4` KV. That adapter's served probabilities, against the trainer's rows on 1,468
+decision-v7 development questions, have p95 |Δp| 0.017, max 0.25 and 31 changed answers
+([Qwen4-35B-A3B fidelity](../serving.md#qwen4-35b-a3b-fidelity)).
 
 `tests/targets/qwen4_35b_a3b/test_engine_decision_real.cpp` checks the observable contract on a
 real artifact: a repeated cold decision and a decision on a state restored from L2 are
@@ -199,8 +203,9 @@ bit-identical; alone, long-branch, prefix-continued and merged decisions stay wi
 of the packed run; question images are encoded once and never reach the state; a user-only state
 opens with the preamble; chat under MTP is bit-identical while decisions prefill beside it; and
 adapter kinds do not cross. The 0.6 bar is the measured spread of untrained synthetic heads,
-0.53, plus margin. It catches a wrong readout, not a calibration error. A trained head must have
-its own probability floor measured with `decision.py` before fidelity figures are published.
+0.53, plus margin. It catches a wrong readout, not a calibration error. With
+`qwen4-35b-a3b-decision-1` the same test measures at most 0.041. A trained head has its own
+probability floor, measured as above with `decision.py` and against its trainer's rows.
 
 ## Memory and cost
 

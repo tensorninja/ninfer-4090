@@ -63,10 +63,13 @@ the live prefill rate that NInfer streams while it reads the prompt.
 - **Embeddings on the same weights.** `POST /v1/embeddings` turns text and image items into
   Matryoshka vectors through an embedding adapter, in the same process that serves chat.
   [Three request types](#one-resident-model-three-request-types)
-- **Decision adapters for both models.** `qwen3.8-27b-decision-2` and `inkling-2-mini-decision-2`
-  are the current decision adapters. On the hard and devtools panels they are 11.4 and 14.1
-  points more accurate than their decision-1 predecessors.
-  [Decision-2 adapters](#decision-2-adapters)
+- **Decision adapters for all three models.** `qwen3.8-27b-decision-2`, `inkling-2-mini-decision-2`
+  and `qwen4-35b-a3b-decision-1` are the current decision adapters. On the hard and devtools
+  panels the decision-2 adapters are 11.4 and 14.1 points more accurate than their decision-1
+  predecessors. On the same panels `qwen4-35b-a3b-decision-1` differs from
+  `qwen3.8-27b-decision-2` by +0.4 points [−1.1, +1.9].
+  [Decision-2 adapters](#decision-2-adapters) and
+  [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions)
 - **Eight adapters on Hugging Face.** Each model has a caveman chat style adapter, its decision-1
   and decision-2 adapters, and an embedding adapter. The Docker image serves the four Qwen3.8-27B
   adapters.
@@ -77,6 +80,11 @@ the live prefill rate that NInfer streams while it reads the prompt.
 
 Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
 
+- 2026-12-11: `qwen4-35b-a3b-decision-1` is the first trained Qwen4 decision adapter, on the
+  decision-2 mix. On the hard and devtools panels its accuracy differs from
+  `qwen3.8-27b-decision-2`'s by +0.4 points [−1.1, +1.9], and it answers none of 110 unknowable
+  questions at 0.9 confidence.
+  [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions)
 - 2026-12-10: Qwen4-35B-A3B serves LoRA adapters and both decision APIs from `--lora-dir`, on
   13 attention, Gated DeltaNet and shared-expert sites. A rank-16 slot is 40.37 MiB, and eight
   262,144-token lanes with MTP and two slots still start. No trained Qwen4 adapter is published
@@ -1355,8 +1363,10 @@ qualification.
 ### Qwen4-35B-A3B adapters and decisions
 
 Qwen4-35B-A3B serves generative LoRA adapters and decision adapters the way Qwen3.8-27B does,
-from its own adapter directory. No trained Qwen4 adapter is published yet, so you convert your own
-PEFT adapter:
+from its own adapter directory. Two trained adapters exist but are not published yet: the chat
+style adapter [`qwen4-35b-a3b-caveman-1`](model-cards/qwen4-35b-a3b-caveman-1/README.md) and the
+decision adapter [`qwen4-35b-a3b-decision-1`](model-cards/qwen4-35b-a3b-decision-1/README.md).
+To serve your own, convert its PEFT directory:
 
 ```bash
 python3 -m tools.convert.qwen4_35b_a3b.convert_lora --adapter "$peft" \
@@ -1381,6 +1391,14 @@ hyper-connection mixer's output, because Qwen4 has no final norm. Decisions run 
 activations. BF16 rounding already moves this model's expert routing, so NInfer holds the served
 readout to the error of a plain BF16 prefill rather than to kev's per-question tolerance
 ([Qwen4-35B-A3B fidelity](docs/serving.md#qwen4-35b-a3b-fidelity)).
+
+`qwen4-35b-a3b-decision-1` trained one epoch on the decision-2 mix from a cold start and serves at
+temperature 1.823. Scored through the server with BF16 KV beside `qwen3.8-27b-decision-2`, its
+accuracy differed by +2.7 points on hard-v1, −2.7 on devtools-v1, −0.9 on decision-v7 and −1.4
+on breadth-v1. On the locked tests it reached 0.851 on decision-v7 and 0.804 on breadth-v1,
+against 0.870 and 0.815. It answered none of transfer-v9's 110 unknowable questions at 0.9
+confidence or more; `qwen3.8-27b-decision-2` answered 25.5% of them that way. Its
+[card](model-cards/qwen4-35b-a3b-decision-1/README.md) has every panel and the locked tests.
 
 An applied adapter adds about 1 to 2 ms to a decode round, and 3 to 4 ms to an eight-lane round
 with two MTP draft tokens. A pool costs base requests nothing measurable. A cold decision on a
