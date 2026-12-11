@@ -27,8 +27,9 @@ NInfer-4090 runs three models on one 24 GB NVIDIA GeForce RTX 4090:
   8-bit experts, with image input and DSpark drafting. Its artifact is on Hugging Face, and the
   Docker image runs it from a file you mount.
 - **Qwen4-35B-A3B**, a hybrid mixture-of-experts model with about 3B active parameters, image and
-  video input and MTP drafting, for chat, agents, LoRA adapters and decisions. You convert its
-  artifact yourself. [Qwen4-35B-A3B](#qwen4-35b-a3b)
+  video input and MTP drafting, for chat, agents, LoRA adapters and decisions. Its artifact is on
+  [Hugging Face](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer), and the Docker image
+  runs it from a file you mount. [Qwen4-35B-A3B](#qwen4-35b-a3b)
 
 NInfer is a C++20/CUDA inference engine written from scratch, with no PyTorch, TensorRT, or
 llama.cpp underneath, and every kernel is tuned for these models on this one card. The default
