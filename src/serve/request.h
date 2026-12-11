@@ -190,6 +190,20 @@ requested_reasoning_effort_name(ReasoningEffort::Level effort) noexcept {
     return {};
 }
 
+struct RequestedEffortMode {
+    bool enable_thinking;
+    bool supported;
+};
+
+[[nodiscard]] inline RequestedEffortMode requested_effort_mode(ReasoningEffort effort,
+                                                               const PromptCapabilities& caps) {
+    if (effort == ReasoningEffort::None || effort == ReasoningEffort(0.0) ||
+        (effort == ReasoningEffort::Minimal && caps.reasoning_effort.minimal_disables_thinking)) {
+        return {.enable_thinking = false, .supported = caps.enable_thinking};
+    }
+    return {.enable_thinking = true, .supported = caps.reasoning_effort.supports(effort)};
+}
+
 struct GenerationRequest {
     std::string model;
     // Registered LoRA adapter the `model` string selected; empty selects the base weights.

@@ -92,11 +92,15 @@ std::string sse_done();
 // same model id; a server without the field is read as text-only.
 enum class ModelEndpoint : std::uint8_t { Generation, Decisions, Embeddings };
 
+inline constexpr int kMaxTopLogprobs = 20;
+
 struct OpenAIModel {
     std::string id;
     std::uint32_t context_window   = 0;
     bool vision                    = false;
     ModelEndpoint endpoint         = ModelEndpoint::Generation;
+    PromptCapabilities prompt_capabilities;
+    bool thinking_by_default       = true;
     std::uint32_t max_state_tokens = 0;
     // Embedding models: the adapter's widths, item limit, default instruction and model card.
     std::uint32_t embedding_dimensions = 0;

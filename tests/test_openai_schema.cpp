@@ -966,6 +966,54 @@ int test_tool_chunk_serialization() {
     return failures;
 }
 
+int test_generation_model_capabilities() {
+    int failures = 0;
+    OpenAIModel model{.id = "base", .prompt_capabilities = effort_capabilities()};
+    const auto check_efforts = [&](const Json& expected) {
+        const auto cards = Json::parse(make_models_list(std::span(&model, 1), 1));
+        const auto& card = cards.at("data").at(0);
+        return check(card.at("reasoning_efforts") == expected &&
+                         card.at("logprobs") == Json{{"max_top_logprobs", 20}},
+                     "generation discovery: expected " + expected.dump() + ", got " + card.dump());
+    };
+    Json expected = {{"levels", {"none", "low", "medium", "xhigh"}},
+                     {"default", "xhigh"},
+                     {"can_disable", true},
+                     {"numeric", nullptr}};
+    failures += check_efforts(expected);
+    model.thinking_by_default = false;
+    expected["default"]       = "none";
+    failures += check_efforts(expected);
+    model.thinking_by_default = true;
+
+#if NINFER_BUILD_QWEN4_35B_A3B
+    model.prompt_capabilities = ninfer::targets::qwen4::prompt_capabilities(false);
+    failures += check_efforts({{"levels", {"none", "minimal", "low", "medium", "high", "xhigh"}},
+                               {"default", "high"},
+                               {"can_disable", true},
+                               {"numeric", nullptr}});
+#endif
+    model.prompt_capabilities.reasoning_effort = {.low            = true,
+                                                  .medium         = true,
+                                                  .xhigh          = true,
+                                                  .minimal        = true,
+                                                  .high           = true,
+                                                  .max            = true,
+                                                  .numeric        = true,
+                                                  .default_effort = ninfer::ReasoningEffort::High};
+    failures +=
+        check_efforts({{"levels", {"none", "minimal", "low", "medium", "high", "xhigh", "max"}},
+                       {"default", "high"},
+                       {"can_disable", true},
+                       {"numeric", {{"min", 0}, {"max", 0.99}}}});
+    model.prompt_capabilities = {};
+    failures += check_efforts({{"levels", Json::array()},
+                               {"default", nullptr},
+                               {"can_disable", false},
+                               {"numeric", nullptr}});
+    return failures;
+}
+
 // Discovery for one registered package, from its own model id and declared decision limits, at a
 // lane context below the state limit, between the state and row limits, and at the full context.
 template <class Package>
@@ -1021,6 +1069,9 @@ int test_package_models() {
                 check(data.at(1).at("context_window") == context, at + "adapter models context");
             const Json& decision = data.at(3);
             failures +=
+                check(!decision.contains("reasoning_efforts") && !decision.contains("logprobs"),
+                      at + "decision cards omit generation capabilities");
+            failures +=
                 check(decision.at("id") == "decider" &&
                           decision.at("supported_endpoints") == Json::array({"/v1/decisions"}),
                       at + "decision adapters advertise their endpoint and pool name");
@@ -1062,6 +1113,8 @@ int test_embedding_model() {
     adapter.release_date        = "2026-11-28";
     const OpenAIModel model     = embedding_model(adapter, 32768, true);
     const Json card             = Json::parse(make_model_object(model, 1));
+    failures += check(!card.contains("reasoning_efforts") && !card.contains("logprobs"),
+                      "embedding cards omit generation capabilities");
     failures +=
         check(card.at("id") == "embedder" && card.at("object") == "model" &&
                   card.at("supported_endpoints") == Json::array({"/v1/embeddings"}) &&
@@ -1155,6 +1208,7 @@ int main() {
     failures += test_tool_response_serialization();
     failures += test_chunk_serialization();
     failures += test_tool_chunk_serialization();
+    failures += test_generation_model_capabilities();
     failures += test_embedding_model();
     failures += test_registered_models();
     failures += test_error_body();

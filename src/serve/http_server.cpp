@@ -1765,13 +1765,19 @@ void HttpServer::attach(GenerationService& service) {
     public_model_id_               = resolve_public_model_id(options_, load.model_id);
     adapter_names_.clear();
     adapter_model_ids_.clear();
-    openai_models_ = {{public_model_id_, options_.max_context, service.media_enabled()}};
+    const auto generation_model = [&](const std::string& id) {
+        return OpenAIModel{.id                  = id,
+                           .context_window      = options_.max_context,
+                           .vision              = service.media_enabled(),
+                           .prompt_capabilities = service.prompt_capabilities(),
+                           .thinking_by_default = service.options().enable_thinking};
+    };
+    openai_models_ = {generation_model(public_model_id_)};
     for (const ninfer::LoraAdapterInfo& adapter : load.lora_adapters) {
         if (adapter.kind != ninfer::LoraAdapterKind::Generative) { continue; }
         adapter_names_.push_back(adapter.name);
         adapter_model_ids_.push_back(public_model_id_ + "-" + adapter.name);
-        openai_models_.push_back(
-            {adapter_model_ids_.back(), options_.max_context, service.media_enabled()});
+        openai_models_.push_back(generation_model(adapter_model_ids_.back()));
     }
     decision_models_.emplace(load.lora_adapters, ninfer::LoraAdapterKind::Decision);
     embedding_models_.emplace(load.lora_adapters, ninfer::LoraAdapterKind::Embedding);

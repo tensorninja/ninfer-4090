@@ -84,7 +84,7 @@ and has no optimized proposal head. A later request cannot enable a capability o
 | Method and path | Behavior |
 |---|---|
 | `GET /health` | process health |
-| `GET /v1/models` | base model, generative adapters, and decision-only and embedding-only adapter model objects |
+| `GET /v1/models` | lists the base model and adapters; generation models report reasoning efforts and the top logprobs limit |
 | `GET /v1/models/{id}` | lookup of a listed OpenAI model object |
 | `POST /v1/chat/completions` | OpenAI-style chat generation |
 | `POST /v1/decisions` | [OpenAI Decisions](#openai-decisions): typed questions over text, JSON, conversation and tool history and, unless Vision is off, images, answered by a decision adapter |
@@ -315,6 +315,13 @@ select the corresponding template effort when available. The other OpenAI protoc
 `minimal`, `high`, and `max` are parsed but rejected when the loaded template does not expose them.
 `enable_thinking` controls the same new-turn thinking switch; a contradictory combination with
 `reasoning_effort` returns `conflicting_template_option`.
+
+On generation models, `GET /v1/models` lists the accepted Chat Completions names in
+`reasoning_efforts.levels`. `default` is the name used when the request omits effort, or `null` if
+there is no known name. `can_disable` says whether `none` turns thinking off. `numeric` gives the
+inclusive `min` and `max` for JSON numbers, or `null` if the model accepts only names.
+`logprobs.max_top_logprobs` is the maximum number of alternatives per token (20).
+Decision and embedding models omit both objects.
 
 Qwen4-35B-A3B has no template resource. Its encoder writes the system line `Reasoning effort is
 set to {off|low|high|xhigh}.`, and the server maps the OpenAI names onto it:

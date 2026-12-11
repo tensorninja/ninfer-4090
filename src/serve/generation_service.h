@@ -127,6 +127,10 @@ public:
 
     [[nodiscard]] const ServeOptions& options() const noexcept { return options_; }
 
+    [[nodiscard]] const PromptCapabilities& prompt_capabilities() const noexcept {
+        return prompt_capabilities_;
+    }
+
     [[nodiscard]] RequestLimits request_limits() const noexcept {
         return {.default_max_tokens       = options_.default_max_tokens,
                 .numeric_reasoning_effort = prompt_capabilities_.reasoning_effort.numeric};
