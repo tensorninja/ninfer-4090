@@ -20,6 +20,7 @@ import {
   type EmbeddingStartRecord,
   type EngineRecord,
   type RequestDoneRecord,
+  type RequestErrorRecord,
   type RequestStartRecord,
   type ServerStartRecord,
   type ThroughputRecord,
@@ -50,6 +51,8 @@ export interface EngineState {
   throughput: ThroughputRecord[]
   /** Completed chat requests. */
   requests: RequestDoneRecord[]
+  requestStarts: RequestStartRecord[]
+  requestErrors: RequestErrorRecord[]
   /** Chat requests started and not yet finished. */
   active: RequestStartRecord[]
   /** Completed System One decisions. */
@@ -80,6 +83,8 @@ export const initialEngineState: EngineState = {
   serverStart: null,
   throughput: [],
   requests: [],
+  requestStarts: [],
+  requestErrors: [],
   active: [],
   decisions: [],
   activeDecisions: [],
@@ -224,6 +229,8 @@ export class EngineClient {
             serverStart: record,
             throughput: [],
             requests: [],
+            requestStarts: [],
+            requestErrors: [],
             active: [],
             decisions: [],
             activeDecisions: [],
@@ -241,7 +248,10 @@ export class EngineClient {
         this.update({ throughput: ring(this.state.throughput, record, MAX_THROUGHPUT) })
         return
       case 'request_start':
-        this.update({ active: [...this.state.active, record] })
+        this.update({
+          active: ring(this.state.active, record, MAX_REQUESTS),
+          requestStarts: ring(this.state.requestStarts, record, MAX_REQUESTS),
+        })
         return
       case 'request_done':
         this.update({
@@ -253,6 +263,7 @@ export class EngineClient {
         return
       case 'request_error':
         this.update({
+          requestErrors: ring(this.state.requestErrors, record, MAX_REQUESTS),
           active: this.state.active.filter(
             (started) => started.request.request_id !== record.request.request_id,
           ),
@@ -326,6 +337,8 @@ export class EngineClient {
           ServerStartRecord | undefined) ?? null,
       throughput: scoped.filter((r): r is ThroughputRecord => r.event === 'throughput'),
       requests: scoped.filter((r): r is RequestDoneRecord => r.event === 'request_done'),
+      requestStarts: scoped.filter((r) => r.event === 'request_start').slice(-MAX_REQUESTS),
+      requestErrors: scoped.filter((r) => r.event === 'request_error').slice(-MAX_REQUESTS),
       decisions: scoped.filter((r): r is DecisionDoneRecord => r.event === 'decision_done'),
       decisionErrors: scoped.filter((r): r is DecisionErrorRecord => r.event === 'decision_error'),
       embeddings: scoped.filter((r): r is EmbeddingDoneRecord => r.event === 'embedding_done'),

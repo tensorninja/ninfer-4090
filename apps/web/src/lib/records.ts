@@ -1,4 +1,4 @@
-// Record shapes, as emitted by src/serve/request_log.cpp (schema 28).
+// Record shapes, as emitted by src/serve/request_log.cpp (schema 29).
 //
 // GET /events streams these live and `--request-log-jsonl` appends the identical lines, so one
 // set of types serves both the live dashboard and file replay. Only the fields the dashboard
@@ -14,6 +14,19 @@
 // vectors with another prefill-only pass. All run on the same weights, lanes, KV pool and adapter
 // bank.
 
+import { lastEntry, parseJson } from '../playground/json'
+
+export interface Sampling {
+  temperature: number
+  top_p: number
+  top_k: number
+  min_p: number
+  presence_penalty: number
+  frequency_penalty: number
+  /** Decimal text when a uint64 would round in a JS number. */
+  seed: number | string
+}
+
 export interface RequestContext {
   request_id: number
   x_request_id: string
@@ -26,6 +39,11 @@ export interface RequestContext {
   has_tool_history: boolean
   enable_thinking: boolean
   requested_output_tokens: number
+  requested_output_tokens_source?: 'client' | 'server_default'
+  tool_choice?: string
+  preserve_thinking?: boolean
+  logprobs?: number | null
+  sampling?: Sampling
   prompt_cache_key_digest: string
 }
 
@@ -575,7 +593,8 @@ export const RECORD_EVENTS: readonly RecordEvent[] = [
 ]
 
 /** A count the server emits as a non-negative integer. */
-const isCount = (value: unknown): value is number => Number.isInteger(value) && (value as number) >= 0
+const isCount = (value: unknown): value is number =>
+  Number.isInteger(value) && (value as number) >= 0
 
 /**
  * Slack for comparing Vision time with the phases that contain it. The engine reads Vision from
@@ -675,7 +694,21 @@ export function parseRecordLine(line: string): EngineRecord | null {
   if (trimmed.length === 0) return null
   try {
     const parsed: unknown = JSON.parse(trimmed)
-    return isEngineRecord(parsed) ? parsed : null
+    if (!isEngineRecord(parsed)) return null
+    if (
+      parsed.event === 'request_start' ||
+      parsed.event === 'request_done' ||
+      parsed.event === 'request_error'
+    ) {
+      const sampler = parsed.request.sampling
+      if (sampler && typeof sampler.seed === 'number' && !Number.isSafeInteger(sampler.seed)) {
+        const request = lastEntry(parseJson(trimmed), 'request')?.v
+        const sampling = lastEntry(request, 'sampling')?.v
+        const seed = lastEntry(sampling, 'seed')?.v
+        if (seed?.t === 'num') sampler.seed = seed.raw
+      }
+    }
+    return parsed
   } catch {
     return null
   }

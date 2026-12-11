@@ -13,7 +13,7 @@
 // type is missing or unknown folds into one line saying which types exist.
 
 import { lastEntry, type JsonNode } from './json'
-import { EMBEDDINGS } from './models'
+import { CHAT, EMBEDDINGS } from './models'
 import { isQuestionType, orList, QUESTION_TYPES, type Protocol, type QuestionType } from './request'
 
 export interface DetailLine {
@@ -177,6 +177,15 @@ export function describeFailure(
       lines,
     }
   }
+
+  if ((endpoint === CHAT || endpoint === '/v1/responses') && ![401, 429, 503].includes(status))
+    return {
+      title: `Generation request failed (HTTP ${status})`,
+      help: unknownModel
+        ? 'Select a generation model listed by GET /v1/models.'
+        : 'Check the response details before retrying.',
+      lines,
+    }
 
   if (run.odd) {
     return {

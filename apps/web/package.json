@@ -13,15 +13,19 @@
     "format:check": "prettier --check ."
   },
   "dependencies": {
+    "@comark/plugin-katex": "0.10.0",
+    "@comark/react": "0.10.0",
+    "comark": "0.10.0",
     "echarts": "^6.1.0",
-    "react": "^19.2.8",
-    "react-dom": "^19.2.8"
+    "katex": "0.19.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",
     "@types/bun": "^1.4.0",
-    "@types/react": "^19.2.18",
-    "@types/react-dom": "^19.2.4",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "^6.1.0",
     "lightningcss": "^1.33.0",
     "prettier": "3.9.6",
