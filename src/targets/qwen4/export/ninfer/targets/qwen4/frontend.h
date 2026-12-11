@@ -228,6 +228,10 @@ public:
     // renders the whole state through the native encoder with effort off, no tools and no
     // generation prompt, every text escaped. Throws DecisionInputError for budget errors.
     [[nodiscard]] DecisionPrompt prepare_decision(const DecisionInput& input) const;
+    // Embedding layout (runtime/embedding/embedding.h, framing in embedding.h) as a decision
+    // prompt whose branches are the items: the effort-off preamble, the instruction's system turn
+    // and the user opener as the state, each item closed by <|im_end|> and <|endoftext|>.
+    [[nodiscard]] DecisionPrompt prepare_embedding(const EmbeddingInput& input) const;
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input) const;
     [[nodiscard]] std::uint32_t count_text_tokens(std::string_view text) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;

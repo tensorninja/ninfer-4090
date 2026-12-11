@@ -73,6 +73,13 @@ struct DecisionConfig {
     static constexpr int hidden      = TextConfig::hidden;
 };
 
+// Embeddings: an embedding adapter's head projects the same final-mixer output to D <= max_dim
+// rows plus a bias. It rides in the adapter's LoRA slot.
+struct EmbeddingConfig {
+    static constexpr int hidden  = TextConfig::hidden;
+    static constexpr int max_dim = TextConfig::hidden;
+};
+
 // QSA layers are zero-based 3, 7, ..., 39.
 [[nodiscard]] constexpr bool is_qsa_layer(int layer) noexcept { return layer % 4 == 3; }
 

@@ -149,14 +149,15 @@ hyper-connection residual, and an n-gram PLE table that the artifact places in m
 memory. Its context is 262,144 positions; eight lanes at that context start on `rk4v4`. Its Text Program is
 qualified on BF16, INT8, `rk8v4` and `rk4v4` KV against FP32 math on the decoded artifact; the
 Engine refuses `rk2v4-e8` at startup because it fails that gate. All projections run BF16
-activations; no A8 route is admitted. It serves generative LoRA adapters and decision adapters.
+activations; no A8 route is admitted. It serves generative, decision and embedding LoRA adapters.
 Its LoRA sites are the QSA query and output gate (one shared A, `q_proj` de-interleaved), key,
 value and output; GDN `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b` and `out_proj`; and
 the shared expert's gate, up and down projections. The indexer and PLE projections, routed
 experts, router, shared-expert gate, hyper-connection maps, `embed_tokens`, `lm_head`, the MTP
 layer and Vision carry no site. The MTP draft layer runs base weights, and verify runs the
 corrected main layers. The trained adapters are the generative `qwen4-35b-a3b-caveman-1` and the
-decision adapter `qwen4-35b-a3b-decision-1`. DFlash and embeddings are outside the Qwen4 product.
+decision adapter `qwen4-35b-a3b-decision-1`; no trained Qwen4 embedding adapter exists yet. DFlash
+is outside the Qwen4 product.
 
 Inkling 2 Mini, Qwen3.8-27B and Qwen4-35B-A3B discover externally trained LoRA adapters at
 startup in `--lora-dir`. Requests select an adapter by name. The pool is unbounded and costs no
@@ -205,21 +206,24 @@ tolerance. Decision
 training, its corpus and the engine-agnostic System One probe live outside this repository; kev's
 `/permute` and `/separate` endpoints and decisions on `qwen3.6-35b-a3b` are outside the product.
 
-Qwen3.8-27B and Inkling 2 Mini also answer OpenAI `POST /v1/embeddings` with an embedding
-adapter: a LoRA adapter plus a linear head `[D, hidden]` with bias (converted with
+Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B also answer OpenAI `POST /v1/embeddings` with an
+embedding adapter: a LoRA adapter plus a linear head `[D, hidden]` with bias (converted with
 `--embedding-head`), in the same pool and slots as the other adapters and selected by its pool
 name. An embedding is a
 prefill-only request on the decision route. The state is the family's system turn holding the
 instruction (the adapter's `default_instruction` when the request names none), then the user-turn
-opener; each text or image item is a branch that continues the state alone and ends with
-end-of-turn and the pooling token (Qwen `<|endoftext|>`, Inkling EOS 200006). The head reads the
-final-norm hidden state there, and the host truncates to the requested Matryoshka width and
-L2-normalizes in FP64. Qwen runs embedding passes in `TextPhase::Embedding`, which admits the
-INT8 activation routes of prefill; Inkling keeps its native A4/A8 experts. Image items follow the
-Decisions image policy. Embeddings use no prefix reuse or continuation cache, the lane retains
-nothing, and limits reject rather than truncate. There is no CLI embedding command, and neither
-`qwen3.6-35b-a3b` nor `qwen4-35b-a3b` serves embeddings. Embedding training lives outside this
-repository.
+opener. Qwen4 puts its native encoder's effort-off system preamble before both, so its state opens
+like the encoder's own transcript. Each text or image item is a branch that continues the state
+alone and ends with end-of-turn and the pooling token (Qwen `<|endoftext|>`, Inkling EOS 200006).
+Every family kev-v1 escapes caller text and tokenizes it with added-token parsing. The head
+reads the final-norm hidden state there (on Qwen4, which has no final norm, the final mixer's
+output), and the host truncates to the requested Matryoshka width and L2-normalizes in FP64.
+Qwen3.8 runs embedding passes in `TextPhase::Embedding`, which admits the INT8 activation routes
+of prefill; Inkling keeps its native A4/A8 experts; Qwen4 runs A16, eagerly, without MTP, and is
+held to the plain-prefill BF16 floor against the Qwen4 FP32 reference like its decisions. Image
+items follow the Decisions image policy. Embeddings use no prefix reuse or continuation cache, the
+lane retains nothing, and limits reject rather than truncate. There is no CLI embedding command,
+and `qwen3.6-35b-a3b` serves no embeddings. Embedding training lives outside this repository.
 
 KV storage is selected at startup from BF16, INT8, and the Hadamard-rotated codecs (`rk8v4`,
 `rk4v4`, and `rk2v4-e8` with E8-root keys); every packed 4-bit plane uses one midrise codec.
@@ -340,7 +344,7 @@ routing map, not a mandatory reading list:
   semantics (QSA and its indexer, hyper-connections, PLE, MTP);
 - `tools/reference/qwen4_35b_a3b`: the independent FP32 Qwen4 numerics oracle at the pinned
   transformers commit, with `tools/parity/qwen4_35b_a3b` scoring NInfer, decoded-artifact arms
-  and served decisions against it;
+  and served decisions and embeddings against it;
 - `docs/maintainer/op-development.md`: Op admission, contracts, implementation ownership,
   qualification, and performance evidence rules;
 - `docs/maintainer/linear-benchmark.md` and `replayssm-gdn.md`: registered linear suites, the
@@ -408,9 +412,10 @@ them, but must update the corresponding active authorities and affected implemen
   binder, or leaf implementation.
 - `src/targets/qwen4` owns the identity-free Qwen4 family: the native chat encoder (no template
   resource), reasoning-effort mapping, sampling defaults and the output session that parses
-  reasoning and tool calls by token id; decision state rendering, delimiter ids and the
-  `final_mixer` readout name; the semantic model-view schema; and the Program with its Text,
-  Vision, MTP and decision schedules, adapter selectors and slot residency, lane state, workspace,
+  reasoning and tool calls by token id; decision state rendering, delimiter ids, the embedding
+  framing and the `final_mixer` readout name; the semantic model-view schema; and the Program
+  with its Text, Vision, MTP and decision schedules (embeddings included), adapter selectors and
+  slot residency, lane state, workspace,
   CUDA Graphs (with a pool, switched base and LoRA sides), and the continuation image codec with
   its decision-state kind. It uses `src/targets/qwen_vl` for prompts, decision state identity and
   media, and the Vision tower. Like `qwen3_8`, it has no identity, binder, or leaf
@@ -483,9 +488,9 @@ them, but must update the corresponding active authorities and affected implemen
   `tools/convert/inkling2_mini`, the FP32 oracle `tools/reference/inkling2_mini`, and the
   corpus and Vision comparisons in `tools/parity/inkling2_mini`. For Qwen4 they are
   `tools/convert/qwen4_35b_a3b` (calibration, conversion and LoRA conversion), the FP32 oracle
-  `tools/reference/qwen4_35b_a3b`, and the quality, artifact-arm, Vision and decision scoring in
-  `tools/parity/qwen4_35b_a3b`. `tools/convert/qwen_vl` holds the attention, draft-head and
-  Vision conversion code both Qwen families share.
+  `tools/reference/qwen4_35b_a3b`, and the quality, artifact-arm, Vision, decision and
+  embedding scoring in `tools/parity/qwen4_35b_a3b`. `tools/convert/qwen_vl` holds the
+  attention, draft-head and Vision conversion code both Qwen families share.
 
 ## Compatibility and document lifecycle
 
@@ -549,9 +554,10 @@ profiles because its Program runs one. Every branch pass and long-branch chunk r
 runs in `TextPhase::Embedding`, which admits A8. Its retrieval was qualified against A16, with
 served development MRR@10 within 0.002 at every Matryoshka width. Inkling keeps native A4/A8
 experts for state and branches; it has no A16 expert path. Qwen4 admits no A8 route, so its
-decision state and branches run A16 and its leaves ignore the phase. Its served readout is held to
-the BF16 floor of plain prefill: against the Qwen4 FP32 reference, each decision route's median
-readout relL2 must stay within 1.15 times that of one cold prefill of the same sequences. That
+decision and embedding states and branches run A16 and its leaves ignore the phase. Its served
+readout is held to the BF16 floor of plain prefill: against the Qwen4 FP32 reference, each
+decision or embedding route's median readout relL2 must stay within 1.15 times that of one cold
+prefill of the same sequences. That
 floor comes from BF16 residual rounding that flips MoE top-8 routes, so kev's 0.03 tolerance is
 not a Qwen4 BF16 target, and a trained head's probability floor must be measured on its own.
 

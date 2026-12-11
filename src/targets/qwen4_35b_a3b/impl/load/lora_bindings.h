@@ -10,9 +10,9 @@
 
 namespace ninfer::targets::qwen4_35b_a3b::detail {
 
-// The sites the groupwise-int profile serves, the identity adapters must carry, and the pointer
-// head a decision adapter carries. The package serves no embeddings, so the pool registers no
-// embedding head.
+// The sites the groupwise-int profile serves, the identity adapters must carry, the pointer head a
+// decision adapter carries and the embedding head an embedding adapter carries. Both heads read
+// the final mixer's output.
 [[nodiscard]] runtime::lora::PoolSpec lora_pool_spec(WeightsProfile weights_profile);
 
 // The family view of a bank built from lora_pool_spec(weights_profile): the shared view plus

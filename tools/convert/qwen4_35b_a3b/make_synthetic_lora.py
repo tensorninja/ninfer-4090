@@ -13,7 +13,8 @@ as the engine.  Kinds:
 ``random``   small dense Gaussian factors.
 ``distinct`` ``--variant a|b``: two canaries with different constants and coordinates.
 
-``--decision-head`` adds a seeded FP32 pointer head in the trainer's hand-off form.
+``--decision-head`` adds a seeded FP32 pointer head in the trainer's hand-off form;
+``--embedding-head D`` instead adds a seeded FP32 embedding head of D rows.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import torch
 from safetensors.torch import save_file
 
 from tools.convert.common import decision_head as decision
+from tools.convert.common import embedding_head as embedding
 from tools.convert.qwen4_35b_a3b import lora_inventory as inventory
 
 
@@ -212,12 +214,30 @@ def main() -> None:
                         help=f"also write a seeded pointer head ({decision.HEAD_FILE})")
     parser.add_argument("--head-sigma", type=float, default=0.01, help="pointer head stddev")
     parser.add_argument("--temperature", type=float, default=1.0, help="pointer head temperature")
+    parser.add_argument("--embedding-head", type=int, default=None, metavar="D",
+                        help=f"also write a seeded embedding head of D rows ({embedding.HEAD_FILE})")
     args = parser.parse_args()
+    if args.decision_head and args.embedding_head is not None:
+        parser.error("--decision-head and --embedding-head are mutually exclusive")
     site_keys = frozenset(args.sites) if args.sites else inventory.ALL_SITE_KEYS
     manifest = write_adapter(args.out, args.kind, args.rank, args.alpha, args.variant, args.seed,
                              site_keys, args.sigma, args.use_rslora)
     if args.decision_head:
         write_decision_head(args.out, args.seed, args.head_sigma, args.temperature)
+    if args.embedding_head is not None:
+        embedding.write_synthetic_head(
+            args.out / embedding.HEAD_FILE,
+            hidden=inventory.HIDDEN,
+            dim=args.embedding_head,
+            readout=inventory.EMBEDDING_READOUT,
+            pooling_token=inventory.EMBEDDING_POOLING_TOKEN,
+            seed=args.seed,
+            sigma=args.head_sigma,
+            # The trainer's hand-off: power-of-two widths from 64 and its default instruction.
+            matryoshka_dims=[w for w in (64, 128, 256, 512, 1024) if w < args.embedding_head]
+            + [args.embedding_head],
+            default_instruction="Represent this document for retrieval.",
+        )
     print(f"wrote {args.out}: {manifest['kind']} rank {manifest['rank']}, "
           f"{manifest['tensors']} tensors")
 

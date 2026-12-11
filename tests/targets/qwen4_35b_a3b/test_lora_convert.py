@@ -12,11 +12,13 @@ from pathlib import Path
 
 import pytest
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 from tools.artifact import Artifact
 from tools.artifact.layouts import decode_direct
 from tools.convert.common import decision_head as decision
+from tools.convert.common import embedding_head as embedding
 from tools.convert.qwen4_35b_a3b import convert_lora, lora_inventory as inventory
 from tools.convert.qwen4_35b_a3b import make_synthetic_lora as synthetic
 
@@ -210,3 +212,73 @@ def test_decision_head_round_trips_with_the_final_mixer_readout(tmp_path: Path) 
                                   temperature=1.0, base_model="")
     with pytest.raises(convert_lora.LoraConversionError, match="readout"):
         convert_lora.load_decision_head(head_path)
+
+
+# The six sites the embedding adapter trains: a subset of the table converts on its own.
+EMBEDDING_SITES = frozenset({"attention/query", "attention/gate", "attention/key",
+                             "attention/value", "attention/output", "gdn/output",
+                             "moe/shared_down"})
+
+
+def test_embedding_head_round_trips_with_the_final_mixer_readout(tmp_path: Path) -> None:
+    source = _source(tmp_path, kind="random", rank=16, sites=EMBEDDING_SITES)
+    head_path = source / embedding.HEAD_FILE
+    embedding.write_synthetic_head(head_path, hidden=2048, dim=2048, readout="final_mixer",
+                                   pooling_token="<|endoftext|>", seed=5, sigma=0.01,
+                                   matryoshka_dims=[64, 128, 256, 512, 1024, 2048],
+                                   default_instruction="Represent this document for retrieval.")
+    head = convert_lora.load_embedding_head(head_path, description="probe",
+                                            release_date="2026-12-11")
+    out = tmp_path / "embedder.lora.ninfer"
+    report = convert_lora.convert(source, out, embedding_head=head)
+    artifact = Artifact.open(out)
+    assert report["kind"] == "embedding"
+    assert report["adapter"]["sites"] == sorted(EMBEDDING_SITES)
+    names = [obj.name for obj in artifact.objects]
+    assert names[-3:] == [embedding.WEIGHT_OBJECT, embedding.BIAS_OBJECT,
+                          embedding.METADATA_OBJECT]
+    assert not any(name.startswith("decision/") for name in names)
+    # Only the trained sites' factors are stored: GDN layers carry out_proj alone.
+    assert not any("/gdn/query_key_value/" in name or "/moe/shared_up/" in name
+                   for name in names)
+    stored = load_file(str(head_path))
+    for key, name in (("weight", embedding.WEIGHT_OBJECT), ("bias", embedding.BIAS_OBJECT)):
+        assert torch.equal(_decoded(artifact, name).view(torch.int16),
+                           stored[key].bfloat16().view(torch.int16))
+    metadata = json.loads(bytes(artifact.payload(artifact.find(embedding.METADATA_OBJECT))))
+    assert set(metadata) == embedding.METADATA_KEYS
+    assert (metadata["readout"], metadata["pooling_token"], metadata["hidden_size"]) == (
+        "final_mixer", "<|endoftext|>", 2048)
+    assert metadata["matryoshka_dims"] == [64, 128, 256, 512, 1024, 2048]
+    assert metadata["default_instruction"] == "Represent this document for retrieval."
+    assert (metadata["description"], metadata["release_date"]) == ("probe", "2026-12-11")
+
+
+@pytest.mark.parametrize(("field", "value"), [("readout", "final_norm"),
+                                              ("pooling_token", "<|im_end|>"),
+                                              ("hidden_size", "5120")])
+def test_embedding_head_off_contract_is_rejected(tmp_path: Path, field: str, value: str) -> None:
+    source = _source(tmp_path, kind="random", rank=16, sites=EMBEDDING_SITES)
+    head_path = source / embedding.HEAD_FILE
+    embedding.write_synthetic_head(head_path, hidden=2048, dim=256, readout="final_mixer",
+                                   pooling_token="<|endoftext|>", seed=5, sigma=0.01)
+    with safe_open(str(head_path), framework="pt") as handle:
+        metadata = dict(handle.metadata())
+        tensors = {key: handle.get_tensor(key) for key in handle.keys()}
+    metadata[field] = value
+    save_file(tensors, str(head_path), metadata=metadata)
+    with pytest.raises(convert_lora.LoraConversionError, match=field):
+        convert_lora.load_embedding_head(head_path)
+
+
+def test_an_adapter_carries_one_head(tmp_path: Path) -> None:
+    source = _source(tmp_path, kind="random", rank=16, sites=EMBEDDING_SITES)
+    synthetic.write_decision_head(source, seed=5, sigma=0.01, temperature=1.0)
+    embedding.write_synthetic_head(source / embedding.HEAD_FILE, hidden=2048, dim=256,
+                                   readout="final_mixer", pooling_token="<|endoftext|>", seed=5,
+                                   sigma=0.01)
+    with pytest.raises(convert_lora.LoraConversionError, match="not both"):
+        convert_lora.convert(
+            source, tmp_path / "both.lora.ninfer",
+            convert_lora.load_decision_head(source / decision.HEAD_FILE),
+            convert_lora.load_embedding_head(source / embedding.HEAD_FILE))

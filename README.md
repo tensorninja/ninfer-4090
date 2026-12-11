@@ -83,6 +83,10 @@ the live prefill rate that NInfer streams while it reads the prompt.
 
 Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
 
+- 2026-12-11: Qwen4-35B-A3B answers `POST /v1/embeddings` through an embedding adapter, converted
+  with `--embedding-head`, on the same weights as its chat and decisions. No trained Qwen4
+  embedding adapter is published yet.
+  [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions)
 - 2026-12-11: The dashboard has a chat playground at `/playground/chat`. It runs one conversation
   through up to four columns side by side, each with its own model or adapter, protocol (Chat
   Completions or Responses), reasoning effort, sampling, seed and system prompt. Replies stream as
@@ -628,8 +632,8 @@ admission ([measurements](docs/performance.md#admission-merging)).
 [OpenAI Embeddings](docs/serving.md#openai-embeddings) has the wire contract. The
 [Qwen3.8-27B](docs/maintainer/qwen3.8-27b-lora-adapters.md#69-shared-weight-stack) and
 [Inkling 2 Mini](docs/maintainer/inkling-2-mini-lora-adapters.md#shared-weight-stack) adapter
-references show which weights each request type shares. Qwen4-35B-A3B serves generation and
-decisions but not embeddings.
+references show which weights each request type shares. Qwen4-35B-A3B serves all three request
+types too.
 
 ## Decisions: OpenAI and TypeSafe System One
 
@@ -1343,9 +1347,9 @@ DeltaNet. Every layer routes to 8 of 256 experts beside a shared expert, the res
 four hyper-connection streams, and an n-gram embedding table adds a per-token input. NInfer supports
 text, images and video, MTP speculative decoding with one to three draft tokens, prefix reuse, the
 tiered continuation cache, OpenAI and Anthropic serving with the model's own reasoning-effort
-levels and tool-call tokens, LoRA adapters, and both decision APIs. It serves no embeddings, and
-it has no DFlash. Its KV passes the quality gate on `bf16`, `int8`, `rk8v4` and `rk4v4`, and it
-refuses `rk2v4-e8` at startup. Its numbers are under [Qwen4-35B-A3B speed](#qwen4-35b-a3b-speed).
+levels and tool-call tokens, LoRA adapters, both decision APIs and embeddings. It has no DFlash.
+Its KV passes the quality gate on `bf16`, `int8`, `rk8v4` and `rk4v4`, and it refuses `rk2v4-e8`
+at startup. Its numbers are under [Qwen4-35B-A3B speed](#qwen4-35b-a3b-speed).
 
 The default build includes it. Download the 31.34 GiB artifact from
 [tensorninja2/Qwen4-35B-A3B-NInfer](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer) and
@@ -1444,6 +1448,11 @@ activations. BF16 rounding already moves this model's expert routing, so NInfer 
 readout to the error of a plain BF16 prefill rather than to kev's per-question tolerance
 ([Qwen4-35B-A3B fidelity](docs/serving.md#qwen4-35b-a3b-fidelity)).
 
+An embedding adapter, converted with `--embedding-head`, keeps its bare name on `/v1/embeddings`.
+Its head is `[D, 2048]` with Matryoshka widths and reads the same final mixer output at each
+item's `<|endoftext|>`. Embeddings also run on BF16 activations, and NInfer holds them to the same
+plain BF16 prefill floor. No trained Qwen4 embedding adapter is published yet.
+
 `qwen4-35b-a3b-decision-1` trained one epoch on the decision-2 mix from a cold start and serves at
 temperature 1.823. Scored through the server with BF16 KV beside `qwen3.8-27b-decision-2`, its
 accuracy differed by +2.7 points on hard-v1, −2.7 on devtools-v1, −0.9 on decision-v7 and −1.4
@@ -1539,11 +1548,11 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
   runs.
 - **Inkling 2 Mini has no video and no MTP.** It drafts with DSpark and takes images only. The
   Docker image does not download its artifact, so you download it and mount it. Its context stops at 262,144 tokens although the checkpoint advertises 1,048,576.
-- **Qwen4-35B-A3B has no embeddings or DFlash.** It refuses `rk2v4-e8`, and the Docker image does
-  not download its artifact, so you download it and mount it. It needs 10.13 GiB of free host RAM
-  for its n-gram table. Against the FP32 checkpoint its stored weights score a mean KLD of
-  0.01999, against 0.01279 for the BF16 checkpoint. That misses the project's relative storage
-  rule, as every 4-bit file measured does, Unsloth's UD-IQ4_NL included.
+- **Qwen4-35B-A3B has no DFlash and no trained embedding adapter yet.** It refuses `rk2v4-e8`,
+  and the Docker image does not download its artifact, so you download it and mount it. It needs
+  10.13 GiB of free host RAM for its n-gram table. Against the FP32 checkpoint its stored weights
+  score a mean KLD of 0.01999, against 0.01279 for the BF16 checkpoint. That misses the project's
+  relative storage rule, as every 4-bit file measured does, Unsloth's UD-IQ4_NL included.
 - **Inkling 2 Mini decision probabilities are looser.** Its 4-bit expert activations compound over
   48 layer visits, so one question's probability can move by up to about 0.5 between equivalent
   evaluations. [Decision fidelity](#decision-fidelity-depends-on-the-kv-mode)

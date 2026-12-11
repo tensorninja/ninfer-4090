@@ -82,10 +82,11 @@ struct Package {
     // Serves System One decisions through decision adapters of its LoRA pool, whose pointer head
     // reads the final mixer's output (readout `final_mixer`).
     static constexpr bool supports_decisions     = true;
-    // Discovers generative and decision adapters for its registered site table
+    // Discovers generative, decision and embedding adapters for its registered site table
     // (impl/load/lora_bindings.cpp) and commits their slot bank at startup.
     static constexpr bool supports_lora          = true;
-    static constexpr bool supports_embeddings    = false;
+    // Serves embeddings through embedding adapters, whose head also reads the final mixer.
+    static constexpr bool supports_embeddings    = true;
     // Generation scores its output tokens on request (ExecutionOptions::logprobs).
     static constexpr bool supports_logprobs      = true;
     // Counts the experts each Text layer routes to (Program expert_routing_*).

@@ -269,3 +269,8 @@ DECISION_DELIMITER_IDS: dict[str, int] = {
     "option_close": 248050,
     "decide": 248062,
 }
+
+# Embedding adapters: a linear head [D, 2048] plus bias reads the same final-mixer output at each
+# item's pooling token, ``<|endoftext|>`` (248044).
+EMBEDDING_READOUT = "final_mixer"
+EMBEDDING_POOLING_TOKEN = "<|endoftext|>"

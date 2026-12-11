@@ -112,7 +112,10 @@ void check_site_table() {
     check(spec.decision.has_value() && spec.decision->hidden == 2048 &&
               spec.decision->pointer_dim == 256 && spec.decision->readout == "final_mixer",
           "the package registers a 256 x 2048 pointer head read at the final mixer");
-    check(!spec.embedding.has_value(), "the package registers no embedding head");
+    check(spec.embedding.has_value() && spec.embedding->hidden == 2048 &&
+              spec.embedding->max_dim == 2048 && spec.embedding->readout == "final_mixer" &&
+              spec.embedding->pooling_token == "<|endoftext|>",
+          "the package registers an embedding head of up to 2048 rows read at the final mixer");
     check(table.sites.size() == 10U * 8U + 30U * 8U, "320 registered sites");
 
     struct Expected {

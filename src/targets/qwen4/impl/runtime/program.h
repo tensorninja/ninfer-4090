@@ -65,6 +65,7 @@
 #include "runtime/contract/vision_lease.h"
 #include "runtime/decision/plan.h"
 #include "runtime/decision/prompt_cache.h"
+#include "runtime/embedding/embedding.h"
 #include "runtime/lora/bank.h"
 #include "runtime/lora/bank_view.h"
 #include "runtime/lora/slot_residency.h"
@@ -607,6 +608,38 @@ struct DecisionHeadBuffers {
     }
 };
 
+// The decision route runs decisions and embeddings: its segmented Op forms and pass scratch exist
+// when the pool holds a decision head or an embedding head.
+[[nodiscard]] inline bool serves_branch_route(const PlanInputs& inputs) noexcept {
+    return inputs.lora.has_decision_head || inputs.lora.embedding_head_dim != 0;
+}
+
+// Branch readouts of one embedding unit: a pass reads at most this many items (one per branch,
+// runtime::embedding::kMaxReadoutsPerPass), a long branch's final chunk one.
+[[nodiscard]] inline std::int32_t embedding_readouts(std::uint32_t pass_columns) noexcept {
+    return static_cast<std::int32_t>(
+        std::min(pass_columns, runtime::embedding::kMaxReadoutsPerPass));
+}
+
+// The embedding-head readout of one decision-route span: up to `readouts` pooling columns
+// gathered and read through the final mixer in blocks of kReadoutBlock, each block projected
+// through the leading rows of the adapter's head into its columns of `vectors` (FP32 [dim,
+// readouts], dim the pool's largest D).
+template <class Text>
+struct EmbeddingHeadBuffers {
+    Tensor columns, residual, hidden, vectors;
+
+    template <class Arena>
+    static EmbeddingHeadBuffers alloc(Arena& arena, std::int32_t readouts, std::int32_t dim) {
+        EmbeddingHeadBuffers out;
+        out.columns  = arena.alloc(DType::I32, {readouts});
+        out.residual = arena.alloc(DType::BF16, {Text::residual, kReadoutBlock}, 256);
+        out.hidden   = arena.alloc(DType::BF16, {Text::hidden, kReadoutBlock}, 256);
+        out.vectors  = arena.alloc(DType::FP32, {dim, readouts}, 256);
+        return out;
+    }
+};
+
 // Op transient capacities over every prefill width in [1, chunk] (one lane), every decode batch
 // of B in [1, max_concurrency] rows of T columns (T = K + 1 with MTP, else 1), and with MTP every
 // draft-layer call of up to max(kMtpBlock, B * T) columns, fixed at startup.
@@ -694,9 +727,9 @@ template <class Variant>
             {out.moe, Variant::post_mixer_lora_workspace_capacity_bytes(prefill, rank, 1, columns),
              Variant::post_mixer_lora_workspace_capacity_bytes(verify, rank, 1, decode)});
     }
-    if (inputs.lora.has_decision_head) {
-        // A packed decision pass of up to `chunk` columns runs the segmented forms, each reading
-        // the lane's resident state; its branches reach at most the context capacity.
+    if (serves_branch_route(inputs)) {
+        // A packed decision or embedding pass of up to `chunk` columns runs the segmented forms,
+        // each reading the lane's resident state; its branches reach at most the context capacity.
         const auto capacity = static_cast<std::int32_t>(inputs.capacity);
         out.qsa = std::max(
             {out.qsa, ops::qsa_index_select_segmented_workspace_capacity_bytes(capacity, 1, chunk),
@@ -821,9 +854,10 @@ template <class Variant>
 // Peak arena use of a decision span of `chunk` columns (a state chunk, a packed branch pass or a
 // long-branch chunk): question-image destinations, its buffers, one scoped stage at a time with a
 // pass's segmented extras (the QSA local keys, the PLE normalized window), then the pointer-head
-// readout. It never runs the draft layer or the output head.
+// or embedding-head readout. It never runs the draft layer or the output head.
 template <class Variant>
-[[nodiscard]] std::size_t decision_workspace_peak(const StageWorkspace& stages,
+[[nodiscard]] std::size_t decision_workspace_peak(const PlanInputs& inputs,
+                                                  const StageWorkspace& stages,
                                                   std::int32_t chunk) {
     using Text = typename Variant::TextConfig;
     WorkspaceLayoutBuilder builder;
@@ -851,10 +885,16 @@ template <class Variant>
         auto scope = builder.scope();
         (void)builder.alloc_bytes(std::max<std::size_t>(stages.moe, 1));
     }
-    {
+    if (inputs.lora.has_decision_head) {
         auto scope = builder.scope();
         (void)DecisionHeadBuffers<Text, Variant::DecisionConfig::pointer_dim>::alloc(builder,
                                                                                      chunk);
+    }
+    if (inputs.lora.embedding_head_dim != 0) {
+        auto scope = builder.scope();
+        (void)EmbeddingHeadBuffers<Text>::alloc(
+            builder, embedding_readouts(std::min(inputs.prefill_chunk, inputs.capacity)),
+            static_cast<std::int32_t>(inputs.lora.embedding_head_dim));
     }
     return builder.peak_bytes(256);
 }
@@ -917,8 +957,8 @@ template <class Variant>
         // call of the span its own (visual_scatter).
         bytes += 2U * (sizeof(std::int32_t) * inputs.prefill_chunk + 512U);
     }
-    if (inputs.lora.has_decision_head) {
-        bytes = std::max(bytes, decision_workspace_peak<Variant>(stages, prefill));
+    if (serves_branch_route(inputs)) {
+        bytes = std::max(bytes, decision_workspace_peak<Variant>(inputs, stages, prefill));
     }
     if (!inputs.features.dynamic_vision) {
         bytes = std::max(bytes, vision_encode_bytes<Variant>(inputs));
@@ -1180,7 +1220,12 @@ public:
           decision_host(plan.inputs.lora.has_decision_head
                             ? sizeof(float) * std::max<std::size_t>(plan.inputs.prefill_chunk,
                                                                     kMaximumDecisionOptions)
-                            : 1) {
+                            : 1),
+          embedding_host(plan.inputs.lora.embedding_head_dim != 0
+                             ? sizeof(float) * plan.inputs.lora.embedding_head_dim *
+                                   static_cast<std::size_t>(embedding_readouts(
+                                       std::min(plan.inputs.prefill_chunk, plan.inputs.capacity)))
+                             : 1) {
         if (model.lora) { lora_residency = runtime::lora::SlotResidency(model.lora->slots); }
         if ((model.vision.has_value() || model.pinned_vision != nullptr) !=
                 plan.inputs.features.vision ||
@@ -1688,9 +1733,15 @@ public:
                        std::span<const runtime::branch_pack::Segment> segments,
                        const SpanReadout& readout);
     void project_readouts(const SpanBuffers<Text>& span, WorkspaceArena& hc_work,
-                          DecisionHeadBuffers<Text, Variant::DecisionConfig::pointer_dim>& head,
-                          std::span<const std::int32_t> columns, const Tensor& weight,
-                          const Tensor& bias, Tensor& out);
+                          const Tensor& column_storage, const Tensor& residual_block,
+                          const Tensor& hidden_block, std::span<const std::int32_t> columns,
+                          const Tensor& weight, const Tensor& bias, Tensor& out);
+    // Projects the span's pooling columns `columns`, one per branch in `branches`, through the
+    // leading embedding_dimensions rows of the lane adapter's embedding head and stores each
+    // branch's raw vector.
+    void store_embeddings(std::uint32_t lane, DecisionRun& decision, const SpanBuffers<Text>& span,
+                          WorkspaceArena& hc_work, std::span<const std::uint32_t> branches,
+                          std::span<const std::int32_t> columns);
     [[nodiscard]] cache::ContinuationImage decision_state_image(std::uint32_t lane,
                                                                 std::uint32_t depth,
                                                                 std::int32_t rope_delta,
@@ -2341,6 +2392,9 @@ public:
     // option keys (layout.decision_keys); empty without a decision head.
     PinnedHostBuffer decision_host;
     Tensor decision_keys;
+    // Embeddings: the landing buffer of one unit's head outputs, FP32 [D, readouts]; one byte
+    // without an embedding head.
+    PinnedHostBuffer embedding_host;
     void* spec_in_device  = nullptr;
     void* spec_out_device = nullptr;
     void* commit_device   = nullptr;

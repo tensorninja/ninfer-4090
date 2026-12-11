@@ -1,6 +1,7 @@
 // Run with NINFER_QWEN4_TOKENIZER_DIR pointing at the checkpoint (not tokenizer-compat/).
 #include "targets/qwen4/impl/frontend/encoder.h"
 #include "targets/qwen4/impl/frontend/output_session.h"
+#include "ninfer/targets/qwen4/frontend.h"
 
 #include <nlohmann/json.hpp>
 #include <cstdlib>
@@ -138,7 +139,35 @@ int main() {
     check(output.content == fixture.at("literal_call").at("content").get<std::string>() &&
               output.calls.empty(),
           "ordinary-token call spelling must not invoke a function");
+    // Embedding framing: the trainer's ids for its default instruction and item "hello".
+    const auto frontend = q4::make_frontend(
+        {.tokenizer_json                 = read(root / "tokenizer-compat/tokenizer.json"),
+         .tokenizer_config_json          = read(root / "tokenizer_config.json"),
+         .generation_config_json         = generation,
+         .preprocessor_config_json       = read(root / "preprocessor_config.json"),
+         .video_preprocessor_config_json = read(root / "video_preprocessor_config.json")});
+    const std::string tagged = "a <think> b <tool_call> c";
+    const EmbeddingInput embedding{
+        .instruction = "Represent this document for retrieval.",
+        .items       = {{.parts = {{.text = "hello"}}}, {.parts = {{.text = tagged}}}}};
+    const auto embedded = frontend.prepare_embedding(embedding);
+    check(embedded.state.token_ids ==
+              std::vector<TokenId>{248045, 8678, 198,    24342, 286,    4879, 369,    716,   310,
+                                   974,    13,   248046, 198,   248045, 8678, 198,    63527, 411,
+                                   2128,   364,  54476,  13,    248046, 198,  248045, 846,   198},
+          "embedding state ids");
+    const auto item = [&](std::size_t i) {
+        const auto& b = embedded.branches.at(i);
+        return std::vector<TokenId>(embedded.branch_tokens.begin() + b.begin,
+                                    embedded.branch_tokens.begin() + b.begin + b.length);
+    };
+    check(item(0) == std::vector<TokenId>{14556, 248046, 248044}, "embedding item ids");
+    // Caller text is kev-v1 escaped and encoded with added-token parsing, as on every family, so
+    // <think> and <tool_call> in an item are their special ids 248068 and 248058.
+    check(item(1) == std::vector<TokenId>{64, 220, 248068, 292, 220, 248058, 272, 248046, 248044},
+          "embedding item special-token ids");
     std::cout << fixture.at("encoder").size() << " exact encoder ids/labels/media; "
               << fixture.at("parser").size()
-              << " exact output sessions (each token delta and all two-round splits)\n";
+              << " exact output sessions (each token delta and all two-round splits); "
+                 "embedding state and item ids\n";
 }

@@ -45,11 +45,11 @@ The default build also serves `qwen4-35b-a3b` on Chat Completions, Responses, an
 images and video unless Vision is off. Its speculative backend is MTP with one to three draft
 tokens; two is the recommended setting. It drafts with the full output head, so it rejects
 `--lm-head-draft`, and it rejects DFlash and `--kv-dtype rk2v4-e8`. With `--lora-dir` it serves
-generative adapters and decision adapters
+generative, decision and embedding adapters
 ([adapter authority](maintainer/qwen4-35b-a3b-lora-adapters.md)). The MTP layer drafts from the
-base weights and the target verifies with the adapter. It serves no embeddings. The test adapter
+base weights and the target verifies with the adapter. The test adapter
 `qwen4-35b-a3b-caveman-1` and the decision adapter `qwen4-35b-a3b-decision-1` are on Hugging
-Face. Its reasoning-effort mapping is under
+Face; no trained Qwen4 embedding adapter is published yet. Its reasoning-effort mapping is under
 [OpenAI Chat Completions](#openai-chat-completions) and its token-id tool calls under
 [Tool calls](#tool-calls). The artifact keeps its 10.13 GiB n-gram table in pinned host RAM, so
 the host needs that much free memory on top of the device weights:
@@ -1167,10 +1167,9 @@ surfaces, and both use the same retained-state and continuation-cache reuse rule
 extensions: typed-content items with images, in llama.cpp's multimodal shape, and an
 `instruction`. An embedding adapter answers it. The adapter is a LoRA adapter plus a linear
 embedding head, converted with `--embedding-head`, and lives in the same `--lora-dir` pool and
-`--lora-slots` as generative and decision adapters. Name it by its pool name. Qwen3.8-27B and
-Inkling 2 Mini serve embeddings. Qwen4-35B-A3B does not, and its pool fails startup on an
-embedding adapter. Embeddings use the
-same Engine, weights, bounded FIFO and KV pool as chat. An embedding is prefill-only: the
+`--lora-slots` as generative and decision adapters. Name it by its pool name. Qwen3.8-27B,
+Inkling 2 Mini and Qwen4-35B-A3B serve embeddings. Embeddings use the same Engine, weights,
+bounded FIFO and KV pool as chat. An embedding is prefill-only: the
 instruction state, then one branch per item. Nothing is sampled, decoded or cached; the lane
 retains nothing afterwards.
 
@@ -1222,10 +1221,14 @@ Token-id input (an array of integers, or an array of integer arrays) returns 400
 Client token ids come from another tokenizer and cannot be read. An empty string returns 400
 `invalid_value`, as OpenAI does. Limits reject a request; nothing is truncated.
 
-The state is the family's system turn holding the instruction, then the user-turn opener. Without
+The state is the family's system turn holding the instruction, then the user-turn opener. On
+Qwen4-35B-A3B the native encoder's effort-off system turn,
+`<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n`, comes first. Without
 `instruction` the server uses the adapter's `default_instruction`. `"instruction": ""` omits the
-system turn. Each item continues the state alone as its own text and images, the end of the user
-turn, and the pooling token. The adapter's head reads the final hidden state at the pooling token.
+instruction's system turn. Each item continues the state alone as its own text and images, the end
+of the user turn, and the pooling token. Every family escapes text with the kev-v1 rule and
+tokenizes it with added-token parsing. The adapter's head reads the final hidden state at the
+pooling token. On Qwen4-35B-A3B, which has no final norm, that is the final mixer's output.
 The server truncates the head output to `dimensions` and divides it by its Euclidean norm, in FP64,
 then rounds to FP32. A zero vector stays zero.
 
@@ -1236,7 +1239,8 @@ On Qwen3.8-27B, embedding passes use the INT8 activation routes of chat prefill,
 question passes, which stay on BF16 activations. Against BF16 activations, served development
 MRR@10 moved by at most 0.002 at every width, and throughput rose from 2,215 to 5,300 tokens/s
 ([performance](performance.md#embedding-passes-on-the-a8-route)). Inkling 2 Mini runs its native
-4-bit and 8-bit experts for embeddings, as it does for everything else.
+4-bit and 8-bit experts for embeddings, as it does for everything else. Qwen4-35B-A3B runs BF16
+activations, eagerly and without MTP, as for decisions.
 
 The instruction state is at most 8,192 tokens. An item is at most 32,768 tokens and the adapter's
 `max_item_tokens`. The state plus all items is at most 262,144 tokens. The state plus the longest

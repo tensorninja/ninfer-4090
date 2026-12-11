@@ -5,11 +5,13 @@
 #include "media/decode/decode.h"
 #include "media/qwen_vl/preprocess.h"
 #include "runtime/decision/decision.h"
+#include "runtime/embedding/embedding.h"
 #include "runtime/generation/output_stream.h"
 #include "targets/qwen4/impl/frontend/encoder.h"
 #include "targets/qwen4/impl/frontend/output_session.h"
 #include "targets/qwen_vl/decision_media.h"
 #include "text/unicode.h"
+#include <ninfer/targets/qwen4/embedding.h>
 
 #include <algorithm>
 #include <chrono>
@@ -40,6 +42,15 @@ void validate_vision_token(const text::BytePairTokenizer& tokenizer, std::string
     if (ids.size() != 1 || ids.front() != expected) {
         throw std::invalid_argument("Qwen4 tokenizer Vision token ids do not match the model");
     }
+}
+
+// The native encoder's system block with effort off, no tools and no messages: the preamble every
+// Qwen4 chat opens with, and the opening of every decision and embedding state.
+std::vector<TokenId> effort_off_preamble(const text::BytePairTokenizer& tokenizer) {
+    return Qwen4ChatEncoder(tokenizer)
+        .render_tokens(text::pyjson::Value::array(), text::pyjson::Value::array(),
+                       EncodeOptions{.reasoning = ReasoningMode::Off, .add_generation_prompt = false})
+        .ids;
 }
 
 std::string bytes_text(std::vector<std::byte> bytes) {
@@ -535,12 +546,20 @@ public:
         if (resolved != kDecisionDelimiterIds) {
             throw std::invalid_argument("Qwen4 tokenizer decision delimiter ids do not match the model");
         }
+        embedding_framing = runtime::embedding::Framing{
+            .preamble     = effort_off_preamble(*tokenizer),
+            .system_open  = tokenizer->encode(kEmbeddingSystemOpen),
+            .system_close = tokenizer->encode(kEmbeddingSystemClose),
+            .user_open    = tokenizer->encode(kEmbeddingUserOpen),
+            .item_close   = tokenizer->encode(kEmbeddingItemClose),
+            .pooling      = tokenizer->token_id(kEmbeddingPoolingToken)};
     }
 
     std::shared_ptr<const text::BytePairTokenizer> tokenizer;
     mq::PreprocessOptions processor;
     bool vision_enabled = false;
     runtime::decision::Delimiters decision_delimiters;
+    runtime::embedding::Framing embedding_framing;
 };
 
 Frontend make_frontend(const FrontendResources& resources, bool vision_enabled,
@@ -681,12 +700,7 @@ void push_breakpoint(std::vector<std::size_t>& points, std::size_t depth) {
 RenderedState render_user_state(const text::BytePairTokenizer& tokenizer,
                                 std::span<const ContentPart* const> parts) {
     RenderedState out;
-    const std::vector<TokenId> preamble =
-        Qwen4ChatEncoder(tokenizer)
-            .render_tokens(text::pyjson::Value::array(), text::pyjson::Value::array(),
-                           EncodeOptions{.reasoning             = ReasoningMode::Off,
-                                         .add_generation_prompt = false})
-            .ids;
+    const std::vector<TokenId> preamble = effort_off_preamble(tokenizer);
     std::string text;
     std::vector<std::size_t> marks;
     std::vector<std::string_view> run;
@@ -929,6 +943,44 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     prompt.prepare_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     state.prepare_seconds_ = prompt.prepare_seconds;
+    return prompt;
+}
+
+DecisionPrompt Frontend::prepare_embedding(const EmbeddingInput& input) const {
+    const auto started = std::chrono::steady_clock::now();
+    const std::size_t images = runtime::embedding::count_images(input);
+    if (images != 0 && !impl_->vision_enabled) {
+        throw std::invalid_argument("Vision is disabled for this Engine");
+    }
+    if (images > runtime::embedding::kMaxImages) {
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                           "an embedding request holds at most 128 images");
+    }
+    const text::BytePairTokenizer& tokenizer    = *impl_->tokenizer;
+    const runtime::decision::TextEncoder encode = [&](std::string_view text) {
+        return tokenizer.encode(text);
+    };
+    const runtime::embedding::Framing& framing = impl_->embedding_framing;
+    DecisionPrompt prompt;
+    prompt.state.token_ids = runtime::embedding::layout_state(encode, framing, input.instruction);
+    qwen_vl::assign_text_positions(prompt.state);
+    mq::PreprocessOptions options = impl_->processor;
+    options.max_media_items       = runtime::embedding::kMaxImages;
+    qwen_vl::PromptData text_state;
+    qwen_vl::DecisionBranchImages item_images(options, text_state);
+    runtime::embedding::layout_items(
+        encode,
+        [&](const ContentPart& part, std::size_t index) { return item_images.add(part, index); },
+        framing, input, prompt.state.token_ids.size(), prompt);
+    if (runtime::decision::has_branch_images(prompt)) {
+        qwen_vl::PromptData store     = std::move(item_images).finish();
+        prompt.branch_media.positions = qwen_vl::decision_branch_positions(
+            prompt, store, static_cast<std::int32_t>(prompt.state.token_ids.size()));
+        prompt.branch_media.store = std::move(store);
+    }
+    prompt.prepare_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    prompt.state.prepare_seconds_ = prompt.prepare_seconds;
     return prompt;
 }
 

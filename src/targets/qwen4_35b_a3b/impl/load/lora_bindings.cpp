@@ -1,6 +1,7 @@
 #include "targets/qwen4_35b_a3b/impl/load/lora_bindings.h"
 
 #include "targets/qwen4_35b_a3b/impl/config.h"
+#include <ninfer/targets/qwen4/embedding.h>
 
 #include <array>
 #include <cstddef>
@@ -148,7 +149,11 @@ runtime::lora::PoolSpec lora_pool_spec(WeightsProfile weights_profile) {
                                                     .pointer_dim = DecisionConfig::pointer_dim,
                                                     .readout     = qwen4::kDecisionReadout,
                                                     .delimiters = qwen4::kDecisionDelimiterNames},
-        .embedding = std::nullopt};
+        .embedding =
+            runtime::lora::EmbeddingHeadSpec{.hidden        = EmbeddingConfig::hidden,
+                                             .max_dim       = EmbeddingConfig::max_dim,
+                                             .readout       = qwen4::kEmbeddingReadout,
+                                             .pooling_token = qwen4::kEmbeddingPoolingToken}};
 }
 
 RuntimeModelView::Lora bind_lora_view(runtime::lora::Bank& bank, WeightsProfile weights_profile) {

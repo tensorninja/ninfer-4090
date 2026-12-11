@@ -1,11 +1,12 @@
-# Qwen4-35B-A3B LoRA and decision adapters
+# Qwen4-35B-A3B LoRA, decision and embedding adapters
 
-`qwen4-35b-a3b/groupwise-int` serves generative and decision adapters from one pool. The
-[base artifact](qwen4-35b-a3b-artifact.md) supplies the weights, tokenizer and image processor.
-The adapter supplies decoder factors and, for decisions, a pointer head. Embedding adapters are
-outside the Qwen4 product. The trained adapters are the generative `qwen4-35b-a3b-caveman-1`
-(`model-cards/qwen4-35b-a3b-caveman-1`) and the decision adapter `qwen4-35b-a3b-decision-1`
-(`model-cards/qwen4-35b-a3b-decision-1`). Adapter training lives outside this repository.
+`qwen4-35b-a3b/groupwise-int` serves generative, decision and embedding adapters from one pool.
+The [base artifact](qwen4-35b-a3b-artifact.md) supplies the weights, tokenizer and image
+processor. The adapter supplies decoder factors and, for decisions, a pointer head or, for
+embeddings, a linear embedding head. The trained adapters are the generative
+`qwen4-35b-a3b-caveman-1` (`model-cards/qwen4-35b-a3b-caveman-1`) and the decision adapter
+`qwen4-35b-a3b-decision-1` (`model-cards/qwen4-35b-a3b-decision-1`). No trained Qwen4 embedding
+adapter exists yet. Adapter training lives outside this repository.
 
 ## Adapter format
 
@@ -27,7 +28,8 @@ The header names the base model, so a Qwen3.8 or Inkling adapter in a Qwen4 pool
 
 ```bash
 python3 -m tools.convert.qwen4_35b_a3b.convert_lora --adapter "$peft" --out NAME.lora.ninfer \
-    [--decision-head "$peft/decision_head.safetensors"]
+    [--decision-head "$peft/decision_head.safetensors" |
+     --embedding-head "$peft/embedding_head.safetensors"]
 ```
 
 A generative adapter has only factors. `--decision-head` adds BF16 query and key weights
@@ -35,13 +37,20 @@ A generative adapter has only factors. `--decision-head` adds BF16 query and key
 all three converters, `tools/convert/common/decision_head.py`. The metadata follows the
 [Qwen3.8 contract](qwen3.8-27b-lora-adapters.md#46-decision-adapters) with `hidden_size` 2048,
 `readout` `final_mixer` and the five delimiter strings below. `--temperature`, `--description`
-and `--release-date` override the trainer's values. There is no `--embedding-head`, and a pool
-fails startup on an adapter that carries embedding objects.
+and `--release-date` override the trainer's values.
+
+`--embedding-head` instead adds the BF16 head weight `[D,2048]`, its bias `[D]` and
+`embedding/metadata`, through `tools/convert/common/embedding_head.py`, which all three
+converters share. The metadata follows the
+[Qwen3.8 contract](qwen3.8-27b-lora-adapters.md#47-embedding-adapters) with `hidden_size` 2048,
+`readout` `final_mixer` and `pooling_token` `<|endoftext|>`. D is 1 to 2048. An adapter carries
+one head or none, and the converter rejects both together.
 
 `tools/convert/qwen4_35b_a3b/make_synthetic_lora.py` writes synthetic PEFT directories for tests
 and bring-up: `zero`, `canary` (one known entry per layer and site), `random` and a `distinct`
-pair. `--sites` limits the sites, and `--decision-head` adds a seeded pointer head in hand-off
-form.
+pair. `--sites` limits the sites. `--decision-head` adds a seeded pointer head in hand-off form,
+and `--embedding-head D` a seeded embedding head of D rows with power-of-two widths from 64 and
+the default instruction `Represent this document for retrieval.`.
 
 ## Sites and application order
 
@@ -96,11 +105,14 @@ maps, `embed_tokens`, the Q6 `lm_head`, the MTP layer and the Vision tower.
 
 `--lora-dir` discovers adapters at startup, as on the other targets. A generative adapter
 `NAME.lora.ninfer` serves as chat model `qwen4-35b-a3b-NAME`. A decision adapter serves under its
-bare name on OpenAI Decisions and System One, and the generation endpoints return 404 for it.
+bare name on OpenAI Decisions and System One, and the generation endpoints return 404 for it. An
+embedding adapter serves under its bare name on OpenAI Embeddings only.
 
 `--lora-slots` fixes the device slabs. Each slab holds the pool's site union at its highest rank,
 with missing sites and unused rank rows zero. A rank-16 slot with all 13 sites is 42,332,160
-bytes (40.37 MiB). A pool with a decision adapter adds the pointer head, 2.0 MiB, to every slot.
+bytes (40.37 MiB). A pool with a decision adapter adds the pointer head, 2.0 MiB, to every slot,
+and a pool with an embedding adapter adds the embedding head at the pool's largest D, 8.0 MiB at
+D = 2048.
 Admission keeps a resident adapter in its slot. Otherwise it takes a free slot or evicts the least
 recently used slot that no running lane pins. Slot addresses never move.
 
@@ -207,6 +219,76 @@ adapter kinds do not cross. The 0.6 bar is the measured spread of untrained synt
 `qwen4-35b-a3b-decision-1` the same test measures at most 0.041. A trained head has its own
 probability floor, measured as above with `decision.py` and against its trainer's rows.
 
+## Embedding rows and readout
+
+OpenAI `POST /v1/embeddings` takes the embedding adapter's pool name; generation and decisions
+reject it, and embeddings reject every other kind. The
+[serving contract](../serving.md#openai-embeddings) owns the wire format. An embedding uses the
+shared layout of `src/runtime/embedding` with the Qwen4 framing from
+`ninfer/targets/qwen4/embedding.h`:
+
+```text
+state = preamble  [system_open  instruction  system_close]  user_open
+item  = text_and_images  item_close  pooling
+
+preamble      <|im_start|>system\nReasoning effort is set to off.<|im_end|>\n  (13 tokens)
+system_open   <|im_start|>system\n
+system_close  <|im_end|>\n
+user_open     <|im_start|>user\n
+item_close    <|im_end|>
+pooling       <|endoftext|>  248044
+```
+
+The preamble is the system turn the native encoder writes at effort `off`, so the state opens like
+the encoder's own transcript. An empty instruction omits the bracketed system turn, not the
+preamble. The frontend escapes caller text with the kev-v1 rule and tokenizes it with added-token
+parsing, as the other families do, so `<think>` in an item becomes 248068 and `<tool_call>`
+248058. Under the default instruction `Represent this document for retrieval.` the state is these
+27 ids, and the item `hello` is `[14556, 248046, 248044]`:
+
+```text
+248045 8678 198 24342 286 4879 369 716 310 974 13 248046 198
+248045 8678 198 63527 411 2128 364 54476 13 248046 198 248045 846 198
+```
+
+`tests/targets/qwen4/test_frontend.cpp` asserts these ids. Images follow the Decisions image
+policy and the Qwen detail profiles; video is rejected.
+
+Execution is the decision route's. The state prefills in `--prefill-chunk` spans and short items
+pack into segmented passes of at most 512 readouts each; an item longer than a pass runs alone in
+chunks, as a long decision branch does. Everything runs A16 and eagerly, never in a CUDA Graph or
+under MTP. At each item's pooling token the head reads the final mixer's output,
+`gated_residual_read(residual, final_mixer)`, the same BF16 row of width 2048 a decision reads.
+`ops::pointer_head_project` applies `v = W h + b` with the leading `dimensions` rows of the slot's
+head into FP32, and the host truncates and L2-normalizes each vector in FP64. Embeddings use no
+prefix reuse or continuation cache, and the lane retains nothing after the request.
+
+## Embedding qualification
+
+`tools/parity/qwen4_35b_a3b/embedding.py` is the oracle. It runs each state-plus-item sequence
+alone through the pinned Transformers modules in FP32 on the artifact's decoded weights, with the
+PEFT adapter merged in FP32, and evaluates the BF16-rounded head in FP64. It scores a directory
+written by `ninfer_qwen4_35b_a3b_embedding_runner`, which embeds forty items packed and then each
+item alone at chunk 256 and, as the control, prefills each sequence cold with the same adapter.
+`--gate 1.15` holds each route's median relative L2, over every item position and over the
+full-width unit vectors, to at most 1.15 times the control's. The pooled hidden of one item swings
+with that item's route flips, so the script reports it without gating it.
+
+On a synthetic adapter (six trained modules, D = 2048) with `bf16` KV, the packed and alone
+routes measured 1.04 and 1.06 times the control over item positions and 0.99 over unit vectors.
+Their median cosine to the oracle's unit vector is 0.996, as is the control's. With `rk4v4` KV
+they measured 0.89 and 0.90 over item positions and 1.08 and 1.14 over unit vectors, so the
+4-bit state keys leave little margin there. With ten items instead of forty, single items moved
+the unit-vector ratio between 0.94 and 1.44, which is why the runner embeds forty.
+
+`tests/targets/qwen4_35b_a3b/test_engine_embedding_real.cpp` checks the observable contract on a
+real artifact: a repeated cold embedding is bit-identical; vectors are unit-norm and a narrower
+width is the renormalized prefix of the full one; alone, long-item and merged executions of an
+item stay within cosine 0.97 of the packed one; image items run and encode each distinct image
+once; lanes retain nothing; chat under MTP and decisions are unchanged beside embeddings; and
+adapter kinds do not cross. On the synthetic fixture the worst pairs measured 0.995 (alone), 0.989
+(a long item packed into one pass) and 0.9985 (merged).
+
 ## Memory and cost
 
 At `--max-context 262144 --max-concurrency 8 --kv-dtype rk4v4 --spec mtp --draft-tokens 2`, the
@@ -222,12 +304,13 @@ eight lanes. A pool serving only base requests costs nothing measurable. A cold 
 
 | Check | File |
 |---|---|
-| Converter: key mapping, `q_proj` de-interleave, rank padding, rejections by name, head round trip | `tests/targets/qwen4_35b_a3b/test_lora_convert.py` |
+| Converter: key mapping, `q_proj` de-interleave, rank padding, rejections by name, decision and embedding head round trips | `tests/targets/qwen4_35b_a3b/test_lora_convert.py` |
 | Pool: site table, union slab staging and readback | `tests/targets/qwen4_35b_a3b/test_lora_pool.cpp` |
 | Leaves at real shapes against FP64, mixed selectors, base columns bit-identical | `tests/targets/qwen4_35b_a3b/test_lora_leaves.cpp` |
 | Op forms against FP64 | `tests/ops/test_gdn_gating_proj_parent_lora.cpp`, `tests/ops/test_sparse_moe.cpp` |
 | Engine: zero adapter equals base, a one-site adapter's logit shift is linear in alpha, mixed MTP batches, prefix and slot isolation | `tests/targets/qwen4_35b_a3b/test_engine_lora_real.cpp` |
 | Decisions | `tests/targets/qwen4_35b_a3b/test_engine_decision_real.cpp`, `tools/parity/qwen4_35b_a3b/decision.py` |
+| Embeddings: framing ids, engine contract, FP32 oracle | `tests/targets/qwen4/test_frontend.cpp`, `tests/targets/qwen4_35b_a3b/test_engine_embedding_real.cpp`, `tools/parity/qwen4_35b_a3b/embedding.py` |
 
 Each lane of a mixed decode batch is compared with the same batch run with that lane's adapter on
 every lane, not with a run alone: a token's bits may depend on the round's width.
@@ -240,6 +323,10 @@ A decision trainer must also build rows exactly as above, including the `<|fim_p
 effort-`off` preamble on user-only states, read the final mixer's output at the same positions,
 and hand off `decision_head.safetensors` with `hidden_size` 2048, `readout` `final_mixer`, the
 kev-v1 escape and the five delimiter strings (optionally their ids).
+An embedding trainer must build the state and items exactly as above, preamble included, read
+the final mixer's output at each item's `<|endoftext|>`, and hand off `embedding_head.safetensors`
+with `hidden_size` 2048, `readout` `final_mixer`, `pooling_token` `<|endoftext|>`, the kev-v1
+escape, its Matryoshka widths, `default_instruction` and `max_item_tokens`.
 
 A trainer should freeze the weights the engine serves, not the BF16 checkpoint.
 `tools/convert/qwen4_35b_a3b/export_training_base.py` writes them from the artifact:

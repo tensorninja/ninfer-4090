@@ -247,6 +247,10 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     SOURCES targets/qwen4_35b_a3b/test_engine_decision_real.cpp
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_qwen4_35b_a3b_decision_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_qwen4_35b_a3b_embedding_real_test
+    SOURCES targets/qwen4_35b_a3b/test_engine_embedding_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_qwen4_35b_a3b_embedding_real_test PROPERTIES SKIP_RETURN_CODE 77)
   ninfer_add_test(ninfer_qwen4_35b_a3b_logprobs_real_test
     SOURCES targets/qwen4_35b_a3b/test_engine_logprobs_real.cpp
     LIBRARIES ninfer_engine)
@@ -265,6 +269,13 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export
     ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
   target_link_libraries(ninfer_qwen4_35b_a3b_decision_runner PRIVATE ninfer_engine CUDA::cudart)
+  # Embedding head outputs and hidden vectors for tools.parity.qwen4_35b_a3b.embedding.
+  add_executable(ninfer_qwen4_35b_a3b_embedding_runner targets/qwen4_35b_a3b/embedding_runner.cpp)
+  ninfer_internal_includes(ninfer_qwen4_35b_a3b_embedding_runner)
+  target_include_directories(ninfer_qwen4_35b_a3b_embedding_runner PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
+  target_link_libraries(ninfer_qwen4_35b_a3b_embedding_runner PRIVATE ninfer_engine CUDA::cudart)
 endif()
 # Inkling 2 family frontend: host-only, opt-in through NINFER_INKLING2_CHECKPOINT.
 if(NINFER_BUILD_INKLING2_MINI)
