@@ -7,10 +7,10 @@
 // NINFER_QWEN4_35B_A3B_LORA_DECISION, every question packed and then each question alone. A
 // qualification observer reads the final-mixer hidden of every column of every decision span.
 // As the control, each branch's whole sequence state + branch runs as one ordinary cold prefill
-// with no adapter, read out at every position. OUT_DIR receives layout.json (the state and branch
-// tokens, in the route-dump format) and, per route (packed, alone, control), <route>.index.i32
-// [N, 2] (window: -1 for the state or the question index; position in state + branch) and
-// <route>.hidden.f32 [N, 2048].
+// with the same adapter, read out at every position. OUT_DIR receives layout.json (the state and
+// branch tokens, in the route-dump format) and, per route (packed, alone, control),
+// <route>.index.i32 [N, 2] (window: -1 for the state or the question index; position in
+// state + branch) and <route>.hidden.f32 [N, 2048].
 //
 // Reads NINFER_QWEN4_35B_A3B_WEIGHTS and NINFER_QWEN4_35B_A3B_LORA_DECISION; skips (77) without.
 
@@ -192,9 +192,14 @@ auto run_decision(family::detail::ProgramImpl<Variant>& program, family::Decisio
     return outcome;
 }
 
-void run_prefill(family::detail::ProgramImpl<Variant>& program, const std::vector<TokenId>& ids) {
+void run_prefill(family::detail::ProgramImpl<Variant>& program, const std::vector<TokenId>& ids,
+                 std::int32_t adapter) {
+    if (!program.ensure_adapter_resident(adapter, [](std::uint32_t) {})) {
+        throw std::runtime_error("adapter could not be made resident");
+    }
     family::PreparedPrompt prompt = family::text_prompt(ids, false);
     ninfer::runtime::ResolvedExecutionOptions execution;
+    execution.adapter                 = adapter;
     execution.requested_output_tokens = 1;
     execution.allow_prefix_reuse      = false;
     execution.sampling.temperature    = 0.0F;
@@ -307,7 +312,7 @@ int main(int argc, char** argv) {
                 ids.insert(ids.end(), prepared.branch_tokens.begin() + branch.begin,
                            prepared.branch_tokens.begin() + branch.begin + branch.length);
                 capture.control_window = static_cast<std::int32_t>(b);
-                run_prefill(program, ids);
+                run_prefill(program, ids, 0);
             }
             rows.write(out_dir, "control");
         }
