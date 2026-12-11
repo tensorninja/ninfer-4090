@@ -547,6 +547,7 @@ set(ninfer_op_tests
   vision_pos_embed
   vision_attention
   sampling
+  token_logprobs
   scalar
   cast
   scatter

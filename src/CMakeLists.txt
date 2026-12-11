@@ -271,6 +271,8 @@ add_library(ninfer_ops STATIC
   ops/wrapper/causal_conv1d_silu.cpp
   ops/ple/wrapper.cpp
   ops/ple/kernels.cu
+  ops/token_logprobs/wrapper.cpp
+  ops/token_logprobs/kernels.cu
   ops/wrapper/embedding.cpp
   ops/wrapper/embedding_rmsnorm.cpp
   ops/wrapper/gdn_gating.cpp
