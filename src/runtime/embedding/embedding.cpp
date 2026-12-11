@@ -36,7 +36,7 @@ std::size_t count_images(const EmbeddingInput& input) noexcept {
 
 std::vector<TokenId> layout_state(const decision::TextEncoder& encode, const Framing& framing,
                                   std::string_view instruction) {
-    std::vector<TokenId> tokens;
+    std::vector<TokenId> tokens = framing.preamble;
     if (!instruction.empty()) {
         append_ids(tokens, framing.system_open);
         append_text(tokens, encode, instruction);

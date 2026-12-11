@@ -86,11 +86,13 @@ struct DecisionHeadSpec {
     decision::DelimiterNames delimiters{};
 };
 
-// The embedding head geometry and the pooling token an embedding adapter's metadata must declare.
-// An adapter's D lies in [1, max_dim].
+// The embedding head geometry, the hidden state it reads (`readout`, the metadata's name for it)
+// and the pooling token an embedding adapter's metadata must declare. An adapter's D lies in
+// [1, max_dim].
 struct EmbeddingHeadSpec {
     std::int32_t hidden  = 0;
     std::int32_t max_dim = 0;
+    std::string_view readout;
     std::string_view pooling_token;
 };
 

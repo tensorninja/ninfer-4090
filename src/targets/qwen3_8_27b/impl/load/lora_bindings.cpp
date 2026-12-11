@@ -224,6 +224,7 @@ runtime::lora::PoolSpec lora_pool_spec(WeightsProfile weights_profile) {
         .embedding =
             runtime::lora::EmbeddingHeadSpec{.hidden        = EmbeddingConfig::hidden,
                                              .max_dim       = EmbeddingConfig::max_dim,
+                                             .readout       = "final_norm",
                                              .pooling_token = qwen3_8::kEmbeddingPoolingToken},
     };
 }

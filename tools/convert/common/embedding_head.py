@@ -3,8 +3,10 @@
 The trainer hands off ``embedding_head.safetensors``: FP32 or BF16 tensors ``weight`` [D, hidden]
 and ``bias`` [D], with string metadata describing the layout the head was trained on.  The head is
 rounded to BF16 and stored as ``embedding/head/weight`` and ``embedding/head/bias``; its metadata
-is validated against the target's hidden size, D envelope and pooling token and stored as the
-``embedding/metadata`` JSON resource the engine reads (``src/runtime/lora/bank.cpp``).
+is validated against the target's hidden size, D envelope, readout and pooling token and stored
+as the ``embedding/metadata`` JSON resource the engine reads (``src/runtime/lora/bank.cpp``).
+The readout names the hidden state the head reads: ``final_norm`` on Qwen3.8 and Inkling,
+``final_mixer`` on Qwen4.
 """
 
 from __future__ import annotations
@@ -25,7 +27,6 @@ HANDOFF_FORMAT_VERSION = "1"
 
 FORMAT = "ninfer-embedding-head"
 FORMAT_VERSION = 1
-READOUT = "final_norm"
 ESCAPE = "kev-v1"
 WEIGHT_OBJECT = "embedding/head/weight"
 BIAS_OBJECT = "embedding/head/bias"
@@ -90,6 +91,7 @@ def load_embedding_head(
     *,
     hidden: int,
     max_dim: int,
+    readout: str,
     pooling_token: str,
     description: str | None = None,
     release_date: str | None = None,
@@ -119,8 +121,8 @@ def load_embedding_head(
         raise ValueError(f"embedding_dim {dim} is outside [1, {max_dim}]")
     if int(field("hidden_size")) != hidden:
         raise ValueError(f"hidden_size {field('hidden_size')} is not {hidden}")
-    if field("readout") != READOUT:
-        raise ValueError(f"readout {field('readout')!r} is not {READOUT!r}")
+    if field("readout") != readout:
+        raise ValueError(f"readout {field('readout')!r} is not {readout!r}")
     if field("escape") != ESCAPE:
         raise ValueError(f"escape {field('escape')!r} is not {ESCAPE!r}")
     if field("pooling_token") != pooling_token:
@@ -150,7 +152,7 @@ def load_embedding_head(
         "embedding_dim": dim,
         "hidden_size": hidden,
         "matryoshka_dims": widths,
-        "readout": READOUT,
+        "readout": readout,
         "pooling_token": pooling_token,
         "escape": ESCAPE,
         "default_instruction": field("default_instruction"),
@@ -183,6 +185,7 @@ def write_synthetic_head(
     *,
     hidden: int,
     dim: int,
+    readout: str,
     pooling_token: str,
     seed: int,
     sigma: float,
@@ -208,7 +211,7 @@ def write_synthetic_head(
             "embedding_dim": str(dim),
             "hidden_size": str(hidden),
             "matryoshka_dims": json.dumps(widths),
-            "readout": READOUT,
+            "readout": readout,
             "pooling_token": pooling_token,
             "escape": ESCAPE,
             "default_instruction": default_instruction,

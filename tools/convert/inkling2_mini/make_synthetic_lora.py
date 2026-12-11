@@ -41,7 +41,7 @@ import torch
 from safetensors.torch import save_file
 
 from tools.convert.common import embedding_head as embedding
-from tools.convert.inkling2_mini.lora_inventory import EMBEDDING_POOLING_TOKEN
+from tools.convert.inkling2_mini.lora_inventory import EMBEDDING_POOLING_TOKEN, EMBEDDING_READOUT
 
 HIDDEN = 2304
 LAYERS = 24
@@ -215,6 +215,7 @@ def main(argv: list[str] | None = None) -> None:
             args.out / embedding.HEAD_FILE,
             hidden=HIDDEN,
             dim=args.embedding_head,
+            readout=EMBEDDING_READOUT,
             pooling_token=EMBEDDING_POOLING_TOKEN,
             seed=args.seed,
             sigma=args.head_std,

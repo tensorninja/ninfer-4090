@@ -463,6 +463,7 @@ DECODER_SITE_KEYS: frozenset[str] = frozenset(
 # objects are present together or not at all.
 # The token whose final-norm hidden state an embedding head reads (src/targets/qwen3_8 embedding.h).
 EMBEDDING_POOLING_TOKEN = "<|endoftext|>"
+EMBEDDING_READOUT = "final_norm"
 DECISION_POINTER_DIM = 256
 DECISION_LOGIT_SCALE = 0.0625
 DECISION_FORMAT = "ninfer-decision-head"
@@ -531,6 +532,7 @@ __all__ = [
     "DECISION_READOUT",
     "DECODER_SITE_KEYS",
     "EMBEDDING_POOLING_TOKEN",
+    "EMBEDDING_READOUT",
     "FULL_ATTENTION_LAYERS",
     "GDN_CONVOLUTION_DIM",
     "GDN_HEADS",

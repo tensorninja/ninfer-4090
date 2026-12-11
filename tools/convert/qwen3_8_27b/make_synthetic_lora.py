@@ -409,6 +409,7 @@ def main() -> None:
             args.out / embedding.HEAD_FILE,
             hidden=inventory.HIDDEN,
             dim=args.embedding_head,
+            readout=inventory.EMBEDDING_READOUT,
             pooling_token=inventory.EMBEDDING_POOLING_TOKEN,
             seed=args.seed,
             sigma=args.head_sigma,

@@ -88,6 +88,7 @@ runtime::lora::PoolSpec lora_pool_spec() {
         .embedding =
             runtime::lora::EmbeddingHeadSpec{.hidden        = EmbeddingConfig::hidden,
                                              .max_dim       = EmbeddingConfig::max_dim,
+                                             .readout       = "final_norm",
                                              .pooling_token = inkling2::kEmbeddingPoolingToken},
     };
 }

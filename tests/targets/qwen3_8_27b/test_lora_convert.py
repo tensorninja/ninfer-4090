@@ -474,7 +474,8 @@ def _embedding_source(tmp_path: Path, dim: int = 512, **head) -> Path:
     )
     embedding.write_synthetic_head(
         source / embedding.HEAD_FILE, hidden=inventory.HIDDEN, dim=dim,
-        pooling_token=inventory.EMBEDDING_POOLING_TOKEN, seed=9, sigma=0.01, **head,
+        readout=inventory.EMBEDDING_READOUT, pooling_token=inventory.EMBEDDING_POOLING_TOKEN,
+        seed=9, sigma=0.01, **head,
     )
     return source
 
@@ -482,7 +483,8 @@ def _embedding_source(tmp_path: Path, dim: int = 512, **head) -> Path:
 def _load_embedding_head(path: Path, **overrides) -> embedding.EmbeddingHead:
     return embedding.load_embedding_head(
         path, hidden=inventory.HIDDEN, max_dim=inventory.HIDDEN,
-        pooling_token=inventory.EMBEDDING_POOLING_TOKEN, **overrides,
+        readout=inventory.EMBEDDING_READOUT, pooling_token=inventory.EMBEDDING_POOLING_TOKEN,
+        **overrides,
     )
 
 

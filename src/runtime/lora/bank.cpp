@@ -403,12 +403,12 @@ EmbeddingAdapterMetadata parse_embedding_metadata(std::span<const std::byte> byt
         throw artifact::ArtifactError(
             "embedding/metadata matryoshka_dims must end at embedding_dim");
     }
-    if (metadata.string("readout") != "final_norm" || metadata.string("escape") != "kev-v1" ||
+    if (metadata.string("readout") != head.readout || metadata.string("escape") != "kev-v1" ||
         metadata.string("pooling_token") != head.pooling_token) {
-        throw artifact::ArtifactError(
-            "embedding/metadata readout/escape/pooling_token is not the registered final_norm/"
-            "kev-v1/" +
-            std::string(head.pooling_token));
+        throw artifact::ArtifactError("embedding/metadata readout/escape/pooling_token is not the "
+                                      "registered " +
+                                      std::string(head.readout) + "/kev-v1/" +
+                                      std::string(head.pooling_token));
     }
     const std::int64_t max_item_tokens = metadata.integer("max_item_tokens");
     if (max_item_tokens < 2 || max_item_tokens > std::numeric_limits<std::int32_t>::max()) {

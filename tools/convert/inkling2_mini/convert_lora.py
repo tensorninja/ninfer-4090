@@ -232,6 +232,7 @@ def main() -> None:
             args.embedding_head,
             hidden=inv.HIDDEN,
             max_dim=inv.HIDDEN,
+            readout=inv.EMBEDDING_READOUT,
             pooling_token=inv.EMBEDDING_POOLING_TOKEN,
             description=args.description,
             release_date=args.release_date,

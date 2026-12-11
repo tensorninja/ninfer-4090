@@ -12,11 +12,11 @@
 namespace ninfer::runtime::embedding {
 
 // Embedding layout, shared by every family that serves embeddings. An embedding runs on the
-// decision route as a prefill-only request: the state row is the family's system turn holding the
-// escaped instruction (absent for an empty instruction), then the user-turn opener; each item is a
-// branch [escaped text and image placeholders in part order, end of turn, pooling token] that
-// continues the state alone. Each branch reads out at its last token, where a decision reads its
-// decide delimiter. Only the framing tokens are the family's.
+// decision route as a prefill-only request: the state row is the family's fixed preamble, the
+// system turn holding the escaped instruction (absent for an empty instruction), then the
+// user-turn opener; each item is a branch [escaped text and image placeholders in part order, end
+// of turn, pooling token] that continues the state alone. Each branch reads out at its last token,
+// where a decision reads its decide delimiter. Only the framing tokens are the family's.
 
 // The state row holds at most this many tokens; an item branch at most kMaxItemTokens (the
 // adapter's max_item_tokens may lower it); the state plus every item at most kMaxInputTokens.
@@ -30,6 +30,9 @@ inline constexpr std::uint32_t kMaxReadoutsPerPass = 512;
 
 // The family's turn framing as token ids.
 struct Framing {
+    // Opens every state ahead of the instruction turn: Qwen4's effort-off system turn, which its
+    // native encoder renders first in every chat. Empty for the other families.
+    std::vector<TokenId> preamble;
     std::vector<TokenId> system_open;
     std::vector<TokenId> system_close;
     std::vector<TokenId> user_open;
@@ -40,8 +43,8 @@ struct Framing {
 
 [[nodiscard]] std::size_t count_images(const EmbeddingInput& input) noexcept;
 
-// The state row: [system_open, escaped instruction, system_close] when the instruction is not
-// empty, then user_open. Throws DecisionInputError beyond kMaxStateTokens.
+// The state row: the preamble, then [system_open, escaped instruction, system_close] when the
+// instruction is not empty, then user_open. Throws DecisionInputError beyond kMaxStateTokens.
 [[nodiscard]] std::vector<TokenId> layout_state(const decision::TextEncoder& encode,
                                                 const Framing& framing,
                                                 std::string_view instruction);

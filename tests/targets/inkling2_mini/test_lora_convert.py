@@ -216,11 +216,13 @@ def test_embedding_head_round_trip(tmp_path):
     write_adapter(tmp_path, {"attn.wr_du": (384, 2304)})
     path = tmp_path / embedding.HEAD_FILE
     embedding.write_synthetic_head(
-        path, hidden=2304, dim=2304, pooling_token="<|content_model_end_sampling|>", seed=4,
+        path, hidden=2304, dim=2304, readout="final_norm",
+        pooling_token="<|content_model_end_sampling|>", seed=4,
         sigma=0.02,
     )
     head = embedding.load_embedding_head(
-        path, hidden=2304, max_dim=2304, pooling_token="<|content_model_end_sampling|>"
+        path, hidden=2304, max_dim=2304, readout="final_norm",
+        pooling_token="<|content_model_end_sampling|>",
     )
     out = tmp_path / "embedding.lora.ninfer"
     report = convert(tmp_path, out, embedding_head=head)
