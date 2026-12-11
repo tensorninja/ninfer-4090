@@ -233,6 +233,9 @@ export function templateWorkspace(
 ): ChatWorkspace {
   const base = catalog.find((c) => !c.adapter)?.id ?? model,
     compare = t.requirements.includes('generative adapter')
+  // Keep the current model only while this server serves it: a draft saved against another
+  // server would otherwise carry its model into every template column.
+  if (catalog.length && !catalog.some((c) => c.id === model)) model = ''
   return {
     version: 1,
     conversation: structuredClone(t.conversation),

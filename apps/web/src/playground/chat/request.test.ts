@@ -65,6 +65,12 @@ test.each(TEMPLATES)(
       expect(columns.map((c) => c.model)).toEqual(['base', 'base-a'])
   },
 )
+test('a template keeps the current model only while the server serves it', () => {
+  const blank = TEMPLATES.find((t) => t.name === 'blank')!
+  expect(templateWorkspace(blank, catalog, 'base-a').columns[0]?.model).toBe('base-a')
+  expect(templateWorkspace(blank, catalog, 'other-server-model').columns[0]?.model).toBe('base')
+  expect(templateWorkspace(blank, [], 'offline').columns[0]?.model).toBe('offline')
+})
 test('ordered media, assistant reasoning, function calls and results have exact replay shapes', () => {
   const messages = [
     { role: 'system', content: 'Brief.' },
