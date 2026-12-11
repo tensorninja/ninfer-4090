@@ -487,13 +487,18 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         proposal_scratch(layout, 1);
     };
 
+    // A prefill samples its token and then scores it, each in the same transient scratch.
+    const std::size_t prefill_readout_scratch =
+        std::max(ops::sampling_workspace_capacity_bytes(TextConfig::token_domain, 1, 1),
+                 ops::token_logprobs_workspace_capacity_bytes(TextConfig::token_domain, 1, 1));
+
     WorkspacePlan out;
     WorkspaceLayoutBuilder text_prefill;
     text_common_root(text_prefill, chunk);
     target_body(text_prefill, 1, chunk, qwen3_8::TextPhase::Prefill, GdnWorkspacePath::Prefill, 1,
                 1, chunk, text_envelope);
     output_head_scratch(text_prefill, 1);
-    scratch(text_prefill, ops::sampling_workspace_capacity_bytes(TextConfig::token_domain, 1, 1));
+    scratch(text_prefill, prefill_readout_scratch);
     out.text_prefill = finish(text_prefill);
 
     for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
@@ -507,6 +512,24 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 ops::sampling_workspace_capacity_bytes(TextConfig::token_domain, batch, batch));
         out.ordinary_round = std::max(out.ordinary_round, finish(ordinary));
     }
+    {
+        // A zero-suffix reuse resamples its token from the retained tail hidden
+        // (schedule::sample_from_hidden) under the ordinary-round stage.
+        WorkspaceLayoutBuilder resample;
+        if (plan.lora.slots != 0) { (void)resample.alloc(DType::I32, {1}); }
+        output_head_scratch(resample, 1);
+        scratch(resample, prefill_readout_scratch);
+        out.ordinary_round = std::max(out.ordinary_round, finish(resample));
+    }
+    {
+        const std::int32_t round_columns =
+            static_cast<std::int32_t>(plan.max_concurrency) * (plan.features.mtp() ||
+                                                               plan.features.dflash()
+                                                                   ? verify
+                                                                   : 1);
+        out.logprobs = ops::token_logprobs_workspace_capacity_bytes(
+            TextConfig::token_domain, 1, std::min(round_columns, ops::kTokenLogprobsMaxColumns));
+    }
 
     if (plan.features.mtp()) {
         WorkspaceLayoutBuilder mtp_prefill;
@@ -514,6 +537,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         target_body(mtp_prefill, 1, chunk, qwen3_8::TextPhase::Prefill, GdnWorkspacePath::Prefill,
                     1, 1, chunk, text_envelope);
         output_head_scratch(mtp_prefill, 1);
+        scratch(mtp_prefill, prefill_readout_scratch);
         matrix(mtp_prefill, DType::I32, 1, chunk);
         if (plan.features.vision) {
             matrix(mtp_prefill, DType::BF16, TextConfig::hidden, chunk);
@@ -730,7 +754,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     out.capacity = std::max({out.text_prefill, out.ordinary_round, out.mtp_prefill, out.mtp_round,
                              out.dflash_context, out.dflash_round,
                              plan.features.dynamic_vision ? std::size_t{0} : out.vision_encode,
-                             out.decision_pass, out.decision_head, out.embedding_head});
+                             out.decision_pass, out.decision_head, out.embedding_head,
+                             out.logprobs});
     return out;
 }
 

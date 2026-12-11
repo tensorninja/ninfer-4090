@@ -123,7 +123,7 @@ OutputSession::OutputSession(const text::BytePairTokenizer& tok, ReasoningMode m
       open_call_(tok.token_id("<tool_call>")), end_call_(tok.token_id("</tool_call>")),
       phase_(mode == ReasoningMode::Off ? Phase::Content : Phase::Reasoning) {}
 
-void OutputSession::flush_bytes(ParsedDelta& delta, bool final) {
+void OutputSession::flush_bytes(ParsedDelta& delta, bool final, DecodeObserver* observer) {
     auto& out              = phase_ == Phase::ToolCall    ? call_body_
                              : phase_ == Phase::Reasoning ? delta.reasoning
                                                           : content_pending_;
@@ -135,8 +135,15 @@ void OutputSession::flush_bytes(ParsedDelta& delta, bool final) {
                                 static_cast<unsigned char>(ready.back()) >= 0xa0 &&
                                 static_cast<unsigned char>(ready.back()) <= 0xbf;
     if (held_surrogate) ready.remove_suffix(2);
+    const std::size_t before = out.size();
     const auto n = runtime::generation::append_lossy_utf8(ready, final || held_surrogate, out);
     utf8_pending_.erase(0, n);
+    if (observer != nullptr) {
+        const OutputChannel destination = phase_ == Phase::ToolCall    ? OutputChannel::ToolCall
+                                          : phase_ == Phase::Reasoning ? OutputChannel::Reasoning
+                                                                       : OutputChannel::Content;
+        observer->decoded(destination, out.size() - before, utf8_pending_.empty());
+    }
     if (phase_ == Phase::Content) {
         // Match the detector's streaming deltas even when an ordinary data token ends in
         // a proper prefix of its opener. Only an actual control id opens a call.
@@ -185,24 +192,24 @@ bool OutputSession::close_call(ParsedDelta& delta) {
     return true;
 }
 
-ParsedDelta OutputSession::push(std::span<const TokenId> ids) {
+ParsedDelta OutputSession::push(std::span<const TokenId> ids, DecodeObserver* observer) {
     ParsedDelta delta;
     for (auto id : ids) {
         if (phase_ == Phase::Done) break;
         if (std::ranges::find(kStopIds, id) != kStopIds.end()) {
-            flush_bytes(delta, true);
+            flush_bytes(delta, true, observer);
             stop_token_ = id;
             phase_      = Phase::Done;
             call_body_.clear();
             break;
         }
         if (phase_ == Phase::Reasoning && id == end_think_) {
-            flush_bytes(delta, true);
+            flush_bytes(delta, true, observer);
             phase_ = Phase::Content;
         } else if (id == open_call_) {
             // The model sometimes opens a call without closing its think block. The reference
             // body parser rejects that turn; NInfer ends the reasoning there and parses the call.
-            flush_bytes(delta, true);
+            flush_bytes(delta, true, observer);
             // A malformed opener may be followed by a valid one. Once the function
             // header has started, the detector's DOTALL match owns intervening text.
             if (phase_ == Phase::ToolCall && (call_body_.starts_with("\n<function=") ||
@@ -213,7 +220,7 @@ ParsedDelta OutputSession::push(std::span<const TokenId> ids) {
             }
             phase_ = Phase::ToolCall;
         } else if (phase_ == Phase::ToolCall && id == end_call_) {
-            flush_bytes(delta, true);
+            flush_bytes(delta, true, observer);
             if (close_call(delta)) {
                 call_body_.clear();
                 phase_ = Phase::AfterCall;
@@ -221,16 +228,18 @@ ParsedDelta OutputSession::push(std::span<const TokenId> ids) {
                 call_body_ += "</tool_call>";
             }
         } else if (phase_ != Phase::AfterCall) {
-            utf8_pending_ += tokenizer_.decode_token_bytes(id);
-            flush_bytes(delta, false);
+            const std::string bytes = tokenizer_.decode_token_bytes(id);
+            if (observer != nullptr && !bytes.empty()) { observer->token(); }
+            utf8_pending_ += bytes;
+            flush_bytes(delta, false, observer);
         }
     }
     return delta;
 }
 
-ParsedDelta OutputSession::finish() {
+ParsedDelta OutputSession::finish(DecodeObserver* observer) {
     ParsedDelta delta;
-    flush_bytes(delta, true);
+    flush_bytes(delta, true, observer);
     phase_ = Phase::Done;
     call_body_.clear();
     return delta;

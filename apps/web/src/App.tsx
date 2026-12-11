@@ -1,10 +1,12 @@
-import { useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 
 import { TopBar } from './components/topbar'
 import { adapterPool } from './lib/derive'
 import { useRoute } from './lib/route'
 import { useEngine } from './lib/use-engine'
-import type { EmbeddingEngineView } from './playground/engine'
+import { ChatPlayground } from './playground/chat/ChatPlayground'
+import { ChatStore } from './playground/chat/store'
+import { chatFeed, type EmbeddingEngineView } from './playground/engine'
 import { Playground, type EngineView } from './playground/Playground'
 import { PlaygroundStore } from './playground/store'
 import { EmbeddingsPlayground } from './playground/embeddings/EmbeddingsPlayground'
@@ -19,6 +21,9 @@ export function App() {
   // request being edited nor abandons a decision in flight, which the engine would log as a 499.
   const playground = useRef<PlaygroundStore | null>(null)
   playground.current ??= new PlaygroundStore()
+  // Likewise for chat: its streams outlive a visit to another view.
+  const chat = useRef<ChatStore | null>(null)
+  chat.current ??= new ChatStore()
 
   // Live inventory wins; a replayed log carries the same block on its own server_start, so a
   // registered-but-unused adapter is still named offline.
@@ -47,6 +52,17 @@ export function App() {
     }),
     [connection, source, embeddings, embeddingErrors, activeEmbeddings],
   )
+  const { requests, requestErrors, requestStarts } = state
+  // chatFeed reads only these slices, so the 1 Hz telemetry poll leaves the feed as it is.
+  const chatView = useMemo(
+    () => chatFeed(state),
+    [connection, source, requests, requestErrors, requestStarts],
+  )
+  // Fed on every route, so a run that finishes while another view shows still pins its record.
+  useEffect(() => chat.current!.setEngine(chatView), [chatView])
+  const lanes =
+    state.telemetry?.scheduler.max_concurrency ?? state.serverStart?.engine.max_concurrency
+
   // The telemetry poll replaces the surface object every second, so the target is rebuilt only
   // when one of its fields changes.
   const { target, kv_cache, max_state_tokens } = surface ?? {}
@@ -75,7 +91,9 @@ export function App() {
         binding={surface?.binding}
         embeddings={embeddingsServed}
       />
-      {route === 'playground' ? (
+      {route === 'chat' ? (
+        <ChatPlayground store={chat.current} lanes={lanes} resumeLive={engine.resumeLive} />
+      ) : route === 'playground' ? (
         <Playground store={playground.current} engine={engineView} resumeLive={engine.resumeLive} />
       ) : route === 'embeddings' ? (
         <EmbeddingsPlayground engine={embeddingView} resumeLive={engine.resumeLive} />

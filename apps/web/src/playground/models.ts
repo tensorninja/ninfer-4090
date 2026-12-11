@@ -36,6 +36,56 @@ export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
 export const EMBEDDINGS = '/v1/embeddings'
+export const CHAT = '/v1/chat/completions'
+export const EFFORT_NAMES = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+
+export interface ChatModel {
+  id: string
+  adapter: boolean
+  vision: boolean
+  context_window?: number
+  reasoning_efforts?: {
+    levels: string[]
+    default: string | null
+    can_disable: boolean
+    numeric: { min: number; max: number } | null
+  }
+  logprobs?: { max_top_logprobs: number }
+}
+
+export function parseChatCatalog(data: unknown): ChatModel[] {
+  const entries = openaiModels(data, CHAT)
+  return entries.map((m) => {
+    const e = m.reasoning_efforts,
+      l = m.logprobs
+    return {
+      id: m.id,
+      adapter: entries.some((base) => m.id.startsWith(base.id + '-')),
+      vision: isRecord(m.modalities) && m.modalities.vision === true,
+      context_window: typeof m.context_window === 'number' ? m.context_window : undefined,
+      reasoning_efforts:
+        isRecord(e) &&
+        Array.isArray(e.levels) &&
+        e.levels.every((level) => typeof level === 'string')
+          ? {
+              levels: e.levels,
+              default: typeof e.default === 'string' ? e.default : null,
+              can_disable: e.can_disable === true,
+              numeric:
+                isRecord(e.numeric) &&
+                typeof e.numeric.min === 'number' &&
+                typeof e.numeric.max === 'number'
+                  ? { min: e.numeric.min, max: e.numeric.max }
+                  : null,
+            }
+          : undefined,
+      logprobs:
+        isRecord(l) && typeof l.max_top_logprobs === 'number'
+          ? { max_top_logprobs: l.max_top_logprobs }
+          : undefined,
+    }
+  })
+}
 
 function openaiModels(data: unknown, endpoint: string) {
   const models = isRecord(data) && Array.isArray(data.data) ? data.data : []

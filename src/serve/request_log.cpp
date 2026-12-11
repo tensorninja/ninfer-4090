@@ -315,6 +315,7 @@ Json request_json(const RequestLogContext& context) {
                 {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
                 {"adapter", context.adapter},
                 {"prompt_cache_key_digest", context.prompt_cache_key_digest},
+                {"logprobs", context.logprobs ? Json(*context.logprobs) : Json(nullptr)},
                 {"sampling", sampler_json(context.sampling)}};
 }
 
@@ -517,6 +518,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string x_reque
         request.prompt_cache_routing_hint ? routing_hint_digest(*request.prompt_cache_routing_hint)
                                           : std::string{};
     context.sampling                           = prepared.sampling;
+    context.logprobs                           = request.logprobs;
     return context;
 }
 

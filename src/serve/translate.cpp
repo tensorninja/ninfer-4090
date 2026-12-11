@@ -124,25 +124,22 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
     if (!request.reasoning_effort) { return result; }
 
     const ReasoningEffort requested = *request.reasoning_effort;
-    const bool enables_thinking     = requested != ReasoningEffort::None &&
-                                  requested != ReasoningEffort(0.0) &&
-                                  !(requested == ReasoningEffort::Minimal &&
-                                    capabilities.reasoning_effort.minimal_disables_thinking);
-    if (request.enable_thinking && *request.enable_thinking != enables_thinking) {
+    const auto mode                 = requested_effort_mode(requested, capabilities);
+    if (request.enable_thinking && *request.enable_thinking != mode.enable_thinking) {
         invalid_prompt_option("reasoning effort conflicts with enable_thinking",
                               request.reasoning_effort_param, "conflicting_template_option");
     }
-    result.enable_thinking = enables_thinking;
+    result.enable_thinking = mode.enable_thinking;
 
-    if (!enables_thinking) {
-        if (!capabilities.enable_thinking) {
+    if (!mode.enable_thinking) {
+        if (!mode.supported) {
             invalid_prompt_option("the loaded chat template cannot disable thinking",
                                   request.reasoning_effort_param, "reasoning_effort_not_supported");
         }
         return result;
     }
 
-    if (!capabilities.reasoning_effort.supports(requested)) {
+    if (!mode.supported) {
         const auto* level = std::get_if<ReasoningEffort::Level>(&requested.value);
         const auto name   = level ? std::string(requested_reasoning_effort_name(*level))
                                   : std::to_string(std::get<double>(requested.value));
@@ -223,6 +220,8 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.requested_output_tokens = static_cast<std::uint32_t>(request.max_tokens);
     options.execution.allow_prefix_reuse      = server.allow_prefix_reuse;
     options.execution.routing_hint            = request.prompt_cache_routing_hint;
+    options.execution.logprobs                = request.logprobs.has_value();
+    options.execution.top_logprobs            = request.logprobs.value_or(0);
     if (!request.adapter.empty()) { options.execution.adapter = request.adapter; }
     options.execution.sampling =
         resolve_sampling_overrides(request.sampling, server,

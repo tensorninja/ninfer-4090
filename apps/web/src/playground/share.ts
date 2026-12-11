@@ -37,13 +37,13 @@ export function b64urlDecode(encoded: string): string {
   )
 }
 
-export function shareUrl(base: string, bodyText: string): string {
+export function shareUrl(base: string, bodyText: string, key: 'r' | 'c' = 'r'): string {
   const bytes = new TextEncoder().encode(bodyText).length
   if (base.length + 3 + Math.ceil((bytes * 4) / 3) > MAX_SHARE_LENGTH)
     throw new Error(
       'This request is too large for a share link (32 KiB maximum). Export JSON instead; no images were omitted.',
     )
-  return `${base}#r=${b64urlEncode(bodyText)}`
+  return `${base}#${key}=${b64urlEncode(bodyText)}`
 }
 
 export interface SharedRequest {
@@ -61,13 +61,13 @@ export interface SharedRequest {
 export function decodeShareHash<T>(
   hash: string,
   read: (text: string) => T | null,
+  key: 'r' | 'c' = 'r',
 ): T | null | undefined {
-  const m = /^#r=(.*)$/s.exec(hash)
-  if (!m) return undefined
+  if (!hash.startsWith(`#${key}=`)) return undefined
   if (hash.length > MAX_SHARE_LENGTH) return null
   let text: string
   try {
-    text = b64urlDecode(decodeURIComponent(m[1]!))
+    text = b64urlDecode(decodeURIComponent(hash.slice(3)))
   } catch {
     return null
   }

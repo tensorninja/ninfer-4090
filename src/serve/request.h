@@ -45,6 +45,7 @@ private:
 struct RequestLimits {
     int default_max_tokens = 8192;
     bool numeric_reasoning_effort = false;
+    bool logprobs_supported       = false;
 };
 
 struct CompletionUsage {
@@ -190,6 +191,20 @@ requested_reasoning_effort_name(ReasoningEffort::Level effort) noexcept {
     return {};
 }
 
+struct RequestedEffortMode {
+    bool enable_thinking;
+    bool supported;
+};
+
+[[nodiscard]] inline RequestedEffortMode requested_effort_mode(ReasoningEffort effort,
+                                                               const PromptCapabilities& caps) {
+    if (effort == ReasoningEffort::None || effort == ReasoningEffort(0.0) ||
+        (effort == ReasoningEffort::Minimal && caps.reasoning_effort.minimal_disables_thinking)) {
+        return {.enable_thinking = false, .supported = caps.enable_thinking};
+    }
+    return {.enable_thinking = true, .supported = caps.reasoning_effort.supports(effort)};
+}
+
 struct GenerationRequest {
     std::string model;
     // Registered LoRA adapter the `model` string selected; empty selects the base weights.
@@ -203,6 +218,8 @@ struct GenerationRequest {
     bool max_tokens_set = false;
     bool stream         = false;
     bool include_usage  = false;
+    // Absent when scoring is off; zero requests just the chosen token.
+    std::optional<std::uint32_t> logprobs;
     std::optional<bool> enable_thinking; // non-standard extension; falls back to server default
     std::optional<ReasoningEffort> reasoning_effort;
     std::string reasoning_effort_param = "reasoning_effort";

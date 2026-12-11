@@ -331,7 +331,7 @@ reuse and the continuation cache off. Concurrent decode samples a long math-reas
 | Decode, one stream, MTP with 2 draft tokens | **303.8 tok/s** at 70.2% acceptance |
 | Decode, 8 streams together, no drafter / MTP2 | 814.4 / **905.6 tok/s** |
 | Decode at 258K depth, greedy, no drafter / MTP2 | 169.7 / 301.4 tok/s |
-| Longest context | 262,144 tokens per request; 8 lanes with dynamic Vision share a 398,656-token KV pool, 291,200 with MTP2 |
+| Longest context | 262,144 tokens per request; 8 lanes with dynamic Vision share a 401,408-token KV pool, 293,696 with MTP2 |
 
 Only its 10 sparse-attention layers read the context, and only at the keys their indexer selects,
 so decode at 258K depth keeps 88% of the shallow rate. Three draft tokens decode no faster than
@@ -375,10 +375,14 @@ The serving layer is built for agent traffic:
   take a number from 0 to 0.99. Reasoning returns separately from the answer, as
   `message.reasoning_content` on Chat Completions and as native reasoning summaries on Responses.
   Sampling defaults follow the model card and change with the thinking mode.
-- **Clients see the real limits.** `/v1/models` reports `context_window`, and Chat Completions
-  responses carry a llama.cpp-compatible `timings` block with prefill and decode rates and draft
-  acceptance. `GET /metrics` uses llama.cpp's Prometheus names, so existing scrapers and proxies
-  such as llama-swap read it without changes.
+- **Token logprobs.** Chat Completions (`logprobs`, `top_logprobs`) and Responses
+  (`include: ["message.output_text.logprobs"]`) return the log-probability of each content and
+  reasoning token, with up to 20 alternatives, on every model.
+- **Clients see the real limits.** `/v1/models` reports `context_window`, the accepted reasoning
+  efforts, and the top-logprobs limit, and Chat Completions responses carry a llama.cpp-compatible
+  `timings` block with prefill and decode rates and draft acceptance. `GET /metrics` uses
+  llama.cpp's Prometheus names, so existing scrapers and proxies such as llama-swap read it without
+  changes.
 
 Request and streaming contracts for every endpoint are in [HTTP serving](docs/serving.md).
 
@@ -1397,7 +1401,7 @@ hf download tensorninja2/qwen4-35b-a3b-caveman-1 caveman-1.lora.ninfer \
 hf download tensorninja2/qwen4-35b-a3b-decision-1 qwen4-35b-a3b-decision-1.lora.ninfer \
   --local-dir lora/qwen4-35b-a3b
 ./build-sm89/apps/ninfer-serve models/qwen4_35b_a3b.ninfer --max-context 262144 \
-  --max-concurrency 8 --kv-dtype rk4v4 --spec mtp --draft-tokens 2 \
+  --max-concurrency 8 --kv-capacity auto --kv-dtype rk4v4 --spec mtp --draft-tokens 2 \
   --lora-dir lora/qwen4-35b-a3b --lora-slots 2
 ```
 
@@ -1407,7 +1411,7 @@ To serve your own adapter, convert its PEFT directory into the same directory:
 python3 -m tools.convert.qwen4_35b_a3b.convert_lora --adapter "$peft" \
   --out lora/qwen4-35b-a3b/my-adapter.lora.ninfer
 ./build-sm89/apps/ninfer-serve models/qwen4_35b_a3b.ninfer --max-context 262144 \
-  --max-concurrency 8 --kv-dtype rk4v4 --spec mtp --draft-tokens 2 \
+  --max-concurrency 8 --kv-capacity auto --kv-dtype rk4v4 --spec mtp --draft-tokens 2 \
   --lora-dir lora/qwen4-35b-a3b --lora-slots 2
 ```
 
@@ -1441,13 +1445,16 @@ with two MTP draft tokens. A pool costs base requests nothing measurable. A cold
 [LoRA cost](docs/performance.md#qwen4-lora-adapters) and the
 [adapter reference](docs/maintainer/qwen4-35b-a3b-lora-adapters.md) have the details.
 
-## Dashboard and playground
+## Dashboard and playgrounds
 
 With `--web-dir`, the server serves its own dashboard on the API port. It needs no second process,
 exporter, or time-series database. It shows throughput, the decode batch, lane occupancy, queue
 depth, where time to first token goes, cache fill and churn across the three tiers, per-adapter
 usage and slot residency, decisions with their latency split, board telemetry from NVML, and the
 VRAM budget. It can also replay a `--request-log-jsonl` file offline.
+[`/playground/chat`](docs/dashboard.md#chat-playground) runs one conversation through up to four
+columns, each with its own model or adapter, protocol, effort, and sampling, and shows replies as
+Markdown, raw text, or tokens colored by probability.
 [`/playground`](docs/dashboard.md#playground) builds and runs OpenAI and TypeSafe decision
 requests, with image inputs on the OpenAI side, and shows each answer's distribution.
 `/playground/embeddings` embeds text and image items with an embedding adapter and shows their
@@ -1549,7 +1556,7 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
 - [CLI](docs/cli.md): the `ninfer` command-line runner.
 - [Tiered continuation cache](docs/continuation-cache.md): tiers, session routing, and persistence.
 - [Performance](docs/performance.md): methods and results.
-- [Dashboard](docs/dashboard.md): panels, telemetry, and the playground.
+- [Dashboard](docs/dashboard.md): panels, telemetry, and the playgrounds.
 - [Inkling 2 Mini model reference](docs/maintainer/inkling-2-mini-model.md): the model's
   mathematics, the runtime, and how the port was checked against an FP32 reference.
 - [Qwen4-35B-A3B model reference](docs/maintainer/qwen4-35b-a3b-model.md),

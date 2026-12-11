@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/ops/token_logprob_record.h"
 #include "ninfer/types.h"
 
 #include <cstddef>
@@ -29,6 +30,9 @@ struct ResolvedExecutionOptions {
     // unregistered name, so this value is always admissible.
     std::int32_t adapter    = -1;
     bool allow_prefix_reuse = true;
+    // Ranked alternatives per scored token when the request asked for token log probabilities;
+    // nullopt scores nothing. Engine admits it only for a package that supports logprobs.
+    std::optional<std::uint32_t> logprobs;
 };
 
 // What a request on the decision route reads out at its branches: System One option
@@ -99,14 +103,19 @@ struct BeginSummary {
     PrefixReusePath prefix_reuse_path  = PrefixReusePath::FullReset;
 };
 
+// `logprobs` scores `tokens` element for element (ops::token_logprobs over the head logits that
+// licensed each token). It is empty when no row of the round asked for log probabilities;
+// otherwise only the records of the rows that asked hold values, and the others are stale.
 struct GeneratedRound {
     std::span<const TokenId> tokens;
+    std::span<const ops::LogprobRecord> logprobs;
 };
 
 struct BatchedGeneratedRound {
     std::span<const TokenId> tokens;
     std::span<const std::int32_t> row_counts;
     std::uint32_t row_stride = 1;
+    std::span<const ops::LogprobRecord> logprobs;
 };
 
 struct PrefillStepResult {

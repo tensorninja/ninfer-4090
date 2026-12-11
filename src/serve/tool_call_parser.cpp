@@ -261,8 +261,9 @@ QwenToolCallStream::QwenToolCallStream(ToolParameterKinds kinds, std::size_t max
                                        ToolCallEvents* events)
     : kinds_(std::move(kinds)), max_name_length_(max_name_length), events_(events) {}
 
-void QwenToolCallStream::feed(std::string_view text) {
+void QwenToolCallStream::feed(std::string_view text, std::span<const TokenLogprob> scores) {
     if (finished_) { throw std::logic_error("tool-call stream is already finished"); }
+    content_.queue(scores, result_, events_);
     // A whole output fed at once is parsed in bounded pieces, so no step moves an unbounded
     // buffer. Pieces end on character boundaries, and the result does not depend on the split.
     constexpr std::size_t kPiece = 4096;
@@ -619,8 +620,8 @@ void QwenToolCallStream::complete_call() {
 
 void QwenToolCallStream::emit_content(std::string_view text) {
     if (text.empty()) { return; }
-    result_.content.append(text);
-    if (events_ != nullptr) { events_->content(text); }
+    // Qwen publishes only a prefix of the raw content, including rejected markup.
+    content_.emit(text, result_.content.size(), result_, events_);
 }
 
 void QwenToolCallStream::emit_arguments(std::string_view delta) {
@@ -644,11 +645,11 @@ std::size_t QwenToolCallStream::find_unscanned(std::string_view marker) {
     return found;
 }
 
-void NativeToolCallStream::feed(std::string_view text) {
+void NativeToolCallStream::feed(std::string_view text, std::span<const TokenLogprob> scores) {
     if (finished_) { throw std::logic_error("tool-call stream is already finished"); }
+    content_.queue(scores, result_, events_);
     if (text.empty()) { return; }
-    result_.content.append(text);
-    if (events_ != nullptr) { events_->content(text); }
+    content_.emit(text, result_.content.size(), result_, events_);
 }
 
 void NativeToolCallStream::call(const ninfer::ToolCall& parsed) {

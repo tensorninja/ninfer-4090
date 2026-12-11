@@ -19,6 +19,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -1244,6 +1245,165 @@ int test_utf8_and_hidden_eos(const Frontend& frontend) {
     return failures;
 }
 
+ninfer::ops::LogprobRecord scored(float lp, std::initializer_list<std::pair<int, float>> top = {}) {
+    ninfer::ops::LogprobRecord record{};
+    record.lp  = lp;
+    record.lse = 0.0F;
+    std::fill(std::begin(record.top_id), std::end(record.top_id), -1);
+    std::fill(std::begin(record.top_lp), std::end(record.top_lp),
+              -std::numeric_limits<float>::infinity());
+    int rank = 0;
+    for (const auto& [id, value] : top) {
+        record.top_id[rank] = id;
+        record.top_lp[rank] = value;
+        ++rank;
+    }
+    return record;
+}
+
+std::vector<ninfer::TokenLogprob> channel_logprobs(const PublishedOutput& output,
+                                                   ninfer::OutputChannel channel) {
+    std::vector<ninfer::TokenLogprob> result;
+    for (const ninfer::OutputDelta& delta : output) {
+        if (delta.channel != channel) { continue; }
+        result.insert(result.end(), delta.logprobs.begin(), delta.logprobs.end());
+    }
+    return result;
+}
+
+bool entry_is(const ninfer::TokenLogprob& entry, ninfer::TokenId id, ninfer::OutputChannel channel,
+              std::uint64_t begin, std::uint64_t end) {
+    return entry.id == id && entry.channel == channel && entry.text_begin == begin &&
+           entry.text_end == end;
+}
+
+// A stop string that completes in a later round cuts the earlier token's entry to the text that
+// was published, and that entry rides an empty-text delta because its text left in round one.
+int test_logprobs_cross_round_stop(const Frontend& frontend) {
+    auto prompt = frontend.prepare_tokens({0});
+    ninfer::StopPolicy stop;
+    stop.strings.push_back(ninfer::StopString{.text = "STOP"});
+    auto session = frontend.make_output_session(prompt, stop);
+
+    const std::array<ninfer::ops::LogprobRecord, 1> first_record{
+        scored(-0.5F, {{1, -0.5F}, {2, -1.25F}})};
+    const auto first_decision = session.preview(std::array<ninfer::TokenId, 1>{1}, first_record, 2,
+                                                ninfer::FinishReason::OutputLimit);
+    int failures     = check(first_decision.accepted_tokens == 1 && !first_decision.finished(),
+                             "logprob cross-round stop ended early");
+    const auto first = session.commit_preview();
+    failures += check(channel_text(first, ninfer::OutputChannel::Content) == "hello" &&
+                          channel_logprobs(first, ninfer::OutputChannel::Content).empty(),
+                      "an entry was released before its held text was published");
+
+    const std::array<ninfer::ops::LogprobRecord, 1> second_record{scored(-2.0F)};
+    const auto second_decision = session.preview(std::array<ninfer::TokenId, 1>{2}, second_record,
+                                                 1, ninfer::FinishReason::OutputLimit);
+    failures += check(second_decision.finish_reason == ninfer::FinishReason::StopString,
+                      "logprob cross-round stop did not match");
+    const auto second  = session.commit_preview();
+    const auto entries = channel_logprobs(second, ninfer::OutputChannel::Content);
+    failures += check(channel_text(second, ninfer::OutputChannel::Content).empty() &&
+                          entries.size() == 1 &&
+                          entry_is(entries.front(), 1, ninfer::OutputChannel::Content, 0, 5),
+                      "the straddling entry was not cut at the stop string");
+    if (entries.size() == 1) {
+        const ninfer::TokenLogprob& entry = entries.front();
+        failures += check(entry.logprob == -0.5F && entry.bytes == "helloST" &&
+                              entry.top.size() == 2 && entry.top[0].id == 1 &&
+                              entry.top[0].bytes == "helloST" && entry.top[1].id == 2 &&
+                              entry.top[1].logprob == -1.25F && entry.top[1].bytes == "OPtail",
+                          "entry score, bytes or alternatives are wrong");
+    }
+    return failures;
+}
+
+// The </think> marker and the whitespace after it publish nothing; the tokens that carry them keep
+// the text they did publish, each on its own channel.
+int test_logprobs_reasoning_split(const Frontend& frontend) {
+    auto prompt  = frontend.prepare(thinking_prompt_input());
+    auto session = frontend.make_output_session(prompt, {});
+    const std::array<ninfer::TokenId, 2> tokens{3, 4};
+    const std::array<ninfer::ops::LogprobRecord, 2> records{scored(-0.1F), scored(-0.2F)};
+    (void)session.preview(tokens, records, 2, ninfer::FinishReason::OutputLimit);
+    const auto output    = session.commit_preview();
+    const auto reasoning = channel_logprobs(output, ninfer::OutputChannel::Reasoning);
+    const auto content   = channel_logprobs(output, ninfer::OutputChannel::Content);
+    return check(reasoning.size() == 1 && content.size() == 1 &&
+                     entry_is(reasoning.front(), 3, ninfer::OutputChannel::Reasoning, 0, 7) &&
+                     entry_is(content.front(), 4, ninfer::OutputChannel::Content, 0, 6),
+                 "reasoning/content entries do not cover the published text");
+}
+
+// Byte tokens of one code point are released together, with the code point as their shared range.
+int test_logprobs_split_utf8(const Frontend& frontend) {
+    auto prompt             = frontend.prepare_tokens({0});
+    auto session            = frontend.make_output_session(prompt, {});
+    int failures            = 0;
+    std::uint32_t remaining = 4;
+    PublishedOutput last;
+    for (const ninfer::TokenId token : {10, 11, 12}) {
+        const std::array<ninfer::ops::LogprobRecord, 1> record{scored(-1.0F)};
+        const auto decision = session.preview(std::array<ninfer::TokenId, 1>{token}, record,
+                                              remaining, ninfer::FinishReason::OutputLimit);
+        remaining -= decision.accepted_tokens;
+        last = session.commit_preview();
+        if (token != 12) {
+            failures += check(last.empty(), "a partial code point released an entry");
+        }
+    }
+    const auto entries = channel_logprobs(last, ninfer::OutputChannel::Content);
+    failures += check(entries.size() == 3, "split code point did not release three entries");
+    if (entries.size() == 3) {
+        const std::string expected = "中";
+        for (std::size_t index = 0; index < 3; ++index) {
+            failures += check(entry_is(entries[index], static_cast<ninfer::TokenId>(10 + index),
+                                       ninfer::OutputChannel::Content, 0, 3) &&
+                                  entries[index].bytes == expected.substr(index, 1),
+                              "split code point entries have the wrong range or raw bytes");
+        }
+    }
+
+    auto eos_prompt  = frontend.prepare_tokens({0});
+    auto eos_session = frontend.make_output_session(eos_prompt, {});
+    const std::array<ninfer::ops::LogprobRecord, 1> eos_record{scored(-0.01F)};
+    (void)eos_session.preview(std::array<ninfer::TokenId, 1>{6}, eos_record, 2,
+                              ninfer::FinishReason::OutputLimit);
+    failures += check(eos_session.commit_preview().empty(), "an unpublished stop token has an entry");
+    return failures;
+}
+
+// A tool region withheld in reasoning moves to content at the end of an unclosed thought. The token
+// that opened it keeps the reasoning it published, and its entry is ordered before the content's.
+int test_logprobs_withheld_tool_region(const Frontend& frontend) {
+    auto prompt  = frontend.prepare(thinking_prompt_input());
+    auto session = frontend.make_output_session(prompt, {});
+    const std::array<ninfer::ops::LogprobRecord, 1> open_record{scored(-0.3F)};
+    (void)session.preview(std::array<ninfer::TokenId, 1>{40}, open_record, 2,
+                          ninfer::FinishReason::OutputLimit);
+    const auto held = session.commit_preview();
+    int failures    = check(channel_text(held, ninfer::OutputChannel::Reasoning) == "plan" &&
+                                channel_logprobs(held, ninfer::OutputChannel::Reasoning).empty(),
+                            "the token holding a tool marker was released early");
+
+    const std::array<ninfer::ops::LogprobRecord, 1> close_record{scored(-0.4F)};
+    (void)session.preview(std::array<ninfer::TokenId, 1>{41}, close_record, 1,
+                          ninfer::FinishReason::OutputLimit);
+    const auto output = session.commit_preview();
+    failures += check(output.size() == 2 &&
+                          output.begin()->channel == ninfer::OutputChannel::Reasoning &&
+                          output.begin()->text.empty(),
+                      "the reasoning entry did not precede the content delta");
+    const auto reasoning = channel_logprobs(output, ninfer::OutputChannel::Reasoning);
+    const auto content   = channel_logprobs(output, ninfer::OutputChannel::Content);
+    failures += check(reasoning.size() == 1 && content.size() == 1 &&
+                          entry_is(reasoning.front(), 40, ninfer::OutputChannel::Reasoning, 0, 4) &&
+                          entry_is(content.front(), 41, ninfer::OutputChannel::Content, 6,
+                                   kToolRegion.size()),
+                      "withheld tool-region entries have the wrong channel or range");
+    return failures;
+}
+
 // GPT-2's byte-level alphabet, which the checkpoint tokenizer uses: printable Latin-1 bytes stand
 // for themselves, and every other byte for the next code point from U+0100 on.
 std::string byte_level_symbol(unsigned char byte) {
@@ -1842,6 +2002,10 @@ int main() {
     failures += test_unclosed_thinking_tool_call_becomes_content(frontend);
     failures += test_closed_thinking_keeps_tool_call_as_reasoning(frontend);
     failures += test_utf8_and_hidden_eos(frontend);
+    failures += test_logprobs_cross_round_stop(frontend);
+    failures += test_logprobs_reasoning_split(frontend);
+    failures += test_logprobs_split_utf8(frontend);
+    failures += test_logprobs_withheld_tool_region(frontend);
     failures += test_ill_formed_utf8_is_replaced();
     failures += test_disabled_vision();
     failures += test_decision_layout();

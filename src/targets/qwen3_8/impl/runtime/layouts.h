@@ -72,6 +72,10 @@ struct WorkspacePlan {
     // One embedding pass's head: gathered readout columns and their projections at the pool's
     // largest D. Zero unless the pool holds an embedding adapter.
     std::size_t embedding_head = 0;
+    // token_logprobs over one decode round's persistent logits, from the start of the arena once
+    // the round body has completed in stream order: at most kTokenLogprobsMaxColumns columns per
+    // call. A prefill scores its sampled token inline, inside its own stage.
+    std::size_t logprobs       = 0;
     std::size_t capacity       = 0;
 };
 

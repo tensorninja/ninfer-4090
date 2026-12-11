@@ -48,3 +48,4 @@ function draftsFor(key: string): DraftStorage {
 
 export const draftStorage = draftsFor('current')
 export const embeddingDraftStorage = draftsFor('embeddings')
+export const chatDraftStorage = draftsFor('chat')

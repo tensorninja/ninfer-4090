@@ -201,6 +201,13 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
         decode.target_continuation_hidden = add_tensor(
             builder, DType::BF16, {layout.spec.hidden, batch}, "DFlash target continuation hidden");
     }
+    constexpr auto record_words =
+        static_cast<std::int32_t>(sizeof(ops::LogprobRecord) / sizeof(std::int32_t));
+    static_assert(sizeof(ops::LogprobRecord) % sizeof(std::int32_t) == 0);
+    layout.logprob_records = add_tensor(
+        builder, DType::I32,
+        {record_words, columns * checked_i32(layout.spec.batch_capacity, "RoundState batch capacity")},
+        "round log probability records");
     layout.complete = true;
 }
 
@@ -364,6 +371,9 @@ RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
         dflash_decode.emplace(backing, *layout.dflash_decode, layout.spec.batch_capacity,
                               layout.spec.draft_window);
     }
+    const Tensor records = layout.logprob_records.bind(backing);
+    logprob_records      = static_cast<ops::LogprobRecord*>(records.data);
+    logprob_columns      = static_cast<std::uint32_t>(records.ne[1]);
 }
 
 } // namespace ninfer::targets::qwen3_8

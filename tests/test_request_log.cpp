@@ -252,6 +252,7 @@ int main() {
     request.stream         = false;
     request.max_tokens     = 4096;
     request.max_tokens_set = true;
+    request.logprobs       = 0;
     request.messages.resize(2);
     request.adapter        = "sudoku-lora";
     // A routed session is logged as a digest, never as the caller's key.
@@ -272,6 +273,14 @@ int main() {
     const RequestLogContext context =
         make_request_log_context(7, "req_public_abc", "openai_chat_completions", request, prepared);
     const Json started = Json::parse(format_request_start_json("serve-test", 2000, context));
+    failures +=
+        check(started.at("schema_version") == 29 && started.at("request").at("logprobs") == 0,
+              "chosen-token scoring is distinct from disabled scoring");
+    failures += check(Json::parse(format_request_start_json("serve-test", 2000, {}))
+                          .at("request")
+                          .at("logprobs")
+                          .is_null(),
+                      "disabled scoring must be null");
     failures +=
         check(started.at("request").at("request_id") == 7, "request id missing from start record");
     failures += check(started.at("request").at("x_request_id") == "req_public_abc",

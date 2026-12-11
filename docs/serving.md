@@ -84,7 +84,7 @@ and has no optimized proposal head. A later request cannot enable a capability o
 | Method and path | Behavior |
 |---|---|
 | `GET /health` | process health |
-| `GET /v1/models` | base model, generative adapters, and decision-only and embedding-only adapter model objects |
+| `GET /v1/models` | lists the base model and adapters; generation models report reasoning efforts and the top logprobs limit |
 | `GET /v1/models/{id}` | lookup of a listed OpenAI model object |
 | `POST /v1/chat/completions` | OpenAI-style chat generation |
 | `POST /v1/decisions` | [OpenAI Decisions](#openai-decisions): typed questions over text, JSON, conversation and tool history and, unless Vision is off, images, answered by a decision adapter |
@@ -102,7 +102,7 @@ and has no optimized proposal head. A later request cannot enable a capability o
 | `POST /slots/{id}?action=save\|restore\|erase` | session persistence; requires `--slot-save-path` |
 | `GET /metrics` | Prometheus text exposition; see [Metrics](#metrics) |
 | `GET /telemetry` | one live JSON snapshot: board sensors, scheduler occupancy, lane work, VRAM, cache fill, adapter pool and bank residency, System One surface, decision and embedding totals |
-| `GET /events` | SSE stream of the schema-28 records `--request-log-jsonl` writes |
+| `GET /events` | SSE stream of the schema-29 records `--request-log-jsonl` writes |
 | `GET /experts` | tokens routed to each expert of each MoE layer since startup, split into prefill and decode; see [Expert routing](#expert-routing) |
 
 `/metrics`, `/telemetry`, `/events`, and `/experts` are always registered and cannot be
@@ -176,7 +176,7 @@ reported apart from `restore_failures` because a deferral leaves the candidate l
 and a failure does not. The same counters appear on the throughput record as cumulative totals
 paired with interval deltas, so churn is readable from a replayed log as well as live.
 
-`GET /events` streams the same schema-28 records `--request-log-jsonl` appends, as named SSE
+`GET /events` streams the same schema-29 records `--request-log-jsonl` appends, as named SSE
 frames whose event name is the record's own `event` field. The records are formatted once and
 fanned out to both sinks, so a live reader and a post-hoc reader of the file see identical lines.
 A connecting reader is replayed the retained `server_start` record followed by a bounded ring of
@@ -289,6 +289,7 @@ The endpoint supports:
   messages;
 - `prompt_cache_key` as a continuation-session routing hint, subject to exact prefix checks;
 - the top-level `reasoning_effort` field;
+- `logprobs: true` for chosen-token scores and optional `top_logprobs` (0–20) for alternatives;
 - the `enable_thinking` extension;
 - `chat_template_kwargs.preserve_thinking` and the top-level `preserve_thinking` alias.
 
@@ -315,6 +316,13 @@ select the corresponding template effort when available. The other OpenAI protoc
 `minimal`, `high`, and `max` are parsed but rejected when the loaded template does not expose them.
 `enable_thinking` controls the same new-turn thinking switch; a contradictory combination with
 `reasoning_effort` returns `conflicting_template_option`.
+
+On generation models, `GET /v1/models` lists the accepted Chat Completions names in
+`reasoning_efforts.levels`. `default` is the name used when the request omits effort, or `null` if
+there is no known name. `can_disable` says whether `none` turns thinking off. `numeric` gives the
+inclusive `min` and `max` for JSON numbers, or `null` if the model accepts only names.
+`logprobs.max_top_logprobs` is the maximum number of alternatives per token (20).
+Decision and embedding models omit both objects.
 
 Qwen4-35B-A3B has no template resource. Its encoder writes the system line `Reasoning effort is
 set to {off|low|high|xhigh}.`, and the server maps the OpenAI names onto it:
@@ -351,6 +359,28 @@ Tool calls stream in `delta.tool_calls` while the model writes them. The first e
 `index` carries `id`, `type: "function"`, and `function.name`, with `function.arguments: ""`.
 Later entries carry only `index` and an argument fragment. See [Tool calls](#tool-calls) for
 announcement, argument conversion, and the finish reason of a call the output cut short.
+
+### Token logprobs
+
+Chat Completions returns `choices[0].logprobs` with `content` and `reasoning_content` arrays
+and `refusal: null`. The reasoning array is an NInfer extension. Each entry contains `token`,
+`logprob`, `bytes`, and ranked `top_logprobs` with the same three token fields. `bytes` is the
+exact byte sequence; `token` is display text with invalid UTF-8 replaced. A streaming chunk
+carries only newly released entries. A chunk can have scores and an empty `delta`; a choice
+without scores in a chunk, or with scoring disabled, has `logprobs: null`.
+
+Responses uses `include: ["message.output_text.logprobs"]`. Scores appear on `output_text` and
+`summary_text` parts and their text delta and done events. A delta carries only new entries;
+done events and stored parts carry the full list for that part. Replaying a scored part as input
+does not score the history.
+
+Scores are the raw log-softmax of the target head at temperature 1, after LoRA and before
+penalties, `top_k`, `top_p` or `min_p`. They measure model confidence, not the probability of
+selection by the sampler. Speculative tokens use the target verification step, not the draft.
+Only published content and reasoning have scores: tool calls, control markers, stop tokens and
+text removed by a stop string have none. The Qwen3.8, Qwen4 and Inkling 2 generation packages
+support scoring. A target without scoring support returns HTTP 400 `logprobs_not_supported`
+before admission.
 
 ### Multimodal request
 
@@ -451,10 +481,10 @@ wire response contains typed `output` Items.
 | `tool_choice` | `auto` or `none` |
 | `parallel_tool_calls` | omitted or `true` |
 | `truncation` | omitted or `disabled`; overlong input fails instead of silently dropping Items |
-| `top_logprobs` | omitted or `0` |
+| `top_logprobs` | integer 0–20; a positive count requires `message.output_text.logprobs` in `include` |
 | `service_tier` | omitted, `auto`, or `default`; the response reports `default` |
 | `background` | omitted or `false` |
-| `include` | omitted, an empty array, or `['reasoning.encrypted_content']`; that AI SDK compatibility hint is accepted and ignored |
+| `include` | optional array; `message.output_text.logprobs` enables [token scores](#token-logprobs); `reasoning.encrypted_content` is accepted and ignored |
 | `stream_options` | omitted or `{"include_obfuscation":false}` |
 
 Unknown top-level fields fail with `unknown_parameter`. Recognized but unsupported features fail
@@ -718,8 +748,7 @@ curl http://127.0.0.1:8080/v1/responses/input_tokens \
 Unsupported Create fields include Conversations, prompt templates, context management, hosted
 moderation, safety/user identifiers, Structured Outputs/JSON mode, background execution,
 compaction, files/audio, and OpenAI-hosted/MCP/custom tools. `prompt_cache_key` is a continuation
-routing hint and never bypasses exact prepared-prefix checks. The only non-empty `include` value
-accepted is the ignored AI SDK hint `reasoning.encrypted_content`; no encrypted field is produced. These
+routing hint and never bypasses exact prepared-prefix checks. No encrypted field is produced. These
 are explicit compatibility boundaries; unsupported values return capability errors rather than
 being silently accepted.
 
@@ -1720,7 +1749,7 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--device N` | CUDA device index | `0` |
 | `--max-request-mib N` | body-size limit before JSON parsing | `384` |
 | `--request-log-jsonl FILE` | append full-precision server/request records; `/events` streams the same records regardless | disabled |
-| `--web-dir DIR` | serve the built dashboard (`apps/web/dist`) from `/` on this port, and its TypeSafe/OpenAI decision playground from `/playground` | disabled |
+| `--web-dir DIR` | serve the built dashboard (`apps/web/dist`) from `/` on this port, and its playgrounds from `/playground/chat` (chat), `/playground` (TypeSafe/OpenAI decisions), and `/playground/embeddings` | disabled |
 | `--slot-save-path DIR` | enable `/slots/{id}?action=save\|restore\|erase` session persistence into DIR | disabled |
 | `--turn-checkpoints N` | retained turn checkpoints per slot for mid-history prompt reuse; see [turn-checkpoint-ring.md](turn-checkpoint-ring.md) | `0` |
 | `--auto-save-evicted` | spill an involuntarily evicted session back to its bound slot file; requires `--slot-save-path` | off |
@@ -1845,10 +1874,12 @@ is also rejected if it resolves to the model artifact.
   --request-log-jsonl profiles/bench/run/server.requests.jsonl
 ```
 
-Every line is one `ninfer_serve_request_log` schema-28 JSON object. All events carry
+Every line is one `ninfer_serve_request_log` schema-29 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance. Generation request records retain that numeric `request_id` for metrics and
 also carry `x_request_id`, matching the client-visible HTTP response header for log correlation.
+On `request_start`, `request_done` and `request_error`, `request.logprobs` is the requested number
+of alternatives (zero for chosen-token scores alone), or `null` when scoring was off.
 
 | Event | Contents |
 |---|---|
@@ -2052,7 +2083,7 @@ sequence's logical ceiling; the latter sizes the shared Main Text KV pool used b
 requests and retained prefixes. Both are represented with 64-token pages internally, while a
 sequence can never cross the exact `--max-context` frontier. `--kv-capacity N` requests an explicit
 capacity; `--kv-capacity auto` chooses the largest legal capacity that fits the memory remaining
-after weights are loaded while keeping the target's sizing headroom free (1 GiB, or 192 MiB on
+after weights are loaded while keeping the target's sizing headroom free (1 GiB, or 176 MiB on
 Qwen4-35B-A3B). When omitted it follows
 `--max-context`, preserving one full-length request's capacity. The shared pool is fixed at startup
 and is not divided evenly among request lanes.

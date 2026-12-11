@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cctype>
 #include <cstddef>
@@ -27,7 +28,8 @@ namespace uni = unicode_internal;
 constexpr std::int64_t kMaxTokenId = 1'000'000;
 
 struct VocabMetadata {
-    std::vector<std::string> id_to_token;
+    std::vector<std::string> id_to_bytes;
+    std::vector<int> outside_byte_alphabet;
     std::unordered_map<std::string, int> token_to_id;
     std::unordered_set<int> occupied_ids;
 };
@@ -108,6 +110,36 @@ bool require_bool_field(const Json& object, const char* field, std::string_view 
     return object.at(field).get<bool>();
 }
 
+constexpr bool visible_byte(int byte) {
+    return (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) ||
+           (byte >= 174 && byte <= 255);
+}
+
+// Store the inverse vocabulary in its output representation. The JSON parser already validated
+// UTF-8; every byte-level alphabet character has a one- or two-byte encoding. Added tokens are
+// inserted later as literal bytes rather than passed through this alphabet.
+bool decode_vocab_piece(std::string_view piece, std::string& bytes) {
+    static constexpr auto decoder = [] {
+        std::array<int, 512> table{};
+        table.fill(-1);
+        int next = 256;
+        for (int b = 0; b < 256; ++b) { table[visible_byte(b) ? b : next++] = b; }
+        return table;
+    }();
+    bytes.reserve(piece.size());
+    for (std::size_t i = 0; i < piece.size();) {
+        unsigned cp = static_cast<unsigned char>(piece[i++]);
+        if (cp >= 128) {
+            if (cp >= 0xc8) { return false; } // U+0200 or higher
+            cp = ((cp & 7U) << 6) | (static_cast<unsigned char>(piece[i++]) & 63U);
+        }
+        const int byte = decoder[cp];
+        if (byte < 0) { return false; }
+        bytes.push_back(static_cast<char>(byte));
+    }
+    return true;
+}
+
 VocabMetadata load_vocab(const Json& model, std::string_view label) {
     if (!model.contains("type") || !model.at("type").is_string() ||
         model.at("type").get<std::string>() != "BPE") {
@@ -129,10 +161,12 @@ VocabMetadata load_vocab(const Json& model, std::string_view label) {
         max_id = std::max(max_id, id);
     }
 
-    metadata.id_to_token.resize(static_cast<std::size_t>(max_id + 1));
+    metadata.id_to_bytes.resize(static_cast<std::size_t>(max_id + 1));
     for (const auto& item : vocab.items()) {
         const int id = parse_token_id(item.value(), "model.vocab", label);
-        metadata.id_to_token.at(static_cast<std::size_t>(id)) = item.key();
+        if (!decode_vocab_piece(item.key(), metadata.id_to_bytes[static_cast<std::size_t>(id)])) {
+            metadata.outside_byte_alphabet.push_back(id);
+        }
         metadata.token_to_id.emplace(item.key(), id);
     }
     return metadata;
@@ -358,25 +392,12 @@ std::unordered_map<std::string, int> load_bpe_merge_ranks(const Json& model,
     return ranks;
 }
 
-std::unordered_map<std::uint32_t, char> build_byte_level_decoder() {
-    std::unordered_map<std::uint32_t, char> decoder;
-    std::uint32_t next = 256;
-    for (int byte = 0; byte <= std::numeric_limits<unsigned char>::max(); ++byte) {
-        const bool visible = (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) ||
-                             (byte >= 174 && byte <= 255);
-        const std::uint32_t codepoint = visible ? static_cast<std::uint32_t>(byte) : next++;
-        decoder.emplace(codepoint, static_cast<char>(static_cast<unsigned char>(byte)));
-    }
-    return decoder;
-}
-
 std::unordered_map<unsigned char, std::string> build_byte_level_encoder() {
     std::unordered_map<unsigned char, std::string> encoder;
     std::uint32_t next = 256;
     for (int byte = 0; byte <= std::numeric_limits<unsigned char>::max(); ++byte) {
-        const bool visible = (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) ||
-                             (byte >= 174 && byte <= 255);
-        const std::uint32_t codepoint = visible ? static_cast<std::uint32_t>(byte) : next++;
+        const std::uint32_t codepoint =
+            visible_byte(byte) ? static_cast<std::uint32_t>(byte) : next++;
         encoder.emplace(static_cast<unsigned char>(byte),
                         uni::codepoint_to_utf8(static_cast<std::int32_t>(codepoint)));
     }
@@ -535,11 +556,6 @@ std::vector<std::string> byte_level_symbols(std::string_view text) {
     return symbols;
 }
 
-bool is_added_token_id(const std::vector<AddedToken>& added_tokens, int id) {
-    return std::any_of(added_tokens.begin(), added_tokens.end(),
-                       [id](const AddedToken& token) { return token.id == id; });
-}
-
 bool is_stop_token_id(std::span<const int> stop_token_ids, int id) {
     return std::find(stop_token_ids.begin(), stop_token_ids.end(), id) != stop_token_ids.end();
 }
@@ -626,21 +642,22 @@ BytePairTokenizer::BytePairTokenizer(TokenizerResources resources) {
     const Json& model = require_object_field(root, "model", tokenizer_label);
 
     VocabMetadata vocab_metadata = load_vocab(model, tokenizer_label);
-    id_to_token_                 = std::move(vocab_metadata.id_to_token);
+    id_to_bytes_                 = std::move(vocab_metadata.id_to_bytes);
     vocab_token_to_id_           = std::move(vocab_metadata.token_to_id);
-    valid_token_ids_.resize(id_to_token_.size());
-    for (const int id : vocab_metadata.occupied_ids) {
-        valid_token_ids_.at(static_cast<std::size_t>(id)) = true;
-    }
-    added_tokens_ = load_added_tokens(root, tokenizer_label, id_to_token_,
-                                      vocab_metadata.occupied_ids, vocab_token_to_id_);
-    merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, id_to_token_,
+    added_tokens_                = load_added_tokens(root, tokenizer_label, id_to_bytes_,
+                                                     vocab_metadata.occupied_ids, vocab_token_to_id_);
+    merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, id_to_bytes_,
                                vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_);
-    if (valid_token_ids_.size() < id_to_token_.size()) {
-        valid_token_ids_.resize(id_to_token_.size());
+    token_kinds_.resize(id_to_bytes_.size(), TokenKind::Hole);
+    for (const int id : vocab_metadata.occupied_ids) {
+        token_kinds_.at(static_cast<std::size_t>(id)) = TokenKind::Ordinary;
+    }
+    for (const int id : vocab_metadata.outside_byte_alphabet) {
+        token_kinds_.at(static_cast<std::size_t>(id)) = TokenKind::OutsideByteAlphabet;
     }
     for (const AddedToken& token : added_tokens_) {
-        valid_token_ids_.at(static_cast<std::size_t>(token.id)) = true;
+        token_kinds_.at(static_cast<std::size_t>(token.id)) =
+            token.special ? TokenKind::Special : TokenKind::Ordinary;
     }
     normalize_nfc_          = load_normalizer(root, tokenizer_label);
     bpe_merge_ranks_        = load_bpe_merge_ranks(model, tokenizer_label);
@@ -766,35 +783,23 @@ std::string BytePairTokenizer::decode(std::span<const int> ids, DecodeOptions op
 }
 
 std::string BytePairTokenizer::decode_token_bytes(int id, bool skip_special_tokens) const {
-    static const std::unordered_map<std::uint32_t, char> byte_decoder = build_byte_level_decoder();
-
-    if (skip_special_tokens && is_special_token(id)) { return {}; }
     if (id < 0) {
         throw std::invalid_argument("BytePairTokenizer::decode received negative token id " +
                                     std::to_string(id));
     }
     const auto index = static_cast<std::size_t>(id);
-    if (index >= id_to_token_.size() || index >= valid_token_ids_.size() ||
-        !valid_token_ids_.at(index)) {
+    if (!is_valid_token(id)) {
         throw std::out_of_range("BytePairTokenizer::decode token id " + std::to_string(id) +
                                 " is outside loaded vocabulary");
     }
 
-    const std::string& token = id_to_token_.at(index);
-    if (is_added_token_id(added_tokens_, id)) { return token; }
-
-    std::string bytes;
-    const std::vector<uni::CodepointSpan> codepoints =
-        uni::utf8_codepoints(token, "BytePairTokenizer::decode token id " + std::to_string(id));
-    for (const uni::CodepointSpan& codepoint : codepoints) {
-        const auto byte = byte_decoder.find(static_cast<std::uint32_t>(codepoint.value));
-        if (byte == byte_decoder.end()) {
-            throw std::invalid_argument("BytePairTokenizer::decode token id " + std::to_string(id) +
-                                        " contains a character outside the byte-level alphabet");
-        }
-        bytes.push_back(byte->second);
+    const TokenKind kind = token_kinds_[index];
+    if (skip_special_tokens && kind == TokenKind::Special) { return {}; }
+    if (kind == TokenKind::OutsideByteAlphabet) {
+        throw std::invalid_argument("BytePairTokenizer::decode token id " + std::to_string(id) +
+                                    " contains a character outside the byte-level alphabet");
     }
-    return bytes;
+    return id_to_bytes_[index];
 }
 
 int BytePairTokenizer::token_id(std::string_view content) const {
@@ -807,19 +812,18 @@ int BytePairTokenizer::token_id(std::string_view content) const {
 }
 
 bool BytePairTokenizer::is_special_token(int id) const noexcept {
-    return std::any_of(added_tokens_.begin(), added_tokens_.end(),
-                       [id](const AddedToken& token) { return token.id == id && token.special; });
+    return id >= 0 && static_cast<std::size_t>(id) < token_kinds_.size() &&
+           token_kinds_[static_cast<std::size_t>(id)] == TokenKind::Special;
 }
 
 bool BytePairTokenizer::is_valid_token(int id) const noexcept {
-    return id >= 0 && static_cast<std::size_t>(id) < valid_token_ids_.size() &&
-           valid_token_ids_[static_cast<std::size_t>(id)];
+    return id >= 0 && static_cast<std::size_t>(id) < token_kinds_.size() &&
+           token_kinds_[static_cast<std::size_t>(id)] != TokenKind::Hole;
 }
 
 bool BytePairTokenizer::has_exact_token_domain(std::size_t size) const noexcept {
-    return valid_token_ids_.size() == size &&
-           std::find(valid_token_ids_.begin(), valid_token_ids_.end(), false) ==
-               valid_token_ids_.end();
+    return token_kinds_.size() == size && std::find(token_kinds_.begin(), token_kinds_.end(),
+                                                    TokenKind::Hole) == token_kinds_.end();
 }
 
 } // namespace ninfer::text

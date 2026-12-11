@@ -247,6 +247,10 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     SOURCES targets/qwen4_35b_a3b/test_engine_decision_real.cpp
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_qwen4_35b_a3b_decision_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_qwen4_35b_a3b_logprobs_real_test
+    SOURCES targets/qwen4_35b_a3b/test_engine_logprobs_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_qwen4_35b_a3b_logprobs_real_test PROPERTIES SKIP_RETURN_CODE 77)
   # Every-position logits for tools.parity.qwen4_35b_a3b.quality (not a ctest).
   add_executable(ninfer_qwen4_35b_a3b_quality_runner targets/qwen4_35b_a3b/quality_runner.cpp)
   ninfer_internal_includes(ninfer_qwen4_35b_a3b_quality_runner)
@@ -317,6 +321,12 @@ if(NINFER_BUILD_INKLING2_MINI)
     SOURCES targets/inkling2_mini/test_engine_real.cpp
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_inkling2_mini_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Token log probabilities, opt-in through NINFER_INKLING2_MINI_WEIGHTS (and
+  # NINFER_INKLING2_MINI_LORA_TRAINED for mixed base and adapter lanes).
+  ninfer_add_test(ninfer_inkling2_mini_logprobs_real_test
+    SOURCES targets/inkling2_mini/test_engine_logprobs_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_inkling2_mini_logprobs_real_test PROPERTIES SKIP_RETURN_CODE 77)
   ninfer_add_test(ninfer_inkling2_mini_vision_real_test
     SOURCES targets/inkling2_mini/test_vision_real.cpp
     LIBRARIES ninfer_engine)
@@ -374,6 +384,10 @@ ninfer_add_test(ninfer_qwen3_8_27b_dflash_real_test
   SOURCES targets/qwen3_8_27b/test_engine_dflash_real.cpp
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_qwen3_8_27b_dflash_real_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_add_test(ninfer_qwen3_8_27b_logprobs_real_test
+  SOURCES targets/qwen3_8_27b/test_engine_logprobs_real.cpp
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_qwen3_8_27b_logprobs_real_test PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_add_test(ninfer_qwen3_8_27b_load_plan_test
   SOURCES targets/qwen3_8_27b/test_load_plan.cpp
   NEEDS_SOURCE_DIR
@@ -547,6 +561,7 @@ set(ninfer_op_tests
   vision_pos_embed
   vision_attention
   sampling
+  token_logprobs
   scalar
   cast
   scatter

@@ -9,6 +9,7 @@
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ninfer/ops/sampling.h"
+#include "ninfer/ops/token_logprobs.h"
 #include "ninfer/ops/gqa_attention.h"
 #include "ninfer/ops/lora.h"
 #include "runtime/decision/plan.h"
@@ -30,6 +31,16 @@ struct PoolEntry;
 }
 
 namespace ninfer::targets::qwen3_8::detail::NINFER_QWEN38_RUNTIME_NS::schedule {
+
+// Scores the token a prefill samples (ops::token_logprobs over the logits it was sampled from)
+// into the device `record`, right after the sample and before anything reuses those logits. A
+// request that does not score its tokens leaves `rows.enabled` zero, and nothing runs.
+struct SampledTokenLogprobs {
+    ops::TokenLogprobRows rows;
+    ops::LogprobRecord* record = nullptr;
+
+    [[nodiscard]] bool enabled() const noexcept { return rows.enabled != 0; }
+};
 
 // Target-private compatibility vocabulary for the mechanically preserved fixed schedule. It is
 // data-only: TextContext is constructed on the stack for one schedule recording/execution and owns
@@ -196,6 +207,10 @@ public:
     }
 
     void set_sampling(const ops::SamplingConfig* config) noexcept { sampling_config_ = config; }
+
+    void set_sampled_logprobs(const SampledTokenLogprobs& logprobs) noexcept {
+        sampled_logprobs_ = logprobs;
+    }
 
     // Routed-expert counters ([phase][row][expert] U32, prefill first), or null to count nothing.
     // Verify-phase layers and every MTP draft count as decode; all other phases as prefill.
@@ -431,6 +446,7 @@ private:
     const std::int32_t* proposal_head_ids_      = nullptr;
     int proposal_head_n_                        = 0;
     const ops::SamplingConfig* sampling_config_ = nullptr;
+    SampledTokenLogprobs sampled_logprobs_;
     std::uint32_t* route_counts_                = nullptr;
     MtpW mtp_;
     std::array<FullLayerW, TextConfig::full_attention_layers()> full_{};

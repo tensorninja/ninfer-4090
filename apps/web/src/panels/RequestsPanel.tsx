@@ -1,54 +1,10 @@
-import { StackedBar } from '../components/charts'
+import { RequestWaterfall, SOURCE_HINT } from '../components/request'
 import { Term, Tooltip } from '../components/tooltip'
 import { Empty, Panel, Pill } from '../components/ui'
 import { SOURCE_COLOR } from '../lib/derive'
 import { bytes, clock, count, percent, seconds } from '../lib/format'
-import { GLOSSARY } from '../lib/glossary'
 import { cssVar } from '../lib/palette'
 import type { RequestDoneRecord, RequestStartRecord } from '../lib/records'
-
-const PHASES = [
-  {
-    key: 'queue',
-    color: 'warning',
-    hint: 'Waiting in the FIFO before a lane was available.',
-  },
-  {
-    key: 'restore',
-    color: 'blue',
-    hint: 'Importing cached continuation state into the lane.',
-  },
-  { key: 'prefill', color: 'violet', hint: 'Evaluating prompt tokens no prefix covered.' },
-  {
-    key: 'decode',
-    color: 'accent',
-    hint: 'Generating tokens once the first one had been emitted.',
-  },
-] as const
-
-const SOURCE_HINT: Record<string, string> = {
-  l1: GLOSSARY.tierL1.body,
-  l2: GLOSSARY.tierL2.body,
-  l3: GLOSSARY.tierL3.body,
-  none: 'Nothing was reused: the whole prompt was prefilled from zero.',
-}
-
-/** Per-request TTFT split, drawn on the same phase colors the latency panel uses. */
-function Waterfall({ record }: { record: RequestDoneRecord }) {
-  const t = record.timings_seconds
-  return (
-    <StackedBar
-      height={5}
-      segments={PHASES.map((phase) => ({
-        label: phase.key,
-        value: t[phase.key],
-        color: phase.color,
-        hint: phase.hint,
-        display: `${seconds(t[phase.key])} of ${seconds(t.queue + t.restore + t.prefill + t.decode)}`,
-      }))}
-    />
-  )
-}
 
 /** Everything the record knows about one request, shown on its timestamp. */
 function detail(record: RequestDoneRecord) {
@@ -161,7 +117,7 @@ export function RequestsPanel({
                   <td className="numeric emphasis">{seconds(record.timings_seconds.ttft)}</td>
                   <td className="numeric">{decodeRate > 0 ? decodeRate.toFixed(0) : '—'}</td>
                   <td>
-                    <Waterfall record={record} />
+                    <RequestWaterfall record={record} />
                   </td>
                 </tr>
               )

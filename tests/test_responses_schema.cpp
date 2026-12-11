@@ -655,11 +655,57 @@ int test_public_reasoning_and_include_hint() {
                       "non-null encrypted reasoning was not rejected explicitly");
 
     Json unsupported_include       = base;
-    unsupported_include["include"] = Json::array({"message.output_text.logprobs"});
+    unsupported_include["include"] = Json::array({"message.unknown"});
     failures += check(api_code([&] {
                           (void)parse_responses_request(unsupported_include, limits());
                       }) == "include_not_supported",
                       "unsupported include value was accepted");
+    return failures;
+}
+
+int test_logprobs() {
+    auto capabilities = limits();
+    Json body         = {{"model", "m"}, {"input", "hi"}, {"top_logprobs", 1}};
+    const auto parse  = [&] { return parse_responses_request(body, capabilities); };
+    int failures = check(api_code(parse) == "top_logprobs_requires_logprobs", "top needs include");
+    body["include"] = {"message.output_text.logprobs", "reasoning.encrypted_content"};
+    failures += check(api_code(parse) == "logprobs_not_supported", "unsupported scoring target");
+    capabilities.logprobs_supported = true;
+    body["top_logprobs"]            = 21;
+    failures +=
+        check(api_code(parse) == "invalid_top_logprobs", "over-limit alternatives accepted");
+    body["top_logprobs"] = 1;
+    auto request         = parse();
+    auto outcome         = sample_outcome();
+    outcome.logprobs     = {
+        {.channel = ninfer::OutputChannel::Reasoning, .logprob = -1, .bytes = "thought"},
+        {.logprob = -2, .bytes = "answer", .top = {{.logprob = -1, .bytes = "yes"}}}};
+    const auto all     = std::span(outcome.logprobs);
+    const auto built   = make_response_object("resp", 1, request, {}, outcome);
+    const auto thought = built.output_items[0].at("summary")[0].at("logprobs");
+    const auto answer  = built.output_items[1].at("content")[0].at("logprobs");
+    failures += check(built.body.at("top_logprobs") == 1 && thought.size() == 1 &&
+                          answer.size() == 1 && thought[0].at("token") == "thought" &&
+                          answer[0].at("top_logprobs")[0].at("token") == "yes",
+                      "buffered output lost per-channel scores");
+    body["input"] = built.output_items;
+    failures += check(parse().input_turns[0].content[0].text == "answer", "scored history replay");
+
+    ResponsesEventStream stream("resp", 1, request, {});
+    (void)stream.start();
+    const auto reasoning = parse_event(stream.reasoning_delta("thought", all.first(1)).back());
+    const auto content   = stream.content_delta("answer");
+    const auto late      = parse_event(stream.content_delta("", all.last(1)).back());
+    const auto done      = stream.finish(outcome);
+    failures += check(
+        reasoning.at("logprobs") == thought &&
+            parse_event(content.front()).at("logprobs") == thought &&
+            parse_event(content.back()).at("logprobs").empty() && late.at("delta") == "" &&
+            late.at("logprobs") == answer &&
+            parse_event(done.events_before_terminal.front()).at("logprobs") == answer &&
+            done.response.output_items[0].at("summary") == built.output_items[0].at("summary") &&
+            done.response.output_items[1].at("content") == built.output_items[1].at("content"),
+        "Responses delta, done and terminal scores disagree");
     return failures;
 }
 
@@ -929,6 +975,7 @@ int main() {
     failures += test_response_object();
     failures += test_public_reasoning_and_include_hint();
     failures += test_default_reasoning_stream();
+    failures += test_logprobs();
     failures += test_sse_sequence();
     failures += test_sse_function_call();
     failures += test_text_after_tool();

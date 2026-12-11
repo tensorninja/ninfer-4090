@@ -86,14 +86,16 @@ struct Package {
     // (impl/load/lora_bindings.cpp) and commits their slot bank at startup.
     static constexpr bool supports_lora          = true;
     static constexpr bool supports_embeddings    = false;
+    // Generation scores its output tokens on request (ExecutionOptions::logprobs).
+    static constexpr bool supports_logprobs      = true;
     // Counts the experts each Text layer routes to (Program expert_routing_*).
     static constexpr bool supports_expert_routing = true;
     // Auto resolves Vision to `dynamic` when the lease and an image prompt fit the planned KV pool.
     static constexpr bool supports_dynamic_vision  = true;
     // Device memory automatic KV sizing leaves unplanned when the caller names none. Lower than
-    // the other targets' 1 GiB so eight lanes with MTP and a 262,144-position rk4v4 context start
-    // on 24 GB.
-    static constexpr std::size_t automatic_kv_headroom_bytes = 192ULL * 1024ULL * 1024ULL;
+    // the other targets' 1 GiB so eight lanes with MTP, two adapter slots and a 262,144-position
+    // rk4v4 context start on 24 GB.
+    static constexpr std::size_t automatic_kv_headroom_bytes = 176ULL * 1024ULL * 1024ULL;
     static constexpr std::string_view vision_probe = "vision/merger/fc2";
     static constexpr DecisionLimits decision_limits = runtime::decision::kLimits;
 

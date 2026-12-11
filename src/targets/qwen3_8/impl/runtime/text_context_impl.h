@@ -1494,6 +1494,12 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 if (sampling_config_ != nullptr) {
                     ops::sample(logits, io_.token, kCfg.token_domain, sampling_config_, io_.pos,
                                 ops::kSamplePurposePrefill, work_, s);
+                    // A speculative backend proposes into these logits next.
+                    if (sampled_logprobs_.enabled()) {
+                        ops::token_logprobs(logits, io_.token, nullptr, kCfg.token_domain,
+                                            sampled_logprobs_.rows, sampled_logprobs_.record,
+                                            work_, s);
+                    }
                 } else {
                     ops::argmax(logits, io_.token, kCfg.token_domain, s);
                 }

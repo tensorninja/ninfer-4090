@@ -1,13 +1,13 @@
 // What the engine did for one playground run.
 //
-// A TypeSafe run sends its own `x-typesafe-request-id`; an OpenAI Decisions or Embeddings run
+// A TypeSafe run sends its own `x-typesafe-request-id`; a chat, OpenAI Decisions or Embeddings run
 // reads the `x-request-id` the server returns. The run's `*_start` and `*_done` or `*_error`
 // records on /events carry that id as `x_request_id`, so a run is joined to its records without
 // guessing by time or content. The stream is lossy by design (a reconnect drops what it missed)
 // and a request refused while it was being prepared is never logged, so the join says which of
 // those happened rather than showing nothing.
 
-import type { ConnectionState } from '../lib/engine-client'
+import type { ConnectionState, EngineState } from '../lib/engine-client'
 import type {
   DecisionDoneRecord,
   DecisionErrorRecord,
@@ -15,6 +15,9 @@ import type {
   EmbeddingDoneRecord,
   EmbeddingErrorRecord,
   EmbeddingStartRecord,
+  RequestDoneRecord,
+  RequestErrorRecord,
+  RequestStartRecord,
   SystemOneSurface,
 } from '../lib/records'
 
@@ -116,6 +119,16 @@ const decisionFeed = (view: EngineView) => ({
   done: view.decisions,
   errors: view.decisionErrors,
   active: view.activeDecisions,
+})
+
+export type ChatEngineView = RecordFeed<RequestDoneRecord, RequestErrorRecord, RequestStartRecord>
+export type ChatRunRef = RunRef<RequestDoneRecord | RequestErrorRecord>
+export const chatFeed = (state: EngineState): ChatEngineView => ({
+  connection: state.connection,
+  source: state.source,
+  done: state.requests,
+  errors: state.requestErrors,
+  active: state.requestStarts,
 })
 
 /** The final record for `id` in a record feed, if it has arrived. */

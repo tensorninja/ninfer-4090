@@ -749,9 +749,7 @@ int test_capability_and_unknown_field_rejections() {
         check(!throws_api([&] { (void)parse_chat_completion_request(common, default_limits()); }),
               "common OpenAI client compatibility fields were rejected");
 
-    for (const auto& [key, value] : std::array<std::pair<const char*, Json>, 11>{{
-             {"logprobs", true},
-             {"top_logprobs", 1},
+    for (const auto& [key, value] : std::array<std::pair<const char*, Json>, 9>{{
              {"parallel_tool_calls", false},
              {"modalities", Json::array({"audio"})},
              {"audio", Json::object()},
@@ -779,6 +777,62 @@ int test_capability_and_unknown_field_rejections() {
     failures +=
         check(throws_api([&] { (void)parse_chat_completion_request(bad_user, default_limits()); }),
               "non-string user was accepted");
+    return failures;
+}
+
+int test_logprobs() {
+    int failures = 0;
+    auto limits  = default_limits();
+    Json body    = {
+        {"model", "m"}, {"messages", {{{"role", "user"}, {"content", "hi"}}}}, {"logprobs", true}};
+    const auto parse = [&] { return parse_chat_completion_request(body, limits); };
+    failures +=
+        check(api_code(parse) == "logprobs_not_supported", "target capability gates scoring");
+    limits.logprobs_supported = true;
+    failures += check(parse().logprobs == 0, "chosen-token scores without alternatives");
+    body["top_logprobs"] = 20;
+    const auto options   = to_request_options(parse(), default_server(), {}).execution;
+    failures += check(options.logprobs && options.top_logprobs == 20, "scoring reaches Engine");
+    for (const Json& bad : Json::array({-1, 21, 0.5, true, "2"})) {
+        body["top_logprobs"] = bad;
+        failures += check(api_code(parse) == "invalid_top_logprobs", "invalid top count accepted");
+    }
+    body["logprobs"]     = false;
+    body["top_logprobs"] = 1;
+    failures +=
+        check(api_code(parse) == "top_logprobs_requires_logprobs", "top count needs scoring");
+    body["top_logprobs"] = 0;
+    failures += check(!parse().logprobs, "false and zero remain a no-op");
+    body["logprobs"] = body["top_logprobs"] = nullptr;
+    failures += check(!parse().logprobs, "null fields remain a no-op");
+
+    // Two tokens complete one UTF-8 character. The last score can arrive after the text.
+    const std::vector<ninfer::TokenLogprob> scores = {
+        {.channel = ninfer::OutputChannel::Reasoning, .logprob = -1, .bytes = "?"},
+        {.logprob = -2, .bytes = "\xc3", .top = {{.logprob = -1, .bytes = "\xff"}}},
+        {.logprob = -3, .bytes = "\xa9"}};
+    const Json full  = Json::parse(make_chat_completion_response("c", "m", 1, "é", "?", "stop", {},
+                                                                 &scores))["choices"][0]["logprobs"];
+    const Json entry = {{"token", "�"},
+                        {"bytes", {195}},
+                        {"logprob", -2},
+                        {"top_logprobs", {{{"token", "�"}, {"bytes", {255}}, {"logprob", -1}}}}};
+    failures +=
+        check(full.size() == 3 && full.at("refusal").is_null() && full.at("content")[0] == entry,
+              "score wire fields or exact bytes changed");
+    const auto slice = std::span(scores);
+    const Json reasoning =
+        parse_sse(make_chat_chunk_reasoning("c", "m", 1, "?", false, slice.first(1)))["choices"][0];
+    const Json content = parse_sse(
+        make_chat_chunk_content("c", "m", 1, "é", false, slice.subspan(1, 1)))["choices"][0];
+    const Json late =
+        parse_sse(make_chat_chunk_content("c", "m", 1, "", false, slice.last(1)))["choices"][0];
+    failures += check(
+        reasoning.at("logprobs").at("reasoning_content") == full.at("reasoning_content") &&
+            reasoning.at("logprobs").at("content").empty() && late.at("delta") == Json::object() &&
+            Json::array({content.at("logprobs").at("content")[0],
+                         late.at("logprobs").at("content")[0]}) == full.at("content"),
+        "delta scores do not reproduce the terminal scores");
     return failures;
 }
 
@@ -966,6 +1020,54 @@ int test_tool_chunk_serialization() {
     return failures;
 }
 
+int test_generation_model_capabilities() {
+    int failures = 0;
+    OpenAIModel model{.id = "base", .prompt_capabilities = effort_capabilities()};
+    const auto check_efforts = [&](const Json& expected) {
+        const auto cards = Json::parse(make_models_list(std::span(&model, 1), 1));
+        const auto& card = cards.at("data").at(0);
+        return check(card.at("reasoning_efforts") == expected &&
+                         card.at("logprobs") == Json{{"max_top_logprobs", 20}},
+                     "generation discovery: expected " + expected.dump() + ", got " + card.dump());
+    };
+    Json expected = {{"levels", {"none", "low", "medium", "xhigh"}},
+                     {"default", "xhigh"},
+                     {"can_disable", true},
+                     {"numeric", nullptr}};
+    failures += check_efforts(expected);
+    model.thinking_by_default = false;
+    expected["default"]       = "none";
+    failures += check_efforts(expected);
+    model.thinking_by_default = true;
+
+#if NINFER_BUILD_QWEN4_35B_A3B
+    model.prompt_capabilities = ninfer::targets::qwen4::prompt_capabilities(false);
+    failures += check_efforts({{"levels", {"none", "minimal", "low", "medium", "high", "xhigh"}},
+                               {"default", "high"},
+                               {"can_disable", true},
+                               {"numeric", nullptr}});
+#endif
+    model.prompt_capabilities.reasoning_effort = {.low            = true,
+                                                  .medium         = true,
+                                                  .xhigh          = true,
+                                                  .minimal        = true,
+                                                  .high           = true,
+                                                  .max            = true,
+                                                  .numeric        = true,
+                                                  .default_effort = ninfer::ReasoningEffort::High};
+    failures +=
+        check_efforts({{"levels", {"none", "minimal", "low", "medium", "high", "xhigh", "max"}},
+                       {"default", "high"},
+                       {"can_disable", true},
+                       {"numeric", {{"min", 0}, {"max", 0.99}}}});
+    model.prompt_capabilities = {};
+    failures += check_efforts({{"levels", Json::array()},
+                               {"default", nullptr},
+                               {"can_disable", false},
+                               {"numeric", nullptr}});
+    return failures;
+}
+
 // Discovery for one registered package, from its own model id and declared decision limits, at a
 // lane context below the state limit, between the state and row limits, and at the full context.
 template <class Package>
@@ -1021,6 +1123,9 @@ int test_package_models() {
                 check(data.at(1).at("context_window") == context, at + "adapter models context");
             const Json& decision = data.at(3);
             failures +=
+                check(!decision.contains("reasoning_efforts") && !decision.contains("logprobs"),
+                      at + "decision cards omit generation capabilities");
+            failures +=
                 check(decision.at("id") == "decider" &&
                           decision.at("supported_endpoints") == Json::array({"/v1/decisions"}),
                       at + "decision adapters advertise their endpoint and pool name");
@@ -1062,6 +1167,8 @@ int test_embedding_model() {
     adapter.release_date        = "2026-11-28";
     const OpenAIModel model     = embedding_model(adapter, 32768, true);
     const Json card             = Json::parse(make_model_object(model, 1));
+    failures += check(!card.contains("reasoning_efforts") && !card.contains("logprobs"),
+                      "embedding cards omit generation capabilities");
     failures +=
         check(card.at("id") == "embedder" && card.at("object") == "model" &&
                   card.at("supported_endpoints") == Json::array({"/v1/embeddings"}) &&
@@ -1152,9 +1259,11 @@ int main() {
     failures += test_parse_sampling_carried();
     failures += test_capability_and_unknown_field_rejections();
     failures += test_response_serialization();
+    failures += test_logprobs();
     failures += test_tool_response_serialization();
     failures += test_chunk_serialization();
     failures += test_tool_chunk_serialization();
+    failures += test_generation_model_capabilities();
     failures += test_embedding_model();
     failures += test_registered_models();
     failures += test_error_body();

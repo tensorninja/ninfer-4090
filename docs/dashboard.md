@@ -6,9 +6,15 @@ the engine is doing for both of the systems it serves — chat generation on `/v
 decode rates, whether requests are queueing for a lane, which lanes and adapter slots each system
 holds, where prompts and decision states are being served from, how the VRAM budget is spent, and
 whether the board is the limit. It also loads a `--request-log-jsonl` file to analyze a past
-session offline. A second view, the [playground](#playground) at `/playground`, builds a System One
-request, runs it against the same server, and shows each answer's distribution beside what the
-engine did for that decision.
+session offline. Three playgrounds run requests against the same server and show what the engine
+did for each run:
+
+- the [chat playground](#chat-playground) at `/playground/chat` compares one conversation across
+  one to four columns on Chat Completions or Responses, with token probabilities;
+- the decision [playground](#playground) at `/playground` builds a System One or OpenAI Decisions
+  request and shows each answer's distribution;
+- the embeddings playground at `/playground/embeddings` embeds text and image items with an
+  embedding adapter and shows their similarity matrix and a retrieval ranking.
 
 The application lives in [`apps/web/`](../apps/web/) and is built with Bun, Vite, and React.
 
@@ -32,11 +38,11 @@ Then serve it from the engine itself, same-origin with the API:
 ./build-sm89/apps/ninfer-serve models/qwen3_8_27b.ninfer --web-dir apps/web/dist
 ```
 
-Open `http://127.0.0.1:8080/`, or `http://127.0.0.1:8080/playground` for the playground. Registered
-API routes are matched before the static mount, so the dashboard cannot shadow an endpoint; any
-other path resolves to the application shell. Neither view works on a server started with
-`--api-key`: the key gates every path except `/health`, the static files included, and a browser
-cannot attach it to a page load.
+Open `http://127.0.0.1:8080/` for the dashboard. The playgrounds are at `/playground/chat`,
+`/playground`, and `/playground/embeddings` on the same origin. Registered API routes are matched
+before the static mount, so the dashboard cannot shadow an endpoint; any other path resolves to the
+application shell. No view works on a server started with `--api-key`: the key gates every path
+except `/health`, the static files included, and a browser cannot attach it to a page load.
 
 For development against a running engine:
 
@@ -457,3 +463,67 @@ routing, five-question shoe triage, return policy versus status, bug severity, t
 triage, structured severity levels, outfit formality, and candidate fit. The complete requests retain
 their state and questions; the three standalone Choice questions have sample inputs added. The Score
 explorer's severity, frustration, and report-detail questions are already covered by the bug presets.
+
+## Chat playground
+
+`/playground/chat` runs one conversation through one to four columns side by side, to compare
+models, adapters, efforts, and sampling on the same input. Each column streams from
+[Chat Completions](serving.md#openai-chat-completions) or
+[Responses](serving.md#openai-responses-core). Switching to another view and back keeps runs in
+flight.
+
+**Conversation.** The left pane edits the system message, the turns, and the tools, as forms or as
+JSON. A user turn holds text, images, and (Chat Completions only) video URLs; image and video
+controls are available only when the server reports Vision. An assistant turn holds reasoning,
+content, and tool calls, and a tool turn answers a call by its ID. Tools are function definitions
+with `tool_choice` `auto` or `none`. A Chat Completions body pasted into JSON mode is read back
+into the conversation. The run button on a message removes the turns after it, once confirmed, and
+runs every column.
+
+**Columns.** Each column picks a model from `GET /v1/models`: the base model or a generative
+adapter. It also sets the protocol, reasoning effort, sampling, maximum output tokens, stop
+strings, `preserve_thinking`, logprobs with 0 to 20 alternatives, and optionally its own system
+message. The effort menu lists the levels the model's `reasoning_efforts` entry accepts, and a
+number field appears where the model accepts numeric efforts (Inkling). An empty field leaves the
+request field out, so the server default applies. Responses has no `top_k`, `min_p`, penalties,
+`seed`, or `stop`, so a Responses column disables those controls instead of dropping them. Run all
+(Ctrl/Cmd+Enter) starts every column at once. When there are more columns than the server's lanes,
+the extra columns queue, and their engine facts show the wait.
+
+**Output.** Reasoning and content each switch between Markdown, Raw, and Tokens. Markdown is plain
+Markdown with KaTeX math. Raw HTML shows as text, links open only for http(s) and mailto targets,
+and images in a reply are never loaded. Tool calls appear as the model streams them, with buttons to
+append the reply to the conversation or to answer a call with a tool result. A column shows the
+finish reason, usage, and a live token rate. **Code** gives the column's exact request as curl,
+Python with the OpenAI SDK (NInfer fields go in `extra_body`), and `fetch`.
+
+**Tokens.** With logprobs on, the Tokens view colors each scored token by its probability on a
+fixed scale with a legend. Hovering or focusing a token shows its logprob, its probability, and the
+top alternatives. A summary line gives the token count, mean logprob, and perplexity. The scores
+come from the model's own distribution at temperature 1, before penalties and truncation, so they
+measure confidence, not the chance the sampler picked that token
+([Token logprobs](serving.md#token-logprobs)). Tool-call tokens and control markers have no score.
+
+**Engine facts.** A run keeps the `x-request-id` the server returns and joins it to the
+`request_start`, `request_done`, or `request_error` record on `/events` that carries it. The facts
+show the queue, restore, prefill, and decode split of time to first token, prefill and decode
+rates, prompt tokens with how many were reused and from where (a lane, L2, or L3), speculative
+acceptance per draft position, the lane and adapter, the finish reason, and the sampler the server
+resolved. On Chat Completions, **pin seed** copies the resolved seed into the column so the next
+run repeats it. Concurrent decode is not batch-width invariant, so a column run beside others can
+differ from the same seed run alone. When no record arrives, the run says why, as in the decision
+playground. Nothing runs while the dashboard replays a file.
+
+**Sharing and drafts.** Copy link puts the conversation and column settings, without outputs, in
+the URL fragment (`#c=`), up to 32 KiB. Export and import JSON handle larger workspaces. The
+workspace is kept in IndexedDB and restored on the next visit. `?model=` puts a model in the first
+column; the Adapters panel's **try** links open the base model and each generative adapter this
+way.
+
+**Templates.** Seventeen templates preload a conversation and, where it matters, column settings:
+blank; thinking off against high effort; math with LaTeX; writing code with tests; fixing a bug; a
+tool call; a follow-up with a tool result; JSON extraction from an email; multi-turn history;
+translation; a long-document summary; temperature and seed sweeps; confident against uncertain
+tokens (logprobs with five alternatives); describing an image; reading a sign; and the base model
+against the first generative adapter. A template that needs Vision, tools, or an adapter the
+server lacks says so.

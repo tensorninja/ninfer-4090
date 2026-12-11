@@ -13,6 +13,7 @@
 #include "ninfer/ops/relative_attention.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
+#include "ninfer/ops/token_logprobs.h"
 #include "ninfer/types.h"
 #include "runtime/contract/kv_codec.h"
 #include "runtime/embedding/embedding.h"
@@ -130,6 +131,8 @@ struct PersistentLayout {
     // With a decision or embedding head, kDecisionSavedBytes per lane: the sliding rings and
     // committed conv slot a long branch overwrites, restored when the branch ends.
     LayoutRegion decision_saved;
+    // ops::LogprobRecord [round_columns]: the scores of a round's readout columns.
+    LayoutRegion logprob_records;
     // DSpark (see DSparkState); empty without the drafter.
     TensorRegion dspark_features;
     TensorRegion dspark_folded_weight;
@@ -139,6 +142,13 @@ struct PersistentLayout {
     TensorRegion dspark_steps;
     std::size_t bytes = 0;
 };
+
+// Readout columns of the widest round: one per lane, or a DSpark verify span per lane.
+[[nodiscard]] inline std::int32_t round_columns(const PlanInputs& inputs) noexcept {
+    const std::uint32_t width =
+        inputs.features.dspark ? inputs.features.dspark_draft_tokens + 1U : 1U;
+    return static_cast<std::int32_t>(inputs.max_concurrency * width);
+}
 
 template <class Text>
 [[nodiscard]] PagedKVPoolSpec global_pool_spec(const PlanInputs& inputs,
@@ -228,6 +238,9 @@ template <class Text>
             builder.add(static_cast<std::size_t>(lanes) * kDecisionSavedBytes<Text>, 256,
                         "inkling2 decision long-branch lane state");
     }
+    layout.logprob_records =
+        builder.add(sizeof(ops::LogprobRecord) * static_cast<std::size_t>(round_columns(inputs)),
+                    256, "inkling2 round log probability records");
     if (inputs.features.dspark) {
         constexpr auto block = static_cast<std::int32_t>(kDSparkBlock);
         layout.dspark_features =
@@ -328,6 +341,24 @@ template <class Variant, class Arena>
     return out;
 }
 
+// What a sampled span or DSpark round leaves in the workspace for scoring its tokens: the FP32
+// softcapped logits [vocab_rows, R] each readout column was licensed from, the licensed tokens
+// I32 [R], and for a DSpark round the rows' licensed counts I32 [B], R = W * B column-major by row.
+// They lie in the arena prefix [0, reserved).
+//
+// Rule: nothing reuses that prefix before the round ends. A round body leaves the workspace empty,
+// so the token_logprobs Op that scores the round afterwards first allocates `reserved` bytes and
+// takes its scratch above them; the next round starts only after the host synchronizes. A
+// captured round's addresses are the replayed ones (the workspace is empty at capture and at
+// every round), so the view recorded at capture serves every replay.
+struct RoundReadout {
+    Tensor logits;
+    Tensor tokens;
+    Tensor counts; // empty for a W = 1 span
+    std::int32_t width   = 1;
+    std::size_t reserved = 0;
+};
+
 // One DSpark round's buffers that live from the proposal through acceptance (B rows, K proposals,
 // W = K + 1 verify columns).
 struct SpeculativeBuffers {
@@ -365,11 +396,14 @@ template <class Variant>
                                     ? ops::lora_delta_add_workspace_capacity_bytes(
                                        rank, ops::kMaximumLoraSites, tokens, tokens)
                                     : 0;
+    // Scoring a sampled readout takes whole rows of at most kTokenLogprobsMaxColumns per call.
+    const std::size_t logprobs = ops::token_logprobs_workspace_capacity_bytes(
+        Text::token_domain, 1, std::min(readout, ops::kTokenLogprobsMaxColumns));
     return std::max({ops::relative_attention_workspace_bytes(true, visible, width, batch),
                      ops::relative_attention_workspace_bytes(false, visible, width, batch),
                      Variant::post_mixer_workspace_bytes(tokens, inputs.lora_enabled() ? rank : 0),
                      ops::sampling_workspace_capacity_bytes(Text::token_domain, readout, readout),
-                     lora});
+                     logprobs, lora});
 }
 
 // Workspace one span shape needs: its buffers plus the largest Op workspace that follows them.

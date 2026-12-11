@@ -384,9 +384,10 @@ the 64-token page size. `--kv-capacity auto` loads the selected weights, measure
 memory, and directly chooses the largest legal page capacity for the complete enabled runtime
 layout. This includes the selected speculative backend, fixed sequence state, workspace, Vision
 request transient, and CUDA Graph allowance. It leaves the target's automatic headroom
-unallocated: 1 GiB, or 192 MiB on Qwen4-35B-A3B. With that reserve, Qwen4 starts eight lanes with
-a 262,144-position context on `rk4v4`, sharing a 399,360-token pool with Vision off or 398,656
-tokens with dynamic Vision, and 291,840 or 291,200 tokens with two MTP draft tokens. It does not
+unallocated: 1 GiB, or 176 MiB on Qwen4-35B-A3B. With that reserve, Qwen4 starts eight lanes with
+a 262,144-position context on `rk4v4`, sharing a 402,112-token pool with Vision off or 401,408
+tokens with dynamic Vision, and 294,336 or 293,696 tokens with two MTP draft tokens; two LoRA
+slots leave 263,936 tokens with dynamic Vision and MTP. It does not
 probe allocations or resize the pool at request time. The single-request CLI normally leaves the
 option omitted so it follows
 `--max-context`; the distinction matters primarily to a concurrent Engine or server.

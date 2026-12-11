@@ -1496,14 +1496,15 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             log_request_done(log_context, outcome);
             const CompletionUsage usage = usage_with_timings(outcome);
             std::string response_body;
+            const auto* scores = request.logprobs ? &outcome.logprobs : nullptr;
             if (!outcome.tool_calls.empty()) {
                 response_body = make_chat_completion_tool_response(
                     id, model, created, outcome.text, outcome.reasoning, outcome.tool_calls,
-                    chat_finish_reason(outcome), usage);
+                    chat_finish_reason(outcome), usage, scores);
             } else {
                 response_body = make_chat_completion_response(
                     id, model, created, outcome.text, outcome.reasoning,
-                    finish_reason_wire(outcome.finish_reason), usage);
+                    finish_reason_wire(outcome.finish_reason), usage, scores);
             }
             set_owned_content(res, std::move(response_body), prepared.lifetime);
         } catch (const std::exception& e) {
@@ -1534,15 +1535,15 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                 write_stream_item(sink, *stream,
                                   make_chat_chunk_role(id, model, created, include_usage));
                 StreamSink output;
-                output.on_content = [&](const std::string& text) {
+                output.on_content = [&](const std::string& text, auto scores) {
                     write_stream_item(
                         sink, *stream,
-                        make_chat_chunk_content(id, model, created, text, include_usage));
+                        make_chat_chunk_content(id, model, created, text, include_usage, scores));
                 };
-                output.on_reasoning = [&](const std::string& text) {
+                output.on_reasoning = [&](const std::string& text, auto scores) {
                     write_stream_item(
                         sink, *stream,
-                        make_chat_chunk_reasoning(id, model, created, text, include_usage));
+                        make_chat_chunk_reasoning(id, model, created, text, include_usage, scores));
                 };
                 output.on_tool_call_begin = [&](std::size_t index, const ToolCall& call) {
                     write_stream_item(sink, *stream,
@@ -1704,10 +1705,10 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 write_stream_items(sink, *stream, encoder.start());
 
                 StreamSink output;
-                output.on_reasoning = [&](const std::string& text) {
+                output.on_reasoning = [&](const std::string& text, auto) {
                     write_stream_items(sink, *stream, encoder.reasoning_delta(text));
                 };
-                output.on_content = [&](const std::string& text) {
+                output.on_content = [&](const std::string& text, auto) {
                     write_stream_items(sink, *stream, encoder.content_delta(text));
                 };
                 output.on_tool_call_begin = [&](std::size_t index, const ToolCall& call) {
@@ -1765,13 +1766,19 @@ void HttpServer::attach(GenerationService& service) {
     public_model_id_               = resolve_public_model_id(options_, load.model_id);
     adapter_names_.clear();
     adapter_model_ids_.clear();
-    openai_models_ = {{public_model_id_, options_.max_context, service.media_enabled()}};
+    const auto generation_model = [&](const std::string& id) {
+        return OpenAIModel{.id                  = id,
+                           .context_window      = options_.max_context,
+                           .vision              = service.media_enabled(),
+                           .prompt_capabilities = service.prompt_capabilities(),
+                           .thinking_by_default = service.options().enable_thinking};
+    };
+    openai_models_ = {generation_model(public_model_id_)};
     for (const ninfer::LoraAdapterInfo& adapter : load.lora_adapters) {
         if (adapter.kind != ninfer::LoraAdapterKind::Generative) { continue; }
         adapter_names_.push_back(adapter.name);
         adapter_model_ids_.push_back(public_model_id_ + "-" + adapter.name);
-        openai_models_.push_back(
-            {adapter_model_ids_.back(), options_.max_context, service.media_enabled()});
+        openai_models_.push_back(generation_model(adapter_model_ids_.back()));
     }
     decision_models_.emplace(load.lora_adapters, ninfer::LoraAdapterKind::Decision);
     embedding_models_.emplace(load.lora_adapters, ninfer::LoraAdapterKind::Embedding);

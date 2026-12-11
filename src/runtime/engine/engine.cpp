@@ -82,6 +82,9 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
             ? resolve_adapter(adapters, LoraAdapterKind::Generative, *options.execution.adapter)
             : -1;
     resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
+    if (options.execution.logprobs) {
+        resolved.execution.logprobs = options.execution.top_logprobs;
+    }
     resolved.routing_hint                      = std::move(options.execution.routing_hint);
     resolved.stop                              = std::move(options.stop);
     resolved.output                            = options.output;
@@ -684,6 +687,18 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         }
     } host_input_guard{&prompt, &host_input};
 
+    if (options.execution.top_logprobs > kMaxTopLogprobs) {
+        throw std::invalid_argument("top_logprobs must be in [0," +
+                                    std::to_string(kMaxTopLogprobs) + "]");
+    }
+    if (options.execution.top_logprobs != 0 && !options.execution.logprobs) {
+        throw std::invalid_argument("top_logprobs requires logprobs");
+    }
+    if (options.execution.logprobs && !impl_->load.logprobs_supported) {
+        throw RequestError(RequestErrorKind::Unavailable,
+                           "target '" + impl_->load.target +
+                               "' does not publish token log probabilities");
+    }
     runtime::ResolvedRequestOptions resolved_options =
         resolve_request_options(impl_->sampling_defaults, prompt.impl_->sampling_mode,
                                 std::move(options), impl_->load.lora_adapters);

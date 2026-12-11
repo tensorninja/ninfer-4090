@@ -128,6 +128,9 @@ public:
     static constexpr bool kEmbeddings = Package::supports_embeddings;
     static constexpr bool kLora       = Package::supports_lora;
     static constexpr bool kExpertRouting = Package::supports_expert_routing;
+    // The Program scores the tokens of every round a row asked for, and the output session takes
+    // those records with the tokens it publishes.
+    static constexpr bool kLogprobs = Package::supports_logprobs;
     static_assert(!kEmbeddings || (kDecisions && kLora));
 
     // `adapters` is the LoRA pool in index order; telemetry names a lane's or a bank slot's adapter
@@ -1956,6 +1959,7 @@ private:
         std::string content;
         std::string reasoning;
         std::vector<ToolCall> tool_calls;
+        std::vector<TokenLogprob> logprobs;
         std::optional<std::uint32_t> lane;
         std::atomic<bool> cancelled{false};
         bool decode_ready = false;
@@ -2061,6 +2065,8 @@ private:
                     request->tool_calls.push_back(delta.tool_call);
                     break;
                 }
+                request->logprobs.insert(request->logprobs.end(), delta.logprobs.begin(),
+                                         delta.logprobs.end());
                 request->events.push_back(std::move(delta));
             }
         }
@@ -2262,6 +2268,7 @@ private:
         result.content                 = std::move(request->content);
         result.reasoning               = std::move(request->reasoning);
         result.tool_calls              = std::move(request->tool_calls);
+        result.logprobs                = std::move(request->logprobs);
         result.reasoning_tokens        = request->output.reasoning_tokens();
         result.finish_reason           = reason;
         // Time between the engine accepting the request and the admission that gave it a lane.
@@ -2691,7 +2698,8 @@ private:
     // ended here; the caller releases the lane and republishes before waking the waiter, so a
     // client never observes its own completion ahead of the slot state that produced it.
     std::optional<FinishReason> resolve_round(const std::shared_ptr<Request>& request,
-                                              TokenId token, bool cancel_at_boundary) {
+                                              const GeneratedRound& round,
+                                              bool cancel_at_boundary) {
         const std::uint32_t lane = *request->lane;
         if (cancel_at_boundary) {
             (void)request->output.preview_terminal(FinishReason::Cancelled);
@@ -2701,9 +2709,11 @@ private:
             return FinishReason::Cancelled;
         }
 
+        const TokenId token = round.tokens.front();
         const std::span<const TokenId> tokens(&token, 1);
-        const OutputDecision decision = request->output.preview(
-            tokens, request->budget->remaining(), request->budget->limit_reason());
+        const OutputDecision decision =
+            preview_output(*request, tokens, round.logprobs.first(round.logprobs.empty() ? 0 : 1),
+                           request->budget->remaining(), request->budget->limit_reason());
         if (decision.accepted_tokens != 1) {
             throw std::logic_error("prefill output policy did not accept its licensed token");
         }
@@ -2719,6 +2729,24 @@ private:
             return decision.finish_reason;
         }
         return std::nullopt;
+    }
+
+    // Previews a round's licensed tokens, with the records that score them when the request asked
+    // for log probabilities. A row that asked always receives its round's records.
+    OutputDecision preview_output(Request& request, std::span<const TokenId> tokens,
+                                  std::span<const ops::LogprobRecord> records,
+                                  std::uint32_t budget_remaining, FinishReason limit_reason) {
+        if constexpr (kLogprobs) {
+            if (request.options.execution.logprobs) {
+                if (records.size() != tokens.size()) {
+                    throw RoundFault("round returned " + std::to_string(records.size()) +
+                                     " log probability records for " +
+                                     std::to_string(tokens.size()) + " tokens");
+                }
+                return request.output.preview(tokens, records, budget_remaining, limit_reason);
+            }
+        }
+        return request.output.preview(tokens, budget_remaining, limit_reason);
     }
 
     void invalidate_lane_plans(std::uint32_t lane) noexcept { ++lane_plan_versions_[lane]; }
@@ -3208,8 +3236,7 @@ private:
         if (step.round.tokens.size() != 1) {
             throw std::logic_error("prefill did not license exactly one token");
         }
-        if (const std::optional<FinishReason> reason =
-                resolve_round(request, step.round.tokens.front(), false)) {
+        if (const std::optional<FinishReason> reason = resolve_round(request, step.round, false)) {
             remove_completed_slot(*request->lane);
             (void)enforce_l1_retention();
             publish_runtime_stats();
@@ -4592,7 +4619,8 @@ private:
 
         if (round.row_stride == 0 ||
             (!round.row_counts.empty() && round.row_counts.size() != lanes.size()) ||
-            round.tokens.size() < static_cast<std::size_t>(round.row_stride) * lanes.size()) {
+            round.tokens.size() < static_cast<std::size_t>(round.row_stride) * lanes.size() ||
+            (!round.logprobs.empty() && round.logprobs.size() != round.tokens.size())) {
             throw RoundFault("decode batch returned an invalid ragged layout: stride " +
                              std::to_string(round.row_stride) + ", " +
                              std::to_string(round.row_counts.size()) + " counts, " +
@@ -4629,8 +4657,14 @@ private:
                 // its own extent makes the decoder terminalize here exactly as an exhausted
                 // budget does, and a stop token inside the round still wins and reports itself.
                 const bool repeating = request->repetition && request->repetition->tripped();
-                const OutputDecision decision = request->output.preview(
-                    row_tokens, repeating ? count : request->budget->remaining(),
+                const auto row_records =
+                    round.logprobs.empty()
+                        ? std::span<const ops::LogprobRecord>()
+                        : round.logprobs.subspan(row * round.row_stride,
+                                                 static_cast<std::size_t>(count));
+                const OutputDecision decision = preview_output(
+                    *request, row_tokens, row_records,
+                    repeating ? count : request->budget->remaining(),
                     repeating ? FinishReason::RepetitionCycle : request->budget->limit_reason());
                 accepted[row]       = decision.accepted_tokens;
                 terminal[row]       = decision.finished() ? 1 : 0;

@@ -82,7 +82,10 @@ public:
     std::vector<RecordedCall> calls;
     std::vector<std::string> violations;
 
-    void content(std::string_view delta) override {
+    std::vector<std::string> scored_bytes;
+
+    void content(std::string_view delta, std::span<const ninfer::TokenLogprob> scores) override {
+        for (const auto& score : scores) { scored_bytes.push_back(score.bytes); }
         if (!calls.empty()) { violations.emplace_back("content after a call"); }
         if (!valid_utf8(delta)) { violations.emplace_back("content delta is not UTF-8"); }
         text.append(delta);
@@ -643,10 +646,46 @@ int test_native_calls() {
 
 } // namespace
 
+int test_scored_holdback() {
+    int failures = 0;
+    for (bool valid : {false, true}) {
+        Recorder sink;
+        QwenToolCallStream parser({}, 64, &sink);
+        const std::vector<ninfer::TokenLogprob> first = {
+            {.bytes = "ok", .text_end = 2}, {.bytes = " <tool", .text_begin = 2, .text_end = 8}};
+        parser.feed("ok <tool", first);
+        failures += check(sink.scored_bytes == std::vector<std::string>{"ok"},
+                          "partial tool prefix leaked scores");
+        const std::string tail =
+            valid ? "_call><function=f></function></tool_call>" : "_call>broken";
+        const std::vector<ninfer::TokenLogprob> last = {
+            {.bytes = tail, .text_begin = 8, .text_end = 8 + tail.size()}};
+        parser.feed(tail, last);
+        const auto result = parser.finish();
+        const auto expected =
+            valid ? std::vector<std::string>{"ok"} : std::vector<std::string>{"ok", " <tool", tail};
+        failures +=
+            check(sink.scored_bytes == expected && result.logprobs.size() == expected.size(),
+                  "confirmed call scores must be dropped; malformed markup scores must return");
+    }
+    Recorder sink;
+    QwenToolCallStream parser({}, 64, &sink);
+    parser.feed("ok");
+    // Engine stripped a stop string inside this token after publishing its prefix.
+    const std::vector<ninfer::TokenLogprob> cut = {{.bytes = "okSTOP", .text_end = 2}};
+    parser.feed("", cut);
+    failures +=
+        check(sink.text == "ok" && sink.scored_bytes == std::vector<std::string>{"okSTOP"} &&
+                  parser.finish().logprobs.size() == 1,
+              "late score for a stop-cut token was lost");
+    return failures;
+}
+
 int main() {
     int failures = 0;
     failures += test_parameter_kinds();
     failures += test_split_invariance();
+    failures += test_scored_holdback();
     failures += test_announce_timing();
     failures += test_string_round_trip();
     failures += test_raw_container();

@@ -250,7 +250,7 @@ std::string serve_usage_text(const char* argv0) {
            "TypeSafe requests\n"
            "       --systemone-default binds the System One SDK default model jev-latest to a\n"
            "         decision adapter; without it jev-latest answers with the only one\n"
-           "       --kv-capacity auto leaves the target's sizing headroom free: 1 GiB, or 192 MiB\n"
+           "       --kv-capacity auto leaves the target's sizing headroom free: 1 GiB, or 176 MiB\n"
            "         on Qwen4-35B-A3B\n"
            "       --no-prefix-reuse disables compatible-prefix caching (enabled by default)\n"
            "       --prefix-checkpoint-policy defaults to rolling-tool\n"

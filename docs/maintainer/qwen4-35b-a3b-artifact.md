@@ -815,8 +815,9 @@ weights are unchanged from v3.
 
 `ninfer-serve` with `--max-concurrency 8 --max-context 262144 --kv-capacity auto --kv-dtype rk4v4`
 and no `--vision` also resolves `dynamic` for K=0 and K=2. Its pools are larger than the test's:
-398,656 tokens at K=0 and 291,200 at K=2, with 281 and 207 MiB free after startup. With
-`--vision off` they are 399,360 and 291,840.
+401,408 tokens at K=0 and 293,696 at K=2, with 265 and 191 MiB free after startup. With
+`--vision off` they are 402,112 and 294,336. These pools were remeasured on 2026-12-11 with the
+176 MiB headroom of `docs/maintainer/paged-kv-cache.md`.
 
 Measured 2026-12-08 to 2026-12-09 on the RTX 4090 of Section 14.2, with the same Python software.
 Reproduce, under `flock /tmp/gpu-big.lock`, with the oracle environment (torch, torchvision, av,

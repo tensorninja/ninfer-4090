@@ -103,8 +103,9 @@ private:
     void encode_added_token_segments(std::string_view text, std::vector<int>& ids,
                                      std::vector<SegmentedEncoding::Segment>* segments) const;
 
-    std::vector<std::string> id_to_token_;
-    std::vector<bool> valid_token_ids_;
+    enum class TokenKind : unsigned char { Hole, Ordinary, Special, OutsideByteAlphabet };
+    std::vector<std::string> id_to_bytes_;
+    std::vector<TokenKind> token_kinds_;
     std::unordered_map<std::string, int> vocab_token_to_id_;
     std::unordered_map<std::string, int> bpe_merge_ranks_;
     bool has_bpe_merges_ = true;

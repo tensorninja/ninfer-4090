@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/ops/token_logprob_record.h"
 #include "ninfer/types.h"
 #include "runtime/contract/types.h"
 #include "targets/inkling2/impl/frontend/tokenizer.h"
@@ -42,9 +43,56 @@ public:
     void clear() noexcept { deltas_.clear(); }
 
     void append(OutputChannel channel, std::string_view text);
+    // Inserts `delta` before the delta at `index` (at the end when `index` is size()).
+    void insert(std::size_t index, OutputDelta delta);
 
 private:
     std::vector<OutputDelta> deltas_;
+};
+
+// Follows scored tokens from their bytes to the published text of their channel. The decoder
+// turns a token into decoded UTF-8 (its text bytes, a framing spelling it stands for, or nothing);
+// the decoded stream is consumed in order, each byte either fed to a channel's text (whose
+// published text is always a prefix of what was fed) or dropped (an author header a content kind
+// discards). A token owns the decoded bytes from where it began to where the decoder last settled
+// a code point that holds its bytes, so tokens that split a code point share one range. Its entry
+// takes the channel and fed offsets its bytes landed on, and is released once that channel has
+// published them.
+class LogprobLedger {
+public:
+    void begin_token(TokenLogprob value);
+    // `bytes` more decoded bytes; `settled` when the decoder holds no partial code point.
+    void decoded(std::size_t bytes, bool settled);
+    void route(OutputChannel channel, std::size_t bytes);
+    void drop(std::size_t bytes) noexcept { routed_ += bytes; }
+    // Moves every entry whose published text `output` completes onto a delta of its channel, in
+    // token order; an entry that routed to no channel is dropped.
+    void release(PublishedOutput& output);
+    // At the end of output: releases every entry with published text, its range cut at what was
+    // published, and drops the rest (text a stop string stripped).
+    void release_terminal(PublishedOutput& output);
+    // Records that `output` was published.
+    void commit(const PublishedOutput& output) noexcept;
+
+private:
+    static constexpr std::uint64_t kOpen = ~std::uint64_t{0};
+
+    struct Entry {
+        TokenLogprob value;
+        std::uint64_t decoded_begin = 0;
+        std::uint64_t decoded_end   = kOpen;
+        bool routed                 = false;
+    };
+
+    [[nodiscard]] std::uint64_t published_bytes(const PublishedOutput& output,
+                                                OutputChannel channel) const noexcept;
+    void attach(PublishedOutput& output, TokenLogprob value) const;
+
+    std::vector<Entry> pending_;
+    std::uint64_t decoded_ = 0;
+    std::uint64_t routed_  = 0;
+    std::array<std::uint64_t, 2> fed_{};
+    std::array<std::uint64_t, 2> published_{};
 };
 
 // Sampling defaults from generation_config.json. Inkling has one sampling preset for every
@@ -77,6 +125,13 @@ private:
 // The session follows the engine's preview/commit protocol: `preview` decides a round against
 // the remaining budget without publishing, `commit_preview` publishes it. Stop strings match
 // within one channel's published text; a channel switch ends a pending partial match.
+//
+// With log probability records, every token that produced published text gets a TokenLogprob
+// (types.h) on the delta that completes it. Framing tokens that publish nothing (a message start,
+// a content kind, a block end outside a tool call) and an author header the kind drops get none.
+// A tool-call block reaches content as text, so its tokens (kToolCallOpen and kToolCallClose
+// included) get entries whose ranges serving drops when its tool parser moves that text into a
+// call, as it does for Qwen3.8.
 class OutputSession {
 public:
     // An empty session, held by a request that publishes no output (a System One decision).
@@ -85,6 +140,11 @@ public:
                   OutputOptions output);
 
     [[nodiscard]] runtime::OutputDecision preview(std::span<const TokenId> tokens,
+                                                  std::uint32_t budget_remaining,
+                                                  FinishReason limit_reason);
+    // `logprobs` scores `tokens` element for element.
+    [[nodiscard]] runtime::OutputDecision preview(std::span<const TokenId> tokens,
+                                                  std::span<const ops::LogprobRecord> logprobs,
                                                   std::uint32_t budget_remaining,
                                                   FinishReason limit_reason);
     [[nodiscard]] runtime::OutputDecision preview_terminal(FinishReason reason);
@@ -103,6 +163,7 @@ public:
         std::uint32_t reasoning_tokens = 0;
         OutputChannel channel          = OutputChannel::Content; // of the last published text
         bool terminal                  = false;
+        LogprobLedger logprobs;
     };
 
 private:
@@ -119,8 +180,12 @@ private:
     };
 
     [[nodiscard]] TokenRole role(TokenId token) const noexcept;
+    // The entry of `token` scored by `record`, before the ledger places it in published text.
+    [[nodiscard]] TokenLogprob scored_token(TokenId token, const ops::LogprobRecord& record) const;
+    // `scored`, when set, is the token's entry; the ledger takes it once text before the token
+    // has settled.
     void feed_token(State& state, PublishedOutput& out, TokenId token, std::uint32_t count,
-                    StopMatch* match) const;
+                    StopMatch* match, TokenLogprob* scored) const;
     void route_text(State& state, PublishedOutput& out, std::string_view text, std::uint32_t count,
                     StopMatch* match) const;
     void flush_utf8(State& state, PublishedOutput& out, bool final, std::uint32_t count,
