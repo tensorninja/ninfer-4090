@@ -647,8 +647,10 @@ public:
     // The entry of `token` scored by `record`, before the ledger places it in published text.
     [[nodiscard]] TokenLogprob scored_token(TokenId token, const ops::LogprobRecord& record) const {
         TokenLogprob value{.id = token, .logprob = record.lp, .bytes = token_bytes(token)};
-        for (std::int32_t rank = 0; rank < ops::kTokenLogprobsMaxTop && record.top_id[rank] >= 0;
-             ++rank) {
+        const auto end   = std::find(std::begin(record.top_id), std::end(record.top_id), -1);
+        const auto count = static_cast<std::size_t>(end - std::begin(record.top_id));
+        value.top.reserve(count);
+        for (std::size_t rank = 0; rank < count; ++rank) {
             value.top.push_back(TopLogprob{.id      = record.top_id[rank],
                                            .logprob = record.top_lp[rank],
                                            .bytes   = token_bytes(record.top_id[rank])});
