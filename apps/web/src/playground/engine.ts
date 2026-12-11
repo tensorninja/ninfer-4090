@@ -1,6 +1,6 @@
 // What the engine did for one playground run.
 //
-// A TypeSafe run sends its own `x-typesafe-request-id`; an OpenAI Decisions or Embeddings run
+// A TypeSafe run sends its own `x-typesafe-request-id`; a chat, OpenAI Decisions or Embeddings run
 // reads the `x-request-id` the server returns. The run's `*_start` and `*_done` or `*_error`
 // records on /events carry that id as `x_request_id`, so a run is joined to its records without
 // guessing by time or content. The stream is lossy by design (a reconnect drops what it missed)

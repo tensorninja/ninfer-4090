@@ -1749,7 +1749,7 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--device N` | CUDA device index | `0` |
 | `--max-request-mib N` | body-size limit before JSON parsing | `384` |
 | `--request-log-jsonl FILE` | append full-precision server/request records; `/events` streams the same records regardless | disabled |
-| `--web-dir DIR` | serve the built dashboard (`apps/web/dist`) from `/` on this port, and its TypeSafe/OpenAI decision playground from `/playground` | disabled |
+| `--web-dir DIR` | serve the built dashboard (`apps/web/dist`) from `/` on this port, and its playgrounds from `/playground/chat` (chat), `/playground` (TypeSafe/OpenAI decisions), and `/playground/embeddings` | disabled |
 | `--slot-save-path DIR` | enable `/slots/{id}?action=save\|restore\|erase` session persistence into DIR | disabled |
 | `--turn-checkpoints N` | retained turn checkpoints per slot for mid-history prompt reuse; see [turn-checkpoint-ring.md](turn-checkpoint-ring.md) | `0` |
 | `--auto-save-evicted` | spill an involuntarily evicted session back to its bound slot file; requires `--slot-save-path` | off |
