@@ -83,6 +83,19 @@ the live prefill rate that NInfer streams while it reads the prompt.
 
 Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
 
+- 2026-12-11: The dashboard has a chat playground at `/playground/chat`. It runs one conversation
+  through up to four columns side by side, each with its own model or adapter, protocol (Chat
+  Completions or Responses), reasoning effort, sampling, seed and system prompt. Replies stream as
+  Markdown with math, as raw text, or as a token heatmap with each token's probability and its top
+  alternatives. Seventeen templates load a ready conversation, and share links keep the workspace.
+  [Chat playground](docs/dashboard.md#chat-playground)
+- 2026-12-11: Chat Completions and Responses return token logprobs on Qwen3.8-27B, Qwen4-35B-A3B
+  and Inkling 2 Mini, with up to 20 alternatives per token. Reasoning tokens get scores too, in an
+  NInfer extension field. A score is the model's own probability, before temperature, penalties
+  and top-k/top-p, and the main model scores drafted tokens. Requests without logprobs do the same
+  GPU work as before. `GET /v1/models` now lists each model's reasoning effort levels and the
+  logprobs limit.
+  [Token logprobs](docs/serving.md#token-logprobs)
 - 2026-12-11: The Qwen4-35B-A3B artifact is on Hugging Face as
   [tensorninja2/Qwen4-35B-A3B-NInfer](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer),
   with the adapters `qwen4-35b-a3b-caveman-1` and `qwen4-35b-a3b-decision-1`.
