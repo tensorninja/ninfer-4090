@@ -233,7 +233,7 @@ int main(int argc, char** argv) {
         while (generated.size() < max_new && generated.back() != 248044 &&
                generated.back() != 248046) {
             const auto result = program.decode_batch(lanes, budget);
-            const auto col    = column(program.decode_logits[0], 0);
+            const auto col    = column(program.round_readouts[0].logits, 0);
             logits.insert(logits.end(), col.begin(), col.end());
             generated.push_back(result.tokens[0]);
             program.resolve_pending_batch(lanes, accepted, zero, zero);

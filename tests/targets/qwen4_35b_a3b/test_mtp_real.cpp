@@ -349,7 +349,7 @@ public:
             capture_->armed = false;
             if (k == 0) { // the decode route reads out through its qualification hook
                 capture_->armed = true;
-                capture_->readout(0, {}, program_.decode_logits[active_.size() - 1]);
+                capture_->readout(0, {}, program_.round_readouts[active_.size() - 1].logits);
                 capture_->armed = false;
             }
         }

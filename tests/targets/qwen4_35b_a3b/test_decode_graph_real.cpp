@@ -152,7 +152,7 @@ public:
         const auto result = program_.decode_batch(active_, budgets);
         std::vector<std::uint32_t> sorted = active_;
         std::sort(sorted.begin(), sorted.end());
-        const ninfer::Tensor& logits = program_.decode_logits[active_.size() - 1];
+        const ninfer::Tensor& logits = program_.round_readouts[active_.size() - 1].logits;
         std::vector<std::uint16_t> column(kDomain);
         for (std::size_t row = 0; row < active_.size(); ++row) {
             const std::uint32_t lane = active_[row];

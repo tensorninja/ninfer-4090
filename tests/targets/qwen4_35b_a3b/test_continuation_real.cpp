@@ -280,7 +280,7 @@ Turn run(Program& program, std::uint32_t lane, const std::vector<TokenId>& ids,
         out.tokens.insert(out.tokens.end(), result.tokens.begin(), result.tokens.begin() + count);
         std::uint64_t digest = 1469598103934665603ULL;
         if (program.drafts == 0) {
-            check(cudaMemcpy(column.data(), program.decode_logits[0].data,
+            check(cudaMemcpy(column.data(), program.round_readouts[0].logits.data,
                              kDomain * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
                   "decode logits copy");
             for (const std::uint16_t word : column) { digest = (digest ^ word) * 1099511628211ULL; }

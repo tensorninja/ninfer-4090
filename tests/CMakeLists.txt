@@ -247,6 +247,10 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     SOURCES targets/qwen4_35b_a3b/test_engine_decision_real.cpp
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_qwen4_35b_a3b_decision_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_qwen4_35b_a3b_logprobs_real_test
+    SOURCES targets/qwen4_35b_a3b/test_engine_logprobs_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_qwen4_35b_a3b_logprobs_real_test PROPERTIES SKIP_RETURN_CODE 77)
   # Every-position logits for tools.parity.qwen4_35b_a3b.quality (not a ctest).
   add_executable(ninfer_qwen4_35b_a3b_quality_runner targets/qwen4_35b_a3b/quality_runner.cpp)
   ninfer_internal_includes(ninfer_qwen4_35b_a3b_quality_runner)

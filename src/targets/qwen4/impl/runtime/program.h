@@ -34,6 +34,11 @@
 // (the last layer of the shared paged pool), its own tail, and reads the main model's pre-mixer
 // four-stream residual of the previous position (the lane's tail hidden).
 //
+// A request that scores its tokens runs token_logprobs over the logits that licensed each of them,
+// outside every captured graph: a prefill right after sampling its token, a decode or MTP round
+// once the round has completed, over the head logits the round leaves intact in the workspace
+// (round_readouts). A round in which no row scores enqueues nothing more.
+//
 // A System One decision (decision_impl.h) is a prefill-only lane that never samples, decodes or
 // runs the draft layer: its state prefills in ordinary spans, its short question branches run as
 // packed passes of segmented spans that read the lane's resident state without writing it, and a
@@ -88,6 +93,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/sparse_gqa_attention.h"
+#include "ninfer/ops/token_logprobs.h"
 #include "ninfer/types.h"
 #include "runtime/contract/kv_codec.h"
 #include "runtime/generation/row_commit.h"
@@ -153,6 +159,9 @@ using runtime::kv_codec;
 inline constexpr std::int32_t kMtpBlock = 256;
 inline constexpr std::uint32_t kMaximumVerifyWidth = kMaximumMtpDrafts + 1U;
 inline constexpr std::size_t kMaximumVerifyColumns = kMaximumConcurrency * kMaximumVerifyWidth;
+// One token_logprobs call scores every column of any round.
+static_assert(kMaximumVerifyColumns <= ops::kTokenLogprobsMaxColumns &&
+              kMaximumConcurrency <= ops::kTokenLogprobsMaxRows);
 
 // Positions past a lane's execution frontier F that one MTP round may write, as Qwen3.8 bounds
 // them: a round offers extent E = min(K, budget - 1, capacity - F - 1) drafts, so its valid verify
@@ -308,6 +317,9 @@ struct PersistentLayout {
     LayoutRegion sampling;     // ops::SamplingConfig [lanes]
     LayoutRegion ingress;      // DecodeIngress
     TensorRegion sampled;      // I32 [kMaximumConcurrency]: a decode round's tokens
+    // ops::LogprobRecord per column of the widest round, lanes x T, in that round's column order
+    // (a prefill scores into column 0).
+    TensorRegion logprob_records;
 
     // MTP only. QSA tails above hold 2L slots per layer (lanes, then verify scratch).
     TensorRegion mtp_tails;       // BF16 [kQsaTailWords, 3L]: lanes, verify and draft scratch
@@ -443,6 +455,12 @@ template <class Variant>
     out.ingress  = builder.add(sizeof(DecodeIngress), 256, "qwen4.decode_ingress");
     out.sampled  = builder.add_tensor(DType::I32, {static_cast<std::int32_t>(kMaximumConcurrency)},
                                       256, "qwen4.decode_sampled");
+    static_assert(sizeof(ops::LogprobRecord) % sizeof(std::int32_t) == 0);
+    out.logprob_records = builder.add_tensor(
+        DType::I32,
+        {static_cast<std::int32_t>(sizeof(ops::LogprobRecord) / sizeof(std::int32_t)),
+         lanes * (static_cast<std::int32_t>(drafts) + 1)},
+        256, "qwen4.logprob_records");
     if (mtp) {
         out.mtp_tails = builder.add_tensor(DType::BF16, {ops::kQsaTailWords, 3 * lanes}, 256,
                                            "qwen4.mtp_tails");
@@ -689,10 +707,14 @@ template <class Variant>
         out.ple = std::max(out.ple, ops::ple_mix_workspace_bytes(ops::PleMixForm::RecordWindow, 1,
                                                                  chunk));
     }
-    out.head = std::max(ops::linear_workspace_capacity_bytes(QType::Q6G64_F16S, Text::vocab_rows,
-                                                             Text::hidden, policy, 1,
-                                                             std::max(kReadoutBlock, decode)),
-                        ops::sampling_workspace_capacity_bytes(Text::token_domain, 1, batch));
+    // A head's scratch also serves token_logprobs over the logits it produced: a prefill's sampled
+    // token, or every column of a decode round once the round is done.
+    out.head = std::max({ops::linear_workspace_capacity_bytes(QType::Q6G64_F16S, Text::vocab_rows,
+                                                              Text::hidden, policy, 1,
+                                                              std::max(kReadoutBlock, decode)),
+                         ops::sampling_workspace_capacity_bytes(Text::token_domain, 1, batch),
+                         ops::token_logprobs_workspace_capacity_bytes(Text::token_domain, 1,
+                                                                      decode)});
     if (width > 1) {
         const auto drafts = static_cast<std::int32_t>(inputs.features.mtp_drafts);
         out.ple  = std::max(out.ple, ops::ple_mix_workspace_bytes(ops::PleMixForm::RecordWindow, 1,
@@ -743,9 +765,15 @@ template <class Variant>
         auto scope = builder.scope();
         (void)builder.alloc_bytes(std::max<std::size_t>(stages.moe, 1));
     }
-    {
+    if (verify) {
+        // A verify round's head logits stay intact through the draft layer until the round ends,
+        // when token_logprobs may read them.
+        (void)HeadBuffers<Text>::alloc(builder, chunk);
         auto scope = builder.scope();
-        (void)HeadBuffers<Text>::alloc(builder, verify ? chunk : kReadoutBlock);
+        (void)builder.alloc_bytes(std::max<std::size_t>(stages.head, 1));
+    } else {
+        auto scope = builder.scope();
+        (void)HeadBuffers<Text>::alloc(builder, kReadoutBlock);
         (void)builder.alloc_bytes(std::max<std::size_t>(stages.head, 1));
     }
     if (inputs.features.mtp_drafts != 0) {
@@ -922,6 +950,8 @@ template <class Variant>
 struct RequestBasePlanImpl {
     runtime::RequestPlanSummary summary;
     ops::SamplingConfig sampling;
+    // Ranked alternatives per scored token when the request asked for log probabilities.
+    std::optional<std::uint32_t> logprobs;
     std::uint32_t kv_page_entitlement = 0;
     std::uint32_t kv_page_ceiling     = 0;
     bool reusable                     = false;
@@ -943,6 +973,7 @@ template <class Variant>
 struct RequestPlanImpl {
     runtime::RequestPlanSummary summary;
     ops::SamplingConfig sampling;
+    std::optional<std::uint32_t> logprobs;
     std::uint32_t kv_page_entitlement = 0;
     std::uint32_t kv_page_ceiling     = 0;
     bool reusable                     = false;
@@ -1012,6 +1043,9 @@ struct LaneState {
     PendingKind pending        = PendingKind::None;
     std::uint32_t pending_base = 0;
     ops::SamplingConfig sampling;
+    // Ranked alternatives when the request scores its tokens: every round that licenses one of
+    // its tokens then runs token_logprobs over the logits that licensed it.
+    std::optional<std::uint32_t> logprobs;
     GenerationTimings timings;
     std::uint32_t kv_page_ceiling = 0;
     std::optional<PreparedPrompt> prompt;
@@ -1123,6 +1157,8 @@ public:
           egress_host(sizeof(std::int32_t) * kMaximumConcurrency),
           ingress_host(sizeof(DecodeIngress)),
           sampled_host(sizeof(std::int32_t) * kMaximumConcurrency),
+          logprob_host(sizeof(ops::LogprobRecord) * plan.inputs.max_concurrency *
+                       (plan.inputs.features.mtp_drafts + 1U)),
           ngram_params(ops::make_ngram_parameters(Text::vocab_rows, Text::eos_token,
                                                   Text::ple_base, 0, Text::ple_seed)),
           decode_profiles(decode_graph_profiles(plan.inputs.capacity)),
@@ -1172,6 +1208,8 @@ public:
             static_cast<ops::SamplingConfig*>(layout.sampling.bind(backing).data);
         ingress_device = layout.ingress.bind(backing).data;
         sampled        = layout.sampled.bind(backing);
+        logprob_records =
+            static_cast<ops::LogprobRecord*>(layout.logprob_records.bind(backing).data);
         ingress        = static_cast<DecodeIngress*>(ingress_host.data());
         *ingress       = DecodeIngress{};
         if (drafts != 0) {
@@ -1267,6 +1305,7 @@ public:
         base->summary.transient_alignment    = 1;
         base->summary.transient_bytes        = 0;
         base->sampling                       = translate_sampling(options.sampling);
+        base->logprobs                       = options.logprobs;
         base->reusable = options.allow_prefix_reuse && prompt.identity.reusable;
         for (const qwen_vl::PromptBoundary& boundary : prompt.identity.boundaries) {
             if (boundary.publish && boundary.depth != 0 && boundary.depth < size) {
@@ -1306,6 +1345,7 @@ public:
         auto plan                                = std::make_unique<RequestPlanImpl<Variant>>();
         plan->summary                            = base.summary;
         plan->sampling                           = base.sampling;
+        plan->logprobs                           = base.logprobs;
         plan->kv_page_entitlement                = base.kv_page_entitlement;
         plan->kv_page_ceiling                    = base.kv_page_ceiling;
         plan->reusable                           = base.reusable;
@@ -1540,6 +1580,7 @@ public:
             state.kv->materialize_tokens(std::min(capacity, prompt_tokens + headroom),
                                          device.stream);
             install_sampling(lane, plan.sampling);
+            state.logprobs = plan.logprobs;
             state.ledger.assign(prompt.token_ids.begin(), prompt.token_ids.end());
             state.identity.assign(prompt);
             state.rope_delta         = prompt.rope_delta;
@@ -1708,8 +1749,10 @@ public:
             });
             std::uint32_t max_frontier = 0;
             round_adapters             = false;
+            std::array<std::uint32_t, kMaximumConcurrency> column_lanes{};
             for (std::int32_t column = 0; column < rows; ++column) {
                 const std::uint32_t lane = batch_lanes[order[static_cast<std::size_t>(column)]];
+                column_lanes[static_cast<std::size_t>(column)] = lane;
                 LaneState& state         = lanes[lane];
                 max_frontier             = std::max(max_frontier, state.execution_frontier);
                 round_adapters           = round_adapters || state.adapter >= 0;
@@ -1728,10 +1771,16 @@ public:
             } else {
                 decode_round(rows, decode_context(max_frontier));
             }
+            const bool scored =
+                score_round(std::span<const std::uint32_t>(column_lanes.data(),
+                                                           static_cast<std::size_t>(rows)),
+                            1, sampled.slice(0, 0, rows), nullptr);
             device.synchronize();
             const auto* tokens = static_cast<const std::int32_t*>(sampled_host.data());
             for (std::int32_t column = 0; column < rows; ++column) {
-                egress_rows[order[static_cast<std::size_t>(column)]] = tokens[column];
+                const std::size_t row = order[static_cast<std::size_t>(column)];
+                egress_rows[row]      = tokens[column];
+                if (scored) { round_logprobs[row] = host_logprobs()[column]; }
             }
             const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
             for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
@@ -1746,7 +1795,10 @@ public:
                 state.identity.append_generated(1, state.rope_delta);
             }
             return runtime::BatchedGeneratedRound{
-                .tokens = std::span<const TokenId>(egress_rows.data(), batch_lanes.size())};
+                .tokens   = std::span<const TokenId>(egress_rows.data(), batch_lanes.size()),
+                .logprobs = scored ? std::span<const ops::LogprobRecord>(round_logprobs.data(),
+                                                                         batch_lanes.size())
+                                   : std::span<const ops::LogprobRecord>()};
         } catch (...) {
             try {
                 device.synchronize();
@@ -2256,6 +2308,12 @@ public:
     PinnedHostBuffer ingress_host;
     PinnedHostBuffer sampled_host;
     std::array<TokenId, kMaximumConcurrency> egress_rows{};
+    // Log probabilities: the device records of the round being scored in its column order, their
+    // pinned landing buffer, and the last round's records in the caller's row order (the
+    // BatchedGeneratedRound or prefill GeneratedRound it returned).
+    ops::LogprobRecord* logprob_records = nullptr;
+    PinnedHostBuffer logprob_host;
+    std::array<ops::LogprobRecord, kMaximumVerifyColumns> round_logprobs{};
     const ops::NgramHashParameters ngram_params;
 
     // Decode rounds: the pinned frame, its device copy, the sampled tokens, and the exact-B
@@ -2301,9 +2359,16 @@ public:
     std::int32_t mtp_calls = 0; // MtpCallIo entries the current prefill step has staged
 
     std::size_t graph_observed_bytes = 0;
-    // Qualification hook: the logits BF16 [vocab_rows, B] of the last decode round of B rows, in
-    // its column (ascending lane) order. A stable workspace view, valid until the next span.
-    std::array<Tensor, kMaximumConcurrency> decode_logits{};
+    // The readout of the decode or MTP round of B rows, recorded where the round body (eager, or
+    // at graph capture) allocates it: the head logits BF16 [vocab_rows, B * T] in its column
+    // (ascending lane, then verify position) order, which stay intact once the round has run until
+    // the next span, and the head scratch that follows them, free once the round's sampling or
+    // acceptance is done. Read by token_logprobs and by the qualification hooks.
+    struct RoundReadout {
+        Tensor logits;
+        DeviceSpan scratch;
+    };
+    std::array<RoundReadout, kMaximumConcurrency> round_readouts{};
 
     static constexpr std::size_t kRouteCounterCells =
         2U * static_cast<std::size_t>(Text::layers) * static_cast<std::size_t>(Text::experts);
@@ -2572,6 +2637,7 @@ private:
         state.captured.clear();
         state.decision_state = false;
         state.decision_partition.clear();
+        state.logprobs.reset();
         // A cleared lane holds no adapter-dependent state and stops pinning a slot.
         state.adapter   = -1;
         state.pending   = PendingKind::None;
@@ -2591,6 +2657,7 @@ private:
                 lane_vision[lane].reset();
                 state.prompt.reset();
                 state.capture_frontiers.clear();
+                state.logprobs.reset();
                 state.pending   = PendingKind::None;
                 state.retained  = true;
                 state.lifecycle = Lifecycle::Complete;
@@ -2908,6 +2975,10 @@ private:
         state.lifecycle = Lifecycle::Pending;
         result.complete = true;
         result.round = runtime::GeneratedRound{.tokens = std::span<const TokenId>(egress_rows.data(), 1)};
+        if (state.logprobs) {
+            round_logprobs[0]     = host_logprobs()[0]; // run_span scored it
+            result.round.logprobs = std::span<const ops::LogprobRecord>(round_logprobs.data(), 1);
+        }
         return result;
     }
 
@@ -3099,6 +3170,16 @@ private:
         Tensor out(egress.data, DType::I32, {1});
         ops::sample(head.logits, out, Text::token_domain, sampling_device + lane, logical,
                     ops::kSamplePurposePrefill, sample_work, s);
+        // Scored before the draft layer's bridge reuses the logits; advance_prefill synchronizes
+        // before it reads the record.
+        if (const std::optional<std::uint32_t> top = lanes[lane].logprobs) {
+            ops::TokenLogprobRows rows{.enabled = 1U};
+            rows.top_n[0] = static_cast<std::int32_t>(*top);
+            ops::token_logprobs(head.logits, out, nullptr, Text::token_domain, rows,
+                                logprob_records, sample_work, s);
+            CUDA_CHECK(cudaMemcpyAsync(logprob_host.data(), logprob_records,
+                                       sizeof(ops::LogprobRecord), cudaMemcpyDeviceToHost, s));
+        }
     }
 
     // One decode round of `rows` staged rows (ingress rows [0,rows)): the ingress upload, every
@@ -3138,14 +3219,52 @@ private:
         run_layers(c, span, hc_work);
         auto scope             = workspace.scope();
         HeadBuffers<Text> head = readout(span, hc_work, 0, rows);
-        decode_logits[static_cast<std::size_t>(rows - 1)] = head.logits;
-        WorkspaceArena sample_work(workspace.alloc_bytes(std::max<std::size_t>(stages.head, 1)));
+        const DeviceSpan head_scratch =
+            workspace.alloc_bytes(std::max<std::size_t>(stages.head, 1));
+        round_readouts[static_cast<std::size_t>(rows - 1)] = {head.logits, head_scratch};
+        WorkspaceArena sample_work(head_scratch);
         Tensor out = sampled.slice(0, 0, rows);
         ops::sample(head.logits, out, Text::token_domain, configs, logical,
                     ops::kSamplePurposeDecode, sample_work, s);
         CUDA_CHECK(cudaMemcpyAsync(sampled_host.data(), sampled.data,
                                    sizeof(std::int32_t) * static_cast<std::size_t>(rows),
                                    cudaMemcpyDeviceToHost, s));
+    }
+
+    // Once a decode or MTP round over `column_lanes` (its rows in column order) is enqueued:
+    // token_logprobs over the round's readout and the tokens it licensed, I32 [B * width] (with
+    // MTP, `counts` I32 [B] valid columns per row), into the device records, then one copy of
+    // them to the pinned host buffer. Returns false, having enqueued nothing, when no row scores;
+    // the caller synchronizes before reading the records.
+    [[nodiscard]] bool score_round(std::span<const std::uint32_t> column_lanes, std::int32_t width,
+                                   const Tensor& tokens, const Tensor* counts) {
+        const auto rows = static_cast<std::int32_t>(column_lanes.size());
+        ops::TokenLogprobRows scored{.cols_per_row = width};
+        for (std::int32_t row = 0; row < rows; ++row) {
+            const std::optional<std::uint32_t>& top =
+                lanes[column_lanes[static_cast<std::size_t>(row)]].logprobs;
+            if (!top) { continue; }
+            scored.enabled |= 1U << row;
+            scored.top_n[row] = static_cast<std::int32_t>(*top);
+        }
+        if (scored.enabled == 0) { return false; }
+        const RoundReadout& view = round_readouts[static_cast<std::size_t>(rows - 1)];
+        const std::int32_t columns = rows * width;
+        if (view.logits.data == nullptr || view.logits.ne[1] != columns ||
+            tokens.ne[0] != columns) {
+            throw std::logic_error("Qwen4 round readout does not match the scored round");
+        }
+        WorkspaceArena work(view.scratch);
+        ops::token_logprobs(view.logits, tokens, counts, Text::token_domain, scored,
+                            logprob_records, work, device.stream);
+        CUDA_CHECK(cudaMemcpyAsync(logprob_host.data(), logprob_records,
+                                   sizeof(ops::LogprobRecord) * static_cast<std::size_t>(columns),
+                                   cudaMemcpyDeviceToHost, device.stream));
+        return true;
+    }
+
+    [[nodiscard]] const ops::LogprobRecord* host_logprobs() const noexcept {
+        return static_cast<const ops::LogprobRecord*>(logprob_host.data());
     }
 
     // ---------------------------------------------------------------------------- MTP rounds
@@ -3243,6 +3362,11 @@ private:
             } else {
                 mtp_round(rows, decode_context(key));
             }
+            // Licensed position j of a row was chosen from verify column j of that row.
+            const Tensor licensed_counts = egress_i32(offsetof(SpecEgress, counts), {rows});
+            const bool scored            = score_round(
+                std::span<const std::uint32_t>(round_lanes.data(), static_cast<std::size_t>(rows)),
+                width, egress_i32(offsetof(SpecEgress, licensed), {n}), &licensed_counts);
             device.synchronize();
             const SpecEgress& out = *spec_out();
             const double seconds  = std::chrono::duration<double>(Clock::now() - start).count();
@@ -3266,6 +3390,11 @@ private:
                                 static_cast<std::size_t>(j)] = token;
                     state.pending_tokens[static_cast<std::size_t>(j)] = token;
                 }
+                if (scored) {
+                    std::copy_n(host_logprobs() + col * static_cast<std::size_t>(width), width,
+                                round_logprobs.begin() +
+                                    static_cast<std::ptrdiff_t>(row * static_cast<std::size_t>(width)));
+                }
                 spec_counts[row] = count;
                 for (std::uint32_t step = 0; step < drafts; ++step) {
                     state.drafts[step] =
@@ -3285,7 +3414,10 @@ private:
                                                    static_cast<std::size_t>(n)),
                 .row_counts = std::span<const std::int32_t>(spec_counts.data(),
                                                             static_cast<std::size_t>(rows)),
-                .row_stride = static_cast<std::uint32_t>(width)};
+                .row_stride = static_cast<std::uint32_t>(width),
+                .logprobs   = scored ? std::span<const ops::LogprobRecord>(
+                                         round_logprobs.data(), static_cast<std::size_t>(n))
+                                     : std::span<const ops::LogprobRecord>()};
         } catch (...) {
             try {
                 device.synchronize();
@@ -3515,16 +3647,20 @@ private:
         SpanBuffers<Text> span   = SpanBuffers<Text>::alloc(workspace, n);
         WorkspaceArena hc_work(workspace.alloc_bytes(std::max<std::size_t>(stages.hc, 1)));
         run_layers(c, span, hc_work);
+        // The verify logits stay intact below every later allocation of the round, for
+        // token_logprobs once the round is done.
+        const HeadBuffers<Text> head = readout(span, hc_work, 0, n);
+        if (observer != nullptr && !inputs.use_cuda_graph) {
+            observer->readout(0, head.hidden, head.logits);
+        }
         {
-            auto scope             = workspace.scope();
-            HeadBuffers<Text> head = readout(span, hc_work, 0, n);
-            if (observer != nullptr && !inputs.use_cuda_graph) {
-                observer->readout(0, head.hidden, head.logits);
-            }
+            auto scope          = workspace.scope();
             Tensor flat_targets = targets.view({n});
             ops::argmax(head.logits, flat_targets, Text::token_domain, s);
-            WorkspaceArena accept_work(
-                workspace.alloc_bytes(std::max<std::size_t>(stages.head, 1)));
+            const DeviceSpan head_scratch =
+                workspace.alloc_bytes(std::max<std::size_t>(stages.head, 1));
+            round_readouts[static_cast<std::size_t>(rows - 1)] = {head.logits, head_scratch};
+            WorkspaceArena accept_work(head_scratch);
             ops::speculative_accept_greedy_drafts(
                 targets, head.logits.view({Text::vocab_rows, width, rows}), current, extents,
                 lengths, anchors, licensed, counts, accepted, Text::token_domain, configs,

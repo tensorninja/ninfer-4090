@@ -64,9 +64,54 @@ public:
     void clear() noexcept { deltas_.clear(); }
     void append(OutputChannel channel, std::string_view text);
     void append_call(std::string name, std::string arguments_json);
+    // Adds `entry` to the last delta of its channel. Without one, its text left in an earlier
+    // round, and the entry rides a new text-less delta: in front for reasoning, which precedes
+    // every other output in token order, else at the end.
+    void attach(TokenLogprob entry);
 
 private:
     std::vector<OutputDelta> deltas_;
+};
+
+// Places scored tokens in the published text of their channel. A token owns the decoded bytes
+// from where it began to where the decoder last settled a code point holding its bytes, so tokens
+// that split a code point share one range. Its entry takes the channel those bytes went to and is
+// released once that channel has published them; bytes that went into a call body route nowhere,
+// and their token gets no entry.
+class LogprobLedger final : public DecodeObserver {
+public:
+    // The entry of the token about to be fed. It is kept only if the token's bytes enter the
+    // decoder (token()); `discard` drops it otherwise.
+    void prepare(TokenLogprob value) { next_ = std::move(value); }
+    void discard() noexcept { next_.reset(); }
+    void token() override;
+    void decoded(OutputChannel destination, std::size_t bytes, bool settled) override;
+    // Moves every entry whose text `output` completes onto it, in token order.
+    void release(PublishedOutput& output);
+    // At the end of output: releases every entry with published text, its range cut at what was
+    // published, and drops the rest (text a stop string stripped).
+    void release_terminal(PublishedOutput& output);
+    // Records that `output` was published.
+    void commit(const PublishedOutput& output) noexcept;
+
+private:
+    static constexpr std::uint64_t kOpen = ~std::uint64_t{0};
+
+    struct Entry {
+        TokenLogprob value;
+        std::uint64_t decoded_begin = 0;
+        std::uint64_t decoded_end   = kOpen;
+        bool routed                 = false;
+    };
+
+    [[nodiscard]] std::uint64_t published_bytes(const PublishedOutput& output,
+                                                OutputChannel channel) const noexcept;
+
+    std::optional<TokenLogprob> next_;
+    std::vector<Entry> pending_;
+    std::uint64_t decoded_ = 0;
+    std::array<std::uint64_t, 2> fed_{};       // per channel (reasoning, content)
+    std::array<std::uint64_t, 2> published_{}; // per channel (reasoning, content)
 };
 
 // An owning prepared prompt: the Qwen-VL prompt data (ids, token types, MRoPE positions and the
@@ -116,6 +161,14 @@ public:
     [[nodiscard]] runtime::OutputDecision preview(std::span<const TokenId> tokens,
                                                   std::uint32_t budget_remaining,
                                                   FinishReason limit_reason);
+    // As above, with `logprobs[i]` scoring `tokens[i]`. The session publishes a TokenLogprob for
+    // every scored token that produces published text, on the delta that completes that text:
+    // none for a control id (</think>, call markers), a stop id, a call body or text a stop
+    // string stripped.
+    [[nodiscard]] runtime::OutputDecision preview(std::span<const TokenId> tokens,
+                                                  std::span<const ops::LogprobRecord> logprobs,
+                                                  std::uint32_t budget_remaining,
+                                                  FinishReason limit_reason);
     [[nodiscard]] runtime::OutputDecision preview_terminal(FinishReason reason);
     [[nodiscard]] PublishedOutput commit_preview() noexcept;
     [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept {
@@ -133,12 +186,20 @@ private:
         std::uint32_t reasoning_tokens = 0;
         bool reasoning                 = false;
         bool terminal                  = false;
+        LogprobLedger logprobs; // used once a preview passes records
     };
     struct StopMatch;
 
+    [[nodiscard]] runtime::OutputDecision
+    preview_round(std::span<const TokenId> tokens, std::span<const ops::LogprobRecord> logprobs,
+                  std::uint32_t budget_remaining, FinishReason limit_reason);
+    // The entry of `token` scored by `record`, before the ledger places it in published text.
+    [[nodiscard]] TokenLogprob scored_token(TokenId token, const ops::LogprobRecord& record) const;
+    // `ledger` (the state's own, or null) follows the decoded text of a scored round.
     void feed(State& state, PublishedOutput& out, TokenId token, std::uint32_t count,
-              StopMatch* match) const;
-    void finish(State& state, PublishedOutput& out, std::uint32_t count) const;
+              StopMatch* match, LogprobLedger* ledger) const;
+    void finish(State& state, PublishedOutput& out, std::uint32_t count,
+                LogprobLedger* ledger) const;
     void emit(State& state, PublishedOutput& out, OutputChannel channel, std::string_view text,
               std::uint32_t count, StopMatch* match) const;
     void release(State& state, PublishedOutput& out) const;
@@ -150,6 +211,8 @@ private:
     std::unique_ptr<State> state_;
     std::unique_ptr<State> preview_state_;
     PublishedOutput preview_output_;
+    bool previewed_ = false; // a round was previewed, which fixed `scored_`
+    bool scored_    = false; // every round passes log probability records
 };
 
 // The Qwen4 frontend: chat rendering through Qwen4ChatEncoder, tokenization, image and video

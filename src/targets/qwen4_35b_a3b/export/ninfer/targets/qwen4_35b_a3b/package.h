@@ -86,8 +86,8 @@ struct Package {
     // (impl/load/lora_bindings.cpp) and commits their slot bank at startup.
     static constexpr bool supports_lora          = true;
     static constexpr bool supports_embeddings    = false;
-    // Generation does not yet score its output tokens; Engine rejects ExecutionOptions::logprobs.
-    static constexpr bool supports_logprobs      = false;
+    // Generation scores its output tokens on request (ExecutionOptions::logprobs).
+    static constexpr bool supports_logprobs      = true;
     // Counts the experts each Text layer routes to (Program expert_routing_*).
     static constexpr bool supports_expert_routing = true;
     // Auto resolves Vision to `dynamic` when the lease and an image prompt fit the planned KV pool.
