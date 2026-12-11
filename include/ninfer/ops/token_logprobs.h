@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/ops/token_logprob_record.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -10,21 +11,10 @@
 
 namespace ninfer::ops {
 
-inline constexpr std::int32_t kTokenLogprobsMaxTop     = 20;
 inline constexpr std::int32_t kTokenLogprobsMaxRows    = 8;
 inline constexpr std::int32_t kTokenLogprobsMaxColumns = 64;
 // Largest token domain the route represents (its final merge holds every tile candidate).
 inline constexpr std::int32_t kTokenLogprobsMaxTokenDomain = 417792;
-
-// One scored column. Plain data with 4-byte members only, so a LogprobRecord[C] array moves to
-// host memory in a single copy.
-struct LogprobRecord {
-    float lp;                                  // log probability of the committed token
-    float lse;                                 // logsumexp over the token domain
-    std::int32_t top_id[kTokenLogprobsMaxTop]; // ranked alternatives, -1 past the row's top_n
-    float top_lp[kTokenLogprobsMaxTop];        // their log probabilities, -inf past top_n
-};
-static_assert(sizeof(LogprobRecord) == 168);
 
 // By-value per-row request. Column c belongs to row c / cols_per_row at position
 // c % cols_per_row.

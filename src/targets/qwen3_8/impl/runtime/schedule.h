@@ -63,6 +63,8 @@ struct PrefillContext {
     // long-branch chunks (A16), Embedding for every unit of an embedding.
     qwen3_8::TextPhase phase = qwen3_8::TextPhase::Prefill;
     std::int32_t rope_delta  = 0;
+    // Set on a generation's prefill when its request scores its tokens.
+    SampledTokenLogprobs logprobs;
 };
 
 struct OrdinaryBatchContext {

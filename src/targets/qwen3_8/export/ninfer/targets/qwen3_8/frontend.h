@@ -94,6 +94,12 @@ public:
     [[nodiscard]] runtime::OutputDecision preview(std::span<const TokenId> tokens,
                                                   std::uint32_t budget_remaining,
                                                   FinishReason limit_reason);
+    // As above, with `logprobs[i]` scoring `tokens[i]`. The session publishes a TokenLogprob for
+    // every scored token that produces published text, on the delta that completes that text.
+    [[nodiscard]] runtime::OutputDecision preview(std::span<const TokenId> tokens,
+                                                  std::span<const ops::LogprobRecord> logprobs,
+                                                  std::uint32_t budget_remaining,
+                                                  FinishReason limit_reason);
     [[nodiscard]] runtime::OutputDecision preview_terminal(FinishReason reason);
     [[nodiscard]] PublishedOutput commit_preview() noexcept;
     [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept;

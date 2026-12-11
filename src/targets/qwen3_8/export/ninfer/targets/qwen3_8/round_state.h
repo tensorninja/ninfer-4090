@@ -3,6 +3,7 @@
 #include "core/layout.h"
 #include "core/tensor.h"
 #include "ninfer/ops/sampling.h"
+#include "ninfer/ops/token_logprob_record.h"
 #include "ninfer/types.h"
 
 #include <array>
@@ -159,6 +160,9 @@ struct RoundStateLayout {
     std::optional<DFlashPrefillStateLayout> dflash_prefill;
     std::optional<MtpDecodeStateLayout> mtp_decode;
     std::optional<DFlashDecodeStateLayout> dflash_decode;
+    // ops::LogprobRecord per licensed column of the widest round, batch_capacity x
+    // (draft_window + 1), in the column order of that round's logits.
+    TensorRegion logprob_records;
     bool complete = false;
 };
 
@@ -291,6 +295,8 @@ struct RoundState {
     std::optional<DFlashPrefillState> dflash_prefill;
     std::optional<MtpDecodeState> mtp_decode;
     std::optional<DFlashDecodeState> dflash_decode;
+    ops::LogprobRecord* logprob_records = nullptr;
+    std::uint32_t logprob_columns       = 0;
 
     RoundState() = default;
     RoundState(DeviceSpan backing, const RoundStateLayout& layout);

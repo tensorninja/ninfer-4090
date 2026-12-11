@@ -244,6 +244,135 @@ void append_delta(PublishedOutput& output, OutputChannel channel, std::string te
     }
 }
 
+// Follows scored tokens from their bytes to the published text of their channel. The decoder
+// turns token bytes into a decoded UTF-8 stream; the router consumes that stream in order and
+// either feeds each byte to a channel's text (whose published text is always a prefix of what
+// was fed) or drops it (a </think> marker, whitespace stripped after it). A token owns the
+// decoded bytes from where it began to where the decoder last settled a code point that holds
+// its bytes, so tokens that split a code point share one range. Its entry takes the channel and
+// fed offsets its bytes landed on, and is released once that channel has published them.
+class LogprobLedger {
+public:
+    void begin_token(TokenLogprob value) {
+        pending_.push_back(Entry{.value = std::move(value), .decoded_begin = decoded_});
+    }
+
+    // `bytes` more decoded bytes; `settled` when the decoder holds no partial code point.
+    void decoded(std::size_t bytes, bool settled) {
+        decoded_ += bytes;
+        if (!settled) { return; }
+        for (Entry& entry : pending_) {
+            if (entry.decoded_end == kOpen) { entry.decoded_end = decoded_; }
+        }
+    }
+
+    void route(OutputChannel channel, std::size_t bytes) {
+        const std::size_t index    = channel_index(channel);
+        const std::uint64_t first  = routed_;
+        const std::uint64_t last   = routed_ + bytes;
+        const std::uint64_t offset = fed_[index];
+        for (Entry& entry : pending_) {
+            const std::uint64_t begin = std::max(entry.decoded_begin, first);
+            const std::uint64_t end   = std::min(entry.decoded_end, last);
+            if (begin >= end) { continue; }
+            if (!entry.routed) {
+                entry.routed           = true;
+                entry.value.channel    = channel;
+                entry.value.text_begin = offset + (begin - first);
+            } else if (entry.value.channel != channel) {
+                continue;
+            }
+            entry.value.text_end = offset + (end - first);
+        }
+        fed_[index] += bytes;
+        routed_ = last;
+    }
+
+    void drop(std::size_t bytes) { routed_ += bytes; }
+
+    // Moves every entry whose published text `output` completes onto the delta of its channel.
+    // Entries are released in token order; one that routed to no channel is dropped.
+    void release(PublishedOutput& output) {
+        std::size_t released = 0;
+        for (; released < pending_.size(); ++released) {
+            Entry& entry = pending_[released];
+            if (entry.decoded_end == kOpen || routed_ < entry.decoded_end) { break; }
+            if (!entry.routed) { continue; }
+            if (published_bytes(output, entry.value.channel) < entry.value.text_end) { break; }
+            attach(output, std::move(entry.value));
+        }
+        pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(released));
+    }
+
+    // At the end of output: releases every entry with published text, its range cut at what was
+    // published, and drops the rest (text a stop string stripped).
+    void release_terminal(PublishedOutput& output) {
+        for (Entry& entry : pending_) {
+            if (!entry.routed) { continue; }
+            const std::uint64_t published = published_bytes(output, entry.value.channel);
+            if (entry.value.text_begin >= published) { continue; }
+            entry.value.text_end = std::min(entry.value.text_end, published);
+            attach(output, std::move(entry.value));
+        }
+        pending_.clear();
+    }
+
+    // Records that `output` was published.
+    void commit(const PublishedOutput& output) noexcept {
+        for (const OutputDelta& delta : output) {
+            published_[channel_index(delta.channel)] += delta.text.size();
+        }
+    }
+
+private:
+    static constexpr std::uint64_t kOpen = std::numeric_limits<std::uint64_t>::max();
+
+    struct Entry {
+        TokenLogprob value;
+        std::uint64_t decoded_begin = 0;
+        std::uint64_t decoded_end   = kOpen;
+        bool routed                 = false;
+    };
+
+    [[nodiscard]] std::uint64_t published_bytes(const PublishedOutput& output,
+                                                OutputChannel channel) const noexcept {
+        std::uint64_t bytes = published_[channel_index(channel)];
+        for (const OutputDelta& delta : output) {
+            if (delta.channel == channel) { bytes += delta.text.size(); }
+        }
+        return bytes;
+    }
+
+    static void attach(PublishedOutput& output, TokenLogprob value) {
+        for (auto delta = output.end(); delta != output.begin();) {
+            --delta;
+            if (delta->channel == value.channel) {
+                delta->logprobs.push_back(std::move(value));
+                return;
+            }
+        }
+        // The channel's text was published in an earlier round. Reasoning precedes content in
+        // token order, so a reasoning entry goes in front of a content delta.
+        const OutputChannel channel = value.channel;
+        OutputDelta delta{.channel = channel};
+        delta.logprobs.push_back(std::move(value));
+        if (channel == OutputChannel::Reasoning && !output.empty()) {
+            PublishedOutput ordered;
+            ordered.push_back(std::move(delta));
+            for (OutputDelta& existing : output) { ordered.push_back(std::move(existing)); }
+            output = std::move(ordered);
+            return;
+        }
+        output.push_back(std::move(delta));
+    }
+
+    std::vector<Entry> pending_;
+    std::uint64_t decoded_ = 0;
+    std::uint64_t routed_  = 0;
+    std::array<std::uint64_t, 2> fed_{};
+    std::array<std::uint64_t, 2> published_{};
+};
+
 struct DecoderState {
     std::string utf8_pending;
     std::string think_marker_pending;
@@ -253,6 +382,7 @@ struct DecoderState {
     bool terminal                  = false;
     std::uint64_t decoded_bytes    = 0;
     std::uint32_t reasoning_tokens = 0;
+    LogprobLedger logprobs;
 };
 
 struct StopMatch {
@@ -316,6 +446,7 @@ void feed_channel(DecoderState& state, OutputChannel channel, std::string_view t
     append_delta(emitted, channel, combined.substr(0, combined.size() - hold));
     state.stop_pending[channel_index(channel)] = combined.substr(combined.size() - hold);
     state.decoded_bytes += text.size();
+    state.logprobs.route(channel, text.size());
 }
 
 void close_channel(DecoderState& state, OutputChannel channel, PublishedOutput& emitted) {
@@ -332,6 +463,7 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
             ++begin;
         }
         text.erase(0, begin);
+        state.logprobs.drop(begin);
         if (!text.empty()) { state.strip_content_leading = false; }
     }
     feed_channel(state, OutputChannel::Content, text, policy, emitted, committed_tokens,
@@ -353,6 +485,7 @@ void feed_decoded_text(DecoderState& state, std::string_view text, const StopPol
                      std::string_view(state.think_marker_pending).substr(0, marker), policy,
                      emitted, committed_tokens, best_match);
         close_channel(state, OutputChannel::Reasoning, emitted);
+        state.logprobs.drop(kThinkClose.size());
         std::string content = state.think_marker_pending.substr(marker + kThinkClose.size());
         state.think_marker_pending.clear();
         state.in_reasoning          = false;
@@ -393,6 +526,7 @@ void feed_token_bytes(DecoderState& state, std::string bytes, const StopPolicy& 
     std::string decoded;
     const auto consumed = runtime::generation::append_lossy_utf8(state.utf8_pending, false, decoded);
     state.utf8_pending.erase(0, consumed);
+    state.logprobs.decoded(decoded.size(), state.utf8_pending.empty());
     if (decoded.empty()) { return; }
     feed_decoded_text(state, decoded, policy, emitted, committed_tokens, best_match);
 }
@@ -404,6 +538,7 @@ void terminalize(DecoderState& state, const StopPolicy& policy, PublishedOutput&
         // maximal subpart, so they become the one U+FFFD a breaking byte would have produced; the
         // logical token prefix remains exact.
         state.utf8_pending.clear();
+        state.logprobs.decoded(runtime::generation::kReplacementCharacter.size(), true);
         feed_decoded_text(state, runtime::generation::kReplacementCharacter, policy, emitted, committed_tokens, nullptr);
     }
     if (state.in_reasoning) {
@@ -504,6 +639,28 @@ public:
         state.in_reasoning = starts_in_reasoning && !output.raw;
     }
 
+    [[nodiscard]] runtime::OutputDecision preview(std::span<const TokenId> tokens,
+                                                  std::span<const ops::LogprobRecord> logprobs,
+                                                  std::uint32_t budget_remaining,
+                                                  FinishReason limit_reason);
+
+    // The entry of `token` scored by `record`, before the ledger places it in published text.
+    [[nodiscard]] TokenLogprob scored_token(TokenId token, const ops::LogprobRecord& record) const {
+        TokenLogprob value{.id = token, .logprob = record.lp, .bytes = token_bytes(token)};
+        for (std::int32_t rank = 0; rank < ops::kTokenLogprobsMaxTop && record.top_id[rank] >= 0;
+             ++rank) {
+            value.top.push_back(TopLogprob{.id      = record.top_id[rank],
+                                           .logprob = record.top_lp[rank],
+                                           .bytes   = token_bytes(record.top_id[rank])});
+        }
+        return value;
+    }
+
+    [[nodiscard]] std::string token_bytes(TokenId token) const {
+        return tokenizer->is_valid_token(token) ? tokenizer->decode_token_bytes(token, false)
+                                                : std::string();
+    }
+
     std::shared_ptr<const text::BytePairTokenizer> tokenizer;
     StopPolicy policy;
     bool preserve_special = false;
@@ -564,17 +721,20 @@ OutputSession& OutputSession::operator=(OutputSession&&) noexcept = default;
 
 OutputSession::OutputSession(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
-runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
-                                               std::uint32_t budget_remaining,
-                                               FinishReason limit_reason) {
-    if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
-    if (impl_->state.terminal) { throw std::logic_error("output session is already terminal"); }
-    if (impl_->preview_ready) { throw std::logic_error("output session already has a preview"); }
+runtime::OutputDecision OutputSession::Impl::preview(std::span<const TokenId> tokens,
+                                                     std::span<const ops::LogprobRecord> logprobs,
+                                                     std::uint32_t budget_remaining,
+                                                     FinishReason limit_reason) {
+    if (state.terminal) { throw std::logic_error("output session is already terminal"); }
+    if (preview_ready) { throw std::logic_error("output session already has a preview"); }
     if (tokens.empty()) {
         throw std::invalid_argument("cannot preview an empty generated-token round");
     }
     if (tokens.size() > budget_remaining) {
         throw std::invalid_argument("generated-token round exceeds the remaining budget");
+    }
+    if (!logprobs.empty() && logprobs.size() != tokens.size()) {
+        throw std::invalid_argument("log probability records do not match the round's tokens");
     }
     // The round is licensed against a budget the caller chose: the remaining output or context
     // budget, or the round's own extent when a tripped repetition guard ends the request here.
@@ -584,62 +744,84 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         throw std::invalid_argument("generated-token budget has an invalid limit reason");
     }
 
-    impl_->preview_state = impl_->state;
-    impl_->preview_output.clear();
+    preview_state = state;
+    preview_output.clear();
 
     const auto complete = [&](std::uint32_t count, FinishReason reason) {
-        impl_->preview_ready = true;
+        preview_ready = true;
         return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = reason};
+    };
+    const auto terminate = [&](std::uint32_t count) {
+        terminalize(preview_state, policy, preview_output, count);
+        preview_state.logprobs.release_terminal(preview_output);
     };
 
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         const std::uint32_t count = static_cast<std::uint32_t>(index + 1);
         const TokenId token       = tokens[index];
-        if (!impl_->tokenizer->is_valid_token(token)) {
+        if (!tokenizer->is_valid_token(token)) {
             throw std::out_of_range("generated token is outside the checkpoint vocabulary: " +
                                     std::to_string(token));
         }
 
-        if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
+        if (preview_state.in_reasoning) { ++preview_state.reasoning_tokens; }
 
-        const bool stop_token =
-            std::find(impl_->policy.token_ids.begin(), impl_->policy.token_ids.end(), token) !=
-            impl_->policy.token_ids.end();
+        const bool stop_token = std::find(policy.token_ids.begin(), policy.token_ids.end(),
+                                          token) != policy.token_ids.end();
         DecoderState before_state;
         PublishedOutput before_output;
-        if (stop_token && !impl_->policy.publish_stop_token) {
-            before_state  = impl_->preview_state;
-            before_output = impl_->preview_output;
+        if (stop_token && !policy.publish_stop_token) {
+            before_state  = preview_state;
+            before_output = preview_output;
         }
 
+        // An unpublished stop token's entry leaves with the state it is restored from.
+        if (!logprobs.empty()) {
+            preview_state.logprobs.begin_token(scored_token(token, logprobs[index]));
+        }
         StopMatch match;
-        const std::string bytes =
-            impl_->tokenizer->decode_token_bytes(token, !impl_->preserve_special);
-        feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output, count,
-                         &match);
+        const std::string bytes = tokenizer->decode_token_bytes(token, !preserve_special);
+        feed_token_bytes(preview_state, bytes, policy, preview_output, count, &match);
 
         if (match.found) {
-            impl_->preview_state  = terminal_state(std::move(impl_->preview_state));
-            impl_->preview_output = std::move(match.output);
+            preview_state  = terminal_state(std::move(preview_state));
+            preview_output = std::move(match.output);
+            preview_state.logprobs.release_terminal(preview_output);
             return complete(match.committed_tokens, FinishReason::StopString);
         }
 
         if (stop_token) {
-            if (!impl_->policy.publish_stop_token) {
-                impl_->preview_state  = std::move(before_state);
-                impl_->preview_output = std::move(before_output);
+            if (!policy.publish_stop_token) {
+                preview_state  = std::move(before_state);
+                preview_output = std::move(before_output);
             }
-            terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
+            terminate(count);
             return complete(count, FinishReason::StopToken);
         }
+        preview_state.logprobs.release(preview_output);
     }
 
     const auto count = static_cast<std::uint32_t>(tokens.size());
     if (tokens.size() == budget_remaining) {
-        terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
+        terminate(count);
         return complete(count, limit_reason);
     }
     return complete(count, FinishReason::None);
+}
+
+runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
+                                               std::uint32_t budget_remaining,
+                                               FinishReason limit_reason) {
+    if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
+    return impl_->preview(tokens, {}, budget_remaining, limit_reason);
+}
+
+runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
+                                               std::span<const ops::LogprobRecord> logprobs,
+                                               std::uint32_t budget_remaining,
+                                               FinishReason limit_reason) {
+    if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
+    return impl_->preview(tokens, logprobs, budget_remaining, limit_reason);
 }
 
 runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
@@ -653,6 +835,7 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     impl_->preview_state = impl_->state;
     impl_->preview_output.clear();
     terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, 0);
+    impl_->preview_state.logprobs.release_terminal(impl_->preview_output);
     impl_->preview_ready = true;
     return runtime::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
 }
@@ -661,6 +844,7 @@ PublishedOutput OutputSession::commit_preview() noexcept {
     if (impl_ == nullptr || !impl_->preview_ready) { std::terminate(); }
     using std::swap;
     swap(impl_->state, impl_->preview_state);
+    impl_->state.logprobs.commit(impl_->preview_output);
     PublishedOutput output = std::move(impl_->preview_output);
     impl_->preview_output.clear();
     impl_->preview_ready = false;

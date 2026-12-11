@@ -75,6 +75,8 @@ template <>
 struct RequestBasePlanImpl<NINFER_QWEN38_VARIANT> {
     runtime::RequestPlanSummary summary;
     ops::SamplingConfig sampling;
+    // Ranked alternatives per scored token when the request asked for log probabilities.
+    std::optional<std::uint32_t> logprobs;
     std::uint32_t text_kv_page_entitlement    = 0;
     std::uint32_t backend_kv_page_entitlement = 0;
     // The pages the lane may grow to, which is the prompt plus the whole effective output. The
@@ -119,6 +121,7 @@ struct RequestPlanImpl<NINFER_QWEN38_VARIANT> {
     // `reuse_base`.
     std::vector<std::uint32_t> capture_frontiers;
     ops::SamplingConfig sampling;
+    std::optional<std::uint32_t> logprobs;
     std::int32_t adapter                      = -1;
     std::uint32_t text_kv_page_entitlement    = 0;
     std::uint32_t backend_kv_page_entitlement = 0;
@@ -261,6 +264,9 @@ struct RequestControl {
     Lifecycle lifecycle = Lifecycle::Empty;
     PendingCandidate pending;
     ops::SamplingConfig sampling_host;
+    // Ranked alternatives when the request scores its tokens; every round that licenses one of
+    // its tokens then runs token_logprobs over the logits that licensed it.
+    std::optional<std::uint32_t> logprobs;
     GenerationTimings timings;
     SpeculativeStats speculative_stats;
     // Upper bound for on-demand KV growth: the pages this request would have reserved outright
@@ -590,6 +596,9 @@ public:
     std::optional<PinnedHostBuffer> dflash_host;
     qwen3_8::DFlashDecodeIngress* dflash_host_ingress = nullptr;
     qwen3_8::DFlashDecodeEgress* dflash_host_egress   = nullptr;
+    // Pinned landing buffer of one round's token_logprobs records (RoundState::logprob_records).
+    std::optional<PinnedHostBuffer> logprob_host;
+    ops::LogprobRecord* host_logprobs = nullptr;
 
     // One pinned staging entry per lane (hidden + per-layer conv + per-layer recurrent) for
     // asynchronous checkpoint capture, plus the per-lane copy-completion events.
@@ -665,6 +674,16 @@ private:
                                        std::span<const std::uint32_t> counts);
     void validate_licensed_tokens(std::span<const TokenId> tokens) const;
     void mark_workspace_usage(std::size_t phase_bytes) noexcept;
+    // Row b of a round over `lanes` is scored when its request asked for log probabilities.
+    [[nodiscard]] ops::TokenLogprobRows logprob_rows(std::span<const std::uint32_t> lanes,
+                                                     std::uint32_t columns_per_row) const noexcept;
+    // Once the round body is enqueued: token_logprobs over its persistent logits [rows, C] and
+    // licensed `tokens` [C] (with per-row `counts`, or one column per row), then one copy of the
+    // round's records to the pinned host buffer. Enqueues nothing and returns an empty span when
+    // no row asked; the caller synchronizes before reading the records.
+    [[nodiscard]] std::span<const ops::LogprobRecord>
+    score_round(const ops::TokenLogprobRows& rows, std::size_t row_count, const Tensor& logits,
+                const Tensor& tokens, const Tensor* counts);
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                           std::span<const runtime::RoundBudget> budgets);

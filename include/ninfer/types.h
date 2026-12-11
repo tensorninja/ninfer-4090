@@ -344,7 +344,14 @@ struct ExecutionOptions {
     std::optional<std::string> adapter;
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
+    // Publish a TokenLogprob for every output token that produces published text. Engine rejects
+    // the request when the loaded target does not report `LoadSummary::logprobs_supported`.
+    bool logprobs = false;
+    // Ranked alternatives per scored token, in [0, kMaxTopLogprobs]. Nonzero requires `logprobs`.
+    std::uint32_t top_logprobs = 0;
 };
+
+inline constexpr std::uint32_t kMaxTopLogprobs = 20;
 
 struct OutputOptions {
     bool raw                     = false;
@@ -553,12 +560,44 @@ enum class FinishReason : std::uint8_t {
     RepetitionCycle,
 };
 
+struct TopLogprob {
+    TokenId id = 0;
+    float logprob = 0.0F;
+    std::string bytes; // the token's exact bytes, special tokens spelled out
+};
+
+// The score of one output token: log softmax of the target head's logits over the token domain
+// at temperature 1, after any LoRA correction and before penalties or top-k/top-p/min-p. It is
+// the model's own confidence, not the configured sampler's selection probability.
+//
+// Only a token that produced published text has an entry: none for an unpublished stop token, a
+// control marker such as </think>, or text a stop string stripped. `text_begin` and `text_end`
+// are the token's byte range within its channel's published text (GenerationResult::content or
+// ::reasoning, equally the concatenation of that channel's deltas). Tokens that split a UTF-8 code
+// point share the range of the text they complete together. A range that a stop string cut ends
+// at the cut. A consumer that moves published text elsewhere, such as a tool-call parser, drops
+// the entries whose range lies in the moved text.
+struct TokenLogprob {
+    TokenId id = 0;
+    OutputChannel channel = OutputChannel::Content;
+    float logprob = 0.0F;
+    std::string bytes;
+    std::vector<TopLogprob> top; // ranked, best first; `top_logprobs` entries
+    std::uint64_t text_begin = 0;
+    std::uint64_t text_end   = 0;
+};
+
 struct OutputDelta {
     OutputChannel channel = OutputChannel::Content;
     std::string text; // empty on the ToolCall channel
     // The call on the ToolCall channel: its name and complete arguments JSON. The id is empty;
     // the protocol that publishes the call assigns it.
     ToolCall tool_call;
+    // With ExecutionOptions::logprobs, the entries this delta releases, in token order: those
+    // whose published text is complete once this delta's text is sent. Every entry is on this
+    // delta's channel. A delta may carry entries and no text when their text left on an earlier
+    // delta: a stop string ended the output inside it, or a later token settled its scoring.
+    std::vector<TokenLogprob> logprobs;
 };
 
 // Prefill produces no output, so a long prompt leaves a streaming transport
@@ -762,6 +801,9 @@ struct GenerationResult {
     std::string reasoning;
     // The ToolCall channel's calls in order; always empty for a Qwen or Inkling tool-call format.
     std::vector<ToolCall> tool_calls;
+    // With ExecutionOptions::logprobs, every published entry of both channels in token order:
+    // the concatenation of the deltas' `logprobs`.
+    std::vector<TokenLogprob> logprobs;
     std::uint32_t reasoning_tokens     = 0;
     FinishReason finish_reason         = FinishReason::None;
     std::uint32_t reused_prompt_tokens = 0;
@@ -1382,6 +1424,8 @@ struct LoadSummary {
     // The loaded target serves embeddings, and image items in them (Vision enabled at startup).
     bool embeddings_supported       = false;
     bool embedding_images_supported = false;
+    // Generation requests may ask for token log probabilities (ExecutionOptions::logprobs).
+    bool logprobs_supported = false;
     // The Vision mode the Engine resolved at startup (never Auto) and why it chose that mode.
     VisionMode vision_mode = VisionMode::Off;
     std::string vision_mode_reason;

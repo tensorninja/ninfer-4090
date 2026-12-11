@@ -256,6 +256,8 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
     }
 
     io = qwen3_8::RoundState(backing, plan.persistent.round);
+    logprob_host.emplace(sizeof(ops::LogprobRecord) * io.logprob_columns);
+    host_logprobs = static_cast<ops::LogprobRecord*>(logprob_host->data());
     if (io.mtp.has_value() != (speculative_backend == SpeculativeBackend::Mtp)) {
         throw std::logic_error("round-state MTP extension does not match the sequence plan");
     }
@@ -744,6 +746,7 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         }
         materialize_sequence_kv(sequence, prompt_tokens, backend_materialized);
         install_sampling(sequence, request, request_plan.sampling);
+        request.logprobs    = request_plan.logprobs;
         sequence.rope_delta = prompt.rope_delta;
         set_device_i32(io.rope_delta, sequence.rope_delta);
 
@@ -1988,6 +1991,7 @@ void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& reques
     sequence.decision_state = false;
     sequence.kv.reset();
     request.lifecycle           = Lifecycle::Empty;
+    request.logprobs.reset();
     // A cleared lane holds no adapter-dependent state, so it must stop pinning the slot it used.
     sequence.adapter            = -1;
     sequence.execution_frontier = 0;
@@ -2731,6 +2735,65 @@ void ProgramImplCore::mark_workspace_usage(std::size_t phase_bytes) noexcept {
     workspace_logical_peak_bytes = std::max(workspace_logical_peak_bytes, phase_bytes);
 }
 
+ops::TokenLogprobRows ProgramImplCore::logprob_rows(std::span<const std::uint32_t> lanes,
+                                                    std::uint32_t columns_per_row) const noexcept {
+    ops::TokenLogprobRows rows{.cols_per_row = static_cast<std::int32_t>(columns_per_row)};
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+        const std::optional<std::uint32_t>& top = requests[lanes[row]].logprobs;
+        if (!top) { continue; }
+        rows.enabled |= 1U << row;
+        rows.top_n[row] = static_cast<std::int32_t>(*top);
+    }
+    return rows;
+}
+
+std::span<const ops::LogprobRecord>
+ProgramImplCore::score_round(const ops::TokenLogprobRows& rows, std::size_t row_count,
+                             const Tensor& logits, const Tensor& tokens, const Tensor* counts) {
+    if (rows.enabled == 0) { return {}; }
+    const auto per_row = static_cast<std::size_t>(rows.cols_per_row);
+    const std::size_t columns = row_count * per_row;
+    if (columns == 0 || columns > io.logprob_columns ||
+        static_cast<std::size_t>(logits.ne[1]) != columns ||
+        static_cast<std::size_t>(tokens.ne[0]) != columns ||
+        (counts != nullptr && static_cast<std::size_t>(counts->ne[0]) != row_count)) {
+        throw std::logic_error("round log probability readout does not match the round");
+    }
+    // The round body is complete in stream order, and its logits and tokens are persistent, so
+    // the Op takes the arena from its start.
+    mark_workspace_usage(workspace_plan.logprobs);
+    work.reset();
+    // One call covers whole rows of at most kTokenLogprobsMaxColumns columns.
+    const std::size_t rows_per_call =
+        std::max<std::size_t>(1, static_cast<std::size_t>(ops::kTokenLogprobsMaxColumns) / per_row);
+    for (std::size_t first = 0; first < row_count; first += rows_per_call) {
+        const std::size_t count = std::min(rows_per_call, row_count - first);
+        ops::TokenLogprobRows part{.cols_per_row = rows.cols_per_row};
+        for (std::size_t row = 0; row < count; ++row) {
+            part.top_n[row] = rows.top_n[first + row];
+            if ((rows.enabled >> (first + row)) & 1U) { part.enabled |= 1U << row; }
+        }
+        if (part.enabled == 0) { continue; }
+        const auto column = static_cast<std::int32_t>(first * per_row);
+        const auto width  = static_cast<std::int32_t>(count * per_row);
+        const Tensor part_logits = logits.slice(1, column, width);
+        const Tensor part_tokens = tokens.slice(0, column, width);
+        Tensor part_counts;
+        if (counts != nullptr) {
+            part_counts = counts->slice(0, static_cast<std::int32_t>(first),
+                                        static_cast<std::int32_t>(count));
+        }
+        ops::token_logprobs(part_logits, part_tokens, counts != nullptr ? &part_counts : nullptr,
+                             TextConfig::token_domain, part,
+                             io.logprob_records + first * per_row, work, device.stream);
+    }
+    work.reset();
+    CUDA_CHECK(cudaMemcpyAsync(host_logprobs, io.logprob_records,
+                               columns * sizeof(ops::LogprobRecord), cudaMemcpyDeviceToHost,
+                               device.stream));
+    return {host_logprobs, columns};
+}
+
 void ProgramImplCore::enqueue_dflash_context_append(std::span<const std::uint32_t> lanes,
                                                     std::span<const std::uint32_t> starts,
                                                     std::span<const std::uint32_t> counts) {
@@ -2845,6 +2908,10 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             adapter_selection(sequence.adapter),
             qwen3_8::TextPhase::Prefill,
             sequence.rope_delta};
+        if (request.logprobs) {
+            schedule_state.logprobs = {.rows   = logprob_rows(std::span(&sequence.lane, 1), 1),
+                                       .record = io.logprob_records};
+        }
 
         if (staged.mtp_bridge == MtpBridgeMode::BeforeSuffix) {
             if (staged.cursor != staged.base || staged.base == 0 ||
@@ -2986,6 +3053,11 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
         }
 
         copy_round_token();
+        if (schedule_state.logprobs.enabled()) {
+            CUDA_CHECK(cudaMemcpyAsync(host_logprobs, io.logprob_records,
+                                       sizeof(ops::LogprobRecord), cudaMemcpyDeviceToHost,
+                                       device.stream));
+        }
         std::array<TokenId, qwen3_8::kMtpDecodeMaximumDrafts> initial_drafts{};
         if (staged.prepare_mtp && staged.initial_mtp_extent != 0) {
             CUDA_CHECK(cudaMemcpyAsync(initial_drafts.data(), io.mtp->draft_tokens.data,
@@ -3055,7 +3127,12 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
         request.lifecycle = Lifecycle::Pending;
         return runtime::PrefillStepResult{
             .summary = summary,
-            .round   = runtime::GeneratedRound{.tokens = std::span<const TokenId>(host_tokens, 1)},
+            .round =
+                runtime::GeneratedRound{
+                    .tokens   = std::span<const TokenId>(host_tokens, 1),
+                    .logprobs = schedule_state.logprobs.enabled()
+                                    ? std::span<const ops::LogprobRecord>(host_logprobs, 1)
+                                    : std::span<const ops::LogprobRecord>()},
             .processed_prompt_tokens = processed_prompt_tokens,
             .complete                = true,
             .host_input_consumed     = host_input_consumed,
@@ -3139,8 +3216,11 @@ ProgramImplCore::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             tail_hidden_store};
 
         mark_workspace_usage(workspace_plan.ordinary_round);
-        schedule::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
-                                        envelope, executable);
+        const auto batch = static_cast<std::int32_t>(lanes.size());
+        schedule::ordinary_decode_batch(schedule_state, batch, envelope, executable);
+        const std::span<const ops::LogprobRecord> logprobs =
+            score_round(logprob_rows(lanes, 1), lanes.size(), io.ordinary->logits.slice(1, 0, batch),
+                        io.ordinary->sampled_tokens.slice(0, 0, batch), nullptr);
         device.synchronize();
 
         const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
@@ -3164,8 +3244,9 @@ ProgramImplCore::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             request.timings.decode_seconds += seconds;
         }
         return runtime::BatchedGeneratedRound{
-            .tokens = std::span<const TokenId>(ordinary_host_egress->sampled_tokens.data(),
-                                               lanes.size())};
+            .tokens   = std::span<const TokenId>(ordinary_host_egress->sampled_tokens.data(),
+                                                 lanes.size()),
+            .logprobs = logprobs};
     } catch (...) {
         try {
             device.synchronize();
@@ -3273,8 +3354,18 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                                  tail_hidden_store};
 
         mark_workspace_usage(workspace_plan.mtp_round);
-        schedule::mtp_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
-                                   draft_window, envelopes, executable);
+        const auto batch = static_cast<std::int32_t>(lanes.size());
+        schedule::mtp_decode_batch(schedule_state, batch, draft_window, envelopes, executable);
+        // Licensed position j of row b was sampled from target verify column j of that row.
+        const std::span<const ops::LogprobRecord> logprobs = [&] {
+            const qwen3_8::MtpDecodeState& frame = *io.mtp_decode;
+            const Tensor target_logits           = frame.target_logits.slice(2, 0, batch);
+            const Tensor counts                  = frame.licensed_counts.slice(0, 0, batch);
+            const auto columns = static_cast<std::int32_t>(width) * batch;
+            return score_round(logprob_rows(lanes, width), lanes.size(),
+                               target_logits.view({target_logits.ne[0], columns}),
+                               frame.licensed_tokens.slice(1, 0, batch).view({columns}), &counts);
+        }();
         device.synchronize();
 
         const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
@@ -3317,7 +3408,8 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                                    lanes.size() * width),
             .row_counts = std::span<const std::int32_t>(mtp_host_egress->licensed_counts.data(),
                                                         lanes.size()),
-            .row_stride = width};
+            .row_stride = width,
+            .logprobs   = logprobs};
     } catch (...) {
         try {
             device.synchronize();
@@ -3429,8 +3521,19 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                                                     tail_hidden_store};
 
         mark_workspace_usage(workspace_plan.dflash_round);
-        schedule::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
-                                      draft_window, envelopes, target_envelope, executable);
+        const auto batch = static_cast<std::int32_t>(lanes.size());
+        schedule::dflash_decode_batch(schedule_state, batch, draft_window, envelopes,
+                                      target_envelope, executable);
+        // Licensed position j of row b was sampled from target verify column j of that row.
+        const std::span<const ops::LogprobRecord> logprobs = [&] {
+            const qwen3_8::DFlashDecodeState& frame = *io.dflash_decode;
+            const Tensor target_logits              = frame.target_logits.slice(2, 0, batch);
+            const Tensor counts                     = frame.licensed_counts.slice(0, 0, batch);
+            const auto columns = static_cast<std::int32_t>(width) * batch;
+            return score_round(logprob_rows(lanes, width), lanes.size(),
+                               target_logits.view({target_logits.ne[0], columns}),
+                               frame.licensed_tokens.slice(1, 0, batch).view({columns}), &counts);
+        }();
         device.synchronize();
 
         const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
@@ -3473,7 +3576,8 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                                                    lanes.size() * width),
             .row_counts = std::span<const std::int32_t>(dflash_host_egress->licensed_counts.data(),
                                                         lanes.size()),
-            .row_stride = width};
+            .row_stride = width,
+            .logprobs   = logprobs};
     } catch (...) {
         try {
             device.synchronize();

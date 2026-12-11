@@ -66,6 +66,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
     configure_text_card(card, state.execution, state.sampling, state.current_state_slot,
                         state.turn_checkpoint_state_slot, state.mtp_proposal_extent,
                         state.adapter);
+    card.set_sampled_logprobs(state.logprobs);
     card.set_turn_checkpoint_hidden_output(state.turn_checkpoint_hidden);
     card.set_prefill_turn_checkpoint_frontier(
         turn_checkpoint_capture_frontier
@@ -97,6 +98,7 @@ prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt
     configure_text_card(card, state.execution, state.sampling, state.current_state_slot,
                         state.turn_checkpoint_state_slot, state.mtp_proposal_extent,
                         state.adapter);
+    card.set_sampled_logprobs(state.logprobs);
     card.set_turn_checkpoint_hidden_output(state.turn_checkpoint_hidden);
     card.set_prefill_turn_checkpoint_frontier(
         turn_checkpoint_capture_frontier
@@ -202,6 +204,11 @@ void sample_from_hidden(PrefillContext& state, const Tensor& hidden, std::int32_
     ops::sample(logits, state.execution.io.token, TextConfig::token_domain, state.sampling,
                 state.execution.io.pos, purpose, state.execution.work,
                 state.execution.device.stream);
+    if (state.logprobs.enabled()) {
+        ops::token_logprobs(logits, state.execution.io.token, nullptr, TextConfig::token_domain,
+                            state.logprobs.rows, state.logprobs.record, state.execution.work,
+                            state.execution.device.stream);
+    }
     state.execution.work.reset();
 }
 
