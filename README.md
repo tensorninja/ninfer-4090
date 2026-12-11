@@ -330,7 +330,7 @@ reuse and the continuation cache off. Concurrent decode samples a long math-reas
 | Decode, one stream, MTP with 2 draft tokens | **303.8 tok/s** at 70.2% acceptance |
 | Decode, 8 streams together, no drafter / MTP2 | 814.4 / **905.6 tok/s** |
 | Decode at 258K depth, greedy, no drafter / MTP2 | 169.7 / 301.4 tok/s |
-| Longest context | 262,144 tokens per request; 8 lanes with dynamic Vision share a 398,656-token KV pool, 291,200 with MTP2 |
+| Longest context | 262,144 tokens per request; 8 lanes with dynamic Vision share a 401,408-token KV pool, 293,696 with MTP2 |
 
 Only its 10 sparse-attention layers read the context, and only at the keys their indexer selects,
 so decode at 258K depth keeps 88% of the shallow rate. Three draft tokens decode no faster than
@@ -1400,7 +1400,7 @@ hf download tensorninja2/qwen4-35b-a3b-caveman-1 caveman-1.lora.ninfer \
 hf download tensorninja2/qwen4-35b-a3b-decision-1 qwen4-35b-a3b-decision-1.lora.ninfer \
   --local-dir lora/qwen4-35b-a3b
 ./build-sm89/apps/ninfer-serve models/qwen4_35b_a3b.ninfer --max-context 262144 \
-  --max-concurrency 8 --kv-dtype rk4v4 --spec mtp --draft-tokens 2 \
+  --max-concurrency 8 --kv-capacity auto --kv-dtype rk4v4 --spec mtp --draft-tokens 2 \
   --lora-dir lora/qwen4-35b-a3b --lora-slots 2
 ```
 
@@ -1410,7 +1410,7 @@ To serve your own adapter, convert its PEFT directory into the same directory:
 python3 -m tools.convert.qwen4_35b_a3b.convert_lora --adapter "$peft" \
   --out lora/qwen4-35b-a3b/my-adapter.lora.ninfer
 ./build-sm89/apps/ninfer-serve models/qwen4_35b_a3b.ninfer --max-context 262144 \
-  --max-concurrency 8 --kv-dtype rk4v4 --spec mtp --draft-tokens 2 \
+  --max-concurrency 8 --kv-capacity auto --kv-dtype rk4v4 --spec mtp --draft-tokens 2 \
   --lora-dir lora/qwen4-35b-a3b --lora-slots 2
 ```
 

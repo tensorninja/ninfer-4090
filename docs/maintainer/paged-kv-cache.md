@@ -117,7 +117,7 @@ per-allocation logical page capacity = L
 
 Explicit policy 使用 `M=ceil(K_main/P_main)`。Automatic policy 带有必须保留的 device headroom `R`，在
 权重加载并同步后查询剩余显存 `F`。`R` 未指定时取 Package 的 `automatic_kv_headroom_bytes`（Qwen3.8-27B、Qwen3.6-35B-A3B、Inkling 2 Mini 为
-1 GiB，Qwen4-35B-A3B 为 192 MiB）；CLI/server 总是使用该 target 默认值，Engine policy 可以显式指定。
+1 GiB，Qwen4-35B-A3B 为 176 MiB）；CLI/server 总是使用该 target 默认值，Engine policy 可以显式指定。
 Exact target 用同一个完整 physical candidate builder 得到：
 
 ```text
@@ -137,9 +137,16 @@ resolver 不维护模型维度或 bytes-per-token 公式，也不做 allocation 
 `R` 是 capacity solver 刻意不消费的 sizing headroom。CUDA allocator、context 和 module 的物理占用不全
 等同于 arena payload；因此 Instance 与 Graph 完整建立并同步后再次查询实际 free memory，并与 policy、
 planned slack 一起报告。1 GiB 默认值同时吸收这部分差值，并为同一 GPU 上后续的小额占用留下实际余量。Qwen4-35B-A3B 的
-192 MiB 让 8 lanes、`max_context=262,144`、`rk4v4` 在 24 GB 上启动，MTP K=1..3 亦然（v3 artifact 实测：
-无 MTP 时 Main pool 374,272 tokens、启动后剩余 0.27 GiB；MTP 时 269,056 tokens、启动后剩余 0.20–0.22 GiB，
-随后一次 38k-token prefill 期间最低 free 201 MiB）；它基本不给同一 GPU 上的其他进程留余量。
+176 MiB 让 8 lanes、`max_context=262,144`、`rk4v4`、MTP K=2 加 `--lora-slots 2` 在 24 GB 上启动；192 MiB
+时该配置差 4.07 MiB（minimum reservation 2,708,278,784 B，free-after-weights 2,905,341,952 B）。
+取值依据（2026-12-11，RTX 4090，v4 artifact，caveman-1 与 decision-1 两个 adapter，dynamic Vision）：
+先以 explicit `--kv-capacity 262144`（headroom 0，planned slack 187.93 MiB，即等同 ~188 MiB headroom）
+启动，启动后 free 238.75 MiB；随后一组压力负载（三轮各 8 个 ~32k-token prefill，caveman-1 chat 与
+decision-1 decisions 同时占用两个 slots（两者常驻，未发生换出），一次 dynamic Vision 图像，所有 chat 请求开启 top-20 logprobs）期间
+`nvidia-smi` 每 20 ms 采样，最低 free 235 MiB。运行时显存全部在启动时预留，负载下不增长。改为 176 MiB
+后同一命令以 `auto` 启动：Main pool 263,936 tokens，启动后 free 228.75 MiB，同一压力负载期间最低 free
+225 MiB。无 adapter 时：Vision `dynamic` K=0/K=2 为 401,408/293,696 tokens（启动后 free 264.75/190.75 MiB），
+Vision off 为 402,112/294,336 tokens。它基本不给同一 GPU 上的其他进程留余量。
 
 Engine 对外同时报告 configured `max_context` 和 resolved `kv_capacity=M*P_main`。最后一个 physical page
 的 rounding tail 只属于 storage padding，不能让 sequence frontier 超过 `S`。Admission 以 page-group
