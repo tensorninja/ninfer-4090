@@ -211,10 +211,10 @@ export const TEMPLATES: ChatTemplate[] = [
   template(
     'sign',
     'Read a sign',
-    'Check the transcription before interpreting the sign.',
+    'Check that the reading rests on what the sign shows.',
     imagePrompt(
       images.trainSign,
-      'Transcribe the sign line by line. Mark unreadable characters with [?], then explain what a passenger should do.',
+      'What does this sign tell a passenger? Quote any text on it exactly, or say that it has none, and name the visual details your reading rests on.',
     ),
     { requirements: ['vision'] },
   ),
