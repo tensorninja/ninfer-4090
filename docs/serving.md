@@ -47,8 +47,9 @@ tokens; two is the recommended setting. It drafts with the full output head, so 
 `--lm-head-draft`, and it rejects DFlash and `--kv-dtype rk2v4-e8`. With `--lora-dir` it serves
 generative adapters and decision adapters
 ([adapter authority](maintainer/qwen4-35b-a3b-lora-adapters.md)). The MTP layer drafts from the
-base weights and the target verifies with the adapter. It serves no embeddings, and no trained
-Qwen4 adapter is published yet. Its reasoning-effort mapping is under
+base weights and the target verifies with the adapter. It serves no embeddings. The test adapter
+`qwen4-35b-a3b-caveman-1` and the decision adapter `qwen4-35b-a3b-decision-1` are on Hugging
+Face. Its reasoning-effort mapping is under
 [OpenAI Chat Completions](#openai-chat-completions) and its token-id tool calls under
 [Tool calls](#tool-calls). The artifact keeps its 10.13 GiB n-gram table in pinned host RAM, so
 the host needs that much free memory on top of the device weights:

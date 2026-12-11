@@ -41,11 +41,14 @@ NInfer reads the `.ninfer` file directly. PEFT, Transformers, and GGUF loaders c
 
 ## Use it
 
-The adapter needs [NInfer-4090](https://github.com/tensorninja/ninfer-4090) and its
-`qwen4-35b-a3b` artifact. Keep only Qwen4-35B-A3B adapters in `lora/qwen4-35b-a3b/`. The server
-rejects adapters for another base model.
+The adapter needs [NInfer-4090](https://github.com/tensorninja/ninfer-4090) and the
+[Qwen4-35B-A3B NInfer artifact](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer). Keep only
+Qwen4-35B-A3B adapters in `lora/qwen4-35b-a3b/`. The server rejects adapters for another base
+model.
 
 ```bash
+hf download tensorninja2/qwen4-35b-a3b-decision-1 qwen4-35b-a3b-decision-1.lora.ninfer \
+  --local-dir lora/qwen4-35b-a3b
 ./build-sm89/apps/ninfer-serve models/qwen4_35b_a3b.ninfer --kv-dtype bf16 \
   --max-context 32768 --max-concurrency 4 --lora-dir lora/qwen4-35b-a3b --lora-slots 2
 ```

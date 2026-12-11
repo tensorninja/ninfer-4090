@@ -68,14 +68,6 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/
 Requests for the base model and for other adapters can run in the same decode batch. See
 [Load LoRA adapters per request](https://github.com/tensorninja/ninfer-4090#load-lora-adapters-per-request).
 
-## Best with Caudra
-
-Any agent that speaks the OpenAI or Anthropic APIs can use the adapter by its model name. For the
-most native experience, use [Caudra](https://caudra.ai), the coding agent from the author of
-NInfer-4090. With the `ninfer-4090` provider from
-[Use it from Caudra](https://github.com/tensorninja/ninfer-4090#use-it-from-caudra), Caudra
-discovers the adapter, and you select it as `ninfer-4090/qwen3.8-27b-caveman-1` in `/model`.
-
 ## Training
 
 QLoRA on an NF4-quantized Qwen3.8-27B base: PEFT modules `q_proj`, `k_proj`, `v_proj`, `o_proj`,

@@ -70,16 +70,22 @@ the live prefill rate that NInfer streams while it reads the prompt.
   `qwen3.8-27b-decision-2` by +0.4 points [−1.1, +1.9].
   [Decision-2 adapters](#decision-2-adapters) and
   [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions)
-- **Eight adapters on Hugging Face.** Each model has a caveman test adapter, its decision-1
-  and decision-2 adapters, and an embedding adapter. The Docker image serves the four Qwen3.8-27B
+- **Ten adapters on Hugging Face.** Qwen3.8-27B and Inkling 2 Mini each have a caveman test
+  adapter, decision-1 and decision-2 adapters, and an embedding adapter. Qwen4-35B-A3B has a
+  caveman test adapter and its decision-1 adapter. The Docker image serves the four Qwen3.8-27B
   adapters.
-  [Qwen3.8-27B adapters](#get-the-qwen38-27b-adapters) and
-  [Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions)
+  [Qwen3.8-27B adapters](#get-the-qwen38-27b-adapters),
+  [Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions) and
+  [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions)
 
 ## Changelog
 
 Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
 
+- 2026-12-11: The Qwen4-35B-A3B artifact is on Hugging Face as
+  [tensorninja2/Qwen4-35B-A3B-NInfer](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer),
+  with the adapters `qwen4-35b-a3b-caveman-1` and `qwen4-35b-a3b-decision-1`.
+  [Qwen4-35B-A3B](#qwen4-35b-a3b)
 - 2026-12-11: `qwen4-35b-a3b-decision-1` is the first trained Qwen4 decision adapter, on the
   decision-2 mix. On the hard and devtools panels its accuracy differs from
   `qwen3.8-27b-decision-2`'s by +0.4 points [−1.1, +1.9], and it answers none of 110 unknowable
@@ -976,6 +982,7 @@ encoder, the MTP head, the tokenizer, and the chat template.
 | Qwen3.8-27B | [tensorninja2/Qwen3.8-27B-NInfer](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer) | `qwen3_8_27b.ninfer` | 16.96 GiB |
 | Qwen3.8-27B with the DFlash 2 drafter | [tensorninja2/Qwen3.8-27B-NInfer](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer) | `qwen3_8_27b.dflash2.ninfer` | 18.09 GiB |
 | Inkling 2 Mini | [tensorninja2/Inkling-2-Mini-NInfer](https://huggingface.co/tensorninja2/Inkling-2-Mini-NInfer) | `inkling2_mini.ninfer` | 18.80 GiB |
+| Qwen4-35B-A3B | [tensorninja2/Qwen4-35B-A3B-NInfer](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer) | `qwen4_35b_a3b.ninfer` | 31.34 GiB |
 
 Download it into `models/`, where every command in this README expects it, and check its SHA-256:
 
@@ -1322,12 +1329,25 @@ levels and tool-call tokens, LoRA adapters, and both decision APIs. It serves no
 it has no DFlash. Its KV passes the quality gate on `bf16`, `int8`, `rk8v4` and `rk4v4`, and it
 refuses `rk2v4-e8` at startup. Its numbers are under [Qwen4-35B-A3B speed](#qwen4-35b-a3b-speed).
 
-The default build includes it. There is no published artifact, so convert the checkpoint
-(`Qwen/Qwen4-35B-A3B`) yourself. Calibration measures per-column importance on a JSONL
-conversation corpus in the format `tools/convert/qwen3_8_27b/calibrate.py` describes. Conversion
-then quantizes the routed experts to 4-bit gate/up and 5-bit down and the dense projections to 8
-bits, and keeps Vision in BF16. The converter needs a GPU with more than 10 GiB free, and both steps
-need Python with `torch`, `safetensors` and a `transformers` that has the `qwen4_moe` model:
+The default build includes it. Download the 31.34 GiB artifact from
+[tensorninja2/Qwen4-35B-A3B-NInfer](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer) and
+check its SHA-256:
+
+```bash
+hf download tensorninja2/Qwen4-35B-A3B-NInfer qwen4_35b_a3b.ninfer --local-dir models
+printf '%s  %s\n' \
+  59994802452fc867cce4a16d17f1c350609e6c744a1eee953f69fa100765cc01 \
+  models/qwen4_35b_a3b.ninfer | sha256sum --check
+```
+
+To build a file yourself, convert the checkpoint (`Qwen/Qwen4-35B-A3B`). Calibration measures
+per-column importance on a JSONL conversation corpus in the format
+`tools/convert/qwen3_8_27b/calibrate.py` describes. Conversion then quantizes the routed experts to
+4-bit gate/up and 5-bit down and the dense projections to 8 bits, and keeps Vision in BF16. The
+converter needs a GPU with more than 10 GiB free, and both steps need Python with `torch`,
+`safetensors` and a `transformers` that has the `qwen4_moe` model. The published file used a
+524,288-token corpus of agentic, chat, code and reasoning conversations, so a file built from
+another corpus has a different SHA-256:
 
 ```bash
 python3 -m tools.convert.qwen4_35b_a3b.calibrate --model models/Qwen4-35B-A3B \
@@ -1363,10 +1383,24 @@ qualification.
 ### Qwen4-35B-A3B adapters and decisions
 
 Qwen4-35B-A3B serves generative LoRA adapters and decision adapters the way Qwen3.8-27B does,
-from its own adapter directory. Two trained adapters exist but are not published yet: the test
-adapter [`qwen4-35b-a3b-caveman-1`](model-cards/qwen4-35b-a3b-caveman-1/README.md) and the
-decision adapter [`qwen4-35b-a3b-decision-1`](model-cards/qwen4-35b-a3b-decision-1/README.md).
-To serve your own, convert its PEFT directory:
+from its own adapter directory:
+
+| Adapter | What it does | File |
+|---|---|---|
+| [`qwen4-35b-a3b-caveman-1`](https://huggingface.co/tensorninja2/qwen4-35b-a3b-caveman-1) | Test adapter with no real-world use. The model answers in terse caveman speech with a pirate accent. Rank 16 on all 13 sites. | `caveman-1.lora.ninfer`, 42 MB |
+| [`qwen4-35b-a3b-decision-1`](https://huggingface.co/tensorninja2/qwen4-35b-a3b-decision-1) | Current decision adapter. Rank-16 LoRA on all 13 sites plus a pointer head, temperature 1.823. | `qwen4-35b-a3b-decision-1.lora.ninfer`, 45 MB |
+
+```bash
+hf download tensorninja2/qwen4-35b-a3b-caveman-1 caveman-1.lora.ninfer \
+  --local-dir lora/qwen4-35b-a3b
+hf download tensorninja2/qwen4-35b-a3b-decision-1 qwen4-35b-a3b-decision-1.lora.ninfer \
+  --local-dir lora/qwen4-35b-a3b
+./build-sm89/apps/ninfer-serve models/qwen4_35b_a3b.ninfer --max-context 262144 \
+  --max-concurrency 8 --kv-dtype rk4v4 --spec mtp --draft-tokens 2 \
+  --lora-dir lora/qwen4-35b-a3b --lora-slots 2
+```
+
+To serve your own adapter, convert its PEFT directory into the same directory:
 
 ```bash
 python3 -m tools.convert.qwen4_35b_a3b.convert_lora --adapter "$peft" \
@@ -1484,12 +1518,11 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
   runs.
 - **Inkling 2 Mini has no video and no MTP.** It drafts with DSpark and takes images only. The
   Docker image does not download its artifact, so you download it and mount it. Its context stops at 262,144 tokens although the checkpoint advertises 1,048,576.
-- **Qwen4-35B-A3B has no embeddings, DFlash or trained adapters.** It serves LoRA and decision
-  adapters, but none is published yet. It refuses `rk2v4-e8` and has no published artifact or
-  Docker download.
-  It needs 10.13 GiB of free host RAM for its n-gram table. Against the FP32 checkpoint its stored
-  weights score a mean KLD of 0.01999, against 0.01279 for the BF16 checkpoint. That misses the
-  project's relative storage rule, as every 4-bit file measured does, Unsloth's UD-IQ4_NL included.
+- **Qwen4-35B-A3B has no embeddings or DFlash.** It refuses `rk2v4-e8`, and the Docker image does
+  not download its artifact, so you download it and mount it. It needs 10.13 GiB of free host RAM
+  for its n-gram table. Against the FP32 checkpoint its stored weights score a mean KLD of
+  0.01999, against 0.01279 for the BF16 checkpoint. That misses the project's relative storage
+  rule, as every 4-bit file measured does, Unsloth's UD-IQ4_NL included.
 - **Inkling 2 Mini decision probabilities are looser.** Its 4-bit expert activations compound over
   48 layer visits, so one question's probability can move by up to about 0.5 between equivalent
   evaluations. [Decision fidelity](#decision-fidelity-depends-on-the-kv-mode)

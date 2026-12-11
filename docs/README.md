@@ -28,7 +28,7 @@ semantics, including zero values.
 | Qwen3.8-27B | `groupwise-int` | [Hugging Face](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer) | [model card](../model-cards/Qwen3.8-27B-NInfer/README.md) |
 | Qwen3.6-35B-A3B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) | [model card](../model-cards/Qwen3.6-35B-A3B-NInfer/README.md) |
 | Inkling 2 Mini | `native` | [Hugging Face](https://huggingface.co/tensorninja2/Inkling-2-Mini-NInfer) | [model card](../model-cards/Inkling-2-Mini-NInfer/README.md) |
-| Qwen4-35B-A3B | `groupwise-int` | not published; [convert it](maintainer/qwen4-35b-a3b-artifact.md#12-conversion) | |
+| Qwen4-35B-A3B | `groupwise-int` | [Hugging Face](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer) | [model card](../model-cards/Qwen4-35B-A3B-NInfer/README.md) |
 
 The Qwen3.8-27B `groupwise-int` repository also holds `qwen3_8_27b.dflash2.ninfer`, the same
 artifact with the opt-in DFlash 2 drafter.

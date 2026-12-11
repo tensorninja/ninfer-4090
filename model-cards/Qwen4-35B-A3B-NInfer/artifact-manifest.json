@@ -1,0 +1,85 @@
+{
+  "schema": "ninfer.artifact-manifest",
+  "schema_version": 1,
+  "artifact": {
+    "filename": "qwen4_35b_a3b.ninfer",
+    "bytes": 33646850304,
+    "sha256": "59994802452fc867cce4a16d17f1c350609e6c744a1eee953f69fa100765cc01",
+    "container_version": 2,
+    "model_id": "qwen4-35b-a3b",
+    "weights_id": "groupwise-int",
+    "target_key": "qwen4_35b_a3b"
+  },
+  "source": {
+    "base": {
+      "repo_id": "Qwen/Qwen4-35B-A3B",
+      "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+      "license": "Apache-2.0"
+    }
+  },
+  "conversion": {
+    "recipe_id": "qwen4_35b_a3b-v4",
+    "converter_repository": "https://github.com/tensorninja/ninfer-4090",
+    "converter_revision": "681eb1fb23dfa4143b0123f0f1da74cc9ff0aba9",
+    "routed_expert_formats": {
+      "gate_up": "NL4B256_F16S",
+      "down": "Q5G64_F16S"
+    },
+    "ple_table": {
+      "format": "Q4G64_F16S",
+      "layout": "row-record-k128-v1",
+      "placement": "MappedHost"
+    },
+    "calibration": {
+      "importance": {
+        "sha256": "7c1cdc2cda8e9a7ac4b262f992dd52aff10371ab9aca9b8d771992c9011550d9",
+        "weighted_objects": 419
+      },
+      "corpus": {
+        "sha256": "8d3eed573cd102c1a243644acc0253e12588bae1f792a052a5d9b2de60535b23"
+      },
+      "calibration_tokens": 524288,
+      "domains": [
+        "agentic",
+        "chat",
+        "code",
+        "reasoning"
+      ]
+    }
+  },
+  "runtime": {
+    "repository": "https://github.com/tensorninja/ninfer-4090",
+    "minimum_revision": "edc55563795badad371b4d66ba980dcc50a2d767",
+    "cuda_architecture": "sm_89"
+  },
+  "inventory": {
+    "objects": 1166,
+    "tensors": 1161,
+    "resources": 5,
+    "formats": {
+      "BF16": 658,
+      "FP32": 82,
+      "NL4B256_F16S": 41,
+      "Q4G64_F16S": 1,
+      "Q5G64_F16S": 41,
+      "Q6G64_F16S": 1,
+      "W8G32_F16S": 337
+    },
+    "layouts": {
+      "contiguous-le-v1": 740,
+      "row-record-k128-v1": 1,
+      "row-split-k128-v1": 379,
+      "superblock-k256-v1": 41
+    },
+    "encodings": {
+      "raw-bytes-v1": 5
+    },
+    "bytes": {
+      "tensor": 33633341920,
+      "resource": 13313756,
+      "object": 33646655676,
+      "payload_span": 33646665984,
+      "alignment": 10308
+    }
+  }
+}

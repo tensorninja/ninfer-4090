@@ -42,11 +42,14 @@ request that names it visibly gets the adapted weights. Do not use it for real w
 
 ## Use it
 
-The adapter needs NInfer-4090 and its `qwen4-35b-a3b` artifact. Put the adapter in a directory
-that holds only Qwen4-35B-A3B adapters, because the pool rejects adapters converted for another
-model:
+The adapter needs NInfer-4090 and the
+[Qwen4-35B-A3B NInfer artifact](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer). Put the
+adapter in a directory that holds only Qwen4-35B-A3B adapters, because the pool rejects adapters
+converted for another model:
 
 ```bash
+hf download tensorninja2/qwen4-35b-a3b-caveman-1 caveman-1.lora.ninfer \
+  --local-dir lora/qwen4-35b-a3b
 ./build-sm89/apps/ninfer-serve models/qwen4_35b_a3b.ninfer --kv-dtype rk4v4 \
   --spec mtp --draft-tokens 2 --lora-dir lora/qwen4-35b-a3b --lora-slots 2
 ```

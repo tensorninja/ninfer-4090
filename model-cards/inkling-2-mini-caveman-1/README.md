@@ -75,14 +75,6 @@ selected adapter costs about 7% of decode and 8% of prefill. An adapter pool als
 KV capacity: one attention chat adapter took `rk4v4` with four lanes from 420,480 to 390,336
 tokens. See [LoRA cost](https://github.com/tensorninja/ninfer-4090/blob/tensorninja/docs/performance.md#lora-adapters).
 
-## Best with Caudra
-
-Any agent that speaks the OpenAI or Anthropic APIs can use the adapter by its model name. For the
-most native experience, use [Caudra](https://caudra.ai), the coding agent from the author of
-NInfer-4090. With the `ninfer-4090` provider from
-[Use it from Caudra](https://github.com/tensorninja/ninfer-4090#use-it-from-caudra), Caudra
-discovers the adapter, and you select it as `ninfer-4090/inkling-2-mini-caveman-1` in `/model`.
-
 ## Conversion
 
 `tools/convert/inkling2_mini/convert_lora.py` converted the PEFT directory, LoRA at rank 16 and
