@@ -27,7 +27,7 @@ class InklingToolCallStream {
 public:
     explicit InklingToolCallStream(std::size_t max_name_length, ToolCallEvents* events = nullptr);
 
-    void feed(std::string_view text);
+    void feed(std::string_view text, std::span<const TokenLogprob> scores = {});
     // Resolves every pending decision as end of output and returns the accumulated result. A
     // call the output ended inside stays Incomplete with exactly the arguments already emitted.
     [[nodiscard]] ToolCallStreamResult finish();
@@ -51,7 +51,7 @@ private:
     bool step_discard();
 
     void begin_call(std::string name);
-    void emit_content(std::string_view text);
+    void emit_content(std::string_view text, std::size_t begin);
     void emit_arguments(std::string_view delta);
     void discard(std::string_view text) noexcept;
 
@@ -67,6 +67,8 @@ private:
     bool at_end_         = false;
     bool finished_       = false;
     ToolCallStreamResult result_;
+    ParsedContent content_;
+    std::size_t received_ = 0;
 };
 
 } // namespace ninfer::serve

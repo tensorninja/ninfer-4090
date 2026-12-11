@@ -283,11 +283,12 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
             try {
                 write_stream_items(sink, *stream, stream->encoder->start());
                 StreamSink output;
-                output.on_reasoning = [&](const std::string& text) {
-                    write_stream_items(sink, *stream, stream->encoder->reasoning_delta(text));
+                output.on_reasoning = [&](const std::string& text, auto scores) {
+                    write_stream_items(sink, *stream,
+                                       stream->encoder->reasoning_delta(text, scores));
                 };
-                output.on_content = [&](const std::string& text) {
-                    write_stream_items(sink, *stream, stream->encoder->content_delta(text));
+                output.on_content = [&](const std::string& text, auto scores) {
+                    write_stream_items(sink, *stream, stream->encoder->content_delta(text, scores));
                 };
                 output.on_tool_call_begin = [&](std::size_t index, const ToolCall& call) {
                     write_stream_items(sink, *stream, stream->encoder->tool_call_begin(index, call));

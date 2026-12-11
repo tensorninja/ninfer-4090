@@ -19,7 +19,7 @@
 
 namespace ninfer::serve {
 
-inline constexpr int kRequestLogSchemaVersion        = 28;
+inline constexpr int kRequestLogSchemaVersion        = 29;
 inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log";
 
 // The --kv-dtype spelling of a KV storage.
@@ -68,6 +68,7 @@ struct RequestLogContext {
     // digests are the same routed session, different digests are different sessions.
     std::string prompt_cache_key_digest;
     ninfer::ResolvedSamplingParameters sampling;
+    std::optional<std::uint32_t> logprobs;
 };
 
 // A decision as submitted: the protocol and model it names, the decision adapter that answers it,

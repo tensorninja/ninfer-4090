@@ -54,6 +54,7 @@ struct GenerationMetrics {
 struct GenerationOutcome {
     std::string text;
     std::string reasoning;
+    std::vector<TokenLogprob> logprobs;
     // Calls parsed from a tool-capable request's output, each Complete or cut short Incomplete.
     std::vector<ToolCall> tool_calls;
     // Non-whitespace output the parser dropped after the first call (see ToolCallStreamResult).
@@ -74,8 +75,9 @@ struct GenerationOutcome {
 // (id and name), argument deltas that concatenate to its arguments_json, and end only once the
 // model closed it; the terminal outcome carries the same content and calls.
 struct StreamSink {
-    std::function<void(const std::string& delta_text)> on_content;
-    std::function<void(const std::string& delta_text)> on_reasoning;
+    using TextCallback = std::function<void(const std::string&, std::span<const TokenLogprob>)>;
+    TextCallback on_content;
+    TextCallback on_reasoning;
     std::function<void(std::size_t index, const ToolCall& call)> on_tool_call_begin;
     std::function<void(std::size_t index, const std::string& delta)> on_tool_call_arguments;
     std::function<void(std::size_t index, const ToolCall& call)> on_tool_call_end;
@@ -133,7 +135,8 @@ public:
 
     [[nodiscard]] RequestLimits request_limits() const noexcept {
         return {.default_max_tokens       = options_.default_max_tokens,
-                .numeric_reasoning_effort = prompt_capabilities_.reasoning_effort.numeric};
+                .numeric_reasoning_effort = prompt_capabilities_.reasoning_effort.numeric,
+                .logprobs_supported       = logprobs_supported_};
     }
 
     [[nodiscard]] bool media_enabled() const noexcept {
@@ -225,6 +228,7 @@ private:
     ninfer::PromptCapabilities prompt_capabilities_;
     bool decision_images_supported_  = false;
     bool embedding_images_supported_ = false;
+    bool logprobs_supported_         = false;
     // The Engine's startup-resolved mode; options_.vision_mode may still be Auto.
     ninfer::VisionMode vision_mode_ = ninfer::VisionMode::Off;
     std::shared_ptr<RequestCapacity> request_capacity_;

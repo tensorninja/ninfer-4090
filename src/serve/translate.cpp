@@ -220,6 +220,8 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.requested_output_tokens = static_cast<std::uint32_t>(request.max_tokens);
     options.execution.allow_prefix_reuse      = server.allow_prefix_reuse;
     options.execution.routing_hint            = request.prompt_cache_routing_hint;
+    options.execution.logprobs                = request.logprobs.has_value();
+    options.execution.top_logprobs            = request.logprobs.value_or(0);
     if (!request.adapter.empty()) { options.execution.adapter = request.adapter; }
     options.execution.sampling =
         resolve_sampling_overrides(request.sampling, server,

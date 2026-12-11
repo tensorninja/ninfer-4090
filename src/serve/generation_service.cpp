@@ -320,13 +320,14 @@ public:
             native->call(delta.tool_call);
             return;
         }
-        if (delta.text.empty()) { return; }
+        if (delta.text.empty() && delta.logprobs.empty()) { return; }
         if (delta.channel == ninfer::OutputChannel::Reasoning) {
-            if (sink_->on_reasoning) { sink_->on_reasoning(delta.text); }
+            if (sink_->on_reasoning) { sink_->on_reasoning(delta.text, delta.logprobs); }
         } else if (tool_stream_) {
-            std::visit([&](auto& parser) { parser.feed(delta.text); }, *tool_stream_);
+            std::visit([&](auto& parser) { parser.feed(delta.text, delta.logprobs); },
+                       *tool_stream_);
         } else if (sink_->on_content) {
-            sink_->on_content(delta.text);
+            sink_->on_content(delta.text, delta.logprobs);
         }
     }
 
@@ -340,8 +341,8 @@ public:
     }
 
 private:
-    void content(std::string_view text) override {
-        if (sink_->on_content) { sink_->on_content(std::string(text)); }
+    void content(std::string_view text, std::span<const TokenLogprob> scores) override {
+        if (sink_->on_content) { sink_->on_content(std::string(text), scores); }
     }
 
     void tool_call_begin(std::size_t index, const ToolCall& call) override {
@@ -407,6 +408,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     const ninfer::LoadSummary load = engine_->load_summary();
     decision_images_supported_     = load.decision_images_supported;
     embedding_images_supported_    = load.embedding_images_supported;
+    logprobs_supported_            = load.logprobs_supported;
     vision_mode_                   = load.vision_mode;
     request_capacity_    = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.max_concurrency) + options_.max_pending_requests);
@@ -580,6 +582,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     GenerationOutcome outcome;
     outcome.text              = std::move(result.content);
     outcome.reasoning         = std::move(result.reasoning);
+    outcome.logprobs          = std::move(result.logprobs);
     outcome.prompt_tokens     = static_cast<int>(result.prompt.prompt_tokens);
     outcome.completion_tokens = static_cast<int>(result.generated_token_ids.size());
     outcome.reasoning_tokens  = static_cast<int>(result.reasoning_tokens);
@@ -623,7 +626,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
             ToolParser parser = make_tool_parser(prompt_capabilities_.tool_call_format, prepared);
             parsed            = std::visit(
                 [&](auto& stream) {
-                    stream.feed(outcome.text);
+                    stream.feed(outcome.text, outcome.logprobs);
                     if constexpr (std::is_same_v<std::decay_t<decltype(stream)>,
                                                  NativeToolCallStream>) {
                         for (const ninfer::ToolCall& call : result.tool_calls) {
@@ -635,6 +638,11 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
                 parser);
         }
         outcome.text                      = std::move(parsed.content);
+        std::erase_if(outcome.logprobs,
+                      [](const auto& entry) { return entry.channel == OutputChannel::Content; });
+        outcome.logprobs.insert(outcome.logprobs.end(),
+                                std::make_move_iterator(parsed.logprobs.begin()),
+                                std::make_move_iterator(parsed.logprobs.end()));
         outcome.tool_calls                = std::move(parsed.tool_calls);
         outcome.tool_call_discarded_bytes = parsed.discarded_bytes;
     }

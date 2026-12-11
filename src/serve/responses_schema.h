@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -104,8 +105,10 @@ public:
 
     std::vector<std::string> start();
     std::vector<std::string> prompt_progress(const ninfer::PromptProgress& progress);
-    std::vector<std::string> reasoning_delta(const std::string& text);
-    std::vector<std::string> content_delta(const std::string& text);
+    std::vector<std::string> reasoning_delta(const std::string& text,
+                                             std::span<const TokenLogprob> scores = {});
+    std::vector<std::string> content_delta(const std::string& text,
+                                           std::span<const TokenLogprob> scores = {});
     std::vector<std::string> tool_call_begin(std::size_t index, const ToolCall& call);
     std::vector<std::string> tool_call_arguments(std::size_t index, const std::string& delta);
     std::vector<std::string> tool_call_end(std::size_t index, const ToolCall& call);

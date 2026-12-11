@@ -276,7 +276,10 @@ ParsedMessage parse_message_item(const Json& item, std::size_t index) {
                 }
                 // Empty output metadata arrays are emitted on replay by common AI SDK clients.
                 require_empty_array_noop(value, "annotations", "input.message.content");
-                require_empty_array_noop(value, "logprobs", "input.message.content");
+                if (value.contains("logprobs") && !value.at("logprobs").is_null() &&
+                    !value.at("logprobs").is_array()) {
+                    bad_request("output_text.logprobs must be an array", "input");
+                }
                 append_text(value.at("text").get<std::string>(), type,
                             parse_prompt_cache_breakpoint(value, "input.message.content"));
             } else if (type == "input_image") {
@@ -344,7 +347,8 @@ std::string parse_reasoning_item(const Json& item, Json& canonical) {
         }
         for (const Json& part : item.at("summary")) {
             if (part.is_object()) {
-                reject_unknown_non_null_fields(part, {"type", "text"}, "input.reasoning.summary");
+                reject_unknown_non_null_fields(part, {"type", "text", "logprobs"},
+                                               "input.reasoning.summary");
             }
             if (!part.is_object() || !part.contains("type") || !part.at("type").is_string() ||
                 part.at("type").get<std::string>() != "summary_text" || !part.contains("text") ||
@@ -812,12 +816,6 @@ void reject_server_managed_features(const Json& body) {
                         "parallel_tool_calls_not_supported");
         }
     }
-    if (body.contains("top_logprobs") && !body.at("top_logprobs").is_null()) {
-        const std::optional<int> value = optional_int(body, "top_logprobs");
-        if (!value || *value != 0) {
-            bad_request("top_logprobs is not supported", "top_logprobs", "logprobs_not_supported");
-        }
-    }
     if (body.contains("truncation") && !body.at("truncation").is_null()) {
         if (!body.at("truncation").is_string() ||
             body.at("truncation").get<std::string>() != "disabled") {
@@ -932,18 +930,19 @@ ResponsesRequest parse_request_impl(const Json& body, const RequestLimits& limit
             }
         }
     }
+    bool score = false;
     if (body.contains("include") && !body.at("include").is_null()) {
         if (!body.at("include").is_array()) { bad_request("include must be an array", "include"); }
-        if (body.at("include").empty()) {
-            // An empty include list requests no optional fields.
-        } else if (body.at("include").size() != 1 || !body.at("include").at(0).is_string() ||
-                   body.at("include").at(0).get<std::string>() != "reasoning.encrypted_content") {
-            bad_request("include only supports reasoning.encrypted_content", "include",
-                        "include_not_supported");
+        for (const auto& field : body.at("include")) {
+            if (field == "message.output_text.logprobs") {
+                score = true;
+            } else if (field != "reasoning.encrypted_content") {
+                bad_request("unsupported Responses include field", "include",
+                            "include_not_supported");
+            }
         }
-        // AI SDK requests this field for store:false replay. NInfer always returns public
-        // summary_text instead, so the recognized hint intentionally has no effect.
     }
+    out.generation.logprobs = parse_openai_logprobs(body, score, limits, "include");
     validate_metadata(body, out);
     parse_tools(body, out);
     parse_tool_choice(body, out);
@@ -1044,12 +1043,12 @@ Json response_common(const std::string& id, std::int64_t created_at,
         {"text", Json{{"format", Json{{"type", "text"}}}}},
         {"tool_choice", request.tool_choice},
         {"tools", request.tools},
-        {"top_logprobs", 0},
+        {"top_logprobs", request.generation.logprobs.value_or(0)},
         {"top_p", runtime.top_p},
         {"truncation", "disabled"}};
 }
 
-std::vector<Json> output_items(const GenerationOutcome& outcome) {
+std::vector<Json> output_items(const GenerationOutcome& outcome, bool scored) {
     std::vector<Json> items;
     const std::string item_status =
         response_status(outcome.finish_reason) == "completed" ? "completed" : "incomplete";
@@ -1060,6 +1059,10 @@ std::vector<Json> output_items(const GenerationOutcome& outcome) {
                      {"summary",
                       Json::array({Json{{"type", "summary_text"}, {"text", outcome.reasoning}}})}};
         items.push_back(std::move(item));
+        if (scored) {
+            items.back()["summary"][0]["logprobs"] =
+                logprob_entries(outcome.logprobs, OutputChannel::Reasoning);
+        }
     }
 
     if (!outcome.text.empty() || outcome.tool_calls.empty()) {
@@ -1071,6 +1074,10 @@ std::vector<Json> output_items(const GenerationOutcome& outcome) {
                              {"content", Json::array({Json{{"type", "output_text"},
                                                            {"annotations", Json::array()},
                                                            {"text", outcome.text}}})}});
+        if (scored) {
+            items.back()["content"][0]["logprobs"] =
+                logprob_entries(outcome.logprobs, OutputChannel::Content);
+        }
     }
 
     for (const ToolCall& call : outcome.tool_calls) {
@@ -1214,7 +1221,8 @@ BuiltResponse make_response_object(const std::string& id, std::int64_t created_a
                                    const ResponsesRequest& request,
                                    const ResponsesRuntimeValues& runtime,
                                    const GenerationOutcome& outcome) {
-    return build_response(id, created_at, request, runtime, outcome, output_items(outcome));
+    return build_response(id, created_at, request, runtime, outcome,
+                          output_items(outcome, request.generation.logprobs.has_value()));
 }
 
 std::string make_response_input_tokens_body(int input_tokens) {
@@ -1246,6 +1254,7 @@ public:
     std::vector<std::string> ensure_reasoning() {
         if (reasoning_started && !reasoning_done) { return {}; }
         reasoning_text.clear();
+        reasoning_scores.clear();
         reasoning_done    = false;
         reasoning_started = true;
         reasoning_id      = new_response_item_id("rs");
@@ -1268,11 +1277,15 @@ public:
         Json done_item = item;
         std::vector<std::string> events;
         done_item["summary"].push_back(Json{{"type", "summary_text"}, {"text", reasoning_text}});
-        events.push_back(sse(
-            event("response.reasoning_summary_text.done", Json{{"item_id", reasoning_id},
-                                                               {"output_index", reasoning_index},
-                                                               {"summary_index", 0},
-                                                               {"text", reasoning_text}})));
+        Json fields = {{"item_id", reasoning_id},
+                       {"output_index", reasoning_index},
+                       {"summary_index", 0},
+                       {"text", reasoning_text}};
+        if (request.generation.logprobs) {
+            fields["logprobs"]                  = reasoning_scores;
+            done_item["summary"][0]["logprobs"] = reasoning_scores;
+        }
+        events.push_back(sse(event("response.reasoning_summary_text.done", std::move(fields))));
         events.push_back(sse(
             event("response.reasoning_summary_part.done", Json{{"item_id", reasoning_id},
                                                                {"output_index", reasoning_index},
@@ -1284,6 +1297,7 @@ public:
     std::vector<std::string> ensure_message() {
         if (message_started && !message_done) { return {}; }
         content_text.clear();
+        content_scores.clear();
         message_done    = false;
         message_started = true;
         message_id      = new_response_item_id("msg");
@@ -1293,7 +1307,8 @@ public:
                            {"status", "in_progress"},
                            {"role", "assistant"},
                            {"content", Json::array()}};
-        const Json part = {{"type", "output_text"}, {"annotations", Json::array()}, {"text", ""}};
+        Json part       = {{"type", "output_text"}, {"annotations", Json::array()}, {"text", ""}};
+        if (request.generation.logprobs) { part["logprobs"] = Json::array(); }
         return {sse(event("response.output_item.added",
                           Json{{"output_index", message_index}, {"item", item}})),
                 sse(event("response.content_part.added", Json{{"item_id", message_id},
@@ -1305,8 +1320,9 @@ public:
     std::vector<std::string> close_message(const char* item_status = "completed") {
         if (!message_started || message_done) { return {}; }
         message_done    = true;
-        const Json part = {
+        Json part       = {
             {"type", "output_text"}, {"annotations", Json::array()}, {"text", content_text}};
+        if (request.generation.logprobs) { part["logprobs"] = content_scores; }
         const Json item = {{"id", message_id},
                            {"type", "message"},
                            {"status", item_status},
@@ -1316,7 +1332,7 @@ public:
                                                             {"output_index", message_index},
                                                             {"content_index", 0},
                                                             {"text", content_text},
-                                                            {"logprobs", Json::array()}})),
+                                                            {"logprobs", content_scores}})),
                 sse(event("response.content_part.done", Json{{"item_id", message_id},
                                                              {"output_index", message_index},
                                                              {"content_index", 0},
@@ -1377,6 +1393,8 @@ public:
     bool terminal_emitted  = false;
     std::string reasoning_text;
     std::string content_text;
+    Json content_scores   = Json::array();
+    Json reasoning_scores = Json::array();
     std::vector<Json> completed_items;
     std::vector<StreamedCall> calls;
     std::string reasoning_id;
@@ -1418,38 +1436,49 @@ std::vector<std::string> ResponsesEventStream::prompt_progress(
     return {sse(impl_->event("response.in_progress", std::move(payload)))};
 }
 
-std::vector<std::string> ResponsesEventStream::reasoning_delta(const std::string& text) {
+std::vector<std::string>
+ResponsesEventStream::reasoning_delta(const std::string& text,
+                                      std::span<const TokenLogprob> scores) {
     if (!impl_->started || impl_->finish_built) {
         throw std::logic_error("invalid reasoning delta event state");
     }
-    if (text.empty()) { return {}; }
+    if (text.empty() && scores.empty()) { return {}; }
     std::vector<std::string> events = impl_->close_abandoned_call();
     append_events(events, impl_->close_message());
     append_events(events, impl_->ensure_reasoning());
     impl_->reasoning_text += text;
-    events.push_back(sse(impl_->event("response.reasoning_summary_text.delta",
-                                      Json{{"item_id", impl_->reasoning_id},
-                                           {"output_index", impl_->reasoning_index},
-                                           {"summary_index", 0},
-                                           {"delta", text}})));
+    Json fields = {{"item_id", impl_->reasoning_id},
+                   {"output_index", impl_->reasoning_index},
+                   {"summary_index", 0},
+                   {"delta", text}};
+    if (impl_->request.generation.logprobs) {
+        auto entries = logprob_entries(scores, OutputChannel::Reasoning);
+        impl_->reasoning_scores.insert(impl_->reasoning_scores.end(), entries.begin(),
+                                       entries.end());
+        fields["logprobs"] = std::move(entries);
+    }
+    events.push_back(sse(impl_->event("response.reasoning_summary_text.delta", std::move(fields))));
     return events;
 }
 
-std::vector<std::string> ResponsesEventStream::content_delta(const std::string& text) {
+std::vector<std::string> ResponsesEventStream::content_delta(const std::string& text,
+                                                             std::span<const TokenLogprob> scores) {
     if (!impl_->started || impl_->finish_built) {
         throw std::logic_error("invalid content delta event state");
     }
-    if (text.empty()) { return {}; }
+    if (text.empty() && scores.empty()) { return {}; }
     std::vector<std::string> events = impl_->close_abandoned_call();
     append_events(events, impl_->close_reasoning());
     append_events(events, impl_->ensure_message());
     impl_->content_text += text;
+    auto entries = logprob_entries(scores, OutputChannel::Content);
+    impl_->content_scores.insert(impl_->content_scores.end(), entries.begin(), entries.end());
     events.push_back(
         sse(impl_->event("response.output_text.delta", Json{{"item_id", impl_->message_id},
                                                             {"output_index", impl_->message_index},
                                                             {"content_index", 0},
                                                             {"delta", text},
-                                                            {"logprobs", Json::array()}})));
+                                                            {"logprobs", std::move(entries)}})));
     return events;
 }
 
@@ -1505,7 +1534,6 @@ ResponsesStreamFinish ResponsesEventStream::finish(const GenerationOutcome& outc
     if (outcome.tool_calls.size() != impl_->calls.size()) {
         throw std::logic_error("streamed output does not match terminal output");
     }
-    impl_->finish_built = true;
     ResponsesStreamFinish finished;
     const std::string status = response_status(outcome.finish_reason);
     const char* item_status  = status == "completed" ? "completed" : "incomplete";
@@ -1516,14 +1544,9 @@ ResponsesStreamFinish ResponsesEventStream::finish(const GenerationOutcome& outc
                                                std::make_move_iterator(events.end()));
     };
     if (!outcome.reasoning.empty() && !impl_->reasoning_started) {
-        append(impl_->ensure_reasoning());
-        impl_->reasoning_text = outcome.reasoning;
-        finished.events_before_terminal.push_back(sse(impl_->event(
-            "response.reasoning_summary_text.delta", Json{{"item_id", impl_->reasoning_id},
-                                                          {"output_index", impl_->reasoning_index},
-                                                          {"summary_index", 0},
-                                                          {"delta", outcome.reasoning}})));
+        append(reasoning_delta(outcome.reasoning, outcome.logprobs));
     }
+    impl_->finish_built = true;
     append(impl_->close_reasoning());
 
     if (impl_->calls.empty() && !impl_->message_started) { append(impl_->ensure_message()); }

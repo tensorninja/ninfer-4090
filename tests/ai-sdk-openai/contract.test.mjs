@@ -272,6 +272,31 @@ test('plain streamText consumes Chat Completions SSE and captures its body', asy
   assert.deepEqual(requests[0].body.stream_options, { include_usage: true });
 });
 
+test('Chat and Responses request and consume chosen-token logprobs', async () => {
+  const entry = { token: 'A', bytes: [65], logprob: -1,
+    top_logprobs: [{ token: 'B', bytes: [66], logprob: -0.5 }] };
+  for (const chat of [true, false]) {
+    const requests = [];
+    const body = chat ? chatResponse('A') : responsesResponse();
+    if (chat) {
+      body.choices[0].logprobs = { content: [entry], reasoning_content: [], refusal: null };
+    } else {
+      Object.assign(body.output[0].content[0], { text: 'A', logprobs: [entry] });
+      body.top_logprobs = 1;
+    }
+    const openai = provider('http://contract.invalid', captureAndForward(requests, async () => jsonResponse(body)));
+    const result = await generateText({ model: chat ? openai.chat('contract-model') : openai.responses('contract-model'),
+      prompt: 'One letter.', providerOptions: { openai: { logprobs: 1 } } });
+    assert.equal(requests[0].body.top_logprobs, 1);
+    if (chat) assert.equal(requests[0].body.logprobs, true);
+    else assert.ok(requests[0].body.include.includes('message.output_text.logprobs'));
+    const scores = result.providerMetadata.openai.logprobs;
+    const token = chat ? scores[0] : scores[0][0];
+    assert.equal(token.logprob, -1);
+    assert.equal(token.top_logprobs[0].token, 'B');
+  }
+});
+
 test('Responses reasoning options and detailed usage survive the SDK boundary', async () => {
   const requests = [];
   const openai = provider('http://contract.invalid', captureAndForward(

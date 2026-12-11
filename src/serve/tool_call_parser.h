@@ -4,10 +4,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <span>
 #include <functional>
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ninfer::serve {
@@ -44,7 +47,7 @@ class ToolCallEvents {
 public:
     virtual ~ToolCallEvents() = default;
 
-    virtual void content(std::string_view text)                                 = 0;
+    virtual void content(std::string_view text, std::span<const TokenLogprob> scores) = 0;
     virtual void tool_call_begin(std::size_t index, const ToolCall& call)       = 0;
     virtual void tool_call_arguments(std::size_t index, std::string_view delta) = 0;
     virtual void tool_call_end(std::size_t index, const ToolCall& call)         = 0;
@@ -52,10 +55,48 @@ public:
 
 struct ToolCallStreamResult {
     std::string content;
+    std::vector<TokenLogprob> logprobs; // entries retained on the content channel
     std::vector<ToolCall> tool_calls;
     // Non-whitespace bytes dropped because they followed the first announced call outside a
     // well-formed call: the template allows reasoning before a call but no suffix.
     std::size_t discarded_bytes = 0;
+};
+
+// Match engine byte ranges to the contiguous runs the parser releases as content.
+// Undecided markup keeps its entries until it becomes either text or a call.
+class ParsedContent {
+public:
+    void queue(std::span<const TokenLogprob> scores, ToolCallStreamResult& result,
+               ToolCallEvents* events) {
+        for (const TokenLogprob& score : scores) {
+            if (score.channel == OutputChannel::Content) { pending_.push_back(score); }
+        }
+        // A stop-string cut can settle a score after its visible bytes already left.
+        if (!pending_.empty() && pending_.front().text_end <= end_) {
+            emit({}, end_, result, events);
+        }
+    }
+
+    void emit(std::string_view text, std::size_t begin, ToolCallStreamResult& result,
+              ToolCallEvents* events) {
+        if (begin != end_) { begin_ = begin; } // a tool call separated the visible runs
+        end_             = begin + text.size();
+        const auto first = result.logprobs.size();
+        while (!pending_.empty() && pending_.front().text_end <= end_) {
+            if (pending_.front().text_begin >= begin_) {
+                result.logprobs.push_back(std::move(pending_.front()));
+            }
+            pending_.pop_front();
+        }
+        result.content.append(text);
+        if (events && (!text.empty() || first != result.logprobs.size())) {
+            events->content(text, std::span(result.logprobs).subspan(first));
+        }
+    }
+
+private:
+    std::deque<TokenLogprob> pending_;
+    std::size_t begin_ = 0, end_ = 0;
 };
 
 // Incremental parser for Qwen tool calls in the content channel. An XML call is announced once
@@ -72,7 +113,7 @@ public:
     QwenToolCallStream(ToolParameterKinds kinds, std::size_t max_name_length,
                        ToolCallEvents* events = nullptr);
 
-    void feed(std::string_view text);
+    void feed(std::string_view text, std::span<const TokenLogprob> scores = {});
     // Resolves every pending decision as end of output and returns the accumulated result. A
     // call the output ended inside stays Incomplete with exactly the arguments already emitted.
     [[nodiscard]] ToolCallStreamResult finish();
@@ -131,6 +172,7 @@ private:
     bool at_end_          = false;
     bool finished_        = false;
     ToolCallStreamResult result_;
+    ParsedContent content_;
 };
 
 // The serving side of ToolCallFormat::Native. The target parsed each call from control tokens,
@@ -140,7 +182,7 @@ class NativeToolCallStream {
 public:
     explicit NativeToolCallStream(ToolCallEvents* events = nullptr) : events_(events) {}
 
-    void feed(std::string_view text);
+    void feed(std::string_view text, std::span<const TokenLogprob> scores = {});
     void call(const ninfer::ToolCall& call);
     [[nodiscard]] ToolCallStreamResult finish();
 
@@ -148,6 +190,7 @@ private:
     ToolCallEvents* events_ = nullptr;
     bool finished_          = false;
     ToolCallStreamResult result_;
+    ParsedContent content_;
 };
 
 } // namespace ninfer::serve

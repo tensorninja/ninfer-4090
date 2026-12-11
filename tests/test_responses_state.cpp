@@ -48,7 +48,10 @@ std::string api_code(const std::function<void()>& fn) {
 
 int test_exact_in_place_substitution() {
     ResponseStore store(4, 1ULL << 20);
-    store.put(record("resp_a", Json::array({message("msg_a", "A")})));
+    auto scored                      = message("msg_a", "A");
+    scored["content"][0]["logprobs"] = Json::array(
+        {Json{{"token", "A"}, {"logprob", -1}, {"bytes", {65}}, {"top_logprobs", Json::array()}}});
+    store.put(record("resp_a", Json::array({scored})));
     store.put(record("resp_b", Json::array({message("msg_b", "B")})));
     Json body = {{"model", "m"},
                  {"previous_response_id", "resp_independent"},
@@ -60,6 +63,8 @@ int test_exact_in_place_substitution() {
     resolve_response_item_references(body, store);
     const Json& input = body.at("input");
     int failures      = 0;
+    failures += check(store.get("resp_a")->response.at("output")[0] == scored && input[3] == scored,
+                      "retrieval and item replay must retain output scores");
     failures += check(input.size() == 4 && input[0].at("content") == "before" &&
                           input[1].at("id") == "msg_b" && input[2].at("content") == "middle" &&
                           input[3].at("id") == "msg_a",

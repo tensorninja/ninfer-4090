@@ -64,7 +64,7 @@ struct Recorder final : ToolCallEvents {
     std::vector<RecordedCall> calls;
     std::vector<std::string> violations;
 
-    void content(std::string_view delta) override {
+    void content(std::string_view delta, std::span<const ninfer::TokenLogprob>) override {
         if (delta.empty()) { violations.emplace_back("empty content delta"); }
         if (!valid_utf8(delta)) { violations.emplace_back("content delta is not UTF-8"); }
         text.append(delta);
@@ -220,9 +220,24 @@ std::string block(std::string_view body) {
     return std::string(kOpen) + std::string(body) + std::string(kClose);
 }
 
+void check_scored_content_after_call() {
+    const std::string raw = "A" + block(R"({"name":"t","args":{}})") + "B";
+    InklingToolCallStream parser(64);
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        const ninfer::TokenLogprob score{
+            .bytes = raw.substr(i, 1), .text_begin = i, .text_end = i + 1};
+        parser.feed(score.bytes, std::span(&score, 1));
+    }
+    const auto parsed = parser.finish();
+    check(parsed.content == "AB" && parsed.logprobs.size() == 2 &&
+              parsed.logprobs.front().bytes == "A" && parsed.logprobs.back().bytes == "B",
+          "scores after a tool call use engine byte offsets");
+}
+
 } // namespace
 
 int main() {
+    check_scored_content_after_call();
     using State = ToolCallState;
     expect("plain text", "Grüße, 世界 🦩 <|content_xml|> < | >",
            "Grüße, 世界 🦩 <|content_xml|> < | >", {});

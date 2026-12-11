@@ -749,9 +749,7 @@ int test_capability_and_unknown_field_rejections() {
         check(!throws_api([&] { (void)parse_chat_completion_request(common, default_limits()); }),
               "common OpenAI client compatibility fields were rejected");
 
-    for (const auto& [key, value] : std::array<std::pair<const char*, Json>, 11>{{
-             {"logprobs", true},
-             {"top_logprobs", 1},
+    for (const auto& [key, value] : std::array<std::pair<const char*, Json>, 9>{{
              {"parallel_tool_calls", false},
              {"modalities", Json::array({"audio"})},
              {"audio", Json::object()},
@@ -779,6 +777,62 @@ int test_capability_and_unknown_field_rejections() {
     failures +=
         check(throws_api([&] { (void)parse_chat_completion_request(bad_user, default_limits()); }),
               "non-string user was accepted");
+    return failures;
+}
+
+int test_logprobs() {
+    int failures = 0;
+    auto limits  = default_limits();
+    Json body    = {
+        {"model", "m"}, {"messages", {{{"role", "user"}, {"content", "hi"}}}}, {"logprobs", true}};
+    const auto parse = [&] { return parse_chat_completion_request(body, limits); };
+    failures +=
+        check(api_code(parse) == "logprobs_not_supported", "target capability gates scoring");
+    limits.logprobs_supported = true;
+    failures += check(parse().logprobs == 0, "chosen-token scores without alternatives");
+    body["top_logprobs"] = 20;
+    const auto options   = to_request_options(parse(), default_server(), {}).execution;
+    failures += check(options.logprobs && options.top_logprobs == 20, "scoring reaches Engine");
+    for (const Json& bad : Json::array({-1, 21, 0.5, true, "2"})) {
+        body["top_logprobs"] = bad;
+        failures += check(api_code(parse) == "invalid_top_logprobs", "invalid top count accepted");
+    }
+    body["logprobs"]     = false;
+    body["top_logprobs"] = 1;
+    failures +=
+        check(api_code(parse) == "top_logprobs_requires_logprobs", "top count needs scoring");
+    body["top_logprobs"] = 0;
+    failures += check(!parse().logprobs, "false and zero remain a no-op");
+    body["logprobs"] = body["top_logprobs"] = nullptr;
+    failures += check(!parse().logprobs, "null fields remain a no-op");
+
+    // Two tokens complete one UTF-8 character. The last score can arrive after the text.
+    const std::vector<ninfer::TokenLogprob> scores = {
+        {.channel = ninfer::OutputChannel::Reasoning, .logprob = -1, .bytes = "?"},
+        {.logprob = -2, .bytes = "\xc3", .top = {{.logprob = -1, .bytes = "\xff"}}},
+        {.logprob = -3, .bytes = "\xa9"}};
+    const Json full  = Json::parse(make_chat_completion_response("c", "m", 1, "é", "?", "stop", {},
+                                                                 &scores))["choices"][0]["logprobs"];
+    const Json entry = {{"token", "�"},
+                        {"bytes", {195}},
+                        {"logprob", -2},
+                        {"top_logprobs", {{{"token", "�"}, {"bytes", {255}}, {"logprob", -1}}}}};
+    failures +=
+        check(full.size() == 3 && full.at("refusal").is_null() && full.at("content")[0] == entry,
+              "score wire fields or exact bytes changed");
+    const auto slice = std::span(scores);
+    const Json reasoning =
+        parse_sse(make_chat_chunk_reasoning("c", "m", 1, "?", false, slice.first(1)))["choices"][0];
+    const Json content = parse_sse(
+        make_chat_chunk_content("c", "m", 1, "é", false, slice.subspan(1, 1)))["choices"][0];
+    const Json late =
+        parse_sse(make_chat_chunk_content("c", "m", 1, "", false, slice.last(1)))["choices"][0];
+    failures += check(
+        reasoning.at("logprobs").at("reasoning_content") == full.at("reasoning_content") &&
+            reasoning.at("logprobs").at("content").empty() && late.at("delta") == Json::object() &&
+            Json::array({content.at("logprobs").at("content")[0],
+                         late.at("logprobs").at("content")[0]}) == full.at("content"),
+        "delta scores do not reproduce the terminal scores");
     return failures;
 }
 
@@ -1205,6 +1259,7 @@ int main() {
     failures += test_parse_sampling_carried();
     failures += test_capability_and_unknown_field_rejections();
     failures += test_response_serialization();
+    failures += test_logprobs();
     failures += test_tool_response_serialization();
     failures += test_chunk_serialization();
     failures += test_tool_chunk_serialization();

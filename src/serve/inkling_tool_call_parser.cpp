@@ -140,8 +140,10 @@ InklingToolCallStream::InklingToolCallStream(std::size_t max_name_length, ToolCa
     }
 }
 
-void InklingToolCallStream::feed(std::string_view text) {
+void InklingToolCallStream::feed(std::string_view text, std::span<const TokenLogprob> scores) {
     if (finished_) { throw std::logic_error("tool-call stream is already finished"); }
+    content_.queue(scores, result_, events_);
+    received_ += text.size();
     buffer_.append(text);
     while (step()) {}
 }
@@ -177,7 +179,7 @@ bool InklingToolCallStream::step() {
 bool InklingToolCallStream::step_text() {
     const std::size_t found = buffer_.find(kBlockOpen);
     if (found != std::string::npos) {
-        emit_content(std::string_view(buffer_).substr(0, found));
+        emit_content(std::string_view(buffer_).substr(0, found), received_ - buffer_.size());
         buffer_.erase(0, found + kBlockOpen.size());
         state_ = State::Header;
         return true;
@@ -187,7 +189,7 @@ bool InklingToolCallStream::step_text() {
         ready = std::min(buffer_.size() - partial_suffix(buffer_, kBlockOpen),
                          complete_utf8_prefix(buffer_));
     }
-    emit_content(std::string_view(buffer_).substr(0, ready));
+    emit_content(std::string_view(buffer_).substr(0, ready), received_ - buffer_.size());
     buffer_.erase(0, ready);
     return false;
 }
@@ -200,7 +202,7 @@ bool InklingToolCallStream::step_header() {
         return false;
     case Scan::Fail:
         // Not a call: the marker and every byte after it are text again.
-        emit_content(kBlockOpen);
+        emit_content(kBlockOpen, received_ - buffer_.size() - kBlockOpen.size());
         state_ = State::Text;
         return true;
     case Scan::Done:
@@ -313,10 +315,9 @@ void InklingToolCallStream::begin_call(std::string name) {
     }
 }
 
-void InklingToolCallStream::emit_content(std::string_view text) {
+void InklingToolCallStream::emit_content(std::string_view text, std::size_t begin) {
     if (text.empty()) { return; }
-    result_.content.append(text);
-    if (events_ != nullptr) { events_->content(text); }
+    content_.emit(text, begin, result_, events_);
 }
 
 void InklingToolCallStream::emit_arguments(std::string_view delta) {

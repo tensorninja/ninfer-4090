@@ -1,4 +1,5 @@
 #include "serve/openai_schema.h"
+#include "runtime/generation/output_stream.h"
 
 #include <algorithm>
 #include <array>
@@ -529,20 +530,6 @@ void reject_unsupported_features(const Json& body) {
         }
     }
 
-    if (body.contains("logprobs") && !body.at("logprobs").is_null()) {
-        if (!body.at("logprobs").is_boolean()) {
-            bad_request("logprobs must be a boolean", "logprobs");
-        }
-        if (body.at("logprobs").get<bool>()) {
-            bad_request("logprobs are not supported", "logprobs", "logprobs_not_supported");
-        }
-    }
-    if (body.contains("top_logprobs") && !body.at("top_logprobs").is_null()) {
-        const std::optional<int> value = get_int(body, "top_logprobs");
-        if (!value || *value != 0) {
-            bad_request("top_logprobs are not supported", "top_logprobs", "logprobs_not_supported");
-        }
-    }
     if (body.contains("parallel_tool_calls") && !body.at("parallel_tool_calls").is_null()) {
         if (!body.at("parallel_tool_calls").is_boolean()) {
             bad_request("parallel_tool_calls must be a boolean", "parallel_tool_calls");
@@ -670,17 +657,69 @@ Json tool_calls_json(const std::vector<ToolCall>& tool_calls) {
 Json chat_tool_call_chunk(const std::string& id, const std::string& model, std::int64_t created,
                           Json tool_call, bool include_usage) {
     Json payload       = base_chunk(id, model, created);
-    payload["choices"] = Json::array(
-        {Json{{"index", 0},
-              {"delta", Json{{"tool_calls", Json::array({std::move(tool_call)})}}},
-              {"finish_reason", nullptr}}});
+    payload["choices"] =
+        Json::array({Json{{"index", 0},
+                          {"delta", Json{{"tool_calls", Json::array({std::move(tool_call)})}}},
+                          {"logprobs", nullptr},
+                          {"finish_reason", nullptr}}});
     if (include_usage) { payload["usage"] = nullptr; }
     return payload;
 }
 
 std::string sse_event(const Json& payload) { return "data: " + payload.dump() + "\n\n"; }
 
+Json scored_token(const std::string& bytes, float score) {
+    std::string display;
+    runtime::generation::append_lossy_utf8(bytes, true, display);
+    return {{"token", std::move(display)},
+            {"logprob", score},
+            {"bytes", std::vector<unsigned char>(bytes.begin(), bytes.end())}};
+}
+
+Json chat_scores(std::span<const TokenLogprob> scores) {
+    return {{"content", logprob_entries(scores, OutputChannel::Content)},
+            {"reasoning_content", logprob_entries(scores, OutputChannel::Reasoning)},
+            {"refusal", nullptr}};
+}
+
 } // namespace
+
+Json logprob_entries(std::span<const TokenLogprob> scores, OutputChannel channel) {
+    Json entries = Json::array();
+    for (const TokenLogprob& score : scores) {
+        if (score.channel != channel) { continue; }
+        Json entry = scored_token(score.bytes, score.logprob);
+        Json top   = Json::array();
+        for (const TopLogprob& alt : score.top) {
+            top.push_back(scored_token(alt.bytes, alt.logprob));
+        }
+        entry["top_logprobs"] = std::move(top);
+        entries.push_back(std::move(entry));
+    }
+    return entries;
+}
+
+std::optional<std::uint32_t> parse_openai_logprobs(const Json& body, bool enabled,
+                                                   const RequestLimits& limits, const char* field) {
+    std::uint32_t count = 0;
+    if (const auto it = body.find("top_logprobs"); it != body.end() && !it->is_null()) {
+        if (!it->is_number_integer() || *it < 0 || *it > kMaxTopLogprobs) {
+            bad_request("top_logprobs must be an integer from 0 to 20", "top_logprobs",
+                        "invalid_top_logprobs");
+        }
+        count = it->get<std::uint32_t>();
+    }
+    if (count && !enabled) {
+        bad_request("positive top_logprobs requires token logprobs", "top_logprobs",
+                    "top_logprobs_requires_logprobs");
+    }
+    if (!enabled) { return std::nullopt; }
+    if (!limits.logprobs_supported) {
+        bad_request("the loaded model does not support token logprobs", field,
+                    "logprobs_not_supported");
+    }
+    return count;
+}
 
 std::optional<bool> parse_openai_preserve_thinking(const Json& body) {
     std::optional<bool> top_level;
@@ -771,6 +810,8 @@ GenerationRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_messages(body, out);
     parse_stop(body, out);
     parse_sampling(body, out);
+    out.logprobs =
+        parse_openai_logprobs(body, get_bool(body, "logprobs", false), limits, "logprobs");
 
     out.stream = get_bool(body, "stream", false);
     if (body.contains("stream_options") && !body.at("stream_options").is_null()) {
@@ -802,7 +843,8 @@ GenerationRequest parse_chat_completion_request(const Json& body, const RequestL
 std::string make_chat_completion_response(const std::string& id, const std::string& model,
                                           std::int64_t created, const std::string& content,
                                           const std::string& reasoning, const char* finish_reason,
-                                          const CompletionUsage& usage) {
+                                          const CompletionUsage& usage,
+                                          const std::vector<TokenLogprob>* scores) {
     Json message = {{"role", "assistant"}, {"content", content}};
     if (!reasoning.empty()) { message["reasoning_content"] = reasoning; }
     Json payload = {
@@ -811,8 +853,10 @@ std::string make_chat_completion_response(const std::string& id, const std::stri
         {"created", created},
         {"model", model},
         {"choices",
-         Json::array({Json{
-             {"index", 0}, {"message", std::move(message)}, {"finish_reason", finish_reason}}})},
+         Json::array({Json{{"index", 0},
+                           {"message", std::move(message)},
+                           {"finish_reason", finish_reason},
+                           {"logprobs", scores ? chat_scores(*scores) : Json(nullptr)}}})},
         {"usage", Json{{"prompt_tokens", usage.prompt_tokens},
                        {"completion_tokens", usage.completion_tokens},
                        {"total_tokens", usage.prompt_tokens + usage.completion_tokens}}}};
@@ -826,7 +870,8 @@ std::string make_chat_completion_tool_response(const std::string& id, const std:
                                                const std::string& reasoning,
                                                const std::vector<ToolCall>& tool_calls,
                                                const char* finish_reason,
-                                               const CompletionUsage& usage) {
+                                               const CompletionUsage& usage,
+                                               const std::vector<TokenLogprob>* scores) {
     Json message = {{"role", "assistant"},
                     {"content", content.empty() ? Json(nullptr) : Json(content)},
                     {"tool_calls", tool_calls_json(tool_calls)}};
@@ -837,8 +882,10 @@ std::string make_chat_completion_tool_response(const std::string& id, const std:
         {"created", created},
         {"model", model},
         {"choices",
-         Json::array({Json{
-             {"index", 0}, {"message", std::move(message)}, {"finish_reason", finish_reason}}})},
+         Json::array({Json{{"index", 0},
+                           {"message", std::move(message)},
+                           {"finish_reason", finish_reason},
+                           {"logprobs", scores ? chat_scores(*scores) : Json(nullptr)}}})},
         {"usage", Json{{"prompt_tokens", usage.prompt_tokens},
                        {"completion_tokens", usage.completion_tokens},
                        {"total_tokens", usage.prompt_tokens + usage.completion_tokens}}}};
@@ -852,6 +899,7 @@ std::string make_chat_chunk_role(const std::string& id, const std::string& model
     Json payload       = base_chunk(id, model, created);
     payload["choices"] = Json::array({Json{{"index", 0},
                                            {"delta", Json{{"role", "assistant"}, {"content", ""}}},
+                                           {"logprobs", nullptr},
                                            {"finish_reason", nullptr}}});
     if (include_usage) { payload["usage"] = nullptr; }
     return sse_event(payload);
@@ -859,21 +907,26 @@ std::string make_chat_chunk_role(const std::string& id, const std::string& model
 
 std::string make_chat_chunk_reasoning(const std::string& id, const std::string& model,
                                       std::int64_t created, const std::string& delta_text,
-                                      bool include_usage) {
+                                      bool include_usage, std::span<const TokenLogprob> scores) {
     Json payload       = base_chunk(id, model, created);
-    payload["choices"] = Json::array({Json{{"index", 0},
-                                           {"delta", Json{{"reasoning_content", delta_text}}},
-                                           {"finish_reason", nullptr}}});
+    payload["choices"] = Json::array({Json{
+        {"index", 0},
+        {"delta", delta_text.empty() ? Json::object() : Json{{"reasoning_content", delta_text}}},
+        {"logprobs", scores.empty() ? Json(nullptr) : chat_scores(scores)},
+        {"finish_reason", nullptr}}});
     if (include_usage) { payload["usage"] = nullptr; }
     return sse_event(payload);
 }
 
 std::string make_chat_chunk_content(const std::string& id, const std::string& model,
                                     std::int64_t created, const std::string& delta_text,
-                                    bool include_usage) {
+                                    bool include_usage, std::span<const TokenLogprob> scores) {
     Json payload       = base_chunk(id, model, created);
     payload["choices"] = Json::array(
-        {Json{{"index", 0}, {"delta", Json{{"content", delta_text}}}, {"finish_reason", nullptr}}});
+        {Json{{"index", 0},
+              {"delta", delta_text.empty() ? Json::object() : Json{{"content", delta_text}}},
+              {"logprobs", scores.empty() ? Json(nullptr) : chat_scores(scores)},
+              {"finish_reason", nullptr}}});
     if (include_usage) { payload["usage"] = nullptr; }
     return sse_event(payload);
 }
@@ -902,8 +955,10 @@ std::string make_chat_chunk_final(const std::string& id, const std::string& mode
                                   std::int64_t created, const char* finish_reason,
                                   bool include_usage, const CompletionUsage& usage) {
     Json payload       = base_chunk(id, model, created);
-    payload["choices"] = Json::array(
-        {Json{{"index", 0}, {"delta", Json::object()}, {"finish_reason", finish_reason}}});
+    payload["choices"] = Json::array({Json{{"index", 0},
+                                           {"delta", Json::object()},
+                                           {"logprobs", nullptr},
+                                           {"finish_reason", finish_reason}}});
     if (include_usage) { payload["usage"] = nullptr; }
     add_timings(payload, usage);
     add_slot_identity(payload, usage);
