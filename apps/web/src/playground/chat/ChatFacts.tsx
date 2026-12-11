@@ -26,6 +26,9 @@ const FINISH_HINT: Record<string, string> = {
 }
 
 const plural = (n: number, word: string) => `${count(n)} ${word}${n === 1 ? '' : 's'}`
+// The engine stores sampler values as FP32 and the record widens them (0.7 -> 0.699999988...);
+// six significant digits print the value that was set.
+const fp32 = (v: number) => +v.toPrecision(6)
 
 function Sampler({
   request,
@@ -42,10 +45,10 @@ function Sampler({
       <dd>
         {s ? (
           <>
-            temperature {s.temperature} · top_p {+s.top_p.toFixed(4)} · top_k {s.top_k} · min_p{' '}
-            {s.min_p}
+            temperature {fp32(s.temperature)} · top_p {fp32(s.top_p)} · top_k {s.top_k} · min_p{' '}
+            {fp32(s.min_p)}
             {s.presence_penalty || s.frequency_penalty
-              ? ` · presence ${s.presence_penalty} · frequency ${s.frequency_penalty}`
+              ? ` · presence ${fp32(s.presence_penalty)} · frequency ${fp32(s.frequency_penalty)}`
               : ''}
           </>
         ) : (
@@ -165,12 +168,15 @@ export function ChatFacts({
   onGoLive,
   onPinSeed,
   slot,
+  streaming,
 }: {
   facts: ChatRunFacts
   onGoLive: () => void
   onPinSeed?: () => void
   /** The lane the response named, for records that do not. */
   slot?: number
+  /** Whether the run has streamed any output yet. */
+  streaming?: boolean
 }) {
   let body: React.ReactNode
   let tone: FactsTone
@@ -191,10 +197,18 @@ export function ChatFacts({
       </dl>
     )
   } else if (facts.kind === 'running' && facts.start) {
+    // request_start is logged when the server accepts the request, before its bounded FIFO, so
+    // until output arrives the request may still be waiting for a lane.
     tone = 'warning'
-    badge = 'admitted'
+    badge = streaming ? 'generating' : 'accepted'
     body = (
       <dl className="pg-facts__list">
+        {streaming ? null : (
+          <>
+            <dt>state</dt>
+            <dd>waiting for a lane or prefilling; the finished record shows the queue wait</dd>
+          </>
+        )}
         <Sampler request={facts.start.request} onPinSeed={onPinSeed} />
       </dl>
     )

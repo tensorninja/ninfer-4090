@@ -588,6 +588,9 @@ export const Column = memo(function Column({
                 facts={facts}
                 onGoLive={onGoLive}
                 slot={run.output.id_slot}
+                streaming={Boolean(
+                  run.output.reasoning || run.output.content || run.output.toolCalls.length,
+                )}
                 onPinSeed={
                   column.protocol === 'chat' ? () => attempt(() => store.pinSeed(id)) : undefined
                 }
