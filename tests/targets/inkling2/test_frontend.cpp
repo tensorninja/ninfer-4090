@@ -13,6 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -20,6 +21,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <span>
 #include <sstream>
@@ -328,6 +330,11 @@ struct Collected {
     std::uint32_t accepted      = 0;
     // Index of the round in which each byte of content was published.
     std::vector<std::size_t> content_round;
+    // With scored rounds, every released entry in delta order, the round that released it, and
+    // whether every entry rode a delta of its own channel.
+    std::vector<ninfer::TokenLogprob> entries;
+    std::vector<std::size_t> entry_round;
+    bool entry_channels = true;
 };
 
 void collect(Collected& into, const fi::PublishedOutput& published, std::size_t round) {
@@ -338,22 +345,55 @@ void collect(Collected& into, const fi::PublishedOutput& published, std::size_t 
             into.content += delta.text;
             into.content_round.insert(into.content_round.end(), delta.text.size(), round);
         }
+        for (const ninfer::TokenLogprob& entry : delta.logprobs) {
+            into.entry_channels = into.entry_channels && entry.channel == delta.channel;
+            into.entries.push_back(entry);
+            into.entry_round.push_back(round);
+        }
     }
 }
 
+// The scores of output token `index`: its log probability is -(index + 1), so an entry names the
+// token it scores, and its one alternative is EOS.
+constexpr TokenId kEos = 200006;
+
+ninfer::ops::LogprobRecord score_of(std::size_t index) {
+    ninfer::ops::LogprobRecord record{};
+    record.lp  = -static_cast<float>(index + 1);
+    record.lse = 0.0F;
+    std::fill(std::begin(record.top_id), std::end(record.top_id), -1);
+    std::fill(std::begin(record.top_lp), std::end(record.top_lp),
+              -std::numeric_limits<float>::infinity());
+    record.top_id[0] = kEos;
+    record.top_lp[0] = -0.5F;
+    return record;
+}
+
+std::size_t scored_index(const ninfer::TokenLogprob& entry) {
+    return static_cast<std::size_t>(-entry.logprob) - 1;
+}
+
 // Feeds `ids` in rounds of the given sizes; the remaining budget is exactly the input, so the
-// last round ends with OutputLimit unless a stop decides first.
+// last round ends with OutputLimit unless a stop decides first. `scored` previews each round with
+// its tokens' records.
 Collected run_session(const std::shared_ptr<const fi::Tokenizer>& tokenizer,
                       const std::vector<TokenId>& ids, const std::vector<std::size_t>& rounds,
-                      ninfer::StopPolicy caller = {}, ninfer::OutputOptions output = {}) {
+                      ninfer::StopPolicy caller = {}, ninfer::OutputOptions output = {},
+                      bool scored = false) {
     fi::OutputSession session(tokenizer, fi::merge_stop_policy(*tokenizer, caller), output);
+    std::vector<ninfer::ops::LogprobRecord> records;
+    for (std::size_t index = 0; scored && index < ids.size(); ++index) {
+        records.push_back(score_of(index));
+    }
     Collected collected;
     std::size_t at = 0;
     for (std::size_t round = 0; round < rounds.size() && at < ids.size(); ++round) {
         const std::size_t size = std::min(rounds[round], ids.size() - at);
-        const auto decision    = session.preview(std::span<const TokenId>(ids).subspan(at, size),
-                                                 static_cast<std::uint32_t>(ids.size() - at),
-                                                 ninfer::FinishReason::OutputLimit);
+        const auto decision    = session.preview(
+            std::span<const TokenId>(ids).subspan(at, size),
+            scored ? std::span<const ninfer::ops::LogprobRecord>(records).subspan(at, size)
+                   : std::span<const ninfer::ops::LogprobRecord>(),
+            static_cast<std::uint32_t>(ids.size() - at), ninfer::FinishReason::OutputLimit);
         collect(collected, session.commit_preview(), round);
         collected.accepted += decision.accepted_tokens;
         at += size;
@@ -367,9 +407,59 @@ Collected run_session(const std::shared_ptr<const fi::Tokenizer>& tokenizer,
 
 Collected run_tokenwise(const std::shared_ptr<const fi::Tokenizer>& tokenizer,
                         const std::vector<TokenId>& ids, ninfer::StopPolicy caller = {},
-                        ninfer::OutputOptions output = {}) {
+                        ninfer::OutputOptions output = {}, bool scored = false) {
     return run_session(tokenizer, ids, std::vector<std::size_t>(ids.size(), 1), std::move(caller),
-                       output);
+                       output, scored);
+}
+
+// The entries of a scored run: in token order, each on a delta of its channel, scoring its own
+// token with its bytes and alternative, released no earlier than the round that published the end
+// of its text. Per channel their non-empty ranges tile the published text in order: no gaps, and
+// overlap only where tokens share a code point.
+bool entries_valid(const fi::Tokenizer& tokenizer, const std::vector<TokenId>& ids,
+                   const Collected& got) {
+    if (!got.entry_channels) { return false; }
+    std::array<std::uint64_t, 2> covered{};
+    std::array<std::uint64_t, 2> last_begin{};
+    std::size_t next = 0;
+    for (std::size_t at = 0; at < got.entries.size(); ++at) {
+        const ninfer::TokenLogprob& entry = got.entries[at];
+        const std::size_t index           = scored_index(entry);
+        if (index < next || index >= ids.size() || entry.id != ids[index] ||
+            entry.bytes != tokenizer.token_bytes(entry.id) || entry.top.size() != 1 ||
+            entry.top[0].id != kEos || entry.top[0].bytes != tokenizer.token_bytes(kEos) ||
+            entry.top[0].logprob != -0.5F) {
+            return false;
+        }
+        next                 = index + 1;
+        const bool reasoning = entry.channel == ninfer::OutputChannel::Reasoning;
+        const std::size_t c  = reasoning ? 0 : 1;
+        const std::size_t text = reasoning ? got.reasoning.size() : got.content.size();
+        if (entry.text_end <= entry.text_begin || entry.text_end > text ||
+            entry.text_begin > covered[c] ||
+            entry.text_begin < last_begin[c] || entry.text_end < covered[c]) {
+            return false;
+        }
+        if (!reasoning && got.entry_round[at] < got.content_round[entry.text_end - 1]) {
+            return false;
+        }
+        last_begin[c] = entry.text_begin;
+        covered[c]    = entry.text_end;
+    }
+    return covered[0] == got.reasoning.size() && covered[1] == got.content.size();
+}
+
+bool same_entries(const Collected& a, const Collected& b) {
+    if (a.entries.size() != b.entries.size()) { return false; }
+    for (std::size_t index = 0; index < a.entries.size(); ++index) {
+        const ninfer::TokenLogprob& x = a.entries[index];
+        const ninfer::TokenLogprob& y = b.entries[index];
+        if (x.id != y.id || x.logprob != y.logprob || x.channel != y.channel ||
+            x.text_begin != y.text_begin || x.text_end != y.text_end) {
+            return false;
+        }
+    }
+    return true;
 }
 
 TokenId byte_token(const fi::Tokenizer& tokenizer, unsigned char byte) {
@@ -397,6 +487,17 @@ void test_output_session(const std::shared_ptr<const fi::Tokenizer>& tokenizer,
     };
     // Every way of splitting the output into two rounds, and one token per round, publishes the
     // same channels as a single round.
+    // Scored, every split also publishes the same text and valid entries, the same in every split.
+    const auto expect_scored = [&](std::string_view name, const std::vector<TokenId>& ids,
+                                   const Collected& got, const Collected& whole,
+                                   std::string_view reasoning, std::string_view content,
+                                   FinishReason finish) {
+        expect(name, got, reasoning, content, finish);
+        if (!entries_valid(*tokenizer, ids, got) || !same_entries(got, whole)) {
+            std::cerr << "output case " << name << ": invalid or split-dependent logprobs\n";
+            ++g_failures;
+        }
+    };
     const auto expect_all_splits = [&](std::string_view name, const std::vector<TokenId>& ids,
                                        std::string_view reasoning, std::string_view content,
                                        FinishReason finish, ninfer::StopPolicy caller = {}) {
@@ -405,6 +506,16 @@ void test_output_session(const std::shared_ptr<const fi::Tokenizer>& tokenizer,
         for (std::size_t split = 1; split < ids.size(); ++split) {
             expect(name, run_session(tokenizer, ids, {split, ids.size() - split}, caller),
                    reasoning, content, finish);
+        }
+        const Collected whole = run_session(tokenizer, ids, {ids.size()}, caller, {}, true);
+        expect_scored(name, ids, whole, whole, reasoning, content, finish);
+        expect_scored(name, ids, run_tokenwise(tokenizer, ids, caller, {}, true), whole, reasoning,
+                      content, finish);
+        for (std::size_t split = 1; split < ids.size(); ++split) {
+            expect_scored(name, ids,
+                          run_session(tokenizer, ids, {split, ids.size() - split}, caller, {},
+                                      true),
+                          whole, reasoning, content, finish);
         }
     };
 
@@ -579,6 +690,64 @@ void test_output_session(const std::shared_ptr<const fi::Tokenizer>& tokenizer,
                   result.tool_calls[0].arguments_json == R"({"city":"Zürich","days":2})");
             CHECK(result.tool_calls[1].name == "t" && result.tool_calls[1].arguments_json == "{}");
         }
+    }
+
+    // Scored: framing tokens, a dropped author header and an unpublished stop token have no entry;
+    // a tool block's tokens score the content text serving's tool parser moves into the call.
+    {
+        const std::vector<TokenId> ids =
+            encode("<|message_model|><|content_thinking|>need weather<|end_message|>"
+                   "<|message_model|>get_weather<|content_invoke_tool_json|>" +
+                   call + "<|end_message|><|content_model_end_sampling|>");
+        const Collected got = run_tokenwise(tokenizer, ids, {}, {}, true);
+        std::vector<const ninfer::TokenLogprob*> entry(ids.size(), nullptr);
+        for (const ninfer::TokenLogprob& value : got.entries) { entry[scored_index(value)] = &value; }
+        const TokenId model_start = tokenizer->token_id("<|message_model|>");
+        const TokenId end_message = tokenizer->token_id(fi::kToolCallClose);
+        const auto open = static_cast<std::size_t>(
+            std::find(ids.begin(), ids.end(), tokenizer->token_id(fi::kToolCallOpen)) -
+            ids.begin());
+        const auto header = static_cast<std::size_t>(
+            std::find(ids.rbegin(), ids.rend(), model_start).base() - ids.begin());
+        ++cases;
+        CHECK(entries_valid(*tokenizer, ids, got) && open < ids.size() && header < open);
+        for (std::size_t index = 0; index + 2 < ids.size() && open < ids.size(); ++index) {
+            const bool framing = tokenizer->is_added(ids[index]) && index != open &&
+                                 !(ids[index] == end_message && index > open);
+            const bool dropped = index >= header && index < open;
+            CHECK((entry[index] == nullptr) == (framing || dropped));
+        }
+        CHECK(entry.back() == nullptr); // the unpublished EOS
+        if (open < ids.size() && entry[open] != nullptr) {
+            CHECK(entry[open]->channel == ninfer::OutputChannel::Content &&
+                  entry[open]->text_begin == 0 && entry[open]->text_end == fi::kToolCallOpen.size());
+        }
+        const ninfer::TokenLogprob* close = entry[ids.size() - 2];
+        CHECK(close != nullptr && close->text_end == got.content.size() &&
+              close->text_begin == got.content.size() - fi::kToolCallClose.size());
+    }
+
+    // Scored byte tokens of one code point are released together with the code point as their
+    // shared range; a framing token that cuts one leaves the U+FFFD to the tokens it replaced.
+    {
+        const TokenId text                  = tokenizer->token_id("<|content_text|>");
+        const TokenId end                   = tokenizer->token_id("<|end_message|>");
+        const std::vector<TokenId> flamingo = {text,
+                                               byte_token(*tokenizer, 0xF0),
+                                               byte_token(*tokenizer, 0x9F),
+                                               byte_token(*tokenizer, 0xA6),
+                                               byte_token(*tokenizer, 0xA9),
+                                               end};
+        const Collected whole = run_tokenwise(tokenizer, flamingo, {}, {}, true);
+        ++cases;
+        CHECK(whole.entries.size() == 4 && whole.entry_round == std::vector<std::size_t>(4, 4));
+        for (std::size_t index = 0; index < whole.entries.size(); ++index) {
+            CHECK(scored_index(whole.entries[index]) == index + 1 &&
+                  whole.entries[index].text_begin == 0 && whole.entries[index].text_end == 4);
+        }
+        const std::vector<TokenId> cut = {text, flamingo[1], flamingo[2], end};
+        const Collected replaced       = run_tokenwise(tokenizer, cut, {}, {}, true);
+        CHECK(replaced.entries.size() == 2 && entries_valid(*tokenizer, cut, replaced));
     }
 
     const ninfer::ModelSamplingDefaults defaults = fi::sampling_defaults(generation_json);

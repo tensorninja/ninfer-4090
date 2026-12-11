@@ -317,6 +317,12 @@ if(NINFER_BUILD_INKLING2_MINI)
     SOURCES targets/inkling2_mini/test_engine_real.cpp
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_inkling2_mini_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Token log probabilities, opt-in through NINFER_INKLING2_MINI_WEIGHTS (and
+  # NINFER_INKLING2_MINI_LORA_TRAINED for mixed base and adapter lanes).
+  ninfer_add_test(ninfer_inkling2_mini_logprobs_real_test
+    SOURCES targets/inkling2_mini/test_engine_logprobs_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_inkling2_mini_logprobs_real_test PROPERTIES SKIP_RETURN_CODE 77)
   ninfer_add_test(ninfer_inkling2_mini_vision_real_test
     SOURCES targets/inkling2_mini/test_vision_real.cpp
     LIBRARIES ninfer_engine)
