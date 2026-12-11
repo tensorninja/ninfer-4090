@@ -42,6 +42,10 @@ export interface RunOutput {
   timings: Timings | null
   id_slot?: number
   session_digest?: string
+  /** Stream events that carried text or tool-call arguments, and when the first one arrived
+   * (performance.now()). Without logprobs they are the live rate's only token measure. */
+  deltas: number
+  firstDeltaAt?: number
   requestId: string
   httpStatus?: number
   status: 'running' | 'completed' | 'incomplete' | 'failed' | 'stopped'
@@ -55,6 +59,7 @@ export const emptyOutput = (): RunOutput => ({
   finish: null,
   usage: null,
   timings: null,
+  deltas: 0,
   requestId: '',
   status: 'running',
   error: null,
@@ -122,9 +127,14 @@ interface ResponseEvent {
     usage?: Usage
   }
 }
+function countDelta(out: RunOutput) {
+  out.deltas++
+  out.firstDeltaAt ??= performance.now()
+}
 function chatEvent(out: RunOutput, c: ChatChunk) {
   const choice = c.choices?.[0],
     d = choice?.delta
+  if (d?.content || d?.reasoning_content || d?.tool_calls?.length) countDelta(out)
   out.content += d?.content ?? ''
   out.reasoning += d?.reasoning_content ?? ''
   if (choice?.logprobs)
@@ -171,6 +181,7 @@ function responseEvent(out: RunOutput, e: ResponseEvent, callIndices: Map<number
     case 'response.function_call_arguments.done': {
       const index = callIndices.get(e.output_index)
       if (index === undefined) throw new Error('Received arguments before a function call.')
+      if (e.type.endsWith('.delta') && e.delta) countDelta(out)
       const calls = out.toolCalls.slice(),
         call = calls[index]!
       calls[index] = {
@@ -189,6 +200,7 @@ function responseEvent(out: RunOutput, e: ResponseEvent, callIndices: Map<number
     case 'response.reasoning_summary_text.done': {
       const ch = e.type.includes('reasoning') ? 'reasoning' : 'content',
         done = e.type.endsWith('.done')
+      if (!done && e.delta) countDelta(out)
       out[ch] = done ? e.text : out[ch] + e.delta
       if (e.logprobs)
         out.logprobs = {

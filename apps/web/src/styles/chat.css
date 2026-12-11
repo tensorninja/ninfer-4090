@@ -1,0 +1,746 @@
+/*
+ * The chat playground (/playground/chat): the conversation form, the comparison columns, rendered
+ * Markdown and the token heatmap. Layout and controls reuse the pg-* classes of playground.css.
+ */
+
+/* --- probability scale: sequential in lightness, the least probable tokens the most salient --- */
+
+:root,
+:root[data-theme='light'] {
+  --tk0: oklch(0.975 0.025 100);
+  --tk1: oklch(0.94 0.06 95);
+  --tk2: oklch(0.9 0.1 85);
+  --tk3: oklch(0.84 0.13 70);
+  --tk4: oklch(0.76 0.15 50);
+  --tk5: oklch(0.67 0.17 35);
+  --tk6: oklch(0.57 0.18 20);
+  --tk7: oklch(0.47 0.17 350);
+  --tk-ink: #13191c;
+  --tk-ink-strong: #ffffff;
+}
+
+:root[data-theme='dark'] {
+  --tk0: oklch(0.22 0.02 95);
+  --tk1: oklch(0.3 0.05 90);
+  --tk2: oklch(0.38 0.08 80);
+  --tk3: oklch(0.47 0.11 65);
+  --tk4: oklch(0.56 0.14 50);
+  --tk5: oklch(0.64 0.16 35);
+  --tk6: oklch(0.72 0.16 20);
+  --tk7: oklch(0.8 0.13 350);
+  --tk-ink: #e9eef0;
+  --tk-ink-strong: #080a0b;
+}
+
+/* --- the conversation pane ------------------------------------------------------------------- */
+
+.chat-conv {
+  flex: 1 1 auto;
+}
+
+@media (min-width: 1100px) {
+  .playground.chat[data-layout='split'] .chat-conv {
+    flex: 1 1 0;
+  }
+}
+
+.chat-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+}
+
+.chat-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.chat-field > span {
+  color: var(--dim);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.chat-field--row {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-field--row > span {
+  flex: none;
+}
+
+.chat-field--check {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  align-self: end;
+  min-height: 24px;
+}
+
+.chat-field--check > span {
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.chat-field--wide {
+  grid-column: 1 / -1;
+}
+
+.chat-msgs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chat-msg {
+  border-left-width: 3px;
+}
+
+.chat-msg--user {
+  border-left-color: var(--blue);
+}
+
+.chat-msg--assistant {
+  border-left-color: var(--accent);
+}
+
+.chat-msg--tool {
+  border-left-color: var(--violet);
+}
+
+.chat-msg__n {
+  min-width: 14px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-parts {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.chat-part {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 24px;
+  gap: 5px;
+  align-items: start;
+}
+
+.chat-part--text {
+  grid-template-columns: minmax(0, 1fr) 24px;
+}
+
+.chat-part--video_url {
+  grid-template-columns: minmax(0, 1fr) 24px;
+}
+
+.chat-part__img {
+  display: block;
+  max-width: 100%;
+  height: 90px;
+  object-fit: contain;
+  justify-self: start;
+  border: 1px solid var(--line-soft);
+  background: var(--bg);
+}
+
+.chat-parts__tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-sub > summary,
+.chat-sampling > summary,
+.chat-reasoning > summary {
+  color: var(--muted);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.chat-sub[open] > summary {
+  margin-bottom: 4px;
+}
+
+.chat-call {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 24px;
+  gap: 5px;
+  margin: 0;
+  padding: 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+}
+
+.chat-call legend {
+  padding: 0 4px;
+  color: var(--dim);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.chat-call__args {
+  grid-column: 1 / -1;
+}
+
+.chat-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.chat-tools__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.chat-tools__head h3 {
+  color: var(--text);
+  text-transform: uppercase;
+}
+
+.chat-tools__head .seg {
+  margin-left: auto;
+}
+
+.chat-tools .cx {
+  flex: none;
+  border: 1px solid var(--line-soft);
+}
+
+/* --- the columns ----------------------------------------------------------------------------- */
+
+.chat-addcol {
+  margin-left: auto;
+}
+
+.chat-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 8px;
+  align-items: start;
+  padding: 8px;
+}
+
+.chat-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.chat-col.is-running {
+  border-color: var(--accent-line);
+}
+
+.chat-col__head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+}
+
+.chat-col__head .pg-note {
+  margin: 0 -8px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.chat-col__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-col__n {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.chat-model {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+select.chat-model {
+  max-width: none;
+}
+
+.chat-effort-num {
+  width: 6em;
+}
+
+.chat-col__tools {
+  display: flex;
+  gap: 1px;
+  margin-left: auto;
+}
+
+.chat-sampling__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  gap: 6px 8px;
+  margin-top: 6px;
+}
+
+.chat-sampling__note {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--warning);
+  font-size: 10px;
+}
+
+.chat-sampling .pg-input:disabled,
+.chat-sampling .pg-select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.chat-col__tabs {
+  align-self: stretch;
+  height: 28px;
+  margin-left: 0;
+  padding-left: 4px;
+  border-top: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line);
+}
+
+.chat-col__body {
+  min-width: 0;
+  background: var(--bg);
+}
+
+.chat-run {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+}
+
+.chat-run > .pg-note,
+.chat-run > .pg-err {
+  margin: 0;
+  border: 1px solid var(--line-soft);
+}
+
+.chat-run.is-stale .chat-text,
+.chat-run.is-stale .chat-calls {
+  opacity: 0.6;
+}
+
+.chat-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  color: var(--dim);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-text {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.chat-text__views {
+  align-self: flex-end;
+}
+
+.chat-reasoning {
+  padding: 6px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.chat-reasoning[open] > summary {
+  margin-bottom: 4px;
+}
+
+.chat-reasoning .md {
+  color: var(--muted);
+}
+
+.chat-raw {
+  margin: 0;
+  padding: 6px 8px;
+  overflow-x: auto;
+  border: 1px solid var(--line-soft);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.chat-calls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-calls h3 {
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.chat-calls ul {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chat-calls__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-bottom: 4px;
+}
+
+.chat-calls__name {
+  color: var(--violet);
+  font-weight: 650;
+}
+
+.chat-calls__head .button {
+  margin-left: auto;
+}
+
+.chat-run__actions {
+  display: flex;
+  gap: 6px;
+}
+
+.chat-pin {
+  height: 18px;
+  margin-left: 4px;
+  font-size: 9.5px;
+}
+
+.chat-col .pg-facts {
+  margin: 0 10px 10px;
+}
+
+/* --- rendered Markdown ----------------------------------------------------------------------- */
+
+.md {
+  min-width: 0;
+  color: var(--text);
+  font-family:
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.md p,
+.md ul,
+.md ol,
+.md pre,
+.md blockquote,
+.md table,
+.md .math.block {
+  margin: 0 0 0.6em;
+}
+
+.md h1,
+.md h2,
+.md h3,
+.md h4,
+.md h5,
+.md h6 {
+  margin: 0.9em 0 0.4em;
+  font-size: 1.05em;
+  letter-spacing: 0;
+}
+
+.md h1 {
+  font-size: 1.3em;
+}
+
+.md h2 {
+  font-size: 1.15em;
+}
+
+.md ul,
+.md ol {
+  padding-left: 1.4em;
+}
+
+.md ul {
+  list-style: disc;
+}
+
+.md ol {
+  list-style: decimal;
+}
+
+.md li + li {
+  margin-top: 0.15em;
+}
+
+.md a {
+  color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.md code {
+  padding: 0 3px;
+  border-radius: 2px;
+  background: var(--line-soft);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88em;
+}
+
+.md pre {
+  padding: 8px 10px;
+  overflow-x: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.md pre code {
+  padding: 0;
+  background: none;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.md blockquote {
+  padding-left: 10px;
+  border-left: 3px solid var(--line);
+  color: var(--muted);
+}
+
+.md table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.md th,
+.md td {
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  text-align: left;
+}
+
+.md hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.md .math.block {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.md-img {
+  color: var(--muted);
+  font-style: italic;
+}
+
+/* --- the token heatmap ----------------------------------------------------------------------- */
+
+.tk {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tk__summary {
+  margin: 0;
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tk__legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  color: var(--dim);
+  font-size: 9.5px;
+}
+
+.tk__legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tk__legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border: 1px solid var(--line);
+}
+
+.tk__text {
+  padding: 6px 8px;
+  border: 1px solid var(--line-soft);
+  background: var(--panel);
+  font-size: 11.5px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.tk__t {
+  border-radius: 2px;
+  color: var(--tk-ink);
+  cursor: default;
+}
+
+.tk__t[data-b='0'] {
+  background: var(--tk0);
+}
+.tk__t[data-b='1'] {
+  background: var(--tk1);
+}
+.tk__t[data-b='2'] {
+  background: var(--tk2);
+}
+.tk__t[data-b='3'] {
+  background: var(--tk3);
+}
+.tk__t[data-b='4'] {
+  background: var(--tk4);
+}
+.tk__t[data-b='5'] {
+  background: var(--tk5);
+  color: var(--tk-ink-strong);
+}
+.tk__t[data-b='6'] {
+  background: var(--tk6);
+  color: var(--tk-ink-strong);
+}
+.tk__t[data-b='7'] {
+  background: var(--tk7);
+  color: var(--tk-ink-strong);
+}
+
+.tk__t:hover,
+.tk__t[aria-describedby] {
+  outline: 1px solid var(--text);
+}
+
+.tk__t:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 0;
+}
+
+.tk-card {
+  position: fixed;
+  z-index: 70;
+  max-width: min(360px, calc(100vw - 16px));
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--overlay);
+  box-shadow: 0 8px 26px var(--shadow);
+  color: var(--text);
+  font-size: 10.5px;
+  pointer-events: none;
+}
+
+.tk-card__tok {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.tk-card dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 10px;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.tk-card dt {
+  color: var(--dim);
+}
+
+.tk-card dd {
+  margin: 0;
+}
+
+.tk-card table {
+  width: 100%;
+  margin-top: 6px;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.tk-card th {
+  color: var(--dim);
+  font-weight: 500;
+  text-align: left;
+}
+
+.tk-card th,
+.tk-card td {
+  padding: 1px 6px 1px 0;
+}
+
+.tk-card td:not(:first-child),
+.tk-card th:not(:first-child) {
+  text-align: right;
+}
+
+.tk-card tr.is-chosen td {
+  color: var(--accent);
+  font-weight: 650;
+}
+
+@media (forced-colors: active) {
+  .tk__t {
+    forced-color-adjust: none;
+  }
+}

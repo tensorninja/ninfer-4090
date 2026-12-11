@@ -141,6 +141,14 @@ export class ChatStore {
     this.set({ runs: new Map() })
     this.edit(workspace)
   }
+  /** A share link opened while the playground is already showing. */
+  onHashChange = () => {
+    const shared = readChatHash(location.hash)
+    if (shared === undefined) return
+    history.replaceState(history.state, '', location.pathname + location.search)
+    if (shared) this.replace(shared)
+    else this.set({ persistenceError: 'Invalid or oversized chat share link.' })
+  }
   exportJSON() {
     return JSON.stringify(this.ws, null, 2)
   }

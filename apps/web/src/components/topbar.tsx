@@ -16,7 +16,7 @@ const CONNECTION_TONE: Record<string, Tone> = {
   offline: 'danger',
 }
 
-const VIEWS: Route[] = ['dashboard', 'playground', 'embeddings']
+const VIEWS: Route[] = ['dashboard', 'chat', 'playground', 'embeddings']
 
 function ThemeToggle() {
   const { preference, resolved, setPreference } = useTheme()

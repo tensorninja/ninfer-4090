@@ -66,6 +66,8 @@ export interface ContinuationDiagnostics {
   // and 0 only for genuine zero agreement. Against `prompt_tokens` on a request that still
   // prefilled from zero, this is how much recomputed state the cache actually had in hand.
   deepest_candidate_agreement?: number | null
+  /** The lane the request ran in; -1 when it was never admitted. */
+  admitted_lane?: number
 }
 
 /**

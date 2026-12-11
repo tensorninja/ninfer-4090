@@ -6,23 +6,21 @@
 
 import { useSyncExternalStore, type MouseEvent } from 'react'
 
-export type Route = 'dashboard' | 'playground' | 'embeddings'
+export type Route = 'dashboard' | 'chat' | 'playground' | 'embeddings'
 
 export const ROUTE_PATH: Record<Route, string> = {
   dashboard: '/',
+  chat: '/playground/chat',
   playground: '/playground',
   embeddings: '/playground/embeddings',
 }
 
 const NAVIGATE = 'ninfer:navigate'
 
-function routeOf(pathname: string): Route {
+export function routeOf(pathname: string): Route {
   const path = pathname.replace(/\/+$/, '')
-  return path === ROUTE_PATH.embeddings
-    ? 'embeddings'
-    : path === ROUTE_PATH.playground
-      ? 'playground'
-      : 'dashboard'
+  const route = (Object.keys(ROUTE_PATH) as Route[]).find((r) => ROUTE_PATH[r] === path)
+  return route ?? 'dashboard'
 }
 
 function subscribe(onChange: () => void): () => void {
@@ -47,6 +45,9 @@ export function navigate(route: Route, search = ''): void {
 
 /** The embeddings playground with `model` selected. */
 export const embeddingsWith = (model: string) => `?model=${encodeURIComponent(model)}`
+
+/** The chat playground with `model` in its first column. */
+export const chatWith = embeddingsWith
 
 /** Click handler for an in-app link: a modified click keeps the browser's new-tab behaviour. */
 export function followRoute(route: Route, search = '') {

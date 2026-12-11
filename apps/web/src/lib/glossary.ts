@@ -293,6 +293,10 @@ export const GLOSSARY = {
     title: 'Embedding prefill',
     body: 'Embedding state and item tokens evaluated over the interval: the embedding part of the prefill rate. It shares one execution thread with chat and decisions.',
   },
+  chatFacts: {
+    title: 'Engine facts',
+    body: 'What the engine did for this exact generation, read from its request_start and request_done or request_error records on /events. Every response carries an x-request-id and so do its records, so the match is exact. The stream drops records under backpressure and while it reconnects, and a request refused while it is prepared is never logged; the playground says which of those happened.',
+  },
   embeddingFacts: {
     title: 'Engine facts',
     body: 'What the engine did for this exact request, read from its embedding_start and embedding_done or embedding_error records on /events. Every response carries an x-request-id and so do its records, so the match is exact. The stream drops records under backpressure and while it reconnects, and a request refused while it is prepared is never logged; the playground says which of those happened.',

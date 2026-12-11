@@ -19,7 +19,7 @@ import type {
   RequestDoneRecord,
   ThroughputRecord,
 } from '../lib/records'
-import { embeddingsWith, followRoute, ROUTE_PATH } from '../lib/route'
+import { chatWith, embeddingsWith, followRoute, ROUTE_PATH } from '../lib/route'
 import { latest } from '../lib/series'
 import type { AdapterTelemetry } from '../lib/telemetry'
 
@@ -215,6 +215,7 @@ export function AdaptersPanel({
             <th className="numeric">
               <Term k="mtpAccept">mtp</Term>
             </th>
+            <th />
           </tr>
         </thead>
         <tbody>
@@ -256,6 +257,20 @@ export function AdaptersPanel({
                   {entry && entry.summary.speculative.drafted > 0
                     ? percent(entry.summary.speculative.acceptRate)
                     : '—'}
+                </td>
+                <td className="numeric">
+                  {name === '' ? (
+                    <a href={ROUTE_PATH.chat} onClick={followRoute('chat')}>
+                      try
+                    </a>
+                  ) : pooled.get(name)?.modelId ? (
+                    <a
+                      href={ROUTE_PATH.chat + chatWith(pooled.get(name)!.modelId!)}
+                      onClick={followRoute('chat', chatWith(pooled.get(name)!.modelId!))}
+                    >
+                      try
+                    </a>
+                  ) : null}
                 </td>
               </tr>
             )
