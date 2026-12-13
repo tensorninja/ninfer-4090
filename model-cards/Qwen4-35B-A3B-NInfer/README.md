@@ -149,9 +149,12 @@ The artifact supports:
 - MTP speculative decoding with one to three draft tokens;
 - BF16, INT8, `rk8v4` and `rk4v4` KV cache;
 - LoRA adapters selected per request, such as the decision adapter
-  [qwen4-35b-a3b-decision-1](https://huggingface.co/tensorninja2/qwen4-35b-a3b-decision-1) and the
-  test adapter [qwen4-35b-a3b-caveman-1](https://huggingface.co/tensorninja2/qwen4-35b-a3b-caveman-1);
-- OpenAI- and Anthropic-compatible serving, OpenAI Decisions, and TypeSafe System One.
+  [qwen4-35b-a3b-decision-1](https://huggingface.co/tensorninja2/qwen4-35b-a3b-decision-1), the
+  embedding adapter
+  [qwen4-35b-a3b-embedding-1](https://huggingface.co/tensorninja2/qwen4-35b-a3b-embedding-1), and
+  the test adapter [qwen4-35b-a3b-caveman-1](https://huggingface.co/tensorninja2/qwen4-35b-a3b-caveman-1);
+- OpenAI- and Anthropic-compatible serving, OpenAI Decisions and Embeddings, and TypeSafe System
+  One.
 
 ## Limits
 
@@ -160,7 +163,7 @@ The artifact supports:
 - It does not provide large-scale or preemptive continuous batching, priority scheduling,
   multi-GPU execution, CPU or GPU offload, or distributed serving.
 - The context limit is 262,144 tokens.
-- There is no DFlash and no embedding adapter for this model, and `rk2v4-e8` KV is refused.
+- There is no DFlash for this model, and `rk2v4-e8` KV is refused.
 - The quantized experts and dense projections add error over the BF16 checkpoint, as the quality
   table shows.
 - NInfer does not execute generated tool calls.

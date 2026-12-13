@@ -4,9 +4,10 @@
 The [base artifact](qwen4-35b-a3b-artifact.md) supplies the weights, tokenizer and image
 processor. The adapter supplies decoder factors and, for decisions, a pointer head or, for
 embeddings, a linear embedding head. The trained adapters are the generative
-`qwen4-35b-a3b-caveman-1` (`model-cards/qwen4-35b-a3b-caveman-1`) and the decision adapter
-`qwen4-35b-a3b-decision-1` (`model-cards/qwen4-35b-a3b-decision-1`). No trained Qwen4 embedding
-adapter exists yet. Adapter training lives outside this repository.
+`qwen4-35b-a3b-caveman-1` (`model-cards/qwen4-35b-a3b-caveman-1`), the decision adapter
+`qwen4-35b-a3b-decision-1` (`model-cards/qwen4-35b-a3b-decision-1`) and the embedding adapter
+`qwen4-35b-a3b-embedding-1` (`model-cards/qwen4-35b-a3b-embedding-1`). Adapter training lives
+outside this repository.
 
 ## Adapter format
 

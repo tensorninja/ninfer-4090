@@ -71,10 +71,10 @@ the live prefill rate that NInfer streams while it reads the prompt.
   `qwen3.8-27b-decision-2` by +0.4 points [−1.1, +1.9].
   [Decision-2 adapters](#decision-2-adapters) and
   [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions)
-- **Ten adapters on Hugging Face.** Qwen3.8-27B and Inkling 2 Mini each have a caveman test
+- **Eleven adapters on Hugging Face.** Qwen3.8-27B and Inkling 2 Mini each have a caveman test
   adapter, decision-1 and decision-2 adapters, and an embedding adapter. Qwen4-35B-A3B has a
-  caveman test adapter and its decision-1 adapter. The Docker image serves the four Qwen3.8-27B
-  adapters.
+  caveman test adapter, its decision-1 adapter, and an embedding adapter. The Docker image serves
+  the four Qwen3.8-27B adapters.
   [Qwen3.8-27B adapters](#get-the-qwen38-27b-adapters),
   [Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions) and
   [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions)
@@ -83,6 +83,9 @@ the live prefill rate that NInfer streams while it reads the prompt.
 
 Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
 
+- 2026-12-13: `qwen4-35b-a3b-embedding-1` is on Hugging Face. Its seven-task MTEB average is 0.676
+  at full width, against 0.678 for `qwen3.8-27b-embedding-2`, and it embeds 95.5 items/s, 1.8 times
+  as many. [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions)
 - 2026-12-11: Qwen4-35B-A3B answers `POST /v1/embeddings` through an embedding adapter, converted
   with `--embedding-head`, on the same weights as its chat and decisions. No trained Qwen4
   embedding adapter is published yet.
@@ -1404,18 +1407,21 @@ qualification.
 
 ### Qwen4-35B-A3B adapters and decisions
 
-Qwen4-35B-A3B serves generative LoRA adapters and decision adapters the way Qwen3.8-27B does,
-from its own adapter directory:
+Qwen4-35B-A3B serves generative, decision and embedding adapters the way Qwen3.8-27B does, from
+its own adapter directory:
 
 | Adapter | What it does | File |
 |---|---|---|
 | [`qwen4-35b-a3b-caveman-1`](https://huggingface.co/tensorninja2/qwen4-35b-a3b-caveman-1) | Test adapter with no real-world use. The model answers in terse caveman speech with a pirate accent. Rank 16 on all 13 sites. | `caveman-1.lora.ninfer`, 42 MB |
 | [`qwen4-35b-a3b-decision-1`](https://huggingface.co/tensorninja2/qwen4-35b-a3b-decision-1) | Current decision adapter. Rank-16 LoRA on all 13 sites plus a pointer head, temperature 1.823. | `qwen4-35b-a3b-decision-1.lora.ninfer`, 45 MB |
+| [`qwen4-35b-a3b-embedding-1`](https://huggingface.co/tensorninja2/qwen4-35b-a3b-embedding-1) | Embedding adapter. Rank-16 LoRA on six sites plus a 2,048-wide head with Matryoshka widths down to 64. | `qwen4-35b-a3b-embedding-1.lora.ninfer`, 24 MB |
 
 ```bash
 hf download tensorninja2/qwen4-35b-a3b-caveman-1 caveman-1.lora.ninfer \
   --local-dir lora/qwen4-35b-a3b
 hf download tensorninja2/qwen4-35b-a3b-decision-1 qwen4-35b-a3b-decision-1.lora.ninfer \
+  --local-dir lora/qwen4-35b-a3b
+hf download tensorninja2/qwen4-35b-a3b-embedding-1 qwen4-35b-a3b-embedding-1.lora.ninfer \
   --local-dir lora/qwen4-35b-a3b
 ./build-sm89/apps/ninfer-serve models/qwen4_35b_a3b.ninfer --max-context 262144 \
   --max-concurrency 8 --kv-capacity auto --kv-dtype rk4v4 --spec mtp --draft-tokens 2 \
@@ -1451,7 +1457,23 @@ readout to the error of a plain BF16 prefill rather than to kev's per-question t
 An embedding adapter, converted with `--embedding-head`, keeps its bare name on `/v1/embeddings`.
 Its head is `[D, 2048]` with Matryoshka widths and reads the same final mixer output at each
 item's `<|endoftext|>`. Embeddings also run on BF16 activations, and NInfer holds them to the same
-plain BF16 prefill floor. No trained Qwen4 embedding adapter is published yet.
+plain BF16 prefill floor.
+
+`qwen4-35b-a3b-embedding-1` trained one epoch on embedding-2's 68,000 records, with a rank-16 LoRA
+on the sparse-attention query with its gate, key, value and output, the Gated DeltaNet output, and
+the shared expert's down projection. Scored through the server with `rk4v4` KV:
+
+| Width | Development MRR@10 | MTEB average | Release panel nDCG@10 |
+|---:|---:|---:|---:|
+| 64 | 0.888 | 0.625 | 0.990 |
+| 256 | 0.932 | 0.664 | 0.997 |
+| 1024 | 0.938 | 0.676 | 0.998 |
+| 2048 | 0.939 | 0.676 | 0.998 |
+
+At full width `qwen3.8-27b-embedding-2` scores 0.941 on development retrieval and 0.678 on MTEB.
+The Qwen4 adapter embeds 95.5 items/s on the development items, against 52.6 items/s for
+`qwen3.8-27b-embedding-2`. Its [card](model-cards/qwen4-35b-a3b-embedding-1/README.md) has the
+per-task scores and the comparison with both other embedding adapters.
 
 `qwen4-35b-a3b-decision-1` trained one epoch on the decision-2 mix from a cold start and serves at
 temperature 1.823. Scored through the server with BF16 KV beside `qwen3.8-27b-decision-2`, its
