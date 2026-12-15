@@ -164,6 +164,46 @@ def engine_kwargs(pool=None):
     return kwargs
 
 
+@pytest.mark.parametrize("drafts", [0, 2])
+def test_route_replay(drafts):
+    import ninfer
+    import numpy as np
+
+    options = engine_kwargs()
+    options.update(prefix_reuse=True, spec="mtp" if drafts else "none", draft_tokens=drafts)
+    engine = ninfer.Engine(ARTIFACT, **options)
+    prompt = [{"role": "user", "content": "List the squares of integers from 1 to 100."}]
+    greedy = dict(temperature=0.0, reasoning_effort="none", max_tokens=96, return_token_ids=True)
+    try:
+        plain = engine.submit(prompt, **greedy).wait()
+        assert plain.routes is None
+        rollout = engine.submit(prompt, return_routes=True, **greedy).wait()
+        assert rollout.reused_prompt_tokens == 0
+        assert rollout.token_ids == plain.token_ids
+        ids = rollout.prompt_token_ids + rollout.token_ids
+        trace = rollout.routes
+        assert trace.shape == (len(ids), 40, 8) and trace.dtype == np.uint8
+        assert np.all(np.diff(np.sort(trace), axis=-1) != 0)
+        cold = engine.submit(ids, max_tokens=1, temperature=0.0, return_routes=True).wait()
+        assert cold.reused_prompt_tokens == 0
+        expected = cold.routes[:-1]
+        start = rollout.prompt_tokens
+        assert len(ids) - start >= 32
+        matches = (trace[start:] == expected[start:]).all(axis=-1)
+        sets = (np.sort(trace[start:]) == np.sort(expected[start:])).all(axis=-1)
+        print(f"K={drafts} ordered top-8 matches/{len(matches)}:", matches.sum(axis=0).tolist())
+        print(f"K={drafts} top-8 set matches/{len(sets)}:", sets.sum(axis=0).tolist())
+        # A position shift destroys early-layer agreement even when later layers diverge.
+        assert sets[:, :4].mean() > 0.9
+        assert matches[:, :4].mean() > 0.7
+        repeat = engine.submit(prompt, return_routes=True, **greedy).wait()
+        assert np.array_equal(trace, repeat.routes)
+        short = engine.submit(rollout.prompt_token_ids, max_tokens=1, return_routes=True).wait()
+        assert np.array_equal(trace[:start], short.routes[:start])
+    finally:
+        engine.close()
+
+
 def test_module_first_then_torch():
     """Loading the Engine before torch initializes CUDA leaves both on one primary context."""
     script = f"""

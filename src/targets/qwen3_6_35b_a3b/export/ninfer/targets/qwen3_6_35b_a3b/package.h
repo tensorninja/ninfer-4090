@@ -90,6 +90,7 @@ struct Package {
     static constexpr bool supports_embeddings = false;
     // Generation scores its output tokens on request (ExecutionOptions::logprobs).
     static constexpr bool supports_logprobs = true;
+    static constexpr bool supports_routes   = false;
     // Counts the experts each layer and the MTP layer route to (Program expert_routing_*).
     static constexpr bool supports_expert_routing = true;
     // Vision is device-resident or off; an unspecified Vision mode resolves to off.

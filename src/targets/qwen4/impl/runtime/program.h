@@ -993,6 +993,7 @@ struct RequestBasePlanImpl {
     ops::SamplingConfig sampling;
     // How the request scores its tokens when it asked for log probabilities.
     std::optional<runtime::LogprobScoring> logprobs;
+    std::shared_ptr<RouteTrace> routes;
     std::uint32_t kv_page_entitlement = 0;
     std::uint32_t kv_page_ceiling     = 0;
     bool reusable                     = false;
@@ -1015,6 +1016,7 @@ struct RequestPlanImpl {
     runtime::RequestPlanSummary summary;
     ops::SamplingConfig sampling;
     std::optional<runtime::LogprobScoring> logprobs;
+    std::shared_ptr<RouteTrace> routes;
     std::uint32_t kv_page_entitlement = 0;
     std::uint32_t kv_page_ceiling     = 0;
     bool reusable                     = false;
@@ -1087,6 +1089,7 @@ struct LaneState {
     // Set when the request scores its tokens: every round that licenses one of its tokens then
     // runs token_logprobs over the logits that licensed it.
     std::optional<runtime::LogprobScoring> logprobs;
+    std::shared_ptr<RouteTrace> routes;
     GenerationTimings timings;
     std::uint32_t kv_page_ceiling = 0;
     std::optional<PreparedPrompt> prompt;
@@ -1339,9 +1342,12 @@ public:
         base->adapter                         = options.adapter;
         base->summary.prompt_tokens           = static_cast<std::uint32_t>(size);
         base->summary.requested_output_tokens = options.requested_output_tokens;
+        // A traced request consumes even its final draw, so it needs one more KV position.
+        const std::uint32_t final_draw = options.routes ? 0U : 1U;
         const std::uint32_t capacity_output =
-            base->summary.prompt_tokens < capacity ? capacity - base->summary.prompt_tokens + 1U
-                                                   : 1U;
+            base->summary.prompt_tokens < capacity
+                ? capacity - base->summary.prompt_tokens + final_draw
+                : final_draw;
         base->summary.effective_output_tokens =
             std::min(options.requested_output_tokens, capacity_output);
         base->summary.effective_limit_reason = options.requested_output_tokens <= capacity_output
@@ -1351,6 +1357,7 @@ public:
         base->summary.transient_bytes        = 0;
         base->sampling                       = translate_sampling(options.sampling);
         base->logprobs                       = options.logprobs;
+        base->routes                         = options.routes;
         base->reusable = options.allow_prefix_reuse && prompt.identity.reusable;
         for (const qwen_vl::PromptBoundary& boundary : prompt.identity.boundaries) {
             if (boundary.publish && boundary.depth != 0 && boundary.depth < size) {
@@ -1365,8 +1372,10 @@ public:
             return pages_for_tokens(
                 std::min(capacity, base->summary.prompt_tokens + output + headroom));
         };
-        base->kv_page_entitlement = reach(std::min(full_output, kDecodeReservationWindow));
-        base->kv_page_ceiling     = reach(full_output);
+        base->kv_page_ceiling     = reach(full_output + (options.routes ? 1U : 0U));
+        base->kv_page_entitlement = options.routes
+                                        ? base->kv_page_ceiling
+                                        : reach(std::min(full_output, kDecodeReservationWindow));
         base->summary.admission   = runtime::AdmissionResources{
               .active_lanes = 1, .main_kv_pages = base->kv_page_entitlement, .backend_kv_pages = 0};
         base->summary.service_work_quanta = service_work(base->summary, 0);
@@ -1391,6 +1400,7 @@ public:
         plan->summary                            = base.summary;
         plan->sampling                           = base.sampling;
         plan->logprobs                           = base.logprobs;
+        plan->routes                             = base.routes;
         plan->kv_page_entitlement                = base.kv_page_entitlement;
         plan->kv_page_ceiling                    = base.kv_page_ceiling;
         plan->reusable                           = base.reusable;
@@ -1626,6 +1636,16 @@ public:
                                          device.stream);
             install_sampling(lane, plan.sampling);
             state.logprobs = plan.logprobs;
+            state.routes   = plan.routes;
+            if (state.routes) {
+                state.routes->layers = Text::layers;
+                state.routes->top_k  = Text::experts_per_token;
+                if (!route_staging) {
+                    const auto columns =
+                        std::max<std::size_t>(prefill_chunk, kMaximumVerifyColumns);
+                    route_staging.emplace(columns * kRouteWidth * sizeof(std::int32_t));
+                }
+            }
             state.ledger.assign(prompt.token_ids.begin(), prompt.token_ids.end());
             state.identity.assign(prompt);
             state.rope_delta         = prompt.rope_delta;
@@ -1814,14 +1834,7 @@ public:
                 state.kv->materialize_tokens(state.execution_frontier + 1U, device.stream);
             }
             stage_decode_segments(rows);
-            if (inputs.use_cuda_graph) {
-                DecodeGraphProfile& profile = select_graph_profile(
-                    graphs, static_cast<std::uint32_t>(rows), max_frontier, "Qwen4 decode");
-                install_graph_profile(graphs, profile, "Qwen4 decode", round_adapters)
-                    .launch(device.stream);
-            } else {
-                decode_round(rows, decode_context(max_frontier));
-            }
+            launch_round(batch_lanes, max_frontier);
             const bool scored =
                 score_round(std::span<const std::uint32_t>(column_lanes.data(),
                                                            static_cast<std::size_t>(rows)),
@@ -1830,6 +1843,7 @@ public:
             const auto* tokens = static_cast<const std::int32_t*>(sampled_host.data());
             for (std::int32_t column = 0; column < rows; ++column) {
                 const std::size_t row = order[static_cast<std::size_t>(column)];
+                append_routes(lanes[column_lanes[column]], rows, column, 1);
                 egress_rows[row]      = tokens[column];
                 if (scored) { round_logprobs[row] = host_logprobs()[column]; }
             }
@@ -2378,6 +2392,16 @@ public:
     Tensor sampled;
     const std::vector<GraphExecutionProfile> decode_profiles;
     DecodeGraphFamily graphs;
+    static constexpr std::size_t kRouteWidth = Text::layers * Text::experts_per_token;
+    std::optional<PinnedHostBuffer> route_staging;
+
+    struct TracedGraph {
+        DecodeGraphDefinition definition;
+        DecodeGraphExecutable executable;
+        std::optional<bool> adapters;
+    };
+
+    std::vector<TracedGraph> traced_graphs;
     const std::size_t graph_allowance_bytes;
 
     // ------------------------------------------------------------------------------- MTP
@@ -2690,6 +2714,7 @@ private:
         state.decision_state = false;
         state.decision_partition.clear();
         state.logprobs.reset();
+        state.routes.reset();
         // A cleared lane holds no adapter-dependent state and stops pinning a slot.
         state.adapter   = -1;
         state.pending   = PendingKind::None;
@@ -2699,8 +2724,22 @@ private:
     // A finished request. A reusable one leaves the lane retained: its pages through the
     // execution frontier, its ledger (with the sampled, unexecuted last token) and its turn
     // checkpoint. Otherwise the lane releases everything.
-    void complete_lane(std::uint32_t lane) noexcept {
+    void complete_lane(std::uint32_t lane) {
         LaneState& state                = lanes[lane];
+        if (state.routes && state.routes->ids.size() == state.execution_frontier * kRouteWidth) {
+            // No later round will consume this draw. Run just the trunk, never the sampler.
+            const auto start = Clock::now();
+            state.kv->materialize_tokens(state.ledger_frontier, device.stream);
+            round_adapters = state.adapter >= 0;
+            stage_decode_row(0, 1, lane, state.ledger.back(), state.execution_frontier,
+                             state.rope_delta, state.sampling, adapter_slot(state.adapter));
+            stage_decode_segments(1);
+            decode_round(1, decode_context(state.execution_frontier), true, false);
+            device.synchronize();
+            append_routes(state, 1, 0, 1);
+            state.timings.decode_seconds +=
+                std::chrono::duration<double>(Clock::now() - start).count();
+        }
         const GenerationTimings timings = state.timings;
         if (state.reusable && state.kv && state.execution_frontier != 0) {
             try {
@@ -2982,6 +3021,7 @@ private:
         TokenId token = 0;
         if (last) { token = read_sampled(); }
         device.synchronize();
+        append_routes(state, end - begin, 0, end - begin);
         if (last && drafts != 0) {
             std::copy_n(spec_out()->drafts, drafts, state.drafts.begin());
         }
@@ -3197,7 +3237,7 @@ private:
         std::tie(c.visual, c.visual_columns) = visual_scatter(chunk, begin, width);
         SpanBuffers<Text> span = SpanBuffers<Text>::alloc(workspace, width);
         WorkspaceArena hc_work(workspace.alloc_bytes(std::max<std::size_t>(stages.hc, 1)));
-        run_layers(c, span, hc_work);
+        run_layers(c, span, hc_work, lanes[lane].routes != nullptr);
         mtp_calls = 0;
         if (drafts != 0) { mtp_prefill(lane, begin, width, span, hc_work, chunk); }
 
@@ -3234,11 +3274,80 @@ private:
         }
     }
 
+    void append_routes(LaneState& state, std::size_t columns, std::size_t first,
+                       std::size_t count) {
+        if (!state.routes) { return; }
+        static_assert(Text::experts <= 256);
+        auto& ids         = state.routes->ids;
+        const auto offset = ids.size();
+        ids.resize(offset + count * kRouteWidth);
+        auto* out      = ids.data() + offset;
+        const auto* in = static_cast<const std::int32_t*>(route_staging->data());
+        for (auto col = first; col < first + count; ++col) {
+            for (int layer = 0; layer < Text::layers; ++layer) {
+                out = std::copy_n(in + (layer * columns + col) * Text::experts_per_token,
+                                  Text::experts_per_token, out);
+            }
+        }
+    }
+
+    void capture_round(DecodeGraphDefinition& definition, std::int32_t rows, std::int32_t context,
+                       bool trace) {
+        definition.capture(device.stream, [&] {
+            capturing = &definition;
+            try {
+                if (drafts) {
+                    mtp_round(rows, context, trace);
+                } else {
+                    decode_round(rows, context, trace);
+                }
+            } catch (...) {
+                capturing = nullptr;
+                throw;
+            }
+            capturing = nullptr;
+        });
+    }
+
+    void launch_round(std::span<const std::uint32_t> batch, std::uint32_t frontier) {
+        const auto rows  = static_cast<std::int32_t>(batch.size());
+        const bool trace = std::any_of(batch.begin(), batch.end(),
+                                       [&](auto lane) { return lanes[lane].routes != nullptr; });
+        if (!inputs.use_cuda_graph) {
+            if (drafts) {
+                mtp_round(rows, decode_context(frontier), trace);
+            } else {
+                decode_round(rows, decode_context(frontier), trace);
+            }
+            return;
+        }
+        auto& profile = select_graph_profile(graphs, rows, frontier, "Qwen4 decode");
+        if (!trace) {
+            install_graph_profile(graphs, profile, "Qwen4 decode", round_adapters)
+                .launch(device.stream);
+            return;
+        }
+        // Only traced profiles pay for the D2H nodes. Their destinations never move, even
+        // when a different set of lanes occupies the same graph rows on the next replay.
+        if (traced_graphs.empty()) { traced_graphs.resize(graphs.profiles.size()); }
+        auto& graph = traced_graphs[&profile - graphs.profiles.data()];
+        if (!graph.executable.ready()) {
+            capture_round(graph.definition, rows, profile.max_execution_frontier + 1, true);
+            graph.executable.instantiate(graph.definition);
+        }
+        if (graph.adapters != round_adapters) {
+            graph.executable.set_switch(graph.definition.switch_nodes(), round_adapters);
+            graph.adapters = round_adapters;
+        }
+        graph.executable.launch(device.stream);
+    }
+
     // One decode round of `rows` staged rows (ingress rows [0,rows)): the ingress upload, every
     // layer, the readout of every row, sampling, and the sampled tokens' download. This is the
     // body every decode graph captures; it reads no host value at execution time except the
     // pinned ingress frame it uploads, and starts the gated residual's counters at zero.
-    void decode_round(std::int32_t rows, std::int32_t max_context) {
+    void decode_round(std::int32_t rows, std::int32_t max_context, bool trace = false,
+                      bool sample = true) {
         cudaStream_t s = device.stream;
         CUDA_CHECK(cudaMemsetAsync(hc_sync.data, 0, hc_sync.bytes(), s));
         CUDA_CHECK(cudaMemcpyAsync(ingress_device, ingress, sizeof(DecodeIngress),
@@ -3268,7 +3377,8 @@ private:
         workspace.reset();
         SpanBuffers<Text> span = SpanBuffers<Text>::alloc(workspace, rows);
         WorkspaceArena hc_work(workspace.alloc_bytes(std::max<std::size_t>(stages.hc, 1)));
-        run_layers(c, span, hc_work);
+        run_layers(c, span, hc_work, trace);
+        if (!sample) { return; }
         auto scope             = workspace.scope();
         HeadBuffers<Text> head = readout(span, hc_work, 0, rows);
         const DeviceSpan head_scratch =
@@ -3405,14 +3515,7 @@ private:
             round_rows = rows;
             // Keyed by the last verify position, the round's largest.
             const std::uint32_t key = std::min(max_frontier + drafts, capacity - 1U);
-            if (inputs.use_cuda_graph) {
-                DecodeGraphProfile& profile = select_graph_profile(
-                    graphs, static_cast<std::uint32_t>(rows), key, "Qwen4 MTP decode");
-                install_graph_profile(graphs, profile, "Qwen4 MTP decode", round_adapters)
-                    .launch(device.stream);
-            } else {
-                mtp_round(rows, decode_context(key));
-            }
+            launch_round(batch_lanes, key);
             // Licensed position j of a row was chosen from verify column j of that row.
             const Tensor licensed_counts = egress_i32(offsetof(SpecEgress, counts), {rows});
             const bool scored            = score_round(
@@ -3583,6 +3686,18 @@ private:
             }
             throw;
         }
+        // Drain every row before a terminal forward reuses staging. With m draws the verify
+        // consumed the anchor and m-1 drafts. A stop inside the licensed prefix also consumed
+        // the final accepted draft in column m.
+        for (int b = 0; b < round_rows; ++b) {
+            const auto lane = round_lanes[b];
+            auto& state     = lanes[lane];
+            const auto m    = static_cast<std::uint32_t>(committed[lane]);
+            if (m) {
+                append_routes(state, round_rows * verify_width, b * verify_width,
+                              m + (m < state.pending_produced));
+            }
+        }
         for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
             const std::uint32_t lane = batch_lanes[row];
             LaneState& state         = lanes[lane];
@@ -3633,7 +3748,7 @@ private:
     // One MTP round of `rows` staged rows (SpecIngress rows [0,rows)), the body every MTP decode
     // graph captures: verify T = K + 1 columns per row through the target, accept on the device,
     // align the draft layer on the verified columns, and propose K drafts per row.
-    void mtp_round(std::int32_t rows, std::int32_t max_context) {
+    void mtp_round(std::int32_t rows, std::int32_t max_context, bool trace = false) {
         cudaStream_t s     = device.stream;
         const auto width   = verify_width;
         const auto n       = width * rows;
@@ -3697,7 +3812,7 @@ private:
         const auto below_records = workspace.limit(round_limit);
         SpanBuffers<Text> span   = SpanBuffers<Text>::alloc(workspace, n);
         WorkspaceArena hc_work(workspace.alloc_bytes(std::max<std::size_t>(stages.hc, 1)));
-        run_layers(c, span, hc_work);
+        run_layers(c, span, hc_work, trace);
         // The verify logits stay intact below every later allocation of the round, for
         // token_logprobs once the round is done.
         const HeadBuffers<Text> head = readout(span, hc_work, 0, n);
@@ -4021,7 +4136,8 @@ private:
 
     // Every layer of a span over the embedding of `c.ids`; span.residual holds the final
     // four-stream residual.
-    void run_layers(const SpanControl& c, SpanBuffers<Text>& span, WorkspaceArena& hc_work) {
+    void run_layers(const SpanControl& c, SpanBuffers<Text>& span, WorkspaceArena& hc_work,
+                    bool trace = false) {
         cudaStream_t s    = device.stream;
         auto* counts_base = static_cast<std::uint32_t*>(route_counts.data) +
                             static_cast<std::size_t>(c.route) * Text::layers * Text::experts;
@@ -4050,15 +4166,18 @@ private:
                 auto scope = workspace.scope();
                 WorkspaceArena moe_work(workspace.alloc_bytes(std::max<std::size_t>(stages.moe, 1)));
                 std::uint32_t* counts = counts_base + static_cast<std::size_t>(layer) * Text::experts;
+                auto* ids             = trace ? static_cast<std::int32_t*>(route_staging->data()) +
+                                        layer * c.tokens * c.rows * Text::experts_per_token
+                                              : nullptr;
                 if (!model.lora) {
                     Variant::post_mixer(span.x, post_mixer(layer), span.y, c.phase, moe_work, s,
-                                        counts);
+                                        counts, ids);
                 } else {
                     lora_leaf(
                         c, moe_work,
                         [&] {
                             Variant::post_mixer(span.x, post_mixer(layer), span.y, c.phase,
-                                                moe_work, s, counts);
+                                                moe_work, s, counts, ids);
                         },
                         [&] {
                             const LoraSharedExpertWeights& lora = lora_shared_expert(layer);
@@ -4067,7 +4186,7 @@ private:
                                 lora_group(c, {&lora.gate, &lora.up, &lora.down},
                                            {Text::expert_width, Text::expert_width, Text::hidden},
                                            {Text::hidden, Text::hidden, Text::expert_width}),
-                                c.adapters, span.y, c.phase, moe_work, s, counts);
+                                c.adapters, span.y, c.phase, moe_work, s, counts, ids);
                         });
                 }
             }
@@ -4358,16 +4477,7 @@ private:
                 const auto context     = static_cast<std::int32_t>(planned.max) + 1;
                 // With a pool, every LoRA leaf is captured twice, as the off and on sides of the
                 // definition's switch (round_lora_mode).
-                profile.definition.capture(s, [&] {
-                    capturing = &profile.definition;
-                    try {
-                        round(rows, context);
-                    } catch (...) {
-                        capturing = nullptr;
-                        throw;
-                    }
-                    capturing = nullptr;
-                });
+                capture_round(profile.definition, rows, context, false);
             }
         }
         instantiate_graph_family(graphs, "Qwen4 decode", device, prepare);

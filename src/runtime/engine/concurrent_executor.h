@@ -2308,6 +2308,9 @@ private:
         result.prompt_token_ids         = std::move(request->prompt_token_ids);
         result.generated_token_ids     = std::move(request->generated);
         result.generated_token_logprobs = std::move(request->generated_logprobs);
+        if (request->options.execution.routes && reason != FinishReason::Cancelled) {
+            result.routes = std::move(*request->options.execution.routes);
+        }
         result.content                 = std::move(request->content);
         result.reasoning               = std::move(request->reasoning);
         result.tool_calls              = std::move(request->tool_calls);

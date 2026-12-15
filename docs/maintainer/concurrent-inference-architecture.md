@@ -1354,6 +1354,20 @@ host allocator。不得按 configured KV capacity 清零整个 physical pool，�
 
 ---
 
+### Qwen4 route replay
+
+When any lane requests `return_routes`, Qwen4 captures a separate graph on first use of that
+batch and context profile. Each sparse MoE call copies its selected I32 ids into the Program's
+fixed pinned buffer before workspace reuse. After the usual synchronization the Program packs
+the requesting lanes into their own token-major U8 traces. Ordinary graphs contain no trace
+copies. The Program releases traced graphs and staging on suspend or destruction.
+
+For `m` committed MTP outputs, verify columns `[0, m)` consumed the anchor and `m - 1` drafts.
+If a stop cut the licensed prefix short, column `m` also consumed the final committed draft.
+Otherwise the last output becomes the next anchor or gets one terminal decode without readout.
+The Engine disables reuse and reserves space for the whole traced request, so that last forward
+never needs to compete for another KV page.
+
 ## 10. Speculative decoding
 
 Speculative decoding 是 Engine-level decode mode：

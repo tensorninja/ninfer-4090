@@ -388,6 +388,8 @@ struct ExecutionOptions {
     LogprobMode logprob_mode = LogprobMode::Model;
     // Copy the prompt's token ids into GenerationResult::prompt_token_ids.
     bool return_token_ids = false;
+    // Cold prefill and input-aligned MoE routes. The final output must fit in context.
+    bool return_routes = false;
 };
 
 inline constexpr std::uint32_t kMaxTopLogprobs = 20;
@@ -835,6 +837,14 @@ struct ContinuationDiagnostics {
     bool completion_publication_queued        = false;
 };
 
+struct RouteTrace {
+    // Row-major [prompt + generated tokens, layers, top_k], in router selection order.
+    // Row i belongs to the main forward consuming input i, not the draw that produced it.
+    std::vector<std::uint8_t> ids;
+    std::uint32_t layers = 0;
+    std::uint32_t top_k  = 0;
+};
+
 struct GenerationResult {
     PromptSummary prompt;
     // With ExecutionOptions::return_token_ids, the token ids the request was prefilled with: the
@@ -846,6 +856,8 @@ struct GenerationResult {
     // With ExecutionOptions::logprobs, the score of generated_token_ids[i] at index i under the
     // request's LogprobMode, for every token whether or not it produced published text.
     std::vector<float> generated_token_logprobs;
+    // Empty unless return_routes was requested and generation completed without cancellation.
+    RouteTrace routes;
     std::string content;
     std::string reasoning;
     // The ToolCall channel's calls in order; always empty for a Qwen or Inkling tool-call format.
@@ -1503,6 +1515,7 @@ struct LoadSummary {
     bool embedding_images_supported = false;
     // Generation requests may ask for token log probabilities (ExecutionOptions::logprobs).
     bool logprobs_supported = false;
+    bool routes_supported   = false;
     // The Vision mode the Engine resolved at startup (never Auto) and why it chose that mode.
     VisionMode vision_mode = VisionMode::Off;
     std::string vision_mode_reason;

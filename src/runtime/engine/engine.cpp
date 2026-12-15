@@ -85,7 +85,11 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
         options.execution.adapter.has_value()
             ? resolve_adapter(adapters, LoraAdapterKind::Generative, *options.execution.adapter)
             : -1;
-    resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
+    resolved.execution.allow_prefix_reuse =
+        options.execution.allow_prefix_reuse && !options.execution.return_routes;
+    if (options.execution.return_routes) {
+        resolved.execution.routes = std::make_shared<RouteTrace>();
+    }
     if (options.execution.logprobs) {
         resolved.execution.logprobs = runtime::LogprobScoring{
             .top = options.execution.top_logprobs, .mode = options.execution.logprob_mode};
@@ -797,6 +801,17 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         throw RequestError(RequestErrorKind::Unavailable,
                            "target '" + impl_->load.target +
                                "' does not publish token log probabilities");
+    }
+    if (options.execution.return_routes) {
+        if (!impl_->load.routes_supported) {
+            throw RequestError(RequestErrorKind::Unavailable,
+                               "target does not publish expert routes");
+        }
+        if (options.execution.requested_output_tokens == 0 ||
+            prompt.impl_->summary.prompt_tokens >= impl_->options.max_context) {
+            throw RequestError(RequestErrorKind::IncompatibleOptions,
+                               "return_routes needs at least one output position in context");
+        }
     }
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
         impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options), impl_->routes);

@@ -1,5 +1,6 @@
 #include "ninfer/ops/sparse_moe.h"
 
+#include "core/device.h"
 #include "core/layout.h"
 #include "core/nvtx.h"
 #include "ops/common/lora_expand.h"
@@ -279,7 +280,8 @@ detail::SparseMoeSharedCorrection prepare_shared_correction(const Tensor& x,
 
 void run_sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilogue epilogue,
                     Tensor& destination, WorkspaceArena& workspace, cudaStream_t stream,
-                    std::uint32_t* route_counts, const SharedLoraInputs* lora) {
+                    std::uint32_t* route_counts, std::int32_t* host_ids,
+                    const SharedLoraInputs* lora) {
     if (epilogue != SparseMoeEpilogue::AddResidual && epilogue != SparseMoeEpilogue::Write) {
         throw std::invalid_argument("sparse_moe: unsupported epilogue");
     }
@@ -340,7 +342,7 @@ void run_sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeE
         const detail::SparseMoePrefillWorkspace views =
             detail::allocate_sparse_moe_prefill_workspace(workspace, plan.slice_tokens);
         detail::sparse_moe_prefill_launch(x, weights, destination, plan, views, route_counts,
-                                          accumulate, stream, shared);
+                                          accumulate, stream, shared, host_ids);
         return;
     }
     if (use_small_t) {
@@ -350,6 +352,10 @@ void run_sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeE
             detail::allocate_sparse_moe_small_t_workspace(workspace, tokens);
         detail::sparse_moe_small_t_launch(x, weights, destination, plan, views, route_counts,
                                           accumulate, stream, shared);
+        if (host_ids) {
+            CUDA_CHECK(cudaMemcpyAsync(host_ids, views.token_ids.data, views.token_ids.bytes(),
+                                       cudaMemcpyDeviceToHost, stream));
+        }
         return;
     }
 
@@ -365,6 +371,10 @@ void run_sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeE
         } else {
             detail::sparse_moe_decode_launch(x_column, weights, destination_column, views,
                                              route_counts, accumulate, stream);
+        }
+        if (host_ids) {
+            CUDA_CHECK(cudaMemcpyAsync(host_ids + token * 8, views.ids.data, views.ids.bytes(),
+                                       cudaMemcpyDeviceToHost, stream));
         }
     }
 }
@@ -400,8 +410,9 @@ std::size_t sparse_moe_workspace_capacity_bytes(QType routed_gate_up, QType rout
 
 void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilogue epilogue,
                 Tensor& destination, WorkspaceArena& workspace, cudaStream_t stream,
-                std::uint32_t* route_counts) {
-    run_sparse_moe(x, weights, epilogue, destination, workspace, stream, route_counts, nullptr);
+                std::uint32_t* route_counts, std::int32_t* host_ids) {
+    run_sparse_moe(x, weights, epilogue, destination, workspace, stream, route_counts, host_ids,
+                   nullptr);
 }
 
 std::size_t sparse_moe_lora_workspace_capacity_bytes(QType routed_gate_up, QType routed_down,
@@ -418,10 +429,10 @@ std::size_t sparse_moe_lora_workspace_capacity_bytes(QType routed_gate_up, QType
 
 void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, const SparseMoeSharedLora& lora,
                 SparseMoeEpilogue epilogue, Tensor& destination, WorkspaceArena& workspace,
-                cudaStream_t stream, std::uint32_t* route_counts) {
+                cudaStream_t stream, std::uint32_t* route_counts, std::int32_t* host_ids) {
     const SharedLoraInputs inputs = validate_shared_lora(lora, require_tensor(x, "x"));
     const bool active             = inputs.gate_up_active || inputs.down_active;
-    run_sparse_moe(x, weights, epilogue, destination, workspace, stream, route_counts,
+    run_sparse_moe(x, weights, epilogue, destination, workspace, stream, route_counts, host_ids,
                    active ? &inputs : nullptr);
 }
 

@@ -94,7 +94,7 @@ struct Variant {
     // y. A non-null `route_counts` (device U32 [256]) counts every token's selected experts.
     static void post_mixer(const Tensor& x, const PostMixerWeights& weights, Tensor& y,
                            qwen4::TextPhase phase, WorkspaceArena& workspace, cudaStream_t stream,
-                           std::uint32_t* route_counts);
+                           std::uint32_t* route_counts, std::int32_t* host_ids = nullptr);
     // Leaf 3 with the shared expert's registered corrections: `shared_expert` holds the gate, up
     // and down sites in that order (any may be inactive), applied by sparse_moe's LoRA form - gate
     // and up before SwiGLU, down before the sigmoid shared gate. Routed experts and the router
@@ -102,7 +102,8 @@ struct Variant {
     static void post_mixer_lora(const Tensor& x, const PostMixerWeights& weights,
                                 const ops::LoraGroup& shared_expert, const Tensor& adapter_index,
                                 Tensor& y, qwen4::TextPhase phase, WorkspaceArena& workspace,
-                                cudaStream_t stream, std::uint32_t* route_counts);
+                                cudaStream_t stream, std::uint32_t* route_counts,
+                                std::int32_t* host_ids = nullptr);
 
     [[nodiscard]] static std::size_t qsa_projection_workspace_capacity_bytes(qwen4::TextPhase phase,
                                                                              std::int32_t first,

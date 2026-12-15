@@ -93,6 +93,7 @@ struct Package {
     static constexpr bool supports_embeddings = true;
     // Generation scores its output tokens on request (ExecutionOptions::logprobs).
     static constexpr bool supports_logprobs = true;
+    static constexpr bool supports_routes   = false;
     // Dense: no routed experts to count.
     static constexpr bool supports_expert_routing = false;
     // Vision weights can live in pinned host memory and borrow KV pages per request, so an

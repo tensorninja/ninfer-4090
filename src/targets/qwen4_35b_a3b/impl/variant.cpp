@@ -69,9 +69,9 @@ void Variant::gdn_output_projection(const Tensor& normalized, const Weight& weig
 
 void Variant::post_mixer(const Tensor& x, const PostMixerWeights& weights, Tensor& y,
                          qwen4::TextPhase, WorkspaceArena& workspace, cudaStream_t stream,
-                         std::uint32_t* route_counts) {
+                         std::uint32_t* route_counts, std::int32_t* host_ids) {
     ops::sparse_moe(x, weights.op, ops::SparseMoeEpilogue::Write, y, workspace, stream,
-                    route_counts);
+                    route_counts, host_ids);
 }
 
 void Variant::qsa_projection_lora(const Tensor& x, const AttentionProjectionWeights& weights,
@@ -120,9 +120,10 @@ void Variant::gdn_output_projection_lora(const Tensor& normalized, const Weight&
 void Variant::post_mixer_lora(const Tensor& x, const PostMixerWeights& weights,
                               const ops::LoraGroup& shared_expert, const Tensor& adapter_index,
                               Tensor& y, qwen4::TextPhase, WorkspaceArena& workspace,
-                              cudaStream_t stream, std::uint32_t* route_counts) {
+                              cudaStream_t stream, std::uint32_t* route_counts,
+                              std::int32_t* host_ids) {
     ops::sparse_moe(x, weights.op, ops::SparseMoeSharedLora{shared_expert, adapter_index},
-                    ops::SparseMoeEpilogue::Write, y, workspace, stream, route_counts);
+                    ops::SparseMoeEpilogue::Write, y, workspace, stream, route_counts, host_ids);
 }
 
 std::size_t Variant::qsa_projection_workspace_capacity_bytes(qwen4::TextPhase, std::int32_t first,

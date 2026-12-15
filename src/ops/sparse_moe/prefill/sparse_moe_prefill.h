@@ -103,6 +103,6 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoePrefillPlan& plan,
                                const SparseMoePrefillWorkspace& workspace,
                                std::uint32_t* route_counts, bool accumulate, cudaStream_t stream,
-                               const SparseMoeSharedCorrection* lora = nullptr);
+                               const SparseMoeSharedCorrection* lora, std::int32_t* host_ids);
 
 } // namespace ninfer::ops::detail

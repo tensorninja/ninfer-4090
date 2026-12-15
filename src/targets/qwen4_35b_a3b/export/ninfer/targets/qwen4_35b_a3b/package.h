@@ -90,6 +90,7 @@ struct Package {
     static constexpr bool supports_embeddings    = true;
     // Generation scores its output tokens on request (ExecutionOptions::logprobs).
     static constexpr bool supports_logprobs      = true;
+    static constexpr bool supports_routes        = true;
     // Counts the experts each Text layer routes to (Program expert_routing_*).
     static constexpr bool supports_expert_routing = true;
     // Auto resolves Vision to `dynamic` when the lease and an image prompt fit the planned KV pool.

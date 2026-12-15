@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -42,6 +43,8 @@ struct ResolvedExecutionOptions {
     // sampler mode only without penalties.
     std::optional<LogprobScoring> logprobs;
     bool return_token_ids = false;
+    // Request-owned output, filled by the Program before the executor publishes the result.
+    std::shared_ptr<RouteTrace> routes;
 };
 
 // What a request on the decision route reads out at its branches: System One option

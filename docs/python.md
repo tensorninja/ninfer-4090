@@ -71,6 +71,7 @@ Chat Completions shape (`role`, string or text-part `content`, `reasoning_conten
 | `adapter` | pool adapter name; omitted selects the base weights |
 | `logprobs`, `top_logprobs`, `logprob_mode` | score every generated token under `"model"` or `"sampler"` ([token trace](serving.md#token-trace)) |
 | `return_token_ids` | fill `prompt_token_ids` |
+| `return_routes` | Qwen4 only. Record main-model expert choices for every input position. |
 | `stop`, `stop_token_ids` | extra stop strings and token ids |
 | `enable_thinking`, `reasoning_effort`, `preserve_thinking`, `tools` | chat only; `tools` takes JSON strings of OpenAI function tools |
 
@@ -83,7 +84,21 @@ tokens included), `token_logprobs` (one score per entry of `token_ids`), `conten
 `tool_calls`, `finish_reason` (`output_limit`, `context_capacity`, `stop_token`, `stop_string`,
 `cancelled`, `repetition_cycle`), `prompt_tokens`, `reused_prompt_tokens`, `slot` and `timings`.
 
-With prefix reuse and the continuation cache off, a request through the module equals the same
+With `return_routes=True`, `result.routes` is a contiguous NumPy `uint8` array of shape
+`(prompt_tokens + len(token_ids), 40, 8)`. `torch.from_numpy(result.routes)` shares its storage.
+It is `None` when disabled or cancelled. Pass `return_token_ids=True` as well to get the prompt ids.
+
+Row `i` holds the eight expert ids per layer, in selection order, from the forward that **consumed**
+input `i` in `prompt_token_ids + token_ids`. To score generated token `j`, use the hidden state
+at `prompt_tokens + j - 1`. Prompt rows come from cold prefill. Generated rows come from decode
+or the committed inputs of MTP verification, never from the draft layer. If the last token has
+not run as an input, the Engine consumes it once without sampling again.
+
+Tracing disables prefix reuse. Set a positive `max_tokens` and leave at least one free context
+position after the prompt. The Engine caps generation at `max_context - prompt_tokens` and
+reserves KV for that capped budget, including the last input.
+
+With tracing, prefix reuse and the continuation cache off, a request through the module equals the same
 request through Chat Completions: the same prompt ids, token ids, scores and text.
 
 Errors from the Engine raise `ninfer.RequestError` with a `kind` such as `overloaded`,

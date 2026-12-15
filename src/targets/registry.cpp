@@ -190,6 +190,7 @@ ConstructedTarget construct_registered(const EngineOptions& requested, DeviceCon
     summary.embedding_images_supported =
         Target::supports_embeddings && (options.vision_mode != ninfer::VisionMode::Off);
     summary.logprobs_supported   = Target::supports_logprobs;
+    summary.routes_supported     = Target::supports_routes;
     summary.vision_mode          = options.vision_mode;
     summary.vision_mode_reason   = std::string(vision.reason);
     summary.decision_limits      = Target::decision_limits;

@@ -347,10 +347,10 @@ public:
            std::optional<float> min_p, std::optional<float> presence_penalty,
            std::optional<float> frequency_penalty, std::optional<std::uint64_t> seed,
            std::optional<std::string> adapter, bool logprobs, std::uint32_t top_logprobs,
-           const std::string& logprob_mode, bool return_token_ids, std::vector<std::string> stop,
-           std::vector<ninfer::TokenId> stop_token_ids, std::optional<bool> enable_thinking,
-           std::optional<Effort> reasoning_effort, bool preserve_thinking,
-           std::vector<std::string> tools) {
+           const std::string& logprob_mode, bool return_token_ids, bool return_routes,
+           std::vector<std::string> stop, std::vector<ninfer::TokenId> stop_token_ids,
+           std::optional<bool> enable_thinking, std::optional<Effort> reasoning_effort,
+           bool preserve_thinking, std::vector<std::string> tools) {
         const EnginePtr owner = engine();
         Engine& target        = *owner;
         ninfer::RequestOptions options;
@@ -362,6 +362,7 @@ public:
         execution.top_logprobs            = top_logprobs;
         execution.logprob_mode            = parse_logprob_mode(logprob_mode);
         execution.return_token_ids        = return_token_ids;
+        execution.return_routes           = return_routes;
         execution.sampling                = {.temperature       = temperature,
                                              .top_k             = top_k,
                                              .top_p             = top_p,
@@ -592,6 +593,16 @@ NB_MODULE(ninfer, m) {
         .def_ro("prompt_token_ids", &ninfer::GenerationResult::prompt_token_ids)
         .def_ro("token_ids", &ninfer::GenerationResult::generated_token_ids)
         .def_ro("token_logprobs", &ninfer::GenerationResult::generated_token_logprobs)
+        .def_prop_ro("routes",
+                     [](ninfer::GenerationResult& result) -> nb::object {
+                         auto& trace = result.routes;
+                         if (trace.ids.empty()) { return nb::none(); }
+                         const auto tokens = trace.ids.size() / (trace.layers * trace.top_k);
+                         return nb::ndarray<nb::numpy, std::uint8_t>(
+                                    trace.ids.data(), {tokens, trace.layers, trace.top_k},
+                                    nb::find(&result))
+                             .cast();
+                     })
         .def_ro("content", &ninfer::GenerationResult::content)
         .def_ro("reasoning", &ninfer::GenerationResult::reasoning)
         .def_ro("reused_prompt_tokens", &ninfer::GenerationResult::reused_prompt_tokens)
@@ -693,7 +704,8 @@ NB_MODULE(ninfer, m) {
              "min_p"_a = nb::none(), "presence_penalty"_a = nb::none(),
              "frequency_penalty"_a = nb::none(), "seed"_a = nb::none(), "adapter"_a = nb::none(),
              "logprobs"_a = false, "top_logprobs"_a = 0, "logprob_mode"_a = "model",
-             "return_token_ids"_a = false, "stop"_a = std::vector<std::string>{},
+             "return_token_ids"_a = false, "return_routes"_a = false,
+             "stop"_a           = std::vector<std::string>{},
              "stop_token_ids"_a = std::vector<ninfer::TokenId>{}, "enable_thinking"_a = nb::none(),
              "reasoning_effort"_a = nb::none(), "preserve_thinking"_a = true,
              "tools"_a = std::vector<std::string>{})

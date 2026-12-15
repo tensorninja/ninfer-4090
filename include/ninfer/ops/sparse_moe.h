@@ -63,11 +63,12 @@ enum class SparseMoeEpilogue : std::uint8_t {
  * graph-stable transient storage and carries no state beyond the call.
  *
  * Optional device U32 route_counts[256] gains 1 per (token, selected expert) with wrapping
- * atomics. No other output depends on it.
+ * atomics. Optional pinned host host_ids[T, 8] receives the selected experts in rank
+ * order on the same stream. Neither observation changes the computation.
  */
 void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilogue epilogue,
                 Tensor& destination, WorkspaceArena& workspace, cudaStream_t stream,
-                std::uint32_t* route_counts = nullptr);
+                std::uint32_t* route_counts = nullptr, std::int32_t* host_ids = nullptr);
 
 /**
  * Banked low-rank correction of the shared expert, for the LoRA form below.
@@ -133,6 +134,7 @@ struct SparseMoeSharedLora {
  */
 void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, const SparseMoeSharedLora& lora,
                 SparseMoeEpilogue epilogue, Tensor& destination, WorkspaceArena& workspace,
-                cudaStream_t stream, std::uint32_t* route_counts = nullptr);
+                cudaStream_t stream, std::uint32_t* route_counts = nullptr,
+                std::int32_t* host_ids = nullptr);
 
 } // namespace ninfer::ops

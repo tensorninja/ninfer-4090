@@ -100,6 +100,7 @@ struct Package {
     static constexpr bool supports_embeddings = true;
     // Generation scores its output tokens on request (ExecutionOptions::logprobs).
     static constexpr bool supports_logprobs = true;
+    static constexpr bool supports_routes   = false;
     // Counts the experts each visit routes to (Program expert_routing_*).
     static constexpr bool supports_expert_routing = true;
     // An unspecified Vision mode resolves to dynamic when the artifact carries the optional Vision

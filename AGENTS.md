@@ -169,7 +169,9 @@ token-id or chat-message generations with seeds, adapters and token traces, relo
 lists models with fingerprints, and exposes the weight table as DLPack views. A view keeps the
 Engine alive. The module links a private static CUDA runtime and shares the device's primary
 context with PyTorch. With prefix reuse and the continuation cache off, its results equal the same
-Chat Completions request. `docs/python.md` owns its interface.
+Chat Completions request. Qwen4 also exposes input-aligned expert ids through the Engine and
+Python only. `return_routes` forces cold prefill and consumes the final draw in context.
+`docs/python.md` owns the module interface.
 
 Inkling 2 Mini, Qwen3.8-27B and Qwen4-35B-A3B discover externally trained LoRA adapters at
 startup in `--lora-dir`. Requests select an adapter by name. The pool is unbounded and costs no

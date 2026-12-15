@@ -840,6 +840,10 @@ KV allocation。Incoming prompt 的复用路径为：
 最后一种情况不是 page-size limitation。缺少的是对应 Linear Attention/backend continuation state，而不是
 KV page。
 
+Qwen4 的 `return_routes` 请求从头 prefill，不复用或保留 lane。最后一个输出 token 也要作为输入执行，
+所以输出上限是 `max_context - prompt_tokens`。Admission 一次预留整个输出预算和 MTP headroom
+所需的页（不超过 context），避免结束时还要申请下一页。
+
 Qwen4 retained lane 同样只有 current resume frontier 和一份 turn checkpoint。Checkpoint 是 lane
 固定状态（GDN convolution/recurrent、每个 QSA layer 的 index tail、PLE n-gram 和 mix history）在
 prompt 末尾的 pinned host 副本，不持有 KV。Rewind 时把 bundle truncate 到 checkpoint depth，再装回这份
