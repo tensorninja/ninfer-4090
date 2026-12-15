@@ -130,7 +130,11 @@ struct OpenAIModel {
     std::string default_instruction;
     std::string description;
     std::string release_date;
+    std::string fingerprint;
 };
+
+ApiError adapter_reload_error(const AdapterReloadError& error);
+std::string make_adapter_reload(std::string_view model, const LoraAdapterInfo& info);
 
 // A decision adapter's model object. The lane context bounds both the target's declared
 // state-plus-branch row (`context_window`) and its state (`max_state_tokens`).

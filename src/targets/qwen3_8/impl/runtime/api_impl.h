@@ -163,9 +163,15 @@ bool Program<Variant>::can_admit_lane(std::uint32_t lane, const RequestPlan<Vari
 }
 
 template <>
+const runtime::lora::Bank& Program<Variant>::lora_bank() const {
+    return *impl_->model.lora->bank;
+}
+
+template <>
 bool Program<Variant>::ensure_adapter_resident(
-    std::int32_t adapter, const std::function<void(std::uint32_t)>& release_retained) {
-    return impl_->ensure_adapter_resident(adapter, release_retained);
+    std::int32_t adapter, const std::function<void(std::uint32_t)>& release_retained,
+    runtime::lora::Replacement* replacement) {
+    return impl_->ensure_adapter_resident(adapter, release_retained, replacement);
 }
 
 template <>

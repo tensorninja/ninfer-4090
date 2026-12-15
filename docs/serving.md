@@ -86,6 +86,7 @@ and has no optimized proposal head. A later request cannot enable a capability o
 | `GET /health` | process health |
 | `GET /v1/models` | lists the base model and adapters; generation models report reasoning efforts and the top logprobs limit |
 | `GET /v1/models/{id}` | lookup of a listed OpenAI model object |
+| `POST /v1/adapters/{model}/reload` | reload an existing adapter from its startup path |
 | `POST /v1/chat/completions` | OpenAI-style chat generation |
 | `POST /v1/decisions` | [OpenAI Decisions](#openai-decisions): typed questions over text, JSON, conversation and tool history and, unless Vision is off, images, answered by a decision adapter |
 | `POST /v1/embeddings` | [OpenAI Embeddings](#openai-embeddings): vectors for text and, unless Vision is off, image items, from an embedding adapter |
@@ -107,6 +108,30 @@ and has no optimized proposal head. A later request cannot enable a capability o
 
 `/metrics`, `/telemetry`, `/events`, and `/experts` are always registered and cannot be
 disabled. Like every path except `/health`, they require the API key when `--api-key` is set.
+
+### Reload an adapter
+
+Use the `id` from `GET /v1/models`: `<base>-<name>` for generation or `<name>` for a decision
+or embedding adapter. Each adapter model reports `fingerprint`, the lowercase SHA-256 of its
+complete `.ninfer` file. The base model omits this field.
+
+Write the replacement to a temporary file and rename it atomically over the original file in
+`--lora-dir`. Do not modify a mapped file in place. Send an empty POST, for example:
+
+```bash
+curl -X POST http://127.0.0.1:8080/v1/adapters/qwen4-35b-a3b-caveman-1/reload
+```
+
+The server checks the file, then lets earlier submissions for this adapter finish before it
+changes the weights. Later submissions for that adapter wait for the swap. A successful response
+returns `model`, `fingerprint`, `rank` and `sites` (the trained site groups). Reloading identical
+bytes leaves retained state intact. The server does not watch the directory or add new names.
+
+An unknown model or the base model returns 404. A valid adapter that changes kind or embedding
+width, exceeds the startup bank rank or needs sites outside the startup union returns 409.
+An unreadable or invalid file returns 422. Rejection leaves the bank unchanged. Restore the
+previous file before the engine needs to stage that adapter again: admission verifies the file
+against the active fingerprint on every slot miss.
 
 ### Telemetry and events
 
@@ -1892,7 +1917,7 @@ aliases and can be shared across independent requests with different suffixes.
 The server user needs create/read/write ownership of the cache path; Linux directories and files
 are secured to `0700`/`0600`. The configured directory also stores a local artifact SHA-256 sidecar
 under `DIR/NAMESPACE/artifacts`: an unchanged Linux reopen reports `fingerprint-cache` and avoids
-rescanning the model file, while any path, identity, metadata, permission, format, or I/O mismatch
+rescanning unchanged base and adapter files on restart, while any path, identity, metadata, permission, format, or I/O mismatch
 falls back to the byte-reporting `fingerprint` scan. The sidecar trusts the same local OS user and is
 disabled on platforms that cannot provide the complete file identity; it is an optimization, not
 artifact authority. Reuse the same writable path, namespace, exact artifact, KV/backend

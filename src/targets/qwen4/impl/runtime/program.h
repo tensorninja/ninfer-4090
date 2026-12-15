@@ -1946,7 +1946,8 @@ public:
     // publishes them; any other lane still naming it forgets it. False when every slot is pinned.
     [[nodiscard]] bool
     ensure_adapter_resident(std::int32_t adapter,
-                            const std::function<void(std::uint32_t)>& release_retained) {
+                            const std::function<void(std::uint32_t)>& release_retained,
+                            runtime::lora::Replacement* replacement = nullptr) {
         if (adapter < 0) { return true; }
         require_pool_adapter(adapter);
         return lora_residency.ensure_resident(
@@ -1961,7 +1962,8 @@ public:
                 for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
                     if (lanes[lane].adapter == evicted) { lanes[lane].adapter = -1; }
                 }
-            });
+            },
+            replacement);
     }
 
     [[nodiscard]] std::vector<runtime::lora::SlotState> lora_slot_states() const {

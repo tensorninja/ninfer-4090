@@ -170,6 +170,11 @@ speculation stays exact. Each target's adapter authority covers the files and si
 [Inkling](maintainer/inkling-2-mini-lora-adapters.md) and
 [Qwen4-35B-A3B](maintainer/qwen4-35b-a3b-lora-adapters.md).
 
+The CLI discovers names once per invocation. For a long-running process, use the
+[server reload endpoint](serving.md#reload-an-adapter) to replace a file under an existing name.
+Reuse the same writable `--continuation-cache-dir` on restart so SHA-256 sidecars can skip reading
+unchanged artifacts for fingerprinting.
+
 ## Speculative decoding
 
 Speculative decoding is disabled by default. Select MTP with one to five draft positions, or the

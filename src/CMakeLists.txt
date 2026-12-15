@@ -473,14 +473,16 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(ninfer_runtime_embedding PRIVATE -ffp-contract=off)
 endif()
 
+add_library(ninfer_runtime_lora STATIC runtime/lora/bank.cpp runtime/lora/slot_residency.cpp)
+ninfer_internal_includes(ninfer_runtime_lora)
+target_link_libraries(ninfer_runtime_lora PRIVATE ninfer_runtime_embedding ninfer_artifact ninfer_core)
+
 # One cold closed registry plus the opaque public product Engine. Family and exact-target
 # directories contribute their sources directly to this single compile owner below.
 add_library(ninfer_engine STATIC
   targets/registry.cpp
   runtime/contract/sampling.cpp
-  runtime/engine/engine.cpp
-  runtime/lora/bank.cpp
-  runtime/lora/slot_residency.cpp)
+  runtime/engine/engine.cpp)
 ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
@@ -517,6 +519,7 @@ target_link_libraries(ninfer_engine
     ninfer_output_stream
     ninfer_runtime_decision
     ninfer_runtime_embedding
+    ninfer_runtime_lora
     ninfer_artifact
     ninfer_continuation_cache
     ninfer_core
@@ -527,15 +530,16 @@ add_library(ninfer::engine ALIAS ninfer_engine)
 
 if(NINFER_BUILD_SERVE)
   # HTTP protocol/product adapter. No serving header is part of the public API.
+  add_library(ninfer_openai_schema STATIC serve/openai_schema.cpp serve/translate.cpp)
+  ninfer_internal_includes(ninfer_openai_schema)
+  target_link_libraries(ninfer_openai_schema PRIVATE ninfer_output_stream)
   add_library(ninfer_serve STATIC
-    serve/openai_schema.cpp
     serve/responses_schema.cpp
     serve/anthropic_schema.cpp
     serve/response_store.cpp
     serve/responses_state.cpp
     serve/responses_transport.cpp
     serve/tool_call_parser.cpp
-    serve/translate.cpp
     serve/console_log.cpp
     serve/event_stream.cpp
     serve/generation_service.cpp
@@ -556,7 +560,7 @@ if(NINFER_BUILD_SERVE)
   # NVML is part of the driver this engine already requires; GET /telemetry reads board
   # utilization, temperature, power and clocks from it.
   target_link_libraries(ninfer_serve
-    PUBLIC ninfer_engine ninfer_product_systemone ninfer_product_openai_decisions
+    PUBLIC ninfer_engine ninfer_openai_schema ninfer_product_systemone ninfer_product_openai_decisions
            ninfer_product_openai_embeddings Threads::Threads
     PRIVATE ninfer_media_acquire ninfer_inkling_tool_call_parser ${NINFER_CUDART_TARGET} CUDA::nvml)
 endif()

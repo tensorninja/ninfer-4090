@@ -11,9 +11,8 @@
 namespace ninfer::serve {
 
 OpenAIEmbeddingsService::OpenAIEmbeddingsService(GenerationService& generation,
-                                                 const AdapterModels& models,
                                                  std::vector<std::string> other_models)
-    : generation_(generation), models_(models), other_models_(std::move(other_models)) {}
+    : generation_(generation), other_models_(std::move(other_models)) {}
 
 PreparedOpenAIEmbedding OpenAIEmbeddingsService::prepare(std::string_view body,
                                                          std::function<bool()> is_cancelled) const {
@@ -21,10 +20,12 @@ PreparedOpenAIEmbedding OpenAIEmbeddingsService::prepare(std::string_view body,
     const auto received = std::chrono::steady_clock::now();
     PreparedOpenAIEmbedding prepared;
     oe::Request request;
+    const AdapterModels current(generation_.load_summary().lora_adapters,
+                                LoraAdapterKind::Embedding);
     const LoraAdapterInfo* adapter = nullptr;
     try {
         request = oe::parse_request(body);
-        adapter = models_.find(request.model);
+        adapter = current.find(request.model);
         if (adapter == nullptr) {
             const bool elsewhere = std::find(other_models_.begin(), other_models_.end(),
                                              request.model) != other_models_.end();

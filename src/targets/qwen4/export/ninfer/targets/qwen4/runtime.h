@@ -156,9 +156,11 @@ public:
     // admitted. A running lane pins its adapter's slot; the least recently used unpinned slot is
     // restaged, and retained lanes holding the displaced adapter go out through
     // `release_retained`.
+    [[nodiscard]] const runtime::lora::Bank& lora_bank() const;
     [[nodiscard]] bool
     ensure_adapter_resident(std::int32_t adapter,
-                            const std::function<void(std::uint32_t)>& release_retained);
+                            const std::function<void(std::uint32_t)>& release_retained,
+                            runtime::lora::Replacement* replacement = nullptr);
     // Stable cache scope for a pool adapter: "base", or its artifact content fingerprint as hex.
     [[nodiscard]] std::string adapter_scope(std::int32_t adapter) const;
     [[nodiscard]] std::uint64_t lora_stage_count() const noexcept;

@@ -407,7 +407,8 @@ public:
     // base weights (-1) are always resident.
     [[nodiscard]] bool
     ensure_adapter_resident(std::int32_t adapter,
-                            const std::function<void(std::uint32_t)>& release_retained);
+                            const std::function<void(std::uint32_t)>& release_retained,
+                            runtime::lora::Replacement* replacement = nullptr);
     // Stable cache scope for a pool adapter: "base", or its artifact content fingerprint as hex.
     [[nodiscard]] std::string adapter_scope(std::int32_t adapter) const;
 

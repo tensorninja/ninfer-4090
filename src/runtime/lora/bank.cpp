@@ -692,6 +692,45 @@ std::string adapter_scope(std::span<const Fingerprint> fingerprints, std::int32_
     return scope;
 }
 
+static PoolEntry read_entry(const artifact::Reader& reader, const std::filesystem::path& path,
+                            const std::string& name, const PoolSpec& pool_spec,
+                            const std::vector<std::vector<std::size_t>>& groups) {
+    const artifact::ArtifactIdentity& identity = reader.identity();
+    if (identity.weights_id == std::string(kWeightsId) && identity.model_id != pool_spec.model_id) {
+        throw artifact::ArtifactError("is an adapter for '" + identity.model_id +
+                                      "', but the loaded model is '" + pool_spec.model_id + "'");
+    }
+    if (identity.model_id != pool_spec.model_id || identity.weights_id != std::string(kWeightsId)) {
+        throw artifact::ArtifactError("identity is '" + identity.model_id + "/" +
+                                      identity.weights_id + "', not '" + pool_spec.model_id + "/" +
+                                      std::string(kWeightsId) + "'");
+    }
+    PoolEntry entry;
+    entry.name = name;
+    entry.path = path;
+    read_inventory(reader, pool_spec, groups, entry.inventory, entry.rank);
+    if (!entry.inventory.any()) {
+        throw artifact::ArtifactError("carries no registered site, so it corrects nothing");
+    }
+    entry.kind = read_decision(reader, pool_spec, entry.decision);
+    if (read_embedding(reader, pool_spec, entry.embedding)) {
+        if (entry.kind == LoraAdapterKind::Decision) {
+            throw artifact::ArtifactError(
+                "carries both a decision head and an embedding head; an adapter is of one "
+                "kind");
+        }
+        entry.kind = LoraAdapterKind::Embedding;
+    }
+    if (!registered_rank(entry.rank)) {
+        throw artifact::ArtifactError("rank " + std::to_string(entry.rank) +
+                                      " is not registered; supported ranks are 8, 16, 32,"
+                                      " 64");
+    }
+    entry.file_bytes  = reader.file_bytes();
+    entry.fingerprint = reader.content_fingerprint();
+    return entry;
+}
+
 Discovery discover_pool(const LoraOptions& options, PoolSpec spec,
                         const artifact::FingerprintCacheOptions& fingerprint_cache) {
     Discovery discovery;
@@ -737,40 +776,7 @@ Discovery discover_pool(const LoraOptions& options, PoolSpec spec,
         try {
             if (name.empty()) { throw artifact::ArtifactError("empty adapter name"); }
             artifact::Reader reader(path, fingerprint_cache, artifact::FingerprintProgress{});
-            const artifact::ArtifactIdentity& identity = reader.identity();
-            if (identity.weights_id == std::string(kWeightsId) &&
-                identity.model_id != pool_spec.model_id) {
-                throw artifact::ArtifactError("is an adapter for '" + identity.model_id +
-                                              "', but the loaded model is '" + pool_spec.model_id +
-                                              "'");
-            }
-            if (identity.model_id != pool_spec.model_id ||
-                identity.weights_id != std::string(kWeightsId)) {
-                throw artifact::ArtifactError(
-                    "identity is '" + identity.model_id + "/" + identity.weights_id + "', not '" +
-                    pool_spec.model_id + "/" + std::string(kWeightsId) + "'");
-            }
-            PoolEntry entry;
-            entry.name = name;
-            entry.path = path;
-            read_inventory(reader, pool_spec, groups, entry.inventory, entry.rank);
-            if (!entry.inventory.any()) {
-                throw artifact::ArtifactError("carries no registered site, so it corrects nothing");
-            }
-            entry.kind = read_decision(reader, pool_spec, entry.decision);
-            if (read_embedding(reader, pool_spec, entry.embedding)) {
-                if (entry.kind == LoraAdapterKind::Decision) {
-                    throw artifact::ArtifactError(
-                        "carries both a decision head and an embedding head; an adapter is of one "
-                        "kind");
-                }
-                entry.kind = LoraAdapterKind::Embedding;
-            }
-            if (!registered_rank(entry.rank)) {
-                throw artifact::ArtifactError("rank " + std::to_string(entry.rank) +
-                                              " is not registered; supported ranks are 8, 16, 32,"
-                                              " 64");
-            }
+            PoolEntry entry = read_entry(reader, path, name, pool_spec, groups);
             if (options.rank_ceiling != 0 && entry.rank > options.rank_ceiling) {
                 throw artifact::ArtifactError("rank " + std::to_string(entry.rank) +
                                               " exceeds the configured ceiling " +
@@ -780,8 +786,6 @@ Discovery discover_pool(const LoraOptions& options, PoolSpec spec,
                 throw artifact::ArtifactError("adapter name '" + entry.name +
                                               "' is already in the pool");
             }
-            entry.file_bytes  = reader.file_bytes();
-            entry.fingerprint = reader.content_fingerprint();
             bank_rank         = std::max(bank_rank, entry.rank);
             any_decision      = any_decision || entry.kind == LoraAdapterKind::Decision;
             embedding_dim     = std::max(embedding_dim, entry.embedding.dim);
@@ -824,7 +828,11 @@ Bank::Bank(Discovery discovery, DeviceContext& device)
     }
     slots_ = discovery.slots;
 
-    for (const PoolEntry& entry : pool_) { pool_file_bytes_ += entry.file_bytes; }
+    for (const PoolEntry& entry : pool_) {
+        pool_file_bytes_ += entry.file_bytes;
+        fingerprints_.push_back(entry.fingerprint);
+        decision_temperatures_.push_back(entry.decision.temperature);
+    }
 
     const std::uint64_t slab = profile_.slab_bytes;
     device_bytes_            = slab * slots_;
@@ -874,15 +882,12 @@ BankView Bank::view() noexcept {
     view.rank         = profile_.rank;
     view.bank         = this;
     view.device_bytes = device_bytes_;
-    view.fingerprints.reserve(pool_.size());
+    view.fingerprints = fingerprints_;
     view.kinds.reserve(pool_.size());
-    view.decision_temperatures.reserve(pool_.size());
+    view.decision_temperatures = decision_temperatures_;
     view.embedding_dims.reserve(pool_.size());
     for (const PoolEntry& entry : pool_) {
-        view.fingerprints.push_back(entry.fingerprint);
         view.kinds.push_back(entry.kind);
-        view.decision_temperatures.push_back(
-            entry.kind == LoraAdapterKind::Decision ? entry.decision.temperature : 1.0F);
         view.embedding_dims.push_back(entry.embedding.dim);
     }
     view.decision_head  = decision_head_;
@@ -893,9 +898,9 @@ BankView Bank::view() noexcept {
 // Fills the pinned slab with one adapter at the bank profile. Every profile byte is written
 // exactly once - either from the artifact or as zero - so no residue of the slot's previous
 // occupant can survive into the upload.
-void Bank::assemble(const PoolEntry& entry, const artifact::Reader& reader) {
-    auto* slab = static_cast<unsigned char*>(staging_->data());
-    std::memset(slab, 0, staging_->size());
+void Bank::assemble(unsigned char* slab, const PoolEntry& entry,
+                    const artifact::Reader& reader) const {
+    std::memset(slab, 0, profile_.slab_bytes);
 
     for (std::size_t index = 0; index < spec_.sites.sites.size(); ++index) {
         const SiteSpec& site = spec_.sites.sites[index];
@@ -961,7 +966,7 @@ void Bank::prepare(std::size_t index) {
         throw std::runtime_error("LoRA adapter '" + entry.name +
                                  "' changed on disk after discovery");
     }
-    assemble(entry, reader);
+    assemble(static_cast<unsigned char*>(staging_->data()), entry, reader);
     prepared_index_ = index;
 }
 
@@ -979,28 +984,78 @@ void Bank::commit(std::uint32_t slot, DeviceContext& device) {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - prepare_started_).count();
 }
 
+void require_reload_fit(const BankProfile& profile, const PoolEntry& current,
+                        const PoolEntry& candidate) {
+    // The package fixes both pointer projections; read_decision checks their exact shape.
+    if (candidate.kind != current.kind || candidate.embedding.dim != current.embedding.dim ||
+        candidate.rank > profile.rank) {
+        throw AdapterReloadError(AdapterReloadFailure::ProfileMismatch,
+                                 "adapter kind, head width or rank does not fit the startup bank");
+    }
+    for (std::size_t i = 0; i < candidate.inventory.groups.size(); ++i) {
+        if (candidate.inventory.groups[i] && !profile.inventory.groups.at(i)) {
+            throw AdapterReloadError(AdapterReloadFailure::ProfileMismatch,
+                                     "adapter uses a site outside the startup bank");
+        }
+    }
+}
+
+Replacement Bank::prepare_reload(std::size_t index) const {
+    const PoolEntry& current = pool_.at(index);
+    try {
+        artifact::Reader reader(current.path, fingerprint_cache_);
+        Replacement replacement;
+        replacement.entry =
+            read_entry(reader, current.path, current.name, spec_, group_sites(spec_.sites));
+        require_reload_fit(profile_, current, replacement.entry);
+        replacement.slab.resize(profile_.slab_bytes);
+        assemble(replacement.slab.data(), replacement.entry, reader);
+        return replacement;
+    } catch (const AdapterReloadError&) { throw; } catch (const std::runtime_error& error) {
+        throw AdapterReloadError(AdapterReloadFailure::InvalidFile, error.what());
+    }
+}
+
+void Bank::replace(std::uint32_t slot, std::size_t index, Replacement& replacement,
+                   DeviceContext& device) {
+    prepare_started_ = std::chrono::steady_clock::now();
+    std::memcpy(staging_->data(), replacement.slab.data(), profile_.slab_bytes);
+    prepared_index_ = index;
+    commit(slot, device);
+    pool_file_bytes_ = pool_file_bytes_ - pool_[index].file_bytes + replacement.entry.file_bytes;
+    pool_[index]     = std::move(replacement.entry);
+    fingerprints_[index]          = pool_[index].fingerprint;
+    decision_temperatures_[index] = pool_[index].decision.temperature;
+}
+
+LoraAdapterInfo Bank::describe(const PoolEntry& entry) const {
+    LoraAdapterInfo info{.name = entry.name, .kind = entry.kind, .rank = entry.rank};
+    if (entry.kind == LoraAdapterKind::Decision) {
+        info.temperature  = entry.decision.temperature;
+        info.pointer_dim  = static_cast<std::uint32_t>(spec_.decision->pointer_dim);
+        info.description  = entry.decision.description;
+        info.release_date = entry.decision.release_date;
+    }
+    if (entry.kind == LoraAdapterKind::Embedding) {
+        info.embedding_dim       = static_cast<std::uint32_t>(entry.embedding.dim);
+        info.matryoshka_dims     = entry.embedding.matryoshka_dims;
+        info.default_instruction = entry.embedding.default_instruction;
+        info.max_item_tokens =
+            std::min(entry.embedding.max_item_tokens, runtime::embedding::kMaxItemTokens);
+        info.description  = entry.embedding.description;
+        info.release_date = entry.embedding.release_date;
+    }
+    info.fingerprint = adapter_scope(std::span(&entry.fingerprint, 1), 0);
+    for (std::size_t i = 0; i < entry.inventory.groups.size(); ++i) {
+        if (entry.inventory.groups[i]) { info.sites.push_back(spec_.sites.groups[i]); }
+    }
+    return info;
+}
+
 std::vector<LoraAdapterInfo> adapter_infos(const Bank& bank) {
     std::vector<LoraAdapterInfo> infos;
     infos.reserve(bank.pool().size());
-    for (const PoolEntry& entry : bank.pool()) {
-        LoraAdapterInfo info{.name = entry.name, .kind = entry.kind, .rank = entry.rank};
-        if (entry.kind == LoraAdapterKind::Decision) {
-            info.temperature  = entry.decision.temperature;
-            info.pointer_dim  = static_cast<std::uint32_t>(bank.spec().decision->pointer_dim);
-            info.description  = entry.decision.description;
-            info.release_date = entry.decision.release_date;
-        }
-        if (entry.kind == LoraAdapterKind::Embedding) {
-            info.embedding_dim       = static_cast<std::uint32_t>(entry.embedding.dim);
-            info.matryoshka_dims     = entry.embedding.matryoshka_dims;
-            info.default_instruction = entry.embedding.default_instruction;
-            info.max_item_tokens =
-                std::min(entry.embedding.max_item_tokens, runtime::embedding::kMaxItemTokens);
-            info.description         = entry.embedding.description;
-            info.release_date        = entry.embedding.release_date;
-        }
-        infos.push_back(std::move(info));
-    }
+    for (const PoolEntry& entry : bank.pool()) { infos.push_back(bank.describe(entry)); }
     return infos;
 }
 

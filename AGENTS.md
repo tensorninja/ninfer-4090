@@ -165,7 +165,9 @@ device memory of its own. `--lora-slots` fixes the number of device slabs. Each 
 of the pool's sites at its highest rank; admission swaps the least recently used unpinned
 occupant when needed. Adapter training, target profiles, corpora and training reports live
 outside this repository.
-Merging into base weights, rescanning the directory after startup, and adapters for
+`Engine::reload_adapter` and `POST /v1/adapters/{model}/reload` replace a startup adapter
+within the original slot profile after earlier requests on it finish. The new SHA-256 scopes
+continuation state. Merging into base weights, discovering new names after startup and adapters for
 `qwen3.6-35b-a3b` are outside the current product.
 
 Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B answer decisions through OpenAI's

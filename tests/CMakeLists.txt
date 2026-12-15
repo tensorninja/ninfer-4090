@@ -79,6 +79,11 @@ ninfer_add_test(ninfer_stable_prefix_flights_test
   LIBRARIES Threads::Threads)
 ninfer_add_test(ninfer_kv_capacity_test SOURCES test_kv_capacity.cpp)
 ninfer_add_test(ninfer_vision_mode_test SOURCES test_vision_mode.cpp)
+ninfer_add_test(ninfer_lora_reload_test
+  SOURCES test_lora_reload.cpp
+  LIBRARIES ninfer_runtime_lora ninfer_continuation_cache CUDA::cudart)
+ninfer_internal_includes(ninfer_lora_reload_test)
+
 ninfer_add_test(ninfer_continuation_cache_test
   SOURCES test_continuation_cache.cpp
   LIBRARIES ninfer_continuation_cache Threads::Threads)
@@ -230,6 +235,11 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen4_35b_a3b/export)
   target_link_libraries(ninfer_qwen4_35b_a3b_continuation_real_test PRIVATE CUDA::cudart)
   set_tests_properties(ninfer_qwen4_35b_a3b_continuation_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_qwen4_35b_a3b_reload_real_test
+    SOURCES targets/qwen4_35b_a3b/test_reload_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_qwen4_35b_a3b_reload_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
   # Generative LoRA: zero/linearity logits through the Program, MTP mixed batches, prefix and
   # slot scoping through the Engine.
   ninfer_add_test(ninfer_qwen4_35b_a3b_lora_real_test
@@ -442,6 +452,9 @@ endif()
 ninfer_add_test(ninfer_openai_schema_test
   SOURCES test_openai_schema.cpp
   LIBRARIES ninfer_serve)
+ninfer_add_test(ninfer_adapter_schema_test
+  SOURCES test_adapter_schema.cpp
+  LIBRARIES ninfer_openai_schema)
 # Model discovery is checked against each registered package's declared identity and limits.
 if(NINFER_BUILD_QWEN3_8_FAMILY)
   target_include_directories(ninfer_openai_schema_test PRIVATE

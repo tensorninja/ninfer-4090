@@ -93,11 +93,13 @@ nlohmann::ordered_json SystemOneService::card(std::string_view name,
 }
 
 std::string SystemOneService::models_body() const {
+    const AdapterModels current(generation_.load_summary().lora_adapters,
+                                LoraAdapterKind::Decision);
     Json models = Json::array();
-    for (const ninfer::LoraAdapterInfo& adapter : models_.adapters()) {
+    for (const ninfer::LoraAdapterInfo& adapter : current.adapters()) {
         models.push_back(card(adapter.name, adapter));
     }
-    for (const ninfer::LoraAdapterInfo& adapter : models_.adapters()) {
+    for (const ninfer::LoraAdapterInfo& adapter : current.adapters()) {
         if (adapter.name == binding_) { models.push_back(card(so::kDefaultModel, adapter)); }
     }
     Json body      = Json::object();

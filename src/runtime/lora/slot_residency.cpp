@@ -25,14 +25,21 @@ bool SlotResidency::pinned(std::size_t slot, const Generating& generating) const
 }
 
 bool SlotResidency::ensure_resident(std::int32_t adapter, Bank& bank, DeviceContext& device,
-                                    const Generating& generating, const Displace& displace) {
+                                    const Generating& generating, const Displace& displace,
+                                    Replacement* replacement) {
     if (adapter < 0) { return true; }
     if (occupants_.empty() || static_cast<std::size_t>(adapter) >= bank.pool().size()) {
         throw std::invalid_argument("selected LoRA adapter is outside the pool");
     }
     ++clock_;
+    std::size_t victim = occupants_.size();
     for (std::size_t slot = 0; slot < occupants_.size(); ++slot) {
         if (occupants_[slot] == adapter) {
+            if (replacement) {
+                if (pinned(slot, generating)) { return false; }
+                victim = slot;
+                break;
+            }
             used_[slot] = clock_;
             return true;
         }
@@ -41,27 +48,33 @@ bool SlotResidency::ensure_resident(std::int32_t adapter, Bank& bank, DeviceCont
     // An empty slot first, then the least recently used slot no generating lane depends on. A
     // pinned slot is never a candidate: its occupant's state would become uninterpretable the
     // moment the bytes changed.
-    std::size_t victim = occupants_.size();
-    for (std::size_t slot = 0; slot < occupants_.size(); ++slot) {
-        if (occupants_[slot] < 0) {
-            victim = slot;
-            break;
+    if (victim == occupants_.size()) {
+        for (std::size_t slot = 0; slot < occupants_.size(); ++slot) {
+            if (occupants_[slot] < 0) {
+                victim = slot;
+                break;
+            }
+            if (pinned(slot, generating)) { continue; }
+            if (victim == occupants_.size() || used_[slot] < used_[victim]) { victim = slot; }
         }
-        if (pinned(slot, generating)) { continue; }
-        if (victim == occupants_.size() || used_[slot] < used_[victim]) { victim = slot; }
     }
     if (victim == occupants_.size()) { return false; }
 
     // File open, identity verification and host assembly can fail for ordinary input reasons.
     // Complete them before displacing retained state; commit below is then only one upload.
     const auto stage_started = std::chrono::steady_clock::now();
-    bank.prepare(static_cast<std::size_t>(adapter));
+    if (!replacement) { bank.prepare(static_cast<std::size_t>(adapter)); }
     const std::int32_t evicted = occupants_[victim];
     if (evicted >= 0) { displace(evicted); }
     // Committed before the slot is recorded, so a failed upload leaves the slot unavailable rather
     // than claiming it holds bytes that did not arrive.
     occupants_[victim] = -1;
-    bank.commit(static_cast<std::uint32_t>(victim), device);
+    if (replacement) {
+        bank.replace(static_cast<std::uint32_t>(victim), static_cast<std::size_t>(adapter),
+                     *replacement, device);
+    } else {
+        bank.commit(static_cast<std::uint32_t>(victim), device);
+    }
     occupants_[victim] = adapter;
     used_[victim]      = clock_;
     ++stage_count_;

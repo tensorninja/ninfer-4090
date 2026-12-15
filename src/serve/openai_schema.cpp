@@ -1043,6 +1043,26 @@ static Json reasoning_efforts_object(const OpenAIModel& model) {
                                                       : Json(nullptr)}};
 }
 
+ApiError adapter_reload_error(const AdapterReloadError& error) {
+    switch (error.reason()) {
+    case AdapterReloadFailure::UnknownAdapter:
+        return {.status = 404, .message = error.what(), .code = "model_not_found"};
+    case AdapterReloadFailure::ProfileMismatch:
+        return {.status = 409, .message = error.what(), .code = "adapter_profile_mismatch"};
+    case AdapterReloadFailure::InvalidFile:
+        return {.status = 422, .message = "invalid adapter file", .code = "invalid_adapter"};
+    }
+    throw std::logic_error("unknown adapter reload failure");
+}
+
+std::string make_adapter_reload(std::string_view model, const LoraAdapterInfo& info) {
+    return Json{{"model", model},
+                {"fingerprint", info.fingerprint},
+                {"rank", info.rank},
+                {"sites", info.sites}}
+        .dump();
+}
+
 static Json model_object(const OpenAIModel& model, std::int64_t created) {
     Json payload = {{"id", model.id},
                     {"object", "model"},
@@ -1050,6 +1070,7 @@ static Json model_object(const OpenAIModel& model, std::int64_t created) {
                     {"owned_by", "ninfer"},
                     {"context_window", model.context_window},
                     {"modalities", Json{{"vision", model.vision}}}};
+    if (!model.fingerprint.empty()) { payload["fingerprint"] = model.fingerprint; }
     switch (model.endpoint) {
     case ModelEndpoint::Generation:
         payload["supported_endpoints"] =

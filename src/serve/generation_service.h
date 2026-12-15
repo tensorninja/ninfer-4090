@@ -150,6 +150,10 @@ public:
 
     [[nodiscard]] ninfer::LoadSummary load_summary() const { return engine_->load_summary(); }
 
+    [[nodiscard]] LoraAdapterInfo reload_adapter(std::string_view name) {
+        return engine_->reload_adapter(name);
+    }
+
     [[nodiscard]] ninfer::MemorySummary memory_summary() const { return engine_->memory_summary(); }
 
     [[nodiscard]] ninfer::RuntimeStats runtime_stats() const { return engine_->runtime_stats(); }

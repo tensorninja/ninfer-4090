@@ -162,12 +162,27 @@ enum class LoraAdapterKind : std::uint8_t {
     Embedding,
 };
 
+enum class AdapterReloadFailure { UnknownAdapter, ProfileMismatch, InvalidFile };
+
+class AdapterReloadError final : public std::runtime_error {
+public:
+    AdapterReloadError(AdapterReloadFailure reason, std::string message)
+        : std::runtime_error(std::move(message)), reason_(reason) {}
+
+    [[nodiscard]] AdapterReloadFailure reason() const noexcept { return reason_; }
+
+private:
+    AdapterReloadFailure reason_;
+};
+
 // Host metadata of one discovered adapter.
 struct LoraAdapterInfo {
     std::string name;
     LoraAdapterKind kind = LoraAdapterKind::Generative;
     // The adapter's own rank before bank padding.
     std::int32_t rank = 0;
+    std::string fingerprint;        // Lowercase SHA-256 of the complete .ninfer file.
+    std::vector<std::string> sites; // Trained site groups, before bank padding.
     // Decision adapters only: the calibrated temperature the pointer logits are divided by and the
     // pointer dimension.
     float temperature         = 1.0F;
