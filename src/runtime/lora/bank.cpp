@@ -830,7 +830,7 @@ Discovery discover_pool(const LoraOptions& options, PoolSpec spec,
 Bank::Bank(Discovery discovery, DeviceContext& device)
     : spec_(std::move(discovery.spec)), pool_(std::move(discovery.pool)),
       profile_(std::move(discovery.profile)),
-      fingerprint_cache_(std::move(discovery.fingerprint_cache)) {
+      fingerprint_cache_(std::move(discovery.fingerprint_cache)), residency_(discovery.slots) {
     if (pool_.empty()) { throw std::invalid_argument("a LoRA bank needs at least one adapter"); }
     if (discovery.slots == 0) {
         throw std::invalid_argument("a LoRA bank needs at least one slot");

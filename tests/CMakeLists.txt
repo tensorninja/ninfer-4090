@@ -246,6 +246,12 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_qwen4_35b_a3b_reload_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+  ninfer_add_test(ninfer_qwen4_35b_a3b_suspend_real_test
+    SOURCES targets/qwen4_35b_a3b/test_suspend_real.cpp
+    LIBRARIES ninfer_engine CUDA::cudart)
+  target_link_options(ninfer_qwen4_35b_a3b_suspend_real_test PRIVATE LINKER:--wrap=cudaGraphLaunch)
+  set_tests_properties(ninfer_qwen4_35b_a3b_suspend_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
   # Generative LoRA: zero/linearity logits through the Program, MTP mixed batches, prefix and
   # slot scoping through the Engine.
   ninfer_add_test(ninfer_qwen4_35b_a3b_lora_real_test

@@ -12,6 +12,9 @@ namespace ninfer {
 
 struct DeviceContext;
 
+// After all executables have been destroyed, ask the driver to reclaim cached launch storage.
+void trim_graph_launch_cache(const DeviceContext& device) noexcept;
+
 // The nodes of a captured definition that follow one host switch: `on` nodes execute only while
 // the executable's switch is on, `off` nodes only while it is off. A disabled node stays in the
 // topology as a no-op, so flipping the switch enables and disables nodes of the instantiated

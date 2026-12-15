@@ -1066,7 +1066,7 @@ cache::ContinuationImage ProgramImplCore::decision_state_image(const SequenceSta
 cache::ContinuationImage
 ProgramImplCore::export_decision_state_background(std::uint32_t lane) const {
     if (lane >= max_concurrency) { throw std::out_of_range("continuation lane is out of range"); }
-    CUDA_CHECK(cudaStreamWaitEvent(export_stream, export_fence_events[lane], 0));
+    CUDA_CHECK(cudaStreamWaitEvent(export_stream.get(), export_fence_events[lane]->get(), 0));
     const SequenceState& sequence = sequences[lane];
     const RequestControl& request = requests[lane];
     const std::uint32_t state     = sequence.execution_frontier;
@@ -1079,7 +1079,7 @@ ProgramImplCore::export_decision_state_background(std::uint32_t lane) const {
     }
     // Published right after the decision that left it, so the retained state is that whole state.
     return decision_state_image(sequence, state, sequence.rope_delta, export_transfer,
-                                export_stream);
+                                export_stream.get());
 }
 
 std::uint32_t ProgramImplCore::preflight_decision_state_metadata(

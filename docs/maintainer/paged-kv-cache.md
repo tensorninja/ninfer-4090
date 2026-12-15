@@ -729,6 +729,11 @@ atomic admission。KV Store 不自行选择 eviction victim。
 
 ## 9. KV lifecycle
 
+KV pool 的生命周期与 Program 相同。`Engine::suspend()` 等待请求、Vision lease 和后台导出结束，
+驱逐所有 L1 lane，释放整个 pool、block tables 和 workspace。`resume()` 沿用启动时解析出的
+page group 数量，即使是自动容量也不重新按空闲显存定容。新 pool 从空闲状态开始，地址可以变化，
+因此必须重新捕获 CUDA Graph。显存不足时释放本次构建的资源，Engine 保持暂停。
+
 ### 9.1 Admission
 
 ```text

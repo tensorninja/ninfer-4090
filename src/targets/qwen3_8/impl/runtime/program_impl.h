@@ -296,9 +296,8 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         route_counts =
             static_cast<std::uint32_t*>(plan.persistent.route_counts->bind(backing).data);
         route_host.emplace(kRouteCells * sizeof(std::uint32_t));
-        CUDA_CHECK(cudaEventCreateWithFlags(&route_read, cudaEventDisableTiming));
+        route_read.emplace();
     }
-    if (model.lora) { lora_residency_ = runtime::lora::SlotResidency(model.lora->slots); }
     if (model.lora && model.lora->embedding_head.present()) {
         embedding_host.emplace(sizeof(float) *
                                static_cast<std::size_t>(model.lora->embedding_head.max_dim()) *
@@ -312,14 +311,12 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         }
         checkpoint_staging_store.emplace(checkpoint_entry_bytes() * max_concurrency);
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&checkpoint_staging_events[lane],
-                                                cudaEventDisableTiming));
+            checkpoint_staging_events[lane].emplace();
         }
     }
 
-    CUDA_CHECK(cudaStreamCreateWithFlags(&export_stream, cudaStreamNonBlocking));
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
-        CUDA_CHECK(cudaEventCreateWithFlags(&export_fence_events[lane], cudaEventDisableTiming));
+        export_fence_events[lane].emplace();
     }
 
     set_device_i32(io.text_kv_table_row, 0);
@@ -375,24 +372,6 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
 
 ProgramImplCore::~ProgramImplCore() noexcept {
     if (device.stream != nullptr) { (void)cudaStreamSynchronize(device.stream); }
-    if (route_read != nullptr) { (void)cudaEventDestroy(route_read); }
-    if (export_stream != nullptr) {
-        (void)cudaStreamSynchronize(export_stream);
-        (void)cudaStreamDestroy(export_stream);
-        export_stream = nullptr;
-    }
-    for (cudaEvent_t& event : checkpoint_staging_events) {
-        if (event != nullptr) {
-            (void)cudaEventDestroy(event);
-            event = nullptr;
-        }
-    }
-    for (cudaEvent_t& event : export_fence_events) {
-        if (event != nullptr) {
-            (void)cudaEventDestroy(event);
-            event = nullptr;
-        }
-    }
 }
 
 bool ProgramImplCore::adapter_generating(std::int32_t adapter) const noexcept {
@@ -1453,14 +1432,14 @@ cache::ContinuationImage ProgramImplCore::export_continuation_lane(std::uint32_t
 
 void ProgramImplCore::fence_lane_for_export(std::uint32_t lane) {
     if (lane >= max_concurrency) { throw std::out_of_range("continuation lane is out of range"); }
-    CUDA_CHECK(cudaEventRecord(export_fence_events[lane], device.stream));
+    CUDA_CHECK(cudaEventRecord(export_fence_events[lane]->get(), device.stream));
 }
 
 cache::ContinuationImage
 ProgramImplCore::export_continuation_lane_background(std::uint32_t lane) const {
     if (lane >= max_concurrency) { throw std::out_of_range("continuation lane is out of range"); }
-    CUDA_CHECK(cudaStreamWaitEvent(export_stream, export_fence_events[lane], 0));
-    return export_lane_image(lane, export_transfer, export_stream);
+    CUDA_CHECK(cudaStreamWaitEvent(export_stream.get(), export_fence_events[lane]->get(), 0));
+    return export_lane_image(lane, export_transfer, export_stream.get());
 }
 
 cache::ContinuationImage ProgramImplCore::export_lane_image(std::uint32_t lane,
@@ -2066,7 +2045,7 @@ void ProgramImplCore::stage_turn_checkpoint(SequenceState& sequence) {
                                    recurrent_state.data, recurrent_state.bytes(),
                                    cudaMemcpyDeviceToHost, device.stream));
     }
-    CUDA_CHECK(cudaEventRecord(checkpoint_staging_events[lane], device.stream));
+    CUDA_CHECK(cudaEventRecord(checkpoint_staging_events[lane]->get(), device.stream));
     staging.frontier       = frontier;
     staging.session_digest = ledger_prefix_digest(
         std::span<const TokenId>(sequence.ledger.data(), frontier));
@@ -2080,7 +2059,7 @@ void ProgramImplCore::drain_checkpoint_staging(SequenceState& sequence) {
     CheckpointStaging& staging = checkpoint_staging[sequence.lane];
     if (!staging.pending) { return; }
     staging.pending = false;
-    CUDA_CHECK(cudaEventSynchronize(checkpoint_staging_events[sequence.lane]));
+    CUDA_CHECK(cudaEventSynchronize(checkpoint_staging_events[sequence.lane]->get()));
 
     HostTurnCheckpoint entry;
     entry.frontier       = staging.frontier;
@@ -3724,19 +3703,19 @@ void ProgramImplCore::begin_expert_routing_read() {
     if (route_counts == nullptr) { return; }
     CUDA_CHECK(cudaMemcpyAsync(route_host->data(), route_counts, route_host->size(),
                                cudaMemcpyDeviceToHost, device.stream));
-    CUDA_CHECK(cudaEventRecord(route_read, device.stream));
+    CUDA_CHECK(cudaEventRecord(route_read->get(), device.stream));
 }
 
 bool ProgramImplCore::expert_routing_read_ready() const {
-    if (route_read == nullptr) { return true; }
-    const cudaError_t status = cudaEventQuery(route_read);
+    if (!route_read) { return true; }
+    const cudaError_t status = cudaEventQuery(route_read->get());
     if (status == cudaErrorNotReady) { return false; }
     CUDA_CHECK(status);
     return true;
 }
 
 void ProgramImplCore::wait_expert_routing_read() const {
-    if (route_read != nullptr) { CUDA_CHECK(cudaEventSynchronize(route_read)); }
+    if (route_read) { CUDA_CHECK(cudaEventSynchronize(route_read->get())); }
 }
 
 std::span<const std::uint32_t> ProgramImplCore::expert_routing_counts() const noexcept {

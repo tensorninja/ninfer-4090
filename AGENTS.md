@@ -255,6 +255,14 @@ image is encoded, leases the KV pool's tail pages through a second fixed VMM map
 graph address or block-table entry moves, and text can reclaim the whole pool between leases
 (`docs/maintainer/paged-kv-cache.md`).
 
+An in-process caller can alternate inference with training on the same GPU. `Engine::suspend()`
+closes admission, drains accepted work, evicts all L1 lanes and frees the Program, CUDA Graphs,
+request transient and executor. The loaded weights keep their addresses, including every object in
+`weight_table()`. The LoRA bank keeps its slots and occupants. L2/L3 keep their fingerprint rules.
+Submissions and adapter reloads fail with `RequestError(Unavailable)` until `Engine::resume()`
+rebuilds and warms the original configuration. After an allocation failure, free memory and retry
+`resume()`. Neither operation has an HTTP route.
+
 The current workload is one GPU and one resident model instance with a startup-fixed one to eight
 active requests. The Engine forms one compact decode batch at every round boundary and uses bounded
 FIFO ingress with no request preemption. Admission merging is the one FIFO amendment: queued
@@ -272,7 +280,7 @@ family runtime. The family owns the shared `SequencePlan<Variant>`, `RequestPlan
 state transactions; workspace composition; and CUDA Graph capture/replay mechanics. Each package
 separately owns its registered artifact identities and bindings, immutable model view,
 dimensions/storage facts, three closed execution-leaf families, graph frontier data, and Program
-instance bytes. No mutable state or device allocation is shared between Programs, neither package
+instance bytes. No mutable state or device allocation is shared between Engines, neither package
 is defined as a delta from the other, and there is no runtime family selection or target-dependent
 branch inside family scheduling. All Qwen artifacts embed the same six frontend resources, and a
 prepared prompt carries no exact-target tag.
@@ -289,7 +297,7 @@ decision and LoRA paths only for packages that declare `supports_decisions` or `
 The Qwen4-35B-A3B package is the one compile-time Variant of the identity-free Qwen4 family
 runtime, split the same way: the family owns the frontend (its native chat encoder, effort mapping
 and token-id tool-call and reasoning output), `SequencePlan`/`RequestPlan`/`Program<Variant>`, the
-Text, Vision, MTP and decision schedules, adapter slot residency, lane state transactions (GDN, PLE
+Text, Vision, MTP and decision schedules, adapter selection, lane state transactions (GDN, PLE
 convolution and n-gram history, QSA index tail, hyper-connection streams), the continuation image,
 workspace composition, and CUDA Graph capture/replay; the package owns its identity, binder,
 dimensions, model view, LoRA site table, and three leaf families. The Qwen4 family does not
@@ -433,7 +441,7 @@ them, but must update the corresponding active authorities and affected implemen
   reasoning and tool calls by token id; decision state rendering, delimiter ids, the embedding
   framing and the `final_mixer` readout name; the semantic model-view schema; and the Program
   with its Text, Vision, MTP and decision schedules (embeddings included), adapter selectors and
-  slot residency, lane state, workspace,
+  lane state, workspace,
   CUDA Graphs (with a pool, switched base and LoRA sides), and the continuation image codec with
   its decision-state kind. It uses `src/targets/qwen_vl` for prompts, decision state identity and
   media, and the Vision tower. Like `qwen3_8`, it has no identity, binder, or leaf
@@ -465,7 +473,7 @@ them, but must update the corresponding active authorities and affected implemen
 - `src/runtime/lora` owns the target-independent adapter machinery: pool discovery against a
   package-supplied `PoolSpec` (site table, including per-expert sites, and optional pointer-head
   and embedding-head geometry), the union-profile `Bank` with its staging, the `BankView` a model
-  view binds, and the LRU `SlotResidency`. `src/runtime/decision` owns the decision prompt layout, delimiter resolution
+  view binds, and the bank's LRU `SlotResidency`. `src/runtime/decision` owns the decision prompt layout, delimiter resolution
   from package-supplied names, pass planning, readout geometry and probability storage.
   `src/runtime/branch_pack` packs branches that continue one state into segmented passes and long
   branches for both. `src/runtime/embedding` owns the embedding layout from package-supplied

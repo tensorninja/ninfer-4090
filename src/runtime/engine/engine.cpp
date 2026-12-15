@@ -1,5 +1,6 @@
 #include "ninfer/engine.h"
 
+#include "core/decode_graph.h"
 #include "core/device.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/types.h"
@@ -8,6 +9,7 @@
 #include "targets/registry.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -16,6 +18,8 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -433,40 +437,100 @@ public:
     using Executor = typename ExecutorVariant<targets::RegisteredInstances>::type;
 
     explicit Impl(EngineOptions engine_options)
-        : options(std::move(engine_options)), device(options.device) {
-        auto constructed  = targets::construct_target(options, device);
+        : options(std::move(engine_options)), device(std::in_place, options.device) {
+        auto constructed  = targets::construct_target(options, *device);
         active            = std::move(constructed.active);
         load              = std::move(constructed.load);
         sampling_defaults = constructed.sampling_defaults;
         options.vision_mode = load.vision_mode;
         routes              = load.lora_adapters;
         adapter_gates.resize(routes.size());
-        executor          = visit_target<Executor>(active, [&](auto& instance) -> Executor {
-            using Instance       = std::remove_cvref_t<decltype(instance)>;
-            using TargetExecutor = runtime::ConcurrentExecutor<Instance>;
-            return std::make_unique<TargetExecutor>(instance, options, load.lora_adapters);
+        cache = runtime::make_continuation_cache(options.continuation_cache);
+        bind_executor();
+    }
+
+    void bind_executor() {
+        executor = visit_target<Executor>(active, [&](auto& instance) -> Executor {
+            using Instance = std::remove_cvref_t<decltype(instance)>;
+            auto worker    = std::make_unique<runtime::ConcurrentExecutor<Instance>>(
+                instance, options, routes, ingress, cache.get());
+            if (options.auto_save_evicted) {
+                worker->set_eviction_sink(
+                    slot_model_binding(load),
+                    [this](std::string path, runtime::RetainedSessionSnapshot&& snapshot) {
+                        enqueue_write(std::move(path), std::move(snapshot));
+                    });
+            }
+            return worker;
         });
-        if (options.auto_save_evicted) {
-            std::visit(
-                [&](auto& constructed_executor) {
-                    using ExecutorPtr = std::remove_cvref_t<decltype(constructed_executor)>;
-                    if constexpr (!std::is_same_v<ExecutorPtr, std::monostate>) {
-                        constructed_executor->set_eviction_sink(
-                            slot_model_binding(load),
-                            [this](std::string path, runtime::RetainedSessionSnapshot&& snapshot) {
-                                enqueue_write(std::move(path), std::move(snapshot));
-                            });
-                    }
-                },
-                executor);
+    }
+
+    // Only calls borrowing the executor take a lease. A handle waits on its own request.
+    std::shared_lock<std::shared_mutex> borrow_executor() {
+        auto lease = try_borrow_executor();
+        if (!lease) {
+            throw RequestError(RequestErrorKind::Unavailable, "inference engine is suspended");
         }
+        return lease;
+    }
+
+    std::shared_lock<std::shared_mutex> try_borrow_executor() {
+        if (!admitting) { return {}; }
+        std::shared_lock lease(admission_mutex);
+        if (!admitting) { return {}; }
+        return lease;
+    }
+
+    void suspend() {
+        std::lock_guard transition(transition_mutex);
+        if (!admitting) { return; }
+        CUDA_CHECK(cudaSetDevice(options.device));
+        admitting = false;
+        // Wait for in-flight submissions, reloads and slot operations before draining the queue.
+        { std::unique_lock barrier(admission_mutex); }
+        std::visit(
+            [](auto& worker) {
+                if constexpr (requires { worker->drain(); }) { worker->drain(); }
+            },
+            executor);
+        executor.emplace<std::monostate>();
+        drain_writes();
+        device->synchronize();
+        release_execution();
+    }
+
+    void release_execution() noexcept {
+        visit_target<void>(active, [](auto& instance) { instance.release(); });
+        if (options.use_cuda_graph) { trim_graph_launch_cache(*device); }
+        device.reset();
+    }
+
+    void resume() {
+        std::lock_guard transition(transition_mutex);
+        if (admitting) { return; }
+        try {
+            device.emplace(options.device);
+            visit_target<void>(active, [&](auto& instance) {
+                using Target = typename std::remove_cvref_t<decltype(instance)>::Package;
+                instance.build(Target::make_sequence_planner(
+                                   *device, options, instance.weights_profile, instance.lora),
+                               *device, load);
+            });
+            bind_executor();
+        } catch (...) {
+            if (device) { release_execution(); }
+            // A failed cudaMalloc also sets this thread's last launch error.
+            (void)cudaGetLastError();
+            throw;
+        }
+        admitting = true;
     }
 
     ~Impl() noexcept {
         executor.emplace<std::monostate>();
         stop_writer();
         try {
-            device.synchronize();
+            if (device) { device->synchronize(); }
         } catch (...) {}
     }
 
@@ -494,7 +558,7 @@ public:
     }
 
     EngineOptions options;
-    DeviceContext device;
+    std::optional<DeviceContext> device;
     targets::ActiveTarget active;
 
     // Routing names and kinds never change. The gate covers alias construction through enqueue,
@@ -510,6 +574,11 @@ public:
     std::mutex summary_mutex;
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
+    std::mutex transition_mutex;
+    std::shared_mutex admission_mutex;
+    std::atomic<bool> admitting{true};
+    runtime::Ingress ingress;
+    std::unique_ptr<cache::ContinuationCache> cache;
     Executor executor;
 
     std::mutex writer_mutex;
@@ -580,13 +649,23 @@ Engine::~Engine()                            = default;
 Engine::Engine(Engine&&) noexcept            = default;
 Engine& Engine::operator=(Engine&&) noexcept = default;
 
+void Engine::suspend() {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    impl_->suspend();
+}
+
+void Engine::resume() {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    impl_->resume();
+}
+
 PreparedPrompt Engine::prepare(PromptInput input) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     SamplingMode sampling_mode =
         input.options.enable_thinking ? SamplingMode::Thinking : SamplingMode::NonThinking;
     return visit_target<PreparedPrompt>(
         impl_->active, [&](auto& target) -> PreparedPrompt {
-            auto prepared      = target.loaded->frontend.prepare(std::move(input));
+            auto prepared = target.frontend.prepare(std::move(input));
             // A frontend that resolves the thinking mode from more than the switch (Qwen4 maps
             // efforts none and minimal to its non-thinking turn) reports the mode it rendered.
             if constexpr (requires { prepared.sampling_mode(); }) {
@@ -609,7 +688,7 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
     return visit_target<PreparedPrompt>(
         impl_->active, [&](auto& target) -> PreparedPrompt {
             auto prepared =
-                target.loaded->frontend.prepare_tokens(std::move(token_ids), allow_prefix_identity);
+                target.frontend.prepare_tokens(std::move(token_ids), allow_prefix_identity);
             PromptSummary info = prepared.summary();
             if (info.prompt_tokens > target.capacity) {
                 throw RequestError(RequestErrorKind::ContextLengthExceeded,
@@ -624,7 +703,7 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
 std::uint32_t Engine::count_tokens(PromptInput input) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return visit_target<std::uint32_t>(impl_->active, [&](auto& target) {
-        return target.loaded->frontend.count_tokens(std::move(input));
+        return target.frontend.count_tokens(std::move(input));
     });
 }
 
@@ -653,7 +732,7 @@ PreparedDecision Engine::prepare_decision(DecisionInput input) const {
             throw std::logic_error("decision target does not declare decisions");
         } else {
             typename Package::FamilyTypes::DecisionPrompt prepared =
-                target.loaded->frontend.prepare_decision(input);
+                target.frontend.prepare_decision(input);
             const std::uint32_t capacity = target.capacity;
             const std::uint64_t context  = decision_context_tokens(prepared);
             if (context > capacity) {
@@ -669,15 +748,14 @@ PreparedDecision Engine::prepare_decision(DecisionInput input) const {
 
 std::uint32_t Engine::count_text_tokens(std::string_view text) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return visit_target<std::uint32_t>(impl_->active, [&](auto& target) {
-        return target.loaded->frontend.count_text_tokens(text);
-    });
+    return visit_target<std::uint32_t>(
+        impl_->active, [&](auto& target) { return target.frontend.count_text_tokens(text); });
 }
 
 PromptCapabilities Engine::prompt_capabilities() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return visit_target<PromptCapabilities>(
-        impl_->active, [](auto& target) { return target.loaded->frontend.prompt_capabilities(); });
+        impl_->active, [](auto& target) { return target.frontend.prompt_capabilities(); });
 }
 
 ModelSamplingDefaults Engine::sampling_defaults() const {
@@ -702,6 +780,8 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             }
         }
     } host_input_guard{&prompt, &host_input};
+
+    auto lease = impl_->borrow_executor();
 
     if (options.execution.top_logprobs > kMaxTopLogprobs) {
         throw std::invalid_argument("top_logprobs must be in [0," +
@@ -791,6 +871,7 @@ DecisionHandle Engine::submit_decision(PreparedDecision decision, DecisionOption
                                        std::chrono::steady_clock::time_point pending_deadline,
                                        HostInputLease host_input) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    auto lease = impl_->borrow_executor();
     if (decision.impl_ == nullptr) { throw std::invalid_argument("PreparedDecision is empty"); }
     if (!impl_->load.decisions_supported) {
         throw RequestError(RequestErrorKind::Unavailable,
@@ -851,7 +932,7 @@ PreparedEmbedding Engine::prepare_embedding(EmbeddingInput input) const {
             throw std::logic_error("embedding target does not declare embeddings");
         } else {
             typename Package::FamilyTypes::DecisionPrompt prepared =
-                target.loaded->frontend.prepare_embedding(input);
+                target.frontend.prepare_embedding(input);
             const std::uint32_t capacity = target.capacity;
             const std::uint64_t context  = decision_context_tokens(prepared);
             if (context > capacity) {
@@ -871,6 +952,7 @@ EmbeddingHandle Engine::submit_embedding(PreparedEmbedding embedding, EmbeddingO
                                          std::chrono::steady_clock::time_point pending_deadline,
                                          HostInputLease host_input) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    auto lease = impl_->borrow_executor();
     if (embedding.impl_ == nullptr) { throw std::invalid_argument("PreparedEmbedding is empty"); }
     if (!impl_->load.embeddings_supported) {
         throw RequestError(RequestErrorKind::Unavailable,
@@ -940,8 +1022,8 @@ LoadSummary Engine::load_summary() const {
 std::span<const WeightObject> Engine::weight_table() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return visit_target<std::span<const WeightObject>>(impl_->active, [](const auto& target) {
-        if constexpr (requires { target.loaded->model->weight_table(); }) {
-            return target.loaded->model->weight_table();
+        if constexpr (requires { target.model->weight_table(); }) {
+            return target.model->weight_table();
         } else {
             return std::span<const WeightObject>{};
         }
@@ -950,6 +1032,7 @@ std::span<const WeightObject> Engine::weight_table() const {
 
 LoraAdapterInfo Engine::reload_adapter(std::string_view name) {
     if (!impl_) { throw std::logic_error("Engine is moved from"); }
+    auto lease       = impl_->borrow_executor();
     const auto found = std::ranges::find(impl_->routes, name, &LoraAdapterInfo::name);
     if (found == impl_->routes.end()) {
         throw AdapterReloadError(AdapterReloadFailure::UnknownAdapter,
@@ -982,6 +1065,7 @@ LoraAdapterInfo Engine::reload_adapter(std::string_view name) {
 
 MemorySummary Engine::memory_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    auto lease = impl_->borrow_executor();
     return std::visit(
         [](const auto& executor) -> MemorySummary {
             using Executor = std::remove_cvref_t<decltype(executor)>;
@@ -996,6 +1080,7 @@ MemorySummary Engine::memory_summary() const {
 
 RuntimeStats Engine::runtime_stats() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    auto lease = impl_->borrow_executor();
     return std::visit(
         [](const auto& executor) -> RuntimeStats {
             using Executor = std::remove_cvref_t<decltype(executor)>;
@@ -1010,6 +1095,7 @@ RuntimeStats Engine::runtime_stats() const {
 
 ExpertRouting Engine::expert_routing() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    auto lease = impl_->borrow_executor();
     return std::visit(
         [](const auto& executor) -> ExpertRouting {
             using Executor = std::remove_cvref_t<decltype(executor)>;
@@ -1052,6 +1138,7 @@ void Engine::Impl::write_snapshot_file(const std::string& path,
 SlotSaveResult Engine::save_slot(std::uint32_t lane, const std::string& path,
                                  const std::string& expected_digest) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    auto lease         = impl_->borrow_executor();
     const auto started = std::chrono::steady_clock::now();
     // A pending auto-save of the same path must not land after this explicit save.
     impl_->drain_writes();
@@ -1079,6 +1166,7 @@ SlotSaveResult Engine::save_slot(std::uint32_t lane, const std::string& path,
 
 SlotRestoreResult Engine::restore_slot(std::uint32_t lane, const std::string& path) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    auto lease         = impl_->borrow_executor();
     const auto started = std::chrono::steady_clock::now();
     // A restore must read the newest state, including a spill still in the writer queue.
     impl_->drain_writes();
@@ -1119,6 +1207,7 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t lane, const std::string& pa
 
 std::uint32_t Engine::erase_slot(std::uint32_t lane, const std::string& expected_digest) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    auto lease = impl_->borrow_executor();
     return std::visit(
         [&](auto& executor) -> std::uint32_t {
             using Executor = std::remove_cvref_t<decltype(executor)>;
@@ -1133,6 +1222,7 @@ std::uint32_t Engine::erase_slot(std::uint32_t lane, const std::string& expected
 
 std::vector<SlotState> Engine::slot_states() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    auto lease = impl_->borrow_executor();
     return std::visit(
         [](const auto& executor) -> std::vector<SlotState> {
             using Executor = std::remove_cvref_t<decltype(executor)>;
@@ -1147,6 +1237,7 @@ std::vector<SlotState> Engine::slot_states() const {
 
 std::vector<AdapterSlotState> Engine::adapter_slot_states() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    auto lease = impl_->borrow_executor();
     return std::visit(
         [](const auto& executor) -> std::vector<AdapterSlotState> {
             using Executor = std::remove_cvref_t<decltype(executor)>;
@@ -1161,6 +1252,8 @@ std::vector<AdapterSlotState> Engine::adapter_slot_states() const {
 
 void Engine::reset_memory_peaks() noexcept {
     if (impl_ == nullptr) { return; }
+    auto lease = impl_->try_borrow_executor();
+    if (!lease) { return; }
     std::visit(
         [](auto& executor) {
             using Executor = std::remove_cvref_t<decltype(executor)>;

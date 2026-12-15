@@ -12,6 +12,7 @@
 #include "runtime/contract/logprob_rows.h"
 #include "runtime/contract/vision_lease.h"
 #include "core/cuda_handles.h"
+#include "runtime/lora/bank.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
@@ -470,7 +471,6 @@ public:
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
             checkpoint_host.emplace_back(lane_state_bytes(Text::sliding_window));
         }
-        if (model.lora) { lora_residency = runtime::lora::SlotResidency(model.lora->slots); }
         device.synchronize();
         if (inputs.use_cuda_graph) { prepare_decode_graphs(); }
     }
@@ -1507,7 +1507,9 @@ public:
     }
 
     // Which pool adapter occupies each bank slot; empty without a bank.
-    runtime::lora::SlotResidency lora_residency;
+    runtime::lora::SlotResidency no_adapters;
+    runtime::lora::SlotResidency& lora_residency =
+        model.lora ? model.lora->bank->residency() : no_adapters;
 
     SpanObserver* observer = nullptr;
 

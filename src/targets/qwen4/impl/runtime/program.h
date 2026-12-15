@@ -1227,7 +1227,6 @@ public:
                                    static_cast<std::size_t>(embedding_readouts(
                                        std::min(plan.inputs.prefill_chunk, plan.inputs.capacity)))
                              : 1) {
-        if (model.lora) { lora_residency = runtime::lora::SlotResidency(model.lora->slots); }
         if ((model.vision.has_value() || model.pinned_vision != nullptr) !=
                 plan.inputs.features.vision ||
             (model.pinned_vision != nullptr) != plan.inputs.features.dynamic_vision) {
@@ -2304,17 +2303,17 @@ public:
     void begin_expert_routing_read() {
         CUDA_CHECK(cudaMemcpyAsync(route_host.data(), route_counts.data, route_host.size(),
                                    cudaMemcpyDeviceToHost, device.stream));
-        CUDA_CHECK(cudaEventRecord(route_read, device.stream));
+        CUDA_CHECK(cudaEventRecord(route_read.get(), device.stream));
     }
 
     [[nodiscard]] bool expert_routing_read_ready() const {
-        const cudaError_t status = cudaEventQuery(route_read);
+        const cudaError_t status = cudaEventQuery(route_read.get());
         if (status == cudaErrorNotReady) { return false; }
         CUDA_CHECK(status);
         return true;
     }
 
-    void wait_expert_routing_read() const { CUDA_CHECK(cudaEventSynchronize(route_read)); }
+    void wait_expert_routing_read() const { CUDA_CHECK(cudaEventSynchronize(route_read.get())); }
 
     [[nodiscard]] std::span<const std::uint32_t> expert_routing_counts() const noexcept {
         return {static_cast<const std::uint32_t*>(route_host.data()), kRouteCounterCells};
@@ -2343,7 +2342,9 @@ public:
     DeviceArena persistent;
     WorkspaceArena workspace;
     // Which pool adapter occupies each bank slot; no slots without a pool.
-    runtime::lora::SlotResidency lora_residency;
+    runtime::lora::SlotResidency no_adapters;
+    runtime::lora::SlotResidency& lora_residency =
+        model.lora ? model.lora->bank->residency() : no_adapters;
     // Whether a staged decode or MTP row selects an adapter, which sets the round's LoRA mode and
     // the installed executable's switch; and the definition a decode graph capture is recording,
     // whose switched regions hold both sides of every LoRA leaf.
@@ -2430,7 +2431,7 @@ public:
     static constexpr std::size_t kRouteCounterCells =
         2U * static_cast<std::size_t>(Text::layers) * static_cast<std::size_t>(Text::experts);
     PinnedHostBuffer route_host{kRouteCounterCells * sizeof(std::uint32_t)};
-    cudaEvent_t route_read = make_event();
+    CudaEvent route_read;
 
     std::array<LaneState, kMaximumConcurrency> lanes{};
 
@@ -2556,12 +2557,6 @@ public:
     }
 
 private:
-    [[nodiscard]] static cudaEvent_t make_event() {
-        cudaEvent_t event = nullptr;
-        CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-        return event;
-    }
-
     void require_lane(std::uint32_t lane) const {
         if (lane >= max_concurrency) { throw std::out_of_range("request lane is out of range"); }
     }

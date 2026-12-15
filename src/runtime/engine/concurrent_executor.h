@@ -103,6 +103,89 @@ inline constexpr std::chrono::seconds kDecisionMinimumIdleTtl = std::chrono::min
     return configured <= std::chrono::seconds::zero() ? configured : std::max(configured, minimum);
 }
 
+inline std::size_t mib_to_bytes(std::size_t mib, const char* field) {
+    constexpr std::size_t mib_bytes = 1024U * 1024U;
+    if (mib > std::numeric_limits<std::size_t>::max() / mib_bytes) {
+        throw std::invalid_argument(std::string(field) + " exceeds the addressable byte range");
+    }
+    return mib * mib_bytes;
+}
+
+inline void validate_cache_namespace(const std::string& value) {
+    const std::filesystem::path path(value);
+    const bool safe_characters = std::all_of(value.begin(), value.end(), [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '.' || c == '_' || c == '-';
+    });
+    if (value.empty() || value == "." || value == ".." || path.is_absolute() ||
+        path.has_root_name() || path.has_root_directory() ||
+        std::distance(path.begin(), path.end()) != 1 || path.filename().string() != value ||
+        !safe_characters) {
+        throw std::invalid_argument(
+            "continuation cache namespace must be one safe relative path component");
+    }
+}
+
+inline std::unique_ptr<cache::ContinuationCache>
+make_continuation_cache(const ContinuationCacheOptions& options) {
+    if (options.policy != ContinuationCachePolicy::Adaptive) {
+        throw std::invalid_argument("unsupported continuation cache policy");
+    }
+
+    switch (options.tiers) {
+    case ContinuationCacheTiers::Off:
+    case ContinuationCacheTiers::L1:
+        return nullptr;
+    case ContinuationCacheTiers::L1L2: {
+        if (options.prefix_checkpoint_history == 0) {
+            throw std::invalid_argument("continuation cache history must be positive");
+        }
+        return std::make_unique<cache::ContinuationCache>(cache::CacheConfig{
+            .l2_byte_budget = mib_to_bytes(options.l2_capacity_mib, "continuation L2 capacity"),
+            .session_history_depth = options.prefix_checkpoint_history,
+            .l2_idle_ttl           = std::chrono::seconds(options.l2_idle_ttl_seconds),
+        });
+    }
+    case ContinuationCacheTiers::L1L2L3: {
+        if (options.directory.empty()) {
+            throw std::invalid_argument("continuation L3 requires a cache directory");
+        }
+        if (options.prefix_checkpoint_history == 0) {
+            throw std::invalid_argument("continuation cache history must be positive");
+        }
+        validate_cache_namespace(options.cache_namespace);
+        return std::make_unique<cache::ContinuationCache>(cache::CacheConfig{
+            .enable_l3      = true,
+            .root           = options.directory / options.cache_namespace,
+            .l2_byte_budget = mib_to_bytes(options.l2_capacity_mib, "continuation L2 capacity"),
+            .l3_byte_budget = mib_to_bytes(options.l3_capacity_mib, "continuation L3 capacity"),
+            .filesystem_reserve_bytes =
+                mib_to_bytes(options.filesystem_reserve_mib, "continuation filesystem reserve"),
+            .session_history_depth = options.prefix_checkpoint_history,
+            .l2_idle_ttl           = std::chrono::seconds(options.l2_idle_ttl_seconds),
+            .l3_idle_ttl           = std::chrono::seconds(options.l3_idle_ttl_seconds),
+            .persist_interval      = std::chrono::seconds(options.persist_interval_seconds),
+            .persist_min_tokens    = options.persist_min_tokens,
+        });
+    }
+    }
+    throw std::invalid_argument("unsupported continuation cache tier selection");
+}
+
+// A handle can consume its result after the executor that produced it is gone. It retains
+// its ingress place until then. The public handle keeps the Engine alive.
+struct Ingress {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::size_t outstanding       = 0;
+    std::uint64_t next_request_id = 1;
+
+    void release() noexcept {
+        std::lock_guard lock(mutex);
+        --outstanding;
+    }
+};
+
 template <class Instance>
 class ConcurrentExecutor {
     struct Request;
@@ -138,8 +221,9 @@ public:
     // `adapters` is the LoRA pool in index order; telemetry names a lane's or a bank slot's adapter
     // through it.
     ConcurrentExecutor(Instance& instance, const EngineOptions& options,
-                       const std::vector<LoraAdapterInfo>& adapters)
-        : instance_(instance), max_concurrency_(options.max_concurrency),
+                       const std::vector<LoraAdapterInfo>& adapters, Ingress& ingress,
+                       cache::ContinuationCache* cache)
+        : instance_(instance), ingress_(ingress), max_concurrency_(options.max_concurrency),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
@@ -150,7 +234,7 @@ public:
           prefill_decode_balance_(options.prefill_decode_balance),
           merge_max_tokens_(options.merging.max_tokens),
           merge_window_(std::chrono::microseconds(options.merging.window_us)),
-          continuation_cache_(make_continuation_cache(options.continuation_cache)),
+          continuation_cache_(cache),
           l1_policy_active_(options.continuation_cache.tiers != ContinuationCacheTiers::Off),
           l1_byte_budget_(
               mib_to_bytes(options.continuation_cache.l1_capacity_mib, "continuation L1 capacity")),
@@ -191,19 +275,33 @@ public:
         }
     }
 
-    ~ConcurrentExecutor() noexcept {
+    ~ConcurrentExecutor() noexcept { stop(Stop::Cancel); }
+
+    void drain() noexcept { stop(Stop::Drain); }
+
+private:
+    enum class Stop { None, Drain, Cancel };
+
+    void stop(Stop mode) noexcept {
+        if (!worker_.joinable()) { return; }
         {
-            std::lock_guard lock(queue_mutex_);
-            stopping_ = true;
+            std::lock_guard lock(ingress_.mutex);
+            stop_ = mode;
         }
-        queue_cv_.notify_all();
-        if (worker_.joinable()) { worker_.join(); }
+        ingress_.cv.notify_all();
+        worker_.join();
         // Preparation is speculative and holds no cache state, so it is abandoned before the
         // publication worker drains the work that must survive shutdown.
         stop_preparation_worker();
+        if (mode == Stop::Drain) {
+            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                evict_retained_lane(lane);
+            }
+        }
         stop_publication_worker();
     }
 
+public:
     ConcurrentExecutor(const ConcurrentExecutor&)            = delete;
     ConcurrentExecutor& operator=(const ConcurrentExecutor&) = delete;
 
@@ -213,13 +311,11 @@ public:
 
         ~Submission() { reset(); }
 
-        Submission(Submission&& other) noexcept
-            : owner_(std::exchange(other.owner_, nullptr)), request_(std::move(other.request_)) {}
+        Submission(Submission&&) noexcept = default;
 
         Submission& operator=(Submission&& other) noexcept {
             if (this != &other) {
                 reset();
-                owner_   = std::exchange(other.owner_, nullptr);
                 request_ = std::move(other.request_);
             }
             return *this;
@@ -229,25 +325,18 @@ public:
         Submission& operator=(const Submission&) = delete;
 
         GenerationResult wait(OutputSink* sink, const CancellationView& cancellation) {
-            if (owner_ == nullptr || request_ == nullptr) {
-                throw std::logic_error("concurrent submission is empty");
-            }
-            ConcurrentExecutor* owner = std::exchange(owner_, nullptr);
-            return owner->wait_for_request(std::exchange(request_, nullptr), sink, cancellation);
+            if (request_ == nullptr) { throw std::logic_error("concurrent submission is empty"); }
+            return wait_for_request(std::exchange(request_, nullptr), sink, cancellation);
         }
 
     private:
-        Submission(ConcurrentExecutor& owner, std::shared_ptr<Request> request) noexcept
-            : owner_(&owner), request_(std::move(request)) {}
+        explicit Submission(std::shared_ptr<Request> request) noexcept
+            : request_(std::move(request)) {}
 
         void reset() noexcept {
-            if (owner_ != nullptr && request_ != nullptr) {
-                owner_->abandon_request(std::move(request_));
-            }
-            owner_ = nullptr;
+            if (request_ != nullptr) { abandon_request(std::move(request_)); }
         }
 
-        ConcurrentExecutor* owner_ = nullptr;
         std::shared_ptr<Request> request_;
 
         friend class ConcurrentExecutor;
@@ -262,13 +351,11 @@ public:
 
         ~RouteSubmission() { reset(); }
 
-        RouteSubmission(RouteSubmission&& other) noexcept
-            : owner_(std::exchange(other.owner_, nullptr)), request_(std::move(other.request_)) {}
+        RouteSubmission(RouteSubmission&&) noexcept = default;
 
         RouteSubmission& operator=(RouteSubmission&& other) noexcept {
             if (this != &other) {
                 reset();
-                owner_   = std::exchange(other.owner_, nullptr);
                 request_ = std::move(other.request_);
             }
             return *this;
@@ -278,26 +365,20 @@ public:
         RouteSubmission& operator=(const RouteSubmission&) = delete;
 
         Result wait(const CancellationView& cancellation) {
-            if (owner_ == nullptr || request_ == nullptr) {
+            if (request_ == nullptr) {
                 throw std::logic_error("decision-route submission is empty");
             }
-            ConcurrentExecutor* owner = std::exchange(owner_, nullptr);
-            return owner->template wait_for_route<Result>(std::exchange(request_, nullptr),
-                                                          cancellation);
+            return wait_for_route<Result>(std::exchange(request_, nullptr), cancellation);
         }
 
     private:
-        RouteSubmission(ConcurrentExecutor& owner, std::shared_ptr<Request> request) noexcept
-            : owner_(&owner), request_(std::move(request)) {}
+        explicit RouteSubmission(std::shared_ptr<Request> request) noexcept
+            : request_(std::move(request)) {}
 
         void reset() noexcept {
-            if (owner_ != nullptr && request_ != nullptr) {
-                owner_->abandon_request(std::move(request_));
-            }
-            owner_ = nullptr;
+            if (request_ != nullptr) { abandon_request(std::move(request_)); }
         }
 
-        ConcurrentExecutor* owner_ = nullptr;
         std::shared_ptr<Request> request_;
 
         friend class ConcurrentExecutor;
@@ -366,7 +447,7 @@ public:
             }
             std::optional<std::string> merge = merge_key(prompt, options);
             request =
-                std::make_shared<Request>(request_id,
+                std::make_shared<Request>(ingress_, request_id,
                                           DecisionWork{.summary       = prompt.summary,
                                                        .prompt        = std::move(prompt),
                                                        .options       = options,
@@ -378,11 +459,11 @@ public:
                                           std::move(state_continuation), std::move(boundaries));
             acquire_stable_flights(request, false);
         } catch (...) {
-            release_reserved_capacity();
+            ingress_.release();
             throw;
         }
         enqueue_pending(request);
-        return DecisionSubmission(*this, std::move(request));
+        return DecisionSubmission(std::move(request));
     }
 
     // An embedding joins the same FIFO as a decision with the embedding readout. It never consults
@@ -407,14 +488,14 @@ public:
                               .embedding = EmbeddingWork{
                                   .summary = summary, .dimensions = options.embedding_dimensions}};
             request = std::make_shared<Request>(
-                request_id, std::move(work), pending_deadline, submitted, std::move(host_input),
-                CachedContinuation{}, std::vector<StableBoundary>{});
+                ingress_, request_id, std::move(work), pending_deadline, submitted,
+                std::move(host_input), CachedContinuation{}, std::vector<StableBoundary>{});
         } catch (...) {
-            release_reserved_capacity();
+            ingress_.release();
             throw;
         }
         enqueue_pending(request);
-        return EmbeddingSubmission(*this, std::move(request));
+        return EmbeddingSubmission(std::move(request));
     }
 
     Submission submit(PreparedPrompt prompt, PromptSummary prompt_summary, double prepare_seconds,
@@ -474,8 +555,8 @@ public:
                     boundaries.push_back(std::move(entry));
                 }
             }
-            auto output = instance_.loaded->frontend.make_output_session(prompt, options.stop,
-                                                                          options.output);
+            auto output =
+                instance_.frontend.make_output_session(prompt, options.stop, options.output);
             if (Clock::now() >= pending_deadline) {
                 continuation_stats_.rejected_queue_timeout.fetch_add(1,
                                                                       std::memory_order_relaxed);
@@ -487,19 +568,20 @@ public:
                 const std::span<const TokenId> ids = prompt_token_span(prompt);
                 prompt_token_ids.assign(ids.begin(), ids.end());
             }
-            request     = std::make_shared<Request>(
-                request_id, std::move(prompt), std::move(output), prompt_summary, prepare_seconds,
-                std::move(options), pending_deadline, submitted, std::move(host_input),
-                std::move(routed_continuation), std::move(stable_continuation),
-                std::move(boundaries), std::move(pending_session_publication));
+            request = std::make_shared<Request>(
+                ingress_, request_id, std::move(prompt), std::move(output), prompt_summary,
+                prepare_seconds, std::move(options), pending_deadline, submitted,
+                std::move(host_input), std::move(routed_continuation),
+                std::move(stable_continuation), std::move(boundaries),
+                std::move(pending_session_publication));
             request->prompt_token_ids = std::move(prompt_token_ids);
             acquire_stable_flights(request, false);
         } catch (...) {
-            release_reserved_capacity();
+            ingress_.release();
             throw;
         }
         enqueue_pending(request);
-        return Submission(*this, std::move(request));
+        return Submission(std::move(request));
     }
 
     // Served from the snapshot the worker publishes at every unit boundary and before a completion
@@ -611,7 +693,7 @@ public:
         try {
             std::scoped_lock lock(execution_mutex_);
             instance_.program->reset_memory_peaks();
-            instance_.request_memory.reset_peak();
+            instance_.request_memory->reset_peak();
             publish_runtime_stats();
         } catch (...) {}
     }
@@ -706,15 +788,15 @@ public:
     void reload_adapter(std::int32_t adapter, lora::Replacement& replacement) {
         std::future<void> completion;
         {
-            std::lock_guard lock(queue_mutex_);
-            if (stopping_ || failed_) {
+            std::lock_guard lock(ingress_.mutex);
+            if (stop_ != Stop::None || failed_) {
                 throw RequestError(RequestErrorKind::Unavailable,
                                    "inference engine is unavailable");
             }
             reload_.emplace(adapter, replacement);
             completion = reload_->done.get_future();
         }
-        queue_cv_.notify_one();
+        ingress_.cv.notify_one();
         completion.get();
     }
 
@@ -821,75 +903,6 @@ private:
     // Empty for the base weights (-1).
     [[nodiscard]] std::string adapter_name(std::int32_t adapter) const {
         return adapter < 0 ? std::string{} : adapter_names_.at(static_cast<std::size_t>(adapter));
-    }
-
-    static std::size_t mib_to_bytes(std::size_t mib, const char* field) {
-        constexpr std::size_t mib_bytes = 1024U * 1024U;
-        if (mib > std::numeric_limits<std::size_t>::max() / mib_bytes) {
-            throw std::invalid_argument(std::string(field) + " exceeds the addressable byte range");
-        }
-        return mib * mib_bytes;
-    }
-
-    static void validate_cache_namespace(const std::string& value) {
-        const std::filesystem::path path(value);
-        const bool safe_characters = std::all_of(value.begin(), value.end(), [](unsigned char c) {
-            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                   c == '.' || c == '_' || c == '-';
-        });
-        if (value.empty() || value == "." || value == ".." || path.is_absolute() ||
-            path.has_root_name() || path.has_root_directory() ||
-            std::distance(path.begin(), path.end()) != 1 || path.filename().string() != value ||
-            !safe_characters) {
-            throw std::invalid_argument(
-                "continuation cache namespace must be one safe relative path component");
-        }
-    }
-
-    static std::unique_ptr<cache::ContinuationCache>
-    make_continuation_cache(const ContinuationCacheOptions& options) {
-        if (options.policy != ContinuationCachePolicy::Adaptive) {
-            throw std::invalid_argument("unsupported continuation cache policy");
-        }
-
-        switch (options.tiers) {
-        case ContinuationCacheTiers::Off:
-        case ContinuationCacheTiers::L1:
-            return nullptr;
-        case ContinuationCacheTiers::L1L2: {
-            if (options.prefix_checkpoint_history == 0) {
-                throw std::invalid_argument("continuation cache history must be positive");
-            }
-            return std::make_unique<cache::ContinuationCache>(cache::CacheConfig{
-                .l2_byte_budget = mib_to_bytes(options.l2_capacity_mib, "continuation L2 capacity"),
-                .session_history_depth = options.prefix_checkpoint_history,
-                .l2_idle_ttl           = std::chrono::seconds(options.l2_idle_ttl_seconds),
-            });
-        }
-        case ContinuationCacheTiers::L1L2L3: {
-            if (options.directory.empty()) {
-                throw std::invalid_argument("continuation L3 requires a cache directory");
-            }
-            if (options.prefix_checkpoint_history == 0) {
-                throw std::invalid_argument("continuation cache history must be positive");
-            }
-            validate_cache_namespace(options.cache_namespace);
-            return std::make_unique<cache::ContinuationCache>(cache::CacheConfig{
-                .enable_l3      = true,
-                .root           = options.directory / options.cache_namespace,
-                .l2_byte_budget = mib_to_bytes(options.l2_capacity_mib, "continuation L2 capacity"),
-                .l3_byte_budget = mib_to_bytes(options.l3_capacity_mib, "continuation L3 capacity"),
-                .filesystem_reserve_bytes =
-                    mib_to_bytes(options.filesystem_reserve_mib, "continuation filesystem reserve"),
-                .session_history_depth = options.prefix_checkpoint_history,
-                .l2_idle_ttl           = std::chrono::seconds(options.l2_idle_ttl_seconds),
-                .l3_idle_ttl           = std::chrono::seconds(options.l3_idle_ttl_seconds),
-                .persist_interval = std::chrono::seconds(options.persist_interval_seconds),
-                .persist_min_tokens = options.persist_min_tokens,
-            });
-        }
-        }
-        throw std::invalid_argument("unsupported continuation cache tier selection");
     }
 
     struct CachedContinuation {
@@ -1456,14 +1469,14 @@ private:
                 publication_completed_ = item.sequence;
             }
             publication_cv_.notify_all();
-            queue_cv_.notify_all();
+            ingress_.cv.notify_all();
             if (item.stable_flight) {
                 {
                     std::lock_guard lock(stable_flight_mutex_);
                     (void)stable_flights_.release(item.stable_flight->first,
                                                   item.stable_flight->second);
                 }
-                queue_cv_.notify_all();
+                ingress_.cv.notify_all();
             }
         }
     }
@@ -1546,7 +1559,7 @@ private:
                         PreparedContinuationEntry{std::move(payload), Clock::now()};
                 }
             }
-            queue_cv_.notify_all();
+            ingress_.cv.notify_all();
         }
     }
 
@@ -1622,7 +1635,7 @@ private:
     void publish_runtime_stats() {
         RuntimeStats snapshot = cumulative_stats_;
         {
-            std::lock_guard lock(queue_mutex_);
+            std::lock_guard lock(ingress_.mutex);
             snapshot.waiting_requests = static_cast<std::uint32_t>(pending_.size());
         }
         snapshot.prefilling_requests = static_cast<std::uint32_t>(prefill_lanes_.size());
@@ -1682,7 +1695,7 @@ private:
         }
 
         MemorySummary memory                     = instance_.program->memory_summary();
-        memory.request_transient                 = instance_.request_memory.summary();
+        memory.request_transient                 = instance_.request_memory->summary();
         const KvCapacityResolution& resolution   = instance_.kv_capacity_resolution;
         memory.kv_capacity_mode                  = resolution.mode;
         memory.kv_capacity_page_groups           = resolution.main_page_groups;
@@ -1702,14 +1715,13 @@ private:
         published_memory_        = memory;
     }
 
-    GenerationResult wait_for_request(std::shared_ptr<Request> request, OutputSink* sink,
-                                      const CancellationView& cancellation) {
+    static GenerationResult wait_for_request(std::shared_ptr<Request> request, OutputSink* sink,
+                                             const CancellationView& cancellation) {
         struct ConsumerGuard {
-            ConcurrentExecutor* owner;
             std::shared_ptr<Request> request;
 
-            ~ConsumerGuard() { owner->release_consumer(request); }
-        } guard{this, request};
+            ~ConsumerGuard() { release_consumer(request); }
+        } guard{request};
 
         std::exception_ptr caller_error;
         std::vector<OutputDelta> events;
@@ -1734,7 +1746,7 @@ private:
                 } catch (...) {
                     caller_error = std::current_exception();
                     request->cancelled.store(true, std::memory_order_release);
-                    queue_cv_.notify_one();
+                    request->ingress.cv.notify_one();
                 }
             }
 
@@ -1753,7 +1765,7 @@ private:
                     } catch (...) {
                         caller_error = std::current_exception();
                         request->cancelled.store(true, std::memory_order_release);
-                        queue_cv_.notify_one();
+                        request->ingress.cv.notify_one();
                     }
                 }
             }
@@ -1762,12 +1774,12 @@ private:
                 try {
                     if (cancellation.requested()) {
                         request->cancelled.store(true, std::memory_order_release);
-                        queue_cv_.notify_one();
+                        request->ingress.cv.notify_one();
                     }
                 } catch (...) {
                     caller_error = std::current_exception();
                     request->cancelled.store(true, std::memory_order_release);
-                    queue_cv_.notify_one();
+                    request->ingress.cv.notify_one();
                 }
             }
             if (!done) { continue; }
@@ -1780,13 +1792,13 @@ private:
     }
 
     template <class Result>
-    Result wait_for_route(std::shared_ptr<Request> request, const CancellationView& cancellation) {
+    static Result wait_for_route(std::shared_ptr<Request> request,
+                                 const CancellationView& cancellation) {
         struct ConsumerGuard {
-            ConcurrentExecutor* owner;
             std::shared_ptr<Request> request;
 
-            ~ConsumerGuard() { owner->release_consumer(request); }
-        } guard{this, request};
+            ~ConsumerGuard() { release_consumer(request); }
+        } guard{request};
 
         std::exception_ptr caller_error;
         for (;;) {
@@ -1801,12 +1813,12 @@ private:
                 try {
                     if (cancellation.requested()) {
                         request->cancelled.store(true, std::memory_order_release);
-                        queue_cv_.notify_one();
+                        request->ingress.cv.notify_one();
                     }
                 } catch (...) {
                     caller_error = std::current_exception();
                     request->cancelled.store(true, std::memory_order_release);
-                    queue_cv_.notify_one();
+                    request->ingress.cv.notify_one();
                 }
             }
             if (!done) { continue; }
@@ -1876,14 +1888,15 @@ private:
     };
 
     struct Request {
+        Ingress& ingress;
         // A System One decision. It has no routing hint or output session. Its state candidates
         // are a lane that retained a decision state of the same adapter and partition, planned per
         // lane, and the cached images of its state prefixes at its cache boundaries, looked up at
         // submission and carried as the stable candidate pool.
-        Request(std::uint64_t request_identity, DecisionWork work, Clock::time_point limit,
-                Clock::time_point submit_time, HostInputLease input_lease,
+        Request(Ingress& queue, std::uint64_t request_identity, DecisionWork work,
+                Clock::time_point limit, Clock::time_point submit_time, HostInputLease input_lease,
                 CachedContinuation state_continuation, std::vector<StableBoundary> state_boundaries)
-            : id(request_identity), host_input(std::move(input_lease)),
+            : ingress(queue), id(request_identity), host_input(std::move(input_lease)),
               prompt_summary{.prompt_tokens = work.summary.input_tokens(),
                              .has_media     = work.prompt.state.has_media()},
               prepare_seconds(work.prompt.prepare_seconds), deadline(limit), submitted(submit_time),
@@ -1907,16 +1920,16 @@ private:
             }
         }
 
-        Request(std::uint64_t request_identity, PreparedPrompt input, OutputSession output_session,
-                PromptSummary summary, double frontend_seconds,
+        Request(Ingress& queue, std::uint64_t request_identity, PreparedPrompt input,
+                OutputSession output_session, PromptSummary summary, double frontend_seconds,
                 ResolvedRequestOptions request_options, Clock::time_point limit,
                 Clock::time_point submit_time, HostInputLease input_lease,
                 CachedContinuation routed_cached_continuation,
                 CachedContinuation stable_cached_continuation,
                 std::vector<StableBoundary> prompt_boundaries,
                 std::optional<PendingSessionPublication> pending_publication)
-            : id(request_identity), host_input(std::move(input_lease)), prompt(std::move(input)),
-              output(std::move(output_session)), prompt_summary(summary),
+            : ingress(queue), id(request_identity), host_input(std::move(input_lease)),
+              prompt(std::move(input)), output(std::move(output_session)), prompt_summary(summary),
               prepare_seconds(frontend_seconds), options(std::move(request_options)),
               deadline(limit), submitted(submit_time),
               routed_continuation(std::move(routed_cached_continuation)),
@@ -2124,39 +2137,34 @@ private:
 
     // Claims one place of the bounded ingress and returns the new request's id.
     [[nodiscard]] std::uint64_t claim_outstanding() {
-        std::lock_guard lock(queue_mutex_);
-        if (stopping_ || failed_) {
+        std::lock_guard lock(ingress_.mutex);
+        if (stop_ != Stop::None || failed_) {
             throw RequestError(RequestErrorKind::Unavailable, "inference engine is unavailable");
         }
-        if (outstanding_ >= max_outstanding_) {
+        if (ingress_.outstanding >= max_outstanding_) {
             continuation_stats_.rejected_overloaded.fetch_add(1, std::memory_order_relaxed);
             throw RequestError(RequestErrorKind::Overloaded, "inference request queue is full");
         }
-        ++outstanding_;
-        return next_request_id_++;
+        ++ingress_.outstanding;
+        return ingress_.next_request_id++;
     }
 
     // Queues a request holding an ingress place; a stopped Engine takes the place back.
     void enqueue_pending(const std::shared_ptr<Request>& request) {
         {
-            std::lock_guard lock(queue_mutex_);
-            if (stopping_ || failed_) {
-                --outstanding_;
+            std::lock_guard lock(ingress_.mutex);
+            if (stop_ != Stop::None || failed_) {
+                --ingress_.outstanding;
                 release_stable_builders(request);
                 throw RequestError(RequestErrorKind::Unavailable,
                                    "inference engine is unavailable");
             }
             pending_.push_back(request);
         }
-        queue_cv_.notify_one();
+        ingress_.cv.notify_one();
     }
 
-    void release_reserved_capacity() noexcept {
-        std::lock_guard lock(queue_mutex_);
-        if (outstanding_ != 0) { --outstanding_; }
-    }
-
-    void release_consumer(const std::shared_ptr<Request>& request) noexcept {
+    static void release_consumer(const std::shared_ptr<Request>& request) noexcept {
         bool release = false;
         {
             std::lock_guard lock(request->mutex);
@@ -2166,12 +2174,12 @@ private:
                 release                    = true;
             }
         }
-        if (release) { release_reserved_capacity(); }
+        if (release) { request->ingress.release(); }
     }
 
-    void abandon_request(std::shared_ptr<Request> request) noexcept {
+    static void abandon_request(std::shared_ptr<Request> request) noexcept {
         request->cancelled.store(true, std::memory_order_release);
-        queue_cv_.notify_one();
+        request->ingress.cv.notify_one();
         release_consumer(request);
     }
 
@@ -2239,7 +2247,7 @@ private:
             (void)stable_flights_.release(boundary.alias, request->id);
         }
         boundary.builder = false;
-        queue_cv_.notify_all();
+        ingress_.cv.notify_all();
     }
 
     // Releases every flight this request builds and has not handed to the publication worker.
@@ -2282,7 +2290,7 @@ private:
             request->error = std::move(error);
             request->done  = true;
         }
-        if (mark_completed(request)) { release_reserved_capacity(); }
+        if (mark_completed(request)) { ingress_.release(); }
         request->cv.notify_one();
     }
 
@@ -2353,7 +2361,7 @@ private:
             request->result = std::move(result);
             request->done   = true;
         }
-        if (mark_completed(request)) { release_reserved_capacity(); }
+        if (mark_completed(request)) { ingress_.release(); }
         request->cv.notify_one();
     }
 
@@ -2879,7 +2887,7 @@ private:
         std::vector<std::shared_ptr<Request>> expired;
         bool have_pending = false;
         {
-            std::lock_guard lock(queue_mutex_);
+            std::lock_guard lock(ingress_.mutex);
             const auto now = Clock::now();
             for (auto it = pending_.begin(); it != pending_.end();) {
                 if ((*it)->cancelled.load(std::memory_order_acquire)) {
@@ -3252,7 +3260,7 @@ private:
             if (request->done) { return; }
             request->done = true;
         }
-        if (mark_completed(request)) { release_reserved_capacity(); }
+        if (mark_completed(request)) { ingress_.release(); }
         request->cv.notify_one();
     }
 
@@ -3363,7 +3371,7 @@ private:
     void leave_prefill(std::uint32_t lane) noexcept {
         std::erase(prefill_lanes_, lane);
         if (transient_owner_ && *transient_owner_ == lane) {
-            instance_.request_memory.deactivate();
+            instance_.request_memory->deactivate();
             transient_owner_.reset();
         }
     }
@@ -3371,7 +3379,7 @@ private:
     void clear_prefill_lanes() noexcept {
         prefill_lanes_.clear();
         if (transient_owner_) {
-            instance_.request_memory.deactivate();
+            instance_.request_memory->deactivate();
             transient_owner_.reset();
         }
     }
@@ -3477,12 +3485,12 @@ private:
     }
 
     [[nodiscard]] std::vector<std::shared_ptr<Request>> pending_snapshot() const {
-        std::lock_guard lock(queue_mutex_);
+        std::lock_guard lock(ingress_.mutex);
         return {pending_.begin(), pending_.end()};
     }
 
     [[nodiscard]] bool erase_pending(const std::shared_ptr<Request>& request) {
-        std::lock_guard lock(queue_mutex_);
+        std::lock_guard lock(ingress_.mutex);
         const auto it = std::find(pending_.begin(), pending_.end(), request);
         if (it == pending_.end()) { return false; }
         pending_.erase(it);
@@ -4323,9 +4331,9 @@ private:
             if (needs_prefill) {
                 const bool holds_transient = summary.transient_bytes != 0;
                 if (holds_transient) {
-                    instance_.request_memory.activate(summary.transient_bytes,
-                                                      summary.transient_alignment);
-                    transient = instance_.request_memory.region();
+                    instance_.request_memory->activate(summary.transient_bytes,
+                                                       summary.transient_alignment);
+                    transient = instance_.request_memory->region();
                 }
                 enter_prefill(lane, holds_transient);
             }
@@ -4808,7 +4816,7 @@ private:
     void fail_all(std::exception_ptr error) noexcept {
         std::vector<std::shared_ptr<Request>> pending;
         {
-            std::lock_guard lock(queue_mutex_);
+            std::lock_guard lock(ingress_.mutex);
             failed_ = true;
             if (reload_) {
                 reload_->done.set_exception(error);
@@ -4888,7 +4896,7 @@ private:
     void try_reload() {
         Reload* job;
         {
-            std::lock_guard lock(queue_mutex_);
+            std::lock_guard lock(ingress_.mutex);
             if (!reload_) { return; }
             job                     = &*reload_;
             const auto uses_adapter = [job](const auto& request) {
@@ -4919,7 +4927,7 @@ private:
         // Every L2/L3 alias and image now resolves against the new bank fingerprint. Late
         // publications keep their original scoped key and cannot repopulate the new namespace.
         publish_runtime_stats();
-        std::lock_guard lock(queue_mutex_);
+        std::lock_guard lock(ingress_.mutex);
         job->done.set_value();
         reload_.reset();
     }
@@ -4927,9 +4935,9 @@ private:
     void worker_loop() noexcept {
         bool previous_unit_was_decode = false;
         for (;;) {
+            const bool idle = std::none_of(slots_.begin(), slots_.end(),
+                                           [](const auto& slot) { return slot != nullptr; });
             if constexpr (kExpertRouting) {
-                const bool idle = std::none_of(slots_.begin(), slots_.end(),
-                                               [](const auto& slot) { return slot != nullptr; });
                 if (idle) {
                     try {
                         std::scoped_lock execution_lock(execution_mutex_);
@@ -4942,13 +4950,9 @@ private:
             }
             bool have_reload;
             {
-                std::unique_lock lock(queue_mutex_);
-                if (!stopping_ && pending_.empty() && !reload_) {
-                    bool active = false;
-                    for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                        active = active || slots_[lane] != nullptr;
-                    }
-                    if (!active) {
+                std::unique_lock lock(ingress_.mutex);
+                if (stop_ == Stop::None && pending_.empty() && !reload_) {
+                    if (idle) {
                         if (l1_policy_active_ &&
                             l1_idle_ttl_ > Clock::duration::zero()) {
                             const auto now = Clock::now();
@@ -4966,22 +4970,24 @@ private:
                                 }
                             }
                             if (until_expiry) {
-                                queue_cv_.wait_for(lock, *until_expiry, [&] {
-                                    return stopping_ || reload_ || !pending_.empty();
+                                ingress_.cv.wait_for(lock, *until_expiry, [&] {
+                                    return stop_ != Stop::None || reload_ || !pending_.empty();
                                 });
                             } else {
-                                queue_cv_.wait(lock, [&] {
-                                    return stopping_ || reload_ || !pending_.empty();
+                                ingress_.cv.wait(lock, [&] {
+                                    return stop_ != Stop::None || reload_ || !pending_.empty();
                                 });
                             }
                         } else {
-                            queue_cv_.wait(
-                                lock, [&] { return stopping_ || reload_ || !pending_.empty(); });
+                            ingress_.cv.wait(lock, [&] {
+                                return stop_ != Stop::None || reload_ || !pending_.empty();
+                            });
                         }
                     }
                 }
                 have_reload = reload_.has_value();
-                if (stopping_) {
+                if (stop_ == Stop::Drain && idle && pending_.empty() && !have_reload) { return; }
+                if (stop_ == Stop::Cancel) {
                     lock.unlock();
                     fail_all(std::make_exception_ptr(RequestError(
                         RequestErrorKind::Unavailable, "inference engine is shutting down")));
@@ -5072,10 +5078,10 @@ private:
                     continue;
                 }
                 execution_lock.unlock();
-                std::unique_lock queue_lock(queue_mutex_);
+                std::unique_lock queue_lock(ingress_.mutex);
                 Clock::time_point wake = Clock::now() + std::chrono::milliseconds(10);
                 if (merge_hold_until_) { wake = std::min(wake, *merge_hold_until_); }
-                queue_cv_.wait_until(queue_lock, wake);
+                ingress_.cv.wait_until(queue_lock, wake);
             } catch (const RoundFault&) { fail_round(std::current_exception()); } catch (...) {
                 fail_all(std::current_exception());
                 return;
@@ -5084,6 +5090,7 @@ private:
     }
 
     Instance& instance_;
+    Ingress& ingress_;
     const std::uint32_t max_concurrency_;
     const std::size_t max_outstanding_;
     const std::chrono::milliseconds pending_timeout_;
@@ -5092,7 +5099,7 @@ private:
     const AdmissionResources admission_capacity_;
     // Pool adapter names by pool index.
     const std::vector<std::string> adapter_names_;
-    std::unique_ptr<cache::ContinuationCache> continuation_cache_;
+    cache::ContinuationCache* const continuation_cache_;
     // Off preserves historical unmanaged same-lane prefix reuse. Every active tier applies this
     // policy; zero capacity or zero TTL therefore retains no inactive GPU continuation.
     const bool l1_policy_active_;
@@ -5102,14 +5109,10 @@ private:
     const std::chrono::seconds publication_l3_ttl_;
 
     mutable std::mutex execution_mutex_;
-    mutable std::mutex queue_mutex_;
     std::optional<Reload> reload_;
     mutable std::mutex stats_mutex_;
     mutable std::mutex stable_flight_mutex_;
-    std::condition_variable queue_cv_;
     std::deque<std::shared_ptr<Request>> pending_;
-    std::size_t outstanding_       = 0;
-    std::uint64_t next_request_id_ = 1;
     std::array<std::shared_ptr<Request>, kMaximumConcurrency> slots_{};
     // Lanes still consuming their prompt, in admission order. Prefill chunks are issued
     // shortest-remaining-first across this set and admission stays open while it is non-empty,
@@ -5150,7 +5153,7 @@ private:
     std::array<std::string, kMaximumConcurrency> lane_session_path_{};
     std::string eviction_model_binding_;
     std::function<void(std::string, RetainedSessionSnapshot&&)> eviction_sink_;
-    bool stopping_ = false;
+    Stop stop_     = Stop::None;
     bool failed_   = false;
     std::thread worker_;
 

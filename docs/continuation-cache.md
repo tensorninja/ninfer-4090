@@ -59,6 +59,11 @@ means no idle expiry. L1 uses the startup-fixed shared KV pool,
 so it does not increase context capacity and may be evicted when an active request needs the lane.
 When L2 is enabled, an evicted routed session is demoted asynchronously when possible.
 
+`Engine::suspend()` evicts every L1 lane and waits for pending exports and publication.
+`resume()` starts with empty lanes. Only published L2/L3 images can restore a continuation
+automatically, subject to normal expiry, eviction and fingerprint checks. Reloading an adapter
+with different weights prevents reuse of its previous images.
+
 ### L2
 
 L2 stores pointer-free complete images in host RAM. The default budget is 16,384 MiB. Admission and

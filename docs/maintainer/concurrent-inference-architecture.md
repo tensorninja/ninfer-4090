@@ -1002,14 +1002,29 @@ state 真正释放后才缩短 frontier；若该 boundary 不是 admission turn�
 
 ### 8.1 Runtime ownership
 
-Resident Model Runtime 是 model-instance object，不是 request object。它在 Engine lifetime 内唯一拥有：
+Engine 在整个生命周期内持有 loaded model、frontend、LoRA bank 及其 slot 占用记录、L2/L3 cache
+和 ingress 计数。每次启动或恢复时创建一个 Program，独占以下资源：
 
-- immutable model weights 和 target schedule；
+- target schedule；
 - shared Sequence-State Store；
 - 一份 shared execution workspace；
 - 一份最大容量为 `C` 的 `DecodeBatchFrame`；
 - speculative backend 启用时，一份容量为 `C`、宽度为 `draft_window+1` 的 all-layer ReplaySSM record arena；
-- startup-captured graph definitions 和 topology executables。
+- 本次构建捕获的 graph definitions 和 topology executables。
+
+`Engine::suspend()` 先关闭入口，等待已进入的提交、reload 和 slot 操作返回。worker 按正常规则
+处理 pending 和 active requests，收齐 expert routing 读回结果后退出。executor 逐 lane 等待导出、
+驱逐 L1 并排空 publication 队列。Engine 等待自动保存和设备工作完成，释放 executor、Program
+和 request transient。handle 仍可读取结果，消费前仍占用 ingress 名额，无需持有旧 executor。
+
+在 RTX 4090 的 620 驱动上，销毁 graph executable 后，CUDA context 仍缓存 launch buffer，
+`cudaDeviceGraphMemTrim` 不回收这部分。`trim_graph_launch_cache` 用一次整卡大小的 `cuMemAlloc`
+请求触发驱动回收。权重仍在显存中，预期结果是 `CUDA_ERROR_OUT_OF_MEMORY`。这是驱动行为，
+不是 CUDA 的保证。更换驱动后用 `ninfer_qwen4_35b_a3b_suspend_real_test` 核对实际释放量。
+
+`Engine::resume()` 按启动时的容量重建 Program，重新捕获和预热 CUDA Graph，再绑定新的 executor。
+执行统计从零开始。两次调用串行且幂等。重建时显存不足可释放显存后重试。入口关闭期间提交、
+reload、slot 操作和运行时查询均抛出 `RequestError(Unavailable)`，不等待恢复。
 
 每个 request 的持久状态只存在于 slot control 和该 slot 当前拥有的 `SequenceState`。Model Runtime 不保存
 “current request”，也不为每个 slot 复制 workspace、round buffers 或 graph assets。

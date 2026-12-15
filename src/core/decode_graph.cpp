@@ -2,6 +2,8 @@
 
 #include "core/device.h"
 
+#include <cuda.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <stdexcept>
@@ -38,6 +40,15 @@ void discard_capture(cudaStream_t stream) noexcept {
 }
 
 } // namespace
+
+void trim_graph_launch_cache(const DeviceContext& device) noexcept {
+    // On driver 620, cudaGraphExecDestroy returns launch buffers to a context cache.
+    // cudaDeviceGraphMemTrim only trims graph allocation nodes. The driver reclaims the
+    // launch cache under allocation pressure. Request the whole device, which cannot fit
+    // alongside the weights. Use the driver API so the expected OOM leaves cudart clean.
+    CUdeviceptr probe = 0;
+    if (cuMemAlloc(&probe, device.total_vram()) == CUDA_SUCCESS) { (void)cuMemFree(probe); }
+}
 
 DecodeGraphDefinition::~DecodeGraphDefinition() { reset(); }
 
