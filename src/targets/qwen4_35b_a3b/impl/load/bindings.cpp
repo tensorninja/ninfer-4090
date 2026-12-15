@@ -42,18 +42,26 @@ GatedResidualPlan bind_gated_residual(artifact::Binder& binder, const std::strin
     return out;
 }
 
-MoePlan bind_moe(artifact::Binder& binder, const std::string& prefix, TensorPlacement placement) {
+// `releasable` moves the routed experts of a device-resident layer to ReleasableDevice.
+MoePlan bind_moe(artifact::Binder& binder, const std::string& prefix, TensorPlacement placement,
+                 bool releasable) {
+    const TensorPlacement experts = releasable && placement == TensorPlacement::Device
+                                        ? TensorPlacement::ReleasableDevice
+                                        : placement;
+
     const auto bind = [&](std::string_view suffix, NumericFormat format,
-                          std::initializer_list<std::uint64_t> shape) {
-        return artifact::bind_tensor(binder, prefix + std::string(suffix), format, shape,
-                                     placement);
+                          std::initializer_list<std::uint64_t> shape, TensorPlacement where) {
+        return artifact::bind_tensor(binder, prefix + std::string(suffix), format, shape, where);
     };
     return MoePlan{
-        .router_shared_gate = bind("router_shared_gate", NumericFormat::BF16, {257, 2048}),
-        .routed_gate_up     = bind("routed_gate_up", NumericFormat::NL4B256_F16S, {262144, 2048}),
-        .routed_down        = bind("routed_down", NumericFormat::Q5G64_F16S, {524288, 512}),
-        .shared_gate_up     = bind("shared_gate_up", NumericFormat::W8G32_F16S, {1024, 2048}),
-        .shared_down        = bind("shared_down", NumericFormat::W8G32_F16S, {2048, 512}),
+        .router_shared_gate =
+            bind("router_shared_gate", NumericFormat::BF16, {257, 2048}, placement),
+        .routed_gate_up =
+            bind("routed_gate_up", NumericFormat::NL4B256_F16S, {262144, 2048}, experts),
+        .routed_down = bind("routed_down", NumericFormat::Q5G64_F16S, {524288, 512}, experts),
+        .shared_gate_up =
+            bind("shared_gate_up", NumericFormat::W8G32_F16S, {1024, 2048}, placement),
+        .shared_down = bind("shared_down", NumericFormat::W8G32_F16S, {2048, 512}, placement),
     };
 }
 
@@ -164,7 +172,8 @@ qwen_vl::VisionWeights RuntimeModelView::bind_vision(DeviceSpan dst) const {
     return materialize_vision(vision_source->pinned_views(dst), vision_binding);
 }
 
-ArtifactLoadPlan bind_artifact(artifact::Binder& binder, qwen4::StartupFeatures features) {
+ArtifactLoadPlan bind_artifact(artifact::Binder& binder, qwen4::StartupFeatures features,
+                               bool releasable_experts) {
     ArtifactLoadPlan load_plan;
     BindingPlan& out    = load_plan.bindings;
     out.frontend        = qwen4::bind_frontend_resources(binder);
@@ -213,7 +222,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, qwen4::StartupFeatures 
         }
         target.moe_hc =
             bind_gated_residual(binder, prefix + "moe_hc/", true, TensorPlacement::Device);
-        target.moe = bind_moe(binder, prefix + "moe/", TensorPlacement::Device);
+        target.moe = bind_moe(binder, prefix + "moe/", TensorPlacement::Device, releasable_experts);
     }
 
     out.final_mixer =
@@ -239,7 +248,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, qwen4::StartupFeatures 
             .attention_hc = bind_gated_residual(binder, "mtp/layer/attention_hc/", true, placement),
             .attention    = bind_qsa(binder, "mtp/layer/attention/", placement),
             .moe_hc       = bind_gated_residual(binder, "mtp/layer/moe_hc/", true, placement),
-            .moe          = bind_moe(binder, "mtp/layer/moe/", placement),
+            .moe          = bind_moe(binder, "mtp/layer/moe/", placement, releasable_experts),
             .final_mixer  = bind_gated_residual(binder, "mtp/final_mixer/", false, placement),
         };
     }

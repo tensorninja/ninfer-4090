@@ -95,6 +95,10 @@ Qwen4 binder places:
   The PLE gather reads 16 rows of 68 B (Q4) per token over PCIe from the stored
   `row-record-k128-v1` bytes, without repacking. It needs 10.13 GiB of pinned host memory at Q4 and
   20.27 GiB at W8.
+- with `EngineOptions::releasable_weights`, every placed layer's `routed_gate_up` and
+  `routed_down` as `ReleasableDevice`: device memory plus an immutable page-locked host copy, so
+  `Engine::suspend(true)` can free them. That is 461,373,440 B per layer, 17.19 GiB for the 40
+  Text layers, and one more layer with MTP.
 - every other tensor as `Device`.
 
 ### 3.3 Fused row order

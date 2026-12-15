@@ -61,10 +61,12 @@ public:
     bool pending      = false;
 };
 
+// A device destination, or (without one) an offset into the releasable tensors' host copy.
 struct CopyRange {
     std::uint64_t source_begin = 0;
     std::uint64_t source_end   = 0;
     std::byte* destination     = nullptr;
+    std::uint64_t host_offset  = 0;
 };
 
 struct ReadSpan {
@@ -75,11 +77,12 @@ struct ReadSpan {
 } // namespace
 
 WeightObject describe_weight(const TensorDescriptor& tensor, WeightPlacement placement,
-                             const std::byte* base) {
+                             const std::byte* base, const std::byte* host_copy) {
     using D           = WeightDtype;
     const auto& shape = tensor.shape;
-    WeightObject out{tensor.name, format_name(tensor.format), shape, placement, base, tensor.bytes,
-                     {}};
+    WeightObject out{
+        tensor.name, format_name(tensor.format), shape, placement, base, host_copy, tensor.bytes,
+        {}};
     switch (tensor.layout) {
     case StorageLayout::ContiguousLeV1: {
         const auto pitch = shape.size() < 2 ? tensor.bytes : tensor.bytes / shape.front();
@@ -169,20 +172,52 @@ MaterializedArtifact MaterializedArtifact::pinned_views(DeviceSpan destination) 
     return views;
 }
 
+std::uint64_t MaterializedArtifact::releasable_bytes() const noexcept {
+    return releasable_device_ ? releasable_device_->size() : 0;
+}
+
+bool MaterializedArtifact::releasable_resident() const noexcept {
+    return !releasable_device_ || releasable_device_->committed();
+}
+
+void MaterializedArtifact::release_releasable() noexcept {
+    if (releasable_device_) { releasable_device_->release(); }
+}
+
+void MaterializedArtifact::restore_releasable(cudaStream_t stream) {
+    if (releasable_resident()) { return; }
+    releasable_device_->commit();
+    try {
+        CUDA_CHECK(cudaMemcpyAsync(releasable_device_->data(), releasable_host_->data(),
+                                   releasable_device_->size(), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    } catch (...) {
+        releasable_device_->release();
+        throw;
+    }
+}
+
 MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan& plan,
                                  DeviceContext& device, LoadProgress* progress) {
     MaterializedArtifact out;
     out.objects_.resize(plan.object_count);
     if (plan.expose_weights) {
-        out.weights_.reserve(plan.device_objects.size() + plan.mapped_objects.size());
+        out.weights_.reserve(plan.device_objects.size() + plan.mapped_objects.size() +
+                             plan.releasable_objects.size());
     }
     const std::uint64_t capacity = plan.device_capacity_bytes;
-    if (capacity == 0 || capacity > static_cast<std::uint64_t>(SIZE_MAX)) {
+    if (capacity == 0 || capacity > static_cast<std::uint64_t>(SIZE_MAX) ||
+        plan.releasable_capacity_bytes > static_cast<std::uint64_t>(SIZE_MAX)) {
         throw ArtifactError("artifact tensor backing size is invalid");
     }
     out.device_arena_ = std::make_unique<DeviceArena>(static_cast<std::size_t>(capacity));
+    if (plan.releasable_capacity_bytes != 0) {
+        out.releasable_device_ = std::make_unique<ReleasableDeviceBuffer>(
+            device.device, static_cast<std::size_t>(plan.releasable_capacity_bytes));
+    }
     out.stats_.device_capacity_bytes = capacity;
-    out.stats_.tensor_count          = plan.device_objects.size();
+    out.stats_.releasable_bytes      = plan.releasable_capacity_bytes;
+    out.stats_.tensor_count          = plan.device_objects.size() + plan.releasable_objects.size();
     out.stats_.resource_count        = plan.host_objects.size();
 
     // Mapped and pinned tensors are read into page-locked host RAM before the device upload. A
@@ -296,6 +331,24 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
         });
         total = checked_add(total, placement.bytes, "artifact tensor byte count overflows u64");
     }
+    // Releasable tensors are read into their host copy, which is then uploaded whole.
+    for (const DeviceMaterialization& placement : plan.releasable_objects) {
+        const PayloadSpan payload = reader.payload(reader.objects().at(placement.object.index));
+        if (payload.data.size() != placement.bytes ||
+            placement.offset > plan.releasable_capacity_bytes ||
+            placement.bytes > plan.releasable_capacity_bytes - placement.offset) {
+            throw ArtifactError("invalid releasable tensor placement");
+        }
+        out.objects_.at(placement.object.index).device =
+            static_cast<std::byte*>(out.releasable_device_->data()) + placement.offset;
+        ranges.push_back(CopyRange{
+            .source_begin = payload.absolute_offset,
+            .source_end   = checked_add(payload.absolute_offset, placement.bytes,
+                                        "artifact tensor source range overflows u64"),
+            .host_offset  = placement.offset,
+        });
+        total = checked_add(total, placement.bytes, "artifact tensor byte count overflows u64");
+    }
     if (ranges.empty()) { throw ArtifactError("materialization plan has no device tensors"); }
     std::sort(ranges.begin(), ranges.end(), [](const CopyRange& a, const CopyRange& b) {
         return a.source_begin < b.source_begin;
@@ -338,69 +391,99 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
 
     std::size_t next_slot  = 0;
     std::size_t next_range = 0;
+    std::uint64_t uploaded = 0;
     const auto start       = std::chrono::steady_clock::now();
     if (progress != nullptr && progress->callback) { progress->callback("weights", 0, total); }
-    for (const ReadSpan& span : read_spans) {
-        for (std::uint64_t source = span.begin; source < span.end; source += slot_bytes) {
-            Slot& slot = *slots[next_slot++ % slot_count];
-            slot.wait();
+    const auto read_ranges = [&](std::byte* host_copy) {
+        for (const ReadSpan& span : read_spans) {
+            for (std::uint64_t source = span.begin; source < span.end; source += slot_bytes) {
+                Slot& slot = *slots[next_slot++ % slot_count];
+                slot.wait();
 
-            const std::uint64_t remaining = span.end - source;
-            const std::size_t request     = static_cast<std::size_t>(std::min<std::uint64_t>(
-                slot_bytes,
-                align_up(remaining, alignment, "artifact direct I/O request overflows u64")));
-            auto destination              = std::span<std::byte>(slot.data, request);
-            const std::size_t bytes_read  = reader.read_direct(source, destination);
-            const std::uint64_t required  = std::min<std::uint64_t>(request, remaining);
-            if (bytes_read < required) {
-                throw ArtifactError("direct artifact read ended before the planned tensor range");
-            }
-            out.stats_.file_bytes =
-                checked_add(out.stats_.file_bytes, bytes_read, "artifact read bytes overflow u64");
-            const std::uint64_t chunk_end =
-                checked_add(source, bytes_read, "artifact direct I/O result overflows u64");
-
-            while (next_range < ranges.size() && ranges[next_range].source_end <= source) {
-                ++next_range;
-            }
-            std::size_t range_index = next_range;
-            while (range_index < ranges.size() && ranges[range_index].source_begin < chunk_end) {
-                const CopyRange& range         = ranges[range_index];
-                const std::uint64_t copy_begin = std::max(source, range.source_begin);
-                const std::uint64_t copy_end   = std::min(chunk_end, range.source_end);
-                if (copy_begin < copy_end) {
-                    const auto amount = static_cast<std::size_t>(copy_end - copy_begin);
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        range.destination +
-                            static_cast<std::size_t>(copy_begin - range.source_begin),
-                        slot.data + static_cast<std::size_t>(copy_begin - source), amount,
-                        cudaMemcpyHostToDevice, device.load_stream));
-                    copied =
-                        checked_add(copied, amount, "artifact copied byte count overflows u64");
+                const std::uint64_t remaining = span.end - source;
+                const std::size_t request     = static_cast<std::size_t>(std::min<std::uint64_t>(
+                    slot_bytes,
+                    align_up(remaining, alignment, "artifact direct I/O request overflows u64")));
+                auto destination              = std::span<std::byte>(slot.data, request);
+                const std::size_t bytes_read  = reader.read_direct(source, destination);
+                const std::uint64_t required  = std::min<std::uint64_t>(request, remaining);
+                if (bytes_read < required) {
+                    throw ArtifactError(
+                        "direct artifact read ended before the planned tensor range");
                 }
-                if (range.source_end <= chunk_end) {
-                    ++range_index;
-                } else {
-                    break;
-                }
-            }
-            next_range = range_index;
-            CUDA_CHECK(cudaEventRecord(slot.event, device.load_stream));
-            slot.pending = true;
+                out.stats_.file_bytes = checked_add(out.stats_.file_bytes, bytes_read,
+                                                    "artifact read bytes overflow u64");
+                const std::uint64_t chunk_end =
+                    checked_add(source, bytes_read, "artifact direct I/O result overflows u64");
 
-            if (progress != nullptr && progress->callback && copied != last_published &&
-                copied < total) {
-                last_published = copied;
-                progress->callback("weights", copied, total);
+                while (next_range < ranges.size() && ranges[next_range].source_end <= source) {
+                    ++next_range;
+                }
+                std::size_t range_index = next_range;
+                while (range_index < ranges.size() &&
+                       ranges[range_index].source_begin < chunk_end) {
+                    const CopyRange& range         = ranges[range_index];
+                    const std::uint64_t copy_begin = std::max(source, range.source_begin);
+                    const std::uint64_t copy_end   = std::min(chunk_end, range.source_end);
+                    if (copy_begin < copy_end) {
+                        const auto amount = static_cast<std::size_t>(copy_end - copy_begin);
+                        const auto into = static_cast<std::size_t>(copy_begin - range.source_begin);
+                        const std::byte* from = slot.data + (copy_begin - source);
+                        if (range.destination != nullptr) {
+                            CUDA_CHECK(cudaMemcpyAsync(range.destination + into, from, amount,
+                                                       cudaMemcpyHostToDevice, device.load_stream));
+                            uploaded += amount;
+                        } else {
+                            std::memcpy(host_copy + range.host_offset + into, from, amount);
+                        }
+                        copied =
+                            checked_add(copied, amount, "artifact copied byte count overflows u64");
+                    }
+                    if (range.source_end <= chunk_end) {
+                        ++range_index;
+                    } else {
+                        break;
+                    }
+                }
+                next_range = range_index;
+                CUDA_CHECK(cudaEventRecord(slot.event, device.load_stream));
+                slot.pending = true;
+
+                if (progress != nullptr && progress->callback && copied != last_published &&
+                    copied < total) {
+                    last_published = copied;
+                    progress->callback("weights", copied, total);
+                }
             }
         }
+        for (const auto& slot : slots) { slot->wait(); }
+    };
+    if (out.releasable_device_) {
+        // The host copy is filled while pageable, then locked, then uploaded in one copy.
+        out.releasable_host_ = std::make_unique<MappedPinnedHostBuffer>(
+            out.releasable_device_->size(),
+            [&](std::span<std::byte> host) { read_ranges(host.data()); });
+        const auto* host = static_cast<const std::byte*>(out.releasable_host_->data());
+        const auto* base = static_cast<const std::byte*>(out.releasable_device_->data());
+        if (plan.expose_weights) {
+            for (const DeviceMaterialization& placement : plan.releasable_objects) {
+                out.weights_.push_back(describe_weight(
+                    std::get<TensorDescriptor>(reader.objects().at(placement.object.index)),
+                    WeightPlacement::Device, base + placement.offset, host + placement.offset));
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(out.releasable_device_->data(), host,
+                                   out.releasable_device_->size(), cudaMemcpyHostToDevice,
+                                   device.load_stream));
+        uploaded += out.releasable_device_->size();
+    } else {
+        read_ranges(nullptr);
     }
-    for (const auto& slot : slots) { slot->wait(); }
     CUDA_CHECK(cudaStreamSynchronize(device.load_stream));
     if (copied != total || next_range != ranges.size()) {
         throw ArtifactError("direct materialization did not cover every tensor byte");
     }
-    out.stats_.h2d_bytes = copied;
+    out.stats_.h2d_bytes = uploaded;
     out.stats_.upload_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (progress != nullptr && progress->callback) { progress->callback("weights", copied, total); }

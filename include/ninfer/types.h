@@ -276,6 +276,10 @@ struct EngineOptions {
     std::uint32_t vision_max_tokens = 8192;
     VisionMode vision_mode          = VisionMode::Auto;
     bool use_cuda_graph = true;
+    // Keep a page-locked host copy of the weights the package declares releasable (Qwen4: the
+    // routed experts, 17.19 GiB without MTP), so suspend(true) can free their device memory.
+    // Other packages declare none.
+    bool releasable_weights = false;
     LoraOptions lora;
     LoadProgress load_progress;
 };
@@ -1463,13 +1467,18 @@ struct WeightPlane {
     std::uint64_t row_pitch_bytes; // Stride along axis 0; a vector or scalar counts as one row.
 };
 
-// The loaded model owns the object and its backing across suspend/resume.
+// The loaded model owns the object, its address and its host copy for the Engine's lifetime.
 struct WeightObject {
     std::string name;
     std::string_view format; // Artifact numeric format, independent of the plane dtypes.
     std::vector<std::uint64_t> shape; // Logical, before packing.
     WeightPlacement placement;
-    const std::byte* base; // CUDA address for Device, CPU address for MappedHost.
+    // CUDA address for Device, CPU address for MappedHost. A releasable object's device bytes
+    // are readable except between Engine::suspend(true) and the next successful resume().
+    const std::byte* base;
+    // CPU address of a releasable object's immutable page-locked copy, with the same plane
+    // offsets and always readable; null for other objects.
+    const std::byte* host_copy;
     std::uint64_t bytes;
     std::vector<WeightPlane> planes;
 };
@@ -1490,6 +1499,8 @@ struct LoadSummary {
     std::uint64_t peak_staging_bytes   = 0;
     // Page-locked host bytes mapped into the device address space (Qwen4's PLE table).
     std::uint64_t mapped_host_bytes    = 0;
+    // Device bytes of releasable weights, which suspend(true) frees; their host copy is as large.
+    std::uint64_t releasable_weight_bytes = 0;
     std::size_t tensor_count           = 0;
     std::size_t resource_count         = 0;
     // Discovered adapters in pool order; empty when no adapter was discovered. Every adapter

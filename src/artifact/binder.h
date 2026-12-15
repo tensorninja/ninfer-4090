@@ -15,6 +15,9 @@ enum class TensorPlacement : std::uint8_t {
     PinnedHost,
     // Page-locked host memory mapped into the device address space; kernels read it over PCIe.
     MappedHost,
+    // Device memory with an immutable page-locked host copy; the device memory can be released
+    // and restored from the copy at the same address.
+    ReleasableDevice,
     ValidateOnly,
 };
 
@@ -38,9 +41,11 @@ struct MaterializationPlan {
     std::uint64_t device_capacity_bytes = 0;
     std::uint64_t pinned_capacity_bytes = 0;
     std::uint64_t mapped_capacity_bytes = 0;
+    std::uint64_t releasable_capacity_bytes = 0;
     std::vector<DeviceMaterialization> pinned_objects;
     std::vector<DeviceMaterialization> mapped_objects;
     std::vector<DeviceMaterialization> device_objects;
+    std::vector<DeviceMaterialization> releasable_objects;
     std::vector<HostMaterialization> host_objects;
     bool expose_weights = false;
 };

@@ -92,7 +92,7 @@ int main() {
         std::size_t device_capacity = 0, pinned_capacity = 0;
         {
             ninfer::artifact::Binder binder(reader);
-            const ArtifactLoadPlan plan = bind_artifact(binder, {});
+            const ArtifactLoadPlan plan = bind_artifact(binder, {}, false);
             const auto& m               = plan.materialization;
             expect(m.object_count == reader.objects().size(),
                    "binding plan does not account for every artifact object");

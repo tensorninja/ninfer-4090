@@ -1022,9 +1022,16 @@ Engine 在整个生命周期内持有 loaded model、frontend、LoRA bank 及其
 请求触发驱动回收。权重仍在显存中，预期结果是 `CUDA_ERROR_OUT_OF_MEMORY`。这是驱动行为，
 不是 CUDA 的保证。更换驱动后用 `ninfer_qwen4_35b_a3b_suspend_real_test` 核对实际释放量。
 
-`Engine::resume()` 按启动时的容量重建 Program，重新捕获和预热 CUDA Graph，再绑定新的 executor。
-执行统计从零开始。两次调用串行且幂等。重建时显存不足可释放显存后重试。入口关闭期间提交、
-reload、slot 操作和运行时查询均抛出 `RequestError(Unavailable)`，不等待恢复。
+`Engine::suspend(true)` 还释放可释放权重的物理显存，仅限以 `EngineOptions::releasable_weights`
+加载的 Engine；否则抛出 `std::invalid_argument`。已暂停的 Engine 也可以再调用 `suspend(true)`。
+释放前先 `cudaDeviceSynchronize()`，因为进程内调用方可能还在自己的 stream 上读取这些权重。
+Qwen4 释放全部 routed experts，共 17.19 GiB。虚拟地址保持保留，`weight_table()` 的设备地址不变，
+锁页主机副本 `host_copy` 一直可读。
+
+`Engine::resume()` 先把已释放的权重重新映射并从主机副本整块上传，再按启动时的容量重建 Program，
+重新捕获和预热 CUDA Graph，最后绑定新的 executor。执行统计从零开始。两次调用串行且幂等。
+重建时显存不足，已恢复的权重会再次释放，Engine 回到“已暂停、已释放”状态，释放显存后可重试。
+入口关闭期间提交、reload、slot 操作和运行时查询均抛出 `RequestError(Unavailable)`，不等待恢复。
 
 每个 request 的持久状态只存在于 slot control 和该 slot 当前拥有的 `SequenceState`。Model Runtime 不保存
 “current request”，也不为每个 slot 复制 workspace、round buffers 或 graph assets。

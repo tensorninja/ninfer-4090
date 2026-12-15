@@ -58,6 +58,12 @@ class LoadedModel {
 public:
     ~LoadedModel();
     [[nodiscard]] std::span<const WeightObject> weight_table() const noexcept;
+    // The routed experts when EngineOptions::releasable_weights is set; zero bytes otherwise.
+    // Release only while no device work reads them; restore throws, still released, when the
+    // device lacks memory.
+    [[nodiscard]] std::uint64_t releasable_weight_bytes() const noexcept;
+    void release_weights() noexcept;
+    void restore_weights(DeviceContext& device);
 
     LoadedModel(const LoadedModel&)            = delete;
     LoadedModel& operator=(const LoadedModel&) = delete;

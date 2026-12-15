@@ -43,7 +43,9 @@ The keywords mirror the `ninfer-serve` flags: `device`, `max_context`, `kv_capac
 `kv_cache` (`bf16`, `int8`, `rk8v4`, `rk4v4`, `rk2v4-e8`), `spec` (`none`, `mtp`, `dflash`,
 `dspark`) with `draft_tokens`, `vision` (`off`, `on`, `dynamic`; omitted selects Auto),
 `lora_dir`, `lora_slots`, `lora_rank`, `continuation_cache` (`off`, `l1`, `l1-l2`, `l1-l2-l3`),
-`continuation_cache_dir`, `prefix_reuse`, `repetition_guard` and `cuda_graph`. As with the server,
+`continuation_cache_dir`, `prefix_reuse`, `repetition_guard` and `cuda_graph`. The module-only
+`releasable_weights=True` keeps a page-locked host copy of the weights the target can release
+(Qwen4: the routed experts, 17.19 GiB of host RAM on top of the PLE table). As with the server,
 a cache directory without explicit tiers selects `l1-l2-l3`. The directory also holds the artifact
 fingerprint records, so `continuation_cache="off"` with a directory still skips the SHA-256 scan
 of an unchanged artifact on later loads.
@@ -109,6 +111,13 @@ execution resources at the original capacity. If it runs out of memory it raises
 suspended, and a later `resume` can retry after the caller frees memory, for example with
 `torch.cuda.empty_cache()`.
 
+`engine.suspend(release_weights=True)` also frees the device memory of the releasable weights
+(`load_summary()["releasable_weight_bytes"]`, about 17.19 GiB on Qwen4). It waits for all device
+work first, PyTorch's included, and applies to an Engine that is already suspended. Their device
+views must not be read until `resume`, which uploads them again from the host copies at the same
+addresses (about 1.4 s over PCIe 3.0). It raises `ValueError` unless the Engine was built with
+`releasable_weights=True`.
+
 ## Weight views
 
 `engine.weight_table()` returns the Engine's frozen weight objects (Qwen4-35B-A3B only; other
@@ -128,6 +137,16 @@ A device plane becomes a CUDA tensor on the Engine's device; its stride along ax
 (`tools/convert/qwen4_35b_a3b/export_training_base.py`). Mapped-host planes, such as the PLE
 table, are CPU tensors over pinned memory; `weight_table(mapped_host_device="cuda")` returns
 CUDA tensors over the same pages instead, for GPU gathers across PCIe.
+
+A releasable object (Qwen4's routed experts with `releasable_weights=True`) also has a
+`host_copy` address, and each of its planes a `host` attribute: a pinned CPU array over the
+immutable host copy, with the same bytes and layout, readable at any time. A trainer can stream
+layers from it with `non_blocking` copies while the device planes are released:
+
+```python
+host = {p.key: torch.from_dlpack(p.host) for obj in engine.weight_table() for p in obj.planes
+        if p.host is not None}
+```
 
 The views are read-only by contract: the Engine reads the same bytes, and nothing checks for
 writes. Every view keeps the Engine alive. Before the Engine frees the weights, it waits for all

@@ -129,9 +129,11 @@ ConstructedTarget construct_registered(const EngineOptions& requested, DeviceCon
     };
     auto sequence_planner = plan_sequence();
     const auto preflight  = [&] {
+        const auto& m = load_plan.materialization();
         return runtime::resolve_kv_capacity(
             options.kv_capacity, sequence_planner.capacity_curve(),
-            runtime_bytes_after_planned_weights(load_plan.materialization().device_capacity_bytes));
+            runtime_bytes_after_planned_weights(m.device_capacity_bytes +
+                                                 m.releasable_capacity_bytes));
     };
     const runtime::KvCapacityResolution planned = preflight();
     // Auto runs dynamic only when the lease and an image prompt fit the planned KV pool;
@@ -180,6 +182,7 @@ ConstructedTarget construct_registered(const EngineOptions& requested, DeviceCon
     summary.host_to_device_bytes = stats.h2d_bytes;
     summary.peak_staging_bytes   = stats.peak_staging_bytes;
     summary.mapped_host_bytes    = stats.mapped_host_bytes;
+    summary.releasable_weight_bytes = stats.releasable_bytes;
     summary.tensor_count         = stats.tensor_count;
     summary.resource_count       = stats.resource_count;
     summary.lora_adapters        = std::move(lora.adapters);

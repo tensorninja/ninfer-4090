@@ -6,9 +6,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 #include <unistd.h>
 
 namespace {
@@ -67,6 +70,62 @@ void unavailable(auto call) {
         throw;
     }
     throw std::runtime_error("admission is open");
+}
+
+// The routed experts' host copies match their device bytes, suspend(true) frees them, and resume
+// restores them at the same addresses with unchanged outputs.
+void release_weights(Engine& engine, const std::vector<TokenId>& greedy,
+                     const std::vector<TokenId>& sampled, const std::vector<TokenId>& adapted) {
+    const std::uint64_t releasable = engine.load_summary().releasable_weight_bytes;
+    check(releasable > (16ULL << 30), "routed experts are not releasable");
+    std::uint64_t copied = 0;
+    std::vector<std::byte> device;
+    for (const auto& weight : engine.weight_table()) {
+        if (weight.host_copy == nullptr) { continue; }
+        check(weight.name.find("/routed_") != std::string::npos, "unexpected releasable object");
+        device.resize(weight.bytes);
+        cuda(cudaMemcpy(device.data(), weight.base, weight.bytes, cudaMemcpyDeviceToHost));
+        check(std::memcmp(device.data(), weight.host_copy, weight.bytes) == 0,
+              "host copy differs from the device bytes");
+        copied += weight.bytes;
+    }
+    check(copied + (64ULL << 20) >= releasable && copied <= releasable,
+          "releasable objects do not cover the releasable bytes");
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        auto start = Clock::now();
+        // The first cycle releases an Engine that is already suspended.
+        if (cycle == 0) { engine.suspend(); }
+        const auto before = free_bytes();
+        engine.suspend(true);
+        const auto suspended = seconds(start);
+        const auto freed     = free_bytes() - before;
+        std::cout << "release cycle=" << cycle << " suspend=" << suspended << " freed=" << freed
+                  << " releasable=" << releasable << std::endl;
+        check(freed + (64ULL << 20) >= releasable, "releasable weights were not freed");
+        engine.suspend(true);
+        if (cycle == 0) {
+            // Too little memory for the experts: resume fails and leaves them released.
+            void* allocation;
+            cuda(cudaMalloc(&allocation, free_bytes() - releasable / 2));
+            bool failed = false;
+            try {
+                engine.resume();
+            } catch (const std::runtime_error& error) {
+                std::cout << "release resume failure: " << error.what() << std::endl;
+                failed = true;
+            }
+            cuda(cudaFree(allocation));
+            check(failed, "expected resume OOM");
+            check(free_bytes() + (64ULL << 20) >= before + freed, "failed resume kept memory");
+            unavailable([&] { submit(engine); });
+        }
+        start = Clock::now();
+        engine.resume();
+        std::cout << "release resume=" << seconds(start) << std::endl;
+        check(cold(engine) == greedy, "greedy output changed after release");
+        check(cold(engine, 0.8F) == sampled, "seeded output changed after release");
+        check(cold(engine, 0, true) == adapted, "adapter output changed after release");
+    }
 }
 
 void exercise(Engine& engine) {
@@ -139,6 +198,7 @@ void exercise(Engine& engine) {
         check(cold(engine, 0, true) == adapted, "adapter output changed");
         check(engine.runtime_stats().lora_stages == stages, "adapter was restaged");
     }
+    release_weights(engine, greedy, sampled, adapted);
 }
 } // namespace
 
@@ -167,6 +227,7 @@ int main() {
     options.kv_cache                 = KvCacheStorage::BFloat16;
     options.vision_mode              = VisionMode::Off;
     options.continuation_cache.tiers = ContinuationCacheTiers::Off;
+    options.releasable_weights       = true;
     if (const auto* cache = std::getenv("NINFER_CONTINUATION_CACHE_DIR")) {
         options.continuation_cache.directory = cache;
     }
