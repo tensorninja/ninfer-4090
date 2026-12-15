@@ -161,7 +161,9 @@ DFlash is outside the Qwen4 product.
 
 On Qwen4, `Engine::weight_table()` lends in-process callers read-only views of frozen device
 and mapped-host weights, including the PLE table. With Vision and MTP off, the planes match
-the training-base export. Other packages return an empty span.
+the training-base export. Other packages return an empty span. With
+`EngineOptions::releasable_weights`, Qwen4 also keeps an immutable page-locked host copy of its
+routed experts (17.19 GiB) and lists it as each expert object's `host_copy`.
 
 The opt-in `ninfer` Python module (`NINFER_BUILD_PYTHON`) runs the public Engine inside a Python
 process such as a LoRA trainer. It takes the serving flags that matter for rollouts, submits
@@ -262,8 +264,12 @@ closes admission, drains accepted work, evicts all L1 lanes and frees the Progra
 request transient and executor. The loaded weights keep their addresses, including every object in
 `weight_table()`. The LoRA bank keeps its slots and occupants. L2/L3 keep their fingerprint rules.
 Submissions and adapter reloads fail with `RequestError(Unavailable)` until `Engine::resume()`
-rebuilds and warms the original configuration. After an allocation failure, free memory and retry
-`resume()`. Neither operation has an HTTP route.
+rebuilds and warms the original configuration. `suspend(true)` also frees the device memory of
+the releasable weights after all device work finishes; their addresses stay reserved, and
+`resume()` uploads them again from their host copies before it rebuilds. This lets an in-process
+Qwen4 trainer stream the routed experts from the host copy instead of keeping them resident.
+After an allocation failure, free memory and retry `resume()`. Neither operation has an HTTP
+route.
 
 The current workload is one GPU and one resident model instance with a startup-fixed one to eight
 active requests. The Engine forms one compact decode batch at every round boundary and uses bounded

@@ -263,6 +263,7 @@ struct PyWeightPlane {
     std::uint64_t offset_bytes    = 0;
     std::uint64_t row_pitch_bytes = 0;
     nb::object array;
+    nb::object host; // CPU view of a releasable object's host copy, else None
 };
 
 struct PyWeightObject {
@@ -271,6 +272,7 @@ struct PyWeightObject {
     std::vector<std::uint64_t> shape;
     std::string placement;
     std::uintptr_t base = 0;
+    std::optional<std::uintptr_t> host_copy;
     std::uint64_t bytes = 0;
     std::vector<PyWeightPlane> planes;
 };
@@ -416,10 +418,10 @@ public:
         return adapter_dict(info);
     }
 
-    void suspend() {
+    void suspend(bool release_weights) {
         const EnginePtr owner = engine();
         nb::gil_scoped_release release;
-        owner->suspend();
+        owner->suspend(release_weights);
     }
 
     void resume() {
@@ -449,6 +451,7 @@ public:
         summary["artifact_fingerprint"] = hex(load.artifact_fingerprint);
         summary["load_seconds"]         = load.load_seconds;
         summary["mapped_host_bytes"]    = load.mapped_host_bytes;
+        summary["releasable_weight_bytes"] = load.releasable_weight_bytes;
         summary["vision_mode"]          = ninfer::product::vision_mode_name(load.vision_mode);
         summary["logprobs_supported"]   = load.logprobs_supported;
         summary["lora_rank"]            = load.lora_rank;
@@ -489,7 +492,11 @@ public:
                                   .shape     = weight.shape,
                                   .placement = mapped ? "mapped_host" : "device",
                                   .base      = reinterpret_cast<std::uintptr_t>(base),
+                                  .host_copy = std::nullopt,
                                   .bytes     = weight.bytes};
+            if (weight.host_copy != nullptr) {
+                object.host_copy = reinterpret_cast<std::uintptr_t>(weight.host_copy);
+            }
             for (const ninfer::WeightPlane& plane : weight.planes) {
                 const DtypeInfo dtype = dtype_info(plane.dtype);
                 std::string suffix(plane.suffix);
@@ -500,7 +507,11 @@ public:
                      .shape           = plane.shape,
                      .offset_bytes    = plane.offset_bytes,
                      .row_pitch_bytes = plane.row_pitch_bytes,
-                     .array = plane_array(base, plane, dtype, device_type, device_id, owner)});
+                     .array = plane_array(base, plane, dtype, device_type, device_id, owner),
+                     .host  = weight.host_copy == nullptr
+                                  ? nb::none()
+                                  : plane_array(weight.host_copy, plane, dtype,
+                                                nb::device::cpu::value, 0, owner)});
             }
             objects.push_back(std::move(object));
         }
@@ -522,7 +533,7 @@ engine_options(std::string artifact, int device, std::uint32_t max_context,
                std::optional<std::string> lora_dir, std::uint32_t lora_slots,
                std::int32_t lora_rank, std::optional<std::string> continuation_cache,
                std::optional<std::string> continuation_cache_dir, bool repetition_guard,
-               bool cuda_graph) {
+               bool cuda_graph, bool releasable_weights) {
     ninfer::EngineOptions options;
     options.artifact_path = std::move(artifact);
     options.device        = device;
@@ -561,6 +572,7 @@ engine_options(std::string artifact, int device, std::uint32_t max_context,
     }
     options.repetition_guard.enabled = repetition_guard;
     options.use_cuda_graph           = cuda_graph;
+    options.releasable_weights       = releasable_weights;
     return options;
 }
 
@@ -653,6 +665,7 @@ NB_MODULE(ninfer, m) {
         .def_ro("shape", &PyWeightPlane::shape)
         .def_ro("offset_bytes", &PyWeightPlane::offset_bytes)
         .def_ro("row_pitch_bytes", &PyWeightPlane::row_pitch_bytes)
+        .def_ro("host", &PyWeightPlane::host)
         .def(
             "__dlpack__",
             [](const PyWeightPlane& plane, nb::kwargs kwargs) {
@@ -668,6 +681,7 @@ NB_MODULE(ninfer, m) {
         .def_ro("shape", &PyWeightObject::shape)
         .def_ro("placement", &PyWeightObject::placement)
         .def_ro("base", &PyWeightObject::base)
+        .def_ro("host_copy", &PyWeightObject::host_copy)
         .def_ro("bytes", &PyWeightObject::bytes)
         .def_ro("planes", &PyWeightObject::planes);
 
@@ -682,14 +696,14 @@ NB_MODULE(ninfer, m) {
                std::optional<std::string> lora_dir, std::uint32_t lora_slots,
                std::int32_t lora_rank, std::optional<std::string> continuation_cache,
                std::optional<std::string> continuation_cache_dir, bool prefix_reuse,
-               bool repetition_guard, bool cuda_graph) {
+               bool repetition_guard, bool cuda_graph, bool releasable_weights) {
                 new (self) PyEngine(
                     engine_options(std::move(artifact), device, max_context, kv_capacity,
                                    max_concurrency, max_pending_requests, pending_timeout_ms,
                                    prefill_chunk, kv_cache, spec, draft_tokens, std::move(vision),
                                    std::move(lora_dir), lora_slots, lora_rank,
                                    std::move(continuation_cache), std::move(continuation_cache_dir),
-                                   repetition_guard, cuda_graph),
+                                   repetition_guard, cuda_graph, releasable_weights),
                     prefix_reuse);
             },
             "artifact"_a, nb::kw_only(), "device"_a = 0, "max_context"_a = 2048,
@@ -698,7 +712,8 @@ NB_MODULE(ninfer, m) {
             "spec"_a = "none", "draft_tokens"_a = 0, "vision"_a = nb::none(),
             "lora_dir"_a = nb::none(), "lora_slots"_a = 2, "lora_rank"_a = 0,
             "continuation_cache"_a = nb::none(), "continuation_cache_dir"_a = nb::none(),
-            "prefix_reuse"_a = true, "repetition_guard"_a = true, "cuda_graph"_a = true)
+            "prefix_reuse"_a = true, "repetition_guard"_a = true, "cuda_graph"_a = true,
+            "releasable_weights"_a = false)
         .def("submit", &PyEngine::submit, "prompt"_a, nb::kw_only(), "max_tokens"_a = 0,
              "temperature"_a = nb::none(), "top_k"_a = nb::none(), "top_p"_a = nb::none(),
              "min_p"_a = nb::none(), "presence_penalty"_a = nb::none(),
@@ -710,7 +725,7 @@ NB_MODULE(ninfer, m) {
              "reasoning_effort"_a = nb::none(), "preserve_thinking"_a = true,
              "tools"_a = std::vector<std::string>{})
         .def("reload_adapter", &PyEngine::reload_adapter, "name"_a)
-        .def("suspend", &PyEngine::suspend)
+        .def("suspend", &PyEngine::suspend, nb::kw_only(), "release_weights"_a = false)
         .def("resume", &PyEngine::resume)
         .def("models", &PyEngine::models)
         .def("load_summary", &PyEngine::load_summary)

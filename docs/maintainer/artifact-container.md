@@ -311,11 +311,22 @@ A binder places each consumed tensor in one class of the materialization plan, n
 artifact: `Device` (the compact device arena), `PinnedHost` (page-locked host memory the target
 stages from), `MappedHost` (page-locked host memory mapped into the device address space, read in
 place by kernels over PCIe, for a table too large for device residency and touched sparsely, such
-as the Qwen4 PLE n-gram table), or `ValidateOnly`. The class does not change the stored bytes: a
-`MappedHost` tensor is consumed in its registered layout without repacking.
+as the Qwen4 PLE n-gram table), `ReleasableDevice`, or `ValidateOnly`. The class does not change
+the stored bytes: a `MappedHost` tensor is consumed in its registered layout without repacking.
+
+`ReleasableDevice` tensors live in their own device range (`core/releasable_device.h`), whose
+virtual address is reserved for the artifact's lifetime and whose physical memory is mapped in
+1 GiB chunks. The materializer reads them into a page-locked host copy at the same offsets, then
+uploads that copy. `MaterializedArtifact::release_releasable()` unmaps the physical memory;
+`restore_releasable()` maps it again at the same addresses and re-uploads the copy, and on an
+allocation failure leaves the range released. The host copy never changes. A package opts objects
+into this class; Qwen4 does so for its routed experts when `EngineOptions::releasable_weights` is
+set.
 
 When a package sets `MaterializationPlan::expose_weights`, the materializer records each
-`Device` and `MappedHost` object at its final address. The loaded model owns the table and
+`Device`, `ReleasableDevice` and `MappedHost` object at its final address. A `ReleasableDevice`
+object is listed as a device object whose `host_copy` names its page-locked host copy; its device
+bytes are readable only while resident. The loaded model owns the table and
 the storage. `Engine::weight_table()` borrows both. Callers must finish all reads before
 releasing the Engine. Use the CUDA address for device objects and the CPU address for mapped
 objects. The table excludes resources, `ValidateOnly` tensors, `PinnedHost` staging buffers

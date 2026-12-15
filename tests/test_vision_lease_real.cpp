@@ -100,7 +100,7 @@ auto qwen4_rows(const artifact::Reader& reader, EngineOptions opts, DeviceContex
     namespace q4  = targets::qwen4_35b_a3b::detail;
     using Encoder = targets::qwen_vl::VisionEncoder<q4::TextConfig::hidden>;
     artifact::Binder binder(reader);
-    auto plan = q4::bind_artifact(binder, targets::qwen4::startup_features(opts));
+    auto plan = q4::bind_artifact(binder, targets::qwen4::startup_features(opts), false);
     q4::LoadedModelData loaded(std::move(plan.bindings),
                                artifact::materialize(reader, plan.materialization, ctx));
     const auto item    = qwen_item();

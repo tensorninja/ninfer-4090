@@ -121,8 +121,9 @@ struct ArtifactLoadPlan {
     artifact::MaterializationPlan materialization;
 };
 
-[[nodiscard]] ArtifactLoadPlan bind_artifact(artifact::Binder& binder,
-                                             qwen4::StartupFeatures features);
+// `releasable_experts` places the routed experts of every bound layer as ReleasableDevice.
+[[nodiscard]] ArtifactLoadPlan
+bind_artifact(artifact::Binder& binder, qwen4::StartupFeatures features, bool releasable_experts);
 
 // ---------------------------------------------------------------------------- leaf payloads
 

@@ -485,22 +485,37 @@ public:
         return lease;
     }
 
-    void suspend() {
+    void suspend(bool release_weights) {
         std::lock_guard transition(transition_mutex);
-        if (!admitting) { return; }
+        if (release_weights && load.releasable_weight_bytes == 0) {
+            throw std::invalid_argument(
+                "the Engine holds no releasable weights (EngineOptions::releasable_weights)");
+        }
         CUDA_CHECK(cudaSetDevice(options.device));
-        admitting = false;
-        // Wait for in-flight submissions, reloads and slot operations before draining the queue.
-        { std::unique_lock barrier(admission_mutex); }
-        std::visit(
-            [](auto& worker) {
-                if constexpr (requires { worker->drain(); }) { worker->drain(); }
-            },
-            executor);
-        executor.emplace<std::monostate>();
-        drain_writes();
-        device->synchronize();
-        release_execution();
+        if (admitting) {
+            admitting = false;
+            // Wait for in-flight submissions, reloads and slot operations before draining.
+            { std::unique_lock barrier(admission_mutex); }
+            std::visit(
+                [](auto& worker) {
+                    if constexpr (requires { worker->drain(); }) { worker->drain(); }
+                },
+                executor);
+            executor.emplace<std::monostate>();
+            drain_writes();
+            device->synchronize();
+            release_execution();
+        }
+        if (release_weights && !weights_released) {
+            // In-process callers may still read the weights on their own streams.
+            CUDA_CHECK(cudaDeviceSynchronize());
+            visit_target<void>(active, [](auto& instance) {
+                if constexpr (requires { instance.model->release_weights(); }) {
+                    instance.model->release_weights();
+                }
+            });
+            weights_released = true;
+        }
     }
 
     void release_execution() noexcept {
@@ -512,8 +527,17 @@ public:
     void resume() {
         std::lock_guard transition(transition_mutex);
         if (admitting) { return; }
+        const bool restore_weights = weights_released;
         try {
             device.emplace(options.device);
+            if (restore_weights) {
+                visit_target<void>(active, [&](auto& instance) {
+                    if constexpr (requires { instance.model->restore_weights(*device); }) {
+                        instance.model->restore_weights(*device);
+                    }
+                });
+                weights_released = false;
+            }
             visit_target<void>(active, [&](auto& instance) {
                 using Target = typename std::remove_cvref_t<decltype(instance)>::Package;
                 instance.build(Target::make_sequence_planner(
@@ -523,6 +547,14 @@ public:
             bind_executor();
         } catch (...) {
             if (device) { release_execution(); }
+            if (restore_weights && !weights_released) {
+                visit_target<void>(active, [](auto& instance) {
+                    if constexpr (requires { instance.model->release_weights(); }) {
+                        instance.model->release_weights();
+                    }
+                });
+                weights_released = true;
+            }
             // A failed cudaMalloc also sets this thread's last launch error.
             (void)cudaGetLastError();
             throw;
@@ -581,6 +613,7 @@ public:
     std::mutex transition_mutex;
     std::shared_mutex admission_mutex;
     std::atomic<bool> admitting{true};
+    bool weights_released = false; // guarded by transition_mutex
     runtime::Ingress ingress;
     std::unique_ptr<cache::ContinuationCache> cache;
     Executor executor;
@@ -653,9 +686,9 @@ Engine::~Engine()                            = default;
 Engine::Engine(Engine&&) noexcept            = default;
 Engine& Engine::operator=(Engine&&) noexcept = default;
 
-void Engine::suspend() {
+void Engine::suspend(bool release_weights) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    impl_->suspend();
+    impl_->suspend(release_weights);
 }
 
 void Engine::resume() {

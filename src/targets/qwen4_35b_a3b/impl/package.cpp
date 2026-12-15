@@ -1,6 +1,7 @@
 #include <ninfer/targets/qwen4_35b_a3b/package.h>
 
 #include "artifact/reader.h"
+#include "core/device.h"
 #include "runtime/lora/bank.h"
 #include "targets/qwen4_35b_a3b/impl/load/bindings.h"
 #include "targets/qwen4_35b_a3b/impl/load/lora_bindings.h"
@@ -43,6 +44,16 @@ std::span<const WeightObject> LoadedModel::weight_table() const noexcept {
     return impl_->data.backing.weight_table();
 }
 
+std::uint64_t LoadedModel::releasable_weight_bytes() const noexcept {
+    return impl_->data.backing.releasable_bytes();
+}
+
+void LoadedModel::release_weights() noexcept { impl_->data.backing.release_releasable(); }
+
+void LoadedModel::restore_weights(DeviceContext& device) {
+    impl_->data.backing.restore_releasable(device.load_stream);
+}
+
 } // namespace ninfer::targets::qwen4_35b_a3b::detail
 
 namespace ninfer::targets::qwen4_35b_a3b {
@@ -65,7 +76,8 @@ Package::WeightsProfile Package::resolve_weights(const artifact::ArtifactIdentit
 Package::LoadPlan Package::plan_load(artifact::Binder& binder, const EngineOptions& options,
                                      WeightsProfile weights_profile) {
     return LoadPlan(std::make_unique<LoadPlan::Impl>(
-        weights_profile, detail::bind_artifact(binder, qwen4::startup_features(options))));
+        weights_profile, detail::bind_artifact(binder, qwen4::startup_features(options),
+                                               options.releasable_weights)));
 }
 
 std::unique_ptr<Package::LoadedModel>

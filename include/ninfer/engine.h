@@ -172,12 +172,17 @@ public:
 
     // Close admission, finish accepted work and discard all L1 lanes and execution storage.
     // Resume rebuilds the original capacity and graphs. Both calls are synchronous, serialized
-    // and idempotent. On allocation failure resume throws std::runtime_error; free memory and
-    // retry. Existing handles remain consumable and still count against the outstanding limit.
-    // From admission close through successful resume, submissions, reload_adapter, slot operations
-    // and runtime queries throw RequestError(Unavailable). reset_memory_peaks does nothing.
-    // Preparation, options, load_summary and weight_table remain available throughout.
-    void suspend();
+    // and idempotent. On allocation failure resume throws std::runtime_error, leaving the Engine
+    // suspended as before; free memory and retry. Existing handles remain consumable and still
+    // count against the outstanding limit. From admission close through successful resume,
+    // submissions, reload_adapter, slot operations and runtime queries throw
+    // RequestError(Unavailable). reset_memory_peaks does nothing. Preparation, options,
+    // load_summary and weight_table remain available throughout.
+    // `release_weights` also frees the device memory of the releasable weights
+    // (EngineOptions::releasable_weights) after waiting for all device work; it applies to an
+    // Engine that is already suspended too, and throws std::invalid_argument when the Engine holds
+    // none. Their addresses stay reserved, and resume uploads them again from their host copies.
+    void suspend(bool release_weights = false);
     void resume();
 
     [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
@@ -235,7 +240,8 @@ public:
     // Frozen device and mapped-host objects, excluding adapters and temporary uploads. Qwen4
     // exposes this table; other packages return an empty span. The loaded model owns the table
     // and bytes. Addresses survive suspend/resume. Never write them; finish all reads (including
-    // GPU work) before destroying the Engine.
+    // GPU work) before destroying the Engine or calling suspend(true). Releasable objects carry a
+    // host copy (WeightObject::host_copy) that stays readable while their device bytes are freed.
     [[nodiscard]] std::span<const WeightObject> weight_table() const;
     // Re-read a startup pool file. Waits for earlier submissions on this adapter to drain,
     // then replaces its weights at a round boundary. Throws AdapterReloadError on rejection.

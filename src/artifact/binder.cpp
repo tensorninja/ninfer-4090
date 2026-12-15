@@ -105,13 +105,22 @@ void Binder::materialize_tensor(ObjectHandle handle, TensorPlacement placement) 
         validate_only(handle);
         return;
     }
-    auto& capacity = placement == TensorPlacement::Device ? materialization_.device_capacity_bytes
-                     : placement == TensorPlacement::MappedHost
-                         ? materialization_.mapped_capacity_bytes
-                         : materialization_.pinned_capacity_bytes;
-    auto& objects  = placement == TensorPlacement::Device       ? materialization_.device_objects
-                     : placement == TensorPlacement::MappedHost ? materialization_.mapped_objects
-                                                                : materialization_.pinned_objects;
+    auto& m = materialization_;
+    const auto [capacity_ptr, objects_ptr] =
+        [&]() -> std::pair<std::uint64_t*, std::vector<DeviceMaterialization>*> {
+        switch (placement) {
+        case TensorPlacement::Device:
+            return {&m.device_capacity_bytes, &m.device_objects};
+        case TensorPlacement::MappedHost:
+            return {&m.mapped_capacity_bytes, &m.mapped_objects};
+        case TensorPlacement::ReleasableDevice:
+            return {&m.releasable_capacity_bytes, &m.releasable_objects};
+        default:
+            return {&m.pinned_capacity_bytes, &m.pinned_objects};
+        }
+    }();
+    auto& capacity                = *capacity_ptr;
+    auto& objects                 = *objects_ptr;
     const std::uint64_t alignment = tensor_alignment(tensor->layout);
     const std::uint64_t offset    = align_up(capacity, alignment);
     if (tensor->bytes > std::numeric_limits<std::uint64_t>::max() - offset) {
