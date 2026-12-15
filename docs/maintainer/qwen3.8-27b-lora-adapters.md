@@ -32,8 +32,11 @@ In scope:
 Out of scope: adapter training, target profiles, corpora, training reports, adapters for
 `qwen3.6-35b-a3b`, adapter merging into base weights, rescanning the directory after startup, and
 target-module sets outside the registered contract. Adapter training is outside this repository.
-The pool is enumerated once at load; adding a file later requires a
-restart.
+Adding a name requires a restart. [Reloading a known name](../serving.md#reload-an-adapter)
+uses the startup site union and slab rank. The caller verifies the artifact and assembles a
+separate host slab. Once earlier submissions on that adapter finish, the worker drops retained
+lanes and replaces the slot at its captured address. The bank publishes the new fingerprint
+and decision temperature through the same views that the Program uses for restore and readout.
 
 Pending migration: the adapter inventory belongs in `qwen3.8-27b-artifact.md`, the Op contract in
 `op-development.md`, routing and prefix keying in `concurrent-inference-architecture.md`, and the

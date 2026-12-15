@@ -414,7 +414,8 @@ schedule::AdapterSelection ProgramImplCore::adapter_selection(std::int32_t adapt
 }
 
 bool ProgramImplCore::ensure_adapter_resident(
-    std::int32_t adapter, const std::function<void(std::uint32_t)>& release_retained) {
+    std::int32_t adapter, const std::function<void(std::uint32_t)>& release_retained,
+    runtime::lora::Replacement* replacement) {
     if (adapter < 0) { return true; }
     if (!model.lora) { throw std::invalid_argument("selected LoRA adapter is outside the pool"); }
     return lora_residency_.ensure_resident(
@@ -434,7 +435,8 @@ bool ProgramImplCore::ensure_adapter_resident(
             for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
                 if (sequences[lane].adapter == evicted) { sequences[lane].adapter = -1; }
             }
-        });
+        },
+        replacement);
 }
 
 std::vector<runtime::lora::SlotState> ProgramImplCore::lora_slot_states() const {

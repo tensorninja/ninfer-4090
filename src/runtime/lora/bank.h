@@ -199,6 +199,15 @@ struct PoolEntry {
     EmbeddingAdapterMetadata embedding;
 };
 
+// The caller assembles an independent slab while the worker still stages other adapters.
+struct Replacement {
+    PoolEntry entry;
+    std::vector<unsigned char> slab;
+};
+
+void require_reload_fit(const BankProfile& profile, const PoolEntry& current,
+                        const PoolEntry& candidate);
+
 struct Discovery {
     std::uint32_t slots = 0;
 
@@ -255,16 +264,24 @@ public:
     // assembly happen before retained lanes are displaced; commit is only the bounded upload.
     void prepare(std::size_t index);
     void commit(std::uint32_t slot, DeviceContext& device);
+    [[nodiscard]] Replacement prepare_reload(std::size_t index) const;
+    void replace(std::uint32_t slot, std::size_t index, Replacement& replacement,
+                 DeviceContext& device);
+    [[nodiscard]] LoraAdapterInfo describe(const PoolEntry& entry) const;
 
     [[nodiscard]] std::uint64_t stage_count() const noexcept { return stage_count_; }
 
     [[nodiscard]] double stage_seconds() const noexcept { return stage_seconds_; }
 
 private:
-    void assemble(const PoolEntry& entry, const artifact::Reader& reader);
+    void assemble(unsigned char* slab, const PoolEntry& entry,
+                  const artifact::Reader& reader) const;
 
     PoolSpec spec_;
     std::vector<PoolEntry> pool_;
+    // BankView spans point here for the lifetime of the program, including across reloads.
+    std::vector<Fingerprint> fingerprints_;
+    std::vector<float> decision_temperatures_;
     BankProfile profile_;
     artifact::FingerprintCacheOptions fingerprint_cache_;
     std::uint32_t slots_           = 0;

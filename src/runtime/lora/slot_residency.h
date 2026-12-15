@@ -15,6 +15,7 @@ namespace ninfer::runtime::lora {
 
 class Bank;
 struct Discovery;
+struct Replacement;
 
 // The startup-fixed LoRA facts a family freezes into its workspace layout and schedule.
 struct StartupSlots {
@@ -62,7 +63,8 @@ public:
     // is pinned. The base weights (-1) are always resident. File access and host assembly happen
     // before any lane is displaced; the commit is then only the device upload.
     [[nodiscard]] bool ensure_resident(std::int32_t adapter, Bank& bank, DeviceContext& device,
-                                       const Generating& generating, const Displace& displace);
+                                       const Generating& generating, const Displace& displace,
+                                       Replacement* replacement = nullptr);
 
     [[nodiscard]] std::vector<SlotState> states(const Generating& generating) const;
 

@@ -108,11 +108,11 @@ struct BankView {
     // every persisted or cached form. A pool position is a load-order detail and a slot is a
     // residency detail; neither survives a restart or a swap, so neither may key state that
     // outlives the request that produced it.
-    std::vector<Fingerprint> fingerprints;
+    std::span<const Fingerprint> fingerprints;
     // Kind of every pool adapter, in pool order, and for a decision adapter the calibrated
     // temperature its pointer logits are divided by (1 for a generative adapter).
     std::vector<LoraAdapterKind> kinds;
-    std::vector<float> decision_temperatures;
+    std::span<const float> decision_temperatures;
     // For an embedding adapter its head's D, else zero; in pool order.
     std::vector<std::int32_t> embedding_dims;
     // Device bytes committed for the whole bank. The bank is its own arena outside the weights

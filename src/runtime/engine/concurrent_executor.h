@@ -17,6 +17,7 @@
 #include "runtime/generation/generation_budget.h"
 #include "runtime/generation/repetition_guard.h"
 #include "runtime/generation/row_commit.h"
+#include "runtime/lora/bank.h"
 
 #include <algorithm>
 #include <array>
@@ -31,6 +32,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -687,6 +689,27 @@ public:
         std::vector<SlotState> states = published_slots_;
         states.resize(max_concurrency_);
         return states;
+    }
+
+    [[nodiscard]] const lora::Bank& lora_bank() const {
+        if constexpr (kLora) { return instance_.program->lora_bank(); }
+        throw std::logic_error("target has no LoRA bank");
+    }
+
+    // Engine serializes reloads and holds this adapter's submission gate until completion.
+    void reload_adapter(std::int32_t adapter, lora::Replacement& replacement) {
+        std::future<void> completion;
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (stopping_ || failed_) {
+                throw RequestError(RequestErrorKind::Unavailable,
+                                   "inference engine is unavailable");
+            }
+            reload_.emplace(adapter, replacement);
+            completion = reload_->done.get_future();
+        }
+        queue_cv_.notify_one();
+        completion.get();
     }
 
     // The LoRA bank's slots from the same published snapshot, so a reader sees residency and lane
@@ -4748,6 +4771,10 @@ private:
         {
             std::lock_guard lock(queue_mutex_);
             failed_ = true;
+            if (reload_) {
+                reload_->done.set_exception(error);
+                reload_.reset();
+            }
             pending.assign(pending_.begin(), pending_.end());
             pending_.clear();
         }
@@ -4811,6 +4838,53 @@ private:
         fold_expert_routing();
     }
 
+    struct Reload {
+        std::int32_t adapter;
+        lora::Replacement& replacement;
+        std::promise<void> done;
+    };
+
+    // Pending requests already own scoped aliases, so they too must finish before the swap.
+    // Only the worker removes a command. Never hold the ingress mutex through an upload.
+    void try_reload() {
+        Reload* job;
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (!reload_) { return; }
+            job                     = &*reload_;
+            const auto uses_adapter = [job](const auto& request) {
+                return request && request->options.execution.adapter == job->adapter;
+            };
+            if (std::ranges::any_of(pending_, uses_adapter) ||
+                std::ranges::any_of(slots_, uses_adapter)) {
+                return;
+            }
+        }
+        const auto displace = [&](std::uint32_t lane) {
+            if (retained_lane_adapter(lane) != job->adapter) {
+                evict_retained_lane(lane);
+                return;
+            }
+            wait_lane_export(lane);
+            instance_.program->evict_retained_lane(lane);
+            lane_session_path_[lane].clear();
+            lane_sessions_[lane].reset();
+            lane_provenance_[lane] = {};
+            retained_last_used_[lane].reset();
+            invalidate_lane_plans(lane);
+        };
+        if (!instance_.program->ensure_adapter_resident(job->adapter, displace,
+                                                        &job->replacement)) {
+            return;
+        }
+        // Every L2/L3 alias and image now resolves against the new bank fingerprint. Late
+        // publications keep their original scoped key and cannot repopulate the new namespace.
+        publish_runtime_stats();
+        std::lock_guard lock(queue_mutex_);
+        job->done.set_value();
+        reload_.reset();
+    }
+
     void worker_loop() noexcept {
         bool previous_unit_was_decode = false;
         for (;;) {
@@ -4827,9 +4901,10 @@ private:
                     }
                 }
             }
+            bool have_reload;
             {
                 std::unique_lock lock(queue_mutex_);
-                if (!stopping_ && pending_.empty()) {
+                if (!stopping_ && pending_.empty() && !reload_) {
                     bool active = false;
                     for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                         active = active || slots_[lane] != nullptr;
@@ -4852,17 +4927,21 @@ private:
                                 }
                             }
                             if (until_expiry) {
-                                queue_cv_.wait_for(lock, *until_expiry,
-                                                   [&] { return stopping_ || !pending_.empty(); });
+                                queue_cv_.wait_for(lock, *until_expiry, [&] {
+                                    return stopping_ || reload_ || !pending_.empty();
+                                });
                             } else {
-                                queue_cv_.wait(lock,
-                                               [&] { return stopping_ || !pending_.empty(); });
+                                queue_cv_.wait(lock, [&] {
+                                    return stopping_ || reload_ || !pending_.empty();
+                                });
                             }
                         } else {
-                            queue_cv_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
+                            queue_cv_.wait(
+                                lock, [&] { return stopping_ || reload_ || !pending_.empty(); });
                         }
                     }
                 }
+                have_reload = reload_.has_value();
                 if (stopping_) {
                     lock.unlock();
                     fail_all(std::make_exception_ptr(RequestError(
@@ -4879,6 +4958,9 @@ private:
                 if (enforce_l1_retention()) { publish_runtime_stats(); }
                 const bool have_pending = expire_pending_requests();
                 settle_merged_lanes();
+                if constexpr (kLora) {
+                    if (have_reload) { try_reload(); }
+                }
                 const auto cancelled_at_boundary = snapshot_cancellations();
                 cancel_active_requests(cancelled_at_boundary);
                 const RoundMembership membership = build_round_membership();
@@ -4982,6 +5064,7 @@ private:
 
     mutable std::mutex execution_mutex_;
     mutable std::mutex queue_mutex_;
+    std::optional<Reload> reload_;
     mutable std::mutex stats_mutex_;
     mutable std::mutex stable_flight_mutex_;
     std::condition_variable queue_cv_;

@@ -96,6 +96,11 @@ Engine takes a free slot or evicts the least recently used unpinned adapter. Liv
 their adapters; if all slots are pinned the request waits. Slot addresses stay fixed when the
 occupant changes.
 
+[Reload](../serving.md#reload-an-adapter) replaces an existing name after its requests drain.
+The replacement must keep its kind and head geometry and fit the original site union and rank,
+including any per-expert sites. The worker drops retained lanes for the old weights and switches
+to the new SHA-256 for cache aliases and images. DSpark still drafts on the base weights.
+
 A BF16 factor pair at padded rank `r` takes `2r × (in + out)` bytes per targeted layer, and an
 expert pair takes 128 times that. Measured slot sizes at rank 16 across all 24 layers:
 

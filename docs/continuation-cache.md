@@ -150,6 +150,13 @@ adapters cannot collide on one string. A resident lane records the adapter that 
 refuses in-place prefix reuse across a mismatch. And a saved slot image records the SHA-256 content
 fingerprint of the adapter artifact that produced it.
 
+An [adapter reload](serving.md#reload-an-adapter) drains requests that already hold the old
+aliases. Before the worker overwrites the slot, it waits for lane exports and drops retained
+lanes, their file bindings and cached plans. New submissions build session, stable-prefix and
+partitioned decision-state aliases with the new SHA-256. Old L2 and L3 images and late writes
+stay under the old fingerprint until eviction or expiry. They cannot satisfy requests under
+the new weights. A saved slot also needs a matching fingerprint to restore.
+
 That identity is content, not position. The adapter pool is enumerated from a directory, so a pool
 index means nothing across restarts — adding one file renumbers everything after it. A fingerprint
 survives the directory being extended, pruned or reordered, and an image whose adapter is no longer

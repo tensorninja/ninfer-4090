@@ -185,9 +185,11 @@ public:
     // adapter; the caller defers the request until a lane frees. The base weights are always
     // resident. This must succeed before a request selecting the adapter is admitted, and before
     // a saved session naming it is restored.
+    [[nodiscard]] const runtime::lora::Bank& lora_bank() const;
     [[nodiscard]] bool
     ensure_adapter_resident(std::int32_t adapter,
-                            const std::function<void(std::uint32_t)>& release_retained);
+                            const std::function<void(std::uint32_t)>& release_retained,
+                            runtime::lora::Replacement* replacement = nullptr);
     // Stable cache scope for a pool adapter: "base", or the adapter's artifact content
     // fingerprint. Continuation state produced under one adapter is invalid under any other, and
     // this is what keeps their aliases disjoint across swaps, pool reordering and restarts.

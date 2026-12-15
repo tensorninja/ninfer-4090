@@ -152,9 +152,11 @@ public:
     can_admit_lane_after_retained_eviction(std::uint32_t lane, const RequestPlan<Variant>& plan,
                                            bool include_encoder = true) const noexcept;
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const noexcept;
+    [[nodiscard]] const runtime::lora::Bank& lora_bank() const;
     [[nodiscard]] bool
     ensure_adapter_resident(std::int32_t adapter,
-                            const std::function<void(std::uint32_t)>& release_retained);
+                            const std::function<void(std::uint32_t)>& release_retained,
+                            runtime::lora::Replacement* replacement = nullptr);
     [[nodiscard]] std::string adapter_scope(std::int32_t adapter) const;
     [[nodiscard]] std::uint64_t lora_stage_count() const noexcept;
     [[nodiscard]] double lora_stage_seconds() const noexcept;

@@ -122,6 +122,12 @@ content fingerprint, the SHA-256 of its container, so state computed under one a
 continues under another. Continuation image version 4 records that fingerprint, all zero for the
 base weights ([Qwen4 continuation images](../continuation-cache.md#qwen4-continuation-images)).
 
+[Reload](../serving.md#reload-an-adapter) keeps the adapter kind and head geometry fixed. The
+caller verifies and assembles the new adapter within the startup site union and rank. The worker
+waits for earlier submissions on that adapter, discards its retained lanes and overwrites its
+slot between rounds. A nonresident adapter follows the usual unpinned LRU rule. The new SHA-256
+scopes cache lookups. Neither decode nor MTP verify needs graph recapture.
+
 ## Program integration
 
 The Qwen4 family Program carries one adapter selector per row, `-1` for the base weights, in

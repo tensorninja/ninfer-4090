@@ -222,6 +222,9 @@ public:
 
     [[nodiscard]] const EngineOptions& options() const;
     [[nodiscard]] LoadSummary load_summary() const;
+    // Re-read a startup pool file. Waits for earlier submissions on this adapter to drain,
+    // then replaces its weights at a round boundary. Throws AdapterReloadError on rejection.
+    [[nodiscard]] LoraAdapterInfo reload_adapter(std::string_view name);
     [[nodiscard]] MemorySummary memory_summary() const;
     [[nodiscard]] RuntimeStats runtime_stats() const;
     // Cumulative routed-expert counts, refreshed by the execution thread a few times a second

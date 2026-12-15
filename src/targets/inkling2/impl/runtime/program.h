@@ -1085,7 +1085,8 @@ public:
 
     [[nodiscard]] bool
     ensure_adapter_resident(std::int32_t adapter,
-                            const std::function<void(std::uint32_t)>& release_retained) {
+                            const std::function<void(std::uint32_t)>& release_retained,
+                            runtime::lora::Replacement* replacement = nullptr) {
         if (adapter < 0) { return true; }
         if (!model.lora) {
             throw std::invalid_argument("selected LoRA adapter is outside the pool");
@@ -1104,7 +1105,8 @@ public:
                 for (LaneState& state : lanes) {
                     if (state.adapter == evicted) { state.adapter = -1; }
                 }
-            });
+            },
+            replacement);
     }
 
     [[nodiscard]] std::vector<runtime::lora::SlotState> lora_slot_states() const {

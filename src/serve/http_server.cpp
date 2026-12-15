@@ -882,6 +882,24 @@ void HttpServer::register_routes() {
     server_.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
         handle_model(req, res);
     });
+    server_.Post(
+        R"(/v1/adapters/(.+)/reload)", [this](const httplib::Request& req, httplib::Response& res) {
+            const std::string model = req.matches[1].str();
+            const bool embedding    = embedding_models_->find(model) != nullptr;
+            const auto name         = resolve_model(model);
+            try {
+                if ((!name || name->empty()) && !embedding && !decision_models_->find(model)) {
+                    throw AdapterReloadError(AdapterReloadFailure::UnknownAdapter,
+                                             "unknown adapter model '" + model + "'");
+                }
+                std::unique_lock lock(embedding_versions_, std::defer_lock);
+                if (embedding) { lock.lock(); }
+                const auto info = service_->reload_adapter(name.value_or(model));
+                res.set_content(make_adapter_reload(model, info), "application/json");
+            } catch (const AdapterReloadError& error) {
+                write_error(res, adapter_reload_error(error));
+            }
+        });
     server_.Post("/v1/chat/completions",
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_chat_completions(req, res);
@@ -1225,16 +1243,51 @@ void HttpServer::handle_events(const httplib::Request&, httplib::Response& res) 
         [this, subscriber](bool) { events_.unsubscribe(subscriber); });
 }
 
+std::vector<OpenAIModel> HttpServer::model_cards() const {
+    const auto load             = service_->load_summary();
+    const auto generation_model = [&](const std::string& id) {
+        return OpenAIModel{.id                  = id,
+                           .context_window      = options_.max_context,
+                           .vision              = service_->media_enabled(),
+                           .prompt_capabilities = service_->prompt_capabilities(),
+                           .thinking_by_default = service_->options().enable_thinking};
+    };
+    std::vector<OpenAIModel> cards{generation_model(public_model_id_)};
+    for (const auto kind :
+         {LoraAdapterKind::Generative, LoraAdapterKind::Decision, LoraAdapterKind::Embedding}) {
+        for (const auto& adapter : load.lora_adapters) {
+            if (adapter.kind != kind) { continue; }
+            switch (kind) {
+            case LoraAdapterKind::Generative:
+                cards.push_back(generation_model(public_model_id_ + "-" + adapter.name));
+                break;
+            case LoraAdapterKind::Decision:
+                cards.push_back(decision_model(adapter.name, load.decision_limits,
+                                               options_.max_context,
+                                               load.decision_images_supported));
+                break;
+            case LoraAdapterKind::Embedding:
+                cards.push_back(embedding_model(adapter, options_.max_context,
+                                                load.embedding_images_supported));
+                break;
+            }
+            cards.back().fingerprint = adapter.fingerprint;
+        }
+    }
+    return cards;
+}
+
 void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) const {
-    res.set_content(make_models_list(openai_models_, unix_time_now()), "application/json");
+    res.set_content(make_models_list(model_cards(), unix_time_now()), "application/json");
 }
 
 void HttpServer::handle_model(const httplib::Request& req, httplib::Response& res) const {
     const std::string id = req.matches.size() > 1 ? req.matches[1].str() : std::string();
-    const auto model =
-        std::find_if(openai_models_.begin(), openai_models_.end(),
-                     [&](const OpenAIModel& candidate) { return candidate.id == id; });
-    if (model == openai_models_.end()) {
+    const auto cards     = model_cards();
+    const auto model = std::find_if(cards.begin(), cards.end(), [&](const OpenAIModel& candidate) {
+        return candidate.id == id;
+    });
+    if (model == cards.end()) {
         ApiError error;
         error.status  = 404;
         error.type    = "invalid_request_error";
@@ -1315,7 +1368,9 @@ void HttpServer::handle_embeddings(const httplib::Request& req, httplib::Respons
     const auto disconnected = [&req] {
         return req.is_connection_alive && !req.is_connection_alive();
     };
+    std::shared_lock lock(embedding_versions_);
     PreparedOpenAIEmbedding prepared = embeddings_->prepare(req.body, disconnected);
+    lock.unlock();
     EmbeddingLogContext context;
     context.id              = ++request_seq_;
     context.x_request_id    = res.get_header_value("x-request-id");
@@ -1766,19 +1821,10 @@ void HttpServer::attach(GenerationService& service) {
     public_model_id_               = resolve_public_model_id(options_, load.model_id);
     adapter_names_.clear();
     adapter_model_ids_.clear();
-    const auto generation_model = [&](const std::string& id) {
-        return OpenAIModel{.id                  = id,
-                           .context_window      = options_.max_context,
-                           .vision              = service.media_enabled(),
-                           .prompt_capabilities = service.prompt_capabilities(),
-                           .thinking_by_default = service.options().enable_thinking};
-    };
-    openai_models_ = {generation_model(public_model_id_)};
-    for (const ninfer::LoraAdapterInfo& adapter : load.lora_adapters) {
-        if (adapter.kind != ninfer::LoraAdapterKind::Generative) { continue; }
+    for (const auto& adapter : load.lora_adapters) {
+        if (adapter.kind != LoraAdapterKind::Generative) { continue; }
         adapter_names_.push_back(adapter.name);
         adapter_model_ids_.push_back(public_model_id_ + "-" + adapter.name);
-        openai_models_.push_back(generation_model(adapter_model_ids_.back()));
     }
     decision_models_.emplace(load.lora_adapters, ninfer::LoraAdapterKind::Decision);
     embedding_models_.emplace(load.lora_adapters, ninfer::LoraAdapterKind::Embedding);
@@ -1790,20 +1836,14 @@ void HttpServer::attach(GenerationService& service) {
             }
         }
     }
+    std::vector<std::string> other_models = adapter_model_ids_;
+    other_models.push_back(public_model_id_);
     for (const auto& adapter : decision_models_->adapters()) {
-        openai_models_.push_back(decision_model(adapter.name, load.decision_limits,
-                                                options_.max_context,
-                                                load.decision_images_supported));
-    }
-    std::vector<std::string> other_models;
-    for (const OpenAIModel& model : openai_models_) { other_models.push_back(model.id); }
-    for (const auto& adapter : embedding_models_->adapters()) {
-        openai_models_.push_back(
-            embedding_model(adapter, options_.max_context, load.embedding_images_supported));
+        other_models.push_back(adapter.name);
     }
     systemone_.emplace(service, options_, public_model_id_, *decision_models_);
     decisions_.emplace(service, *decision_models_);
-    embeddings_.emplace(service, *embedding_models_, std::move(other_models));
+    embeddings_.emplace(service, std::move(other_models));
     service_                       = &service;
     events_.emit_server_start(options_, service.sampling_defaults(), public_model_id_,
                               systemone_->alias_binding(), load, service.memory_summary());

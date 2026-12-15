@@ -30,8 +30,7 @@ class OpenAIEmbeddingsService {
 public:
     // `other_models` are the ids other endpoints serve; naming one here is a 404 that says the
     // model does not serve embeddings.
-    OpenAIEmbeddingsService(GenerationService& generation, const AdapterModels& models,
-                            std::vector<std::string> other_models);
+    OpenAIEmbeddingsService(GenerationService& generation, std::vector<std::string> other_models);
     [[nodiscard]] PreparedOpenAIEmbedding prepare(std::string_view body,
                                                   std::function<bool()> is_cancelled = {}) const;
     [[nodiscard]] OpenAIEmbeddingOutcome run(PreparedOpenAIEmbedding& prepared,
@@ -39,7 +38,6 @@ public:
 
 private:
     GenerationService& generation_;
-    const AdapterModels& models_;
     std::vector<std::string> other_models_;
 };
 

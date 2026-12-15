@@ -437,6 +437,8 @@ public:
         load              = std::move(constructed.load);
         sampling_defaults = constructed.sampling_defaults;
         options.vision_mode = load.vision_mode;
+        routes              = load.lora_adapters;
+        adapter_gates.resize(routes.size());
         executor          = visit_target<Executor>(active, [&](auto& instance) -> Executor {
             using Instance       = std::remove_cvref_t<decltype(instance)>;
             using TargetExecutor = runtime::ConcurrentExecutor<Instance>;
@@ -492,6 +494,18 @@ public:
     EngineOptions options;
     DeviceContext device;
     targets::ActiveTarget active;
+
+    // Routing names and kinds never change. The gate covers alias construction through enqueue,
+    // not execution. Other adapters and the base remain available while a reload drains.
+    std::unique_lock<std::mutex> gate(std::int32_t adapter) {
+        if (adapter < 0) { return {}; }
+        return std::unique_lock(adapter_gates.at(static_cast<std::size_t>(adapter)));
+    }
+
+    std::deque<std::mutex> adapter_gates;
+    std::vector<LoraAdapterInfo> routes;
+    std::mutex reload_mutex;
+    std::mutex summary_mutex;
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
     Executor executor;
@@ -699,9 +713,9 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                            "target '" + impl_->load.target +
                                "' does not publish token log probabilities");
     }
-    runtime::ResolvedRequestOptions resolved_options =
-        resolve_request_options(impl_->sampling_defaults, prompt.impl_->sampling_mode,
-                                std::move(options), impl_->load.lora_adapters);
+    runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
+        impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options), impl_->routes);
+    auto gate = impl_->gate(resolved_options.execution.adapter);
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
 
     const PromptSummary prompt_summary = prompt.impl_->summary;
@@ -770,10 +784,10 @@ DecisionHandle Engine::submit_decision(PreparedDecision decision, DecisionOption
                            "image decisions are unavailable for this Engine");
     }
     const runtime::ResolvedDecisionOptions resolved{
-        .adapter = resolve_adapter(impl_->load.lora_adapters, LoraAdapterKind::Decision,
-                                   options.adapter),
+        .adapter = resolve_adapter(impl_->routes, LoraAdapterKind::Decision, options.adapter),
         .allow_prefix_reuse = options.allow_prefix_reuse,
     };
+    auto gate = impl_->gate(resolved.adapter);
     return std::visit(
         [&](auto& executor) -> DecisionHandle {
             using Executor = std::remove_cvref_t<decltype(executor)>;
@@ -849,7 +863,8 @@ EmbeddingHandle Engine::submit_embedding(PreparedEmbedding embedding, EmbeddingO
                            "image embeddings are unavailable for this Engine");
     }
     const std::int32_t adapter =
-        resolve_adapter(impl_->load.lora_adapters, LoraAdapterKind::Embedding, options.adapter);
+        resolve_adapter(impl_->routes, LoraAdapterKind::Embedding, options.adapter);
+    auto gate                   = impl_->gate(adapter);
     const LoraAdapterInfo& info = impl_->load.lora_adapters[static_cast<std::size_t>(adapter)];
     const std::uint32_t dimensions =
         runtime::embedding::resolve_dimensions(info, options.dimensions);
@@ -899,7 +914,40 @@ const EngineOptions& Engine::options() const {
 
 LoadSummary Engine::load_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    std::lock_guard lock(impl_->summary_mutex);
     return impl_->load;
+}
+
+LoraAdapterInfo Engine::reload_adapter(std::string_view name) {
+    if (!impl_) { throw std::logic_error("Engine is moved from"); }
+    const auto found = std::ranges::find(impl_->routes, name, &LoraAdapterInfo::name);
+    if (found == impl_->routes.end()) {
+        throw AdapterReloadError(AdapterReloadFailure::UnknownAdapter,
+                                 "unknown LoRA adapter '" + std::string(name) + "'");
+    }
+    const auto index = static_cast<std::size_t>(found - impl_->routes.begin());
+    std::lock_guard serialize(impl_->reload_mutex);
+    return std::visit(
+        [&](auto& executor) -> LoraAdapterInfo {
+            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(executor)>, std::monostate>) {
+                throw std::logic_error("concurrent Engine executor is unavailable");
+            } else {
+                const auto& bank = executor->lora_bank();
+                auto replacement = bank.prepare_reload(index);
+                auto info        = bank.describe(replacement.entry);
+                if (replacement.entry.fingerprint == bank.pool()[index].fingerprint) {
+                    return info;
+                }
+                auto published = info;
+                auto gate      = impl_->gate(static_cast<std::int32_t>(index));
+                executor->reload_adapter(static_cast<std::int32_t>(index), replacement);
+                std::lock_guard lock(impl_->summary_mutex);
+                impl_->load.lora_adapters[index] = std::move(published);
+                impl_->load.lora_file_bytes      = bank.pool_file_bytes();
+                return info;
+            }
+        },
+        impl_->executor);
 }
 
 MemorySummary Engine::memory_summary() const {
