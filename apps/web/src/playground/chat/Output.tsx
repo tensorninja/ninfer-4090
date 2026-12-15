@@ -9,7 +9,7 @@ import { ErrorBox } from '../ResponsePane'
 import { Markdown } from './Markdown'
 import type { ChatRun } from './store'
 import type { Entry, RunOutput } from './stream'
-import { TokenView } from './TokenView'
+import { TokenView, TraceView } from './TokenView'
 
 type View = 'markdown' | 'raw' | 'tokens'
 const VIEWS: readonly View[] = ['markdown', 'raw', 'tokens']
@@ -26,6 +26,9 @@ const STATUS: Record<RunOutput['status'], { tone: Tone; label: string }> = {
 export function scored(run: ChatRun) {
   return /"logprobs":true|"message\.output_text\.logprobs"/.test(run.request.text)
 }
+
+/** Whether the run asked for the token trace, read the same way. */
+const traced = (run: ChatRun) => /"return_token_ids":true/.test(run.request.text)
 
 function TextBlock({
   title,
@@ -231,6 +234,14 @@ export function RunView({
             ))}
           </ul>
         </section>
+      ) : null}
+      {running || !traced(run) ? null : o.trace ? (
+        <TraceView trace={o.trace} />
+      ) : o.status === 'completed' || o.status === 'incomplete' ? (
+        <p className="pg-empty">
+          The server returned no token ids. A server without the token trace ignores
+          return_token_ids.
+        </p>
       ) : null}
       {!running && !empty ? (
         <div className="chat-run__actions">

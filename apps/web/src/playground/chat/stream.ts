@@ -32,11 +32,46 @@ export interface Timings {
   draft_n?: number
   draft_n_accepted?: number
 }
+/** The ids a Chat Completions `return_token_ids` request returns. */
+export interface TokenTrace {
+  /** The tokenized prompt, media placeholders included; empty when the server sent none. */
+  prompt: number[]
+  /** Every committed token, stop, control and tool-call tokens included. */
+  ids: number[]
+  /** One score per id when logprobs were on; null marks a score the server sent as null (-inf). */
+  scores: (number | null)[] | null
+}
+const isIds = (v: unknown): v is number[] =>
+  Array.isArray(v) && v.every((n) => Number.isSafeInteger(n) && n >= 0)
+
+/**
+ * The trace on a Chat Completions body: the finish chunk of a stream or a whole completion. Null
+ * when the body has none (no `token_ids`). Scores that do not align with the ids are dropped.
+ */
+export function tokenTrace(body: unknown): TokenTrace | null {
+  if (!isRecord(body) || !Array.isArray(body.choices)) return null
+  const choice: unknown = body.choices[0]
+  if (!isRecord(choice) || !isIds(choice.token_ids)) return null
+  const scores = choice.token_logprobs
+  return {
+    prompt: isIds(body.prompt_token_ids) ? body.prompt_token_ids : [],
+    ids: choice.token_ids,
+    scores:
+      Array.isArray(scores) &&
+      scores.length === choice.token_ids.length &&
+      scores.every((s) => s === null || typeof s === 'number')
+        ? scores
+        : null,
+  }
+}
+
 export interface RunOutput {
   reasoning: string
   content: string
   toolCalls: ToolCall[]
   logprobs: { content: Entry[]; reasoning: Entry[] }
+  /** Set by the finish chunk of a Chat Completions run that asked for token ids. */
+  trace?: TokenTrace
   finish: string | null
   usage: Usage | null
   timings: Timings | null
@@ -156,6 +191,7 @@ function chatEvent(out: RunOutput, c: ChatChunk) {
     out.toolCalls = calls
   }
   out.finish = choice?.finish_reason ?? out.finish
+  out.trace = tokenTrace(c) ?? out.trace
   out.usage = c.usage ?? out.usage
   out.timings = c.timings ?? out.timings
   if (c.id_slot !== undefined) out.id_slot = c.id_slot

@@ -440,6 +440,55 @@ select.chat-model {
   margin-left: auto;
 }
 
+.chat-trace {
+  padding: 6px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.chat-trace[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-trace__rows {
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--line-soft);
+  background: var(--bg);
+}
+
+.chat-trace table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-trace th {
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+  color: var(--dim);
+  font-weight: 500;
+}
+
+.chat-trace th,
+.chat-trace td {
+  padding: 1px 8px;
+  text-align: right;
+}
+
+.chat-trace td[colspan] {
+  color: var(--danger);
+}
+
+.chat-trace .pg-block {
+  margin: 0;
+}
+
 .chat-run__actions {
   display: flex;
   gap: 6px;

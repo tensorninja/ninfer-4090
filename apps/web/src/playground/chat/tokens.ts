@@ -28,11 +28,21 @@ export interface TokenSummary {
 }
 
 export function tokenSummary(entries: readonly Entry[]): TokenSummary | null {
-  if (!entries.length) return null
-  let sum = 0
-  for (const e of entries) sum += e.logprob
-  const meanLogprob = sum / entries.length
-  return { count: entries.length, meanLogprob, perplexity: Math.exp(-meanLogprob) }
+  return scoreSummary(entries.map((e) => e.logprob))
+}
+
+/** The summary over the scores that are numbers; a null score (-inf) is left out of the mean. */
+export function scoreSummary(scores: readonly (number | null)[]): TokenSummary | null {
+  let sum = 0,
+    count = 0
+  for (const s of scores)
+    if (s !== null) {
+      sum += s
+      count++
+    }
+  if (!count) return null
+  const meanLogprob = sum / count
+  return { count, meanLogprob, perplexity: Math.exp(-meanLogprob) }
 }
 
 /** A probability as a percentage that keeps two significant digits however small it is. */

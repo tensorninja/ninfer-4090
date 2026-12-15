@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { streamRun, type RunOutput } from './stream'
+import { streamRun, tokenTrace, type RunOutput } from './stream'
 import { buildRequest } from './request'
 import { freshColumn, conversationWith, type Protocol } from './model'
 
@@ -11,7 +11,7 @@ const token = (text: string) => ({
 })
 const reasoning = token('é'),
   content = token('光')
-async function read(protocol: Protocol, events: unknown[]) {
+async function read(protocol: Protocol, events: unknown[], logprobs = false) {
   const text = events
     .map((e) => 'data: ' + (typeof e === 'string' ? e : JSON.stringify(e)) + '\r\n\r\n')
     .join('')
@@ -24,7 +24,10 @@ async function read(protocol: Protocol, events: unknown[]) {
       else c.close()
     },
   })
-  const body = buildRequest(conversationWith('Hello'), freshColumn({ model: 'model', protocol }))
+  const body = buildRequest(
+    conversationWith('Hello'),
+    freshColumn({ model: 'model', protocol, logprobs: { on: logprobs, top: 0 } }),
+  )
   const out = await streamRun(
     body,
     new AbortController().signal,
@@ -158,4 +161,61 @@ test('HTTP errors keep OpenAI parameter paths, codes and the server request id',
     { msg: 'unknown model', code: 'model_not_found', loc: ['model'] },
   ])
   expect(out.error?.help).not.toContain('decision')
+})
+test('the Chat finish chunk carries the token trace, with null scores kept in place', async () => {
+  const { out, updates } = await read(
+    'chat',
+    [
+      { choices: [{ delta: { content: 'Hi' } }] },
+      {
+        prompt_token_ids: [151644, 872, 198],
+        choices: [
+          {
+            delta: {},
+            finish_reason: 'stop',
+            token_ids: [13048, 151645],
+            token_logprobs: [-0.125, null],
+          },
+        ],
+      },
+      '[DONE]',
+    ],
+    true,
+  )
+  expect(updates[0]?.trace).toBeUndefined()
+  expect(out.trace).toEqual({
+    prompt: [151644, 872, 198],
+    ids: [13048, 151645],
+    scores: [-0.125, null],
+  })
+  const { out: plain } = await read('chat', [{ choices: [{ finish_reason: 'stop' }] }, '[DONE]'])
+  expect(plain.trace).toBeUndefined()
+})
+test('a non-streaming completion yields the same trace, and misaligned scores are dropped', () => {
+  const completion = {
+    object: 'chat.completion',
+    prompt_token_ids: [1, 2],
+    choices: [
+      {
+        index: 0,
+        message: { role: 'assistant', content: 'ok' },
+        finish_reason: 'stop',
+        token_ids: [7, 8, 9],
+        token_logprobs: [-1, null, -0.5],
+      },
+    ],
+  }
+  expect(tokenTrace(completion)).toEqual({
+    prompt: [1, 2],
+    ids: [7, 8, 9],
+    scores: [-1, null, -0.5],
+  })
+  const [choice] = completion.choices
+  expect(tokenTrace({ choices: [{ ...choice, token_logprobs: [-1] }] })).toEqual({
+    prompt: [],
+    ids: [7, 8, 9],
+    scores: null,
+  })
+  expect(tokenTrace({ choices: [{ message: choice!.message }] })).toBeNull()
+  expect(tokenTrace({ choices: [] })).toBeNull()
 })

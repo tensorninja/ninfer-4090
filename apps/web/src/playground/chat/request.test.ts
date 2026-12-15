@@ -121,8 +121,14 @@ test('ordered media, assistant reasoning, function calls and results have exact 
     top_logprobs: 0,
     max_completion_tokens: 16,
     temperature: 0,
+    return_token_ids: true,
   })
-  expect(chatSnippets('http://localhost', chat).python).toContain('18446744073709551615')
+  const python = chatSnippets('http://localhost', chat).python
+  expect(python).toContain('18446744073709551615')
+  expect(python).toContain('"return_token_ids"]')
+  expect(
+    buildRequest(conversation, { ...column, logprobs: { on: false, top: 0 } }).text,
+  ).not.toContain('return_token_ids')
   const r = buildRequest(conversation, {
     ...column,
     systemOverride: 'Override',

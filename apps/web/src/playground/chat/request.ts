@@ -177,7 +177,10 @@ export function buildRequest(conversation: Conversation, column: ColumnSettings)
       stream_options: { include_usage: true },
       max_completion_tokens: maxTokens,
       stop: column.stop,
-      ...(logprobs.on ? { logprobs: true, top_logprobs: logprobs.top } : {}),
+      // The token trace is a Chat Completions extension; Responses rejects the field.
+      ...(logprobs.on
+        ? { logprobs: true, top_logprobs: logprobs.top, return_token_ids: true }
+        : {}),
     })
   else
     Object.assign(body, {

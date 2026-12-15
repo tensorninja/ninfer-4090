@@ -16,7 +16,8 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 
-import type { Entry } from './stream'
+import { CodeBlock } from '../ResponsePane'
+import type { Entry, TokenTrace } from './stream'
 import {
   binLabel,
   inlineToken,
@@ -24,6 +25,7 @@ import {
   percentOf,
   PROB_BINS,
   probBin,
+  scoreSummary,
   tokenSummary,
   visibleWhitespace,
 } from './tokens'
@@ -134,6 +136,88 @@ function Card({ entry, anchor, id }: { entry: Entry; anchor: HTMLElement; id: st
       ) : null}
     </div>,
     document.body,
+  )
+}
+
+function TraceRows({ trace }: { trace: TokenTrace }) {
+  const { prompt, ids, scores } = trace
+  const summary = scores ? scoreSummary(scores) : null
+  const nulls = scores ? scores.length - (summary?.count ?? 0) : 0
+  const json = JSON.stringify({
+    prompt_token_ids: prompt,
+    token_ids: ids,
+    ...(scores ? { token_logprobs: scores } : {}),
+  })
+  return (
+    <>
+      <p className="tk__summary">
+        Every token the model committed, including stop, control and tool-call tokens.
+        {summary
+          ? ` Mean logprob ${summary.meanLogprob.toFixed(3)} · perplexity ${summary.perplexity.toFixed(2)}`
+          : ''}
+        {nulls ? ` · ${nulls.toLocaleString('en-US')} null` : ''}
+      </p>
+      <div className="chat-trace__rows">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>id</th>
+              {scores ? (
+                <>
+                  <th>logprob</th>
+                  <th>p</th>
+                </>
+              ) : null}
+            </tr>
+          </thead>
+          <tbody>
+            {ids.map((id, i) => {
+              const s = scores?.[i]
+              return (
+                <tr key={i}>
+                  <td>{i}</td>
+                  <td>{id}</td>
+                  {!scores ? null : s == null ? (
+                    <td colSpan={2} title="The server sent null for this score (−∞)">
+                      null
+                    </td>
+                  ) : (
+                    <>
+                      <td>{s.toFixed(4)}</td>
+                      <td>
+                        <span className="tk__t" data-b={probBin(s)}>
+                          {percentOf(s)}
+                        </span>
+                      </td>
+                    </>
+                  )}
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+      <CodeBlock title="JSON" sub="prompt_token_ids, token_ids, token_logprobs" text={json} />
+    </>
+  )
+}
+
+/** Every committed token id with its score, rendered only while open: a long reply has thousands. */
+export function TraceView({ trace }: { trace: TokenTrace }) {
+  const [open, setOpen] = useState(false)
+  const n = (value: number) => value.toLocaleString('en-US')
+  return (
+    <details className="chat-trace" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>
+        token ids
+        <span className="pg-sec__sub">
+          {' '}
+          {n(trace.ids.length)} committed · {n(trace.prompt.length)} prompt
+        </span>
+      </summary>
+      {open ? <TraceRows trace={trace} /> : null}
+    </details>
   )
 }
 

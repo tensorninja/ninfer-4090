@@ -8,7 +8,9 @@ export function chatSnippets(origin: string, request: ChatRequest) {
     text = formatJson(node)
   const method = request.protocol === 'chat' ? 'chat.completions' : 'responses'
   const extensions =
-    request.protocol === 'chat' ? ['preserve_thinking', 'top_k', 'min_p'] : ['preserve_thinking']
+    request.protocol === 'chat'
+      ? ['preserve_thinking', 'top_k', 'min_p', 'return_token_ids']
+      : ['preserve_thinking']
   const python = `from openai import OpenAI\n\nclient = OpenAI(base_url=${JSON.stringify(origin + '/v1')}, api_key="local")\nbody = ${toPy(node)}\nextra = {k: body.pop(k) for k in ${JSON.stringify(extensions)} if k in body}\nfor event in client.${method}.create(**body, extra_body=extra):\n    print(event.model_dump_json())`
   return {
     curl: curlPost(url, text).replace('curl -s ', 'curl -sN '),
