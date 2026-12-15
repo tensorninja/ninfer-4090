@@ -35,6 +35,16 @@ nlohmann::json logprob_entries(std::span<const TokenLogprob> scores, OutputChann
 std::optional<ReasoningEffort> parse_numeric_effort(const nlohmann::json& value,
                                                     const RequestLimits& limits, const char* param);
 
+// Chat Completions `return_token_ids`: the ids the request prefilled and every id it committed,
+// written as top-level `prompt_token_ids` and `choices[0].token_ids`. With logprobs, the score of
+// each committed id is written as `choices[0].token_logprobs`, a non-finite score as null.
+struct TokenTrace {
+    std::span<const TokenId> prompt_token_ids;
+    std::span<const TokenId> token_ids;
+    bool scored = false;
+    std::span<const float> token_logprobs;
+};
+
 // Non-streaming chat completion response body (JSON string). When `reasoning` is
 // non-empty it is attached as `message.reasoning_content` (the DeepSeek/vLLM-style
 // convention consumed by Chatbox, Open WebUI, etc.), leaving `content` = answer.
@@ -44,7 +54,8 @@ std::string make_chat_completion_response(const std::string& id, const std::stri
                                           std::int64_t created, const std::string& content,
                                           const std::string& reasoning, const char* finish_reason,
                                           const CompletionUsage& usage,
-                                          const std::vector<TokenLogprob>* scores = nullptr);
+                                          const std::vector<TokenLogprob>* scores = nullptr,
+                                          const TokenTrace* trace                 = nullptr);
 // A response carrying tool calls. `finish_reason` is "tool_calls" only when every call completed;
 // a call the output cut short keeps its partial arguments and the engine's reason ("length").
 std::string make_chat_completion_tool_response(const std::string& id, const std::string& model,
@@ -53,7 +64,8 @@ std::string make_chat_completion_tool_response(const std::string& id, const std:
                                                const std::vector<ToolCall>& tool_calls,
                                                const char* finish_reason,
                                                const CompletionUsage& usage,
-                                               const std::vector<TokenLogprob>* scores = nullptr);
+                                               const std::vector<TokenLogprob>* scores = nullptr,
+                                               const TokenTrace* trace                 = nullptr);
 
 // Streaming SSE event strings ("data: {...}\n\n"). The first chunk carries the
 // assistant role; reasoning chunks carry `reasoning_content` deltas (the <think>
@@ -82,10 +94,12 @@ std::string make_chat_chunk_tool_call_arguments(const std::string& id, const std
                                                 const std::string& delta, bool include_usage);
 // Final chunk: `delta: {}` with finish_reason. When `usage.has_timings` is set a
 // top-level `timings` block is included (matching llama.cpp's stream convention)
-// so proxies can derive per-request rates from the final chunk alone.
+// so proxies can derive per-request rates from the final chunk alone. A `trace` is written as
+// in a non-streaming response.
 std::string make_chat_chunk_final(const std::string& id, const std::string& model,
                                   std::int64_t created, const char* finish_reason,
-                                  bool include_usage, const CompletionUsage& usage = {});
+                                  bool include_usage, const CompletionUsage& usage = {},
+                                  const TokenTrace* trace = nullptr);
 // Dedicated usage chunk: `choices: []` with the request's token usage. Emitted
 // only when stream_options.include_usage is true.
 std::string make_chat_chunk_usage(const std::string& id, const std::string& model,

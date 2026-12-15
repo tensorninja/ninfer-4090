@@ -5,6 +5,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
@@ -63,6 +64,7 @@ void reject_unknown_top_level(const Json& body) {
                                  "functions",
                                  "logit_bias",
                                  "logprobs",
+                                 "logprobs_mode",
                                  "max_completion_tokens",
                                  "max_tokens",
                                  "messages",
@@ -78,6 +80,7 @@ void reject_unknown_top_level(const Json& body) {
                                  "prompt_cache_key",
                                  "reasoning_effort",
                                  "response_format",
+                                 "return_token_ids",
                                  "safety_identifier",
                                  "seed",
                                  "service_tier",
@@ -790,6 +793,38 @@ void parse_openai_reasoning_effort(const Json& body, GenerationRequest& out,
     out.reasoning_effort_param = "reasoning_effort";
 }
 
+namespace {
+
+// `logprobs_mode`: what every score means, "model" (the default) or "sampler".
+LogprobMode parse_logprobs_mode(const Json& body, bool logprobs) {
+    const auto it = body.find("logprobs_mode");
+    if (it == body.end() || it->is_null()) { return LogprobMode::Model; }
+    if (!it->is_string() || (*it != "model" && *it != "sampler")) {
+        bad_request("logprobs_mode must be \"model\" or \"sampler\"", "logprobs_mode",
+                    "invalid_logprobs_mode");
+    }
+    if (*it == "model") { return LogprobMode::Model; }
+    if (!logprobs) {
+        bad_request("logprobs_mode \"sampler\" requires logprobs", "logprobs_mode",
+                    "logprobs_mode_requires_logprobs");
+    }
+    return LogprobMode::Sampler;
+}
+
+void add_token_trace(Json& payload, const TokenTrace& trace) {
+    payload["prompt_token_ids"] = trace.prompt_token_ids;
+    Json& choice                = payload["choices"][0];
+    choice["token_ids"]         = trace.token_ids;
+    if (!trace.scored) { return; }
+    Json scores = Json::array();
+    for (const float score : trace.token_logprobs) {
+        scores.push_back(std::isfinite(score) ? Json(score) : Json(nullptr));
+    }
+    choice["token_logprobs"] = std::move(scores);
+}
+
+} // namespace
+
 GenerationRequest parse_chat_completion_request(const Json& body, const RequestLimits& limits) {
     require_object(body);
     reject_unknown_top_level(body);
@@ -812,6 +847,8 @@ GenerationRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_sampling(body, out);
     out.logprobs =
         parse_openai_logprobs(body, get_bool(body, "logprobs", false), limits, "logprobs");
+    out.logprob_mode     = parse_logprobs_mode(body, out.logprobs.has_value());
+    out.return_token_ids = get_bool(body, "return_token_ids", false);
 
     out.stream = get_bool(body, "stream", false);
     if (body.contains("stream_options") && !body.at("stream_options").is_null()) {
@@ -844,7 +881,8 @@ std::string make_chat_completion_response(const std::string& id, const std::stri
                                           std::int64_t created, const std::string& content,
                                           const std::string& reasoning, const char* finish_reason,
                                           const CompletionUsage& usage,
-                                          const std::vector<TokenLogprob>* scores) {
+                                          const std::vector<TokenLogprob>* scores,
+                                          const TokenTrace* trace) {
     Json message = {{"role", "assistant"}, {"content", content}};
     if (!reasoning.empty()) { message["reasoning_content"] = reasoning; }
     Json payload = {
@@ -860,6 +898,7 @@ std::string make_chat_completion_response(const std::string& id, const std::stri
         {"usage", Json{{"prompt_tokens", usage.prompt_tokens},
                        {"completion_tokens", usage.completion_tokens},
                        {"total_tokens", usage.prompt_tokens + usage.completion_tokens}}}};
+    if (trace != nullptr) { add_token_trace(payload, *trace); }
     add_timings(payload, usage);
     add_slot_identity(payload, usage);
     return payload.dump();
@@ -871,7 +910,8 @@ std::string make_chat_completion_tool_response(const std::string& id, const std:
                                                const std::vector<ToolCall>& tool_calls,
                                                const char* finish_reason,
                                                const CompletionUsage& usage,
-                                               const std::vector<TokenLogprob>* scores) {
+                                               const std::vector<TokenLogprob>* scores,
+                                               const TokenTrace* trace) {
     Json message = {{"role", "assistant"},
                     {"content", content.empty() ? Json(nullptr) : Json(content)},
                     {"tool_calls", tool_calls_json(tool_calls)}};
@@ -889,6 +929,7 @@ std::string make_chat_completion_tool_response(const std::string& id, const std:
         {"usage", Json{{"prompt_tokens", usage.prompt_tokens},
                        {"completion_tokens", usage.completion_tokens},
                        {"total_tokens", usage.prompt_tokens + usage.completion_tokens}}}};
+    if (trace != nullptr) { add_token_trace(payload, *trace); }
     add_timings(payload, usage);
     add_slot_identity(payload, usage);
     return payload.dump();
@@ -953,13 +994,15 @@ std::string make_chat_chunk_tool_call_arguments(const std::string& id, const std
 
 std::string make_chat_chunk_final(const std::string& id, const std::string& model,
                                   std::int64_t created, const char* finish_reason,
-                                  bool include_usage, const CompletionUsage& usage) {
+                                  bool include_usage, const CompletionUsage& usage,
+                                  const TokenTrace* trace) {
     Json payload       = base_chunk(id, model, created);
     payload["choices"] = Json::array({Json{{"index", 0},
                                            {"delta", Json::object()},
                                            {"logprobs", nullptr},
                                            {"finish_reason", finish_reason}}});
     if (include_usage) { payload["usage"] = nullptr; }
+    if (trace != nullptr) { add_token_trace(payload, *trace); }
     add_timings(payload, usage);
     add_slot_identity(payload, usage);
     return sse_event(payload);

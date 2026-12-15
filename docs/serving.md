@@ -290,6 +290,7 @@ The endpoint supports:
 - `prompt_cache_key` as a continuation-session routing hint, subject to exact prefix checks;
 - the top-level `reasoning_effort` field;
 - `logprobs: true` for chosen-token scores and optional `top_logprobs` (0–20) for alternatives;
+- the `logprobs_mode` and `return_token_ids` extensions ([token trace](#token-trace));
 - the `enable_thinking` extension;
 - `chat_template_kwargs.preserve_thinking` and the top-level `preserve_thinking` alias.
 
@@ -374,13 +375,60 @@ Responses uses `include: ["message.output_text.logprobs"]`. Scores appear on `ou
 done events and stored parts carry the full list for that part. Replaying a scored part as input
 does not score the history.
 
-Scores are the raw log-softmax of the target head at temperature 1, after LoRA and before
-penalties, `top_k`, `top_p` or `min_p`. They measure model confidence, not the probability of
-selection by the sampler. Speculative tokens use the target verification step, not the draft.
-Only published content and reasoning have scores: tool calls, control markers, stop tokens and
-text removed by a stop string have none. The Qwen3.8, Qwen4 and Inkling 2 generation packages
-support scoring. A target without scoring support returns HTTP 400 `logprobs_not_supported`
-before admission.
+By default a score is the raw log-softmax of the target head at temperature 1, after LoRA and
+before penalties, `top_k`, `top_p` or `min_p`. It measures model confidence, not the probability
+of selection by the sampler. Chat Completions can ask for the sampler's probability instead with
+`logprobs_mode: "sampler"` ([token trace](#token-trace)). Speculative tokens use the target
+verification step, not the draft. Only published content and reasoning have entries here: tool
+calls, control markers, stop tokens and text removed by a stop string have none. The token trace
+scores those tokens too. The Qwen3.8, Qwen4 and Inkling 2 generation packages support scoring. A
+target without scoring support returns HTTP 400 `logprobs_not_supported` before admission.
+
+### Token trace
+
+Two Chat Completions extensions give a client what it needs to train on its own rollouts, such as
+the importance ratio of a policy-gradient update.
+
+`return_token_ids: true` adds top-level `prompt_token_ids` and `choices[0].token_ids`.
+`prompt_token_ids` are the ids the request was prefilled with: the rendered and tokenized prompt,
+media placeholders included. `token_ids` are every token the model committed, in order. That
+includes the stop token that ended the turn, `</think>` and other control markers, and the tokens
+of a tool call. With `logprobs: true` as well, `choices[0].token_logprobs` holds one score per
+entry of `token_ids`, under the same `logprobs_mode` as `choices[0].logprobs`. In a stream, all
+three fields arrive on the finish-reason chunk.
+
+`logprobs_mode` selects what every score means, in `logprobs.content`, `logprobs.reasoning_content`
+and `token_logprobs`:
+
+| `logprobs_mode` | Score |
+|---|---|
+| `"model"` (default) | the raw log-softmax above |
+| `"sampler"` | log μ(token), the probability with which the sampler drew the token |
+
+μ is the sampler's distribution for that step. The head logits are divided by the temperature and
+cut to the 20 best tokens, or to `top_k` when it is between 1 and 19. Ties go to the lower token
+id. `min_p` then removes tokens below `min_p` times the best weight, and `top_p` keeps the shortest
+prefix whose weight reaches `top_p` times the total of those candidates. μ renormalizes what is
+kept. A greedy request (`temperature: 0`) scores its argmax 0. `top_k: 0` and `top_p: 1` still
+leave the cut to 20 tokens, so a sampler score differs from the model score even at temperature 1.
+Speculative decoding preserves μ: drafted, corrected and bonus tokens are scored under the main
+model's verification logits like any other token. In sampler mode `top_logprobs` lists only tokens
+μ keeps, so an entry can have fewer alternatives than requested.
+
+A token outside μ's support would have probability zero, and its score would be `null`. No
+supported sampling path commits such a token, so a `null` score points to an engine defect.
+
+Sampler mode cannot reproduce presence or frequency penalties, because the token counts a penalty
+reads at each draw are not part of the score. A sampled request (`temperature` above 0) in sampler
+mode must therefore resolve both penalties to 0. Otherwise it fails with HTTP 400
+`incompatible_options`. The penalties resolve from the model's sampling preset when the request
+omits them, and some presets set one (Qwen4's thinking preset uses `presence_penalty: 1.5`), so
+pass `presence_penalty: 0` and `frequency_penalty: 0` explicitly. `logprobs_mode: "sampler"`
+without `logprobs: true` returns `logprobs_mode_requires_logprobs`, and a value other than the two
+names returns `invalid_logprobs_mode`.
+
+Both fields are Chat Completions only. Responses rejects them as unknown parameters. Anthropic
+Messages ignores them, as it ignores every field it does not know.
 
 ### Multimodal request
 

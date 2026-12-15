@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -836,6 +837,73 @@ int test_logprobs() {
     return failures;
 }
 
+int test_token_trace() {
+    int failures              = 0;
+    auto limits               = default_limits();
+    limits.logprobs_supported = true;
+    Json body        = {{"model", "m"}, {"messages", {{{"role", "user"}, {"content", "hi"}}}}};
+    const auto parse = [&] { return parse_chat_completion_request(body, limits); };
+    const GenerationRequest plain = parse();
+    failures += check(!plain.return_token_ids && plain.logprob_mode == ninfer::LogprobMode::Model,
+                      "token ids and model scores are the defaults");
+    body["return_token_ids"] = true;
+    body["logprobs"]         = true;
+    body["logprobs_mode"]    = "sampler";
+    const auto options       = to_request_options(parse(), default_server(), {}).execution;
+    failures += check(options.return_token_ids && options.logprobs &&
+                          options.logprob_mode == ninfer::LogprobMode::Sampler,
+                      "token ids and sampler scores reach Engine");
+    body["logprobs_mode"] = "model";
+    failures += check(parse().logprob_mode == ninfer::LogprobMode::Model, "explicit model mode");
+    for (const Json& bad : Json::array({"Sampler", "raw", 1, true})) {
+        body["logprobs_mode"] = bad;
+        failures += check(api_code(parse) == "invalid_logprobs_mode", "invalid logprobs_mode");
+    }
+    body["logprobs"]      = false;
+    body["logprobs_mode"] = "sampler";
+    failures +=
+        check(api_code(parse) == "logprobs_mode_requires_logprobs", "sampler mode needs logprobs");
+    body["logprobs_mode"] = "model";
+    failures += check(parse().logprob_mode == ninfer::LogprobMode::Model,
+                      "model mode without logprobs is a no-op");
+    body["return_token_ids"] = "yes";
+    failures += check(throws_api(parse), "non-boolean return_token_ids was accepted");
+
+    // Every committed id, the stop token included, carries one score; a zero-probability
+    // sampler score is null.
+    const std::vector<ninfer::TokenId> prompt = {1, 2, 3};
+    const std::vector<ninfer::TokenId> ids    = {10, 11, 151645};
+    const std::vector<float> scores = {-0.5F, -std::numeric_limits<float>::infinity(), 0.0F};
+    const TokenTrace scored{
+        .prompt_token_ids = prompt, .token_ids = ids, .scored = true, .token_logprobs = scores};
+    const Json full = Json::parse(
+        make_chat_completion_response("c", "m", 1, "x", "", "stop", {}, nullptr, &scored));
+    failures +=
+        check(full.at("prompt_token_ids") == Json::array({1, 2, 3}) &&
+                  full["choices"][0].at("token_ids") == Json::array({10, 11, 151645}) &&
+                  full["choices"][0].at("token_logprobs") == Json::array({-0.5, nullptr, 0.0}),
+              "token trace wire fields changed");
+    const TokenTrace unscored{.prompt_token_ids = prompt, .token_ids = ids};
+    const Json tool = Json::parse(make_chat_completion_tool_response(
+        "c", "m", 1, "", "", {{.id = "call_1", .name = "f", .arguments_json = "{}"}}, "tool_calls",
+        {}, nullptr, &unscored));
+    failures += check(tool.at("prompt_token_ids") == Json::array({1, 2, 3}) &&
+                          tool["choices"][0].at("token_ids") == Json::array({10, 11, 151645}) &&
+                          !tool["choices"][0].contains("token_logprobs"),
+                      "tool response trace changed");
+    const Json chunk = parse_sse(make_chat_chunk_final("c", "m", 1, "stop", true, {}, &scored));
+    failures +=
+        check(chunk.at("prompt_token_ids") == full.at("prompt_token_ids") &&
+                  chunk["choices"][0].at("token_ids") == full["choices"][0]["token_ids"] &&
+                  chunk["choices"][0].at("token_logprobs") == full["choices"][0]["token_logprobs"],
+              "finish chunk does not carry the trace");
+    const Json bare = Json::parse(make_chat_completion_response("c", "m", 1, "x", "", "stop", {}));
+    failures +=
+        check(!bare.contains("prompt_token_ids") && !bare["choices"][0].contains("token_ids"),
+              "trace fields appear without return_token_ids");
+    return failures;
+}
+
 int test_response_serialization() {
     int failures = 0;
     const CompletionUsage usage{10, 3};
@@ -1260,6 +1328,7 @@ int main() {
     failures += test_capability_and_unknown_field_rejections();
     failures += test_response_serialization();
     failures += test_logprobs();
+    failures += test_token_trace();
     failures += test_tool_response_serialization();
     failures += test_chunk_serialization();
     failures += test_tool_chunk_serialization();

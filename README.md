@@ -83,6 +83,12 @@ the live prefill rate that NInfer streams while it reads the prompt.
 
 Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
 
+- 2026-12-15: Chat Completions returns a token trace for training on rollouts. With
+  `return_token_ids: true`, a response carries the prompt's token ids and every committed token id,
+  stop and tool-call tokens included, plus one score per token when logprobs are on.
+  `logprobs_mode: "sampler"` makes each score the probability the sampler drew the token with,
+  after temperature and the top-k, top-p and min-p cuts.
+  [Token trace](docs/serving.md#token-trace)
 - 2026-12-13: `qwen4-35b-a3b-embedding-1` is on Hugging Face. Its seven-task MTEB average is 0.676
   at full width, against 0.678 for `qwen3.8-27b-embedding-2`, and it embeds 95.5 items/s, 1.8 times
   as many. [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions)
@@ -397,7 +403,9 @@ The serving layer is built for agent traffic:
   Sampling defaults follow the model card and change with the thinking mode.
 - **Token logprobs.** Chat Completions (`logprobs`, `top_logprobs`) and Responses
   (`include: ["message.output_text.logprobs"]`) return the log-probability of each content and
-  reasoning token, with up to 20 alternatives, on every model.
+  reasoning token, with up to 20 alternatives, on every model. Chat Completions can also return
+  every prompt and output token id with a score each, as the model's confidence or as the
+  sampler's draw probability.
 - **Clients see the real limits.** `/v1/models` reports `context_window`, the accepted reasoning
   efforts, and the top-logprobs limit, and Chat Completions responses carry a llama.cpp-compatible
   `timings` block with prefill and decode rates and draft acceptance. `GET /metrics` uses

@@ -465,6 +465,13 @@ bool report_has_activity_impl(const ThroughputReport& report) noexcept {
             delta.kv_growth_curtailed != 0;
 }
 
+TokenTrace token_trace(const GenerationOutcome& outcome, bool scored) {
+    return {.prompt_token_ids = outcome.prompt_token_ids,
+            .token_ids        = outcome.token_ids,
+            .scored           = scored,
+            .token_logprobs   = outcome.token_logprobs};
+}
+
 // A turn hands control to the client only when every call it announced completed; a call the
 // output cut short reports the engine's reason ("length"), as OpenAI does.
 const char* chat_finish_reason(const GenerationOutcome& outcome) {
@@ -1497,14 +1504,16 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             const CompletionUsage usage = usage_with_timings(outcome);
             std::string response_body;
             const auto* scores = request.logprobs ? &outcome.logprobs : nullptr;
+            const TokenTrace trace      = token_trace(outcome, request.logprobs.has_value());
+            const TokenTrace* trace_ptr = request.return_token_ids ? &trace : nullptr;
             if (!outcome.tool_calls.empty()) {
                 response_body = make_chat_completion_tool_response(
                     id, model, created, outcome.text, outcome.reasoning, outcome.tool_calls,
-                    chat_finish_reason(outcome), usage, scores);
+                    chat_finish_reason(outcome), usage, scores, trace_ptr);
             } else {
                 response_body = make_chat_completion_response(
                     id, model, created, outcome.text, outcome.reasoning,
-                    finish_reason_wire(outcome.finish_reason), usage, scores);
+                    finish_reason_wire(outcome.finish_reason), usage, scores, trace_ptr);
             }
             set_owned_content(res, std::move(response_body), prepared.lifetime);
         } catch (const std::exception& e) {
@@ -1516,6 +1525,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
 
     auto stream              = std::make_shared<StreamingRequest>(std::move(prepared));
     const bool include_usage = stream->prepared.include_usage;
+    const bool return_token_ids = request.return_token_ids;
+    const bool scored           = request.logprobs.has_value();
 
     // SSE hints: disable client/proxy caching and reverse-proxy response buffering
     // so tokens flush immediately. Content-Type is set by the chunked provider.
@@ -1524,7 +1535,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
 
     res.set_chunked_content_provider(
         "text/event-stream",
-        [this, stream, id, created, model, include_usage,
+        [this, stream, id, created, model, include_usage, return_token_ids, scored,
          log_context](std::size_t, httplib::DataSink& sink) -> bool {
             if (stream->started) {
                 sink.done();
@@ -1563,10 +1574,11 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                 const GenerationOutcome outcome = service_->run(stream->prepared, &output);
                 log_request_done(log_context, outcome);
                 const CompletionUsage usage = usage_with_timings(outcome);
+                const TokenTrace trace      = token_trace(outcome, scored);
                 write_stream_item(sink, *stream,
-                                  make_chat_chunk_final(id, model, created,
-                                                        chat_finish_reason(outcome), include_usage,
-                                                        usage));
+                                  make_chat_chunk_final(
+                                      id, model, created, chat_finish_reason(outcome),
+                                      include_usage, usage, return_token_ids ? &trace : nullptr));
                 if (include_usage) {
                     write_stream_item(sink, *stream,
                                       make_chat_chunk_usage(id, model, created, usage));

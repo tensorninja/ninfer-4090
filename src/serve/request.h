@@ -220,6 +220,9 @@ struct GenerationRequest {
     bool include_usage  = false;
     // Absent when scoring is off; zero requests just the chosen token.
     std::optional<std::uint32_t> logprobs;
+    LogprobMode logprob_mode = LogprobMode::Model;
+    // Chat Completions only: return the prompt's and the output's token ids.
+    bool return_token_ids = false;
     std::optional<bool> enable_thinking; // non-standard extension; falls back to server default
     std::optional<ReasoningEffort> reasoning_effort;
     std::string reasoning_effort_param = "reasoning_effort";

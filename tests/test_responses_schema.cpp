@@ -359,6 +359,15 @@ int test_explicit_rejections() {
     failures += check(api_code([&] { (void)parse_responses_request(unknown, limits()); }) ==
                           "unknown_parameter",
                       "unknown parameter rejected");
+    // The token trace and the score mode are Chat Completions fields.
+    for (const char* chat_only : {"return_token_ids", "logprobs_mode"}) {
+        Json chat_field = base;
+        chat_field[chat_only] =
+            chat_only == std::string("return_token_ids") ? Json(true) : Json("sampler");
+        failures += check(api_code([&] { (void)parse_responses_request(chat_field, limits()); }) ==
+                              "unknown_parameter",
+                          std::string(chat_only) + " is not a Responses field");
+    }
 
     Json too_small                 = base;
     too_small["max_output_tokens"] = 15;

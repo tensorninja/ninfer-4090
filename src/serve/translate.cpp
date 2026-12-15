@@ -222,6 +222,8 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.routing_hint            = request.prompt_cache_routing_hint;
     options.execution.logprobs                = request.logprobs.has_value();
     options.execution.top_logprobs            = request.logprobs.value_or(0);
+    options.execution.logprob_mode            = request.logprob_mode;
+    options.execution.return_token_ids        = request.return_token_ids;
     if (!request.adapter.empty()) { options.execution.adapter = request.adapter; }
     options.execution.sampling =
         resolve_sampling_overrides(request.sampling, server,
