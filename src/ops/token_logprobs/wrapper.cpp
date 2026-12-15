@@ -4,6 +4,7 @@
 #include "ops/token_logprobs/launch.h"
 #include "ops/token_logprobs/layout.h"
 
+#include <cmath>
 #include <stdexcept>
 
 namespace ninfer::ops {
@@ -53,6 +54,14 @@ void token_logprobs(const Tensor& logits, const Tensor& tokens, const Tensor* ro
         require(rows.top_n[b] >= 0 && rows.top_n[b] <= kTokenLogprobsMaxTop,
                 "token_logprobs: top_n must be in [0,20]");
     }
+    require((rows.sampler & ~rows.enabled) == 0u,
+            "token_logprobs: sampler-mode rows must be scored rows");
+    for (std::int32_t b = 0; b < row_count; ++b) {
+        if (((rows.sampler >> b) & 1u) == 0u) { continue; }
+        const TokenLogprobSampler& s = rows.sampling[b];
+        require(std::isfinite(s.temperature) && std::isfinite(s.top_p) && std::isfinite(s.min_p),
+                "token_logprobs: sampler parameters must be finite");
+    }
     require(tokens.dtype == DType::I32 && tokens.data != nullptr && tokens.numel() == columns &&
                 tokens.is_contiguous(),
             "token_logprobs: tokens must be contiguous I32 with C elements");
@@ -67,6 +76,7 @@ void token_logprobs(const Tensor& logits, const Tensor& tokens, const Tensor* ro
 
     TokenLogprobRows launch_rows = rows;
     launch_rows.enabled &= (1u << row_count) - 1u;
+    launch_rows.sampler &= launch_rows.enabled;
     if (launch_rows.enabled == 0u) { return; }
 
     auto scratch_scope       = workspace.scope();

@@ -8,6 +8,16 @@
 // must lie within kLogprobAbsolute of the FP64 values (the route reduces in FP32 over up to
 // 2.5e5 terms whose logsumexp stays below 64); a non-finite value where a finite one is expected
 // fails.
+//
+// Sampler mode has its own FP64 oracle of the documented sampler distribution: the K leading
+// candidates of the same ranking, weights exp((z_r - z_0) / T), the min_p and top_p cuts over
+// the pre-truncation weight sum, and renormalization over the kept support. The kept support is
+// exact, except that a cut whose FP64 margin is within kBoundaryRelative of its threshold may
+// land one rank either way (the route decides it in FP32); the probabilities must then match the
+// support the route kept. A token outside the support scores -inf, and so may a token whose FP64
+// log probability is below kUnderflowLog, where the FP32 weight underflows. As supplementary
+// evidence, some scored tokens are drawn by ops::sample() itself and must score finitely.
+#include "ninfer/ops/sampling.h"
 #include "ninfer/ops/token_logprobs.h"
 #include "ops/op_tester.h"
 
@@ -28,7 +38,9 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr double kLogprobAbsolute = 1e-4;
+constexpr double kLogprobAbsolute  = 1e-4;
+constexpr double kBoundaryRelative = 1e-5;
+constexpr double kUnderflowLog     = -80.0;
 constexpr std::uint8_t kUntouched = 0x5a;
 
 enum class Pattern { Random, Levels, LaneStructured, SignedZeros, Peaked, Count };
@@ -101,6 +113,54 @@ Oracle oracle(const std::vector<double>& z) {
     return o;
 }
 
+// The sampler distribution of one column under the documented formula, over the oracle ranking.
+struct SamplerOracle {
+    std::vector<double> weight; // w_r for the K candidates
+    std::int32_t support = 0;   // kept ranks
+    bool ambiguous       = false;
+};
+
+SamplerOracle sampler_oracle(const std::vector<double>& z, const Oracle& o,
+                             const ops::TokenLogprobSampler& s) {
+    SamplerOracle out;
+    const auto domain = static_cast<std::int32_t>(z.size());
+    if (s.temperature <= 0.0f) {
+        out.weight  = {1.0};
+        out.support = 1;
+        return out;
+    }
+    const std::int32_t k = std::min(s.top_k > 0 && s.top_k < 20 ? s.top_k : 20, domain);
+    const double t       = static_cast<double>(s.temperature);
+    const double top     = z[static_cast<std::size_t>(o.order[0])];
+    double total         = 0.0;
+    for (std::int32_t r = 0; r < k; ++r) {
+        out.weight.push_back(std::exp(
+            (z[static_cast<std::size_t>(o.order[static_cast<std::size_t>(r)])] - top) / t));
+        total += out.weight.back();
+    }
+    const auto near = [](double a, double b) {
+        return std::fabs(a - b) <= kBoundaryRelative * std::max(std::fabs(b), 1e-30);
+    };
+    const double min_p  = static_cast<double>(s.min_p);
+    const double target = static_cast<double>(s.top_p) * total;
+    double cumulative   = 0.0;
+    for (std::int32_t r = 0; r < k; ++r) {
+        const double w = out.weight[static_cast<std::size_t>(r)];
+        if (min_p > 0.0) {
+            if (near(w, min_p)) { out.ambiguous = true; }
+            if (w < min_p) { break; }
+        }
+        cumulative += w;
+        out.support = r + 1;
+        if (s.top_p < 1.0f) {
+            if (near(cumulative, target)) { out.ambiguous = true; }
+            if (cumulative >= target) { break; }
+        }
+    }
+    out.support = std::max(out.support, 1);
+    return out;
+}
+
 struct ErrorTracker {
     double max_abs = 0.0;
     int failures   = 0;
@@ -116,6 +176,45 @@ struct ErrorTracker {
         max_abs = std::max(max_abs, err);
     }
 };
+
+// Checks one sampler-mode record against the oracle distribution truncated to `support` ranks.
+// Returns the number of mismatches without reporting them.
+int sampler_mismatches(const ops::LogprobRecord& rec, const Oracle& o, const SamplerOracle& so,
+                       std::int32_t support, std::int32_t token, int n, double& max_abs) {
+    if (support < 1 || support > static_cast<std::int32_t>(so.weight.size())) { return 1; }
+    double mass = 0.0;
+    for (std::int32_t r = 0; r < support; ++r) { mass += so.weight[static_cast<std::size_t>(r)]; }
+    const auto log_mu = [&](std::int32_t rank) {
+        return std::log(so.weight[static_cast<std::size_t>(rank)] / mass);
+    };
+    const auto matches = [&](double got, double ref) {
+        if (ref < kUnderflowLog && std::isinf(got) && got < 0) { return true; }
+        if (!std::isfinite(got) || !(std::fabs(got - ref) <= kLogprobAbsolute)) { return false; }
+        max_abs = std::max(max_abs, std::fabs(got - ref));
+        return true;
+    };
+    int mismatches          = 0;
+    std::int32_t token_rank = -1;
+    for (std::int32_t r = 0; r < support; ++r) {
+        if (o.order[static_cast<std::size_t>(r)] == token) { token_rank = r; }
+    }
+    if (token_rank < 0) {
+        mismatches += (std::isinf(rec.lp) && rec.lp < 0) ? 0 : 1;
+    } else if (!matches(rec.lp, log_mu(token_rank))) {
+        ++mismatches;
+    }
+    for (int r = 0; r < ops::kTokenLogprobsMaxTop; ++r) {
+        if (r < std::min(n, support)) {
+            if (rec.top_id[r] != o.order[static_cast<std::size_t>(r)] ||
+                !matches(rec.top_lp[r], log_mu(r))) {
+                ++mismatches;
+            }
+        } else if (rec.top_id[r] != -1 || !(std::isinf(rec.top_lp[r]) && rec.top_lp[r] < 0)) {
+            ++mismatches;
+        }
+    }
+    return mismatches;
+}
 
 int run_case(const Case& c) {
     const std::size_t element  = c.dtype == DType::FP32 ? 4 : 2;
@@ -165,13 +264,50 @@ int run_case(const Case& c) {
     }
 
     DeviceBuffer device_logits = to_device(bytes);
+    Tensor logits(device_logits.p, c.dtype, {c.column_stride, c.columns});
+    logits.ne[0] = c.physical_rows;
+
+    // Sampler rows draw every fourth token with ops::sample() under the row's own parameters
+    // (contiguous logits only, as sample() requires).
+    std::vector<std::uint8_t> drawn(columns, 0);
+    if (c.rows.sampler != 0u && c.column_stride == c.physical_rows) {
+        std::vector<ops::SamplingConfig> configs(columns);
+        std::vector<std::int32_t> positions(columns);
+        for (std::size_t col = 0; col < columns; ++col) {
+            const auto& p  = c.rows.sampling[static_cast<int>(col) / c.rows.cols_per_row];
+            configs[col]   = {.temperature = p.temperature,
+                              .top_k       = p.top_k,
+                              .top_p       = p.top_p,
+                              .min_p       = p.min_p,
+                              .seed        = c.seed};
+            positions[col] = static_cast<std::int32_t>(col) * 7 + 3;
+        }
+        DeviceBuffer device_configs   = to_device(configs);
+        DeviceBuffer device_positions = to_device(positions);
+        DeviceBuffer device_sampled(columns * sizeof(std::int32_t));
+        Tensor sampled(device_sampled.p, DType::I32, {c.columns});
+        Tensor position_tensor(device_positions.p, DType::I32, {c.columns});
+        WorkspaceArena sample_work(std::max<std::size_t>(
+            1, ops::sampling_workspace_capacity_bytes(c.token_domain, c.columns, c.columns)));
+        ops::sample(logits, sampled, c.token_domain,
+                    static_cast<const ops::SamplingConfig*>(device_configs.p), position_tensor,
+                    ops::kSamplePurposeDecode, sample_work, nullptr);
+        cuda_synchronize();
+        const auto draws = from_device<std::int32_t>(device_sampled, columns);
+        for (std::size_t col = 0; col < columns; ++col) {
+            const int row = static_cast<int>(col) / c.rows.cols_per_row;
+            if (((c.rows.sampler >> row) & 1u) != 0u && col % 4 == 0) {
+                tokens[col] = draws[col];
+                drawn[col]  = 1;
+            }
+        }
+    }
+
     DeviceBuffer device_tokens = to_device(tokens);
     DeviceBuffer device_counts = to_device(c.counts.empty() ? std::vector<std::int32_t>{0} : c.counts);
     GuardedDeviceBuffer device_out(columns * sizeof(ops::LogprobRecord));
     device_out.fill(kUntouched);
 
-    Tensor logits(device_logits.p, c.dtype, {c.column_stride, c.columns});
-    logits.ne[0] = c.physical_rows;
     Tensor token_tensor(device_tokens.p, DType::I32, {c.columns});
     Tensor count_tensor(device_counts.p, DType::I32,
                         {std::max<std::int32_t>(1, static_cast<std::int32_t>(c.counts.size()))});
@@ -210,6 +346,36 @@ int run_case(const Case& c) {
         const Oracle& o = expected[col];
         const auto& z   = stored[col];
         errors.check(where + " lse", got[col].lse, o.lse);
+        if (((c.rows.sampler >> row) & 1u) != 0u) {
+            const SamplerOracle so = sampler_oracle(z, o, c.rows.sampling[row]);
+            const int n            = c.rows.top_n[row];
+            double max_abs         = 0.0;
+            int mismatches =
+                sampler_mismatches(got[col], o, so, so.support, tokens[col], n, max_abs);
+            if (mismatches != 0 && so.ambiguous) {
+                for (const std::int32_t alt : {so.support - 1, so.support + 1}) {
+                    double alt_abs = 0.0;
+                    if (sampler_mismatches(got[col], o, so, alt, tokens[col], n, alt_abs) == 0) {
+                        mismatches = 0;
+                        max_abs    = alt_abs;
+                        break;
+                    }
+                }
+            }
+            if (drawn[col] != 0 && !std::isfinite(got[col].lp)) {
+                std::cerr << where << ": sample() drew token " << tokens[col]
+                          << " outside the scored support\n";
+                ++failures;
+            }
+            if (mismatches != 0) {
+                std::cerr << where << ": sampler-mode record disagrees with the oracle (support "
+                          << so.support << ", token " << tokens[col] << ", lp " << got[col].lp
+                          << ")\n";
+                ++failures;
+            }
+            errors.max_abs = std::max(errors.max_abs, max_abs);
+            continue;
+        }
         errors.check(where + " lp", got[col].lp,
                      z[static_cast<std::size_t>(tokens[col])] - o.lse);
         const int n    = c.rows.top_n[row];
@@ -248,6 +414,27 @@ ops::TokenLogprobRows rows_of(std::initializer_list<std::int32_t> top_n, std::ui
     return r;
 }
 
+ops::TokenLogprobRows sampler_rows(ops::TokenLogprobRows rows, std::uint32_t sampler,
+                                   std::initializer_list<ops::TokenLogprobSampler> params) {
+    int b = 0;
+    for (const auto& p : params) { rows.sampling[b++] = p; }
+    rows.sampler = sampler;
+    return rows;
+}
+
+// The RL configuration (T=1, no filters), the presets the families ship, greedy, and cuts that
+// trim the candidates to a few ranks.
+const std::initializer_list<ops::TokenLogprobSampler> kSamplerParams = {
+    {.temperature = 1.0f, .top_k = 0, .top_p = 1.0f, .min_p = 0.0f},
+    {.temperature = 0.7f, .top_k = 20, .top_p = 0.95f, .min_p = 0.0f},
+    {.temperature = 1.0f, .top_k = 5, .top_p = 1.0f, .min_p = 0.0f},
+    {.temperature = 0.6f, .top_k = 0, .top_p = 0.8f, .min_p = 0.05f},
+    {.temperature = 0.0f, .top_k = 0, .top_p = 1.0f, .min_p = 0.0f},
+    {.temperature = 1.3f, .top_k = 1, .top_p = 1.0f, .min_p = 0.0f},
+    {.temperature = 1.0f, .top_k = 50, .top_p = 0.5f, .min_p = 0.0f},
+    {.temperature = 1.0f, .top_k = 0, .top_p = 1.0f, .min_p = 0.2f},
+};
+
 int workspace_contract() {
     int failures = 0;
     const auto throws = [](auto&& call) {
@@ -283,25 +470,134 @@ int main() {
     constexpr std::int32_t kQwenRows = 248320, kQwenDomain = 248077;
     constexpr std::int32_t kInklingRows = 201024, kInklingDomain = 200058;
     const std::vector<Case> cases = {
-        {"qwen bf16 C=1 top20", DType::BF16, kQwenRows, kQwenDomain, kQwenRows, 1,
-         rows_of({20}, 0x1u, 1), {}, 11},
-        {"qwen bf16 C=4 MTP row, counts skip", DType::BF16, kQwenRows, kQwenDomain, kQwenRows, 4,
-         rows_of({20}, 0x1u, 4), {2}, 12},
-        {"qwen bf16 C=8 mixed rows", DType::BF16, kQwenRows, kQwenDomain, kQwenRows, 8,
-         rows_of({0, 1, 5, 20, 20, 3, 0, 7}, 0xfbu, 1), {}, 13},
-        {"qwen bf16 C=64 8x8 top20 strided", DType::BF16, kQwenRows, kQwenDomain, kQwenRows + 40,
-         64, rows_of({20, 20, 20, 20, 20, 20, 20, 20}, 0xffu, 8), {}, 14},
-        {"inkling fp32 C=1 top0", DType::FP32, kInklingRows, kInklingDomain, kInklingRows, 1,
-         rows_of({0}, 0x1u, 1), {}, 21},
-        {"inkling fp32 C=8 mixed rows", DType::FP32, kInklingRows, kInklingDomain, kInklingRows, 8,
-         rows_of({20, 0, 2, 20, 9, 20, 1, 13}, 0xdfu, 1), {}, 22},
-        {"inkling fp32 C=64 DSpark counts, strided", DType::FP32, kInklingRows, kInklingDomain,
-         kInklingRows + 32, 64, rows_of({20, 0, 3, 20, 7, 20, 1, 15}, 0xffu, 8),
-         {8, 1, 3, 0, 8, 5, 2, 7}, 23},
-        {"inkling fp32 C=4 top20", DType::FP32, kInklingRows, kInklingDomain, kInklingRows, 4,
-         rows_of({20, 20, 20, 20}, 0xfu, 1), {}, 24},
-        {"small domain 13 of 64 top20", DType::BF16, 64, 13, 64, 2, rows_of({20, 5}, 0x3u, 1), {},
+        {"qwen bf16 C=1 top20",
+         DType::BF16,
+         kQwenRows,
+         kQwenDomain,
+         kQwenRows,
+         1,
+         rows_of({20}, 0x1u, 1),
+         {},
+         11},
+        {"qwen bf16 C=4 MTP row, counts skip",
+         DType::BF16,
+         kQwenRows,
+         kQwenDomain,
+         kQwenRows,
+         4,
+         rows_of({20}, 0x1u, 4),
+         {2},
+         12},
+        {"qwen bf16 C=8 mixed rows",
+         DType::BF16,
+         kQwenRows,
+         kQwenDomain,
+         kQwenRows,
+         8,
+         rows_of({0, 1, 5, 20, 20, 3, 0, 7}, 0xfbu, 1),
+         {},
+         13},
+        {"qwen bf16 C=64 8x8 top20 strided",
+         DType::BF16,
+         kQwenRows,
+         kQwenDomain,
+         kQwenRows + 40,
+         64,
+         rows_of({20, 20, 20, 20, 20, 20, 20, 20}, 0xffu, 8),
+         {},
+         14},
+        {"inkling fp32 C=1 top0",
+         DType::FP32,
+         kInklingRows,
+         kInklingDomain,
+         kInklingRows,
+         1,
+         rows_of({0}, 0x1u, 1),
+         {},
+         21},
+        {"inkling fp32 C=8 mixed rows",
+         DType::FP32,
+         kInklingRows,
+         kInklingDomain,
+         kInklingRows,
+         8,
+         rows_of({20, 0, 2, 20, 9, 20, 1, 13}, 0xdfu, 1),
+         {},
+         22},
+        {"inkling fp32 C=64 DSpark counts, strided",
+         DType::FP32,
+         kInklingRows,
+         kInklingDomain,
+         kInklingRows + 32,
+         64,
+         rows_of({20, 0, 3, 20, 7, 20, 1, 15}, 0xffu, 8),
+         {8, 1, 3, 0, 8, 5, 2, 7},
+         23},
+        {"inkling fp32 C=4 top20",
+         DType::FP32,
+         kInklingRows,
+         kInklingDomain,
+         kInklingRows,
+         4,
+         rows_of({20, 20, 20, 20}, 0xfu, 1),
+         {},
+         24},
+        {"small domain 13 of 64 top20",
+         DType::BF16,
+         64,
+         13,
+         64,
+         2,
+         rows_of({20, 5}, 0x3u, 1),
+         {},
          31},
+        {"sampler qwen bf16 C=8 every preset",
+         DType::BF16,
+         kQwenRows,
+         kQwenDomain,
+         kQwenRows,
+         8,
+         sampler_rows(rows_of({20, 0, 5, 20, 3, 20, 1, 10}, 0xffu, 1), 0xffu, kSamplerParams),
+         {},
+         41},
+        {"sampler qwen bf16 C=32 MTP rows, counts",
+         DType::BF16,
+         kQwenRows,
+         kQwenDomain,
+         kQwenRows,
+         32,
+         sampler_rows(rows_of({20, 4, 0, 20, 20, 2, 20, 7}, 0xffu, 4), 0xffu, kSamplerParams),
+         {4, 2, 1, 3, 4, 4, 2, 1},
+         42},
+        {"sampler inkling fp32 C=64 DSpark mixed modes",
+         DType::FP32,
+         kInklingRows,
+         kInklingDomain,
+         kInklingRows,
+         64,
+         sampler_rows(rows_of({20, 0, 3, 20, 7, 20, 1, 15}, 0xffu, 8), 0xa5u, kSamplerParams),
+         {8, 1, 3, 2, 8, 5, 2, 7},
+         43},
+        {"sampler strided fp32 C=8",
+         DType::FP32,
+         kInklingRows,
+         kInklingDomain,
+         kInklingRows + 32,
+         8,
+         sampler_rows(rows_of({20, 1, 2, 3, 4, 5, 6, 7}, 0xffu, 1), 0xffu, kSamplerParams),
+         {},
+         44},
+        {"sampler small domain 13 of 64",
+         DType::BF16,
+         64,
+         13,
+         64,
+         2,
+         sampler_rows(rows_of({20, 5}, 0x3u, 1), 0x3u,
+                      {{.temperature = 1.0f, .top_k = 0, .top_p = 1.0f, .min_p = 0.0f},
+                       {.temperature = 0.8f, .top_k = 0, .top_p = 0.9f, .min_p = 0.0f}}),
+         {},
+         45},
     };
 
     int failures = workspace_contract();

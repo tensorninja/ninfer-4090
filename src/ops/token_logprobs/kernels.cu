@@ -2,8 +2,9 @@
 // Match: validated BF16 or FP32 logits with unit element stride, C <= 64 and a token domain within
 // kTokenLogprobsMaxTokenDomain.
 // Algorithm: one block per (4096-token tile, column) reduces an FP32 max and shifted exp-sum and,
-// for rows that ask for alternatives, ranks the tile's top-n keys; one block per column then
-// merges the tiles. Ranking uses sample()'s exact (value, lower id) keys.
+// for rows that ask for alternatives or score in sampler mode, ranks the tile's leading keys; one
+// block per column then merges the tiles. Ranking uses sample()'s exact (value, lower id) keys,
+// and a sampler-mode column renormalizes its candidates with sample()'s own support routine.
 #include "ops/token_logprobs/launch.h"
 
 #include "core/device.h"
@@ -15,6 +16,9 @@
 
 namespace ninfer::ops::detail {
 namespace {
+
+static_assert(kTokenLogprobsMaxTop == kSamplerCandidateCap,
+              "sampler-mode scores rank every sample() candidate");
 
 using Key                   = unsigned long long;
 constexpr unsigned kFull    = 0xffffffffu;
@@ -169,14 +173,34 @@ __device__ __forceinline__ float block_sum(float v, float* shared) {
     return r;
 }
 
-// Returns the row's top_n when column `col` is scored, or -1.
-__device__ __forceinline__ int column_top_n(int col, const TokenLogprobRows& rows,
-                                            const std::int32_t* row_counts) {
-    const int row = col / rows.cols_per_row;
-    const int j   = col - row * rows.cols_per_row;
-    if (((rows.enabled >> row) & 1u) == 0u) { return -1; }
-    if (row_counts != nullptr && j >= row_counts[row]) { return -1; }
-    return rows.top_n[row];
+// How one column is scored: `top_n` alternatives (-1 when the column is not scored) and the
+// `ranked` leading keys it needs, which a sampler-mode row raises to its candidate count.
+struct ColumnScore {
+    int top_n    = -1;
+    int ranked   = 0;
+    int row      = 0;
+    bool sampler = false;
+};
+
+__device__ __forceinline__ ColumnScore column_score(int col, const TokenLogprobRows& rows,
+                                                    const std::int32_t* row_counts,
+                                                    std::int32_t token_domain) {
+    ColumnScore score;
+    score.row   = col / rows.cols_per_row;
+    const int j = col - score.row * rows.cols_per_row;
+    if (((rows.enabled >> score.row) & 1u) == 0u) { return score; }
+    if (row_counts != nullptr && j >= row_counts[score.row]) { return score; }
+    score.top_n   = rows.top_n[score.row];
+    score.ranked  = score.top_n;
+    score.sampler = ((rows.sampler >> score.row) & 1u) != 0u;
+    if (score.sampler) {
+        const TokenLogprobSampler& s = rows.sampling[score.row];
+        SamplingConfig cfg;
+        cfg.top_k     = s.top_k;
+        const int cap = s.temperature > 0.0f ? sampling_candidate_cap(cfg, token_domain) : 1;
+        score.ranked  = max(score.ranked, cap);
+    }
+    return score;
 }
 
 template <typename Logit>
@@ -184,10 +208,11 @@ __launch_bounds__(kLogprobBlock) __global__
     void token_logprobs_tile_kernel(const Logit* logits, std::int64_t column_stride,
                                     const std::int32_t* row_counts, TokenLogprobRows rows,
                                     std::int32_t token_domain, TokenLogprobsWorkspace workspace) {
-    const int tile = static_cast<int>(blockIdx.x);
-    const int col  = static_cast<int>(blockIdx.y);
-    const int n    = column_top_n(col, rows, row_counts);
-    if (n < 0) { return; }
+    const int tile          = static_cast<int>(blockIdx.x);
+    const int col           = static_cast<int>(blockIdx.y);
+    const ColumnScore score = column_score(col, rows, row_counts, token_domain);
+    if (score.top_n < 0) { return; }
+    const int n = score.ranked;
 
     __shared__ float reduce[kLogprobWarps];
     __shared__ RankScratch rank;
@@ -236,12 +261,17 @@ __launch_bounds__(kLogprobBlock) __global__
                                         const std::int32_t* row_counts, TokenLogprobRows rows,
                                         std::int32_t token_domain,
                                         TokenLogprobsWorkspace workspace, LogprobRecord* out) {
-    const int col = static_cast<int>(blockIdx.x);
-    const int n   = column_top_n(col, rows, row_counts);
-    if (n < 0) { return; }
+    const int col           = static_cast<int>(blockIdx.x);
+    const ColumnScore score = column_score(col, rows, row_counts, token_domain);
+    if (score.top_n < 0) { return; }
+    const int n = score.ranked;
 
     __shared__ float reduce[kLogprobWarps];
     __shared__ RankScratch rank;
+    __shared__ float cand_val[kTokenLogprobsMaxTop];
+    __shared__ int cand_idx[kTokenLogprobsMaxTop];
+    __shared__ float prob[kTokenLogprobsMaxTop];
+    __shared__ int n_support;
 
     const int tiles         = workspace.tiles;
     const float* tile_max   = workspace.tile_max + col * tiles;
@@ -280,11 +310,61 @@ __launch_bounds__(kLogprobBlock) __global__
         }
         top = block_top_n(keys, n, rank);
     }
+    if (!score.sampler) {
+        if (threadIdx.x < static_cast<unsigned>(kTokenLogprobsMaxTop)) {
+            const int r = static_cast<int>(threadIdx.x);
+            if (r < n && top != 0ull) {
+                record.top_id[r] = sampling_key_index(top);
+                record.top_lp[r] = sampling_key_float(top) - lse;
+            } else {
+                record.top_id[r] = -1;
+                record.top_lp[r] = -CUDART_INF_F;
+            }
+        }
+        return;
+    }
+
+    // Sampler mode: the ranked keys are sample()'s candidates in its order, and
+    // sampling_normalize_support() is the routine sample() itself runs on them, so the support
+    // and its FP32 probabilities are the ones the draw used.
+    if (threadIdx.x < static_cast<unsigned>(n)) {
+        cand_val[threadIdx.x] = sampling_key_float(top);
+        cand_idx[threadIdx.x] = sampling_key_index(top);
+    }
+    __syncthreads();
+    const TokenLogprobSampler& s = rows.sampling[score.row];
+    if (s.temperature > 0.0f) {
+        SamplingConfig cfg;
+        cfg.temperature = s.temperature;
+        cfg.top_k       = s.top_k;
+        cfg.top_p       = s.top_p;
+        cfg.min_p       = s.min_p;
+        sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support,
+                                   sampling_candidate_cap(cfg, token_domain));
+    } else {
+        if (threadIdx.x == 0) {
+            prob[0]   = 1.0f;
+            n_support = 1;
+        }
+        __syncthreads();
+    }
+    const int support = n_support;
+    if (threadIdx.x == 0) {
+        const std::int32_t token = tokens[col];
+        float lp                 = -CUDART_INF_F;
+        for (int j = 0; j < support; ++j) {
+            if (cand_idx[j] == token) {
+                lp = logf(prob[j]);
+                break;
+            }
+        }
+        record.lp = lp;
+    }
     if (threadIdx.x < static_cast<unsigned>(kTokenLogprobsMaxTop)) {
         const int r = static_cast<int>(threadIdx.x);
-        if (r < n && top != 0ull) {
-            record.top_id[r] = sampling_key_index(top);
-            record.top_lp[r] = sampling_key_float(top) - lse;
+        if (r < score.top_n && r < support) {
+            record.top_id[r] = cand_idx[r];
+            record.top_lp[r] = logf(prob[r]);
         } else {
             record.top_id[r] = -1;
             record.top_lp[r] = -CUDART_INF_F;

@@ -16,11 +16,22 @@ inline constexpr std::int32_t kTokenLogprobsMaxColumns = 64;
 // Largest token domain the route represents (its final merge holds every tile candidate).
 inline constexpr std::int32_t kTokenLogprobsMaxTokenDomain = 417792;
 
+// The sample() parameters of one row that a sampler-mode score reproduces. Penalties are not
+// represented: a sampler-mode score describes a draw without presence or frequency penalties.
+struct TokenLogprobSampler {
+    float temperature  = 0.0F; // <= 0 => greedy argmax
+    std::int32_t top_k = 0;    // <= 0 or >= 20 => 20 candidates
+    float top_p        = 1.0F; // >= 1 => disabled
+    float min_p        = 0.0F; // <= 0 => disabled
+};
+
 // By-value per-row request. Column c belongs to row c / cols_per_row at position
 // c % cols_per_row.
 struct TokenLogprobRows {
     std::int32_t top_n[kTokenLogprobsMaxRows] = {}; // each in [0,20]
     std::uint32_t enabled                     = 0;  // bit b set: row b is scored
+    std::uint32_t sampler                     = 0;  // bit b set: row b scores in sampler mode
+    TokenLogprobSampler sampling[kTokenLogprobsMaxRows] = {}; // read for sampler-mode rows only
     std::int32_t cols_per_row                 = 1;
 };
 
@@ -46,6 +57,19 @@ struct TokenLogprobRows {
  *       equal values (the order sample() uses), and (-1, -inf) for every later slot.
  *   The committed token is scored whether or not it ranks among the top n.
  *
+ *   Sampler mode (bit b of rows.sampler set) replaces lp and the alternatives with the
+ *   distribution sample() draws from for this column without penalties, using S =
+ *   rows.sampling[b]. With S.temperature <= 0, mu puts mass 1 on v_0, the argmax. Otherwise let
+ *   K = min(S.top_k in [1,19] ? S.top_k : 20, token_domain) and, for r < K in the order above,
+ *     w_r = exp(z_{v_r} / S.temperature - z_{v_0} / S.temperature),  W = sum_{r<K} w_r.
+ *   The support keeps ranks r < m, where m is the largest count such that every kept rank has
+ *   w_r >= S.min_p * w_0 (when S.min_p > 0) and, when S.top_p < 1, m stops at the first rank
+ *   whose cumulative weight reaches S.top_p * W; m >= 1. Then mu(v_r) = w_r / sum_{j<m} w_j for
+ *   r < m and mu(v) = 0 for every other v, and
+ *     out[c].lp = log mu(t)  (-inf when t is outside the support)
+ *     (top_id[r], top_lp[r]) = (v_r, log mu(v_r)) for r < min(n, m), (-1, -inf) after.
+ *   out[c].lse keeps its model-mode value.
+ *
  * Logical shapes:
  *   logits [physical_rows,C] with column stride logits.nb[1]; tokens I32 with C elements;
  *   row_counts I32 with C/P elements or null; out LogprobRecord[C]. 1 <= C <= 64, C % P == 0,
@@ -54,11 +78,13 @@ struct TokenLogprobRows {
  * Supported domain:
  *   BF16 or FP32 logits with unit element stride and any column stride of at least
  *   physical_rows elements. Logits in the token domain are finite. tokens[c] is in
- *   [0,token_domain) for every scored column.
+ *   [0,token_domain) for every scored column. rows.sampler is a subset of rows.enabled.
  *
  * Numeric:
  *   float(.) is the exact FP32 value of the stored element, and +0 equals -0. Ranking is exact;
- *   lp, lse and top_lp carry FP32 reduction error. Rows [token_domain,physical_rows) are padding
+ *   lp, lse and top_lp carry FP32 reduction error. A sampler-mode support and its probabilities
+ *   are the FP32 values sample() computes for the same column and parameters, so a token
+ *   sample() drew is always inside the support. Rows [token_domain,physical_rows) are padding
  *   and are never read.
  *
  * Effects:
