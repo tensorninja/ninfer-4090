@@ -1,5 +1,6 @@
 #include "product/vision_options.h"
 #include "options.h"
+#include "product/cache_options.h"
 #include "product/prefix_checkpoint_options.h"
 #include "product/speculative_options.h"
 
@@ -54,15 +55,6 @@ float parse_float(const char* text, std::string_view label, float minimum, float
     return static_cast<float>(value);
 }
 
-KvCacheStorage parse_kv_cache(std::string_view text) {
-    if (text == "bf16") { return KvCacheStorage::BFloat16; }
-    if (text == "int8") { return KvCacheStorage::Int8Group64; }
-    if (text == "rk8v4") { return KvCacheStorage::RotatedInt8KeyInt4ValueGroup64; }
-    if (text == "rk4v4") { return KvCacheStorage::RotatedInt4KeyInt4ValueGroup64; }
-    if (text == "rk2v4-e8") { return KvCacheStorage::RK2V4E8; }
-    throw std::invalid_argument("invalid kv-dtype: " + std::string(text));
-}
-
 KvCapacityPolicy parse_kv_capacity(const char* text) {
     if (std::string_view(text) == "auto") { return KvCapacityPolicy::automatic(); }
     return KvCapacityPolicy::explicit_capacity(parse_u32(text, "kv-capacity"));
@@ -73,14 +65,6 @@ ReasoningEffort parse_reasoning_effort(std::string_view text) {
     if (text == "medium") { return ReasoningEffort::Medium; }
     if (text == "xhigh") { return ReasoningEffort::XHigh; }
     throw std::invalid_argument("invalid reasoning-effort: " + std::string(text));
-}
-
-ContinuationCacheTiers parse_continuation_cache_tiers(std::string_view text) {
-    if (text == "off") { return ContinuationCacheTiers::Off; }
-    if (text == "l1") { return ContinuationCacheTiers::L1; }
-    if (text == "l1-l2") { return ContinuationCacheTiers::L1L2; }
-    if (text == "l1-l2-l3") { return ContinuationCacheTiers::L1L2L3; }
-    throw std::invalid_argument("invalid continuation-cache: " + std::string(text));
 }
 
 ContinuationCachePolicy parse_continuation_cache_policy(std::string_view text) {
@@ -229,7 +213,7 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--device") {
             options.device = parse_device(value(arg));
         } else if (arg == "--kv-dtype") {
-            options.kv_cache = parse_kv_cache(value(arg));
+            options.kv_cache = product::parse_kv_cache_storage(value(arg));
         } else if (arg == "--spec") {
             options.speculative.backend = product::parse_speculative_backend(value(arg));
         } else if (arg == "--draft-tokens") {
@@ -281,7 +265,7 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--prefix-checkpoint-policy") {
             options.prefix_checkpoint_policy = product::parse_prefix_checkpoint_policy(value(arg));
         } else if (arg == "--continuation-cache") {
-            options.continuation_cache.tiers = parse_continuation_cache_tiers(value(arg));
+            options.continuation_cache.tiers = product::parse_continuation_cache_tiers(value(arg));
             continuation_tiers_explicit = true;
         } else if (arg == "--continuation-cache-policy") {
             options.continuation_cache.policy = parse_continuation_cache_policy(value(arg));

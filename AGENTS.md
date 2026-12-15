@@ -163,6 +163,14 @@ On Qwen4, `Engine::weight_table()` lends in-process callers read-only views of f
 and mapped-host weights, including the PLE table. With Vision and MTP off, the planes match
 the training-base export. Other packages return an empty span.
 
+The opt-in `ninfer` Python module (`NINFER_BUILD_PYTHON`) runs the public Engine inside a Python
+process such as a LoRA trainer. It takes the serving flags that matter for rollouts, submits
+token-id or chat-message generations with seeds, adapters and token traces, reloads adapters,
+lists models with fingerprints, and exposes the weight table as DLPack views. A view keeps the
+Engine alive. The module links a private static CUDA runtime and shares the device's primary
+context with PyTorch. With prefix reuse and the continuation cache off, its results equal the same
+Chat Completions request. `docs/python.md` owns its interface.
+
 Inkling 2 Mini, Qwen3.8-27B and Qwen4-35B-A3B discover externally trained LoRA adapters at
 startup in `--lora-dir`. Requests select an adapter by name. The pool is unbounded and costs no
 device memory of its own. `--lora-slots` fixes the number of device slabs. Each covers the union
@@ -318,6 +326,8 @@ routing map, not a mandatory reading list:
 - `docs/cli.md`: CLI input, output, sampling, MTP/DFlash/DSpark, and runtime options;
 - `docs/serving.md`: OpenAI generation/Decisions/Embeddings, Anthropic and TypeSafe HTTP behavior,
   prefix-reuse paths, and slot endpoints;
+- `docs/python.md`: the in-process `ninfer` Python module, its build, generation, adapter reload
+  and weight views;
 - `docs/continuation-cache.md`: L1/L2/L3 tier semantics, session routing, stable-prefix aliases,
   persistence formats, identity gating, sizing, and metrics;
 - `docs/performance.md`: published performance methodology and results, including the `sm_89`
@@ -489,8 +499,12 @@ them, but must update the corresponding active authorities and affected implemen
   are package-owned persistent state, and serving
   owns the model-name route table. The family Program drives `runtime::lora::SlotResidency` with
   its lane facts; the executor decides only when to ask for it.
-- `src/serve` owns protocol translation and transport. CLI, server, and benchmark call only the
-  public Engine for inference.
+- `src/serve` owns protocol translation and transport. CLI, server, benchmark and Python module
+  call only the public Engine for inference.
+- `apps/python` owns the `ninfer` Python module: Python values to Engine options, prompts and
+  request options, GIL release around blocking calls, and DLPack views of the weight table that
+  share ownership of the Engine. `src/product/cache_options.h` holds the KV and continuation-tier
+  names the CLI, server and module parse.
 - `tools/convert/<target>`, `tools/reference/<target>`, and `tools/parity/<target>` remain
   target-private conversion, correctness, and diagnostic implementations. For Inkling these are
   `tools/convert/inkling2_mini`, the FP32 oracle `tools/reference/inkling2_mini`, and the

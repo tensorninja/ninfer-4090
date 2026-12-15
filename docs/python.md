@@ -1,0 +1,127 @@
+# Python module
+
+The `ninfer` extension module runs the public Engine inside a Python process. A trainer can
+generate rollouts with token ids and scores, reload a LoRA adapter after an update, and read the
+frozen weights as zero-copy PyTorch tensors from the same GPU allocation the Engine uses. It is
+the Engine route that `ninfer-serve` uses, without HTTP.
+
+## Build
+
+The module is opt-in. Configure with the interpreter that will import it and nanobind's CMake
+package:
+
+```bash
+python -m venv /path/to/nanobind-venv && /path/to/nanobind-venv/bin/pip install nanobind
+cmake -S . -B build-py -G Ninja -DCMAKE_CUDA_ARCHITECTURES=89 \
+  -DNINFER_BUILD_PYTHON=ON -DPython_EXECUTABLE=$(which python) \
+  -Dnanobind_DIR=$(/path/to/nanobind-venv/bin/python -m nanobind --cmake_dir)
+cmake --build build-py --target ninfer_python
+export PYTHONPATH=$PWD/build-py/apps/python
+```
+
+`NINFER_BUILD_PYTHON` compiles every archive as position-independent code and links the static
+CUDA runtime into all binaries of that build tree. The module keeps that runtime's symbols
+private, so it does not conflict with the runtime PyTorch ships. Import order does not matter.
+
+## Engine
+
+```python
+import ninfer
+
+engine = ninfer.Engine(
+    "models/qwen4_35b_a3b.ninfer",
+    max_context=8192, max_concurrency=8, kv_cache="rk4v4",
+    spec="none", vision="off",
+    lora_dir="adapters", lora_slots=1,
+    continuation_cache="off", continuation_cache_dir="cache",
+    prefix_reuse=False,
+)
+```
+
+The keywords mirror the `ninfer-serve` flags: `device`, `max_context`, `kv_capacity` (default
+`max_context`), `max_concurrency`, `max_pending_requests`, `pending_timeout_ms`, `prefill_chunk`,
+`kv_cache` (`bf16`, `int8`, `rk8v4`, `rk4v4`, `rk2v4-e8`), `spec` (`none`, `mtp`, `dflash`,
+`dspark`) with `draft_tokens`, `vision` (`off`, `on`, `dynamic`; omitted selects Auto),
+`lora_dir`, `lora_slots`, `lora_rank`, `continuation_cache` (`off`, `l1`, `l1-l2`, `l1-l2-l3`),
+`continuation_cache_dir`, `prefix_reuse`, `repetition_guard` and `cuda_graph`. As with the server,
+a cache directory without explicit tiers selects `l1-l2-l3`. The directory also holds the artifact
+fingerprint records, so `continuation_cache="off"` with a directory still skips the SHA-256 scan
+of an unchanged artifact on later loads.
+
+The constructor, generation waits and `reload_adapter` release the GIL. `engine.close()` drops the
+module's reference; the Engine is destroyed when the last weight view or pending handle that holds
+it is gone.
+
+## Generation
+
+`engine.submit(prompt, **options)` queues one request and returns a `GenerationHandle` at once;
+`handle.wait()` blocks without the GIL and returns a `GenerationResult`. Submit a whole group
+before waiting: the Engine runs up to `max_concurrency` of them per decode round and queues the
+rest, up to `max_pending_requests`.
+
+`prompt` is either a list of token ids, prefilled as given, or a list of chat messages in the
+Chat Completions shape (`role`, string or text-part `content`, `reasoning_content`, `tool_calls`,
+`tool_call_id`), rendered by the model's frontend. Media parts are not accepted.
+
+| Keyword | Meaning |
+|---|---|
+| `max_tokens` | output limit; 0 leaves only the context limit |
+| `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty` | sampling overrides; omitted fields use the model preset |
+| `seed` | sampling seed; omitted draws a fresh one, reported in `handle.sampling["seed"]` |
+| `adapter` | pool adapter name; omitted selects the base weights |
+| `logprobs`, `top_logprobs`, `logprob_mode` | score every generated token under `"model"` or `"sampler"` ([token trace](serving.md#token-trace)) |
+| `return_token_ids` | fill `prompt_token_ids` |
+| `stop`, `stop_token_ids` | extra stop strings and token ids |
+| `enable_thinking`, `reasoning_effort`, `preserve_thinking`, `tools` | chat only; `tools` takes JSON strings of OpenAI function tools |
+
+`reasoning_effort` follows Chat Completions: `"none"` (and on Qwen4 `"minimal"`) turns thinking
+off, and other names or numbers must be supported by the loaded frontend. A token-id prompt uses
+the thinking sampling preset, so a sampled request in sampler mode passes both penalties as 0.
+
+`GenerationResult` has `prompt_token_ids`, `token_ids` (every committed token, stop and control
+tokens included), `token_logprobs` (one score per entry of `token_ids`), `content`, `reasoning`,
+`tool_calls`, `finish_reason` (`output_limit`, `context_capacity`, `stop_token`, `stop_string`,
+`cancelled`, `repetition_cycle`), `prompt_tokens`, `reused_prompt_tokens`, `slot` and `timings`.
+
+With prefix reuse and the continuation cache off, a request through the module equals the same
+request through Chat Completions: the same prompt ids, token ids, scores and text.
+
+Errors from the Engine raise `ninfer.RequestError` with a `kind` such as `overloaded`,
+`unknown_adapter` or `incompatible_options`; invalid options raise `ValueError`. Ctrl-C during a
+wait on the main thread cancels that request.
+
+## Adapters
+
+`engine.models()` lists the base model and every pool adapter with its `fingerprint` (the
+lowercase SHA-256 of the file). `engine.reload_adapter(name)` behaves like
+`POST /v1/adapters/{model}/reload`: it re-reads the adapter's startup file after earlier requests
+on it finish and returns `id`, `kind`, `fingerprint`, `rank` and `sites`. It raises
+`ninfer.AdapterReloadError` with a `reason` of `unknown_adapter`, `profile_mismatch` or
+`invalid_file`.
+
+## Weight views
+
+`engine.weight_table()` returns the Engine's frozen weight objects (Qwen4-35B-A3B only; other
+targets return an empty list). Each `WeightObject` has `name`, `format`, the logical `shape`,
+`placement` (`device` or `mapped_host`), `base` and `bytes`, and `planes`. Each `WeightPlane` has
+the export `key`, `suffix`, `dtype`, `shape`, `offset_bytes` and `row_pitch_bytes`, and implements
+the DLPack protocol:
+
+```python
+import torch
+
+planes = {p.key: torch.from_dlpack(p) for obj in engine.weight_table() for p in obj.planes}
+```
+
+A device plane becomes a CUDA tensor on the Engine's device; its stride along axis 0 is
+`row_pitch_bytes`. The keys and bytes match the training-base export
+(`tools/convert/qwen4_35b_a3b/export_training_base.py`). Mapped-host planes, such as the PLE
+table, are CPU tensors over pinned memory; `weight_table(mapped_host_device="cuda")` returns
+CUDA tensors over the same pages instead, for GPU gathers across PCIe.
+
+The views are read-only by contract: the Engine reads the same bytes, and nothing checks for
+writes. Every view keeps the Engine alive. Before the Engine frees the weights, it waits for all
+work on the device, PyTorch's streams included.
+
+NInfer and PyTorch share the device's primary context, so pointers from either are valid in the
+other's kernels.

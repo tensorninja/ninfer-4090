@@ -1243,6 +1243,11 @@ adds the optional Qwen3.6-35B-A3B package.
 The dashboard is a separate web build. Run `bun install` and `bun run build` in `apps/web`, then
 add `--web-dir apps/web/dist` to the server command.
 
+`-DNINFER_BUILD_PYTHON=ON` adds the `ninfer` Python module, which runs the Engine inside a
+Python process such as a LoRA trainer. It returns rollouts with token ids and scores, reloads
+adapters, and lends the frozen weights to PyTorch without a copy. See
+[Python module](docs/python.md).
+
 ## Inkling 2 Mini
 
 Inkling 2 Mini is a looped mixture-of-experts model. Its 24 stored layers make 48 layer visits per
@@ -1606,6 +1611,7 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
 - [HTTP serving](docs/serving.md): every endpoint, streaming, prefix reuse, decisions, embeddings,
   and errors.
 - [CLI](docs/cli.md): the `ninfer` command-line runner.
+- [Python module](docs/python.md): the Engine inside a Python process, with zero-copy weight views.
 - [Tiered continuation cache](docs/continuation-cache.md): tiers, session routing, and persistence.
 - [Performance](docs/performance.md): methods and results.
 - [Dashboard](docs/dashboard.md): panels, telemetry, and the playgrounds.

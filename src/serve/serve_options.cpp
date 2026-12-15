@@ -1,5 +1,6 @@
 #include "product/vision_options.h"
 #include "serve/serve_options.h"
+#include "product/cache_options.h"
 #include "product/prefix_checkpoint_options.h"
 #include "product/speculative_options.h"
 
@@ -51,29 +52,11 @@ std::uint64_t parse_u64(const char* text, const char* label) {
     return static_cast<std::uint64_t>(value);
 }
 
-KvCacheStorage parse_kv_dtype(const char* text) {
-    const std::string value(text);
-    if (value == "bf16") { return KvCacheStorage::BFloat16; }
-    if (value == "int8") { return KvCacheStorage::Int8Group64; }
-    if (value == "rk8v4") { return KvCacheStorage::RotatedInt8KeyInt4ValueGroup64; }
-    if (value == "rk4v4") { return KvCacheStorage::RotatedInt4KeyInt4ValueGroup64; }
-    if (value == "rk2v4-e8") { return KvCacheStorage::RK2V4E8; }
-    throw std::invalid_argument("invalid kv-dtype: " + value);
-}
-
 KvCapacityPolicy parse_kv_capacity(const char* text) {
     if (std::string_view(text) == "auto") { return KvCapacityPolicy::automatic(); }
     const int value = parse_nonnegative_int(text, "kv-capacity");
     if (value == 0) { throw std::invalid_argument("--kv-capacity must be positive"); }
     return KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(value));
-}
-
-ContinuationCacheTiers parse_continuation_cache_tiers(std::string_view value) {
-    if (value == "off") { return ContinuationCacheTiers::Off; }
-    if (value == "l1") { return ContinuationCacheTiers::L1; }
-    if (value == "l1-l2") { return ContinuationCacheTiers::L1L2; }
-    if (value == "l1-l2-l3") { return ContinuationCacheTiers::L1L2L3; }
-    throw std::invalid_argument("invalid continuation-cache: " + std::string(value));
 }
 
 ContinuationCachePolicy parse_continuation_cache_policy(std::string_view value) {
@@ -399,7 +382,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--device") {
             options.device = parse_nonnegative_int(require_value("--device"), "device");
         } else if (arg == "--kv-dtype") {
-            options.kv_cache = parse_kv_dtype(require_value("--kv-dtype"));
+            options.kv_cache = product::parse_kv_cache_storage(require_value("--kv-dtype"));
         } else if (arg == "--spec") {
             options.speculative.backend =
                 product::parse_speculative_backend(require_value("--spec"));
@@ -461,7 +444,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 require_value("--prefix-checkpoint-policy"));
         } else if (arg == "--continuation-cache") {
             options.continuation_cache.tiers =
-                parse_continuation_cache_tiers(require_value("--continuation-cache"));
+                product::parse_continuation_cache_tiers(require_value("--continuation-cache"));
             continuation_tiers_explicit = true;
         } else if (arg == "--continuation-cache-policy") {
             options.continuation_cache.policy =
