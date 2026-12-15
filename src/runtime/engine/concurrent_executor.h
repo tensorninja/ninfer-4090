@@ -480,11 +480,17 @@ public:
                 throw RequestError(RequestErrorKind::QueueTimeout,
                                    "inference request expired before submission");
             }
+            std::vector<TokenId> prompt_token_ids;
+            if (options.execution.return_token_ids) {
+                const std::span<const TokenId> ids = prompt_token_span(prompt);
+                prompt_token_ids.assign(ids.begin(), ids.end());
+            }
             request     = std::make_shared<Request>(
                 request_id, std::move(prompt), std::move(output), prompt_summary, prepare_seconds,
                 std::move(options), pending_deadline, submitted, std::move(host_input),
                 std::move(routed_continuation), std::move(stable_continuation),
                 std::move(boundaries), std::move(pending_session_publication));
+            request->prompt_token_ids = std::move(prompt_token_ids);
             acquire_stable_flights(request, false);
         } catch (...) {
             release_reserved_capacity();
@@ -1956,6 +1962,10 @@ private:
         std::optional<RepetitionGuard> repetition;
         std::optional<BeginSummary> begin;
         std::vector<TokenId> generated;
+        // With ExecutionOptions::return_token_ids, the prompt's ids, copied at submission.
+        std::vector<TokenId> prompt_token_ids;
+        // With logprobs, the score of generated[i] at index i.
+        std::vector<float> generated_logprobs;
         std::string content;
         std::string reasoning;
         std::vector<ToolCall> tool_calls;
@@ -2264,7 +2274,9 @@ private:
         request->host_input.reset();
         GenerationResult result;
         result.prompt                  = request->prompt_summary;
+        result.prompt_token_ids         = std::move(request->prompt_token_ids);
         result.generated_token_ids     = std::move(request->generated);
+        result.generated_token_logprobs = std::move(request->generated_logprobs);
         result.content                 = std::move(request->content);
         result.reasoning               = std::move(request->reasoning);
         result.tool_calls              = std::move(request->tool_calls);
@@ -2718,6 +2730,7 @@ private:
             throw std::logic_error("prefill output policy did not accept its licensed token");
         }
         request->generated.push_back(token);
+        record_scores(*request, round.logprobs.first(round.logprobs.empty() ? 0 : 1));
         instance_.program->resolve_prefill_lane(lane, decision.finished());
         request->budget->commit(1);
         if (request->repetition) { (void)request->repetition->observe(std::span(&token, 1)); }
@@ -2747,6 +2760,27 @@ private:
             }
         }
         return request.output.preview(tokens, budget_remaining, limit_reason);
+    }
+
+    // Appends the scores of the tokens a row just committed, one per token, when the request
+    // scores its tokens. preview_output() has already matched the records to the tokens.
+    void record_scores(Request& request, std::span<const ops::LogprobRecord> committed) {
+        if constexpr (kLogprobs) {
+            if (!request.options.execution.logprobs) { return; }
+            for (const ops::LogprobRecord& record : committed) {
+                request.generated_logprobs.push_back(record.lp);
+            }
+        }
+    }
+
+    // The ids a family's prepared prompt prefills: a public row, or an accessor where the family
+    // keeps its prompt opaque.
+    [[nodiscard]] static std::span<const TokenId> prompt_token_span(const PreparedPrompt& prompt) {
+        if constexpr (requires { prompt.token_ids(); }) {
+            return prompt.token_ids();
+        } else {
+            return prompt.token_ids;
+        }
     }
 
     void invalidate_lane_plans(std::uint32_t lane) noexcept { ++lane_plan_versions_[lane]; }
@@ -4695,6 +4729,11 @@ private:
                     row * round.row_stride, static_cast<std::size_t>(accepted[row]));
                 request->generated.insert(request->generated.end(), row_tokens.begin(),
                                           row_tokens.end());
+                if (!round.logprobs.empty()) {
+                    record_scores(*request,
+                                  round.logprobs.subspan(row * round.row_stride,
+                                                         static_cast<std::size_t>(accepted[row])));
+                }
                 request->budget->commit(accepted[row]);
                 if (request->repetition) { (void)request->repetition->observe(row_tokens); }
                 consume_service_work(request, accepted[row]);

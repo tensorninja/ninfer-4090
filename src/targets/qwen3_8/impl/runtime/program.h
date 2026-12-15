@@ -20,6 +20,7 @@
 #include "targets/qwen3_8/impl/runtime/schedule.h"
 #include "targets/qwen3_8/impl/runtime/text_context.h"
 #include "targets/qwen_vl/vision_encoder.h"
+#include "runtime/contract/logprob_rows.h"
 #include "runtime/contract/vision_lease.h"
 
 #include <cstdint>
@@ -75,8 +76,8 @@ template <>
 struct RequestBasePlanImpl<NINFER_QWEN38_VARIANT> {
     runtime::RequestPlanSummary summary;
     ops::SamplingConfig sampling;
-    // Ranked alternatives per scored token when the request asked for log probabilities.
-    std::optional<std::uint32_t> logprobs;
+    // How the request scores its tokens when it asked for log probabilities.
+    std::optional<runtime::LogprobScoring> logprobs;
     std::uint32_t text_kv_page_entitlement    = 0;
     std::uint32_t backend_kv_page_entitlement = 0;
     // The pages the lane may grow to, which is the prompt plus the whole effective output. The
@@ -121,7 +122,7 @@ struct RequestPlanImpl<NINFER_QWEN38_VARIANT> {
     // `reuse_base`.
     std::vector<std::uint32_t> capture_frontiers;
     ops::SamplingConfig sampling;
-    std::optional<std::uint32_t> logprobs;
+    std::optional<runtime::LogprobScoring> logprobs;
     std::int32_t adapter                      = -1;
     std::uint32_t text_kv_page_entitlement    = 0;
     std::uint32_t backend_kv_page_entitlement = 0;
@@ -264,9 +265,9 @@ struct RequestControl {
     Lifecycle lifecycle = Lifecycle::Empty;
     PendingCandidate pending;
     ops::SamplingConfig sampling_host;
-    // Ranked alternatives when the request scores its tokens; every round that licenses one of
-    // its tokens then runs token_logprobs over the logits that licensed it.
-    std::optional<std::uint32_t> logprobs;
+    // Set when the request scores its tokens; every round that licenses one of its tokens then
+    // runs token_logprobs over the logits that licensed it.
+    std::optional<runtime::LogprobScoring> logprobs;
     GenerationTimings timings;
     SpeculativeStats speculative_stats;
     // Upper bound for on-demand KV growth: the pages this request would have reserved outright

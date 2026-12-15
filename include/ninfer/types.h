@@ -334,6 +334,22 @@ struct StopPolicy {
     bool publish_stop_token     = false;
 };
 
+// The meaning of a token score.
+enum class LogprobMode : std::uint8_t {
+    // log softmax of the target head's logits over the token domain at temperature 1, after any
+    // LoRA correction and before penalties or top-k/top-p/min-p: the model's own confidence.
+    Model,
+    // log mu(token), where mu is the distribution the sampler drew the committed token from: the
+    // same head logits divided by the temperature, cut to at most 20 candidates (fewer with
+    // top_k in [1,19]), then by min_p and by top_p over the candidates' total weight, and
+    // renormalized over what is kept. A greedy request (temperature <= 0) scores its argmax 0.
+    // Speculative decoding preserves this distribution, so drafted, corrected and bonus tokens
+    // score under the target's verify logits like any other. A token outside the kept support
+    // scores -inf (probability zero); no supported draw produces one. Alternatives are the kept
+    // candidates in rank order, so a row can list fewer than `top_logprobs`.
+    Sampler,
+};
+
 struct ExecutionOptions {
     SamplingOverrides sampling;
     // Client-provided routing hint only; exact prepared-prefix identity must authorize reuse.
@@ -344,11 +360,19 @@ struct ExecutionOptions {
     std::optional<std::string> adapter;
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
-    // Publish a TokenLogprob for every output token that produces published text. Engine rejects
-    // the request when the loaded target does not report `LoadSummary::logprobs_supported`.
+    // Score every committed output token: GenerationResult::generated_token_logprobs holds one
+    // score per generated token, and a TokenLogprob is published for every token that produces
+    // published text. Engine rejects the request when the loaded target does not report
+    // `LoadSummary::logprobs_supported`.
     bool logprobs = false;
     // Ranked alternatives per scored token, in [0, kMaxTopLogprobs]. Nonzero requires `logprobs`.
     std::uint32_t top_logprobs = 0;
+    // What every score of this request means. Sampler requires `logprobs`. Engine rejects it with
+    // RequestErrorKind::IncompatibleOptions when the resolved sampling parameters have a positive
+    // temperature and a presence or frequency penalty, which the score cannot reproduce.
+    LogprobMode logprob_mode = LogprobMode::Model;
+    // Copy the prompt's token ids into GenerationResult::prompt_token_ids.
+    bool return_token_ids = false;
 };
 
 inline constexpr std::uint32_t kMaxTopLogprobs = 20;
@@ -523,6 +547,9 @@ enum class RequestErrorKind : std::uint8_t {
     // A decision was cancelled before it produced its result. A cancelled generation instead
     // finishes with FinishReason::Cancelled and keeps what it had produced.
     Cancelled,
+    // The request's resolved options combine features the engine does not serve together; the
+    // message names them.
+    IncompatibleOptions,
 };
 
 class RequestError final : public std::invalid_argument {
@@ -566,9 +593,8 @@ struct TopLogprob {
     std::string bytes; // the token's exact bytes, special tokens spelled out
 };
 
-// The score of one output token: log softmax of the target head's logits over the token domain
-// at temperature 1, after any LoRA correction and before penalties or top-k/top-p/min-p. It is
-// the model's own confidence, not the configured sampler's selection probability.
+// The score of one output token under the request's LogprobMode, the model's own confidence by
+// default.
 //
 // Only a token that produced published text has an entry: none for an unpublished stop token, a
 // control marker such as </think>, or text a stop string stripped. `text_begin` and `text_end`
@@ -796,7 +822,15 @@ struct ContinuationDiagnostics {
 
 struct GenerationResult {
     PromptSummary prompt;
+    // With ExecutionOptions::return_token_ids, the token ids the request was prefilled with: the
+    // rendered and tokenized prompt, media placeholders included.
+    std::vector<TokenId> prompt_token_ids;
+    // Every committed token in order, including a stop token, control and markup tokens, and
+    // tokens a tool-call parser later consumes.
     std::vector<TokenId> generated_token_ids;
+    // With ExecutionOptions::logprobs, the score of generated_token_ids[i] at index i under the
+    // request's LogprobMode, for every token whether or not it produced published text.
+    std::vector<float> generated_token_logprobs;
     std::string content;
     std::string reasoning;
     // The ToolCall channel's calls in order; always empty for a Qwen or Inkling tool-call format.

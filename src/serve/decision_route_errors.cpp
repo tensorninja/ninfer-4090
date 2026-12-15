@@ -64,6 +64,9 @@ void throw_decision_request_error(const RequestError& exception) {
         error.type   = "request_cancelled";
         error.code   = "client_disconnected";
         break;
+    case RequestErrorKind::IncompatibleOptions:
+        error.code = "incompatible_options";
+        break;
     }
     throw ApiException(std::move(error));
 }

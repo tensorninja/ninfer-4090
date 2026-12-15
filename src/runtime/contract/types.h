@@ -15,11 +15,18 @@ namespace ninfer::runtime {
 using ::ninfer::FinishReason;
 using ::ninfer::KvCapacityMode;
 using ::ninfer::KvCapacityPolicy;
+using ::ninfer::LogprobMode;
 using ::ninfer::OutputChannel;
 using ::ninfer::ResolvedSamplingParameters;
 using ::ninfer::StopPolicy;
 using ::ninfer::StopString;
 using ::ninfer::TokenId;
+
+// A scored request's ranked alternatives per token and the meaning of its scores.
+struct LogprobScoring {
+    std::uint32_t top = 0;
+    LogprobMode mode  = LogprobMode::Model;
+};
 
 // Engine has already selected the registered model/mode preset, applied every explicit override,
 // and validated these values before constructing the runtime request.
@@ -30,9 +37,11 @@ struct ResolvedExecutionOptions {
     // unregistered name, so this value is always admissible.
     std::int32_t adapter    = -1;
     bool allow_prefix_reuse = true;
-    // Ranked alternatives per scored token when the request asked for token log probabilities;
-    // nullopt scores nothing. Engine admits it only for a package that supports logprobs.
-    std::optional<std::uint32_t> logprobs;
+    // How every generated token is scored when the request asked for token log probabilities;
+    // nullopt scores nothing. Engine admits it only for a package that supports logprobs, and
+    // sampler mode only without penalties.
+    std::optional<LogprobScoring> logprobs;
+    bool return_token_ids = false;
 };
 
 // What a request on the decision route reads out at its branches: System One option

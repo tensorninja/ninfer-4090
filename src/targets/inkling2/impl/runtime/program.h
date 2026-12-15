@@ -9,6 +9,7 @@
 #include <ninfer/targets/inkling2/schedule.h>
 
 #include "core/arena.h"
+#include "runtime/contract/logprob_rows.h"
 #include "runtime/contract/vision_lease.h"
 #include "core/cuda_handles.h"
 #include "core/cyclic_kv_cache.h"
@@ -86,8 +87,8 @@ template <class Variant>
 struct RequestBasePlanImpl {
     runtime::RequestPlanSummary summary;
     ops::SamplingConfig sampling;
-    // Ranked alternatives per scored token when the request asked for log probabilities.
-    std::optional<std::uint32_t> logprobs;
+    // How the request scores its tokens when it asked for log probabilities.
+    std::optional<runtime::LogprobScoring> logprobs;
     std::uint32_t kv_page_entitlement = 0;
     std::uint32_t kv_page_ceiling     = 0;
     // The caller allows prefix reuse and the prompt carries its identity: the request may continue
@@ -105,7 +106,7 @@ template <class Variant>
 struct RequestPlanImpl {
     runtime::RequestPlanSummary summary;
     ops::SamplingConfig sampling;
-    std::optional<std::uint32_t> logprobs;
+    std::optional<runtime::LogprobScoring> logprobs;
     std::uint32_t kv_page_entitlement = 0;
     std::uint32_t kv_page_ceiling     = 0;
     // Resident prefix the request continues (zero for a cold prefill).
@@ -277,9 +278,9 @@ struct LaneState {
     std::uint32_t pending_snapshot = 0;
     SpeculativeStats speculative;
     ops::SamplingConfig sampling;
-    // Ranked alternatives when the request scores its tokens; every round that licenses one of
-    // its tokens then runs token_logprobs over the logits that licensed it.
-    std::optional<std::uint32_t> logprobs;
+    // Set when the request scores its tokens; every round that licenses one of its tokens then
+    // runs token_logprobs over the logits that licensed it.
+    std::optional<runtime::LogprobScoring> logprobs;
     GenerationTimings timings;
     std::uint32_t kv_page_ceiling = 0;
 
@@ -2336,10 +2337,10 @@ private:
     score_round(std::span<const std::uint32_t> batch_lanes, const RoundReadout& view) {
         ops::TokenLogprobRows rows{.cols_per_row = view.width};
         for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
-            const std::optional<std::uint32_t>& top = lanes[batch_lanes[row]].logprobs;
-            if (!top) { continue; }
-            rows.enabled |= 1U << row;
-            rows.top_n[row] = static_cast<std::int32_t>(*top);
+            const auto& lane = lanes[batch_lanes[row]];
+            if (!lane.logprobs) { continue; }
+            runtime::enable_logprob_row(rows, static_cast<std::int32_t>(row), *lane.logprobs,
+                                        lane.sampling);
         }
         if (rows.enabled == 0) { return {}; }
         const auto per_row        = static_cast<std::size_t>(view.width);
@@ -2358,11 +2359,7 @@ private:
             1, static_cast<std::size_t>(ops::kTokenLogprobsMaxColumns) / per_row);
         for (std::size_t first = 0; first < batch_lanes.size(); first += rows_per_call) {
             const std::size_t count = std::min(rows_per_call, batch_lanes.size() - first);
-            ops::TokenLogprobRows part{.cols_per_row = view.width};
-            for (std::size_t row = 0; row < count; ++row) {
-                part.top_n[row] = rows.top_n[first + row];
-                if (((rows.enabled >> (first + row)) & 1U) != 0) { part.enabled |= 1U << row; }
-            }
+            const ops::TokenLogprobRows part = runtime::logprob_row_slice(rows, first, count);
             if (part.enabled == 0) { continue; }
             const auto column = static_cast<std::int32_t>(first * per_row);
             const auto width  = static_cast<std::int32_t>(count * per_row);

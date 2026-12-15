@@ -262,6 +262,11 @@ void check_submission_control(Clock::time_point deadline,
         error.type   = "request_cancelled";
         error.code   = "client_disconnected";
         break;
+    case ninfer::RequestErrorKind::IncompatibleOptions:
+        error.param  = "logprobs_mode";
+        error.status = 400;
+        error.code   = "incompatible_options";
+        break;
     }
     throw ApiException(std::move(error));
 }
@@ -587,6 +592,9 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.completion_tokens = static_cast<int>(result.generated_token_ids.size());
     outcome.reasoning_tokens  = static_cast<int>(result.reasoning_tokens);
     outcome.finish_reason     = result.finish_reason;
+    outcome.prompt_token_ids  = std::move(result.prompt_token_ids);
+    outcome.token_ids         = std::move(result.generated_token_ids);
+    outcome.token_logprobs    = std::move(result.generated_token_logprobs);
     outcome.id_slot           = result.slot;
     outcome.session_digest    = std::move(result.session_digest);
 

@@ -227,7 +227,9 @@ int request_error_status(RequestErrorKind kind) noexcept {
     switch (kind) {
     case RequestErrorKind::UnknownAdapter: return 404;
     case RequestErrorKind::ContextLengthExceeded:
-    case RequestErrorKind::MediaBudgetExceeded: return 422;
+    case RequestErrorKind::MediaBudgetExceeded:
+    case RequestErrorKind::IncompatibleOptions:
+        return 422;
     case RequestErrorKind::Overloaded: return 429;
     case RequestErrorKind::QueueTimeout:
     case RequestErrorKind::Unavailable: return 503;

@@ -687,6 +687,11 @@ PromptSummary PreparedPrompt::summary() const {
                          .has_media     = data_->has_media()};
 }
 
+std::span<const TokenId> PreparedPrompt::token_ids() const {
+    if (data_ == nullptr) { throw std::logic_error("prepared prompt is empty"); }
+    return data_->token_ids;
+}
+
 double PreparedPrompt::prepare_seconds() const noexcept {
     return data_ != nullptr ? data_->prepare.seconds : 0.0;
 }

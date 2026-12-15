@@ -97,6 +97,7 @@
 #include "ninfer/ops/token_logprobs.h"
 #include "ninfer/types.h"
 #include "runtime/contract/kv_codec.h"
+#include "runtime/contract/logprob_rows.h"
 #include "runtime/generation/row_commit.h"
 #include "runtime/generation/speculative_stats.h"
 
@@ -990,8 +991,8 @@ template <class Variant>
 struct RequestBasePlanImpl {
     runtime::RequestPlanSummary summary;
     ops::SamplingConfig sampling;
-    // Ranked alternatives per scored token when the request asked for log probabilities.
-    std::optional<std::uint32_t> logprobs;
+    // How the request scores its tokens when it asked for log probabilities.
+    std::optional<runtime::LogprobScoring> logprobs;
     std::uint32_t kv_page_entitlement = 0;
     std::uint32_t kv_page_ceiling     = 0;
     bool reusable                     = false;
@@ -1013,7 +1014,7 @@ template <class Variant>
 struct RequestPlanImpl {
     runtime::RequestPlanSummary summary;
     ops::SamplingConfig sampling;
-    std::optional<std::uint32_t> logprobs;
+    std::optional<runtime::LogprobScoring> logprobs;
     std::uint32_t kv_page_entitlement = 0;
     std::uint32_t kv_page_ceiling     = 0;
     bool reusable                     = false;
@@ -1083,9 +1084,9 @@ struct LaneState {
     PendingKind pending        = PendingKind::None;
     std::uint32_t pending_base = 0;
     ops::SamplingConfig sampling;
-    // Ranked alternatives when the request scores its tokens: every round that licenses one of
-    // its tokens then runs token_logprobs over the logits that licensed it.
-    std::optional<std::uint32_t> logprobs;
+    // Set when the request scores its tokens: every round that licenses one of its tokens then
+    // runs token_logprobs over the logits that licensed it.
+    std::optional<runtime::LogprobScoring> logprobs;
     GenerationTimings timings;
     std::uint32_t kv_page_ceiling = 0;
     std::optional<PreparedPrompt> prompt;
@@ -3226,9 +3227,9 @@ private:
                     ops::kSamplePurposePrefill, sample_work, s);
         // Scored before the draft layer's bridge reuses the logits; advance_prefill synchronizes
         // before it reads the record.
-        if (const std::optional<std::uint32_t> top = lanes[lane].logprobs) {
-            ops::TokenLogprobRows rows{.enabled = 1U};
-            rows.top_n[0] = static_cast<std::int32_t>(*top);
+        if (const std::optional<runtime::LogprobScoring>& scoring = lanes[lane].logprobs) {
+            ops::TokenLogprobRows rows;
+            runtime::enable_logprob_row(rows, 0, *scoring, lanes[lane].sampling);
             ops::token_logprobs(head.logits, out, nullptr, Text::token_domain, rows,
                                 logprob_records, sample_work, s);
             CUDA_CHECK(cudaMemcpyAsync(logprob_host.data(), logprob_records,
@@ -3295,11 +3296,10 @@ private:
         const auto rows = static_cast<std::int32_t>(column_lanes.size());
         ops::TokenLogprobRows scored{.cols_per_row = width};
         for (std::int32_t row = 0; row < rows; ++row) {
-            const std::optional<std::uint32_t>& top =
-                lanes[column_lanes[static_cast<std::size_t>(row)]].logprobs;
-            if (!top) { continue; }
-            scored.enabled |= 1U << row;
-            scored.top_n[row] = static_cast<std::int32_t>(*top);
+            const LaneState& lane = lanes[column_lanes[static_cast<std::size_t>(row)]];
+            if (lane.logprobs) {
+                runtime::enable_logprob_row(scored, row, *lane.logprobs, lane.sampling);
+            }
         }
         if (scored.enabled == 0) { return false; }
         const RoundReadout& view = round_readouts[static_cast<std::size_t>(rows - 1)];

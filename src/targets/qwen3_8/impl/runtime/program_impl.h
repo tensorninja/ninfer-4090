@@ -2739,10 +2739,10 @@ ops::TokenLogprobRows ProgramImplCore::logprob_rows(std::span<const std::uint32_
                                                     std::uint32_t columns_per_row) const noexcept {
     ops::TokenLogprobRows rows{.cols_per_row = static_cast<std::int32_t>(columns_per_row)};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
-        const std::optional<std::uint32_t>& top = requests[lanes[row]].logprobs;
-        if (!top) { continue; }
-        rows.enabled |= 1U << row;
-        rows.top_n[row] = static_cast<std::int32_t>(*top);
+        const RequestControl& request = requests[lanes[row]];
+        if (!request.logprobs) { continue; }
+        runtime::enable_logprob_row(rows, static_cast<std::int32_t>(row), *request.logprobs,
+                                    request.sampling_host);
     }
     return rows;
 }
@@ -2768,11 +2768,7 @@ ProgramImplCore::score_round(const ops::TokenLogprobRows& rows, std::size_t row_
         std::max<std::size_t>(1, static_cast<std::size_t>(ops::kTokenLogprobsMaxColumns) / per_row);
     for (std::size_t first = 0; first < row_count; first += rows_per_call) {
         const std::size_t count = std::min(rows_per_call, row_count - first);
-        ops::TokenLogprobRows part{.cols_per_row = rows.cols_per_row};
-        for (std::size_t row = 0; row < count; ++row) {
-            part.top_n[row] = rows.top_n[first + row];
-            if ((rows.enabled >> (first + row)) & 1U) { part.enabled |= 1U << row; }
-        }
+        const ops::TokenLogprobRows part = runtime::logprob_row_slice(rows, first, count);
         if (part.enabled == 0) { continue; }
         const auto column = static_cast<std::int32_t>(first * per_row);
         const auto width  = static_cast<std::int32_t>(count * per_row);

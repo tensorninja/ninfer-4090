@@ -83,8 +83,10 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
             : -1;
     resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
     if (options.execution.logprobs) {
-        resolved.execution.logprobs = options.execution.top_logprobs;
+        resolved.execution.logprobs = runtime::LogprobScoring{
+            .top = options.execution.top_logprobs, .mode = options.execution.logprob_mode};
     }
+    resolved.execution.return_token_ids        = options.execution.return_token_ids;
     resolved.routing_hint                      = std::move(options.execution.routing_hint);
     resolved.stop                              = std::move(options.stop);
     resolved.output                            = options.output;
@@ -694,6 +696,9 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     if (options.execution.top_logprobs != 0 && !options.execution.logprobs) {
         throw std::invalid_argument("top_logprobs requires logprobs");
     }
+    if (options.execution.logprob_mode != LogprobMode::Model && !options.execution.logprobs) {
+        throw std::invalid_argument("a logprob mode requires logprobs");
+    }
     if (options.execution.logprobs && !impl_->load.logprobs_supported) {
         throw RequestError(RequestErrorKind::Unavailable,
                            "target '" + impl_->load.target +
@@ -703,6 +708,20 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         resolve_request_options(impl_->sampling_defaults, prompt.impl_->sampling_mode,
                                 std::move(options), impl_->load.lora_adapters);
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
+    // A sampler-mode score reproduces the draw from the round's logits alone; the token counts a
+    // penalty reads at each draw are not part of that, so penalized sampling has no exact score.
+    if (resolved_options.execution.logprobs &&
+        resolved_options.execution.logprobs->mode == LogprobMode::Sampler &&
+        resolved_sampling.temperature > 0.0F &&
+        (resolved_sampling.presence_penalty != 0.0F ||
+         resolved_sampling.frequency_penalty != 0.0F)) {
+        std::ostringstream message;
+        message << "sampler-mode logprobs cannot score a request sampled with a presence or "
+                   "frequency penalty (resolved presence_penalty "
+                << resolved_sampling.presence_penalty << ", frequency_penalty "
+                << resolved_sampling.frequency_penalty << "); set both to 0";
+        throw RequestError(RequestErrorKind::IncompatibleOptions, message.str());
+    }
 
     const PromptSummary prompt_summary = prompt.impl_->summary;
     if (prompt_summary.prompt_tokens > impl_->options.max_context) {

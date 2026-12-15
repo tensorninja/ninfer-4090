@@ -55,6 +55,11 @@ struct GenerationOutcome {
     std::string text;
     std::string reasoning;
     std::vector<TokenLogprob> logprobs;
+    // The engine's token record: prompt ids with return_token_ids, every committed id, and with
+    // logprobs one score per committed id.
+    std::vector<TokenId> prompt_token_ids;
+    std::vector<TokenId> token_ids;
+    std::vector<float> token_logprobs;
     // Calls parsed from a tool-capable request's output, each Complete or cut short Incomplete.
     std::vector<ToolCall> tool_calls;
     // Non-whitespace output the parser dropped after the first call (see ToolCallStreamResult).

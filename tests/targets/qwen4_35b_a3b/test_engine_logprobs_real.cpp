@@ -1,4 +1,5 @@
 #include "ninfer/engine.h"
+#include "targets/token_trace_checks.h"
 
 #include <unistd.h>
 
@@ -19,8 +20,11 @@
 // changes the tokens a lane generates, in ordinary and MTP (K = 2) decode, at one and eight lanes,
 // with lanes that do and do not ask for scores side by side, and with base and adapter lanes in
 // one batch. Entries tile the published reasoning and content, and a native tool call's tokens
-// are never scored. The scores themselves are checked for internal consistency; their numerics
-// against an FP64 log-softmax belong to the token_logprobs Op test.
+// are never published as entries. The token trace carries the prompt ids and one score for every
+// committed token, call markers and stop tokens included, in model and sampler mode; a sampler
+// score at temperature 1 without filters is the model score renormalized over the 20 candidates,
+// and sampler mode refuses penalties. The scores themselves are checked for internal consistency;
+// their numerics against an FP64 oracle belong to the token_logprobs Op test.
 //
 // Reads NINFER_QWEN4_35B_A3B_WEIGHTS (skips without it) and, for the adapter lanes,
 // NINFER_QWEN4_35B_A3B_LORA_TRAINED: a generative adapter such as caveman-1.lora.ninfer.
@@ -107,6 +111,10 @@ struct Lane {
     bool raw             = true;
     bool adapter         = false;
     bool tool            = false;
+    bool sampler         = false; // sampler-mode scores
+    bool unpenalized     = false; // no presence or frequency penalty, as sampler mode needs
+    bool untruncated     = false; // temperature 1 with no top-k, top-p or min-p
+    bool token_ids       = false;
 };
 
 ninfer::RequestOptions request_options(const Lane& lane) {
@@ -115,8 +123,20 @@ ninfer::RequestOptions request_options(const Lane& lane) {
     options.execution.allow_prefix_reuse      = false;
     options.execution.logprobs                = lane.logprobs;
     options.execution.top_logprobs            = lane.top;
+    options.execution.return_token_ids        = lane.token_ids;
+    if (lane.sampler) { options.execution.logprob_mode = ninfer::LogprobMode::Sampler; }
+    if (lane.unpenalized) {
+        options.execution.sampling.presence_penalty  = 0.0F;
+        options.execution.sampling.frequency_penalty = 0.0F;
+    }
     if (lane.greedy) {
         options.execution.sampling.temperature = 0.0F;
+    } else if (lane.untruncated) {
+        options.execution.sampling.temperature = 1.0F;
+        options.execution.sampling.top_k       = 0;
+        options.execution.sampling.top_p       = 1.0F;
+        options.execution.sampling.min_p       = 0.0F;
+        options.execution.sampling.seed        = lane.seed;
     } else {
         options.execution.sampling.temperature = 0.8F;
         options.execution.sampling.top_p       = 0.95F;
@@ -187,6 +207,9 @@ int validate_tool_call(const std::string& label, const Outcome& outcome) {
         std::find(open, ids.end(), kCloseCall) == ids.end()) {
         return fail(label, "the tool request produced no native call");
     }
+    if (result.generated_token_logprobs.size() != ids.size()) {
+        return fail(label, "the call's tokens are missing from the token scores");
+    }
     std::size_t position = 0;
     for (const ninfer::TokenLogprob& entry : result.logprobs) {
         if (entry.id == kOpenCall || entry.id == kCloseCall) {
@@ -206,6 +229,14 @@ int validate_tool_call(const std::string& label, const Outcome& outcome) {
 int validate(const std::string& label, const Lane& lane, const Outcome& outcome) {
     const ninfer::GenerationResult& result = outcome.result;
     const auto& entries                    = result.logprobs;
+    if (const std::string trace =
+            ninfer::test::check_token_trace(result, {.token_ids = lane.token_ids,
+                                                     .scored    = lane.logprobs,
+                                                     .sampler   = lane.sampler,
+                                                     .greedy    = lane.greedy});
+        !trace.empty()) {
+        return fail(label, trace);
+    }
     if (!lane.logprobs) {
         if (!entries.empty() || !outcome.stream.entries.empty()) {
             return fail(label, "a lane without logprobs published entries");
@@ -243,7 +274,9 @@ int validate(const std::string& label, const Lane& lane, const Outcome& outcome)
         if (!std::isfinite(entry.logprob) || entry.logprob > 1.0e-6F) {
             return fail(label, where + " has log probability " + std::to_string(entry.logprob));
         }
-        if (entry.top.size() != lane.top) {
+        // A sampler-mode entry lists only the kept candidates, at least the drawn one.
+        if (lane.sampler ? entry.top.size() > lane.top || (lane.top != 0 && entry.top.empty())
+                         : entry.top.size() != lane.top) {
             return fail(label, where + " has " + std::to_string(entry.top.size()) +
                                    " alternatives, asked " + std::to_string(lane.top));
         }
@@ -304,6 +337,7 @@ int compare(ninfer::Engine& engine, const std::string& label, const std::vector<
     for (Lane& lane : plain) {
         lane.logprobs = false;
         lane.top      = 0;
+        lane.sampler  = false;
     }
     const std::vector<Outcome> reference = run(engine, plain, thinking);
     const std::vector<Outcome> outcome   = run(engine, scored, thinking);
@@ -337,8 +371,64 @@ std::vector<Lane> lanes(std::uint32_t count, bool greedy, std::uint32_t top,
         result[index].seed     = 1000 + index;
         result[index].logprobs = !alternate_scoring || index % 2 == 0;
         result[index].top      = result[index].logprobs ? top : 0;
+        result[index].token_ids = index % 3 != 2;
     }
     return result;
+}
+
+std::vector<Lane> sampler_lanes(std::vector<Lane> lanes) {
+    for (Lane& lane : lanes) {
+        lane.sampler     = lane.logprobs;
+        lane.unpenalized = true;
+    }
+    return lanes;
+}
+
+// Each lane twice at temperature 1 without filters, scored in model mode with 20 alternatives and
+// in sampler mode: the same tokens, and sampler scores that renormalize the model's 20 best.
+int compare_untruncated(ninfer::Engine& engine, const std::string& label, std::uint32_t count) {
+    std::vector<Lane> model = lanes(count, false, ninfer::kMaxTopLogprobs, false);
+    for (Lane& lane : model) {
+        lane.untruncated = true;
+        lane.unpenalized = true;
+    }
+    std::vector<Lane> sampler = model;
+    for (Lane& lane : sampler) {
+        lane.sampler = true;
+        lane.top     = 0;
+    }
+    const std::vector<Outcome> by_model   = run(engine, model, false);
+    const std::vector<Outcome> by_sampler = run(engine, sampler, false);
+    for (std::size_t index = 0; index < model.size(); ++index) {
+        const std::string lane_label = label + " untruncated lane " + std::to_string(index);
+        if (const int result = validate(lane_label, sampler[index], by_sampler[index]);
+            result != 0) {
+            return result;
+        }
+        if (const std::string error = ninfer::test::check_untruncated_sampler(
+                by_model[index].result, by_sampler[index].result);
+            !error.empty()) {
+            return fail(lane_label, error);
+        }
+    }
+    return 0;
+}
+
+// Sampler mode reproduces only an unpenalized draw: a sampled request with a penalty is refused.
+int check_penalty_refusal(ninfer::Engine& engine, const std::string& label) {
+    Lane lane;
+    lane.greedy                                 = false;
+    lane.logprobs                               = true;
+    lane.sampler                                = true;
+    ninfer::RequestOptions options              = request_options(lane);
+    options.execution.sampling.presence_penalty = 1.5F;
+    try {
+        (void)engine.submit(engine.prepare(question(0, false)), std::move(options));
+    } catch (const ninfer::RequestError& error) {
+        if (error.kind() == ninfer::RequestErrorKind::IncompatibleOptions) { return 0; }
+        return fail(label, std::string("penalized sampler mode failed as ") + error.what());
+    }
+    return fail(label, "penalized sampler mode was accepted");
 }
 
 int exercise(ninfer::Engine& engine, const Mode& mode, bool adapter) {
@@ -354,6 +444,9 @@ int exercise(ninfer::Engine& engine, const Mode& mode, bool adapter) {
         {" w1 top20", lanes(1, false, ninfer::kMaxTopLogprobs, false)},
         {" w8 sampled", lanes(kLanes, false, 3, false)},
         {" w8 mixed", lanes(kLanes, true, 2, true)},
+        {" w1 greedy sampler", sampler_lanes(lanes(1, true, 5, false))},
+        {" w8 sampled sampler", sampler_lanes(lanes(kLanes, false, 3, false))},
+        {" w8 mixed sampler", sampler_lanes(lanes(kLanes, false, 20, true))},
     };
     if (adapter) {
         // Base and adapter lanes share a batch, every other lane scored.
@@ -368,6 +461,10 @@ int exercise(ninfer::Engine& engine, const Mode& mode, bool adapter) {
             return result;
         }
     }
+    if (const int result = compare_untruncated(engine, label, kLanes); result != 0) {
+        return result;
+    }
+    if (const int result = check_penalty_refusal(engine, label); result != 0) { return result; }
     // Chat output with reasoning and model stops: entries follow the reasoning/content split.
     std::vector<Lane> chat = lanes(2, true, 1, false);
     for (Lane& lane : chat) { lane.raw = false; }
@@ -379,7 +476,13 @@ int exercise(ninfer::Engine& engine, const Mode& mode, bool adapter) {
     std::vector<Lane> tool = lanes(2, true, 1, false);
     for (Lane& lane : tool) { lane.raw = false; }
     tool[0].tool = true;
-    return compare(engine, label + " w2 tool call", tool, mode.backend);
+    for (Lane& lane : tool) { lane.token_ids = true; }
+    if (const int result = compare(engine, label + " w2 tool call", tool, mode.backend);
+        result != 0) {
+        return result;
+    }
+    // The same in sampler mode: the call markers keep their trace scores.
+    return compare(engine, label + " w2 tool call sampler", sampler_lanes(tool), mode.backend);
 }
 
 const char* env_or_null(const char* name) {

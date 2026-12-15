@@ -34,6 +34,8 @@ public:
     PreparedPrompt& operator=(const PreparedPrompt&) = delete;
 
     [[nodiscard]] PromptSummary summary() const;
+    // The ids the prompt prefills.
+    [[nodiscard]] std::span<const TokenId> token_ids() const;
     [[nodiscard]] double prepare_seconds() const noexcept;
     [[nodiscard]] explicit operator bool() const noexcept;
 
