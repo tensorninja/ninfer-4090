@@ -9,225 +9,180 @@
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "8a07326dcd17caa139fe0a9c35d37d221cda23c340d521840ffb68d7becd81fd",
       "id": "qwen3.8-27b-abliterated-e01",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "ecf5e83f7f08a2ee646dd738142b2f817b241a47704e4adc416c31d83614842f",
       "id": "qwen3.8-27b-abliterated-e05",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "142e7f1e7f58d7471319d52b046148de3220461361088823f1a38c356c6d79c6",
       "id": "qwen3.8-27b-caveman-1",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "8389ab09e41dca8d8968d50db0d561532610550f477aacd6c9dfa8701f9ef237",
       "id": "qwen3.8-27b-cyberstrike-1.5-6500-abl-v5",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "97065c427f895cbe23d2bc973bb7c6db75da041915947f6b6dce8c4ada36f7ba",
       "id": "qwen3.8-27b-cyberstrike-1.5-6500-abl",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "44942a1c31b7100e5a473c82c136a8d2813ff3d821c5b81afe284694e56b2630",
       "id": "qwen3.8-27b-cyberstrike-1.5-6500",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "7f36b78ed7ffd5fd7e55258821693264bb80ea199d31a2a3cc561733aa215796",
       "id": "qwen3.8-27b-cyberstrike-1.5-8500",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "14bc2e64ae53a055dfb497c756d110e0ca9dcfc731b1030c0325f3f7892acbc2",
       "id": "qwen3.8-27b-cyberstrike-1",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "19628da2734a469156e8f7120da6cdeb6e36d4ac0ed9a321631005037dfbe3cb",
       "id": "qwen3.8-27b-deslop-assistant-1",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "6d8570586e7cac102106a741df34656689e5135cc843e792aa72576c6c92aebc",
       "id": "qwen3.8-27b-deslop-fiction-1",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "d233f86540f4b662e5e8c82c1f0bddd8a20752d59d9696fa1dccbb1ab4577666",
       "id": "qwen3.8-27b-deslop-rewrite-1",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "b16a768934ae6940e802895711a91804ffc9e284cee904032fe1af30732927bb",
       "id": "qwen3.8-27b-grpo_sudoku",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "8fba3e35df952ad6760faaaf8ff3ccbc850f1b4cf5058a3baf9c444b293e42e4",
       "id": "qwen3.8-27b-random",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 262144,
       "created": 1796042460,
+      "fingerprint": "a76a62dc8b57b397b67ae24a0d19668d0213f83a98cd140309da3b87460f68c7",
       "id": "qwen3.8-27b-zero",
       "modalities": {
         "vision": true
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/v1/messages"
-      ]
+      "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
     },
     {
       "context_window": 73728,
       "created": 1796042460,
+      "fingerprint": "6a12265945f1e580f2294940a9f846c5bc61a00b0eb64d9b46bb130ab83fdad5",
       "id": "qwen3.8-27b-decision-1",
       "max_state_tokens": 65536,
       "modalities": {
@@ -235,13 +190,12 @@
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/decisions"
-      ]
+      "supported_endpoints": ["/v1/decisions"]
     },
     {
       "context_window": 73728,
       "created": 1796042460,
+      "fingerprint": "64c4a8ea60e25ce0c5a0aecfb36bf2a92812a132f5b85cc83da3cd7c6fc63065",
       "id": "qwen3.8-27b-decision-2",
       "max_state_tokens": 65536,
       "modalities": {
@@ -249,9 +203,7 @@
       },
       "object": "model",
       "owned_by": "ninfer",
-      "supported_endpoints": [
-        "/v1/decisions"
-      ]
+      "supported_endpoints": ["/v1/decisions"]
     },
     {
       "context_window": 262144,
@@ -259,16 +211,9 @@
       "default_instruction": "Represent this document for retrieval.",
       "description": "qwen3.8-27b-embedding-1: general and technical text retrieval embedder",
       "embedding_dimensions": 4096,
+      "fingerprint": "6999d64d8d016dd85d5f62faa04ced1c64717aa40712da3a2ce6c4ce3ccfd760",
       "id": "qwen3.8-27b-embedding-1",
-      "matryoshka_dimensions": [
-        64,
-        128,
-        256,
-        512,
-        1024,
-        2048,
-        4096
-      ],
+      "matryoshka_dimensions": [64, 128, 256, 512, 1024, 2048, 4096],
       "max_item_tokens": 8192,
       "modalities": {
         "vision": true
@@ -276,9 +221,7 @@
       "object": "model",
       "owned_by": "ninfer",
       "release_date": "2026-11-30",
-      "supported_endpoints": [
-        "/v1/embeddings"
-      ]
+      "supported_endpoints": ["/v1/embeddings"]
     }
   ],
   "object": "list"

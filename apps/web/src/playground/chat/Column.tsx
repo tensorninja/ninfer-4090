@@ -4,6 +4,7 @@
 import { memo, useEffect, useMemo, useState } from 'react'
 
 import { cx } from '../../components/ui'
+import { AdapterReload } from '../AdapterReload'
 import { CodeBlock } from '../ResponsePane'
 import { RECORD_GRACE_MS, type ChatEngineView } from '../engine'
 import { GrowArea } from '../Section'
@@ -344,6 +345,7 @@ function ModelPicker({
         card
           ? [
               card.adapter ? 'Generative adapter' : 'Base weights',
+              card.fingerprint ? `sha256 ${card.fingerprint}` : '',
               card.vision ? 'vision on' : 'no vision',
               card.context_window ? `${card.context_window.toLocaleString('en-US')} context` : '',
             ]
@@ -366,6 +368,7 @@ function ModelPicker({
         <option key={c.id} value={c.id}>
           {c.id}
           {c.adapter ? ' (adapter)' : ''}
+          {c.fingerprint ? ` · ${c.fingerprint.slice(0, 8)}` : ''}
         </option>
       ))}
     </select>
@@ -473,6 +476,15 @@ export const Column = memo(function Column({
             </button>
           )}
         </div>
+        {card?.fingerprint ? (
+          <AdapterReload
+            key={card.id}
+            model={card.id}
+            fingerprint={card.fingerprint}
+            refresh={() => store.loadCatalog()}
+            notify={notify}
+          />
+        ) : null}
         <div className="chat-col__row">
           <span className="seg" role="group" aria-label={`${label} protocol`}>
             {(['chat', 'responses'] as const).map((p) => (

@@ -13,7 +13,7 @@
 // type is missing or unknown folds into one line saying which types exist.
 
 import { lastEntry, type JsonNode } from './json'
-import { CHAT, EMBEDDINGS } from './models'
+import { ADAPTERS, CHAT, EMBEDDINGS } from './models'
 import { isQuestionType, orList, QUESTION_TYPES, type Protocol, type QuestionType } from './request'
 
 export interface DetailLine {
@@ -153,6 +153,27 @@ export function describeFailure(
       : typeof detail === 'string' && detail.startsWith('model '))
   if (unknownModel && protocol === 'typesafe') lines = [{ loc: ['model'], msg: String(detail) }]
   if (!lines.length) lines = [{ loc: [], msg: run.text.slice(0, 600) || 'No details.' }]
+
+  if (endpoint.startsWith(ADAPTERS) && ![401, 429, 503].includes(status)) {
+    const known: Record<number, [string, string]> = {
+      404: [
+        'Unknown adapter',
+        'The server serves no adapter under this id, and it cannot reload the base model. Refresh the model list.',
+      ],
+      409: [
+        'The new file does not fit',
+        'It changes the adapter kind or embedding width, exceeds the startup bank rank, or needs sites outside the startup union. The server kept the current weights. Restart the server to load this file.',
+      ],
+      422: [
+        'The adapter file is invalid',
+        'The server could not read or validate the file and kept the current weights. Restore a valid file, because the server checks it again before it next stages this adapter.',
+      ],
+    }
+    const [title, help] = run.odd
+      ? ['Unexpected reload response', 'The server answered without a fingerprint.']
+      : (known[status] ?? ['Reload failed', 'The server log has the details.'])
+    return { title: `${title} (HTTP ${status})`, help, lines }
+  }
 
   if (endpoint === EMBEDDINGS && ![401, 429, 503].includes(status)) {
     const hints: Record<string, string> = {

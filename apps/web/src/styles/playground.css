@@ -954,6 +954,25 @@ html:has(.playground) {
   max-width: 300px;
 }
 
+.pg-adapter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--dim);
+  font-size: 10px;
+}
+
+.pg-adapter__fp code {
+  color: var(--muted);
+}
+
+.pg-adapter .pg-err {
+  flex-basis: 100%;
+  margin: 0;
+}
+
 .pg-model__note {
   color: var(--dim);
   font-size: 10px;

@@ -37,6 +37,8 @@ export const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 export const EMBEDDINGS = '/v1/embeddings'
 export const CHAT = '/v1/chat/completions'
+/** POST `${ADAPTERS}{model}/reload` reloads an adapter from its file. */
+export const ADAPTERS = '/v1/adapters/'
 export const EFFORT_NAMES = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 
 export interface ChatModel {
@@ -51,6 +53,8 @@ export interface ChatModel {
     numeric: { min: number; max: number } | null
   }
   logprobs?: { max_top_logprobs: number }
+  /** The lowercase SHA-256 of an adapter's .ninfer file; the base model has none. */
+  fingerprint?: string
 }
 
 export function parseChatCatalog(data: unknown): ChatModel[] {
@@ -83,6 +87,7 @@ export function parseChatCatalog(data: unknown): ChatModel[] {
         isRecord(l) && typeof l.max_top_logprobs === 'number'
           ? { max_top_logprobs: l.max_top_logprobs }
           : undefined,
+      fingerprint: typeof m.fingerprint === 'string' ? m.fingerprint : undefined,
     }
   })
 }
