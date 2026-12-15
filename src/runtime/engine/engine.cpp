@@ -937,6 +937,17 @@ LoadSummary Engine::load_summary() const {
     return impl_->load;
 }
 
+std::span<const WeightObject> Engine::weight_table() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return visit_target<std::span<const WeightObject>>(impl_->active, [](const auto& target) {
+        if constexpr (requires { target.loaded->model->weight_table(); }) {
+            return target.loaded->model->weight_table();
+        } else {
+            return std::span<const WeightObject>{};
+        }
+    });
+}
+
 LoraAdapterInfo Engine::reload_adapter(std::string_view name) {
     if (!impl_) { throw std::logic_error("Engine is moved from"); }
     const auto found = std::ranges::find(impl_->routes, name, &LoraAdapterInfo::name);

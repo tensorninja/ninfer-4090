@@ -3,6 +3,7 @@
 #include "artifact/binder.h"
 #include "core/arena.h"
 #include "core/device.h"
+#include "ninfer/types.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,9 @@ struct MaterializationStats {
     double upload_seconds                 = 0.0;
 };
 
+WeightObject describe_weight(const TensorDescriptor& tensor, WeightPlacement placement,
+                             const std::byte* base);
+
 class MaterializedArtifact {
 public:
     MaterializedArtifact()                                           = default;
@@ -44,6 +48,7 @@ public:
     std::vector<std::byte> take_resource_bytes(ObjectHandle handle);
 
     const MaterializationStats& stats() const noexcept { return stats_; }
+    std::span<const WeightObject> weight_table() const noexcept { return weights_; }
 
     DeviceArena& device_arena();
 
@@ -67,6 +72,7 @@ private:
     // Mapped-host tensors resolve through device_data() to their device-visible address.
     std::unique_ptr<MappedPinnedHostBuffer> mapped_;
     std::vector<ObjectStorage> objects_;
+    WeightTable weights_;
     MaterializationStats stats_;
 };
 

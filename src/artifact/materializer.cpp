@@ -74,6 +74,60 @@ struct ReadSpan {
 
 } // namespace
 
+WeightObject describe_weight(const TensorDescriptor& tensor, WeightPlacement placement,
+                             const std::byte* base) {
+    using D           = WeightDtype;
+    const auto& shape = tensor.shape;
+    WeightObject out{tensor.name, format_name(tensor.format), shape, placement, base, tensor.bytes,
+                     {}};
+    switch (tensor.layout) {
+    case StorageLayout::ContiguousLeV1: {
+        const auto pitch = shape.size() < 2 ? tensor.bytes : tensor.bytes / shape.front();
+        const auto dtype = tensor.format == NumericFormat::BF16   ? D::BF16
+                           : tensor.format == NumericFormat::FP32 ? D::FP32
+                                                                  : D::I32;
+        out.planes.push_back({"", dtype, shape, 0, pitch});
+        break;
+    }
+    case StorageLayout::RowSplitK128V1: {
+        const auto g   = row_split_geometry(tensor.format, shape);
+        const auto low = g.low_plane_bytes / g.rows;
+        const bool w8  = tensor.format == NumericFormat::W8G32_F16S;
+        out.planes.push_back(
+            {w8 ? "codes" : "codes_low", w8 ? D::I8 : D::U8, {g.rows, low}, 0, low});
+        if (g.high_plane_bytes) {
+            const auto high = g.high_plane_bytes / g.rows;
+            out.planes.push_back({"codes_high", D::U8, {g.rows, high}, g.high_plane_offset, high});
+        }
+        out.planes.push_back({"scales",
+                              D::F16,
+                              {g.rows, g.groups_per_row},
+                              g.scale_plane_offset,
+                              g.scale_plane_bytes / g.rows});
+        break;
+    }
+    case StorageLayout::SuperBlockK256V1: {
+        const auto g     = superblock_geometry(tensor.format, shape);
+        const auto pitch = g.code_plane_bytes / g.rows;
+        out.planes.push_back({"codes", D::U8, {g.rows, pitch}, 0, pitch});
+        out.planes.push_back({"records",
+                              D::U8,
+                              {g.rows, g.blocks_per_row, 8},
+                              g.scale_plane_offset,
+                              g.scale_plane_bytes / g.rows});
+        break;
+    }
+    case StorageLayout::RowRecordK128V1: {
+        const auto g = row_record_geometry(tensor.format, shape);
+        out.planes.push_back({"records", D::U8, {g.rows, g.record_bytes}, 0, g.record_bytes});
+        break;
+    }
+    default:
+        throw ArtifactError("no weight plane layout for " + tensor.name);
+    }
+    return out;
+}
+
 void* MaterializedArtifact::device_data(ObjectHandle handle) const {
     if (handle.index >= objects_.size() || objects_[handle.index].device == nullptr) {
         throw ArtifactError("object handle does not name a materialized tensor");
@@ -119,6 +173,9 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
                                  DeviceContext& device, LoadProgress* progress) {
     MaterializedArtifact out;
     out.objects_.resize(plan.object_count);
+    if (plan.expose_weights) {
+        out.weights_.reserve(plan.device_objects.size() + plan.mapped_objects.size());
+    }
     const std::uint64_t capacity = plan.device_capacity_bytes;
     if (capacity == 0 || capacity > static_cast<std::uint64_t>(SIZE_MAX)) {
         throw ArtifactError("artifact tensor backing size is invalid");
@@ -174,6 +231,12 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
         for (const auto& p : plan.mapped_objects) {
             out.objects_.at(p.object.index).device =
                 static_cast<std::byte*>(out.mapped_->device_data()) + p.offset;
+            if (plan.expose_weights) {
+                out.weights_.push_back(describe_weight(
+                    std::get<TensorDescriptor>(reader.objects().at(p.object.index)),
+                    WeightPlacement::MappedHost,
+                    static_cast<const std::byte*>(out.mapped_->data()) + p.offset));
+            }
         }
         out.stats_.mapped_host_bytes = plan.mapped_capacity_bytes;
         out.stats_.tensor_count += plan.mapped_objects.size();
@@ -220,6 +283,11 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
             throw ArtifactError("materialization plan does not match artifact payload");
         }
         out.objects_.at(placement.object.index).device = storage.data;
+        if (plan.expose_weights) {
+            out.weights_.push_back(describe_weight(
+                std::get<TensorDescriptor>(reader.objects().at(placement.object.index)),
+                WeightPlacement::Device, static_cast<const std::byte*>(storage.data)));
+        }
         ranges.push_back(CopyRange{
             .source_begin = payload.absolute_offset,
             .source_end   = checked_add(payload.absolute_offset, placement.bytes,

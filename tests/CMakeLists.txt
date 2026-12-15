@@ -197,6 +197,12 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     SOURCES targets/qwen4_35b_a3b/test_engine_real.cpp
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_qwen4_35b_a3b_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Hash resident planes for tools.parity.qwen4_35b_a3b.weight_table.
+  add_executable(ninfer_qwen4_35b_a3b_weight_table_runner
+    targets/qwen4_35b_a3b/weight_table_runner.cpp)
+  ninfer_internal_includes(ninfer_qwen4_35b_a3b_weight_table_runner)
+  target_link_libraries(ninfer_qwen4_35b_a3b_weight_table_runner PRIVATE
+    ninfer_engine ninfer_sha256 CUDA::cudart)
   ninfer_add_test(ninfer_qwen4_35b_a3b_vision_real_test
     SOURCES targets/qwen4_35b_a3b/test_vision_real.cpp
     LIBRARIES ninfer_engine)

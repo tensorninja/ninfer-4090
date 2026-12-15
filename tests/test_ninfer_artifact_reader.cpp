@@ -1,4 +1,5 @@
 #include "artifact/binder.h"
+#include "artifact/materializer.h"
 #include "artifact/reader.h"
 #include "artifact/sha256.h"
 #include "artifact/typed_binding.h"
@@ -219,6 +220,21 @@ Json row_record_directory(std::string_view format, std::uint64_t bytes) {
                          {"bytes", bytes}},
                     })},
     };
+}
+
+void test_weight_plane_alignment() {
+    // Unlike large model matrices, neither packed plane here fills an alignment unit.
+    const ninfer::artifact::TensorDescriptor tensor{
+        "small", {3, 128}, NumericFormat::Q5G64_F16S, StorageLayout::RowSplitK128V1, 0, 524};
+    std::array<std::byte, 524> storage{};
+    const auto weight =
+        ninfer::artifact::describe_weight(tensor, ninfer::WeightPlacement::Device, storage.data());
+    const auto& p = weight.planes;
+    if (p.size() != 3 || p[0].offset_bytes != 0 || p[0].row_pitch_bytes != 64 ||
+        p[1].offset_bytes != 256 || p[1].row_pitch_bytes != 16 || p[2].offset_bytes != 512 ||
+        p[2].row_pitch_bytes != 4) {
+        throw std::runtime_error("weight planes must skip alignment gaps between dense rows");
+    }
 }
 
 void test_row_record_layout() {
@@ -455,6 +471,7 @@ int main() {
         test_normative_fixture();
         test_common_validation();
         test_row_record_layout();
+        test_weight_plane_alignment();
         test_content_fingerprint();
 #ifndef _WIN32
         test_fingerprint_sidecar_cache();

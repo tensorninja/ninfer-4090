@@ -1448,6 +1448,30 @@ public:
     using std::invalid_argument::invalid_argument;
 };
 
+enum class WeightPlacement { Device, MappedHost };
+enum class WeightDtype { BF16, FP32, I32, F16, I8, U8 };
+
+// A dense physical tensor. Export keys are name for an empty suffix, else name + '.' + suffix.
+struct WeightPlane {
+    std::string_view suffix;
+    WeightDtype dtype;
+    std::vector<std::uint64_t> shape;
+    std::uint64_t offset_bytes;    // Relative to WeightObject::base, including any alignment gap.
+    std::uint64_t row_pitch_bytes; // Stride along axis 0; a vector or scalar counts as one row.
+};
+
+struct WeightObject {
+    std::string name;
+    std::string_view format; // Artifact numeric format, independent of the plane dtypes.
+    std::vector<std::uint64_t> shape; // Logical, before packing.
+    WeightPlacement placement;
+    const std::byte* base; // CUDA address for Device, CPU address for MappedHost.
+    std::uint64_t bytes;
+    std::vector<WeightPlane> planes;
+};
+
+using WeightTable = std::vector<WeightObject>;
+
 struct LoadSummary {
     std::string target;
     std::string model_id;

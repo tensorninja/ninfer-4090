@@ -352,3 +352,13 @@ tensors, and each file's size and hash. Unless `--no-verify` is given, the expor
 plane and a sample of table rows against the artifact's own decoders. The v4 export is 30.0 GiB
 and takes about ten minutes. `convert_lora` checks the adapter's `base_model_name_or_path` leaf,
 so the output directory name must contain `qwen4-35b-a3b`.
+
+To compare the export with `Engine::weight_table()`, build `ninfer_qwen4_35b_a3b_weight_table_runner`.
+The runner disables Vision and MTP to match the export. It hashes the resident planes, including
+all PLE rows. The Python check compares the artifact fingerprint, inventories, plane metadata
+and SHA-256 of each tensor against the export files.
+
+```bash
+"$BUILD_DIR/tests/ninfer_qwen4_35b_a3b_weight_table_runner" "$NINFER_QWEN4_35B_A3B_WEIGHTS" > weights.json
+python3 -m tools.parity.qwen4_35b_a3b.weight_table weights.json /volume/models/qwen4-35b-a3b-base
+```

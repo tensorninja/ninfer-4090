@@ -314,6 +314,20 @@ place by kernels over PCIe, for a table too large for device residency and touch
 as the Qwen4 PLE n-gram table), or `ValidateOnly`. The class does not change the stored bytes: a
 `MappedHost` tensor is consumed in its registered layout without repacking.
 
+When a package sets `MaterializationPlan::expose_weights`, the materializer records each
+`Device` and `MappedHost` object at its final address. The loaded model owns the table and
+the storage. `Engine::weight_table()` borrows both. Callers must finish all reads before
+releasing the Engine. Use the CUDA address for device objects and the CPU address for mapped
+objects. The table excludes resources, `ValidateOnly` tensors, `PinnedHost` staging buffers
+and adapter slots.
+
+Each object keeps its artifact name, numeric format, logical shape and encoded byte count.
+Each plane describes a dense tensor at `base + offset_bytes`. The row pitch excludes alignment
+gaps between planes. Direct tensors keep their shape and have an empty suffix. Row-split W8
+has signed `codes` and FP16 `scales`. Q5 and Q6 have unsigned packed `codes_low`, `codes_high`
+and FP16 `scales`. NL4 has unsigned packed `codes` and eight-byte `records` per superblock.
+Row-record tables have one `records` plane of unsigned bytes shaped `[rows, record_bytes]`.
+
 When one target accepts multiple `weights_id` values, the package resolver produces one typed
 profile and passes that same value to both the exact binder and the sequence/workspace planner. The
 loaded model and sequence plan retain it, and Program construction rejects a mismatch. Family

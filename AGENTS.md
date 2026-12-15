@@ -159,6 +159,10 @@ corrected main layers. The trained adapters are the generative `qwen4-35b-a3b-ca
 decision adapter `qwen4-35b-a3b-decision-1` and the embedding adapter `qwen4-35b-a3b-embedding-1`.
 DFlash is outside the Qwen4 product.
 
+On Qwen4, `Engine::weight_table()` lends in-process callers read-only views of frozen device
+and mapped-host weights, including the PLE table. With Vision and MTP off, the planes match
+the training-base export. Other packages return an empty span.
+
 Inkling 2 Mini, Qwen3.8-27B and Qwen4-35B-A3B discover externally trained LoRA adapters at
 startup in `--lora-dir`. Requests select an adapter by name. The pool is unbounded and costs no
 device memory of its own. `--lora-slots` fixes the number of device slabs. Each covers the union
@@ -370,8 +374,9 @@ them, but must update the corresponding active authorities and affected implemen
 - `.ninfer` is the only C++ product artifact. Do not add `.qus` fallback, extension detection,
   compatibility shims, or a second product lane.
 - `include/ninfer/engine.h` and `include/ninfer/types.h` are the opaque Engine interface used by
-  in-tree applications and owning host values. NInfer does not currently install or export a C++
-  SDK. `include/ninfer/ops/` contains repository-internal semantic Op contracts.
+  in-tree applications. They define owning host values and the borrowed weight table. NInfer does
+  not install or export a C++ SDK. `include/ninfer/ops/` contains repository-internal semantic
+  Op contracts.
 - `src/core` owns device primitives, tensors/views, checked layouts, arenas, graph RAII, physical
   KV-cache containers (paged pools, the layered paged caches of attention stacks, and the cyclic
   rings Inkling's sliding visits use), linear-attention state pools with their lane slot mapping,
@@ -381,8 +386,9 @@ them, but must update the corresponding active authorities and affected implemen
   vocabulary, merges, optional NFC normalizer and added tokens; families own their resources,
   templates and token semantics.
 - `src/artifact` owns generic `.ninfer` framing, descriptors, binding primitives, and
-  materialization, including complete-artifact SHA-256 identity and its validated local
-  fingerprint sidecars. It has no checkpoint execution semantics.
+  materialization, including resident weight plane descriptions, complete-artifact SHA-256
+  identity and its validated local fingerprint sidecars. Packages opt in and expose the table
+  through `LoadedModel`. The artifact layer has no checkpoint execution semantics.
 - `src/ops` owns every semantically closed Op implementation, including fused, fixed-shape, and
   device-specialized paths. Op ownership follows the mathematical or state-transition contract,
   not its first model caller or demonstrated cross-target reuse. The Inkling Ops (relative
@@ -490,9 +496,10 @@ them, but must update the corresponding active authorities and affected implemen
   `tools/convert/inkling2_mini`, the FP32 oracle `tools/reference/inkling2_mini`, and the
   corpus and Vision comparisons in `tools/parity/inkling2_mini`. For Qwen4 they are
   `tools/convert/qwen4_35b_a3b` (calibration, conversion and LoRA conversion), the FP32 oracle
-  `tools/reference/qwen4_35b_a3b`, and the quality, artifact-arm, Vision, decision and
-  embedding scoring in `tools/parity/qwen4_35b_a3b`. `tools/convert/qwen_vl` holds the
-  attention, draft-head and Vision conversion code both Qwen families share.
+  `tools/reference/qwen4_35b_a3b`, and the resident weight check and quality, artifact-arm,
+  Vision, decision and embedding scoring in `tools/parity/qwen4_35b_a3b`.
+  `tools/convert/qwen_vl` holds the attention, draft-head and Vision conversion code both Qwen
+  families share.
 
 ## Compatibility and document lifecycle
 

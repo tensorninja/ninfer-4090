@@ -267,6 +267,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, qwen4::StartupFeatures 
                                         TextConfig::ple_table_rows, TensorPlacement::MappedHost);
 
     load_plan.materialization = binder.finish();
+    load_plan.materialization.expose_weights = true;
     return load_plan;
 }
 

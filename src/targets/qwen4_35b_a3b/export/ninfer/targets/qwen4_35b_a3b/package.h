@@ -57,6 +57,7 @@ private:
 class LoadedModel {
 public:
     ~LoadedModel();
+    [[nodiscard]] std::span<const WeightObject> weight_table() const noexcept;
 
     LoadedModel(const LoadedModel&)            = delete;
     LoadedModel& operator=(const LoadedModel&) = delete;

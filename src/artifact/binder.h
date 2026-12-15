@@ -42,6 +42,7 @@ struct MaterializationPlan {
     std::vector<DeviceMaterialization> mapped_objects;
     std::vector<DeviceMaterialization> device_objects;
     std::vector<HostMaterialization> host_objects;
+    bool expose_weights = false;
 };
 
 class Binder {
