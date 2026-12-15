@@ -17,6 +17,7 @@
 #endif
 
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -28,148 +29,47 @@ struct DeviceContext;
 
 namespace targets {
 
-#if NINFER_BUILD_QWEN3_8_27B
-using Qwen3_8_27B = qwen3_8_27b::Package;
+// The loaded model and frontend outlive any one execution of the frozen startup plan.
+template <class Target>
+struct TargetInstance {
+    using Package = Target;
 
-struct LoadedQwen3_8_27B {
-    std::unique_ptr<Qwen3_8_27B::LoadedModel> model;
-    Qwen3_8_27B::Frontend frontend;
-
-    LoadedQwen3_8_27B(std::unique_ptr<Qwen3_8_27B::LoadedModel> stable_model,
-                      PrefixCheckpointPolicy prefix_checkpoint_policy);
-    ~LoadedQwen3_8_27B();
-
-    LoadedQwen3_8_27B(const LoadedQwen3_8_27B&)            = delete;
-    LoadedQwen3_8_27B& operator=(const LoadedQwen3_8_27B&) = delete;
-};
-
-struct Qwen3_8_27BInstance {
-    using Package = Qwen3_8_27B;
-
-    std::unique_ptr<LoadedQwen3_8_27B> loaded;
-    runtime::KvCapacityResolution kv_capacity_resolution;
-    runtime::RequestMemory request_memory;
+    std::unique_ptr<typename Target::LoadedModel> model;
+    typename Target::Frontend frontend;
+    const typename Target::WeightsProfile weights_profile;
+    const runtime::lora::StartupSlots lora;
     const std::uint32_t capacity;
-    std::unique_ptr<Qwen3_8_27B::Program> program;
+    runtime::KvCapacityResolution kv_capacity_resolution;
+    std::optional<runtime::RequestMemory> request_memory;
+    std::unique_ptr<typename Target::Program> program;
 
-    Qwen3_8_27BInstance(std::unique_ptr<LoadedQwen3_8_27B> stable_loaded,
-                        runtime::KvCapacityResolution resolution,
-                         Qwen3_8_27B::SequencePlan sequence_plan, DeviceContext& device,
-                         std::string_view model_id, std::string_view weights_id,
-                         std::span<const std::uint8_t> artifact_fingerprint);
-    ~Qwen3_8_27BInstance();
+    void build(typename Target::SequencePlanner planner, DeviceContext& device,
+               const LoadSummary& load);
 
-    Qwen3_8_27BInstance(const Qwen3_8_27BInstance&)            = delete;
-    Qwen3_8_27BInstance& operator=(const Qwen3_8_27BInstance&) = delete;
+    void release() noexcept {
+        program.reset();
+        request_memory.reset();
+    }
 };
+
+#if NINFER_BUILD_QWEN3_8_27B
+using Qwen3_8_27B         = qwen3_8_27b::Package;
+using Qwen3_8_27BInstance = TargetInstance<Qwen3_8_27B>;
 #endif
 
 #if NINFER_BUILD_QWEN3_6_35B_A3B
 using Qwen3_6_35BA3B = qwen3_6_35b_a3b::Package;
-
-struct LoadedQwen3_6_35BA3B {
-    std::unique_ptr<Qwen3_6_35BA3B::LoadedModel> model;
-    Qwen3_6_35BA3B::Frontend frontend;
-
-    LoadedQwen3_6_35BA3B(std::unique_ptr<Qwen3_6_35BA3B::LoadedModel> stable_model,
-                         PrefixCheckpointPolicy prefix_checkpoint_policy);
-    ~LoadedQwen3_6_35BA3B();
-
-    LoadedQwen3_6_35BA3B(const LoadedQwen3_6_35BA3B&)            = delete;
-    LoadedQwen3_6_35BA3B& operator=(const LoadedQwen3_6_35BA3B&) = delete;
-};
-
-struct Qwen3_6_35BA3BInstance {
-    using Package = Qwen3_6_35BA3B;
-
-    std::unique_ptr<LoadedQwen3_6_35BA3B> loaded;
-    runtime::KvCapacityResolution kv_capacity_resolution;
-    runtime::RequestMemory request_memory;
-    const std::uint32_t capacity;
-    std::unique_ptr<Qwen3_6_35BA3B::Program> program;
-
-    Qwen3_6_35BA3BInstance(std::unique_ptr<LoadedQwen3_6_35BA3B> stable_loaded,
-                           runtime::KvCapacityResolution resolution,
-                           Qwen3_6_35BA3B::SequencePlan sequence_plan, DeviceContext& device,
-                            std::string_view model_id, std::string_view weights_id,
-                            std::span<const std::uint8_t> artifact_fingerprint);
-    ~Qwen3_6_35BA3BInstance();
-
-    Qwen3_6_35BA3BInstance(const Qwen3_6_35BA3BInstance&)            = delete;
-    Qwen3_6_35BA3BInstance& operator=(const Qwen3_6_35BA3BInstance&) = delete;
-};
+using Qwen3_6_35BA3BInstance = TargetInstance<Qwen3_6_35BA3B>;
 #endif
 
 #if NINFER_BUILD_INKLING2_MINI
 using Inkling2Mini = inkling2_mini::Package;
-
-struct LoadedInkling2Mini {
-    std::unique_ptr<Inkling2Mini::LoadedModel> model;
-    Inkling2Mini::Frontend frontend;
-
-    LoadedInkling2Mini(std::unique_ptr<Inkling2Mini::LoadedModel> stable_model,
-                       PrefixCheckpointPolicy prefix_checkpoint_policy);
-    ~LoadedInkling2Mini();
-
-    LoadedInkling2Mini(const LoadedInkling2Mini&)            = delete;
-    LoadedInkling2Mini& operator=(const LoadedInkling2Mini&) = delete;
-};
-
-struct Inkling2MiniInstance {
-    using Package = Inkling2Mini;
-
-    std::unique_ptr<LoadedInkling2Mini> loaded;
-    runtime::KvCapacityResolution kv_capacity_resolution;
-    runtime::RequestMemory request_memory;
-    const std::uint32_t capacity;
-    std::unique_ptr<Inkling2Mini::Program> program;
-
-    Inkling2MiniInstance(std::unique_ptr<LoadedInkling2Mini> stable_loaded,
-                         runtime::KvCapacityResolution resolution,
-                         Inkling2Mini::SequencePlan sequence_plan, DeviceContext& device,
-                         std::string_view model_id, std::string_view weights_id,
-                         std::span<const std::uint8_t> artifact_fingerprint);
-    ~Inkling2MiniInstance();
-
-    Inkling2MiniInstance(const Inkling2MiniInstance&)            = delete;
-    Inkling2MiniInstance& operator=(const Inkling2MiniInstance&) = delete;
-};
+using Inkling2MiniInstance = TargetInstance<Inkling2Mini>;
 #endif
 
 #if NINFER_BUILD_QWEN4_35B_A3B
 using Qwen4_35BA3B = qwen4_35b_a3b::Package;
-
-struct LoadedQwen4_35BA3B {
-    std::unique_ptr<Qwen4_35BA3B::LoadedModel> model;
-    Qwen4_35BA3B::Frontend frontend;
-
-    LoadedQwen4_35BA3B(std::unique_ptr<Qwen4_35BA3B::LoadedModel> stable_model,
-                       PrefixCheckpointPolicy prefix_checkpoint_policy);
-    ~LoadedQwen4_35BA3B();
-
-    LoadedQwen4_35BA3B(const LoadedQwen4_35BA3B&)            = delete;
-    LoadedQwen4_35BA3B& operator=(const LoadedQwen4_35BA3B&) = delete;
-};
-
-struct Qwen4_35BA3BInstance {
-    using Package = Qwen4_35BA3B;
-
-    std::unique_ptr<LoadedQwen4_35BA3B> loaded;
-    runtime::KvCapacityResolution kv_capacity_resolution;
-    runtime::RequestMemory request_memory;
-    const std::uint32_t capacity;
-    std::unique_ptr<Qwen4_35BA3B::Program> program;
-
-    Qwen4_35BA3BInstance(std::unique_ptr<LoadedQwen4_35BA3B> stable_loaded,
-                         runtime::KvCapacityResolution resolution,
-                         Qwen4_35BA3B::SequencePlan sequence_plan, DeviceContext& device,
-                         std::string_view model_id, std::string_view weights_id,
-                         std::span<const std::uint8_t> artifact_fingerprint);
-    ~Qwen4_35BA3BInstance();
-
-    Qwen4_35BA3BInstance(const Qwen4_35BA3BInstance&)            = delete;
-    Qwen4_35BA3BInstance& operator=(const Qwen4_35BA3BInstance&) = delete;
-};
+using Qwen4_35BA3BInstance = TargetInstance<Qwen4_35BA3B>;
 #endif
 
 // The closed registry as a compile-time list of instance types.

@@ -1137,6 +1137,8 @@ struct ArenaMemorySummary {
     std::size_t peak_used_bytes = 0;
 };
 
+// Current Program storage. Capacity and startup free-memory figures describe the original
+// resolution, even after resume. Graph observations come from the current capture.
 struct MemorySummary {
     int device                                = 0;
     std::uint32_t max_context                 = 0;
@@ -1171,8 +1173,9 @@ struct MemorySummary {
     std::size_t lora_bank_bytes                   = 0;
 };
 
-// Monotonic execution counters plus one boundary-consistent scheduler snapshot. Consumers derive
-// interval throughput by subtracting two snapshots and dividing by their own monotonic wall time.
+// Execution counters restart on resume. Bank and continuation-cache totals survive. Consumers
+// derive interval throughput by subtracting two snapshots and dividing by their own monotonic wall
+// time.
 struct RuntimeStats {
     // Actual prompt tokens evaluated by prefill; resident prefix hits are excluded.
     std::uint64_t computed_prefill_tokens = 0;
@@ -1460,6 +1463,7 @@ struct WeightPlane {
     std::uint64_t row_pitch_bytes; // Stride along axis 0; a vector or scalar counts as one row.
 };
 
+// The loaded model owns the object and its backing across suspend/resume.
 struct WeightObject {
     std::string name;
     std::string_view format; // Artifact numeric format, independent of the plane dtypes.

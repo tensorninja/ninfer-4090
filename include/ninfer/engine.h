@@ -170,6 +170,16 @@ public:
     Engine(const Engine&)            = delete;
     Engine& operator=(const Engine&) = delete;
 
+    // Close admission, finish accepted work and discard all L1 lanes and execution storage.
+    // Resume rebuilds the original capacity and graphs. Both calls are synchronous, serialized
+    // and idempotent. On allocation failure resume throws std::runtime_error; free memory and
+    // retry. Existing handles remain consumable and still count against the outstanding limit.
+    // From admission close through successful resume, submissions, reload_adapter, slot operations
+    // and runtime queries throw RequestError(Unavailable). reset_memory_peaks does nothing.
+    // Preparation, options, load_summary and weight_table remain available throughout.
+    void suspend();
+    void resume();
+
     [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
 
     // Raw token input is retained for parity tools and repeatable performance measurement.
@@ -224,7 +234,8 @@ public:
     [[nodiscard]] LoadSummary load_summary() const;
     // Frozen device and mapped-host objects, excluding adapters and temporary uploads. Qwen4
     // exposes this table; other packages return an empty span. The loaded model owns the table
-    // and bytes. Never write them; finish all reads (including GPU work) before destroying it.
+    // and bytes. Addresses survive suspend/resume. Never write them; finish all reads (including
+    // GPU work) before destroying the Engine.
     [[nodiscard]] std::span<const WeightObject> weight_table() const;
     // Re-read a startup pool file. Waits for earlier submissions on this adapter to drain,
     // then replaces its weights at a round boundary. Throws AdapterReloadError on rejection.

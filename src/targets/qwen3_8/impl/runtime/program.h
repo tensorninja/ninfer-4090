@@ -10,6 +10,8 @@
 #include "core/decode_graph.h"
 #include "runtime/cache/continuation_cache.h"
 #include "runtime/decision/plan.h"
+#include "core/cuda_handles.h"
+#include "runtime/lora/bank.h"
 #include "runtime/lora/slot_residency.h"
 #include <ninfer/targets/qwen3_8/decision.h>
 #include <ninfer/targets/qwen3_8/prepared_prompt.h>
@@ -570,7 +572,7 @@ public:
     // for a dense post-mixer.
     std::uint32_t* route_counts = nullptr;
     std::optional<PinnedHostBuffer> route_host;
-    cudaEvent_t route_read = nullptr;
+    std::optional<CudaEvent> route_read;
 
     std::array<SequenceState, kMaximumConcurrency> sequences;
     std::array<RequestControl, kMaximumConcurrency> requests;
@@ -585,9 +587,9 @@ public:
     // Background continuation export: its own stream and pinned ring so the publication worker
     // can copy a completed lane out while the engine stream keeps decoding the other lanes, plus
     // one fence event per lane ordering the export after the lane's last engine-stream work.
-    cudaStream_t export_stream = nullptr;
+    CudaStream export_stream;
     mutable PinnedTransferBuffer export_transfer;
-    std::array<cudaEvent_t, kMaximumConcurrency> export_fence_events{};
+    std::array<std::optional<CudaEvent>, kMaximumConcurrency> export_fence_events{};
     TokenId* host_tokens = nullptr;
     std::optional<PinnedHostBuffer> ordinary_host;
     qwen3_8::OrdinaryDecodeIngress* ordinary_host_ingress = nullptr;
@@ -606,7 +608,7 @@ public:
     // asynchronous checkpoint capture, plus the per-lane copy-completion events.
     std::optional<PinnedHostBuffer> checkpoint_staging_store;
     std::array<CheckpointStaging, kMaximumConcurrency> checkpoint_staging{};
-    std::array<cudaEvent_t, kMaximumConcurrency> checkpoint_staging_events{};
+    std::array<std::optional<CudaEvent>, kMaximumConcurrency> checkpoint_staging_events{};
 
     std::size_t workspace_logical_peak_bytes = 0;
 
@@ -620,7 +622,9 @@ private:
     // be resident; the base selection for -1.
     [[nodiscard]] schedule::AdapterSelection adapter_selection(std::int32_t adapter) const;
 
-    runtime::lora::SlotResidency lora_residency_;
+    runtime::lora::SlotResidency no_adapters;
+    runtime::lora::SlotResidency& lora_residency_ =
+        model.lora ? model.lora->bank->residency() : no_adapters;
 
     [[nodiscard]] cache::ContinuationImage
     export_stable_continuation(const SequenceState& sequence, const PreparedPromptData& prompt,

@@ -243,6 +243,8 @@ public:
 
     [[nodiscard]] const BankProfile& profile() const noexcept { return profile_; }
 
+    [[nodiscard]] SlotResidency& residency() noexcept { return residency_; }
+
     [[nodiscard]] std::uint32_t slots() const noexcept { return slots_; }
 
     [[nodiscard]] std::uint64_t device_bytes() const noexcept { return device_bytes_; }
@@ -284,6 +286,7 @@ private:
     std::vector<float> decision_temperatures_;
     BankProfile profile_;
     artifact::FingerprintCacheOptions fingerprint_cache_;
+    SlotResidency residency_;
     std::uint32_t slots_           = 0;
     std::uint64_t device_bytes_    = 0;
     std::uint64_t pool_file_bytes_ = 0;
