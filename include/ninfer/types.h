@@ -182,7 +182,7 @@ struct LoraAdapterInfo {
     // The adapter's own rank before bank padding.
     std::int32_t rank = 0;
     std::string fingerprint;        // Lowercase SHA-256 of the complete .ninfer file.
-    std::vector<std::string> sites; // Trained site groups, before bank padding.
+    std::vector<std::string> sites; // Trained site kinds without the layer prefix, e.g. "gdn/z".
     // Decision adapters only: the calibrated temperature the pointer logits are divided by and the
     // pointer dimension.
     float temperature         = 1.0F;

@@ -124,7 +124,8 @@ curl -X POST http://127.0.0.1:8080/v1/adapters/qwen4-35b-a3b-caveman-1/reload
 
 The server checks the file, then lets earlier submissions for this adapter finish before it
 changes the weights. Later submissions for that adapter wait for the swap. A successful response
-returns `model`, `fingerprint`, `rank` and `sites` (the trained site groups). Reloading identical
+returns `model`, `fingerprint`, `rank` and `sites`, the adapter's trained site kinds without the
+layer prefix (for example `gdn/z` or `moe/shared_down`). Reloading identical
 bytes leaves retained state intact. The server does not watch the directory or add new names.
 
 An unknown model or the base model returns 404. A valid adapter that changes kind or embedding

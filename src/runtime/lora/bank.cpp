@@ -154,6 +154,15 @@ bool read_group(const artifact::Reader& reader, const SiteTable& table, std::uin
     return true;
 }
 
+// A group name without its "text/layers/<n>/" prefix: the site kind it instantiates in one layer.
+std::string site_kind(std::string_view group) {
+    constexpr std::string_view prefix = "text/layers/";
+    if (!group.starts_with(prefix)) { return std::string(group); }
+    const std::size_t slash = group.find('/', prefix.size());
+    if (slash == std::string_view::npos) { return std::string(group); }
+    return std::string(group.substr(slash + 1));
+}
+
 std::vector<std::vector<std::size_t>> group_sites(const SiteTable& table) {
     std::vector<std::vector<std::size_t>> groups(table.groups.size());
     for (std::size_t index = 0; index < table.sites.size(); ++index) {
@@ -1047,7 +1056,11 @@ LoraAdapterInfo Bank::describe(const PoolEntry& entry) const {
     }
     info.fingerprint = adapter_scope(std::span(&entry.fingerprint, 1), 0);
     for (std::size_t i = 0; i < entry.inventory.groups.size(); ++i) {
-        if (entry.inventory.groups[i]) { info.sites.push_back(spec_.sites.groups[i]); }
+        if (!entry.inventory.groups[i]) { continue; }
+        std::string site = site_kind(spec_.sites.groups[i]);
+        if (std::ranges::find(info.sites, site) == info.sites.end()) {
+            info.sites.push_back(std::move(site));
+        }
     }
     return info;
 }
