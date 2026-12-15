@@ -48,7 +48,7 @@ a cache directory without explicit tiers selects `l1-l2-l3`. The directory also 
 fingerprint records, so `continuation_cache="off"` with a directory still skips the SHA-256 scan
 of an unchanged artifact on later loads.
 
-The constructor, generation waits and `reload_adapter` release the GIL. `engine.close()` drops the
+The constructor, generation waits, `reload_adapter`, `suspend` and `resume` release the GIL. `engine.close()` drops the
 module's reference; the Engine is destroyed when the last weight view or pending handle that holds
 it is gone.
 
@@ -98,6 +98,16 @@ lowercase SHA-256 of the file). `engine.reload_adapter(name)` behaves like
 on it finish and returns `id`, `kind`, `fingerprint`, `rank` and `sites`. It raises
 `ninfer.AdapterReloadError` with a `reason` of `unknown_adapter`, `profile_mismatch` or
 `invalid_file`.
+
+## Suspend and resume
+
+`engine.suspend()` and `engine.resume()` wrap `Engine::suspend` and `Engine::resume`. A suspend
+waits for admitted requests to finish, drops retained lanes and frees the KV pool, workspace and
+CUDA Graphs; weights, weight views and LoRA slots stay where they are. While suspended, `submit`
+and `reload_adapter` raise `ninfer.RequestError` with `kind` `unavailable`. `resume` rebuilds the
+execution resources at the original capacity. If it runs out of memory it raises, the Engine stays
+suspended, and a later `resume` can retry after the caller frees memory, for example with
+`torch.cuda.empty_cache()`.
 
 ## Weight views
 

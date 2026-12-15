@@ -415,6 +415,18 @@ public:
         return adapter_dict(info);
     }
 
+    void suspend() {
+        const EnginePtr owner = engine();
+        nb::gil_scoped_release release;
+        owner->suspend();
+    }
+
+    void resume() {
+        const EnginePtr owner = engine();
+        nb::gil_scoped_release release;
+        owner->resume();
+    }
+
     nb::list models() const {
         const ninfer::LoadSummary load = engine()->load_summary();
         nb::list models;
@@ -686,6 +698,8 @@ NB_MODULE(ninfer, m) {
              "reasoning_effort"_a = nb::none(), "preserve_thinking"_a = true,
              "tools"_a = std::vector<std::string>{})
         .def("reload_adapter", &PyEngine::reload_adapter, "name"_a)
+        .def("suspend", &PyEngine::suspend)
+        .def("resume", &PyEngine::resume)
         .def("models", &PyEngine::models)
         .def("load_summary", &PyEngine::load_summary)
         .def("weight_table", &PyEngine::weight_table, nb::kw_only(), "mapped_host_device"_a = "cpu")

@@ -359,6 +359,33 @@ def test_rollouts(loaded, pool):
         assert (result.content, result.reasoning) == (http["content"], http["reasoning"]), spec
 
 
+def test_suspend_lends_memory(loaded):
+    import ninfer
+    import torch
+
+    engine, _ = loaded
+    spec = submit_kwargs(ROLLOUTS[1])
+    before = engine.submit(QUESTION, **spec).wait()
+    plane = torch.from_dlpack(first_matrix(engine.weight_table(), "bfloat16"))
+    reference = plane[:64].float().sum().item()
+    free_running = torch.cuda.mem_get_info()[0]
+    engine.suspend()
+    try:
+        freed = torch.cuda.mem_get_info()[0] - free_running
+        assert freed > 256 << 20, freed  # 2 lanes x 4,096 positions: about 0.4 GiB
+        borrowed = torch.empty(freed - (64 << 20), dtype=torch.uint8, device="cuda")
+        assert plane[:64].float().sum().item() == reference
+        with pytest.raises(ninfer.RequestError):
+            engine.submit(QUESTION, **spec)
+        del borrowed
+        torch.cuda.empty_cache()
+    finally:
+        engine.resume()
+    after = engine.submit(QUESTION, **spec).wait()
+    assert after.token_ids == before.token_ids
+    assert as_f32(after.token_logprobs) == as_f32(before.token_logprobs)
+
+
 def test_reload_adapter(loaded, pool):
     import ninfer
 
