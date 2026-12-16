@@ -85,6 +85,26 @@ export const GLOSSARY = {
   },
 
   // --- latency -----------------------------------------------------------------------------
+  sharedGpu: {
+    title: 'Shared GPU',
+    body: 'The trainer yields the GPU to serve requests, then takes it back after an idle period. The strip shows engine states. Ticks mark arrivals and gaps mean history is missing.',
+  },
+  serveIdle: {
+    title: 'Idle time left',
+    body: 'How much longer the engine must stay idle before training resumes. Requests reset the countdown. Only shown while serving.',
+  },
+  trainingWait: {
+    title: 'Wait for training',
+    body: 'Of all retained chat, decision and embedding outcomes, including errors, how many waited for admission? Each percentile shows one such request, ranked by time waiting for the trainer to yield plus time rebuilding the engine. Queue time follows admission and is extra.',
+  },
+  suspendedTimeout: {
+    title: 'Resume timeouts',
+    body: 'Requests that returned HTTP 503 because the engine did not resume before their admission deadline. Other 503 errors do not count.',
+  },
+  coldTtft: {
+    title: 'Cold vs warm time to first token',
+    body: 'Reported TTFT for completed chats. Cold requests waited for the engine to resume. Warm requests did not. This is separate from prompt cache hits.',
+  },
   ttft: {
     title: 'Time to first token',
     body: 'Submission to first emitted token: queue wait, then continuation restore, then prefill. Reported from the engine, not from HTTP round-trip timing, so it excludes prompt preparation and vision encode.',

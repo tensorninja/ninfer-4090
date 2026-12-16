@@ -274,7 +274,7 @@ int main() {
         make_request_log_context(7, "req_public_abc", "openai_chat_completions", request, prepared);
     const Json started = Json::parse(format_request_start_json("serve-test", 2000, context));
     failures +=
-        check(started.at("schema_version") == 29 && started.at("request").at("logprobs") == 0,
+        check(started.at("schema_version") == 30 && started.at("request").at("logprobs") == 0,
               "chosen-token scoring is distinct from disabled scoring");
     failures += check(Json::parse(format_request_start_json("serve-test", 2000, {}))
                           .at("request")
@@ -378,14 +378,62 @@ int main() {
                           done.at("timings_seconds").at("restore").get<double>() ==
                               outcome.metrics.restore_seconds,
                       "TTFT decomposition into queue and restore missing or imprecise");
+    failures += check(done.at("timings_seconds").at("suspended_wait_pass") == 0.0 &&
+                          done.at("timings_seconds").at("suspended_wait_resume") == 0.0 &&
+                          done.at("timings_seconds").at("suspended_wait") == 0.0 &&
+                          done.at("cold") == false,
+                      "a request that never waited for a resume must be warm with zero wait");
+    failures +=
+        check(format_request_done(context, outcome).find("suspended_wait=") == std::string::npos,
+              "console line must omit a zero suspended wait");
+
+    // A request admitted after a training pass: the wait splits into the Suspended and Resuming
+    // parts beside the FIFO queue wait, and the record is cold.
+    GenerationOutcome cold_outcome                     = outcome;
+    cold_outcome.metrics.suspended_wait.pass_seconds   = 1.5;
+    cold_outcome.metrics.suspended_wait.resume_seconds = 0.25;
+    const Json cold_done =
+        Json::parse(format_request_done_json("serve-test", 3000, context, cold_outcome));
+    failures += check(cold_done.at("timings_seconds").at("suspended_wait_pass") == 1.5 &&
+                          cold_done.at("timings_seconds").at("suspended_wait_resume") == 0.25 &&
+                          cold_done.at("timings_seconds").at("suspended_wait") == 1.75 &&
+                          cold_done.at("timings_seconds").at("queue").get<double>() ==
+                              outcome.metrics.queue_seconds &&
+                          cold_done.at("cold") == true,
+                      "suspended wait split or cold flag missing from done record");
+    failures += check(format_request_done(context, cold_outcome)
+                              .find("suspended_wait=1750ms(pass=1500 resume=250) queue=") !=
+                          std::string::npos,
+                      "console line omits the suspended wait split");
 
     const Json error =
         Json::parse(format_request_error_json("serve-test", 4000, context, "generation failed"));
     failures += check(error.at("event") == "request_error", "request error event mismatch");
     failures += check(error.at("request").at("x_request_id") == "req_public_abc",
                       "client-visible request id missing from error record");
-    failures += check(error.at("error").at("message") == "generation failed",
+    failures += check(error.at("error").at("message") == "generation failed" &&
+                          error.at("error").at("status").is_null() &&
+                          error.at("error").at("reason").is_null() && error.at("cold") == false &&
+                          error.at("timings_seconds").at("suspended_wait") == 0.0,
                       "request error message missing");
+
+    // Admission gave up waiting for a resume: 503 with the reason and the wait it spent.
+    RequestLogContext timed_out             = context;
+    timed_out.suspended_wait.pass_seconds   = 30.0;
+    timed_out.suspended_wait.resume_seconds = 0.0;
+    const Json timeout                      = Json::parse(format_request_error_json(
+        "serve-test", 4000, timed_out, "the engine is suspended", 503, "suspended_timeout"));
+    failures += check(timeout.at("error").at("status") == 503 &&
+                          timeout.at("error").at("reason") == "suspended_timeout" &&
+                          timeout.at("timings_seconds").at("suspended_wait_pass") == 30.0 &&
+                          timeout.at("timings_seconds").at("suspended_wait_resume") == 0.0 &&
+                          timeout.at("timings_seconds").at("suspended_wait") == 30.0 &&
+                          timeout.at("cold") == true,
+                      "suspended timeout record must carry status, reason and the wait");
+    failures +=
+        check(format_request_error(timed_out, "the engine is suspended")
+                      .find("suspended_wait=30000ms(pass=30000 resume=0)") != std::string::npos,
+              "console error line omits the suspended wait");
 
     failures += check(format_request_start(context).find("thinking=off") != std::string::npos,
                       "human request log omits resolved thinking mode");
@@ -580,6 +628,62 @@ int main() {
             std::abs(embedding_done.at("rates").at("item_tok_s").get<double>() - 10000.0) < 1e-6 &&
             embedding_error.at("error").at("status") == 400,
         "embedding records must carry the request layout, passes and time decomposition");
+
+    // Decision and embedding records carry the suspended wait like generation records do.
+    DecisionLogContext waited_decision                 = decision;
+    waited_decision.suspended_wait.pass_seconds        = 2.0;
+    const Json decision_timeout                        = Json::parse(format_decision_error_json(
+        "serve-test", 4200, waited_decision, 503, "suspended", "suspended_timeout"));
+    ninfer::DecisionResult cold_decided                = decided;
+    cold_decided.timings.suspended_wait.resume_seconds = 0.5;
+    const Json cold_decision =
+        Json::parse(format_decision_done_json("serve-test", 4100, decision, cold_decided, 25));
+    ninfer::EmbeddingResult cold_embedded               = embedded;
+    cold_embedded.timings.suspended_wait.pass_seconds   = 1.0;
+    cold_embedded.timings.suspended_wait.resume_seconds = 0.5;
+    const Json cold_embedding =
+        Json::parse(format_embedding_done_json("serve-test", 4400, embedding, cold_embedded));
+    failures +=
+        check(decision_timeout.at("error").at("status") == 503 &&
+                  decision_timeout.at("error").at("reason") == "suspended_timeout" &&
+                  decision_timeout.at("timings_seconds").at("suspended_wait") == 2.0 &&
+                  decision_timeout.at("cold") == true &&
+                  cold_decision.at("timings_seconds").at("suspended_wait_resume") == 0.5 &&
+                  cold_decision.at("timings_seconds").at("suspended_wait") == 0.5 &&
+                  cold_decision.at("cold") == true &&
+                  cold_embedding.at("timings_seconds").at("suspended_wait") == 1.5 &&
+                  cold_embedding.at("cold") == true && embedding_done.at("cold") == false &&
+                  embedding_error.at("error").at("reason").is_null() &&
+                  embedding_error.at("timings_seconds").at("suspended_wait") == 0.0,
+              "decision and embedding records must carry the suspended wait split and cold flag");
+
+    ninfer::EngineStateEvent resumed;
+    resumed.state    = ninfer::EngineState::Serving;
+    resumed.previous = ninfer::EngineState::Resuming;
+    resumed.entered =
+        std::chrono::system_clock::time_point(std::chrono::milliseconds(1'765'000'000'123LL));
+    resumed.previous_seconds   = 4.25;
+    resumed.transition_seconds = 4.25;
+    resumed.waiters            = 2;
+    resumed.resumes            = 3;
+    const Json engine_state    = Json::parse(format_engine_state_json("serve-test", resumed));
+    failures += check(engine_state.at("event") == "engine_state" &&
+                          engine_state.at("schema_version") == kRequestLogSchemaVersion &&
+                          engine_state.at("timestamp_unix_ms") == 1'765'000'000'123LL &&
+                          engine_state.at("state") == "serving" &&
+                          engine_state.at("previous") == "resuming" &&
+                          engine_state.at("previous_seconds") == 4.25 &&
+                          engine_state.at("transition_seconds") == 4.25 &&
+                          engine_state.at("release_weights") == false &&
+                          engine_state.at("waiters") == 2 && engine_state.at("resumes") == 3,
+                      "engine_state record must name the transition and its timing");
+    const Json owner =
+        Json::parse(format_owner_json("serve-test", 5000, Json{{"phase", "train"}, {"step", 12}}));
+    failures += check(owner.at("event") == "owner" &&
+                          owner.at("schema_version") == kRequestLogSchemaVersion &&
+                          owner.at("timestamp_unix_ms") == 5000 &&
+                          owner.at("status") == Json{{"phase", "train"}, {"step", 12}},
+                      "owner record must pass the owner's object through unchanged");
 
     ThroughputReport throughput;
     throughput.interval_seconds                            = 2.0;
@@ -825,9 +929,24 @@ int main() {
         EventStream stream(log_path.string(), {}, 8);
         std::vector<std::string> backlog;
         std::shared_ptr<EventSubscriber> reader = stream.subscribe(backlog);
-        stream.emit_request_error(context, "generation failed");
+        stream.emit_request_error(context, "generation failed", std::nullopt, {});
         failures += check(reader->next(streamed_error, std::chrono::milliseconds(1000)),
                           "subscriber did not receive the emitted request_error");
+        stream.unsubscribe(reader);
+    }
+    {
+        // engine_state records enter the replay ring; only the latest owner record is kept and it
+        // is replayed ahead of the ring, so frequent owner updates cannot evict request records.
+        EventStream stream({}, {}, 8);
+        stream.emit_engine_state(resumed);
+        stream.emit_owner(5000, Json{{"step", 1}});
+        stream.emit_owner(6000, Json{{"step", 2}});
+        std::vector<std::string> backlog;
+        std::shared_ptr<EventSubscriber> reader = stream.subscribe(backlog);
+        failures += check(backlog.size() == 2 &&
+                              Json::parse(backlog[0]).at("status") == Json{{"step", 2}} &&
+                              Json::parse(backlog[1]).at("event") == "engine_state",
+                          "a new reader must be replayed the latest owner and the engine_state");
         stream.unsubscribe(reader);
     }
     std::ifstream input(log_path);

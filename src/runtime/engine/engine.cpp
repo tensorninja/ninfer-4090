@@ -290,21 +290,32 @@ public:
 
     template <class Submission>
     Impl(std::shared_ptr<void> keep_alive, Submission submission,
-         ResolvedSamplingParameters sampling)
+         ResolvedSamplingParameters sampling, SuspendedWait suspended_wait)
         : state_(std::make_unique<Model<Submission>>(std::move(keep_alive), std::move(submission))),
-          sampling_(sampling) {}
+          sampling_(sampling), suspended_wait_(suspended_wait) {}
 
+    // The executor times the request from its submission; the wait for resume came before it.
     GenerationResult wait(OutputSink* sink, const CancellationView& cancellation) {
-        return state_->wait(sink, cancellation);
+        GenerationResult result  = state_->wait(sink, cancellation);
+        GenerationTimings& times = result.timings;
+        times.suspended_wait     = suspended_wait_;
+        if (times.first_token_seconds > 0.0) {
+            times.first_token_seconds += suspended_wait_.seconds();
+        }
+        times.total_seconds += suspended_wait_.seconds();
+        return result;
     }
 
     [[nodiscard]] const ResolvedSamplingParameters& resolved_sampling() const noexcept {
         return sampling_;
     }
 
+    [[nodiscard]] SuspendedWait suspended_wait() const noexcept { return suspended_wait_; }
+
 private:
     std::unique_ptr<Concept> state_;
     ResolvedSamplingParameters sampling_;
+    SuspendedWait suspended_wait_;
 };
 
 GenerationHandle::GenerationHandle() noexcept                              = default;
@@ -321,6 +332,10 @@ const ResolvedSamplingParameters& GenerationHandle::resolved_sampling() const no
     return impl_ != nullptr ? impl_->resolved_sampling() : empty;
 }
 
+SuspendedWait GenerationHandle::suspended_wait() const noexcept {
+    return impl_ != nullptr ? impl_->suspended_wait() : SuspendedWait{};
+}
+
 GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView& cancellation) {
     if (impl_ == nullptr) { throw std::logic_error("GenerationHandle is empty"); }
     std::unique_ptr<Impl> impl = std::move(impl_);
@@ -335,11 +350,20 @@ template <class Result>
 class RouteWaiter {
 public:
     template <class Submission>
-    RouteWaiter(std::shared_ptr<void> keep_alive, Submission submission)
-        : state_(
-              std::make_unique<Model<Submission>>(std::move(keep_alive), std::move(submission))) {}
+    RouteWaiter(std::shared_ptr<void> keep_alive, Submission submission,
+                SuspendedWait suspended_wait)
+        : state_(std::make_unique<Model<Submission>>(std::move(keep_alive), std::move(submission))),
+          suspended_wait_(suspended_wait) {}
 
-    Result wait(const CancellationView& cancellation) { return state_->wait(cancellation); }
+    // The executor times the request from its submission; the wait for resume came before it.
+    Result wait(const CancellationView& cancellation) {
+        Result result                 = state_->wait(cancellation);
+        result.timings.suspended_wait = suspended_wait_;
+        result.timings.total_seconds += suspended_wait_.seconds();
+        return result;
+    }
+
+    [[nodiscard]] SuspendedWait suspended_wait() const noexcept { return suspended_wait_; }
 
 private:
     class Concept {
@@ -364,6 +388,7 @@ private:
     };
 
     std::unique_ptr<Concept> state_;
+    SuspendedWait suspended_wait_;
 };
 
 } // namespace engine_detail
@@ -387,6 +412,10 @@ DecisionHandle::DecisionHandle(std::unique_ptr<Impl> impl) noexcept : impl_(std:
 
 DecisionHandle::operator bool() const noexcept { return impl_ != nullptr; }
 
+SuspendedWait DecisionHandle::suspended_wait() const noexcept {
+    return impl_ != nullptr ? impl_->suspended_wait() : SuspendedWait{};
+}
+
 DecisionResult DecisionHandle::wait(const CancellationView& cancellation) {
     if (impl_ == nullptr) { throw std::logic_error("DecisionHandle is empty"); }
     std::unique_ptr<Impl> impl = std::move(impl_);
@@ -401,6 +430,10 @@ EmbeddingHandle& EmbeddingHandle::operator=(EmbeddingHandle&&) noexcept = defaul
 EmbeddingHandle::EmbeddingHandle(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 EmbeddingHandle::operator bool() const noexcept { return impl_ != nullptr; }
+
+SuspendedWait EmbeddingHandle::suspended_wait() const noexcept {
+    return impl_ != nullptr ? impl_->suspended_wait() : SuspendedWait{};
+}
 
 EmbeddingResult EmbeddingHandle::wait(const CancellationView& cancellation) {
     if (impl_ == nullptr) { throw std::logic_error("EmbeddingHandle is empty"); }
@@ -452,6 +485,7 @@ public:
         adapter_gates.resize(routes.size());
         cache = runtime::make_continuation_cache(options.continuation_cache);
         bind_executor();
+        state_since = {std::chrono::steady_clock::now(), std::chrono::system_clock::now()};
     }
 
     void bind_executor() {
@@ -485,8 +519,9 @@ public:
         return lease;
     }
 
-    static RequestError suspended_error(std::string message) {
-        return RequestError(RequestErrorKind::Unavailable, std::move(message));
+    static RequestError suspended_error(std::string message, SuspendedWait wait = {},
+                                        bool timed_out = false) {
+        return RequestError(RequestErrorKind::Unavailable, std::move(message), wait, timed_out);
     }
 
     // A former waiter's place at the head of the admission order. It is held until the caller's
@@ -515,12 +550,18 @@ public:
         Turn turn;
         std::shared_lock<std::shared_mutex> lease;
         // Time spent waiting for resume, which a pending deadline does not count.
-        std::chrono::steady_clock::duration waited{};
+        SuspendedWait wait;
 
         void extend(std::chrono::steady_clock::time_point& pending_deadline) const {
             if (pending_deadline != std::chrono::steady_clock::time_point{}) {
-                pending_deadline += waited;
+                pending_deadline += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::duration<double>(wait.seconds()));
             }
+        }
+
+        // Rethrows a request error raised after the wait with the wait attached.
+        [[noreturn]] void rethrow(const RequestError& error) const {
+            throw RequestError(error.kind(), error.what(), wait, error.suspended_timeout());
         }
     };
 
@@ -533,7 +574,9 @@ public:
         if (timeout.count() == 0 || (waiters.empty() && !turn_taken)) {
             lock.unlock();
             if (auto lease = try_borrow_executor()) { return {Turn(), std::move(lease)}; }
-            if (timeout.count() == 0) { throw suspended_error("inference engine is suspended"); }
+            if (timeout.count() == 0) {
+                throw suspended_error("inference engine is suspended", {}, true);
+            }
             lock.lock();
         }
         if (waits_cancelled) { throw suspended_error("inference engine is suspended"); }
@@ -554,24 +597,36 @@ public:
         };
         const Clock::time_point arrived  = Clock::now();
         const Clock::time_point deadline = arrived + timeout;
+        const Clock::duration resuming_at_arrival = resuming_clock(arrived);
+        // Called under wait_mutex: the time not spent resuming is the owner's pass.
+        const auto waited = [&](Clock::time_point now) {
+            const Clock::duration resume = resuming_clock(now) - resuming_at_arrival;
+            return SuspendedWait{.pass_seconds =
+                                     std::chrono::duration<double>(now - arrived - resume).count(),
+                                 .resume_seconds = std::chrono::duration<double>(resume).count()};
+        };
         while (true) {
             const bool ready = admission_cv.wait_until(lock, deadline, [&] {
                 return waits_cancelled || (admitting && !turn_taken && waiters.front() == ticket);
             });
             if (!ready || waits_cancelled) {
                 leave();
-                last_abandon = Clock::now();
+                last_abandon             = Clock::now();
+                const SuspendedWait wait = waited(*last_abandon);
+                const bool timed_out     = !waits_cancelled;
                 lock.unlock();
                 admission_cv.notify_all();
-                throw suspended_error(ready ? "inference engine is suspended"
-                                            : "inference engine stayed suspended past the "
-                                              "admission wait");
+                throw suspended_error(timed_out ? "inference engine stayed suspended past the "
+                                                  "admission wait"
+                                                : "inference engine is suspended",
+                                      wait, timed_out);
             }
             leave();
-            turn_taken = true;
+            turn_taken               = true;
+            const SuspendedWait wait = waited(Clock::now());
             lock.unlock();
             if (auto lease = try_borrow_executor()) {
-                return {Turn(*this), std::move(lease), Clock::now() - arrived};
+                return {Turn(*this), std::move(lease), wait};
             }
             // Suspended again before this caller entered: it keeps the head of the order.
             lock.lock();
@@ -597,14 +652,54 @@ public:
         admission_cv.notify_all();
     }
 
+    // A moment on both clocks: steady for durations, system for the reported time.
+    struct Instant {
+        std::chrono::steady_clock::time_point steady;
+        std::chrono::system_clock::time_point wall;
+
+        static Instant now() {
+            return {std::chrono::steady_clock::now(), std::chrono::system_clock::now()};
+        }
+    };
+
+    // Time spent resuming since construction, up to `now` (under wait_mutex). A waiter's resume
+    // wait is the difference of two readings.
+    std::chrono::steady_clock::duration
+    resuming_clock(std::chrono::steady_clock::time_point now) const {
+        return state == EngineState::Resuming ? resuming_total + (now - state_since.steady)
+                                              : resuming_total;
+    }
+
+    // Enters `next` at `at` (under wait_mutex) and describes the transition.
+    EngineStateEvent enter(EngineState next, Instant at) {
+        EngineStateEvent event;
+        event.previous = state;
+        event.state    = next;
+        event.entered  = at.wall;
+        event.previous_seconds =
+            std::chrono::duration<double>(at.steady - state_since.steady).count();
+        if (state == EngineState::Resuming) { resuming_total += at.steady - state_since.steady; }
+        state         = next;
+        state_since   = at;
+        event.waiters = static_cast<std::uint32_t>(waiters.size());
+        event.resumes = resumes;
+        return event;
+    }
+
+    void notify(const EngineStateEvent& event) const noexcept {
+        if (!options.state_listener) { return; }
+        try {
+            options.state_listener(event);
+        } catch (...) {}
+    }
+
     EngineActivity activity() {
         using Clock = std::chrono::steady_clock;
         EngineActivity facts;
-        facts.state = admitting  ? EngineState::Serving
-                      : resuming ? EngineState::Resuming
-                                 : EngineState::Suspended;
         std::lock_guard lock(wait_mutex);
-        facts.pending    = static_cast<std::uint32_t>(waiters.size());
+        facts.state       = state;
+        facts.state_since = state_since.wall;
+        facts.pending     = static_cast<std::uint32_t>(waiters.size());
         facts.resumes    = resumes;
         auto last_finish = last_abandon;
         {
@@ -670,8 +765,14 @@ public:
                 "the Engine holds no releasable weights (EngineOptions::releasable_weights)");
         }
         CUDA_CHECK(cudaSetDevice(options.device));
+        const Instant closed = Instant::now();
+        std::optional<EngineStateEvent> entered;
         if (admitting) {
-            admitting = false;
+            {
+                std::lock_guard lock(wait_mutex);
+                admitting = false;
+                entered   = enter(EngineState::Suspended, closed);
+            }
             // Wait for in-flight submissions, reloads and slot operations before draining.
             { std::unique_lock barrier(admission_mutex); }
             std::visit(
@@ -698,6 +799,13 @@ public:
             });
             weights_released = true;
         }
+        if (entered) {
+            entered->transition_seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - closed.steady)
+                    .count();
+            entered->release_weights = weights_released;
+            notify(*entered);
+        }
     }
 
     void release_execution() noexcept {
@@ -710,7 +818,12 @@ public:
         std::lock_guard transition(transition_mutex);
         if (admitting) { return; }
         const bool restore_weights = weights_released;
-        resuming                   = true;
+        EngineStateEvent resuming;
+        {
+            std::lock_guard lock(wait_mutex);
+            resuming = enter(EngineState::Resuming, Instant::now());
+        }
+        notify(resuming);
         try {
             device.emplace(options.device);
             if (restore_weights) {
@@ -740,17 +853,26 @@ public:
             }
             // A failed cudaMalloc also sets this thread's last launch error.
             (void)cudaGetLastError();
-            resuming = false;
+            EngineStateEvent failed;
+            {
+                std::lock_guard lock(wait_mutex);
+                failed = enter(EngineState::Suspended, Instant::now());
+            }
+            failed.release_weights = weights_released;
+            notify(failed);
             throw;
         }
+        EngineStateEvent serving;
         {
             std::lock_guard lock(wait_mutex);
             admitting       = true;
-            resuming        = false;
             waits_cancelled = false;
             ++resumes;
+            serving = enter(EngineState::Serving, Instant::now());
         }
         admission_cv.notify_all();
+        serving.transition_seconds = serving.previous_seconds;
+        notify(serving);
     }
 
     ~Impl() noexcept {
@@ -804,7 +926,6 @@ public:
     std::mutex transition_mutex;
     std::shared_mutex admission_mutex;
     std::atomic<bool> admitting{true};
-    std::atomic<bool> resuming{false};
     bool weights_released = false; // guarded by transition_mutex
     runtime::Ingress ingress;
     std::unique_ptr<cache::ContinuationCache> cache;
@@ -833,6 +954,10 @@ public:
     bool waits_cancelled            = false;
     std::uint64_t resumes           = 0;
     std::optional<std::chrono::steady_clock::time_point> last_abandon;
+    // The current state, when it was entered, and the total time spent resuming before it.
+    EngineState state = EngineState::Serving;
+    Instant state_since;
+    std::chrono::steady_clock::duration resuming_total{};
 
     std::mutex writer_mutex;
     std::condition_variable writer_cv;
@@ -1061,9 +1186,6 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         }
     } host_input_guard{&prompt, &host_input};
 
-    auto admission = impl_->admit(true);
-    admission.extend(pending_deadline);
-
     if (options.execution.top_logprobs > kMaxTopLogprobs) {
         throw std::invalid_argument("top_logprobs must be in [0," +
                                     std::to_string(kMaxTopLogprobs) + "]");
@@ -1092,7 +1214,6 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
         impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options), impl_->routes);
-    auto gate = impl_->gate(resolved_options.execution.adapter);
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
     // A sampler-mode score reproduces the draw from the round's logits alone; the token counts a
     // penalty reads at each draw are not part of that, so penalized sampling has no exact score.
@@ -1115,6 +1236,10 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                            "prepared prompt exceeds Engine context capacity");
     }
     const double prepare_seconds = prompt.impl_->prepare_seconds;
+
+    auto admission = impl_->admit(true);
+    admission.extend(pending_deadline);
+    auto gate = impl_->gate(resolved_options.execution.adapter);
     if (resolved_options.execution.requested_output_tokens == 0) {
         struct ImmediateSubmission {
             GenerationResult result;
@@ -1132,26 +1257,28 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         prompt.impl_.reset();
         host_input.reset();
         return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
-            impl_, std::move(immediate), resolved_sampling));
+            impl_, std::move(immediate), resolved_sampling, admission.wait));
     }
 
-    return std::visit(
-        [&](auto& executor) -> GenerationHandle {
-            using Executor = std::remove_cvref_t<decltype(executor)>;
-            if constexpr (std::is_same_v<Executor, std::monostate>) {
-                throw std::logic_error("concurrent Engine executor is unavailable");
-            } else {
-                using FamilyPrompt =
-                    typename std::remove_cvref_t<decltype(*executor)>::PreparedPrompt;
-                auto submission =
-                    executor->submit(std::get<FamilyPrompt>(std::move(prompt.impl_->value)),
-                                     prompt_summary, prepare_seconds, std::move(resolved_options),
-                                     pending_deadline, std::move(host_input));
-                return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
-                    impl_, std::move(submission), resolved_sampling));
-            }
-        },
-        impl_->executor);
+    try {
+        return std::visit(
+            [&](auto& executor) -> GenerationHandle {
+                using Executor = std::remove_cvref_t<decltype(executor)>;
+                if constexpr (std::is_same_v<Executor, std::monostate>) {
+                    throw std::logic_error("concurrent Engine executor is unavailable");
+                } else {
+                    using FamilyPrompt =
+                        typename std::remove_cvref_t<decltype(*executor)>::PreparedPrompt;
+                    auto submission = executor->submit(
+                        std::get<FamilyPrompt>(std::move(prompt.impl_->value)), prompt_summary,
+                        prepare_seconds, std::move(resolved_options), pending_deadline,
+                        std::move(host_input));
+                    return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
+                        impl_, std::move(submission), resolved_sampling, admission.wait));
+                }
+            },
+            impl_->executor);
+    } catch (const RequestError& error) { admission.rethrow(error); }
 }
 
 GenerationResult Engine::generate(PreparedPrompt prompt, RequestOptions options, OutputSink* sink,
@@ -1163,8 +1290,6 @@ DecisionHandle Engine::submit_decision(PreparedDecision decision, DecisionOption
                                        std::chrono::steady_clock::time_point pending_deadline,
                                        HostInputLease host_input) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    auto admission = impl_->admit(true);
-    admission.extend(pending_deadline);
     if (decision.impl_ == nullptr) { throw std::invalid_argument("PreparedDecision is empty"); }
     if (!impl_->load.decisions_supported) {
         throw RequestError(RequestErrorKind::Unavailable,
@@ -1180,28 +1305,32 @@ DecisionHandle Engine::submit_decision(PreparedDecision decision, DecisionOption
         .adapter = resolve_adapter(impl_->routes, LoraAdapterKind::Decision, options.adapter),
         .allow_prefix_reuse = options.allow_prefix_reuse,
     };
+    auto admission = impl_->admit(true);
+    admission.extend(pending_deadline);
     auto gate = impl_->gate(resolved.adapter);
-    return std::visit(
-        [&](auto& executor) -> DecisionHandle {
-            using Executor = std::remove_cvref_t<decltype(executor)>;
-            if constexpr (std::is_same_v<Executor, std::monostate>) {
-                throw std::logic_error("concurrent Engine executor is unavailable");
-            } else {
-                using TargetExecutor = std::remove_cvref_t<decltype(*executor)>;
-                if constexpr (!TargetExecutor::kDecisions) {
-                    throw std::logic_error("decision target does not declare decisions");
+    try {
+        return std::visit(
+            [&](auto& executor) -> DecisionHandle {
+                using Executor = std::remove_cvref_t<decltype(executor)>;
+                if constexpr (std::is_same_v<Executor, std::monostate>) {
+                    throw std::logic_error("concurrent Engine executor is unavailable");
                 } else {
-                    auto submission =
-                        executor->submit_decision(std::get<typename TargetExecutor::DecisionPrompt>(
-                                                      std::move(decision.impl_->value)),
-                                                  resolved, std::move(options.adapter),
-                                                  pending_deadline, std::move(host_input));
-                    return DecisionHandle(
-                        std::make_unique<DecisionHandle::Impl>(impl_, std::move(submission)));
+                    using TargetExecutor = std::remove_cvref_t<decltype(*executor)>;
+                    if constexpr (!TargetExecutor::kDecisions) {
+                        throw std::logic_error("decision target does not declare decisions");
+                    } else {
+                        auto submission = executor->submit_decision(
+                            std::get<typename TargetExecutor::DecisionPrompt>(
+                                std::move(decision.impl_->value)),
+                            resolved, std::move(options.adapter), pending_deadline,
+                            std::move(host_input));
+                        return DecisionHandle(std::make_unique<DecisionHandle::Impl>(
+                            impl_, std::move(submission), admission.wait));
+                    }
                 }
-            }
-        },
-        impl_->executor);
+            },
+            impl_->executor);
+    } catch (const RequestError& error) { admission.rethrow(error); }
 }
 
 DecisionResult Engine::decide(PreparedDecision decision, DecisionOptions options,
@@ -1245,8 +1374,6 @@ EmbeddingHandle Engine::submit_embedding(PreparedEmbedding embedding, EmbeddingO
                                          std::chrono::steady_clock::time_point pending_deadline,
                                          HostInputLease host_input) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    auto admission = impl_->admit(true);
-    admission.extend(pending_deadline);
     if (embedding.impl_ == nullptr) { throw std::invalid_argument("PreparedEmbedding is empty"); }
     if (!impl_->load.embeddings_supported) {
         throw RequestError(RequestErrorKind::Unavailable,
@@ -1259,7 +1386,6 @@ EmbeddingHandle Engine::submit_embedding(PreparedEmbedding embedding, EmbeddingO
     }
     const std::int32_t adapter =
         resolve_adapter(impl_->routes, LoraAdapterKind::Embedding, options.adapter);
-    auto gate                   = impl_->gate(adapter);
     const LoraAdapterInfo& info = impl_->load.lora_adapters[static_cast<std::size_t>(adapter)];
     const std::uint32_t dimensions =
         runtime::embedding::resolve_dimensions(info, options.dimensions);
@@ -1274,27 +1400,32 @@ EmbeddingHandle Engine::submit_embedding(PreparedEmbedding embedding, EmbeddingO
         .readout              = runtime::BranchReadout::Embedding,
         .embedding_dimensions = dimensions,
     };
-    return std::visit(
-        [&](auto& executor) -> EmbeddingHandle {
-            using Executor = std::remove_cvref_t<decltype(executor)>;
-            if constexpr (std::is_same_v<Executor, std::monostate>) {
-                throw std::logic_error("concurrent Engine executor is unavailable");
-            } else {
-                using TargetExecutor = std::remove_cvref_t<decltype(*executor)>;
-                if constexpr (!TargetExecutor::kEmbeddings) {
-                    throw std::logic_error("embedding target does not declare embeddings");
+    auto admission = impl_->admit(true);
+    admission.extend(pending_deadline);
+    auto gate = impl_->gate(adapter);
+    try {
+        return std::visit(
+            [&](auto& executor) -> EmbeddingHandle {
+                using Executor = std::remove_cvref_t<decltype(executor)>;
+                if constexpr (std::is_same_v<Executor, std::monostate>) {
+                    throw std::logic_error("concurrent Engine executor is unavailable");
                 } else {
-                    auto submission = executor->submit_embedding(
-                        std::get<typename TargetExecutor::DecisionPrompt>(
-                            std::move(embedding.impl_->value)),
-                        resolved, summary, std::move(options.adapter), pending_deadline,
-                        std::move(host_input));
-                    return EmbeddingHandle(
-                        std::make_unique<EmbeddingHandle::Impl>(impl_, std::move(submission)));
+                    using TargetExecutor = std::remove_cvref_t<decltype(*executor)>;
+                    if constexpr (!TargetExecutor::kEmbeddings) {
+                        throw std::logic_error("embedding target does not declare embeddings");
+                    } else {
+                        auto submission = executor->submit_embedding(
+                            std::get<typename TargetExecutor::DecisionPrompt>(
+                                std::move(embedding.impl_->value)),
+                            resolved, summary, std::move(options.adapter), pending_deadline,
+                            std::move(host_input));
+                        return EmbeddingHandle(std::make_unique<EmbeddingHandle::Impl>(
+                            impl_, std::move(submission), admission.wait));
+                    }
                 }
-            }
-        },
-        impl_->executor);
+            },
+            impl_->executor);
+    } catch (const RequestError& error) { admission.rethrow(error); }
 }
 
 EmbeddingResult Engine::embed(PreparedEmbedding embedding, EmbeddingOptions options,

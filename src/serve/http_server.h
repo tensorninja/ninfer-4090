@@ -22,6 +22,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -57,6 +58,13 @@ public:
     // adapter name and throwing the OpenAI-shaped 404 otherwise.
     [[nodiscard]] std::string require_model(const std::string& model) const;
 
+    // Records an Engine state transition on /events and the request log. Thread-safe.
+    void publish_engine_state(const ninfer::EngineStateEvent& event);
+
+    // Replaces the owner status /telemetry reports and records it on /events and the request
+    // log. `status_json` must be a JSON object; NInfer does not read its fields. Thread-safe.
+    void set_owner_status(std::string_view status_json);
+
 private:
     [[nodiscard]] std::string resolve_messages_model(const std::string& model) const;
     void register_routes();
@@ -86,17 +94,24 @@ private:
     void log_line(const std::string& line);
     void log_request_start(const RequestLogContext& context);
     void log_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
+    // An error without a sent status (a client gone mid-stream, or an internal failure the
+    // router answers), or with the ApiError the client received.
     void log_request_error(const RequestLogContext& context, const std::string& message);
+    void log_request_error(const RequestLogContext& context, const ApiError& error);
+    // A generation that failed in submission after waiting for a suspended Engine, which has no
+    // start record. Does nothing for an error without a wait.
+    void log_submission_error(const GenerationRequest& request, std::string protocol,
+                              const httplib::Response& res, const ApiError& error);
     void log_decision_start(const DecisionLogContext& context);
     void log_decision_done(const DecisionLogContext& context, const ninfer::DecisionResult& result,
                            std::uint32_t output_tokens);
     void log_decision_error(const DecisionLogContext& context, int status,
-                            const std::string& message);
+                            const std::string& message, std::string_view reason = {});
     void log_embedding_start(const EmbeddingLogContext& context);
     void log_embedding_done(const EmbeddingLogContext& context,
                             const ninfer::EmbeddingResult& result);
     void log_embedding_error(const EmbeddingLogContext& context, int status,
-                             const std::string& message);
+                             const std::string& message, std::string_view reason = {});
     void log_throughput(const ThroughputReport& report);
     void run_stats_reporter();
     void stop_stats_reporter();
@@ -127,6 +142,9 @@ private:
     ResponseStore response_store_;
     ServeMetrics metrics_;
     EventStream events_;
+    // The latest owner status with `updated_unix_ms` added; null before the first.
+    mutable std::mutex owner_mutex_;
+    nlohmann::json owner_status_;
     GpuTelemetryReader gpu_;
     std::chrono::steady_clock::time_point started_at_ = std::chrono::steady_clock::now();
     httplib::Server server_;

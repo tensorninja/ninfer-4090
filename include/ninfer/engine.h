@@ -47,6 +47,8 @@ public:
 
     [[nodiscard]] explicit operator bool() const noexcept;
     [[nodiscard]] const ResolvedSamplingParameters& resolved_sampling() const noexcept;
+    // The submission's wait for a suspended Engine; zero for an empty handle.
+    [[nodiscard]] SuspendedWait suspended_wait() const noexcept;
 
     GenerationResult wait(OutputSink* sink = nullptr, const CancellationView& cancellation = {});
 
@@ -97,6 +99,8 @@ public:
     DecisionHandle& operator=(const DecisionHandle&) = delete;
 
     [[nodiscard]] explicit operator bool() const noexcept;
+    // The submission's wait for a suspended Engine; zero for an empty handle.
+    [[nodiscard]] SuspendedWait suspended_wait() const noexcept;
 
     DecisionResult wait(const CancellationView& cancellation = {});
 
@@ -148,6 +152,8 @@ public:
     EmbeddingHandle& operator=(const EmbeddingHandle&) = delete;
 
     [[nodiscard]] explicit operator bool() const noexcept;
+    // The submission's wait for a suspended Engine; zero for an empty handle.
+    [[nodiscard]] SuspendedWait suspended_wait() const noexcept;
 
     EmbeddingResult wait(const CancellationView& cancellation = {});
 
@@ -176,9 +182,11 @@ public:
     // suspended as before; free memory and retry. Existing handles remain consumable and still
     // count against the outstanding limit. From admission close through successful resume,
     // submissions and reload_adapter wait for resume up to
-    // EngineOptions::suspended_admission_timeout_ms and then throw RequestError(Unavailable);
-    // that wait moves a submission's pending deadline later by its length. Slot operations throw
-    // Unavailable at once. runtime_stats, memory_summary, expert_routing and
+    // EngineOptions::suspended_admission_timeout_ms and then throw RequestError(Unavailable)
+    // with suspended_timeout(); that wait moves a submission's pending deadline later by its
+    // length, and its handle, result timings and errors report it. Requests that fail validation
+    // throw before they wait. Each transition reaches EngineOptions::state_listener. Slot
+    // operations throw Unavailable at once. runtime_stats, memory_summary, expert_routing and
     // adapter_slot_states report their values at suspension, slot_states reports empty lanes,
     // and reset_memory_peaks does nothing. Preparation, options, load_summary and weight_table
     // remain available throughout. The Engine never resumes itself: its owner reads demand() and

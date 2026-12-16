@@ -103,7 +103,7 @@ and has no optimized proposal head. A later request cannot enable a capability o
 | `POST /slots/{id}?action=save\|restore\|erase` | session persistence; requires `--slot-save-path` |
 | `GET /metrics` | Prometheus text exposition; see [Metrics](#metrics) |
 | `GET /telemetry` | one live JSON snapshot: board sensors, scheduler occupancy, lane work, VRAM, cache fill, adapter pool and bank residency, System One surface, decision and embedding totals |
-| `GET /events` | SSE stream of the schema-29 records `--request-log-jsonl` writes |
+| `GET /events` | SSE stream of the schema-30 records `--request-log-jsonl` writes |
 | `GET /experts` | tokens routed to each expert of each MoE layer since startup, split into prefill and decode; see [Expert routing](#expert-routing) |
 
 `/metrics`, `/telemetry`, `/events`, and `/experts` are always registered and cannot be
@@ -202,11 +202,12 @@ reported apart from `restore_failures` because a deferral leaves the candidate l
 and a failure does not. The same counters appear on the throughput record as cumulative totals
 paired with interval deltas, so churn is readable from a replayed log as well as live.
 
-`GET /events` streams the same schema-29 records `--request-log-jsonl` appends, as named SSE
+`GET /events` streams the same schema-30 records `--request-log-jsonl` appends, as named SSE
 frames whose event name is the record's own `event` field. The records are formatted once and
 fanned out to both sinks, so a live reader and a post-hoc reader of the file see identical lines.
-A connecting reader is replayed the retained `server_start` record followed by a bounded ring of
-recent records, then receives live ones. Subscribers are bounded and lossy by construction: a
+A connecting reader is replayed the retained `server_start` record, the latest `owner` record,
+and a bounded ring of recent records, then receives live ones. `owner` records do not enter the
+ring, so frequent owner updates cannot push request records out of it. Subscribers are bounded and lossy by construction: a
 reader that stops consuming has its oldest records dropped rather than applying backpressure to
 the execution thread. `--request-log-jsonl` is not required for `/events`.
 
@@ -1954,7 +1955,7 @@ is also rejected if it resolves to the model artifact.
   --request-log-jsonl profiles/bench/run/server.requests.jsonl
 ```
 
-Every line is one `ninfer_serve_request_log` schema-29 JSON object. All events carry
+Every line is one `ninfer_serve_request_log` schema-30 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance. Generation request records retain that numeric `request_id` for metrics and
 also carry `x_request_id`, matching the client-visible HTTP response header for log correlation.
@@ -1966,13 +1967,15 @@ of alternatives (zero for chosen-token scores alone), or `null` when scoring was
 | `server_start` | target/weights identity and artifact, resolved Engine, registered thinking/non-thinking sampler defaults plus process overrides, thinking-history defaults, weights/sequence/workspace/request-transient arenas, KV sizing ledger, CUDA Graph observed/allowance bytes, CUDA/GPU environment, the adapter pool (`adapters`, as in [telemetry](#telemetry-and-events) without residency), the System One surface (`systemone`), and redacted argv |
 | `request_start` | protocol, resolved sampler and seed, thinking modes, Responses semantic-change flag, output budget, stream/message/tool shape |
 | `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, tool-call counts, unrounded phase seconds, complete speculative-decoding counters, and a structured `continuation_cache` diagnostic |
-| `request_error` | the resolved request configuration and generation error message |
+| `request_error` | the resolved request configuration and `error` (`message`, `status`, `reason`) |
 | `decision_start` | a submitted decision: `protocol` (`systemone` or `openai_decisions`), `model`, the answering `adapter`, reuse flag, question/option/image counts, visual/state/branch/longest-branch tokens, and state truncation |
 | `decision_done` | output tokens, reused and computed state tokens with their `state_source`, branch passes, long-branch chunks, slot, unrounded `prepare`/`queue`/`restore`/`state`/`vision`/`branch`/`execution`/`total` seconds, and state/branch prefill rates |
-| `decision_error` | the submitted decision and the status and message; a 500 logs the internal error the client does not see |
+| `decision_error` | the submitted decision and `error` (`message`, `status`, `reason`); a 500 logs the internal error the client does not see |
 | `embedding_start` | a submitted embedding: `protocol` (`openai_embeddings`), `model` and `adapter` (the pool name), `dimensions`, item/image/encoded-image counts, visual/state/item/longest-item tokens and `input_tokens` |
 | `embedding_done` | `dimensions`, item passes, long-item chunks, slot, unrounded `prepare`/`queue`/`state`/`vision`/`item`/`execution`/`total` seconds, and state/item prefill rates |
-| `embedding_error` | the submitted embedding and the status and message; a 500 logs the internal error the client does not see |
+| `embedding_error` | the submitted embedding and `error` (`message`, `status`, `reason`); a 500 logs the internal error the client does not see |
+| `engine_state` | a [suspended engine](#suspended-engine) transition |
+| `owner` | the status object an [owner](#suspended-engine) passed to `set_owner_status` |
 | `throughput` | interval token deltas and rates with the decision and embedding shares of computed prefill (`tokens.decision_prefill`, `tokens.embedding_prefill`), board energy, scheduler occupancy, decode-round batch statistics, cumulative/delta LoRA bank `stages` and `slot_waits` (`adapters`), and cumulative/delta continuation tier and latency summaries |
 
 Decision `timings_seconds.vision` is the Vision time of state images plus question images. It is
@@ -1990,6 +1993,23 @@ fields and the `continuation_export_*` metrics. Its `speculative` object contain
 `backend`, `draft_window`, `rounds`, `drafted_tokens`, `accepted_tokens`, `fallback_steps`, and
 `accepted_per_position`. Rates can be derived downstream from raw token counts and seconds instead
 of rounded stderr strings.
+
+Every done and error record of a generation, decision or embedding carries the time its admission
+waited for a [suspended engine](#suspended-engine) in `timings_seconds`, next to `queue`:
+
+- `suspended_wait_pass`: seconds the Engine was `suspended` during the wait;
+- `suspended_wait_resume`: seconds it was `resuming`;
+- `suspended_wait`: their sum.
+
+The top-level `cold` is `true` when `suspended_wait` is above zero. `queue` stays the FIFO wait
+after admission. On a generation, `ttft` and `total` include the suspended wait. On decisions and
+embeddings, `total` includes it. The console line adds `suspended_wait=Nms(pass=N resume=N)`
+before `queue=` when the request waited.
+
+An error record's `error.status` is the HTTP status, or `null` when the request ended without one,
+such as a client disconnect. `error.reason` is `"suspended_timeout"` when the request gave up
+waiting for resume, and `null` otherwise. A request that fails while waiting for resume has no
+start record, so its error record holds only the request facts known before submission.
 
 `request_done.result.finish_reason` is always the engine's reason. The result also carries
 `tool_call_count` and three [tool-call](#tool-calls) quality counters:
@@ -2128,7 +2148,7 @@ Monitoring routes keep answering and report the state, `serving`, `suspended` or
 | Route | While suspended |
 |---|---|
 | `GET /health` | `"status": "ok"` and `"state"` |
-| `GET /telemetry` | an `engine` object: `state`, `in_flight`, `pending` (waiting requests), `seconds_since_last_finish` (`null` until a request has finished) and `resumes`; scheduler and cache readings are the values at suspend with no running requests |
+| `GET /telemetry` | an `engine` object: `state`, `state_since_unix_ms` (when the state was entered), `in_flight`, `pending` (waiting requests), `seconds_since_last_finish` (`null` until a request has finished) and `resumes`; scheduler and cache readings are the values at suspend with no running requests |
 | `GET /metrics` | gauges `ninfer:engine_suspended`, `ninfer:engine_resuming`, `ninfer:engine_admission_waiters` and the counter `ninfer:engine_resumes_total` |
 | `GET /slots` | one idle, empty entry per lane |
 | `GET /experts` | `"state"`, with the routing counts captured at suspend |
@@ -2137,6 +2157,27 @@ Monitoring routes keep answering and report the state, `serving`, `suspended` or
 Runtime counters, such as tokens and request totals in `/metrics`, restart at each resume. The
 periodic throughput log skips the interval that spans a resume and does not sample idle power
 while the Engine is suspended.
+
+Each state change writes one `engine_state` record to `/events` and the request log:
+
+| Field | Meaning |
+|---|---|
+| `state`, `previous` | the state entered and the state left: `serving`, `suspended` or `resuming` |
+| `timestamp_unix_ms` | when `state` was entered; `suspended` is entered when admission closes |
+| `previous_seconds` | time spent in `previous` |
+| `transition_seconds` | entering `suspended`: the drain of running requests and the release of execution resources; entering `serving`: the resume rebuild; otherwise `0` |
+| `release_weights` | whether the releasable weights are released; `false` outside `suspended` |
+| `waiters` | requests waiting for admission at the transition |
+| `resumes` | successful resumes so far |
+
+A failed resume goes from `resuming` back to `suspended`. A request that times out waiting returns
+503 and logs its protocol's error record with `error.reason` set to `"suspended_timeout"`.
+
+The owner can publish its own status with
+[`Engine.set_owner_status`](python.md#server). NInfer does not interpret it. Each call writes an
+`owner` record whose `status` is the object as given. `/telemetry` then carries `owner`, the
+latest object with `updated_unix_ms` added (this field replaces an owner field of the same name).
+`owner` is absent until the first call.
 
 ### Repetition guard
 

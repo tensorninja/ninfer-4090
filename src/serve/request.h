@@ -28,7 +28,16 @@ struct ApiError {
     std::string message;
     std::string param; // optional
     std::string code;  // optional
+    // Request-log facts the response does not carry: the cause NInfer names
+    // ("suspended_timeout") and the request's wait for a suspended Engine.
+    std::string reason;
+    ninfer::SuspendedWait suspended_wait;
 };
+
+// The request-log cause of an Engine request error, or empty.
+[[nodiscard]] inline std::string request_error_reason(const ninfer::RequestError& error) {
+    return error.suspended_timeout() ? "suspended_timeout" : std::string();
+}
 
 class ApiException : public std::runtime_error {
 public:

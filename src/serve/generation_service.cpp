@@ -222,8 +222,10 @@ void check_submission_control(Clock::time_point deadline,
 
 [[noreturn]] void throw_request_error(const ninfer::RequestError& exception) {
     ApiError error;
-    error.param   = "messages";
-    error.message = exception.what();
+    error.param          = "messages";
+    error.message        = exception.what();
+    error.reason         = request_error_reason(exception);
+    error.suspended_wait = exception.suspended_wait();
     switch (exception.kind()) {
     case ninfer::RequestErrorKind::ContextLengthExceeded:
         error.status = 400;
@@ -534,7 +536,8 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
             std::chrono::duration<double>(Clock::now() - prepared.lifetime->started).count();
         prepared.generation = engine_->submit(std::move(prompt), std::move(request_options),
                                               prepared.lifetime->deadline, std::move(host_input));
-        prepared.sampling   = prepared.generation.resolved_sampling();
+        prepared.sampling       = prepared.generation.resolved_sampling();
+        prepared.suspended_wait = prepared.generation.suspended_wait();
     } catch (const ApiException&) { throw; } catch (const ninfer::RequestError& exception) {
         throw_request_error(exception);
     } catch (const std::invalid_argument& exception) { throw_invalid_input(exception); }
@@ -614,6 +617,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         std::max(0.0, result.timings.first_token_seconds - result.timings.prepare_seconds);
     outcome.metrics.vision_seconds  = result.timings.vision_seconds;
     outcome.metrics.queue_seconds   = result.timings.queue_seconds;
+    outcome.metrics.suspended_wait  = result.timings.suspended_wait;
     outcome.metrics.restore_seconds = result.timings.restore_seconds;
     outcome.metrics.publish_seconds = result.timings.publish_seconds;
     outcome.metrics.prefill_seconds = result.timings.prefill_seconds;
@@ -714,6 +718,7 @@ GenerationService::submit_decision(PreparedDecisionRequest prepared, ninfer::Dec
         ninfer::DecisionOptions{.adapter            = std::move(adapter),
                                 .allow_prefix_reuse = options_.allow_prefix_reuse},
         prepared.lifetime->deadline, std::move(host_input));
+    prepared.suspended_wait = prepared.decision.suspended_wait();
     return prepared;
 }
 
@@ -755,6 +760,7 @@ GenerationService::prepare_embedding(product::openai_embeddings::Input input, st
         std::move(embedding),
         ninfer::EmbeddingOptions{.adapter = std::move(adapter), .dimensions = dimensions}, deadline,
         std::move(host_input));
+    prepared.suspended_wait = prepared.embedding.suspended_wait();
     return prepared;
 }
 

@@ -1,4 +1,4 @@
-// Record shapes, as emitted by src/serve/request_log.cpp (schema 29).
+// Record shapes, as emitted by src/serve/request_log.cpp (schema 30).
 //
 // GET /events streams these live and `--request-log-jsonl` appends the identical lines, so one
 // set of types serves both the live dashboard and file replay. Only the fields the dashboard
@@ -96,8 +96,15 @@ export interface ContinuationTierTotals {
   delta_l3_restored_bytes: number
 }
 
+/** Before admission. `queue` still measures only the FIFO after admission. */
+interface AdmissionWait {
+  suspended_wait_pass?: number
+  suspended_wait_resume?: number
+  suspended_wait?: number
+}
+
 /** Per-request phase durations. `ttft` is the quantity the queue/restore/prefill split explains. */
-export interface RequestTimings {
+export interface RequestTimings extends AdmissionWait {
   prepare: number
   queue: number
   restore: number
@@ -199,6 +206,41 @@ interface RecordEnvelope {
   artifact_type: string
 }
 
+export type EnginePhase = 'serving' | 'suspended' | 'resuming'
+
+export interface EngineStateRecord extends RecordEnvelope {
+  event: 'engine_state'
+  state: EnginePhase
+  previous: EnginePhase
+  previous_seconds: number
+  transition_seconds: number
+  release_weights?: boolean
+  waiters: number
+  resumes: number
+}
+
+/** The server passes through arbitrary owner dictionaries. Only the trainer supplies these keys. */
+export interface OwnerStatus {
+  kind?: string
+  job?: string
+  phase?: 'train' | 'yielding' | 'serve' | 'done'
+  idle_seconds?: number
+  idle_left_seconds?: number | null
+  step?: number
+  steps?: number
+  windows?: number
+}
+
+export interface OwnerRecord extends RecordEnvelope {
+  event: 'owner'
+  status: OwnerStatus
+}
+
+interface Outcome extends RecordEnvelope {
+  cold?: boolean
+  timings_seconds?: AdmissionWait & { queue?: number }
+}
+
 export interface ServerStartRecord extends RecordEnvelope {
   event: 'server_start'
   argv: string[]
@@ -268,7 +310,7 @@ export interface RequestStartRecord extends RecordEnvelope {
   request: RequestContext
 }
 
-export interface RequestDoneRecord extends RecordEnvelope {
+export interface RequestDoneRecord extends Outcome {
   event: 'request_done'
   request: RequestContext
   result: {
@@ -291,10 +333,10 @@ export interface RequestDoneRecord extends RecordEnvelope {
   speculative?: SpeculativeStats
 }
 
-export interface RequestErrorRecord extends RecordEnvelope {
+export interface RequestErrorRecord extends Outcome {
   event: 'request_error'
   request: RequestContext
-  error: { message: string }
+  error: { status?: number; reason?: string; message: string }
 }
 
 /** A decision as submitted: its layout, before anything ran. */
@@ -330,7 +372,7 @@ export interface DecisionContext {
  * `latency_ms` is `restore + execution`: the engine's time without the wait for a lane. `total`
  * is receipt to response, including `prepare` on the HTTP side.
  */
-export interface DecisionTimings {
+export interface DecisionTimings extends AdmissionWait {
   vision?: number
   prepare: number
   queue: number
@@ -346,7 +388,7 @@ export interface DecisionStartRecord extends RecordEnvelope {
   request: DecisionContext
 }
 
-export interface DecisionDoneRecord extends RecordEnvelope {
+export interface DecisionDoneRecord extends Outcome {
   event: 'decision_done'
   request: DecisionContext
   result: {
@@ -365,11 +407,11 @@ export interface DecisionDoneRecord extends RecordEnvelope {
   rates: { state_tok_s: number | null; branch_tok_s: number | null }
 }
 
-export interface DecisionErrorRecord extends RecordEnvelope {
+export interface DecisionErrorRecord extends Outcome {
   event: 'decision_error'
   request: DecisionContext
   /** `status` is the HTTP status the decision answered with. */
-  error: { status: number; message: string }
+  error: { status: number; reason?: string; message: string }
 }
 
 /** An embedding as submitted (schema 28): its layout, before anything ran. */
@@ -405,7 +447,7 @@ export interface EmbeddingContext {
  * image-encoding part of `item`. `total` is receipt to response, including `prepare` on the HTTP
  * side.
  */
-export interface EmbeddingTimings {
+export interface EmbeddingTimings extends AdmissionWait {
   prepare: number
   queue: number
   state: number
@@ -420,7 +462,7 @@ export interface EmbeddingStartRecord extends RecordEnvelope {
   request: EmbeddingContext
 }
 
-export interface EmbeddingDoneRecord extends RecordEnvelope {
+export interface EmbeddingDoneRecord extends Outcome {
   event: 'embedding_done'
   request: EmbeddingContext
   result: {
@@ -435,11 +477,11 @@ export interface EmbeddingDoneRecord extends RecordEnvelope {
   rates: { state_tok_s: number | null; item_tok_s: number | null }
 }
 
-export interface EmbeddingErrorRecord extends RecordEnvelope {
+export interface EmbeddingErrorRecord extends Outcome {
   event: 'embedding_error'
   request: EmbeddingContext
   /** `status` is the HTTP status the embedding answered with. */
-  error: { status: number; message: string }
+  error: { status: number; reason?: string; message: string }
 }
 
 /**
@@ -566,6 +608,8 @@ export interface ThroughputRecord extends RecordEnvelope {
 
 export type EngineRecord =
   | ServerStartRecord
+  | EngineStateRecord
+  | OwnerRecord
   | RequestStartRecord
   | RequestDoneRecord
   | RequestErrorRecord
@@ -582,6 +626,8 @@ export type RecordEvent = EngineRecord['event']
 /** Every record event, which is also the SSE frame name `/events` sends it under. */
 export const RECORD_EVENTS: readonly RecordEvent[] = [
   'server_start',
+  'engine_state',
+  'owner',
   'request_start',
   'request_done',
   'request_error',

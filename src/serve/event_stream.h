@@ -22,7 +22,9 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::serve {
@@ -74,21 +76,27 @@ public:
                            const ninfer::LoadSummary& load, const ninfer::MemorySummary& memory);
     void emit_request_start(const RequestLogContext& context);
     void emit_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
-    void emit_request_error(const RequestLogContext& context, const std::string& message);
+    void emit_request_error(const RequestLogContext& context, const std::string& message,
+                            std::optional<int> status, std::string_view reason);
     void emit_decision_start(const DecisionLogContext& context);
     void emit_decision_done(const DecisionLogContext& context, const ninfer::DecisionResult& result,
                             std::uint32_t output_tokens);
     void emit_decision_error(const DecisionLogContext& context, int status,
-                             const std::string& message);
+                             const std::string& message, std::string_view reason);
     void emit_embedding_start(const EmbeddingLogContext& context);
     void emit_embedding_done(const EmbeddingLogContext& context,
                              const ninfer::EmbeddingResult& result);
     void emit_embedding_error(const EmbeddingLogContext& context, int status,
-                              const std::string& message);
+                              const std::string& message, std::string_view reason);
     void emit_throughput(const ThroughputReport& report);
+    void emit_engine_state(const ninfer::EngineStateEvent& event);
+    // Each call is one record. Only the latest is retained and replayed to a new reader, after
+    // server_start, so frequent owner updates cannot push request records out of the ring.
+    void emit_owner(std::uint64_t timestamp_unix_ms, const nlohmann::json& status);
 
-    // Registers a reader and hands back the retained `server_start` record followed by the replay
-    // ring, so the caller can flush a complete opening state before entering its read loop.
+    // Registers a reader and hands back the retained `server_start` record, the latest `owner`
+    // record and the replay ring, so the caller can flush a complete opening state before
+    // entering its read loop.
     std::shared_ptr<EventSubscriber> subscribe(std::vector<std::string>& backlog);
     void unsubscribe(const std::shared_ptr<EventSubscriber>& subscriber);
 
@@ -98,7 +106,10 @@ public:
     [[nodiscard]] std::size_t subscriber_count() const;
 
 private:
-    void publish(std::string record, bool retain_as_server_start);
+    // Which retained slot a record replaces, if any; other records enter the replay ring.
+    enum class Retain : std::uint8_t { Ring, ServerStart, Owner };
+
+    void publish(std::string record, Retain retain = Retain::Ring);
 
     JsonlRequestLog jsonl_;
     std::string server_instance_id_;
@@ -106,6 +117,7 @@ private:
 
     mutable std::mutex mutex_;
     std::string server_start_record_;
+    std::string owner_record_;
     std::deque<std::string> replay_;
     std::vector<std::shared_ptr<EventSubscriber>> subscribers_;
 };

@@ -35,6 +35,8 @@ struct GenerationMetrics {
     double queue_seconds   = 0.0;
     double restore_seconds = 0.0;
     double publish_seconds = 0.0;
+    // The wait for a suspended Engine before submission; TTFT and total include it.
+    ninfer::SuspendedWait suspended_wait;
     double prefill_seconds = 0.0;
     double decode_seconds  = 0.0;
     double total_seconds   = 0.0;
@@ -106,6 +108,8 @@ struct PreparedRequest {
     bool preserve_thinking                 = false;
     bool preserve_thinking_semantic_change = false;
     std::optional<std::string> prompt_cache_routing_hint;
+    // The submission's wait for a suspended Engine, for the request's log records.
+    ninfer::SuspendedWait suspended_wait;
     std::shared_ptr<RequestLifetime> lifetime;
 };
 
@@ -116,6 +120,7 @@ struct PreparedDecisionRequest {
     ninfer::DecisionSummary summary;
     // Admission to submission: the ingress reservation and the Engine's layout of the decision.
     double prepare_seconds = 0.0;
+    ninfer::SuspendedWait suspended_wait;
     std::shared_ptr<RequestLifetime> lifetime;
 };
 
@@ -125,6 +130,7 @@ struct PreparedEmbeddingRequest {
     ninfer::EmbeddingSummary summary;
     // Admission to submission: the ingress reservation, image acquisition and the layout.
     double prepare_seconds = 0.0;
+    ninfer::SuspendedWait suspended_wait;
     std::shared_ptr<RequestLifetime> lifetime;
 };
 

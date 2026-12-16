@@ -179,6 +179,19 @@ idle period. Requests that arrive while it is suspended wait up to
 ([serving](serving.md#suspended-engine)). After `stop()`, later calls that would wait fail at once
 until the next `resume`.
 
+Each suspend and resume writes an `engine_state` record to the server's `/events` stream and
+request log. The owner can publish its own status there too:
+
+```python
+engine.set_owner_status({"phase": "train", "step": 1200})
+```
+
+`engine.set_owner_status(status)` serializes the dict with `json.dumps` and hands the string to the
+server, which never interprets it. Each call writes an `owner` record, and `/telemetry` reports the
+latest object as `owner` with `updated_unix_ms` added
+([serving](serving.md#suspended-engine)). It raises `RuntimeError` on an Engine that is not a
+server's, or after `stop()`.
+
 ## Weight views
 
 `engine.weight_table()` returns the Engine's frozen weight objects (Qwen4-35B-A3B only; other

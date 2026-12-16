@@ -28,10 +28,23 @@
 
 namespace ninfer::serve {
 
-std::uint64_t unix_time_ms() {
-    const auto now = std::chrono::system_clock::now().time_since_epoch();
+std::uint64_t unix_ms(std::chrono::system_clock::time_point time) noexcept {
     return static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+        std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count());
+}
+
+std::uint64_t unix_time_ms() { return unix_ms(std::chrono::system_clock::now()); }
+
+const char* engine_state_name(ninfer::EngineState state) noexcept {
+    switch (state) {
+    case ninfer::EngineState::Serving:
+        return "serving";
+    case ninfer::EngineState::Suspended:
+        return "suspended";
+    case ninfer::EngineState::Resuming:
+        return "resuming";
+    }
+    return "serving";
 }
 
 std::string new_server_instance_id() {
@@ -258,6 +271,33 @@ Json event_base(const std::string& server_instance_id, std::uint64_t timestamp, 
                 {"event", event},
                 {"timestamp_unix_ms", timestamp},
                 {"server_instance_id", server_instance_id}};
+}
+
+// The wait for a suspended Engine, beside the FIFO `queue` wait that follows it, and whether the
+// request waited at all.
+void add_suspended_wait(Json& record, const ninfer::SuspendedWait& wait) {
+    Json& timings                    = record["timings_seconds"];
+    timings["suspended_wait_pass"]   = wait.pass_seconds;
+    timings["suspended_wait_resume"] = wait.resume_seconds;
+    timings["suspended_wait"]        = wait.seconds();
+    record["cold"]                   = wait.seconds() > 0.0;
+}
+
+Json error_json(const std::string& message, std::optional<int> status, std::string_view reason) {
+    return Json{{"message", message},
+                {"status", status ? Json(*status) : Json(nullptr)},
+                {"reason", reason.empty() ? Json(nullptr) : Json(std::string(reason))}};
+}
+
+// Milliseconds of a non-zero wait for the console, e.g. " suspended_wait=1840ms(pass=1500
+// resume=340)"; empty when the request did not wait.
+std::string suspended_wait_str(const ninfer::SuspendedWait& wait) {
+    if (!(wait.seconds() > 0.0)) { return {}; }
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(0) << " suspended_wait=" << wait.seconds() * 1000.0
+        << "ms(pass=" << wait.pass_seconds * 1000.0 << " resume=" << wait.resume_seconds * 1000.0
+        << ')';
+    return out.str();
 }
 
 Json sampler_json(const ninfer::ResolvedSamplingParameters& sampling) {
@@ -519,6 +559,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string x_reque
                                           : std::string{};
     context.sampling                           = prepared.sampling;
     context.logprobs                           = request.logprobs;
+    context.suspended_wait                     = prepared.suspended_wait;
     return context;
 }
 
@@ -566,7 +607,7 @@ std::string format_request_done(const RequestLogContext& context,
     out << " prompt=" << outcome.prompt_tokens << " gen=" << outcome.completion_tokens
         << " cache=" << metrics.prefix_cache_hit_tokens
         << " reuse=" << prefix_reuse_path_name(metrics.prefix_reuse_path) << " ttft=" << std::fixed
-        << std::setprecision(0) << ttft_ms << "ms"
+        << std::setprecision(0) << ttft_ms << "ms" << suspended_wait_str(metrics.suspended_wait)
         << " queue=" << (metrics.queue_seconds * 1000.0) << "ms"
         << " restore=" << (metrics.restore_seconds * 1000.0) << "ms"
         << " publish=" << (metrics.publish_seconds * 1000.0) << "ms"
@@ -597,7 +638,7 @@ std::string format_request_done(const RequestLogContext& context,
 std::string format_request_error(const RequestLogContext& context, const std::string& message) {
     std::ostringstream out;
     out << "[req " << context.id << " x_request_id=" << context.x_request_id << "] error "
-        << message;
+        << message << suspended_wait_str(context.suspended_wait);
     return out.str();
 }
 
@@ -629,8 +670,8 @@ std::string format_decision_done(const DecisionLogContext& context,
         << " source=" << continuation_source_name(result.state_source)
         << " branches=" << result.summary.branch_tokens << " passes=" << result.branch_passes
         << " long_chunks=" << result.long_branch_chunks << " slot=" << result.slot
-        << " output_tokens=" << output_tokens << std::fixed << std::setprecision(1)
-        << " queue=" << timings.queue_seconds * 1000.0 << "ms"
+        << " output_tokens=" << output_tokens << suspended_wait_str(timings.suspended_wait)
+        << std::fixed << std::setprecision(1) << " queue=" << timings.queue_seconds * 1000.0 << "ms"
         << " vision=" << timings.vision_seconds * 1000.0 << "ms"
         << " state_prefill=" << rate(computed_state, timings.state_seconds)
         << " branch_prefill=" << rate(result.summary.branch_tokens, timings.branch_seconds)
@@ -643,7 +684,8 @@ std::string format_decision_error(const DecisionLogContext& context, int status,
                                   const std::string& message) {
     std::ostringstream out;
     out << "[req " << context.id << " x_request_id=" << context.x_request_id << "] error " << status
-        << " protocol=" << context.protocol << ' ' << message;
+        << " protocol=" << context.protocol << ' ' << message
+        << suspended_wait_str(context.suspended_wait);
     return out.str();
 }
 
@@ -669,8 +711,8 @@ std::string format_embedding_done(const EmbeddingLogContext& context,
         << " images=" << result.summary.images << " passes=" << result.item_passes
         << " long_chunks=" << result.long_item_chunks << " slot=" << result.slot << std::fixed
         << std::setprecision(1) << " prepare=" << context.prepare_seconds * 1000.0 << "ms"
-        << " queue=" << timings.queue_seconds * 1000.0 << "ms"
-        << " vision=" << timings.vision_seconds * 1000.0 << "ms"
+        << suspended_wait_str(timings.suspended_wait) << " queue=" << timings.queue_seconds * 1000.0
+        << "ms" << " vision=" << timings.vision_seconds * 1000.0 << "ms"
         << " state_prefill=" << rate(result.summary.state_tokens, timings.state_seconds)
         << " item_prefill=" << rate(result.summary.item_tokens, timings.branch_seconds)
         << " execution=" << timings.execution_seconds * 1000.0 << "ms" << " wall="
@@ -682,7 +724,7 @@ std::string format_embedding_error(const EmbeddingLogContext& context, int statu
                                    const std::string& message) {
     std::ostringstream out;
     out << "[req " << context.id << " x_request_id=" << context.x_request_id << "] error " << status
-        << " protocol=openai_embeddings " << message;
+        << " protocol=openai_embeddings " << message << suspended_wait_str(context.suspended_wait);
     return out.str();
 }
 
@@ -767,6 +809,21 @@ std::string format_throughput(const ThroughputReport& report) {
         out << " energy_residual=" << std::setprecision(1)
             << (report.energy.residual_fraction * 100.0) << '%';
     }
+    return out.str();
+}
+
+std::string format_engine_state(const ninfer::EngineStateEvent& event) {
+    std::ostringstream out;
+    out << "engine " << engine_state_name(event.state) << " after "
+        << engine_state_name(event.previous) << ' ' << seconds_str(event.previous_seconds);
+    if (event.transition_seconds > 0.0) {
+        out << (event.state == ninfer::EngineState::Suspended ? " drain=" : " rebuild=")
+            << seconds_str(event.transition_seconds);
+    }
+    if (event.state == ninfer::EngineState::Suspended && event.release_weights) {
+        out << " weights=released";
+    }
+    out << " waiters=" << event.waiters << " resumes=" << event.resumes;
     return out.str();
 }
 
@@ -922,6 +979,7 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
                                      {"prefill", outcome.metrics.prefill_seconds},
                                      {"decode", outcome.metrics.decode_seconds},
                                      {"total", outcome.metrics.total_seconds}};
+    add_suspended_wait(record, outcome.metrics.suspended_wait);
     record["speculative"] = speculative_json(outcome.metrics);
     record["continuation_cache"] = continuation_json(outcome.metrics);
     return record.dump();
@@ -929,10 +987,12 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
 
 std::string format_request_error_json(const std::string& server_instance_id,
                                       std::uint64_t timestamp, const RequestLogContext& context,
-                                      const std::string& message) {
+                                      const std::string& message, std::optional<int> status,
+                                      std::string_view reason) {
     Json record       = event_base(server_instance_id, timestamp, "request_error");
     record["request"] = request_json(context);
-    record["error"]   = Json{{"message", message}};
+    record["error"]   = error_json(message, status, reason);
+    add_suspended_wait(record, context.suspended_wait);
     return record.dump();
 }
 
@@ -970,6 +1030,7 @@ std::string format_decision_done_json(const std::string& server_instance_id,
              {"branch", timings.branch_seconds},
              {"execution", timings.execution_seconds},
              {"total", context.prepare_seconds + timings.total_seconds - timings.prepare_seconds}};
+    add_suspended_wait(record, timings.suspended_wait);
     record["rates"] =
         Json{{"state_tok_s", tokens_per_second(computed_state, timings.state_seconds)},
              {"branch_tok_s", tokens_per_second(result.summary.branch_tokens,
@@ -979,10 +1040,12 @@ std::string format_decision_done_json(const std::string& server_instance_id,
 
 std::string format_decision_error_json(const std::string& server_instance_id,
                                        std::uint64_t timestamp, const DecisionLogContext& context,
-                                       int status, const std::string& message) {
+                                       int status, const std::string& message,
+                                       std::string_view reason) {
     Json record       = event_base(server_instance_id, timestamp, "decision_error");
     record["request"] = decision_request_json(context);
-    record["error"]   = Json{{"status", status}, {"message", message}};
+    record["error"]   = error_json(message, status, reason);
+    add_suspended_wait(record, context.suspended_wait);
     return record.dump();
 }
 
@@ -1014,6 +1077,7 @@ std::string format_embedding_done_json(const std::string& server_instance_id,
              {"item", timings.branch_seconds},
              {"execution", timings.execution_seconds},
              {"total", context.prepare_seconds + timings.total_seconds - timings.prepare_seconds}};
+    add_suspended_wait(record, timings.suspended_wait);
     record["rates"] =
         Json{{"state_tok_s", tokens_per_second(result.summary.state_tokens, timings.state_seconds)},
              {"item_tok_s", tokens_per_second(result.summary.item_tokens, timings.branch_seconds)}};
@@ -1022,10 +1086,32 @@ std::string format_embedding_done_json(const std::string& server_instance_id,
 
 std::string format_embedding_error_json(const std::string& server_instance_id,
                                         std::uint64_t timestamp, const EmbeddingLogContext& context,
-                                        int status, const std::string& message) {
+                                        int status, const std::string& message,
+                                        std::string_view reason) {
     Json record       = event_base(server_instance_id, timestamp, "embedding_error");
     record["request"] = embedding_request_json(context);
-    record["error"]   = Json{{"status", status}, {"message", message}};
+    record["error"]   = error_json(message, status, reason);
+    add_suspended_wait(record, context.suspended_wait);
+    return record.dump();
+}
+
+std::string format_engine_state_json(const std::string& server_instance_id,
+                                     const ninfer::EngineStateEvent& event) {
+    Json record        = event_base(server_instance_id, unix_ms(event.entered), "engine_state");
+    record["state"]    = engine_state_name(event.state);
+    record["previous"] = engine_state_name(event.previous);
+    record["previous_seconds"]   = event.previous_seconds;
+    record["transition_seconds"] = event.transition_seconds;
+    record["release_weights"]    = event.release_weights;
+    record["waiters"]            = event.waiters;
+    record["resumes"]            = event.resumes;
+    return record.dump();
+}
+
+std::string format_owner_json(const std::string& server_instance_id, std::uint64_t timestamp,
+                              const nlohmann::json& status) {
+    Json record      = event_base(server_instance_id, timestamp, "owner");
+    record["status"] = status;
     return record.dump();
 }
 

@@ -23,13 +23,19 @@ std::string error_message(const Json& detail) {
 }
 
 [[noreturn]] void throw_engine_error(const ninfer::RequestError& error) {
-    throw SystemOneError(so::request_error_status(error.kind()), error.what());
+    throw SystemOneError(error);
 }
 
 } // namespace
 
 SystemOneError::SystemOneError(int status, nlohmann::ordered_json detail)
     : std::runtime_error(error_message(detail)), status_(status), detail_(std::move(detail)) {}
+
+SystemOneError::SystemOneError(const ninfer::RequestError& error)
+    : SystemOneError(so::request_error_status(error.kind()), error.what()) {
+    reason_         = request_error_reason(error);
+    suspended_wait_ = error.suspended_wait();
+}
 
 std::string SystemOneError::body() const { return so::error_body(detail_); }
 

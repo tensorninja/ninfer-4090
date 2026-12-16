@@ -10,16 +10,18 @@
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace ninfer::serve {
 
-inline constexpr int kRequestLogSchemaVersion        = 29;
+inline constexpr int kRequestLogSchemaVersion        = 30;
 inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log";
 
 // The --kv-dtype spelling of a KV storage.
@@ -69,6 +71,8 @@ struct RequestLogContext {
     std::string prompt_cache_key_digest;
     ninfer::ResolvedSamplingParameters sampling;
     std::optional<std::uint32_t> logprobs;
+    // The submission's wait for a suspended Engine.
+    ninfer::SuspendedWait suspended_wait;
 };
 
 // A decision as submitted: the protocol and model it names, the decision adapter that answers it,
@@ -84,6 +88,7 @@ struct DecisionLogContext {
     bool allow_prefix_reuse = true;
     // Receipt to submission: validation, rendering, the ingress reservation and the layout.
     double prepare_seconds = 0.0;
+    ninfer::SuspendedWait suspended_wait;
 };
 
 // An embedding request as submitted: the adapter that answers it (its model name), the output
@@ -97,6 +102,7 @@ struct EmbeddingLogContext {
     // Receipt to submission: validation, image acquisition, the ingress reservation and the
     // layout.
     double prepare_seconds = 0.0;
+    ninfer::SuspendedWait suspended_wait;
 };
 
 struct ServerLogEnvironment {
@@ -166,6 +172,7 @@ std::string format_request_start(const RequestLogContext& context);
 std::string format_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
 std::string format_request_error(const RequestLogContext& context, const std::string& message);
 std::string format_throughput(const ThroughputReport& report);
+std::string format_engine_state(const ninfer::EngineStateEvent& event);
 std::string format_decision_start(const DecisionLogContext& context);
 std::string format_decision_done(const DecisionLogContext& context,
                                  const ninfer::DecisionResult& result, std::uint32_t output_tokens);
@@ -193,9 +200,13 @@ std::string format_request_done_json(const std::string& server_instance_id,
                                      std::uint64_t timestamp_unix_ms,
                                      const RequestLogContext& context,
                                      const GenerationOutcome& outcome);
+// `status` is the HTTP status sent, empty when none was (a client that went away mid-stream);
+// `reason` is the cause NInfer names ("suspended_timeout"), empty for none.
 std::string format_request_error_json(const std::string& server_instance_id,
                                       std::uint64_t timestamp_unix_ms,
-                                      const RequestLogContext& context, const std::string& message);
+                                      const RequestLogContext& context, const std::string& message,
+                                      std::optional<int> status = std::nullopt,
+                                      std::string_view reason   = {});
 std::string format_throughput_json(const std::string& server_instance_id,
                                    std::uint64_t timestamp_unix_ms, const ThroughputReport& report);
 std::string format_decision_start_json(const std::string& server_instance_id,
@@ -209,7 +220,7 @@ std::string format_decision_done_json(const std::string& server_instance_id,
 std::string format_decision_error_json(const std::string& server_instance_id,
                                        std::uint64_t timestamp_unix_ms,
                                        const DecisionLogContext& context, int status,
-                                       const std::string& message);
+                                       const std::string& message, std::string_view reason = {});
 std::string format_embedding_start_json(const std::string& server_instance_id,
                                         std::uint64_t timestamp_unix_ms,
                                         const EmbeddingLogContext& context);
@@ -220,7 +231,16 @@ std::string format_embedding_done_json(const std::string& server_instance_id,
 std::string format_embedding_error_json(const std::string& server_instance_id,
                                         std::uint64_t timestamp_unix_ms,
                                         const EmbeddingLogContext& context, int status,
-                                        const std::string& message);
+                                        const std::string& message, std::string_view reason = {});
+// One Engine state transition. Its timestamp is when the state was entered.
+std::string format_engine_state_json(const std::string& server_instance_id,
+                                     const ninfer::EngineStateEvent& event);
+// The owner's status object as the owner handed it over, unread.
+std::string format_owner_json(const std::string& server_instance_id,
+                              std::uint64_t timestamp_unix_ms, const nlohmann::json& status);
+// The name a record and /telemetry give an Engine state.
+[[nodiscard]] const char* engine_state_name(ninfer::EngineState state) noexcept;
+[[nodiscard]] std::uint64_t unix_ms(std::chrono::system_clock::time_point time) noexcept;
 
 ServerLogEnvironment query_server_log_environment(int device);
 

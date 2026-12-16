@@ -19,6 +19,8 @@ import {
   type EmbeddingErrorRecord,
   type EmbeddingStartRecord,
   type EngineRecord,
+  type EngineStateRecord,
+  type OwnerRecord,
   type RequestDoneRecord,
   type RequestErrorRecord,
   type RequestStartRecord,
@@ -49,6 +51,10 @@ export interface EngineState {
   telemetry: Telemetry | null
   serverStart: ServerStartRecord | null
   throughput: ThroughputRecord[]
+  transitions: EngineStateRecord[]
+  owner: OwnerRecord | null
+  /** Arrival timestamps across all three protocols, including unfinished requests. */
+  arrivals: number[]
   /** Completed chat requests. */
   requests: RequestDoneRecord[]
   requestStarts: RequestStartRecord[]
@@ -82,6 +88,9 @@ export const initialEngineState: EngineState = {
   telemetry: null,
   serverStart: null,
   throughput: [],
+  transitions: [],
+  owner: null,
+  arrivals: [],
   requests: [],
   requestStarts: [],
   requestErrors: [],
@@ -104,6 +113,7 @@ const MAX_DECISIONS = 500
 const MAX_DECISION_ERRORS = 100
 const MAX_EMBEDDINGS = 500
 const MAX_EMBEDDING_ERRORS = 100
+const MAX_ARRIVALS = MAX_REQUESTS + MAX_DECISIONS + MAX_EMBEDDINGS
 const MAX_GPU = 600
 const TELEMETRY_INTERVAL_MS = 1000
 
@@ -228,6 +238,9 @@ export class EngineClient {
           this.update({
             serverStart: record,
             throughput: [],
+            transitions: [],
+            owner: null,
+            arrivals: [],
             requests: [],
             requestStarts: [],
             requestErrors: [],
@@ -247,8 +260,15 @@ export class EngineClient {
       case 'throughput':
         this.update({ throughput: ring(this.state.throughput, record, MAX_THROUGHPUT) })
         return
+      case 'engine_state':
+        this.update({ transitions: ring(this.state.transitions, record, MAX_THROUGHPUT) })
+        return
+      case 'owner':
+        this.update({ owner: record })
+        return
       case 'request_start':
         this.update({
+          arrivals: ring(this.state.arrivals, record.timestamp_unix_ms, MAX_ARRIVALS),
           active: ring(this.state.active, record, MAX_REQUESTS),
           requestStarts: ring(this.state.requestStarts, record, MAX_REQUESTS),
         })
@@ -270,7 +290,10 @@ export class EngineClient {
         })
         return
       case 'decision_start':
-        this.update({ activeDecisions: [...this.state.activeDecisions, record] })
+        this.update({
+          arrivals: ring(this.state.arrivals, record.timestamp_unix_ms, MAX_ARRIVALS),
+          activeDecisions: [...this.state.activeDecisions, record],
+        })
         return
       case 'decision_done':
         this.update({
@@ -289,7 +312,10 @@ export class EngineClient {
         })
         return
       case 'embedding_start':
-        this.update({ activeEmbeddings: [...this.state.activeEmbeddings, record] })
+        this.update({
+          arrivals: ring(this.state.arrivals, record.timestamp_unix_ms, MAX_ARRIVALS),
+          activeEmbeddings: [...this.state.activeEmbeddings, record],
+        })
         return
       case 'embedding_done':
         this.update({
@@ -336,6 +362,16 @@ export class EngineClient {
         (scoped.find((record) => record.event === 'server_start') as
           ServerStartRecord | undefined) ?? null,
       throughput: scoped.filter((r): r is ThroughputRecord => r.event === 'throughput'),
+      transitions: scoped.filter((r) => r.event === 'engine_state'),
+      owner: scoped.filter((r) => r.event === 'owner').at(-1) ?? null,
+      arrivals: scoped
+        .filter(
+          (r) =>
+            r.event === 'request_start' ||
+            r.event === 'decision_start' ||
+            r.event === 'embedding_start',
+        )
+        .map((r) => r.timestamp_unix_ms),
       requests: scoped.filter((r): r is RequestDoneRecord => r.event === 'request_done'),
       requestStarts: scoped.filter((r) => r.event === 'request_start').slice(-MAX_REQUESTS),
       requestErrors: scoped.filter((r) => r.event === 'request_error').slice(-MAX_REQUESTS),

@@ -21,14 +21,22 @@
 
 namespace ninfer::serve {
 
-// A failed System One request: its status and FastAPI's `detail`.
+// A failed System One request: its status and FastAPI's `detail`, and for an Engine request error
+// the request-log cause and the wait for a suspended Engine.
 class SystemOneError final : public std::runtime_error {
 public:
     SystemOneError(int status, nlohmann::ordered_json detail);
+    explicit SystemOneError(const ninfer::RequestError& error);
 
     [[nodiscard]] int status() const noexcept { return status_; }
 
     [[nodiscard]] const nlohmann::ordered_json& detail() const noexcept { return detail_; }
+
+    [[nodiscard]] const std::string& reason() const noexcept { return reason_; }
+
+    [[nodiscard]] const ninfer::SuspendedWait& suspended_wait() const noexcept {
+        return suspended_wait_;
+    }
 
     // {"detail": detail}.
     [[nodiscard]] std::string body() const;
@@ -36,6 +44,8 @@ public:
 private:
     int status_;
     nlohmann::ordered_json detail_;
+    std::string reason_;
+    ninfer::SuspendedWait suspended_wait_;
 };
 
 // A fresh x-typesafe-request-id for a request that brought none: uuid4 hex, as kev's

@@ -83,7 +83,7 @@ Two engine endpoints, added for this dashboard:
   alias binding, and cache occupancy paired with the configured capacities. Polled at 1 Hz.
   Because it is complete, the client resynchronizes by simply fetching it again.
 - `GET /events` — Server-Sent Events carrying the same records that `--request-log-jsonl` writes
-  (schema 29), byte for byte, including the `decision_*` and `embedding_*` records. A late
+  (schema 30), byte for byte, including the `decision_*` and `embedding_*` records. A late
   subscriber receives the retained `server_start` plus a bounded backlog, so a browser opened
   mid-run still knows the engine configuration.
 
@@ -111,7 +111,7 @@ shown as a measurement.
 
 | Path                           | Contents                                                                  |
 | ------------------------------ | ------------------------------------------------------------------------- |
-| `src/lib/records.ts`           | Request-log record types (schema 29) and a tolerant line parser           |
+| `src/lib/records.ts`           | Request-log record types (schema 30) and a tolerant line parser           |
 | `src/lib/telemetry.ts`         | `/telemetry` payload types, cache view from records, Prometheus parse     |
 | `src/lib/derive.ts`            | Request and decision analytics, adapter pool, cache partitioning          |
 | `src/lib/engine-client.ts`     | Poll + stream + file replay, and the state they produce                   |

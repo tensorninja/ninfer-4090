@@ -1,5 +1,5 @@
 """Real-artifact check of ninfer.serve on Qwen4-35B-A3B: one Engine serves HTTP while Python
-suspends and resumes it.
+suspends and resumes it, and /events and /telemetry report the states, waits and owner status.
 
 Needs NINFER_QWEN4_35B_A3B_WEIGHTS. NINFER_CONTINUATION_CACHE_DIR reuses the artifact fingerprint
 records.
@@ -78,6 +78,23 @@ def state(url):
     return json.loads(body)["state"]
 
 
+def events(url, seconds=1.0):
+    """The records a new /events reader receives in its first `seconds`: the replay, in order,
+    then any live ones."""
+    records = []
+    deadline = time.monotonic() + seconds
+    with urllib.request.urlopen(url + "/events", timeout=seconds) as response:
+        try:
+            for line in response:
+                if line.startswith(b"data: "):
+                    records.append(json.loads(line[len(b"data: "):]))
+                if time.monotonic() > deadline:
+                    break
+        except TimeoutError:
+            pass
+    return records
+
+
 def test_serve_suspended_admission():
     import ninfer
 
@@ -101,6 +118,18 @@ def test_serve_suspended_admission():
         assert idle["in_flight"] == 0 and idle["pending"] == 0
         assert idle["seconds_since_last_finish"] is not None
 
+        # Owner status passes through unchanged, stamped with the time NInfer received it.
+        telemetry = json.loads(call(url, "/telemetry")[2])
+        assert "owner" not in telemetry
+        assert isinstance(telemetry["engine"]["state_since_unix_ms"], int)
+        engine.set_owner_status({"phase": "serve", "step": 1})
+        engine.set_owner_status({"phase": "train", "step": 2, "idle_s": 1.5})
+        owner = json.loads(call(url, "/telemetry")[2])["owner"]
+        assert owner.pop("updated_unix_ms") > 0
+        assert owner == {"phase": "train", "step": 2, "idle_s": 1.5}
+        with pytest.raises(TypeError):
+            engine.set_owner_status("not a dict")
+
         engine.suspend(release_weights=True)
         assert engine.suspended and state(url) == "suspended"
         assert not engine.wait_demand(0.05)
@@ -121,6 +150,13 @@ def test_serve_suspended_admission():
         print(f"\nresume and waiting request: {time.monotonic() - started:.2f} s")
         assert engine.demand() == 0 and state(url) == "serving"
         assert engine.activity()["in_flight"] == 0
+        done = [r for r in events(url) if r["event"] == "request_done"]
+        assert [r["cold"] for r in done] == [False, True]
+        waited = done[1]["timings_seconds"]
+        assert waited["suspended_wait_pass"] > 0 and waited["suspended_wait_resume"] > 0
+        assert waited["suspended_wait"] == pytest.approx(
+            waited["suspended_wait_pass"] + waited["suspended_wait_resume"])
+        assert done[0]["timings_seconds"]["suspended_wait"] == 0
 
         # Unanswered waits fail at the deadline with 503 in each protocol's shape.
         engine.suspend()
@@ -137,6 +173,31 @@ def test_serve_suspended_admission():
         assert json.loads(anthropic_body)["type"] == "error"
         assert engine.demand() == 0
 
+        records = events(url)
+        assert records[0]["event"] == "server_start"
+        assert records[1]["event"] == "owner" and records[1]["status"]["step"] == 2
+        assert [r["event"] for r in records].count("owner") == 1
+        timeouts = [r for r in records if r["event"] == "request_error"]
+        assert {r["request"]["protocol"] for r in timeouts} == {
+            "openai_chat_completions", "anthropic_messages"}
+        for record in timeouts:
+            assert record["error"]["status"] == 503
+            assert record["error"]["reason"] == "suspended_timeout"
+            assert record["cold"] is True
+            assert record["timings_seconds"]["suspended_wait_pass"] >= WAIT_MS / 1000 - 0.1
+            assert record["timings_seconds"]["suspended_wait_resume"] == 0
+        transitions = [r for r in records if r["event"] == "engine_state"]
+        assert [(r["previous"], r["state"]) for r in transitions] == [
+            ("serving", "suspended"), ("suspended", "resuming"), ("resuming", "serving"),
+            ("serving", "suspended")]
+        released, resuming, serving, suspended = transitions
+        assert released["release_weights"] is True and suspended["release_weights"] is False
+        assert resuming["waiters"] == 1 and resuming["transition_seconds"] == 0
+        assert serving["resumes"] == 1
+        assert serving["transition_seconds"] == serving["previous_seconds"] > 0
+        assert resuming["previous_seconds"] == pytest.approx(
+            (resuming["timestamp_unix_ms"] - released["timestamp_unix_ms"]) / 1000, abs=0.01)
+
         # Stopping fails a waiting request at once rather than at its deadline.
         waiting = pool.submit(chat, url)
         assert engine.wait_demand(10.0)
@@ -147,6 +208,8 @@ def test_serve_suspended_admission():
         server.stop()
         with pytest.raises(RuntimeError):
             server.engine
+        with pytest.raises(RuntimeError):
+            engine.set_owner_status({"phase": "serve"})
 
         # The Engine outlives the server while Python holds it.
         engine.resume()

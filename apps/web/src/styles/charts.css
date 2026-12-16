@@ -19,6 +19,40 @@
   white-space: nowrap;
 }
 
+.sharing {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  align-items: start;
+  gap: 16px;
+}
+
+.sharing .stat-row {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.phase-strip {
+  position: relative;
+  height: 18px;
+  background: var(--raised);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.phase-strip__band {
+  position: absolute;
+  inset-block: 0;
+  min-width: 1px;
+}
+
+.phase-strip i {
+  position: absolute;
+  top: 0;
+  height: 50%;
+  width: 1px;
+  background: var(--text);
+  pointer-events: none;
+}
+
 .legend {
   display: flex;
   flex-wrap: wrap;

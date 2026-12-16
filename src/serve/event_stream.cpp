@@ -52,14 +52,16 @@ EventStream::EventStream(const std::string& jsonl_path,
       server_instance_id_(new_server_instance_id()),
       replay_capacity_(replay_capacity) {}
 
-void EventStream::publish(std::string record, bool retain_as_server_start) {
+void EventStream::publish(std::string record, Retain retain) {
     jsonl_.write_record(record);
 
     std::vector<std::shared_ptr<EventSubscriber>> targets;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (retain_as_server_start) {
+        if (retain == Retain::ServerStart) {
             server_start_record_ = record;
+        } else if (retain == Retain::Owner) {
+            owner_record_ = record;
         } else if (replay_capacity_ != 0) {
             if (replay_.size() >= replay_capacity_) { replay_.pop_front(); }
             replay_.push_back(record);
@@ -87,62 +89,66 @@ void EventStream::emit_server_start(const ServeOptions& options,
                                      sampling_defaults, public_model_id, systemone_binding, load,
                                      memory, query_server_log_environment(options.device),
                                      artifact_size),
-            true);
+            Retain::ServerStart);
 }
 
 void EventStream::emit_request_start(const RequestLogContext& context) {
-    publish(format_request_start_json(server_instance_id_, unix_time_ms(), context), false);
+    publish(format_request_start_json(server_instance_id_, unix_time_ms(), context));
 }
 
 void EventStream::emit_request_done(const RequestLogContext& context,
                                     const GenerationOutcome& outcome) {
-    publish(format_request_done_json(server_instance_id_, unix_time_ms(), context, outcome), false);
+    publish(format_request_done_json(server_instance_id_, unix_time_ms(), context, outcome));
 }
 
-void EventStream::emit_request_error(const RequestLogContext& context,
-                                     const std::string& message) {
-    publish(format_request_error_json(server_instance_id_, unix_time_ms(), context, message),
-            false);
+void EventStream::emit_request_error(const RequestLogContext& context, const std::string& message,
+                                     std::optional<int> status, std::string_view reason) {
+    publish(format_request_error_json(server_instance_id_, unix_time_ms(), context, message, status,
+                                      reason));
 }
 
 void EventStream::emit_decision_start(const DecisionLogContext& context) {
-    publish(format_decision_start_json(server_instance_id_, unix_time_ms(), context), false);
+    publish(format_decision_start_json(server_instance_id_, unix_time_ms(), context));
 }
 
 void EventStream::emit_decision_done(const DecisionLogContext& context,
                                      const ninfer::DecisionResult& result,
                                      std::uint32_t output_tokens) {
     publish(format_decision_done_json(server_instance_id_, unix_time_ms(), context, result,
-                                      output_tokens),
-            false);
+                                      output_tokens));
 }
 
 void EventStream::emit_decision_error(const DecisionLogContext& context, int status,
-                                      const std::string& message) {
+                                      const std::string& message, std::string_view reason) {
     publish(format_decision_error_json(server_instance_id_, unix_time_ms(), context, status,
-                                       message),
-            false);
+                                       message, reason));
 }
 
 void EventStream::emit_embedding_start(const EmbeddingLogContext& context) {
-    publish(format_embedding_start_json(server_instance_id_, unix_time_ms(), context), false);
+    publish(format_embedding_start_json(server_instance_id_, unix_time_ms(), context));
 }
 
 void EventStream::emit_embedding_done(const EmbeddingLogContext& context,
                                       const ninfer::EmbeddingResult& result) {
-    publish(format_embedding_done_json(server_instance_id_, unix_time_ms(), context, result),
-            false);
+    publish(format_embedding_done_json(server_instance_id_, unix_time_ms(), context, result));
 }
 
 void EventStream::emit_embedding_error(const EmbeddingLogContext& context, int status,
-                                       const std::string& message) {
-    publish(
-        format_embedding_error_json(server_instance_id_, unix_time_ms(), context, status, message),
-        false);
+                                       const std::string& message, std::string_view reason) {
+    publish(format_embedding_error_json(server_instance_id_, unix_time_ms(), context, status,
+                                        message, reason));
 }
 
 void EventStream::emit_throughput(const ThroughputReport& report) {
-    publish(format_throughput_json(server_instance_id_, unix_time_ms(), report), false);
+    publish(format_throughput_json(server_instance_id_, unix_time_ms(), report));
+}
+
+void EventStream::emit_engine_state(const ninfer::EngineStateEvent& event) {
+    publish(format_engine_state_json(server_instance_id_, event));
+}
+
+void EventStream::emit_owner(std::uint64_t timestamp_unix_ms, const nlohmann::json& status) {
+    publish(format_owner_json(server_instance_id_, timestamp_unix_ms, status), Retain::Owner);
 }
 
 std::shared_ptr<EventSubscriber> EventStream::subscribe(std::vector<std::string>& backlog) {
@@ -151,8 +157,9 @@ std::shared_ptr<EventSubscriber> EventStream::subscribe(std::vector<std::string>
     auto subscriber = std::make_shared<EventSubscriber>(replay_capacity_ + 256);
     std::lock_guard<std::mutex> lock(mutex_);
     backlog.clear();
-    backlog.reserve(replay_.size() + 1);
+    backlog.reserve(replay_.size() + 2);
     if (!server_start_record_.empty()) { backlog.push_back(server_start_record_); }
+    if (!owner_record_.empty()) { backlog.push_back(owner_record_); }
     backlog.insert(backlog.end(), replay_.begin(), replay_.end());
     subscribers_.push_back(subscriber);
     return subscriber;

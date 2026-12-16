@@ -28,7 +28,9 @@ void throw_decision_input_error(const DecisionInputError& exception) {
 
 void throw_decision_request_error(const RequestError& exception) {
     ApiError error;
-    error.message = exception.what();
+    error.message        = exception.what();
+    error.reason         = request_error_reason(exception);
+    error.suspended_wait = exception.suspended_wait();
     switch (exception.kind()) {
     case RequestErrorKind::ContextLengthExceeded:
         error.param = "input";

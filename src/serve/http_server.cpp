@@ -1,6 +1,7 @@
 #include "serve/http_server.h"
 
 #include "product/systemone/answers.h"
+#include "product/systemone/request.h"
 #include "serve/anthropic_schema.h"
 #include "serve/console_log.h"
 #include "serve/openai_schema.h"
@@ -116,20 +117,22 @@ std::string event_frame(std::string_view event, std::string_view payload) {
     return frame;
 }
 
-const char* engine_state_name(ninfer::EngineState state) {
-    switch (state) {
-    case ninfer::EngineState::Serving:
-        return "serving";
-    case ninfer::EngineState::Suspended:
-        return "suspended";
-    case ninfer::EngineState::Resuming:
-        return "resuming";
-    }
-    return "serving";
+// The `model` a request body names, for the record of a request whose submission failed before
+// its service returned the parsed request; empty when the body names none.
+std::string body_model(const std::string& body) {
+    const nlohmann::json parsed = nlohmann::json::parse(body, nullptr, false);
+    if (!parsed.is_object()) { return {}; }
+    const auto model = parsed.find("model");
+    return model != parsed.end() && model->is_string() ? model->get<std::string>() : std::string();
+}
+
+bool waited_for_resume(const ninfer::SuspendedWait& wait, const std::string& reason) {
+    return wait.seconds() > 0.0 || !reason.empty();
 }
 
 nlohmann::json engine_json(const ninfer::EngineActivity& activity) {
     return {{"state", engine_state_name(activity.state)},
+            {"state_since_unix_ms", unix_ms(activity.state_since)},
             {"in_flight", activity.in_flight},
             {"pending", activity.pending},
             {"seconds_since_last_finish", activity.seconds_since_last_finish
@@ -549,8 +552,42 @@ void HttpServer::log_request_done(const RequestLogContext& context,
 
 void HttpServer::log_request_error(const RequestLogContext& context, const std::string& message) {
     log_line(format_request_error(context, message));
-    events_.emit_request_error(context, message);
+    events_.emit_request_error(context, message, std::nullopt, {});
     metrics_.end_request(context.id);
+}
+
+void HttpServer::log_request_error(const RequestLogContext& context, const ApiError& error) {
+    log_line(format_request_error(context, error.message));
+    events_.emit_request_error(context, error.message, error.status, error.reason);
+    metrics_.end_request(context.id);
+}
+
+void HttpServer::log_submission_error(const GenerationRequest& request, std::string protocol,
+                                      const httplib::Response& res, const ApiError& error) {
+    if (!waited_for_resume(error.suspended_wait, error.reason)) { return; }
+    RequestLogContext context =
+        make_request_log_context(++request_seq_, res.get_header_value("x-request-id"),
+                                 std::move(protocol), request, PreparedRequest{});
+    context.suspended_wait = error.suspended_wait;
+    log_request_error(context, error);
+}
+
+void HttpServer::publish_engine_state(const ninfer::EngineStateEvent& event) {
+    log_line(format_engine_state(event));
+    events_.emit_engine_state(event);
+}
+
+void HttpServer::set_owner_status(std::string_view status_json) {
+    nlohmann::json status = nlohmann::json::parse(status_json, nullptr, false);
+    if (status.is_discarded() || !status.is_object()) {
+        throw std::invalid_argument("owner status must be a JSON object");
+    }
+    // One lock keeps /telemetry and the record order of concurrent calls the same.
+    std::lock_guard lock(owner_mutex_);
+    const std::uint64_t now = unix_time_ms();
+    events_.emit_owner(now, status);
+    status["updated_unix_ms"] = now;
+    owner_status_             = std::move(status);
 }
 
 void HttpServer::log_decision_start(const DecisionLogContext& context) {
@@ -569,9 +606,9 @@ void HttpServer::log_decision_done(const DecisionLogContext& context,
 }
 
 void HttpServer::log_decision_error(const DecisionLogContext& context, int status,
-                                    const std::string& message) {
+                                    const std::string& message, std::string_view reason) {
     log_line(format_decision_error(context, status, message));
-    events_.emit_decision_error(context, status, message);
+    events_.emit_decision_error(context, status, message, reason);
     metrics_.end_request(context.id);
     metrics_.record_decision_error(context.adapter);
 }
@@ -591,9 +628,9 @@ void HttpServer::log_embedding_done(const EmbeddingLogContext& context,
 }
 
 void HttpServer::log_embedding_error(const EmbeddingLogContext& context, int status,
-                                     const std::string& message) {
+                                     const std::string& message, std::string_view reason) {
     log_line(format_embedding_error(context, status, message));
-    events_.emit_embedding_error(context, status, message);
+    events_.emit_embedding_error(context, status, message, reason);
     metrics_.end_request(context.id);
     metrics_.record_embedding_error(context.adapter);
 }
@@ -883,8 +920,8 @@ void HttpServer::register_routes() {
         handle_experts(req, res);
     });
     // The request-log record stream, identical to what --request-log-jsonl appends, as named SSE
-    // events. A new reader is replayed the retained server_start record and the recent ring
-    // before live delivery begins.
+    // events. A new reader is replayed the retained server_start record, the latest owner record
+    // and the recent ring before live delivery begins.
     server_.Get("/events", [this](const httplib::Request& req, httplib::Response& res) {
         handle_events(req, res);
     });
@@ -1211,7 +1248,7 @@ void HttpServer::handle_telemetry(const httplib::Request&, httplib::Response& re
                                  {"errors", embedding_totals.errors},
                                  {"by_adapter", std::move(embedding_adapters)}};
 
-    const nlohmann::json payload = {
+    nlohmann::json payload = {
         {"timestamp_unix_ms", unix_time_ms()},
         {"server_instance_id", events_.server_instance_id()},
         {"uptime_seconds",
@@ -1252,6 +1289,10 @@ void HttpServer::handle_telemetry(const httplib::Request&, httplib::Response& re
         {"events",
          {{"jsonl_enabled", events_.jsonl_enabled()},
           {"subscribers", events_.subscriber_count()}}}};
+    {
+        std::lock_guard lock(owner_mutex_);
+        if (!owner_status_.is_null()) { payload["owner"] = owner_status_; }
+    }
     res.set_content(payload.dump(), "application/json");
 }
 
@@ -1372,23 +1413,33 @@ void HttpServer::handle_systemone_models(const httplib::Request&, httplib::Respo
 }
 
 void HttpServer::handle_systemone(const httplib::Request& req, httplib::Response& res) {
+    DecisionLogContext log_context;
+    log_context.x_request_id       = res.get_header_value("x-typesafe-request-id");
+    log_context.protocol           = "systemone";
+    log_context.allow_prefix_reuse = options_.allow_prefix_reuse;
     std::optional<PreparedSystemOne> prepared;
     try {
         prepared.emplace(systemone_->prepare(req.body));
     } catch (const SystemOneError& error) {
+        if (waited_for_resume(error.suspended_wait(), error.reason())) {
+            log_context.id             = ++request_seq_;
+            log_context.model          = body_model(req.body);
+            log_context.adapter        = log_context.model == product::systemone::kDefaultModel
+                                             ? systemone_->alias_binding()
+                                             : log_context.model;
+            log_context.suspended_wait = error.suspended_wait();
+            log_decision_error(log_context, error.status(), error.what(), error.reason());
+        }
         write_systemone_error(res, error.status(), error.detail());
         return;
     }
 
-    DecisionLogContext log_context;
-    log_context.id                 = ++request_seq_;
-    log_context.x_request_id       = res.get_header_value("x-typesafe-request-id");
-    log_context.protocol           = "systemone";
-    log_context.model              = prepared->model;
-    log_context.adapter            = prepared->adapter;
-    log_context.summary            = prepared->decision.summary;
-    log_context.allow_prefix_reuse = options_.allow_prefix_reuse;
-    log_context.prepare_seconds    = prepared->decision.prepare_seconds;
+    log_context.id              = ++request_seq_;
+    log_context.model           = prepared->model;
+    log_context.adapter         = prepared->adapter;
+    log_context.summary         = prepared->decision.summary;
+    log_context.prepare_seconds = prepared->decision.prepare_seconds;
+    log_context.suspended_wait  = prepared->decision.suspended_wait;
     log_decision_start(log_context);
     try {
         SystemOneOutcome outcome = systemone_->run(*prepared, [&req] {
@@ -1397,7 +1448,7 @@ void HttpServer::handle_systemone(const httplib::Request& req, httplib::Response
         log_decision_done(log_context, outcome.result, outcome.output_tokens);
         set_owned_content(res, std::move(outcome.body), prepared->decision.lifetime);
     } catch (const SystemOneError& error) {
-        log_decision_error(log_context, error.status(), error.what());
+        log_decision_error(log_context, error.status(), error.what(), error.reason());
         write_systemone_error(res, error.status(), error.detail());
     } catch (const std::exception& error) {
         log_decision_error(log_context, 500, error.what());
@@ -1406,17 +1457,31 @@ void HttpServer::handle_systemone(const httplib::Request& req, httplib::Response
 }
 
 void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response& res) {
-    PreparedOpenAIDecision prepared = decisions_->prepare(
-        req.body, [&req] { return req.is_connection_alive && !req.is_connection_alive(); });
     DecisionLogContext context;
-    context.id                 = ++request_seq_;
     context.x_request_id       = res.get_header_value("x-request-id");
     context.protocol           = "openai_decisions";
-    context.model              = prepared.model;
-    context.adapter            = prepared.model;
-    context.summary            = prepared.decision.summary;
     context.allow_prefix_reuse = options_.allow_prefix_reuse;
-    context.prepare_seconds    = prepared.decision.prepare_seconds;
+    std::optional<PreparedOpenAIDecision> submitted;
+    try {
+        submitted.emplace(decisions_->prepare(
+            req.body, [&req] { return req.is_connection_alive && !req.is_connection_alive(); }));
+    } catch (const ApiException& error) {
+        if (waited_for_resume(error.error().suspended_wait, error.error().reason)) {
+            context.id             = ++request_seq_;
+            context.model          = body_model(req.body);
+            context.adapter        = context.model;
+            context.suspended_wait = error.error().suspended_wait;
+            log_decision_error(context, error.error().status, error.what(), error.error().reason);
+        }
+        throw;
+    }
+    PreparedOpenAIDecision& prepared = *submitted;
+    context.id                       = ++request_seq_;
+    context.model                    = prepared.model;
+    context.adapter                  = prepared.model;
+    context.summary                  = prepared.decision.summary;
+    context.prepare_seconds          = prepared.decision.prepare_seconds;
+    context.suspended_wait           = prepared.decision.suspended_wait;
     log_decision_start(context);
     try {
         OpenAIDecisionOutcome outcome = decisions_->run(
@@ -1424,7 +1489,7 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
         log_decision_done(context, outcome.result, 0);
         set_owned_content(res, std::move(outcome.body), prepared.decision.lifetime);
     } catch (const ApiException& error) {
-        log_decision_error(context, error.error().status, error.what());
+        log_decision_error(context, error.error().status, error.what(), error.error().reason);
         write_error(res, error.error());
     } catch (const std::exception& error) {
         log_decision_error(context, 500, error.what());
@@ -1436,23 +1501,37 @@ void HttpServer::handle_embeddings(const httplib::Request& req, httplib::Respons
     const auto disconnected = [&req] {
         return req.is_connection_alive && !req.is_connection_alive();
     };
-    std::shared_lock lock(embedding_versions_);
-    PreparedOpenAIEmbedding prepared = embeddings_->prepare(req.body, disconnected);
-    lock.unlock();
     EmbeddingLogContext context;
-    context.id              = ++request_seq_;
-    context.x_request_id    = res.get_header_value("x-request-id");
-    context.adapter         = prepared.model;
-    context.dimensions      = prepared.dimensions;
-    context.summary         = prepared.embedding.summary;
-    context.prepare_seconds = prepared.embedding.prepare_seconds;
+    context.x_request_id = res.get_header_value("x-request-id");
+    std::shared_lock lock(embedding_versions_);
+    std::optional<PreparedOpenAIEmbedding> submitted;
+    try {
+        submitted.emplace(embeddings_->prepare(req.body, disconnected));
+    } catch (const ApiException& error) {
+        lock.unlock();
+        if (waited_for_resume(error.error().suspended_wait, error.error().reason)) {
+            context.id             = ++request_seq_;
+            context.adapter        = body_model(req.body);
+            context.suspended_wait = error.error().suspended_wait;
+            log_embedding_error(context, error.error().status, error.what(), error.error().reason);
+        }
+        throw;
+    }
+    lock.unlock();
+    PreparedOpenAIEmbedding& prepared = *submitted;
+    context.id                        = ++request_seq_;
+    context.adapter                   = prepared.model;
+    context.dimensions                = prepared.dimensions;
+    context.summary                   = prepared.embedding.summary;
+    context.prepare_seconds           = prepared.embedding.prepare_seconds;
+    context.suspended_wait            = prepared.embedding.suspended_wait;
     log_embedding_start(context);
     try {
         OpenAIEmbeddingOutcome outcome = embeddings_->run(prepared, disconnected);
         log_embedding_done(context, outcome.result);
         set_owned_content(res, std::move(outcome.body), prepared.embedding.lifetime);
     } catch (const ApiException& error) {
-        log_embedding_error(context, error.error().status, error.what());
+        log_embedding_error(context, error.error().status, error.what(), error.error().reason);
         write_error(res, error.error());
     } catch (const std::exception& error) {
         log_embedding_error(context, 500, error.what());
@@ -1602,6 +1681,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         prepared                  = service_->prepare(
             request, [&req] { return req.is_connection_alive && !req.is_connection_alive(); });
     } catch (const ApiException& e) {
+        log_submission_error(request, "openai_chat_completions", res, e.error());
         write_error(res, e.error());
         return;
     }
@@ -1639,6 +1719,9 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                     finish_reason_wire(outcome.finish_reason), usage, scores, trace_ptr);
             }
             set_owned_content(res, std::move(response_body), prepared.lifetime);
+        } catch (const ApiException& e) {
+            log_request_error(log_context, e.error());
+            throw;
         } catch (const std::exception& e) {
             log_request_error(log_context, e.what());
             throw;
@@ -1713,7 +1796,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                 log_request_error(log_context, e.what());
                 return false;
             } catch (const ApiException& e) {
-                log_request_error(log_context, e.error().message);
+                log_request_error(log_context, e.error());
                 try {
                     write_stream_item(sink, *stream, sse_error_event(public_error(e.error())));
                     sink.done();
@@ -1779,6 +1862,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         prepared        = service_->prepare(
             request, [&req] { return req.is_connection_alive && !req.is_connection_alive(); });
     } catch (const ApiException& e) {
+        log_submission_error(request, "anthropic_messages", res, e.error());
         write_messages_error(res, e.error());
         return;
     } catch (const std::exception& e) {
@@ -1811,7 +1895,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                                                      outcome.tool_calls, stop_reason, usage),
                               prepared.lifetime);
         } catch (const ApiException& e) {
-            log_request_error(log_context, e.error().message);
+            log_request_error(log_context, e.error());
             write_messages_error(res, e.error());
         } catch (const std::exception& e) {
             log_request_error(log_context, e.what());
@@ -1871,7 +1955,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 log_request_error(log_context, e.what());
                 return false;
             } catch (const ApiException& e) {
-                log_request_error(log_context, e.error().message);
+                log_request_error(log_context, e.error());
                 try {
                     write_stream_item(sink, *stream,
                                       messages_sse_error_event(public_error(e.error())));

@@ -25,6 +25,7 @@ import { LatencyPanel } from '../panels/LatencyPanel'
 import { MemoryPanel } from '../panels/MemoryPanel'
 import { RequestsPanel } from '../panels/RequestsPanel'
 import { SchedulerPanel } from '../panels/SchedulerPanel'
+import { SharedGpuPanel } from '../panels/SharedGpuPanel'
 import { SlotsPanel } from '../panels/SlotsPanel'
 import { SystemOnePanel } from '../panels/SystemOnePanel'
 import { ThroughputPanel } from '../panels/ThroughputPanel'
@@ -88,6 +89,7 @@ export function Dashboard({
       />
 
       <main className="grid">
+        {state.telemetry?.owner && <SharedGpuPanel state={state} />}
         <ThroughputPanel records={state.throughput} lanes={lanes} />
         <SchedulerPanel telemetry={state.telemetry} records={state.throughput} engine={engine} />
         <GpuPanel gpu={state.telemetry?.gpu} history={state.gpu} replay={replay} />

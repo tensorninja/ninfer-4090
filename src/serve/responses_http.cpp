@@ -206,6 +206,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         compose_responses_generation_messages(request, flatten_response_context(previous_context));
         prepared = service_->prepare(request.generation, [&req] { return disconnected(req); });
     } catch (const ApiException& exception) {
+        log_submission_error(request.generation, "openai_responses", res, exception.error());
         write_error(res, responses_error(exception.error()));
         return;
     } catch (const std::exception& exception) {
@@ -253,7 +254,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
             set_owned_content(res, response.body.dump(), prepared.lifetime);
         } catch (const ApiException& exception) {
             const ApiError error = responses_error(exception.error());
-            log_request_error(log_context, error.message);
+            log_request_error(log_context, error);
             write_error(res, error);
         } catch (const std::exception& exception) {
             log_request_error(log_context, exception.what());
@@ -347,7 +348,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
             } catch (const ApiException& exception) {
                 const ApiError reported = responses_error(exception.error());
                 const ApiError error    = reported.status == 500 ? internal_error() : reported;
-                log_request_error(stream->log_context, reported.message);
+                log_request_error(stream->log_context, reported);
                 try {
                     write_stream_item(sink, *stream, stream->encoder->failed(error));
                     sink.done();

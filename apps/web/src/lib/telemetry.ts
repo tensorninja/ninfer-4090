@@ -5,6 +5,8 @@
 
 import type {
   AdapterInventory,
+  EnginePhase,
+  OwnerStatus,
   PooledAdapter,
   ServerStartRecord,
   SystemOneSurface,
@@ -222,7 +224,18 @@ export interface EmbeddingTotalsTelemetry {
   by_adapter: EmbeddingAdapterTotals[]
 }
 
+export interface EngineTelemetry {
+  state: EnginePhase
+  state_since_unix_ms?: number
+  in_flight: number
+  pending: number
+  seconds_since_last_finish: number | null
+  resumes: number
+}
+
 export interface Telemetry {
+  engine?: EngineTelemetry
+  owner?: OwnerStatus & { updated_unix_ms: number }
   timestamp_unix_ms: number
   server_instance_id: string
   uptime_seconds: number

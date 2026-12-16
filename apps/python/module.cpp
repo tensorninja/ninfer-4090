@@ -342,8 +342,11 @@ public:
         engine_ = make_engine(std::move(options));
     }
 
-    PyEngine(EnginePtr engine, int device, bool prefix_reuse)
-        : device_(device), prefix_reuse_(prefix_reuse), engine_(std::move(engine)) {}
+    // The Engine of a ninfer.serve Server, which also reaches the server for owner status.
+    PyEngine(EnginePtr engine, int device, bool prefix_reuse,
+             std::weak_ptr<ninfer::serve::HttpServer> server)
+        : device_(device), prefix_reuse_(prefix_reuse), engine_(std::move(engine)),
+          server_(std::move(server)), served_(true) {}
 
     // A call holds its own reference, so close() on another thread cannot free the Engine under it.
     EnginePtr engine() const {
@@ -352,6 +355,19 @@ public:
     }
 
     void close() { engine_.reset(); }
+
+    // NInfer never interprets the status: it is serialized here once and published as is.
+    void set_owner_status(const nb::dict& status) {
+        if (!served_) {
+            throw std::runtime_error("set_owner_status needs the Engine of a ninfer.serve Server");
+        }
+        const std::string json =
+            nb::cast<std::string>(nb::module_::import_("json").attr("dumps")(status));
+        nb::gil_scoped_release release;
+        const std::shared_ptr<ninfer::serve::HttpServer> server = server_.lock();
+        if (!server) { throw std::runtime_error("the server is stopped"); }
+        server->set_owner_status(json);
+    }
 
     PyGenerationHandle
     submit(const std::variant<std::vector<ninfer::TokenId>, nb::list>& prompt,
@@ -557,6 +573,8 @@ private:
     int device_ = 0;
     bool prefix_reuse_;
     EnginePtr engine_;
+    std::weak_ptr<ninfer::serve::HttpServer> server_;
+    bool served_ = false;
 };
 
 // ---- server -------------------------------------------------------------------------------------
@@ -587,12 +605,18 @@ public:
                                             options_.slot_save_path);
             }
         }
-        http_ = std::make_unique<serve::HttpServer>(options_);
+        http_ = std::make_shared<serve::HttpServer>(options_);
         if (!http_->bind()) {
             throw std::runtime_error("failed to bind " + options_.host + ':' +
                                      std::to_string(options_.port));
         }
-        engine_  = make_engine(serve::engine_options(options_));
+        ninfer::EngineOptions engine_options = serve::engine_options(options_);
+        // Suspend and resume run on the owner's thread; the server publishes each transition.
+        engine_options.state_listener =
+            [server = std::weak_ptr(http_)](const ninfer::EngineStateEvent& event) {
+                if (const auto http = server.lock()) { http->publish_engine_state(event); }
+            };
+        engine_  = make_engine(std::move(engine_options));
         service_ = std::make_unique<serve::GenerationService>(options_, engine_);
         http_->attach(*service_);
         service_->warmup();
@@ -638,7 +662,7 @@ public:
     PyEngine engine() const {
         std::lock_guard lock(stop_mutex_);
         if (!engine_) { throw std::runtime_error("the server is stopped"); }
-        return PyEngine(engine_, options_.device, options_.allow_prefix_reuse);
+        return PyEngine(engine_, options_.device, options_.allow_prefix_reuse, http_);
     }
 
     [[nodiscard]] std::string url() const {
@@ -652,7 +676,7 @@ private:
     mutable std::mutex stop_mutex_;
     EnginePtr engine_;
     std::unique_ptr<serve::GenerationService> service_;
-    std::unique_ptr<serve::HttpServer> http_;
+    std::shared_ptr<serve::HttpServer> http_;
     std::atomic<bool> finished_{false};
     std::thread thread_;
 };
@@ -865,6 +889,7 @@ NB_MODULE(ninfer, m) {
         .def("demand", &PyEngine::demand)
         .def("wait_demand", &PyEngine::wait_demand, "timeout_s"_a)
         .def("activity", &PyEngine::activity)
+        .def("set_owner_status", &PyEngine::set_owner_status, "status"_a)
         .def("models", &PyEngine::models)
         .def("load_summary", &PyEngine::load_summary)
         .def("weight_table", &PyEngine::weight_table, nb::kw_only(), "mapped_host_device"_a = "cpu")

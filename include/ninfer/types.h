@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -226,6 +227,32 @@ struct SlotAutoSaveEvent {
     std::string error; // empty on success
 };
 
+enum class EngineState : std::uint8_t {
+    Serving,
+    // Admission is closed, from the start of suspend() until resume() begins.
+    Suspended,
+    // resume() is rebuilding the execution resources.
+    Resuming,
+};
+
+// One transition between Engine states, reported once the transition has finished.
+struct EngineStateEvent {
+    EngineState state    = EngineState::Serving; // the state entered
+    EngineState previous = EngineState::Serving;
+    // When `state` was entered. Suspended is entered when admission closes, before the drain.
+    std::chrono::system_clock::time_point entered;
+    double previous_seconds = 0.0; // time spent in `previous`
+    // Suspended: the drain of accepted work and release of execution resources. Serving: the
+    // rebuild in resume(). Zero on entering Resuming, and on a failed resume.
+    double transition_seconds = 0.0;
+    // Whether the releasable weights are released (always false outside Suspended).
+    bool release_weights = false;
+    // Submissions and reloads waiting for admission at the transition.
+    std::uint32_t waiters = 0;
+    // Successful resumes so far, this one included.
+    std::uint64_t resumes = 0;
+};
+
 struct RequestMergeOptions {
     // Upper bound on the branch tokens of one merged request (its items or questions, excluding
     // the shared state). Zero disables merging.
@@ -284,6 +311,9 @@ struct EngineOptions {
     // resume() and counts as demand (Engine::demand()); waiters proceed in arrival order once it
     // resumes. 0 throws RequestError(Unavailable) at once.
     std::uint32_t suspended_admission_timeout_ms = 0;
+    // Optional observer of state transitions, called on the thread that runs suspend() or
+    // resume(), in transition order. It must not call suspend() or resume().
+    std::function<void(const EngineStateEvent&)> state_listener;
     LoraOptions lora;
     LoadProgress load_progress;
 };
@@ -577,15 +607,34 @@ enum class RequestErrorKind : std::uint8_t {
     IncompatibleOptions,
 };
 
+// How long a submission waited for admission because the Engine was suspended, split by the
+// Engine's state during the wait. Zero for a submission that never waited.
+struct SuspendedWait {
+    double pass_seconds   = 0.0; // EngineState::Suspended
+    double resume_seconds = 0.0; // EngineState::Resuming
+
+    [[nodiscard]] double seconds() const noexcept { return pass_seconds + resume_seconds; }
+};
+
 class RequestError final : public std::invalid_argument {
 public:
-    RequestError(RequestErrorKind kind, std::string message)
-        : std::invalid_argument(std::move(message)), kind_(kind) {}
+    RequestError(RequestErrorKind kind, std::string message, SuspendedWait suspended_wait = {},
+                 bool suspended_timeout = false)
+        : std::invalid_argument(std::move(message)), kind_(kind), suspended_wait_(suspended_wait),
+          suspended_timeout_(suspended_timeout) {}
 
     [[nodiscard]] RequestErrorKind kind() const noexcept { return kind_; }
 
+    // The submission's wait for a suspended Engine before it failed.
+    [[nodiscard]] const SuspendedWait& suspended_wait() const noexcept { return suspended_wait_; }
+
+    // Unavailable because the Engine stayed suspended past suspended_admission_timeout_ms.
+    [[nodiscard]] bool suspended_timeout() const noexcept { return suspended_timeout_; }
+
 private:
     RequestErrorKind kind_;
+    SuspendedWait suspended_wait_;
+    bool suspended_timeout_ = false;
 };
 
 // A fault that invalidates the generation round in flight and nothing beyond it. A licensed
@@ -680,6 +729,8 @@ private:
     std::function<bool()> requested_;
 };
 
+// first_token_seconds and total_seconds run from the start of preparation and include
+// suspended_wait.
 struct GenerationTimings {
     double prepare_seconds     = 0.0;
     double first_token_seconds = 0.0;
@@ -698,6 +749,8 @@ struct GenerationTimings {
     double prefill_seconds     = 0.0;
     double decode_seconds      = 0.0;
     double total_seconds       = 0.0;
+    // The wait for a suspended Engine before submission, which queue_seconds does not count.
+    SuspendedWait suspended_wait;
 };
 
 struct SpeculativeStats {
@@ -1065,7 +1118,10 @@ struct DecisionTimings {
     // Question-image encoding, branch passes, long-branch chunks, readout and head.
     double branch_seconds    = 0.0;
     double execution_seconds = 0.0; // Admission to result.
-    double total_seconds     = 0.0; // Submission to result.
+    // Submission to result, including suspended_wait.
+    double total_seconds = 0.0;
+    // The wait for a suspended Engine before submission, which queue_seconds does not count.
+    SuspendedWait suspended_wait;
 
     // The engine's time on this decision without its queue wait: the restore plus execution.
     // System One reports it as `latency_ms`.
@@ -1382,17 +1438,11 @@ struct RuntimeStats {
     std::uint32_t waiting_requests                   = 0;
 };
 
-enum class EngineState : std::uint8_t {
-    Serving,
-    // Admission is closed, from the start of suspend() until resume() begins.
-    Suspended,
-    // resume() is rebuilding the execution resources.
-    Resuming,
-};
-
 // The facts an owner's suspend and resume policy reads.
 struct EngineActivity {
     EngineState state = EngineState::Serving;
+    // When the Engine entered `state`.
+    std::chrono::system_clock::time_point state_since;
     // Accepted requests not yet finished and consumed: queued, running, or holding a result the
     // caller has not taken.
     std::uint32_t in_flight = 0;
