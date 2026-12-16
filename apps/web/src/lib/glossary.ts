@@ -85,6 +85,18 @@ export const GLOSSARY = {
   },
 
   // --- latency -----------------------------------------------------------------------------
+  trainingJob: {
+    title: 'Training progress',
+    body: 'Speed counts supervised tokens per training second. ETA uses the last 16 completed steps or fewer. Both exclude serving and GPU swaps. Loss traces use independent scales.',
+  },
+  swapCosts: {
+    title: 'Swap time',
+    body: 'Yield latency runs from noticing demand through offload and resume. Restore brings training back after serving. Engine drain and rebuild come from engine transitions and overlap the trainer timings. Do not add these rows.',
+  },
+  resumeCache: {
+    title: 'Continuation after resume',
+    body: 'Cold chats waited for a resume. Compare their source counts, total tokens and mean prefill with warm chats. Computed tokens include new input, so different prompts can also explain the difference.',
+  },
   sharedGpu: {
     title: 'Shared GPU',
     body: 'The trainer yields the GPU to serve requests, then takes it back after an idle period. The strip shows engine states. Ticks mark arrivals and gaps mean history is missing.',

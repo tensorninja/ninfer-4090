@@ -29,6 +29,7 @@ import { SharedGpuPanel } from '../panels/SharedGpuPanel'
 import { SlotsPanel } from '../panels/SlotsPanel'
 import { SystemOnePanel } from '../panels/SystemOnePanel'
 import { ThroughputPanel } from '../panels/ThroughputPanel'
+import { TrainingJobPanel } from '../panels/TrainingJobPanel'
 
 export function Dashboard({
   state,
@@ -89,6 +90,9 @@ export function Dashboard({
       />
 
       <main className="grid">
+        {state.telemetry?.owner?.kind === 'trainer' && (
+          <TrainingJobPanel owner={state.telemetry.owner} />
+        )}
         {state.telemetry?.owner && <SharedGpuPanel state={state} />}
         <ThroughputPanel records={state.throughput} lanes={lanes} />
         <SchedulerPanel telemetry={state.telemetry} records={state.throughput} engine={engine} />

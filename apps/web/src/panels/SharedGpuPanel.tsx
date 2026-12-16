@@ -3,9 +3,9 @@ import { Legend } from '../components/charts'
 import { Term, Tooltip } from '../components/tooltip'
 import { Panel, Stat } from '../components/ui'
 import type { EngineState } from '../lib/engine-client'
-import { clock, count, seconds } from '../lib/format'
+import { bytes, clock, count, seconds } from '../lib/format'
 import { cssVar } from '../lib/palette'
-import { phaseIntervals, summarizeSharing } from '../lib/shared-gpu'
+import { phaseIntervals, summarizeSharing, swapRows } from '../lib/shared-gpu'
 import type { Telemetry } from '../lib/telemetry'
 
 const colors = { serving: 'accent', suspended: 'violet', resuming: 'warning' } as const
@@ -66,6 +66,54 @@ function PhaseStrip({ state, telemetry }: { state: EngineState; telemetry: Telem
   )
 }
 
+const ms = (value?: number) => (value == null ? '—' : `${(value * 1000).toFixed(0)}ms`)
+const size = (value: number | null) => (value == null ? '—' : bytes(value))
+
+function ResumeCache({ summary }: { summary: ReturnType<typeof summarizeSharing> }) {
+  const { cold, warm, extraPrefill } = summary
+  const rows = [
+    [
+      'L1 / L2 / L3 / none',
+      ...[cold, warm].map(({ cache: c }) => [c.l1, c.l2, c.l3, c.none].join(' / ')),
+    ],
+    ['Restored tokens', count(cold.cache.restored), count(warm.cache.restored)],
+    ['Computed tokens', count(cold.cache.computed), count(warm.cache.computed)],
+    ['Mean prefill', ...[cold, warm].map((r) => (r.count ? ms(r.cache.prefill / r.count) : '—'))],
+  ]
+  return (
+    <div>
+      <table className="table">
+        <thead>
+          <tr>
+            <th>
+              <Term k="resumeCache">Chat cache</Term>
+            </th>
+            <th className="numeric">Cold</th>
+            <th className="numeric">Warm</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(([name, a, b]) => (
+            <tr key={name}>
+              <td>{name}</td>
+              <td className="numeric">{cold.count ? a : '—'}</td>
+              <td className="numeric">{warm.count ? b : '—'}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {cold.count > 0 && (
+        <p className="panel__footnote">
+          After resume: {cold.cache.l2 + cold.cache.l3} of {cold.count} chats restored from L2 or
+          L3; {cold.cache.none} had no restore.
+          {extraPrefill != null &&
+            ` Mean prefill ${extraPrefill > 0 ? '+' : ''}${ms(extraPrefill)} vs warm.`}
+        </p>
+      )}
+    </div>
+  )
+}
+
 export function SharedGpuPanel({ state }: { state: EngineState }) {
   const {
     requests,
@@ -96,6 +144,9 @@ export function SharedGpuPanel({ state }: { state: EngineState }) {
     owner.timestamp_unix_ms > telemetry.owner.updated_unix_ms
       ? owner.status
       : telemetry.owner
+  const { memory, swap } = status
+  const available = memory?.host_available_bytes
+  const lowHost = available != null && available < 6 * 2 ** 30
   return (
     <Panel className="panel--full" title="Shared GPU" hint="sharedGpu" note={status.job}>
       <div className="sharing">
@@ -135,7 +186,7 @@ export function SharedGpuPanel({ state }: { state: EngineState }) {
                   <td className="numeric emphasis">{time(row?.wait)}</td>
                   <td className="numeric">{time(row?.pass)}</td>
                   <td className="numeric">{time(row?.resume)}</td>
-                  <td className="numeric">{time(row?.queue)}</td>
+                  <td className="numeric">{ms(row?.queue)}</td>
                 </tr>
               )
             })}
@@ -168,6 +219,66 @@ export function SharedGpuPanel({ state }: { state: EngineState }) {
         </table>
       </div>
       <PhaseStrip state={state} telemetry={telemetry} />
+      <div className="sharing">
+        <table className="table">
+          <thead>
+            <tr>
+              <th>
+                <Term k="swapCosts">Swap</Term>
+              </th>
+              <th className="numeric">p50</th>
+              <th className="numeric">p90</th>
+              <th className="numeric">p99</th>
+            </tr>
+          </thead>
+          <tbody>
+            {swapRows(state.transitions, swap).map((row) => (
+              <tr key={row.label}>
+                <td>{row.label}</td>
+                {[row.p50, row.p90, row.p99].map((v, i) => (
+                  <td key={i} className="numeric">
+                    {row.count ? ms(v) : '—'}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <ResumeCache summary={summary} />
+        {memory && (
+          <div>
+            <Stat
+              value={size(memory.host_available_bytes)}
+              label={lowHost ? 'Host available · below 6 GiB' : 'Host available'}
+              tone={lowHost ? 'warning' : 'neutral'}
+            />
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Memory</th>
+                  <th className="numeric">Train</th>
+                  <th className="numeric">Serve</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Device free min</td>
+                  <td className="numeric">{size(memory.train.device_free_min_bytes)}</td>
+                  <td className="numeric">{size(memory.serve.device_free_min_bytes)}</td>
+                </tr>
+                <tr>
+                  <td>Torch reserved</td>
+                  <td className="numeric">{size(memory.train.torch_reserved_bytes)}</td>
+                  <td className="numeric">
+                    {size(memory.serve.torch_reserved_before_resume_bytes)}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <p className="panel__footnote">Torch: training peak vs just before resume.</p>
+          </div>
+        )}
+      </div>
     </Panel>
   )
 }

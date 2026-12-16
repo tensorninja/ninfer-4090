@@ -19,6 +19,23 @@
   white-space: nowrap;
 }
 
+.training-adapter {
+  font-size: 11px;
+  line-height: 1.65;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.training-adapter strong {
+  color: var(--text);
+}
+.sharing .meter {
+  display: block;
+  width: 100%;
+  margin-top: 10px;
+}
+.sharing svg {
+  display: block;
+}
 .sharing {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));

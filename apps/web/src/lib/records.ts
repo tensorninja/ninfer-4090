@@ -219,16 +219,42 @@ export interface EngineStateRecord extends RecordEnvelope {
   resumes: number
 }
 
+export type SwapMetric = 'yield_latency' | 'offload' | 'resume' | 'restore'
+type Measurement = number | null
+
 /** The server passes through arbitrary owner dictionaries. Only the trainer supplies these keys. */
 export interface OwnerStatus {
   kind?: string
   job?: string
   phase?: 'train' | 'yielding' | 'serve' | 'done'
+  mode?: 'resident' | 'streaming'
   idle_seconds?: number
   idle_left_seconds?: number | null
   step?: number
   steps?: number
   windows?: number
+  started_unix_ms?: number
+  loss?: { name: string; label?: string; value: Measurement }[]
+  tokens_per_second?: Measurement
+  step_seconds?: Measurement
+  eta_seconds?: Measurement
+  history?: { columns: string[]; rows: Measurement[][] }
+  adapter?: {
+    name: string
+    published_step: Measurement
+    published_unix_ms: Measurement
+    converting: boolean
+    pending: boolean
+    reloaded_step: Measurement
+    fingerprint: string | null
+    last_error: string | null
+  } | null
+  swap?: { last: Record<SwapMetric, Measurement>; recent: Record<SwapMetric, number[]> }
+  memory?: {
+    train: { torch_reserved_bytes: Measurement; device_free_min_bytes: Measurement }
+    serve: { device_free_min_bytes: Measurement; torch_reserved_before_resume_bytes: Measurement }
+    host_available_bytes: Measurement
+  }
 }
 
 export interface OwnerRecord extends RecordEnvelope {
