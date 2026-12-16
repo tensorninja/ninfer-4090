@@ -190,6 +190,17 @@ int main() {
                           values.at("ninfer:continuation_l3_persistence_operations_total") == 10.0,
                       "stable tier, reason, latency, and persistence metric names rendered");
 
+    failures += check(values.at("ninfer:engine_suspended") == 0.0 &&
+                          values.at("ninfer:engine_resuming") == 0.0,
+                      "a serving Engine reads as neither suspended nor resuming");
+    const auto suspended = parse(metrics.render(
+        1, runtime, {}, {.state = ninfer::EngineState::Suspended, .pending = 2, .resumes = 3}));
+    failures += check(suspended.at("ninfer:engine_suspended") == 1.0 &&
+                          suspended.at("ninfer:engine_resuming") == 0.0 &&
+                          suspended.at("ninfer:engine_admission_waiters") == 2.0 &&
+                          suspended.at("ninfer:engine_resumes_total") == 3.0,
+                      "suspended Engine state rendered");
+
     // Without a board energy counter the series are absent, not zero: a scraper must not read a
     // flat zero as a working meter reporting no consumption.
     failures += check(rendered.find("ninfer:board_energy_joules_total") == std::string::npos &&

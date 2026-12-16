@@ -167,6 +167,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--lora-dir DIR] [--lora-slots N] [--lora-rank N] [--systemone-default NAME] "
            "[--systemone-truncate-states] "
            "[--vision off|on|dynamic] [--vision-max-tokens N] [--no-cuda-graph] "
+           "[--releasable-weights] [--suspended-admission-timeout-ms N] "
            "[--no-prefix-reuse] "
            "[--prefix-checkpoint-policy stable-turn|rolling-tool] "
            "[--continuation-cache off|l1|l1-l2|l1-l2-l3] "
@@ -253,7 +254,12 @@ std::string serve_usage_text(const char* argv0) {
            "server flags and request fields override individual values. An unprefixed "
            "sampler flag sets both modes; a --thinking- or --non-thinking- flag sets one mode "
            "and takes precedence.\n"
-           "       --greedy forces temperature 0 (exact argmax).\n";
+           "       --greedy forces temperature 0 (exact argmax).\n"
+           "       --releasable-weights keeps a pinned host copy of the weights the target can\n"
+           "         release while suspended (Qwen4: the routed experts, 17.19 GiB)\n"
+           "       --suspended-admission-timeout-ms makes a request that arrives while an\n"
+           "         in-process owner (ninfer.serve) has suspended the Engine wait up to N ms\n"
+           "         for resume before it fails with 503 (default 0: fail at once)\n";
 }
 
 ServeOptions parse_serve_options(int argc, char** argv) {
@@ -437,6 +443,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 require_value("--repetition-guard-min-tokens"), "repetition-guard-min-tokens"));
         } else if (arg == "--no-cuda-graph") {
             options.use_cuda_graph = false;
+        } else if (arg == "--releasable-weights") {
+            options.releasable_weights = true;
+        } else if (arg == "--suspended-admission-timeout-ms") {
+            options.suspended_admission_timeout_ms = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--suspended-admission-timeout-ms"),
+                                      "suspended-admission-timeout-ms"));
         } else if (arg == "--no-prefix-reuse") {
             options.allow_prefix_reuse = false;
         } else if (arg == "--prefix-checkpoint-policy") {

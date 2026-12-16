@@ -128,7 +128,8 @@ public:
     // no series rather than a flat zero it would read as a working meter.
     [[nodiscard]] std::string render(std::uint32_t max_concurrency,
                                      const ninfer::RuntimeStats& live,
-                                     const ServerEnergyTotals& energy = {}) const;
+                                     const ServerEnergyTotals& energy       = {},
+                                     const ninfer::EngineActivity& activity = {}) const;
 
 private:
     mutable std::mutex mutex_;

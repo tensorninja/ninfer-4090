@@ -116,6 +116,28 @@ std::string event_frame(std::string_view event, std::string_view payload) {
     return frame;
 }
 
+const char* engine_state_name(ninfer::EngineState state) {
+    switch (state) {
+    case ninfer::EngineState::Serving:
+        return "serving";
+    case ninfer::EngineState::Suspended:
+        return "suspended";
+    case ninfer::EngineState::Resuming:
+        return "resuming";
+    }
+    return "serving";
+}
+
+nlohmann::json engine_json(const ninfer::EngineActivity& activity) {
+    return {{"state", engine_state_name(activity.state)},
+            {"in_flight", activity.in_flight},
+            {"pending", activity.pending},
+            {"seconds_since_last_finish", activity.seconds_since_last_finish
+                                              ? nlohmann::json(*activity.seconds_since_last_finish)
+                                              : nlohmann::json(nullptr)},
+            {"resumes", activity.resumes}};
+}
+
 // Paths owned by the API. Everything else, under --web-dir, belongs to the dashboard's own
 // client-side router and resolves to the application shell.
 bool is_api_path(const std::string& path) {
@@ -583,6 +605,7 @@ void HttpServer::log_throughput(const ThroughputReport& report) {
 
 void HttpServer::run_stats_reporter() {
     using Clock                     = std::chrono::steady_clock;
+    ninfer::EngineActivity activity = service_->activity();
     ninfer::RuntimeStats previous   = service_->runtime_stats();
     Clock::time_point previous_time = Clock::now();
     const auto interval             = std::chrono::milliseconds(options_.log_stats_interval_ms);
@@ -597,15 +620,20 @@ void HttpServer::run_stats_reporter() {
     Clock::time_point energy_anchor_time    = previous_time;
     double carried_joules                   = 0.0;
 
-    const auto tick = [&](const ninfer::RuntimeStats& current, Clock::time_point now) {
+    // A tick measures the idle draw only while the Engine served throughout it: a suspended
+    // Engine lends the device to its owner, whose work is not idle.
+    const auto tick = [&](const ninfer::RuntimeStats& current, Clock::time_point now,
+                          bool serving) {
         BoardEnergySample sample;
         const std::optional<double> energy_now = read_board_energy_joules();
         if (previous_energy && energy_now && *energy_now >= *previous_energy) {
             const double consumed = *energy_now - *previous_energy;
             carried_joules += consumed;
-            observe_idle_power(energy_anchor, current,
-                               std::chrono::duration<double>(now - energy_anchor_time).count(),
-                               consumed);
+            if (serving) {
+                observe_idle_power(energy_anchor, current,
+                                   std::chrono::duration<double>(now - energy_anchor_time).count(),
+                                   consumed);
+            }
             sample.available = true;
             board_energy_joules_total_.store(
                 board_energy_joules_total_.load(std::memory_order_relaxed) + consumed,
@@ -629,10 +657,24 @@ void HttpServer::run_stats_reporter() {
             if (stats_cv_.wait_for(lock, interval, [this] { return stats_stopping_; })) { break; }
         }
 
-        const ninfer::RuntimeStats current  = service_->runtime_stats();
-        const Clock::time_point now         = Clock::now();
-        const BoardEnergySample board       = tick(current, now);
-        const ThroughputReport report       = make_throughput_report(
+        const ninfer::EngineActivity now_activity = service_->activity();
+        const ninfer::RuntimeStats current        = service_->runtime_stats();
+        const Clock::time_point now               = Clock::now();
+        const bool serving = activity.state == ninfer::EngineState::Serving &&
+                             now_activity.state == ninfer::EngineState::Serving &&
+                             activity.resumes == now_activity.resumes;
+        const BoardEnergySample board = tick(current, now, serving);
+        // Runtime counters restart at each resume; the interval since the last report spans the
+        // owner's use of the device, so it starts again rather than reporting either.
+        if (now_activity.resumes != activity.resumes) {
+            activity       = now_activity;
+            previous       = current;
+            previous_time  = now;
+            carried_joules = 0.0;
+            continue;
+        }
+        activity                      = now_activity;
+        const ThroughputReport report = make_throughput_report(
             previous, current, std::chrono::duration<double>(now - previous_time).count(), board);
         if (throughput_report_has_activity(report)) {
             log_throughput(report);
@@ -642,9 +684,11 @@ void HttpServer::run_stats_reporter() {
         }
     }
 
+    const ninfer::EngineActivity now_activity = service_->activity();
+    if (now_activity.resumes != activity.resumes) { return; }
     const ninfer::RuntimeStats current = service_->runtime_stats();
     const Clock::time_point now        = Clock::now();
-    const BoardEnergySample board      = tick(current, now);
+    const BoardEnergySample board      = tick(current, now, false);
     const ThroughputReport tail        = make_throughput_report(
         previous, current, std::chrono::duration<double>(now - previous_time).count(), board);
     if (throughput_report_has_activity(tail)) { log_throughput(tail); }
@@ -819,8 +863,12 @@ void HttpServer::register_routes() {
             }
         });
 
-    server_.Get("/health", [](const httplib::Request&, httplib::Response& res) {
-        res.set_content(nlohmann::json{{"status", "ok"}}.dump(), "application/json");
+    server_.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
+        nlohmann::json health = {{"status", "ok"}};
+        if (service_ != nullptr) {
+            health["state"] = engine_state_name(service_->activity().state);
+        }
+        res.set_content(health.dump(), "application/json");
     });
     // One complete live snapshot for the dashboard: board telemetry, the scheduler's own
     // occupancy view, the VRAM budget, and continuation-cache occupancy against its configured
@@ -841,11 +889,13 @@ void HttpServer::register_routes() {
         handle_events(req, res);
     });
     server_.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
-        res.set_content(metrics_.render(options_.max_concurrency,
-                                        service_ != nullptr ? service_->runtime_stats()
-                                                            : ninfer::RuntimeStats{},
-                                        energy_totals()),
-                        "text/plain; version=0.0.4");
+        res.set_content(
+            metrics_.render(options_.max_concurrency,
+                            service_ != nullptr ? service_->runtime_stats()
+                                                : ninfer::RuntimeStats{},
+                            energy_totals(),
+                            service_ != nullptr ? service_->activity() : ninfer::EngineActivity{}),
+            "text/plain; version=0.0.4");
     });
     // llama.cpp-shaped slot detail, read from the Engine's real lane table: a busy lane
     // reports its request's prompt and reused-prefix sizes; an idle retained lane reports
@@ -905,6 +955,14 @@ void HttpServer::register_routes() {
                 res.set_content(make_adapter_reload(model, info), "application/json");
             } catch (const AdapterReloadError& error) {
                 write_error(res, adapter_reload_error(error));
+            } catch (const ninfer::RequestError& error) {
+                if (error.kind() != ninfer::RequestErrorKind::Unavailable) { throw; }
+                ApiError unavailable;
+                unavailable.status  = 503;
+                unavailable.type    = "server_error";
+                unavailable.code    = "service_unavailable";
+                unavailable.message = error.what();
+                write_error(res, unavailable);
             }
         });
     server_.Post("/v1/chat/completions",
@@ -1160,6 +1218,8 @@ void HttpServer::handle_telemetry(const httplib::Request&, httplib::Response& re
          std::chrono::duration<double>(std::chrono::steady_clock::now() - started_at_).count()},
         {"attached", service_ != nullptr},
         {"model_id", public_model_id_},
+        {"engine",
+         engine_json(service_ != nullptr ? service_->activity() : ninfer::EngineActivity{})},
         {"gpu", gpu_json(gpu_.read(), energy_totals())},
         {"scheduler", std::move(scheduler)},
         {"cache", std::move(cache)},
@@ -1201,6 +1261,7 @@ void HttpServer::handle_experts(const httplib::Request&, httplib::Response& res)
                               {"model_id", public_model_id_},
                               {"timestamp_unix_ms", unix_time_ms()}};
     if (service_ != nullptr) {
+        payload["state"]                    = engine_state_name(service_->activity().state);
         const ninfer::ExpertRouting routing = service_->expert_routing();
         if (routing.available) {
             nlohmann::json rows = nlohmann::json::array();
@@ -1408,6 +1469,13 @@ void HttpServer::handle_slot_action(const httplib::Request& req, httplib::Respon
         error.message = std::move(message);
         write_error(res, error);
     };
+    const auto fail_engine = [&fail](const ninfer::RequestError& engine_error) {
+        if (engine_error.kind() == ninfer::RequestErrorKind::Unavailable) {
+            fail(503, "service_unavailable", engine_error.what());
+        } else {
+            fail(409, "slot_busy", engine_error.what());
+        }
+    };
     if (options_.slot_save_path.empty()) {
         fail(501, "slot_persistence_disabled",
              "this server was started without --slot-save-path; slot save/restore is disabled");
@@ -1451,7 +1519,7 @@ void HttpServer::handle_slot_action(const httplib::Request& req, httplib::Respon
             res.set_content(nlohmann::json{{"id_slot", slot}, {"n_erased", erased}}.dump(),
                             "application/json");
         } catch (const ninfer::RequestError& engine_error) {
-            fail(409, "slot_busy", engine_error.what());
+            fail_engine(engine_error);
         } catch (const ninfer::SlotSessionMismatch& mismatch) {
             fail(409, "slot_session_mismatch", mismatch.what());
         }
@@ -1505,7 +1573,7 @@ void HttpServer::handle_slot_action(const httplib::Request& req, httplib::Respon
                 "application/json");
         }
     } catch (const ninfer::RequestError& engine_error) {
-        fail(409, "slot_busy", engine_error.what());
+        fail_engine(engine_error);
     } catch (const ninfer::SlotSessionMismatch& mismatch) {
         fail(409, "slot_session_mismatch", mismatch.what());
     } catch (const std::invalid_argument& engine_error) {

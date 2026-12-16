@@ -1,3 +1,4 @@
+#include "serve/generation_service.h"
 #include "serve/serve_options.h"
 #include "serve/translate.h"
 
@@ -45,6 +46,16 @@ int main() {
                       "slot persistence is not disabled by default");
     failures += check(defaults.turn_checkpoint_ring == 0,
                       "turn checkpoint ring is not disabled by default");
+
+    const ninfer::EngineOptions plain = engine_options(defaults);
+    failures += check(!plain.releasable_weights && plain.suspended_admission_timeout_ms == 0,
+                      "a plain server must keep immediate suspended rejection");
+    const ServeOptions shared = parse({"ninfer-serve", "model.ninfer", "--releasable-weights",
+                                       "--suspended-admission-timeout-ms", "120000"});
+    const ninfer::EngineOptions shared_engine = engine_options(shared);
+    failures += check(shared_engine.releasable_weights &&
+                          shared_engine.suspended_admission_timeout_ms == 120000,
+                      "shared-serving flags did not reach the Engine options");
 
     const ServeOptions ring =
         parse({"ninfer-serve", "model.ninfer", "--turn-checkpoints", "8"});

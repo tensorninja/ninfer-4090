@@ -175,15 +175,32 @@ public:
     // and idempotent. On allocation failure resume throws std::runtime_error, leaving the Engine
     // suspended as before; free memory and retry. Existing handles remain consumable and still
     // count against the outstanding limit. From admission close through successful resume,
-    // submissions, reload_adapter, slot operations and runtime queries throw
-    // RequestError(Unavailable). reset_memory_peaks does nothing. Preparation, options,
-    // load_summary and weight_table remain available throughout.
+    // submissions and reload_adapter wait for resume up to
+    // EngineOptions::suspended_admission_timeout_ms and then throw RequestError(Unavailable);
+    // that wait moves a submission's pending deadline later by its length. Slot operations throw
+    // Unavailable at once. runtime_stats, memory_summary, expert_routing and
+    // adapter_slot_states report their values at suspension, slot_states reports empty lanes,
+    // and reset_memory_peaks does nothing. Preparation, options, load_summary and weight_table
+    // remain available throughout. The Engine never resumes itself: its owner reads demand() and
+    // activity() and decides.
     // `release_weights` also frees the device memory of the releasable weights
     // (EngineOptions::releasable_weights) after waiting for all device work; it applies to an
     // Engine that is already suspended too, and throws std::invalid_argument when the Engine holds
     // none. Their addresses stay reserved, and resume uploads them again from their host copies.
     void suspend(bool release_weights = false);
     void resume();
+
+    // True from admission close until resume succeeds.
+    [[nodiscard]] bool suspended() const;
+    // Submissions and reloads currently waiting for admission because the Engine is suspended.
+    [[nodiscard]] std::uint32_t demand() const;
+    // Blocks until demand() is positive or the timeout passes; returns whether it is positive.
+    bool wait_demand(std::chrono::milliseconds timeout) const;
+    [[nodiscard]] EngineActivity activity() const;
+    // Fails every caller waiting for admission with RequestError(Unavailable), and fails later
+    // callers at once while the Engine stays suspended, until the next successful resume. An
+    // owner shutting down a server calls it so that waiting handlers return.
+    void cancel_admission_waits();
 
     [[nodiscard]] PreparedPrompt prepare(PromptInput input) const;
 

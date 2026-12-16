@@ -179,10 +179,13 @@ struct Ingress {
     std::condition_variable cv;
     std::size_t outstanding       = 0;
     std::uint64_t next_request_id = 1;
+    // When an accepted request last gave its place back.
+    std::optional<std::chrono::steady_clock::time_point> last_finish;
 
     void release() noexcept {
         std::lock_guard lock(mutex);
         --outstanding;
+        last_finish = std::chrono::steady_clock::now();
     }
 };
 

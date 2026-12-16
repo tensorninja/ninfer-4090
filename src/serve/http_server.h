@@ -36,6 +36,9 @@ public:
     bool bind();
     void attach(GenerationService& service);
     bool listen();
+
+    // Whether listen() is accepting connections; stop() ends a loop that has started.
+    [[nodiscard]] bool listening() const { return server_.is_running(); }
     void stop();
 
     [[nodiscard]] const std::string& public_model_id() const noexcept { return public_model_id_; }

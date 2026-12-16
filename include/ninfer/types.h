@@ -280,6 +280,10 @@ struct EngineOptions {
     // routed experts, 17.19 GiB without MTP), so suspend(true) can free their device memory.
     // Other packages declare none.
     bool releasable_weights = false;
+    // While the Engine is suspended, a submission or adapter reload waits up to this long for
+    // resume() and counts as demand (Engine::demand()); waiters proceed in arrival order once it
+    // resumes. 0 throws RequestError(Unavailable) at once.
+    std::uint32_t suspended_admission_timeout_ms = 0;
     LoraOptions lora;
     LoadProgress load_progress;
 };
@@ -1376,6 +1380,29 @@ struct RuntimeStats {
     std::uint32_t prefilling_requests                = 0;
     std::uint32_t decode_ready_requests              = 0;
     std::uint32_t waiting_requests                   = 0;
+};
+
+enum class EngineState : std::uint8_t {
+    Serving,
+    // Admission is closed, from the start of suspend() until resume() begins.
+    Suspended,
+    // resume() is rebuilding the execution resources.
+    Resuming,
+};
+
+// The facts an owner's suspend and resume policy reads.
+struct EngineActivity {
+    EngineState state = EngineState::Serving;
+    // Accepted requests not yet finished and consumed: queued, running, or holding a result the
+    // caller has not taken.
+    std::uint32_t in_flight = 0;
+    // Submissions and adapter reloads waiting for admission while suspended (Engine::demand()).
+    std::uint32_t pending = 0;
+    // Seconds since an accepted request last finished and its result was consumed, or a caller
+    // waiting for admission gave up; empty until either happens.
+    std::optional<double> seconds_since_last_finish;
+    // Successful resumes since construction. Runtime counters and expert routing restart at each.
+    std::uint64_t resumes = 0;
 };
 
 // Session persistence outcomes. Tokens count the resident session depth moved; bytes count the

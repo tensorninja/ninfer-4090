@@ -1879,6 +1879,8 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--non-thinking-<field> V` | the same override for non-thinking requests only, for each field above | unset |
 | `--seed N` | fixed seed when a request omits one | fresh random seed per request |
 | `--greedy` | force exact argmax for all requests | off |
+| `--releasable-weights` | keep a page-locked host copy of the weights the target can release while [suspended](#suspended-engine) (Qwen4: the routed experts, 17.19 GiB) | off |
+| `--suspended-admission-timeout-ms N` | how long a request that arrives while the Engine is [suspended](#suspended-engine) waits for resume | `0` (fail at once) |
 
 Engine selects sampling defaults from the loaded model and the request's resolved thinking mode.
 Qwen3.8-27B uses `1.0/0.95/20/0/0` for
@@ -2105,6 +2107,36 @@ capacity returns HTTP 429 with code `server_overloaded`. The absolute
 `--pending-timeout-ms` deadline starts before preparation, covers media acquisition and Engine FIFO
 waiting, and returns HTTP 503 with code `request_queue_timeout` if admission does not occur in time.
 There is no admission ETA or unbounded overflow queue.
+
+### Suspended engine
+
+`ninfer-serve` never suspends its Engine. A server started in-process with
+[`ninfer.serve`](python.md#server) shares its Engine with a Python owner, such as a trainer, that
+may suspend it to use the GPU and resume it when requests arrive. No HTTP route suspends or
+resumes.
+
+While the Engine is suspended or resuming, a generation, decision, embedding or adapter-reload
+request waits for resume in arrival order, up to `--suspended-admission-timeout-ms`. The owner
+sees these waiting requests as demand. The wait counts toward `max_concurrency +
+max_pending_requests`, so a full capacity still returns 429, and it does not consume the
+`--pending-timeout-ms` budget. When the wait expires, or when the owner stops the server, the
+request fails with HTTP 503 `service_unavailable` and `Retry-After: 1` in its protocol's error
+shape. With the default `0`, it fails at once. Slot save, restore and erase fail at once with 503.
+
+Monitoring routes keep answering and report the state, `serving`, `suspended` or `resuming`:
+
+| Route | While suspended |
+|---|---|
+| `GET /health` | `"status": "ok"` and `"state"` |
+| `GET /telemetry` | an `engine` object: `state`, `in_flight`, `pending` (waiting requests), `seconds_since_last_finish` (`null` until a request has finished) and `resumes`; scheduler and cache readings are the values at suspend with no running requests |
+| `GET /metrics` | gauges `ninfer:engine_suspended`, `ninfer:engine_resuming`, `ninfer:engine_admission_waiters` and the counter `ninfer:engine_resumes_total` |
+| `GET /slots` | one idle, empty entry per lane |
+| `GET /experts` | `"state"`, with the routing counts captured at suspend |
+| `GET /v1/models` | unchanged |
+
+Runtime counters, such as tokens and request totals in `/metrics`, restart at each resume. The
+periodic throughput log skips the interval that spans a resume and does not sample idle power
+while the Engine is suspended.
 
 ### Repetition guard
 

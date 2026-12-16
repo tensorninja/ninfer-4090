@@ -1031,7 +1031,19 @@ Qwen4 释放全部 routed experts，共 17.19 GiB。虚拟地址保持保留，`
 `Engine::resume()` 先把已释放的权重重新映射并从主机副本整块上传，再按启动时的容量重建 Program，
 重新捕获和预热 CUDA Graph，最后绑定新的 executor。执行统计从零开始。两次调用串行且幂等。
 重建时显存不足，已恢复的权重会再次释放，Engine 回到“已暂停、已释放”状态，释放显存后可重试。
-入口关闭期间提交、reload、slot 操作和运行时查询均抛出 `RequestError(Unavailable)`，不等待恢复。
+入口关闭期间，slot 操作立即抛出 `RequestError(Unavailable)`。提交和 reload 按
+`EngineOptions::suspended_admission_timeout_ms` 等待恢复（0 表示立即抛出），等待中的调用者按到达顺序
+排队，计入 `Engine::demand()`。恢复成功后，队首调用者持有顺序位直到其提交进入 FIFO，因此等待者按
+到达顺序进入 FIFO；排队期间到达的新提交也排在其后。超时或 `cancel_admission_waits()` 时抛出
+`Unavailable`。恢复失败时等待者继续等到各自的截止时间。等待时长不计入提交的 pending deadline。
+排队中的提交与已占 ingress 名额的请求合计不得超过 `max_concurrency + max_pending_requests`，
+否则立即返回 `Overloaded`。Engine 从不自行恢复：所有者读取 `demand()`、`wait_demand()` 和
+`activity()`（in-flight、pending、距上次完成的秒数、恢复次数）后决定。
+
+运行时查询不经入口租约，而是在 `executor_mutex` 的共享锁下读取 executor。suspend 在排空 worker 后、
+销毁 executor 前，于独占锁下保存其最后读数：暂停期间 `runtime_stats`、`memory_summary`、
+`expert_routing` 和 `adapter_slot_states` 返回这些读数（运行计数、L1 驻留和 slot pin 清零），
+`slot_states` 返回空 lane。
 
 每个 request 的持久状态只存在于 slot control 和该 slot 当前拥有的 `SequenceState`。Model Runtime 不保存
 “current request”，也不为每个 slot 复制 workspace、round buffers 或 graph assets。

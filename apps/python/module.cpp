@@ -1,10 +1,14 @@
-// In-process Python binding of the public Engine: generation, adapter reload, and zero-copy
-// DLPack views of the frozen weight planes.
+// In-process Python binding of the public Engine: generation, adapter reload, zero-copy
+// DLPack views of the frozen weight planes, and the HTTP server on a shared Engine.
 
 #include "ninfer/engine.h"
 #include "product/cache_options.h"
 #include "product/speculative_options.h"
 #include "product/vision_options.h"
+#include "serve/console_log.h"
+#include "serve/generation_service.h"
+#include "serve/http_server.h"
+#include "serve/serve_options.h"
 
 #include <cuda_runtime.h>
 #include <nanobind/nanobind.h>
@@ -14,8 +18,12 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <span>
@@ -334,6 +342,9 @@ public:
         engine_ = make_engine(std::move(options));
     }
 
+    PyEngine(EnginePtr engine, int device, bool prefix_reuse)
+        : device_(device), prefix_reuse_(prefix_reuse), engine_(std::move(engine)) {}
+
     // A call holds its own reference, so close() on another thread cannot free the Engine under it.
     EnginePtr engine() const {
         if (!engine_) { throw std::runtime_error("the Engine is closed"); }
@@ -430,6 +441,30 @@ public:
         owner->resume();
     }
 
+    bool suspended() const { return engine()->suspended(); }
+
+    std::uint32_t demand() const { return engine()->demand(); }
+
+    bool wait_demand(double timeout_seconds) const {
+        if (!(timeout_seconds >= 0.0)) { throw std::invalid_argument("timeout must be >= 0"); }
+        const EnginePtr owner = engine();
+        const auto timeout    = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::duration<double>(timeout_seconds));
+        nb::gil_scoped_release release;
+        return owner->wait_demand(timeout);
+    }
+
+    nb::dict activity() const {
+        const ninfer::EngineActivity facts = engine()->activity();
+        nb::dict values;
+        values["in_flight"]                 = facts.in_flight;
+        values["pending"]                   = facts.pending;
+        values["seconds_since_last_finish"] = facts.seconds_since_last_finish
+                                                  ? nb::cast(*facts.seconds_since_last_finish)
+                                                  : nb::none();
+        return values;
+    }
+
     nb::list models() const {
         const ninfer::LoadSummary load = engine()->load_summary();
         nb::list models;
@@ -524,6 +559,104 @@ private:
     EnginePtr engine_;
 };
 
+// ---- server -------------------------------------------------------------------------------------
+
+namespace serve = ninfer::serve;
+
+// ninfer-serve inside this process on an Engine Python shares: bind, load, warm up, then accept
+// connections on a background thread.
+class PyServer {
+public:
+    PyServer(const std::vector<std::string>& args, bool releasable_weights) {
+        std::vector<std::string> argv{"ninfer-serve"};
+        argv.insert(argv.end(), args.begin(), args.end());
+        std::vector<char*> pointers;
+        for (std::string& arg : argv) { pointers.push_back(arg.data()); }
+        options_ = serve::parse_serve_options(static_cast<int>(pointers.size()), pointers.data());
+        if (options_.help_requested) {
+            throw std::invalid_argument(serve::serve_usage_text("ninfer.serve"));
+        }
+        options_.releasable_weights = options_.releasable_weights || releasable_weights;
+
+        nb::gil_scoped_release release;
+        if (!options_.slot_save_path.empty()) {
+            std::error_code error;
+            std::filesystem::create_directories(options_.slot_save_path, error);
+            if (error || !std::filesystem::is_directory(options_.slot_save_path, error)) {
+                throw std::invalid_argument("--slot-save-path is not a usable directory: " +
+                                            options_.slot_save_path);
+            }
+        }
+        http_ = std::make_unique<serve::HttpServer>(options_);
+        if (!http_->bind()) {
+            throw std::runtime_error("failed to bind " + options_.host + ':' +
+                                     std::to_string(options_.port));
+        }
+        engine_  = make_engine(serve::engine_options(options_));
+        service_ = std::make_unique<serve::GenerationService>(options_, engine_);
+        http_->attach(*service_);
+        service_->warmup();
+        thread_ = std::thread([this] {
+            try {
+                (void)http_->listen();
+            } catch (const std::exception& error) {
+                serve::write_console_log(serve::ConsoleLogLevel::Error, error.what());
+            }
+            finished_ = true;
+        });
+        while (!http_->listening() && !finished_) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (finished_) {
+            thread_.join();
+            throw std::runtime_error("the HTTP server stopped before it accepted connections");
+        }
+        serve::write_console_log(serve::ConsoleLogLevel::Info,
+                                 "listening on " + url() +
+                                     " (model id: " + http_->public_model_id() + ')');
+    }
+
+    PyServer(const PyServer&)            = delete;
+    PyServer& operator=(const PyServer&) = delete;
+
+    ~PyServer() { stop(); }
+
+    // Waiting requests fail with 503, running ones finish, then the server drops its Engine.
+    void stop() {
+        std::optional<nb::gil_scoped_release> release;
+        if (PyGILState_Check()) { release.emplace(); }
+        std::lock_guard lock(stop_mutex_);
+        if (!http_) { return; }
+        engine_->cancel_admission_waits();
+        http_->stop();
+        if (thread_.joinable()) { thread_.join(); }
+        http_.reset();
+        service_.reset();
+        engine_.reset();
+    }
+
+    PyEngine engine() const {
+        std::lock_guard lock(stop_mutex_);
+        if (!engine_) { throw std::runtime_error("the server is stopped"); }
+        return PyEngine(engine_, options_.device, options_.allow_prefix_reuse);
+    }
+
+    [[nodiscard]] std::string url() const {
+        return "http://" + options_.host + ':' + std::to_string(options_.port);
+    }
+
+    [[nodiscard]] int port() const { return options_.port; }
+
+private:
+    serve::ServeOptions options_;
+    mutable std::mutex stop_mutex_;
+    EnginePtr engine_;
+    std::unique_ptr<serve::GenerationService> service_;
+    std::unique_ptr<serve::HttpServer> http_;
+    std::atomic<bool> finished_{false};
+    std::thread thread_;
+};
+
 ninfer::EngineOptions
 engine_options(std::string artifact, int device, std::uint32_t max_context,
                std::optional<std::uint32_t> kv_capacity, std::uint32_t max_concurrency,
@@ -579,7 +712,8 @@ engine_options(std::string artifact, int device, std::uint32_t max_context,
 } // namespace
 
 NB_MODULE(ninfer, m) {
-    m.doc() = "In-process NInfer Engine: generation, adapter reload and zero-copy weight views.";
+    m.doc() = "In-process NInfer Engine: generation, adapter reload, zero-copy weight views and "
+              "the HTTP server on a shared Engine.";
 
     static nb::exception<ninfer::RequestError> request_error(m, "RequestError", PyExc_RuntimeError);
     static nb::exception<ninfer::AdapterReloadError> reload_error(m, "AdapterReloadError",
@@ -727,8 +861,27 @@ NB_MODULE(ninfer, m) {
         .def("reload_adapter", &PyEngine::reload_adapter, "name"_a)
         .def("suspend", &PyEngine::suspend, nb::kw_only(), "release_weights"_a = false)
         .def("resume", &PyEngine::resume)
+        .def_prop_ro("suspended", &PyEngine::suspended)
+        .def("demand", &PyEngine::demand)
+        .def("wait_demand", &PyEngine::wait_demand, "timeout_s"_a)
+        .def("activity", &PyEngine::activity)
         .def("models", &PyEngine::models)
         .def("load_summary", &PyEngine::load_summary)
         .def("weight_table", &PyEngine::weight_table, nb::kw_only(), "mapped_host_device"_a = "cpu")
         .def("close", &PyEngine::close);
+
+    nb::class_<PyServer>(m, "Server")
+        .def_prop_ro("engine", &PyServer::engine)
+        .def_prop_ro("url", &PyServer::url)
+        .def_prop_ro("port", &PyServer::port)
+        .def("stop", &PyServer::stop)
+        .def("__enter__", [](nb::handle self) { return self; })
+        .def("__exit__", [](PyServer& server, nb::args) { server.stop(); });
+
+    m.def(
+        "serve",
+        [](const std::vector<std::string>& argv, bool releasable_weights) {
+            return new PyServer(argv, releasable_weights);
+        },
+        "argv"_a, nb::kw_only(), "releasable_weights"_a = false, nb::rv_policy::take_ownership);
 }

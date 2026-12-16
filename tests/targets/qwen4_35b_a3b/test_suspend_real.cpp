@@ -10,7 +10,9 @@
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <exception>
 #include <string>
+#include <thread>
 #include <vector>
 #include <unistd.h>
 
@@ -18,7 +20,9 @@ namespace {
 using namespace ninfer;
 namespace fs = std::filesystem;
 using Clock  = std::chrono::steady_clock;
+using namespace std::chrono_literals;
 std::atomic<unsigned> launches;
+constexpr auto kAdmissionWait = 4000ms;
 
 void check(bool ok, const char* message) {
     if (!ok) { throw std::runtime_error(message); }
@@ -128,6 +132,59 @@ void release_weights(Engine& engine, const std::vector<TokenId>& greedy,
     }
 }
 
+// A submission made while suspended waits as demand and runs once the owner resumes; runtime
+// queries answer meanwhile. A wait nobody answers, or one the owner cancels, fails Unavailable.
+void admission_wait(Engine& engine, const std::vector<TokenId>& greedy) {
+    engine.suspend();
+    check(engine.suspended() && engine.activity().state == EngineState::Suspended, "not suspended");
+    check(engine.demand() == 0 && !engine.wait_demand(50ms), "demand without a waiter");
+    check(engine.runtime_stats().running_requests == 0, "suspended stats report running work");
+    for (const auto& slot : engine.slot_states()) {
+        check(!slot.processing && !slot.retained, "suspended lane is occupied");
+    }
+    check(!engine.adapter_slot_states().empty(), "suspended bank lost its slots");
+
+    std::vector<TokenId> waited;
+    std::exception_ptr failure;
+    std::thread waiter([&] {
+        try {
+            waited = submit(engine).wait().generated_token_ids;
+        } catch (...) { failure = std::current_exception(); }
+    });
+    check(engine.wait_demand(2000ms), "the waiting submission raised no demand");
+    const auto pending = engine.activity();
+    check(engine.demand() == 1 && pending.pending == 1 && pending.in_flight == 0,
+          "demand does not count the waiter");
+    const auto start = Clock::now();
+    engine.resume();
+    waiter.join();
+    std::cout << "waited submission resumed+finished=" << seconds(start) << std::endl;
+    if (failure) { std::rethrow_exception(failure); }
+    check(waited == greedy, "the waiting submission's output changed");
+    const auto served = engine.activity();
+    check(served.state == EngineState::Serving && engine.demand() == 0 && served.in_flight == 0 &&
+              served.seconds_since_last_finish && *served.seconds_since_last_finish < 5.0,
+          "activity after the waiter finished");
+
+    engine.suspend();
+    const auto expired = Clock::now();
+    unavailable([&] { submit(engine); });
+    check(Clock::now() - expired >= kAdmissionWait - 50ms, "submission did not wait");
+    check(engine.demand() == 0, "an expired waiter still counts as demand");
+
+    std::thread cancelled([&] {
+        try {
+            unavailable([&] { (void)engine.reload_adapter("policy"); });
+        } catch (...) { failure = std::current_exception(); }
+    });
+    check(engine.wait_demand(2000ms), "a waiting reload raised no demand");
+    engine.cancel_admission_waits();
+    cancelled.join();
+    if (failure) { std::rethrow_exception(failure); }
+    engine.resume();
+    check(submit(engine).wait().generated_token_ids == greedy, "output changed after the waits");
+}
+
 void exercise(Engine& engine) {
     const auto greedy  = cold(engine);
     const auto sampled = cold(engine, 0.8F);
@@ -198,6 +255,7 @@ void exercise(Engine& engine) {
         check(cold(engine, 0, true) == adapted, "adapter output changed");
         check(engine.runtime_stats().lora_stages == stages, "adapter was restaged");
     }
+    admission_wait(engine, greedy);
     release_weights(engine, greedy, sampled, adapted);
 }
 } // namespace
@@ -228,6 +286,7 @@ int main() {
     options.vision_mode              = VisionMode::Off;
     options.continuation_cache.tiers = ContinuationCacheTiers::Off;
     options.releasable_weights       = true;
+    options.suspended_admission_timeout_ms = static_cast<std::uint32_t>(kAdmissionWait.count());
     if (const auto* cache = std::getenv("NINFER_CONTINUATION_CACHE_DIR")) {
         options.continuation_cache.directory = cache;
     }

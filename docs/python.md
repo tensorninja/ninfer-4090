@@ -3,7 +3,8 @@
 The `ninfer` extension module runs the public Engine inside a Python process. A trainer can
 generate rollouts with token ids and scores, reload a LoRA adapter after an update, and read the
 frozen weights as zero-copy PyTorch tensors from the same GPU allocation the Engine uses. It is
-the Engine route that `ninfer-serve` uses, without HTTP.
+the Engine route that `ninfer-serve` uses. `ninfer.serve` also runs the `ninfer-serve` HTTP
+server in the same process, on an Engine Python shares.
 
 ## Build
 
@@ -121,10 +122,12 @@ on it finish and returns `id`, `kind`, `fingerprint`, `rank` and `sites`. It rai
 `engine.suspend()` and `engine.resume()` wrap `Engine::suspend` and `Engine::resume`. A suspend
 waits for admitted requests to finish, drops retained lanes and frees the KV pool, workspace and
 CUDA Graphs; weights, weight views and LoRA slots stay where they are. While suspended, `submit`
-and `reload_adapter` raise `ninfer.RequestError` with `kind` `unavailable`. `resume` rebuilds the
-execution resources at the original capacity. If it runs out of memory it raises, the Engine stays
-suspended, and a later `resume` can retry after the caller frees memory, for example with
-`torch.cuda.empty_cache()`.
+and `reload_adapter` on an Engine built with `ninfer.Engine(...)` raise `ninfer.RequestError`
+with `kind` `unavailable`. On the Engine of a server (below), they wait for `resume` like HTTP
+requests. `resume` rebuilds the execution resources at the original capacity. If it runs out of
+memory it raises, the Engine stays suspended, and a later `resume` can retry after the caller
+frees memory, for example with `torch.cuda.empty_cache()`. Runtime counters restart at each
+resume.
 
 `engine.suspend(release_weights=True)` also frees the device memory of the releasable weights
 (`load_summary()["releasable_weight_bytes"]`, about 17.19 GiB on Qwen4). It waits for all device
@@ -132,6 +135,49 @@ work first, PyTorch's included, and applies to an Engine that is already suspend
 views must not be read until `resume`, which uploads them again from the host copies at the same
 addresses (about 1.4 s over PCIe 3.0). It raises `ValueError` unless the Engine was built with
 `releasable_weights=True`.
+
+The Engine never resumes itself. An owner decides from these readings:
+
+| Member | Meaning |
+|---|---|
+| `engine.suspended` | `True` from the start of `suspend` until `resume` succeeds |
+| `engine.demand()` | callers (HTTP requests, submissions, reloads) waiting for `resume` right now |
+| `engine.wait_demand(timeout_s)` | blocks without the GIL until `demand()` is positive or the timeout passes; returns whether it is positive |
+| `engine.activity()` | a dict: `in_flight`, the accepted requests not yet finished (queued, running, or with an unread result); `pending`, the same count as `demand()`; `seconds_since_last_finish`, a float, or `None` until a request has finished or a waiting caller has given up |
+
+## Server
+
+```python
+server = ninfer.serve(
+    ["models/qwen4_35b_a3b.ninfer", "--port", "8080", "--web-dir", "apps/web/dist",
+     "--suspended-admission-timeout-ms", "120000"],
+    releasable_weights=True,
+)
+engine = server.engine
+```
+
+`ninfer.serve(argv, *, releasable_weights=False)` takes the `ninfer-serve` arguments without the
+program name and parses them with the same parser, so every [server option](serving.md#server-options)
+works, `--web-dir` included. `--releasable-weights` in `argv` and `releasable_weights=True` both
+keep the host copy. The call binds the port, loads the Engine, warms it up and starts accepting
+connections on a background thread. It holds no GIL while it loads. `--help` or an invalid flag
+raises `ValueError`.
+
+`server.engine` is a `ninfer.Engine` on the server's Engine, with every method above. Generation
+through it uses the server's prefix-reuse setting. `server.url` and `server.port` give the address.
+`server.stop()` fails requests waiting for `resume` with HTTP 503, waits for running ones, stops
+the listener and drops the server's reference to the Engine. It is idempotent, and leaving a
+`with ninfer.serve(...) as server:` block calls it. The Engine stays alive while a `ninfer.Engine`
+handle, weight view or pending generation holds it; `server.engine` raises `RuntimeError` after
+`stop()`.
+
+A typical owner trains while the Engine is suspended with released weights, checks
+`engine.demand()` between passes, frees its activations and calls `engine.resume()` when demand
+is positive, then suspends again once `activity()` shows no request in flight or pending for its
+idle period. Requests that arrive while it is suspended wait up to
+`--suspended-admission-timeout-ms` and then fail with 503 and `Retry-After`
+([serving](serving.md#suspended-engine)). After `stop()`, later calls that would wait fail at once
+until the next `resume`.
 
 ## Weight views
 

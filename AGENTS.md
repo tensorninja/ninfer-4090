@@ -173,7 +173,9 @@ Engine alive. The module links a private static CUDA runtime and shares the devi
 context with PyTorch. With prefix reuse and the continuation cache off, its results equal the same
 Chat Completions request. Qwen4 also exposes input-aligned expert ids through the Engine and
 Python only. `return_routes` forces cold prefill and consumes the final draw in context.
-`docs/python.md` owns the module interface.
+`ninfer.serve(argv)` also runs the `ninfer-serve` HTTP server in the same process, parsed from the
+same flags, on an Engine the module shares, so a trainer and the server use one copy of the
+weights. `docs/python.md` owns the module interface.
 
 Inkling 2 Mini, Qwen3.8-27B and Qwen4-35B-A3B discover externally trained LoRA adapters at
 startup in `--lora-dir`. Requests select an adapter by name. The pool is unbounded and costs no
@@ -263,13 +265,17 @@ An in-process caller can alternate inference with training on the same GPU. `Eng
 closes admission, drains accepted work, evicts all L1 lanes and frees the Program, CUDA Graphs,
 request transient and executor. The loaded weights keep their addresses, including every object in
 `weight_table()`. The LoRA bank keeps its slots and occupants. L2/L3 keep their fingerprint rules.
-Submissions and adapter reloads fail with `RequestError(Unavailable)` until `Engine::resume()`
-rebuilds and warms the original configuration. `suspend(true)` also frees the device memory of
-the releasable weights after all device work finishes; their addresses stay reserved, and
-`resume()` uploads them again from their host copies before it rebuilds. This lets an in-process
-Qwen4 trainer stream the routed experts from the host copy instead of keeping them resident.
-After an allocation failure, free memory and retry `resume()`. Neither operation has an HTTP
-route.
+Until `Engine::resume()` rebuilds and warms the original configuration, submissions and adapter
+reloads wait in arrival order for up to `EngineOptions::suspended_admission_timeout_ms` (default
+0) and then fail with `RequestError(Unavailable)`. The Engine never resumes itself. Its owner
+reads the waiting callers as `demand()` and the in-flight count and idle time from `activity()`,
+and decides. `suspend(true)` also frees the device memory of the releasable weights after all
+device work finishes; their addresses stay reserved, and `resume()` uploads them again from their
+host copies before it rebuilds. This lets an in-process Qwen4 trainer stream the routed experts
+from the host copy instead of keeping them resident. After an allocation failure, free memory and
+retry `resume()`. Neither operation has an HTTP route. Under `ninfer.serve`, HTTP requests wait
+like submissions, then fail with 503 and `Retry-After`, and the monitoring routes report the
+Engine state (`docs/serving.md`).
 
 The current workload is one GPU and one resident model instance with a startup-fixed one to eight
 active requests. The Engine forms one compact decode batch at every round boundary and uses bounded
@@ -518,9 +524,10 @@ them, but must update the corresponding active authorities and affected implemen
 - `src/serve` owns protocol translation and transport. CLI, server, benchmark and Python module
   call only the public Engine for inference.
 - `apps/python` owns the `ninfer` Python module: Python values to Engine options, prompts and
-  request options, GIL release around blocking calls, and DLPack views of the weight table that
-  share ownership of the Engine. `src/product/cache_options.h` holds the KV and continuation-tier
-  names the CLI, server and module parse.
+  request options, GIL release around blocking calls, DLPack views of the weight table that
+  share ownership of the Engine, and the in-process `Server` over `src/serve` on that shared
+  Engine. `src/product/cache_options.h` holds the KV and continuation-tier names the CLI, server
+  and module parse.
 - `tools/convert/<target>`, `tools/reference/<target>`, and `tools/parity/<target>` remain
   target-private conversion, correctness, and diagnostic implementations. For Inkling these are
   `tools/convert/inkling2_mini`, the FP32 oracle `tools/reference/inkling2_mini`, and the

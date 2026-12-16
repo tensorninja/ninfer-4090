@@ -17,6 +17,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -454,6 +455,7 @@ public:
     }
 
     void bind_executor() {
+        std::unique_lock readers(executor_mutex);
         executor = visit_target<Executor>(active, [&](auto& instance) -> Executor {
             using Instance = std::remove_cvref_t<decltype(instance)>;
             auto worker    = std::make_unique<runtime::ConcurrentExecutor<Instance>>(
@@ -472,9 +474,7 @@ public:
     // Only calls borrowing the executor take a lease. A handle waits on its own request.
     std::shared_lock<std::shared_mutex> borrow_executor() {
         auto lease = try_borrow_executor();
-        if (!lease) {
-            throw RequestError(RequestErrorKind::Unavailable, "inference engine is suspended");
-        }
+        if (!lease) { throw suspended_error("inference engine is suspended"); }
         return lease;
     }
 
@@ -483,6 +483,184 @@ public:
         std::shared_lock lease(admission_mutex);
         if (!admitting) { return {}; }
         return lease;
+    }
+
+    static RequestError suspended_error(std::string message) {
+        return RequestError(RequestErrorKind::Unavailable, std::move(message));
+    }
+
+    // A former waiter's place at the head of the admission order. It is held until the caller's
+    // submission has entered the FIFO, so waiters enter it in arrival order.
+    class Turn {
+    public:
+        Turn() = default;
+
+        explicit Turn(Impl& impl) noexcept : impl_(&impl) {}
+
+        Turn(Turn&& other) noexcept : impl_(std::exchange(other.impl_, nullptr)) {}
+
+        Turn& operator=(Turn&&) = delete;
+
+        ~Turn() { reset(); }
+
+        void reset() noexcept {
+            if (impl_ != nullptr) { std::exchange(impl_, nullptr)->end_turn(); }
+        }
+
+    private:
+        Impl* impl_ = nullptr;
+    };
+
+    struct Admission {
+        Turn turn;
+        std::shared_lock<std::shared_mutex> lease;
+        // Time spent waiting for resume, which a pending deadline does not count.
+        std::chrono::steady_clock::duration waited{};
+
+        void extend(std::chrono::steady_clock::time_point& pending_deadline) const {
+            if (pending_deadline != std::chrono::steady_clock::time_point{}) {
+                pending_deadline += waited;
+            }
+        }
+    };
+
+    // The lease of a submission (`claims_place`) or an adapter reload. While the Engine is
+    // suspended the caller waits for resume up to suspended_admission_timeout_ms, as demand.
+    Admission admit(bool claims_place) {
+        using Clock        = std::chrono::steady_clock;
+        const auto timeout = std::chrono::milliseconds(options.suspended_admission_timeout_ms);
+        std::unique_lock lock(wait_mutex);
+        if (timeout.count() == 0 || (waiters.empty() && !turn_taken)) {
+            lock.unlock();
+            if (auto lease = try_borrow_executor()) { return {Turn(), std::move(lease)}; }
+            if (timeout.count() == 0) { throw suspended_error("inference engine is suspended"); }
+            lock.lock();
+        }
+        if (waits_cancelled) { throw suspended_error("inference engine is suspended"); }
+        if (claims_place) {
+            std::lock_guard places(ingress.mutex);
+            if (ingress.outstanding + waiting_submissions >=
+                static_cast<std::size_t>(options.max_concurrency) + options.max_pending_requests) {
+                throw RequestError(RequestErrorKind::Overloaded, "inference request queue is full");
+            }
+        }
+        const std::uint64_t ticket = next_ticket++;
+        auto position              = waiters.insert(waiters.end(), ticket);
+        waiting_submissions += claims_place ? 1U : 0U;
+        demand_cv.notify_all();
+        const auto leave = [&] {
+            waiters.erase(position);
+            waiting_submissions -= claims_place ? 1U : 0U;
+        };
+        const Clock::time_point arrived  = Clock::now();
+        const Clock::time_point deadline = arrived + timeout;
+        while (true) {
+            const bool ready = admission_cv.wait_until(lock, deadline, [&] {
+                return waits_cancelled || (admitting && !turn_taken && waiters.front() == ticket);
+            });
+            if (!ready || waits_cancelled) {
+                leave();
+                last_abandon = Clock::now();
+                lock.unlock();
+                admission_cv.notify_all();
+                throw suspended_error(ready ? "inference engine is suspended"
+                                            : "inference engine stayed suspended past the "
+                                              "admission wait");
+            }
+            leave();
+            turn_taken = true;
+            lock.unlock();
+            if (auto lease = try_borrow_executor()) {
+                return {Turn(*this), std::move(lease), Clock::now() - arrived};
+            }
+            // Suspended again before this caller entered: it keeps the head of the order.
+            lock.lock();
+            turn_taken = false;
+            position   = waiters.insert(waiters.begin(), ticket);
+            waiting_submissions += claims_place ? 1U : 0U;
+        }
+    }
+
+    void end_turn() noexcept {
+        {
+            std::lock_guard lock(wait_mutex);
+            turn_taken = false;
+        }
+        admission_cv.notify_all();
+    }
+
+    void cancel_admission_waits() {
+        {
+            std::lock_guard lock(wait_mutex);
+            waits_cancelled = true;
+        }
+        admission_cv.notify_all();
+    }
+
+    EngineActivity activity() {
+        using Clock = std::chrono::steady_clock;
+        EngineActivity facts;
+        facts.state = admitting  ? EngineState::Serving
+                      : resuming ? EngineState::Resuming
+                                 : EngineState::Suspended;
+        std::lock_guard lock(wait_mutex);
+        facts.pending    = static_cast<std::uint32_t>(waiters.size());
+        facts.resumes    = resumes;
+        auto last_finish = last_abandon;
+        {
+            std::lock_guard places(ingress.mutex);
+            facts.in_flight =
+                static_cast<std::uint32_t>(ingress.outstanding) + (turn_taken ? 1U : 0U);
+            if (ingress.last_finish && (!last_finish || *ingress.last_finish > *last_finish)) {
+                last_finish = ingress.last_finish;
+            }
+        }
+        if (last_finish) {
+            facts.seconds_since_last_finish =
+                std::chrono::duration<double>(Clock::now() - *last_finish).count();
+        }
+        return facts;
+    }
+
+    // Runtime queries read the live executor, or the readings it left at suspension.
+    template <class Result>
+    Result read_executor(auto read, auto suspended) {
+        std::shared_lock lock(executor_mutex);
+        return std::visit(
+            [&](const auto& worker) -> Result {
+                if constexpr (std::is_same_v<std::remove_cvref_t<decltype(worker)>,
+                                             std::monostate>) {
+                    return suspended(readings);
+                } else {
+                    return read(*worker);
+                }
+            },
+            executor);
+    }
+
+    // The executor's last values, with the lanes it is about to evict and every running count
+    // emptied, since a drained executor runs nothing.
+    void capture_readings() {
+        std::visit(
+            [&](const auto& worker) {
+                if constexpr (!std::is_same_v<std::remove_cvref_t<decltype(worker)>,
+                                              std::monostate>) {
+                    readings.stats         = worker->runtime_stats();
+                    readings.memory        = worker->memory_summary();
+                    readings.routing       = worker->expert_routing();
+                    readings.adapter_slots = worker->adapter_slot_states();
+                    readings.lanes         = worker->slot_states().size();
+                }
+            },
+            executor);
+        RuntimeStats& stats         = readings.stats;
+        stats.running_requests      = 0;
+        stats.prefilling_requests   = 0;
+        stats.decode_ready_requests = 0;
+        stats.waiting_requests      = 0;
+        stats.l1_resident_entries   = 0;
+        stats.l1_resident_bytes     = 0;
+        for (AdapterSlotState& slot : readings.adapter_slots) { slot.pinned = false; }
     }
 
     void suspend(bool release_weights) {
@@ -501,7 +679,11 @@ public:
                     if constexpr (requires { worker->drain(); }) { worker->drain(); }
                 },
                 executor);
-            executor.emplace<std::monostate>();
+            {
+                std::unique_lock readers(executor_mutex);
+                capture_readings();
+                executor.emplace<std::monostate>();
+            }
             drain_writes();
             device->synchronize();
             release_execution();
@@ -528,6 +710,7 @@ public:
         std::lock_guard transition(transition_mutex);
         if (admitting) { return; }
         const bool restore_weights = weights_released;
+        resuming                   = true;
         try {
             device.emplace(options.device);
             if (restore_weights) {
@@ -557,9 +740,17 @@ public:
             }
             // A failed cudaMalloc also sets this thread's last launch error.
             (void)cudaGetLastError();
+            resuming = false;
             throw;
         }
-        admitting = true;
+        {
+            std::lock_guard lock(wait_mutex);
+            admitting       = true;
+            resuming        = false;
+            waits_cancelled = false;
+            ++resumes;
+        }
+        admission_cv.notify_all();
     }
 
     ~Impl() noexcept {
@@ -613,10 +804,35 @@ public:
     std::mutex transition_mutex;
     std::shared_mutex admission_mutex;
     std::atomic<bool> admitting{true};
+    std::atomic<bool> resuming{false};
     bool weights_released = false; // guarded by transition_mutex
     runtime::Ingress ingress;
     std::unique_ptr<cache::ContinuationCache> cache;
+    // Suspend and resume replace the executor under the unique lock; runtime queries share it.
+    std::shared_mutex executor_mutex;
     Executor executor;
+
+    struct Readings {
+        RuntimeStats stats;
+        MemorySummary memory;
+        ExpertRouting routing;
+        std::vector<AdapterSlotState> adapter_slots;
+        std::size_t lanes = 0;
+    };
+
+    Readings readings; // guarded by executor_mutex
+
+    // Callers waiting for admission while suspended, in arrival order (guarded by wait_mutex).
+    std::mutex wait_mutex;
+    std::condition_variable admission_cv;
+    std::condition_variable demand_cv;
+    std::list<std::uint64_t> waiters;
+    std::uint64_t next_ticket       = 0;
+    std::size_t waiting_submissions = 0;
+    bool turn_taken                 = false;
+    bool waits_cancelled            = false;
+    std::uint64_t resumes           = 0;
+    std::optional<std::chrono::steady_clock::time_point> last_abandon;
 
     std::mutex writer_mutex;
     std::condition_variable writer_cv;
@@ -694,6 +910,33 @@ void Engine::suspend(bool release_weights) {
 void Engine::resume() {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     impl_->resume();
+}
+
+bool Engine::suspended() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return !impl_->admitting;
+}
+
+std::uint32_t Engine::demand() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    std::lock_guard lock(impl_->wait_mutex);
+    return static_cast<std::uint32_t>(impl_->waiters.size());
+}
+
+bool Engine::wait_demand(std::chrono::milliseconds timeout) const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    std::unique_lock lock(impl_->wait_mutex);
+    return impl_->demand_cv.wait_for(lock, timeout, [&] { return !impl_->waiters.empty(); });
+}
+
+EngineActivity Engine::activity() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return impl_->activity();
+}
+
+void Engine::cancel_admission_waits() {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    impl_->cancel_admission_waits();
 }
 
 PreparedPrompt Engine::prepare(PromptInput input) const {
@@ -818,7 +1061,8 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         }
     } host_input_guard{&prompt, &host_input};
 
-    auto lease = impl_->borrow_executor();
+    auto admission = impl_->admit(true);
+    admission.extend(pending_deadline);
 
     if (options.execution.top_logprobs > kMaxTopLogprobs) {
         throw std::invalid_argument("top_logprobs must be in [0," +
@@ -919,7 +1163,8 @@ DecisionHandle Engine::submit_decision(PreparedDecision decision, DecisionOption
                                        std::chrono::steady_clock::time_point pending_deadline,
                                        HostInputLease host_input) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    auto lease = impl_->borrow_executor();
+    auto admission = impl_->admit(true);
+    admission.extend(pending_deadline);
     if (decision.impl_ == nullptr) { throw std::invalid_argument("PreparedDecision is empty"); }
     if (!impl_->load.decisions_supported) {
         throw RequestError(RequestErrorKind::Unavailable,
@@ -1000,7 +1245,8 @@ EmbeddingHandle Engine::submit_embedding(PreparedEmbedding embedding, EmbeddingO
                                          std::chrono::steady_clock::time_point pending_deadline,
                                          HostInputLease host_input) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    auto lease = impl_->borrow_executor();
+    auto admission = impl_->admit(true);
+    admission.extend(pending_deadline);
     if (embedding.impl_ == nullptr) { throw std::invalid_argument("PreparedEmbedding is empty"); }
     if (!impl_->load.embeddings_supported) {
         throw RequestError(RequestErrorKind::Unavailable,
@@ -1080,7 +1326,9 @@ std::span<const WeightObject> Engine::weight_table() const {
 
 LoraAdapterInfo Engine::reload_adapter(std::string_view name) {
     if (!impl_) { throw std::logic_error("Engine is moved from"); }
-    auto lease       = impl_->borrow_executor();
+    auto admission = impl_->admit(false);
+    // A reload may wait for earlier submissions to drain; later waiters need not wait for it.
+    admission.turn.reset();
     const auto found = std::ranges::find(impl_->routes, name, &LoraAdapterInfo::name);
     if (found == impl_->routes.end()) {
         throw AdapterReloadError(AdapterReloadFailure::UnknownAdapter,
@@ -1113,47 +1361,23 @@ LoraAdapterInfo Engine::reload_adapter(std::string_view name) {
 
 MemorySummary Engine::memory_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    auto lease = impl_->borrow_executor();
-    return std::visit(
-        [](const auto& executor) -> MemorySummary {
-            using Executor = std::remove_cvref_t<decltype(executor)>;
-            if constexpr (std::is_same_v<Executor, std::monostate>) {
-                throw std::logic_error("concurrent Engine executor is unavailable");
-            } else {
-                return executor->memory_summary();
-            }
-        },
-        impl_->executor);
+    return impl_->read_executor<MemorySummary>(
+        [](const auto& executor) { return executor.memory_summary(); },
+        [](const auto& readings) { return readings.memory; });
 }
 
 RuntimeStats Engine::runtime_stats() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    auto lease = impl_->borrow_executor();
-    return std::visit(
-        [](const auto& executor) -> RuntimeStats {
-            using Executor = std::remove_cvref_t<decltype(executor)>;
-            if constexpr (std::is_same_v<Executor, std::monostate>) {
-                throw std::logic_error("concurrent Engine executor is unavailable");
-            } else {
-                return executor->runtime_stats();
-            }
-        },
-        impl_->executor);
+    return impl_->read_executor<RuntimeStats>(
+        [](const auto& executor) { return executor.runtime_stats(); },
+        [](const auto& readings) { return readings.stats; });
 }
 
 ExpertRouting Engine::expert_routing() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    auto lease = impl_->borrow_executor();
-    return std::visit(
-        [](const auto& executor) -> ExpertRouting {
-            using Executor = std::remove_cvref_t<decltype(executor)>;
-            if constexpr (std::is_same_v<Executor, std::monostate>) {
-                throw std::logic_error("concurrent Engine executor is unavailable");
-            } else {
-                return executor->expert_routing();
-            }
-        },
-        impl_->executor);
+    return impl_->read_executor<ExpertRouting>(
+        [](const auto& executor) { return executor.expert_routing(); },
+        [](const auto& readings) { return readings.routing; });
 }
 
 // Write-then-rename keeps a torn write from ever shadowing a good snapshot at `path`. The
@@ -1270,32 +1494,16 @@ std::uint32_t Engine::erase_slot(std::uint32_t lane, const std::string& expected
 
 std::vector<SlotState> Engine::slot_states() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    auto lease = impl_->borrow_executor();
-    return std::visit(
-        [](const auto& executor) -> std::vector<SlotState> {
-            using Executor = std::remove_cvref_t<decltype(executor)>;
-            if constexpr (std::is_same_v<Executor, std::monostate>) {
-                throw std::logic_error("concurrent Engine executor is unavailable");
-            } else {
-                return executor->slot_states();
-            }
-        },
-        impl_->executor);
+    return impl_->read_executor<std::vector<SlotState>>(
+        [](const auto& executor) { return executor.slot_states(); },
+        [](const auto& readings) { return std::vector<SlotState>(readings.lanes); });
 }
 
 std::vector<AdapterSlotState> Engine::adapter_slot_states() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    auto lease = impl_->borrow_executor();
-    return std::visit(
-        [](const auto& executor) -> std::vector<AdapterSlotState> {
-            using Executor = std::remove_cvref_t<decltype(executor)>;
-            if constexpr (std::is_same_v<Executor, std::monostate>) {
-                throw std::logic_error("concurrent Engine executor is unavailable");
-            } else {
-                return executor->adapter_slot_states();
-            }
-        },
-        impl_->executor);
+    return impl_->read_executor<std::vector<AdapterSlotState>>(
+        [](const auto& executor) { return executor.adapter_slot_states(); },
+        [](const auto& readings) { return readings.adapter_slots; });
 }
 
 void Engine::reset_memory_peaks() noexcept {

@@ -1,7 +1,7 @@
 #pragma once
 
 // Product-side adapter between HTTP protocol requests and the public NInfer
-// engine. It owns one Engine and keeps protocol concerns (aliases, usage,
+// engine. It owns or shares one Engine and keeps protocol concerns (aliases, usage,
 // streaming callbacks, and tool-call parsing) outside the target package.
 
 #include "ninfer/engine.h"
@@ -128,9 +128,15 @@ struct PreparedEmbeddingRequest {
     std::shared_ptr<RequestLifetime> lifetime;
 };
 
+// The Engine options a server with `options` runs.
+[[nodiscard]] ninfer::EngineOptions engine_options(const ServeOptions& options,
+                                                   LoadProgress load_progress = {});
+
 class GenerationService {
 public:
     explicit GenerationService(ServeOptions options, LoadProgress load_progress = {});
+    // Serves an Engine the caller also holds, built from engine_options(options).
+    GenerationService(ServeOptions options, std::shared_ptr<ninfer::Engine> engine);
 
     [[nodiscard]] const ServeOptions& options() const noexcept { return options_; }
 
@@ -157,6 +163,8 @@ public:
     [[nodiscard]] ninfer::MemorySummary memory_summary() const { return engine_->memory_summary(); }
 
     [[nodiscard]] ninfer::RuntimeStats runtime_stats() const { return engine_->runtime_stats(); }
+
+    [[nodiscard]] ninfer::EngineActivity activity() const { return engine_->activity(); }
     [[nodiscard]] ninfer::ExpertRouting expert_routing() const { return engine_->expert_routing(); }
 
     [[nodiscard]] ninfer::ModelSamplingDefaults sampling_defaults() const {
@@ -233,7 +241,7 @@ private:
                         const std::function<bool()>& is_cancelled) const;
 
     ServeOptions options_;
-    std::unique_ptr<ninfer::Engine> engine_;
+    std::shared_ptr<ninfer::Engine> engine_;
     ninfer::PromptCapabilities prompt_capabilities_;
     bool decision_images_supported_  = false;
     bool embedding_images_supported_ = false;

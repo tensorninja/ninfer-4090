@@ -370,23 +370,22 @@ private:
 
 } // namespace
 
-GenerationService::GenerationService(ServeOptions options, LoadProgress load_progress)
-    : options_(std::move(options)) {
-    ninfer::EngineOptions engine_options;
-    engine_options.artifact_path        = options_.artifact_path;
-    engine_options.device               = options_.device;
-    engine_options.max_context          = options_.max_context;
-    engine_options.kv_capacity          = options_.kv_capacity;
-    engine_options.max_concurrency      = options_.max_concurrency;
-    engine_options.max_pending_requests = options_.max_pending_requests;
-    engine_options.pending_timeout_ms   = options_.pending_timeout_ms;
-    engine_options.merging                = options_.merging;
-    engine_options.prefill_chunk        = options_.prefill_chunk;
-    engine_options.prefill_decode_balance = options_.prefill_decode_balance;
-    engine_options.turn_checkpoint_ring = options_.turn_checkpoint_ring;
-    engine_options.auto_save_evicted    = options_.auto_save_evicted;
-    if (options_.auto_save_evicted) {
-        engine_options.auto_save_listener = [](const ninfer::SlotAutoSaveEvent& event) {
+ninfer::EngineOptions engine_options(const ServeOptions& options, LoadProgress load_progress) {
+    ninfer::EngineOptions result;
+    result.artifact_path          = options.artifact_path;
+    result.device                 = options.device;
+    result.max_context            = options.max_context;
+    result.kv_capacity            = options.kv_capacity;
+    result.max_concurrency        = options.max_concurrency;
+    result.max_pending_requests   = options.max_pending_requests;
+    result.pending_timeout_ms     = options.pending_timeout_ms;
+    result.merging                = options.merging;
+    result.prefill_chunk          = options.prefill_chunk;
+    result.prefill_decode_balance = options.prefill_decode_balance;
+    result.turn_checkpoint_ring   = options.turn_checkpoint_ring;
+    result.auto_save_evicted      = options.auto_save_evicted;
+    if (options.auto_save_evicted) {
+        result.auto_save_listener = [](const ninfer::SlotAutoSaveEvent& event) {
             if (event.error.empty()) {
                 write_console_log(ConsoleLogLevel::Info,
                                   "slot auto-save file=" + event.path +
@@ -398,17 +397,28 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
             }
         };
     }
-    engine_options.kv_cache             = options_.kv_cache;
-    engine_options.prefix_checkpoint_policy = options_.prefix_checkpoint_policy;
-    engine_options.continuation_cache   = options_.continuation_cache;
-    engine_options.vision_mode              = options_.vision_mode;
-    engine_options.vision_max_tokens    = options_.vision_max_tokens;
-    engine_options.use_cuda_graph       = options_.use_cuda_graph;
-    engine_options.lora                 = options_.lora;
-    engine_options.speculative          = options_.speculative;
-    engine_options.repetition_guard         = options_.repetition_guard;
-    engine_options.load_progress        = std::move(load_progress);
-    engine_              = std::make_unique<ninfer::Engine>(std::move(engine_options));
+    result.kv_cache                       = options.kv_cache;
+    result.prefix_checkpoint_policy       = options.prefix_checkpoint_policy;
+    result.continuation_cache             = options.continuation_cache;
+    result.vision_mode                    = options.vision_mode;
+    result.vision_max_tokens              = options.vision_max_tokens;
+    result.use_cuda_graph                 = options.use_cuda_graph;
+    result.releasable_weights             = options.releasable_weights;
+    result.suspended_admission_timeout_ms = options.suspended_admission_timeout_ms;
+    result.lora                           = options.lora;
+    result.speculative                    = options.speculative;
+    result.repetition_guard               = options.repetition_guard;
+    result.load_progress                  = std::move(load_progress);
+    return result;
+}
+
+GenerationService::GenerationService(ServeOptions options, LoadProgress load_progress)
+    : GenerationService(options, std::make_shared<ninfer::Engine>(
+                                     engine_options(options, std::move(load_progress)))) {}
+
+GenerationService::GenerationService(ServeOptions options, std::shared_ptr<ninfer::Engine> engine)
+    : options_(std::move(options)), engine_(std::move(engine)) {
+    if (engine_ == nullptr) { throw std::invalid_argument("GenerationService needs an Engine"); }
     prompt_capabilities_ = engine_->prompt_capabilities();
     const ninfer::LoadSummary load = engine_->load_summary();
     decision_images_supported_     = load.decision_images_supported;

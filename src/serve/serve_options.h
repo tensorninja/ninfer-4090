@@ -63,6 +63,10 @@ struct ServeOptions {
     std::uint32_t vision_max_tokens = 8192;
     VisionMode vision_mode          = VisionMode::Auto;
     bool use_cuda_graph     = true;
+    // For an in-process owner that suspends the Engine (ninfer.serve): keep a host copy of the
+    // releasable weights, and let requests wait this long for resume while it is suspended.
+    bool releasable_weights                      = false;
+    std::uint32_t suspended_admission_timeout_ms = 0;
     // Startup-discovered LoRA pool and its bounded device residency. Each filename-derived name
     // is served as an additional model id `<public model id>-<name>`.
     LoraOptions lora;

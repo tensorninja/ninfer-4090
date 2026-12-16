@@ -121,7 +121,8 @@ ServeMetrics::LastCompleted ServeMetrics::last_completed() const {
 }
 
 std::string ServeMetrics::render(std::uint32_t max_concurrency, const ninfer::RuntimeStats& live,
-                                 const ServerEnergyTotals& energy) const {
+                                 const ServerEnergyTotals& energy,
+                                 const ninfer::EngineActivity& activity) const {
     const std::lock_guard<std::mutex> lock(mutex_);
     const std::uint64_t in_flight  = active_.size();
     const std::uint64_t processing = std::min<std::uint64_t>(in_flight, max_concurrency);
@@ -339,6 +340,14 @@ std::string ServeMetrics::render(std::uint32_t max_concurrency, const ninfer::Ru
     append_counter(out, "ninfer:l1_resident_entries",
                    static_cast<std::uint64_t>(live.l1_resident_entries));
     append_counter(out, "ninfer:l1_resident_bytes", live.l1_resident_bytes);
+    // An in-process owner suspends the Engine to train. The runtime counters above restart at each
+    // resume; ninfer:engine_resumes_total counts those restarts.
+    append_counter(out, "ninfer:engine_suspended",
+                   std::uint64_t{activity.state == ninfer::EngineState::Suspended});
+    append_counter(out, "ninfer:engine_resuming",
+                   std::uint64_t{activity.state == ninfer::EngineState::Resuming});
+    append_counter(out, "ninfer:engine_admission_waiters", std::uint64_t{activity.pending});
+    append_counter(out, "ninfer:engine_resumes_total", activity.resumes);
     // Energy is exported as counters, never as a joules-per-token gauge. The denominators are
     // already here (llamacpp:prompt_tokens_total and llamacpp:tokens_predicted_total), so a scraper
     // divides two rates over a window it chose; a gauge computed here would fix that window and
