@@ -21,11 +21,20 @@ enum SamplePurpose : std::int32_t {
     kSamplePurposeSpeculativeDraft = 5,
 };
 
+// Candidate bound K_max of a sampling route: the most ranked candidates a stochastic row keeps,
+// and therefore the ceiling of top_k. It is a host-selected route profile fixed by the caller's
+// model contract, not a per-row parameter. Top64 serves checkpoints whose generation config
+// samples with top_k = 64 (Muse Glimmer); every other registered package samples on Top20.
+enum class SamplerCandidates : std::int32_t {
+    Top20 = 20,
+    Top64 = 64,
+};
+
 // Device-resident sampling parameters. token_counts is an optional device I32
 // [token_domain] occurrence-count array used by both penalties.
 struct SamplingConfig {
     float temperature          = 0.0f; // <= 0 => greedy argmax (bit-identical to argmax())
-    std::int32_t top_k         = 0;    // clamped to 20: top_k <= 0 or top_k > 20 => 20
+    std::int32_t top_k         = 0;    // clamped to K_max: top_k <= 0 or top_k > K_max => K_max
     float top_p                = 1.0f; // >= 1 => disabled
     float min_p                = 0.0f; // <= 0 => disabled
     float presence_penalty     = 0.0f;
@@ -78,5 +87,28 @@ struct SamplingConfig {
 void sample(const Tensor& logits, Tensor& out, std::int32_t token_domain,
             const SamplingConfig* configs, const Tensor& logical_positions, std::int32_t purpose,
             WorkspaceArena& workspace, cudaStream_t stream);
+
+// Transient capacity of the sample() overload below for the given candidate bound. Top20 equals
+// the three-argument form. Top64 requires token_domain <= kSamplerTop64MaxTokenDomain.
+[[nodiscard]] std::size_t sampling_workspace_capacity_bytes(std::int32_t token_domain,
+                                                            std::int32_t min_lanes,
+                                                            std::int32_t max_lanes,
+                                                            SamplerCandidates candidates);
+
+// Largest token domain of the Top64 route (its final merge holds every tile candidate).
+inline constexpr std::int32_t kSamplerTop64MaxTokenDomain = 262144;
+
+/**
+ * sample() with candidate bound K_max = `candidates`. The formula is the one above with every 20
+ * replaced by K_max: top_k in [1,K_max-1] keeps that many candidates, and top_k <= 0 or
+ * top_k >= K_max keeps min(K_max,token_domain). Greedy rows, penalties, the min_p/top_p cuts,
+ * the RNG key and the inverse-CDF draw are unchanged. Top20 is exactly the overload above (same
+ * route, same bits). Top64 is a separate tile-sort route over at most kSamplerTop64MaxTokenDomain
+ * tokens and any positive B; its workspace is sampling_workspace_capacity_bytes(..., Top64).
+ */
+void sample(const Tensor& logits, Tensor& out, std::int32_t token_domain,
+            SamplerCandidates candidates, const SamplingConfig* configs,
+            const Tensor& logical_positions, std::int32_t purpose, WorkspaceArena& workspace,
+            cudaStream_t stream);
 
 } // namespace ninfer::ops

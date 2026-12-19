@@ -17,6 +17,8 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -99,7 +101,8 @@ std::vector<int> greedy_oracle(const std::vector<float>& logits, int physical_ro
 
 Distribution distribution_oracle(const std::vector<float>& column, int token_domain,
                                  const ops::SamplingConfig& config,
-                                 const std::vector<int>* counts = nullptr) {
+                                 const std::vector<int>* counts = nullptr,
+                                 ops::SamplerCandidates bound   = ops::SamplerCandidates::Top20) {
     std::vector<Candidate> candidates(static_cast<std::size_t>(token_domain));
     for (int token = 0; token < token_domain; ++token) {
         const int count = counts == nullptr ? 0 : (*counts)[static_cast<std::size_t>(token)];
@@ -113,8 +116,9 @@ Distribution distribution_oracle(const std::vector<float>& column, int token_dom
         return a.token < b.token;
     });
 
-    int cap = 20;
-    if (config.top_k > 0 && config.top_k < 20) { cap = config.top_k; }
+    const int k_max = static_cast<int>(bound);
+    int cap         = k_max;
+    if (config.top_k > 0 && config.top_k < k_max) { cap = config.top_k; }
     cap = std::min(cap, token_domain);
     candidates.resize(static_cast<std::size_t>(cap));
 
@@ -160,7 +164,8 @@ RunResult run_batch(const std::vector<float>& logits, int physical_rows, int tok
                     std::vector<ops::SamplingConfig> configs,
                     const std::vector<int>& logical_positions, int purpose,
                     const std::vector<std::vector<int>>& initial_counts = {},
-                    DType logit_dtype = DType::BF16) {
+                    DType logit_dtype                                   = DType::BF16,
+                    ops::SamplerCandidates candidates = ops::SamplerCandidates::Top20) {
     const int batch = static_cast<int>(configs.size());
     if (batch <= 0 || logical_positions.size() != configs.size() ||
         logits.size() != static_cast<std::size_t>(physical_rows) * configs.size() ||
@@ -195,9 +200,9 @@ RunResult run_batch(const std::vector<float>& logits, int physical_rows, int tok
     Tensor out_tensor(device_out.data(), DType::I32, {batch});
     Tensor positions_tensor(device_positions.p, DType::I32, {batch});
     const std::size_t workspace_bytes =
-        ops::sampling_workspace_capacity_bytes(token_domain, batch, batch);
+        ops::sampling_workspace_capacity_bytes(token_domain, batch, batch, candidates);
     WorkspaceArena workspace(std::max<std::size_t>(256, workspace_bytes));
-    ops::sample(logits_tensor, out_tensor, token_domain,
+    ops::sample(logits_tensor, out_tensor, token_domain, candidates,
                 static_cast<const ops::SamplingConfig*>(device_configs.p), positions_tensor,
                 purpose, workspace, nullptr);
     cuda_synchronize();
@@ -239,7 +244,8 @@ RunResult run_homogeneous_batch(const std::vector<float>& logits, int physical_r
                                 int token_domain, int batch, ops::SamplingConfig config,
                                 int first_position, int purpose,
                                 const std::vector<int>* initial_counts = nullptr,
-                                DType logit_dtype                      = DType::BF16) {
+                                DType logit_dtype                      = DType::BF16,
+                                ops::SamplerCandidates candidates = ops::SamplerCandidates::Top20) {
     std::vector<ops::SamplingConfig> configs(static_cast<std::size_t>(batch), config);
     std::vector<int> positions(static_cast<std::size_t>(batch));
     for (int row = 0; row < batch; ++row) {
@@ -250,12 +256,13 @@ RunResult run_homogeneous_batch(const std::vector<float>& logits, int physical_r
         row_counts.assign(static_cast<std::size_t>(batch), *initial_counts);
     }
     return run_batch(logits, physical_rows, token_domain, std::move(configs), positions, purpose,
-                     row_counts, logit_dtype);
+                     row_counts, logit_dtype, candidates);
 }
 
 RunResult run_repeated(const std::vector<float>& column, int token_domain, int total, int batch,
                        ops::SamplingConfig config, int position, int purpose,
-                       DType logit_dtype = DType::BF16) {
+                       DType logit_dtype                 = DType::BF16,
+                       ops::SamplerCandidates candidates = ops::SamplerCandidates::Top20) {
     if (batch <= 0 || total <= 0 || total % batch != 0) {
         throw std::invalid_argument("repeated sample count must be a positive batch multiple");
     }
@@ -272,7 +279,7 @@ RunResult run_repeated(const std::vector<float>& column, int token_domain, int t
 
     Tensor logits_tensor(device_logits.buffer.p, logit_dtype, {physical_rows, batch});
     const std::size_t workspace_bytes =
-        ops::sampling_workspace_capacity_bytes(token_domain, batch, batch);
+        ops::sampling_workspace_capacity_bytes(token_domain, batch, batch, candidates);
     WorkspaceArena workspace(std::max<std::size_t>(256, workspace_bytes));
 
     for (int produced = 0; produced < total; produced += batch) {
@@ -280,7 +287,7 @@ RunResult run_repeated(const std::vector<float>& column, int token_domain, int t
         auto* pos = static_cast<std::int32_t*>(device_positions.p) + produced;
         Tensor out_tensor(out, DType::I32, {batch});
         Tensor positions_tensor(pos, DType::I32, {batch});
-        ops::sample(logits_tensor, out_tensor, token_domain,
+        ops::sample(logits_tensor, out_tensor, token_domain, candidates,
                     static_cast<const ops::SamplingConfig*>(device_configs.p), positions_tensor,
                     purpose, workspace, nullptr);
     }
@@ -658,8 +665,9 @@ int fp32_distribution_contract() {
 // route) or on the column it occupies: one FP32 call over `total` rows against calls over windows
 // of the listed widths. Rows mix greedy and filtered stochastic configs whose top candidates
 // differ by less than one BF16 step.
-int fp32_call_invariance_contract(int physical_rows, int token_domain, int total,
-                                  std::initializer_list<int> widths) {
+int fp32_call_invariance_contract(
+    int physical_rows, int token_domain, int total, std::initializer_list<int> widths,
+    ops::SamplerCandidates candidates = ops::SamplerCandidates::Top20) {
     std::vector<float> base(physical_rows);
     fill_uniform(base, 4242U, -30.0f, 0.0f);
     std::vector<float> logits(static_cast<std::size_t>(physical_rows) * total);
@@ -678,7 +686,8 @@ int fp32_call_invariance_contract(int physical_rows, int token_domain, int total
         column[physical_rows - 1] = 40.0f;
         ops::SamplingConfig& config = configs[static_cast<std::size_t>(col)];
         config.temperature          = col % 5 == 0 ? 0.0f : 0.25f + 0.25f * static_cast<float>(col % 4);
-        config.top_k                = col % 3 == 0 ? 0 : 3 + col % 11;
+        config.top_k =
+            col % 3 == 0 ? 0 : 3 + col % (candidates == ops::SamplerCandidates::Top64 ? 61 : 11);
         config.top_p                = col % 4 == 1 ? 0.8f : 1.0f;
         config.min_p                = col % 6 == 2 ? 0.05f : 0.0f;
         config.seed                 = 1000003ULL * static_cast<std::uint64_t>(col % 13);
@@ -696,10 +705,10 @@ int fp32_call_invariance_contract(int physical_rows, int token_domain, int total
         Tensor positions_tensor(static_cast<std::int32_t*>(device_positions.p) + offset, DType::I32,
                                 {width});
         WorkspaceArena workspace(std::max<std::size_t>(
-            256, ops::sampling_workspace_capacity_bytes(token_domain, width, width)));
-        ops::sample(logits_tensor, out_tensor, token_domain,
-                    static_cast<const ops::SamplingConfig*>(device_configs.p) + offset,
-                    positions_tensor, ops::kSamplePurposeDecode, workspace, nullptr);
+            256, ops::sampling_workspace_capacity_bytes(token_domain, width, width, candidates)));
+        ops::sample(logits_tensor, out_tensor, token_domain, candidates,
+                                  static_cast<const ops::SamplingConfig*>(device_configs.p) + offset,
+                                  positions_tensor, ops::kSamplePurposeDecode, workspace, nullptr);
         cuda_synchronize();
         return from_device<int>(out, static_cast<std::size_t>(width));
     };
@@ -722,8 +731,244 @@ int fp32_call_invariance_contract(int physical_rows, int token_domain, int total
         }
     }
     if (failures == 0) {
-        std::cout << "    sample FP32 call invariance rows=" << token_domain << "/" << physical_rows
-                  << " B=" << total << ": identical tokens across widths and offsets\n";
+        std::cout << "    sample FP32 call invariance K=" << static_cast<int>(candidates)
+                  << " rows=" << token_domain << "/" << physical_rows << " B=" << total
+                  << ": identical tokens across widths and offsets\n";
+    }
+    return failures;
+}
+
+// ---- SamplerCandidates::Top64 (Muse Glimmer: 202048 rows, generation config top_k = 64) ----
+
+constexpr auto kTop64     = ops::SamplerCandidates::Top64;
+constexpr int kMuseRows   = 202048;
+constexpr int kMuseDomain = 202048;
+
+// Greedy rows on the Top64 route are the exact argmax, including a +0/-0 tie and padding rows
+// that would win, in BF16 and FP32, with penalties and filters ignored.
+int top64_greedy_contract() {
+    int failures = 0;
+    for (const DType dtype : {DType::BF16, DType::FP32}) {
+        constexpr int physical_rows = kMuseRows + 64;
+        constexpr int batch         = 8;
+        std::vector<float> logits(static_cast<std::size_t>(physical_rows) * batch, -9.0f);
+        for (int row = 0; row < batch; ++row) {
+            const std::size_t base = static_cast<std::size_t>(row) * physical_rows;
+            int first              = (17 + 7919 * row) % kMuseDomain;
+            int second             = kMuseDomain - 1 - ((31 + 65537 * row) % kMuseDomain);
+            if (second < first) { std::swap(first, second); }
+            logits[base + first]             = row == 0 ? -0.0f : 16.0f + row;
+            logits[base + second]            = row == 0 ? 0.0f : 16.0f + row;
+            logits[base + kMuseDomain]       = 100.0f;
+            logits[base + physical_rows - 1] = 200.0f;
+        }
+        if (dtype == DType::BF16) { round_to_bf16(logits); }
+        std::vector<int> counts(static_cast<std::size_t>(kMuseDomain), 0);
+        counts[17] = 9;
+        ops::SamplingConfig config;
+        config.temperature      = 0.0f;
+        config.top_k            = 64;
+        config.presence_penalty = 100.0f;
+        config.seed             = 12345;
+        const RunResult result =
+            run_homogeneous_batch(logits, physical_rows, kMuseDomain, batch, config, 77,
+                                  ops::kSamplePurposeDecode, &counts, dtype, kTop64);
+        failures += result.integrity_failures;
+        failures += verify_exact("sample top64 greedy mathematical result", result.tokens,
+                                 greedy_oracle(logits, physical_rows, kMuseDomain, batch));
+        for (const std::vector<int>& row_counts : result.counts) {
+            failures += verify_exact("sample top64 greedy skips token_counts", row_counts, counts);
+        }
+    }
+    return failures;
+}
+
+// A Muse-shaped column: `hot` candidates spread over every 4096-token tile with values that keep
+// ranks 21..64 (and beyond) material, over a low background.
+std::vector<float> top64_column(int hot, float step, std::uint32_t seed) {
+    std::vector<float> column(static_cast<std::size_t>(kMuseRows), 0.0f);
+    fill_uniform(column, seed, -40.0f, -20.0f);
+    for (int r = 0; r < hot; ++r) {
+        const int token = static_cast<int>((1009ULL + 2654435761ULL * static_cast<unsigned>(r)) %
+                                           static_cast<unsigned>(kMuseDomain));
+        column[static_cast<std::size_t>(token)] = 4.0f - step * static_cast<float>(r);
+    }
+    round_to_bf16(column);
+    return column;
+}
+
+// top_k = 0, top_k = 64 and a larger top_k all keep exactly 64 candidates; a top_k in 21..63
+// keeps that many. Draws match the FP64 oracle of the documented Top64 distribution.
+int top64_capped_distribution_contract() {
+    int failures                    = 0;
+    const std::vector<float> column = top64_column(96, 0.03125f, 77);
+
+    struct Case {
+        const char* label;
+        std::int32_t top_k;
+        std::size_t support;
+    };
+
+    for (const Case c : {Case{"sample top64 top_k=0 keeps 64", 0, 64},
+                         Case{"sample top64 top_k=64 keeps 64", 64, 64},
+                         Case{"sample top64 top_k=500 keeps 64", 500, 64},
+                         Case{"sample top64 top_k=37 keeps 37", 37, 37}}) {
+        ops::SamplingConfig config;
+        config.temperature = 1.0f;
+        config.top_k       = c.top_k;
+        config.seed        = 884422;
+        const Distribution oracle =
+            distribution_oracle(column, kMuseDomain, config, nullptr, kTop64);
+        if (oracle.tokens.size() != c.support) {
+            std::cerr << c.label << ": oracle fixture has unexpected support\n";
+            ++failures;
+            continue;
+        }
+        constexpr int samples  = 32768;
+        const RunResult result = run_repeated(column, kMuseDomain, samples, 16, config, 900,
+                                              ops::kSamplePurposeDecode, DType::BF16, kTop64);
+        failures += result.integrity_failures + verify_distribution(c.label, result.tokens, oracle);
+    }
+    return failures;
+}
+
+// Muse's generation preset (T=1, top_k=64, top_p=0.95) and a min_p cut, at the real FP32 shape.
+int top64_filtered_distribution_contract() {
+    int failures              = 0;
+    std::vector<float> column = top64_column(120, 0.05f, 91);
+    for (const auto& [label, top_p, min_p, temperature] :
+         {std::tuple{"sample top64 muse preset top_p=0.95", 0.95f, 0.0f, 1.0f},
+          std::tuple{"sample top64 min_p=0.08 T=0.7", 1.0f, 0.08f, 0.7f}}) {
+        ops::SamplingConfig config;
+        config.temperature = temperature;
+        config.top_k       = 64;
+        config.top_p       = top_p;
+        config.min_p       = min_p;
+        config.seed        = 20261219;
+        const Distribution oracle =
+            distribution_oracle(column, kMuseDomain, config, nullptr, kTop64);
+        if (oracle.tokens.size() <= 20 || oracle.tokens.size() >= 64) {
+            std::cerr << label << ": fixture did not cut inside ranks 21..63 ("
+                      << oracle.tokens.size() << ")\n";
+            ++failures;
+            continue;
+        }
+        constexpr int samples  = 32768;
+        const RunResult result = run_repeated(column, kMuseDomain, samples, 16, config, 4000,
+                                              ops::kSamplePurposeDecode, DType::FP32, kTop64);
+        failures += result.integrity_failures + verify_distribution(label, result.tokens, oracle);
+    }
+    return failures;
+}
+
+// Penalties adjust the ranking before the cut and the drawn token's count is incremented, on a
+// heterogeneous batch of greedy and stochastic rows.
+int top64_heterogeneous_batch_contract() {
+    constexpr int physical_rows = kMuseRows;
+    constexpr int batch         = 4;
+    std::vector<float> logits(static_cast<std::size_t>(physical_rows) * batch, -8.0f);
+    const auto set = [&](int row, int token, float value) {
+        logits[static_cast<std::size_t>(row) * physical_rows + token] = value;
+    };
+    set(0, 5, 4.0f);
+    set(0, 7, 3.0f);
+    set(1, 110011, 4.0f);
+    set(1, 12, 3.0f);
+    set(2, 13, 5.0f);
+    set(2, 170017, 4.5f);
+    set(3, 19, 2.0f);
+    set(3, 202047, 2.0f);
+    round_to_bf16(logits);
+
+    std::vector<ops::SamplingConfig> configs(batch);
+    configs[0].temperature      = 0.0f;
+    configs[1].temperature      = 0.7f;
+    configs[1].top_k            = 1;
+    configs[1].seed             = 101;
+    configs[2].temperature      = 0.7f;
+    configs[2].top_k            = 1;
+    configs[2].presence_penalty = 1.0f;
+    configs[2].seed             = 202;
+    configs[3].temperature      = 0.0f;
+
+    std::vector<std::vector<int>> counts(batch, std::vector<int>(kMuseDomain, 0));
+    counts[0][5]  = 9;
+    counts[2][13] = 1;
+    const RunResult result =
+        run_batch(logits, physical_rows, kMuseDomain, std::move(configs), {7, 103, 999, 41},
+                  ops::kSamplePurposeDecode, counts, DType::BF16, kTop64);
+    int failures = result.integrity_failures;
+    failures += verify_exact("sample top64 heterogeneous batch tokens", result.tokens,
+                             {5, 110011, 170017, 19});
+    std::vector<std::vector<int>> expected = counts;
+    ++expected[1][110011];
+    ++expected[2][170017];
+    for (int row = 0; row < batch; ++row) {
+        failures += verify_exact("sample top64 isolated token counts",
+                                 result.counts[static_cast<std::size_t>(row)],
+                                 expected[static_cast<std::size_t>(row)]);
+    }
+    return failures;
+}
+
+// Supplementary: for every top_k in [1,20] both routes draw from the same exact candidates with
+// the same support routine and RNG key, so their tokens agree.
+int top64_agrees_with_top20_contract() {
+    constexpr int total = 512;
+    std::vector<float> logits(static_cast<std::size_t>(kMuseRows) * total);
+    std::vector<ops::SamplingConfig> configs(total);
+    std::vector<int> positions(total);
+    for (int col = 0; col < total; ++col) {
+        const std::vector<float> column =
+            top64_column(40, 0.0625f, 500U + static_cast<unsigned>(col % 9));
+        std::copy(column.begin(), column.end(),
+                  logits.begin() + static_cast<std::ptrdiff_t>(col) * kMuseRows);
+        ops::SamplingConfig& c = configs[static_cast<std::size_t>(col)];
+        c.temperature          = col % 7 == 0 ? 0.0f : 0.5f + 0.25f * static_cast<float>(col % 3);
+        c.top_k                = 1 + col % 20;
+        c.top_p                = col % 4 == 1 ? 0.8f : 1.0f;
+        c.min_p                = col % 6 == 2 ? 0.05f : 0.0f;
+        c.seed                 = 7919ULL * static_cast<std::uint64_t>(col % 17);
+        positions[static_cast<std::size_t>(col)] = 3 + col;
+    }
+    int failures = 0;
+    for (int first = 0; first < total; first += 16) {
+        const auto slice = [&](auto& v, int width) {
+            using T = typename std::decay_t<decltype(v)>::value_type;
+            return std::vector<T>(v.begin() + first * width, v.begin() + (first + 16) * width);
+        };
+        const std::vector<float> part_logits                = slice(logits, kMuseRows);
+        const std::vector<ops::SamplingConfig> part_configs = slice(configs, 1);
+        const std::vector<int> part_positions               = slice(positions, 1);
+        const RunResult top20 = run_batch(part_logits, kMuseRows, kMuseDomain, part_configs,
+                                          part_positions, ops::kSamplePurposeDecode);
+        const RunResult top64 =
+            run_batch(part_logits, kMuseRows, kMuseDomain, part_configs, part_positions,
+                      ops::kSamplePurposeDecode, {}, DType::BF16, kTop64);
+        failures += top20.integrity_failures + top64.integrity_failures;
+        if (top20.tokens != top64.tokens) {
+            std::cerr << "sample top64 disagrees with top20 for top_k <= 20 at rows " << first
+                      << "..\n";
+            ++failures;
+        }
+    }
+    if (failures == 0) { std::cout << "    sample top64 == top20 for top_k in [1,20], 512 rows\n"; }
+    return failures;
+}
+
+int top64_workspace_contract() {
+    int failures = 0;
+    try {
+        (void)ops::sampling_workspace_capacity_bytes(262145, 1, 1, kTop64);
+        std::cerr << "sampling top64 workspace accepted an oversized token domain\n";
+        ++failures;
+    } catch (const std::invalid_argument&) {}
+    if (ops::sampling_workspace_capacity_bytes(257, 1, 16, ops::SamplerCandidates::Top20) !=
+            ops::sampling_workspace_capacity_bytes(257, 1, 16) ||
+        ops::sampling_workspace_capacity_bytes(kMuseDomain, 1, 8, kTop64) !=
+            ops::sampling_workspace_capacity_bytes(kMuseDomain, 8, 8, kTop64)) {
+        std::cerr << "sampling top64 workspace profile is wrong\n";
+        ++failures;
     }
     return failures;
 }
@@ -763,6 +1008,14 @@ int main() {
     failures +=
         fp32_call_invariance_contract(201024, 200058, 1200, {1, 2, 8, 16, 17, 63, 64, 65, 513});
     failures += fp32_call_invariance_contract(32768, 32000, 4700, {1, 2, 16, 17, 65, 513, 4096});
+    failures += top64_workspace_contract();
+    failures += top64_greedy_contract();
+    failures += top64_capped_distribution_contract();
+    failures += top64_filtered_distribution_contract();
+    failures += top64_heterogeneous_batch_contract();
+    failures += top64_agrees_with_top20_contract();
+    failures +=
+        fp32_call_invariance_contract(kMuseRows, kMuseDomain, 600, {1, 2, 8, 17, 64, 513}, kTop64);
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " sample public contract\n";
     return failures == 0 ? 0 : 1;

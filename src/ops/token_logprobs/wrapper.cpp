@@ -27,7 +27,25 @@ std::size_t token_logprobs_workspace_capacity_bytes(std::int32_t token_domain,
     require(valid_domain(token_domain) && min_columns > 0 && max_columns >= min_columns &&
                 max_columns <= kTokenLogprobsMaxColumns,
             "token_logprobs workspace: invalid profile or column interval");
-    return detail::make_token_logprobs_workspace_layout(token_domain, max_columns).bytes;
+    return detail::make_token_logprobs_workspace_layout(token_domain, max_columns,
+                                                        kTokenLogprobsMaxTop)
+        .bytes;
+}
+
+std::size_t token_logprobs_workspace_capacity_bytes(std::int32_t token_domain,
+                                                    std::int32_t min_columns,
+                                                    std::int32_t max_columns,
+                                                    SamplerCandidates candidates) {
+    if (candidates == SamplerCandidates::Top20) {
+        return token_logprobs_workspace_capacity_bytes(token_domain, min_columns, max_columns);
+    }
+    require(candidates == SamplerCandidates::Top64 && token_domain > 0 &&
+                token_domain <= kTokenLogprobsTop64MaxTokenDomain && min_columns > 0 &&
+                max_columns >= min_columns && max_columns <= kTokenLogprobsMaxColumns,
+            "token_logprobs workspace: invalid top-64 profile or column interval");
+    return detail::make_token_logprobs_workspace_layout(token_domain, max_columns,
+                                                        detail::kLogprobTop64Rank)
+        .bytes;
 }
 
 void token_logprobs(const Tensor& logits, const Tensor& tokens, const Tensor* row_counts,
@@ -44,8 +62,17 @@ void token_logprobs(const Tensor& logits, const Tensor& tokens, const Tensor* ro
     require(logits.ne[0] > 0 && logits.nb[0] == element && logits.nb[1] % element == 0 &&
                 logits.nb[1] >= logits.ne[0] * element,
             "token_logprobs: logits need unit element stride and column stride >= physical_rows");
-    require(valid_domain(token_domain) && token_domain <= logits.ne[0],
-            "token_logprobs: token_domain must be in [1,min(physical_rows,417792)]");
+    require(rows.candidates == SamplerCandidates::Top20 ||
+                rows.candidates == SamplerCandidates::Top64,
+            "token_logprobs: candidates must be Top20 or Top64");
+    if (rows.candidates == SamplerCandidates::Top64) {
+        require(token_domain > 0 && token_domain <= kTokenLogprobsTop64MaxTokenDomain &&
+                    token_domain <= logits.ne[0],
+                "token_logprobs: top-64 token_domain must be in [1,min(physical_rows,262144)]");
+    } else {
+        require(valid_domain(token_domain) && token_domain <= logits.ne[0],
+                "token_logprobs: token_domain must be in [1,min(physical_rows,417792)]");
+    }
     require(rows.cols_per_row > 0 && columns % rows.cols_per_row == 0 &&
                 columns / rows.cols_per_row <= kTokenLogprobsMaxRows,
             "token_logprobs: C must be cols_per_row times at most 8 rows");
@@ -80,8 +107,8 @@ void token_logprobs(const Tensor& logits, const Tensor& tokens, const Tensor* ro
     if (launch_rows.enabled == 0u) { return; }
 
     auto scratch_scope       = workspace.scope();
-    const std::size_t bytes  = token_logprobs_workspace_capacity_bytes(token_domain, columns,
-                                                                       columns);
+    const std::size_t bytes =
+        token_logprobs_workspace_capacity_bytes(token_domain, columns, columns, rows.candidates);
     const DeviceSpan scratch = workspace.alloc_bytes(bytes);
     detail::token_logprobs_launch(logits, tokens, counts, token_domain, launch_rows, out, scratch,
                                   stream);

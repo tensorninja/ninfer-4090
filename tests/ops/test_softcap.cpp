@@ -109,6 +109,42 @@ int run_call_invariance(std::int32_t physical, std::int32_t rows, std::int32_t t
     return 0;
 }
 
+// scaled_tanh_softcap: BF16 [N,B] head output to FP32 cap * tanh(x * multiplier / cap). The
+// FP32 product with the folded scale adds one FP32 rounding of the argument to the tanh criterion.
+constexpr PointwiseCriterion scaled_softcap_criterion() { return {2.0e-7, 1.6e-6}; }
+
+int run_scaled_case(std::int32_t rows, std::int32_t cols, float multiplier, float cap,
+                    std::uint32_t seed) {
+    const std::string label =
+        "scaled_tanh_softcap N=" + std::to_string(rows) + " B=" + std::to_string(cols);
+    const std::size_t n = static_cast<std::size_t>(rows) * cols;
+    std::vector<float> x(n);
+    fill_uniform(x, seed, -120.0F, 120.0F);
+    for (std::size_t i = 0; i < n; i += 7) x[i] *= 1.0e-3F; // small-magnitude region
+    for (std::size_t i = 3; i < n; i += 101) x[i] *= 30.0F; // deep saturation
+    round_to_bf16(x);
+    std::vector<std::uint16_t> bits(n);
+    std::vector<double> ref(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        bits[i] = f32_to_bf16(x[i]);
+        ref[i]  = static_cast<double>(cap) *
+                 std::tanh(static_cast<double>(x[i]) * static_cast<double>(multiplier) /
+                           static_cast<double>(cap));
+    }
+    DeviceBuffer d_x = to_device(bits);
+    DeviceBuffer d_out(n * 4);
+    Tensor tx(d_x.p, DType::BF16, {rows, cols});
+    Tensor tout(d_out.p, DType::FP32, {rows, cols});
+    ops::scaled_tanh_softcap(tx, multiplier, cap, tout, nullptr);
+    cuda_synchronize();
+    const std::vector<float> result = from_device<float>(d_out, n);
+    std::vector<double> got(result.begin(), result.end());
+    int failures = verify_pointwise(label, got, ref, scaled_softcap_criterion());
+    failures +=
+        verify_exact((label + " preserves x").c_str(), from_device<std::uint16_t>(d_x, n), bits);
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -124,6 +160,11 @@ int main() {
     // The Inkling unembedding geometry at decode/verify widths, and every width on fewer rows.
     failures += run_call_invariance(201024, 200058, 70, {1, 2, 63, 64, 65}, 15U);
     failures += run_call_invariance(8192, 8000, 4700, {1, 2, 63, 64, 65, 513, 4096}, 16U);
+    // Muse Glimmer's head: 202048 rows, multiplier 0.19611613513818404, cap 20, decode and
+    // prefill readout widths, and an odd element count.
+    failures += run_scaled_case(202048, 1, 0.19611613513818404F, 20.0F, 17U);
+    failures += run_scaled_case(202048, 8, 0.19611613513818404F, 20.0F, 18U);
+    failures += run_scaled_case(1001, 3, 0.5F, 4.0F, 19U);
     std::cout << (failures ? "FAIL" : "OK") << " tanh_softcap\n";
     return failures ? 1 : 0;
 }

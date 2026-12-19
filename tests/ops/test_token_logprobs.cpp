@@ -121,7 +121,7 @@ struct SamplerOracle {
 };
 
 SamplerOracle sampler_oracle(const std::vector<double>& z, const Oracle& o,
-                             const ops::TokenLogprobSampler& s) {
+                             const ops::TokenLogprobSampler& s, ops::SamplerCandidates bound) {
     SamplerOracle out;
     const auto domain = static_cast<std::int32_t>(z.size());
     if (s.temperature <= 0.0f) {
@@ -129,7 +129,8 @@ SamplerOracle sampler_oracle(const std::vector<double>& z, const Oracle& o,
         out.support = 1;
         return out;
     }
-    const std::int32_t k = std::min(s.top_k > 0 && s.top_k < 20 ? s.top_k : 20, domain);
+    const auto k_max     = static_cast<std::int32_t>(bound);
+    const std::int32_t k = std::min(s.top_k > 0 && s.top_k < k_max ? s.top_k : k_max, domain);
     const double t       = static_cast<double>(s.temperature);
     const double top     = z[static_cast<std::size_t>(o.order[0])];
     double total         = 0.0;
@@ -287,9 +288,10 @@ int run_case(const Case& c) {
         DeviceBuffer device_sampled(columns * sizeof(std::int32_t));
         Tensor sampled(device_sampled.p, DType::I32, {c.columns});
         Tensor position_tensor(device_positions.p, DType::I32, {c.columns});
-        WorkspaceArena sample_work(std::max<std::size_t>(
-            1, ops::sampling_workspace_capacity_bytes(c.token_domain, c.columns, c.columns)));
-        ops::sample(logits, sampled, c.token_domain,
+        WorkspaceArena sample_work(
+            std::max<std::size_t>(1, ops::sampling_workspace_capacity_bytes(
+                                         c.token_domain, c.columns, c.columns, c.rows.candidates)));
+        ops::sample(logits, sampled, c.token_domain, c.rows.candidates,
                     static_cast<const ops::SamplingConfig*>(device_configs.p), position_tensor,
                     ops::kSamplePurposeDecode, sample_work, nullptr);
         cuda_synchronize();
@@ -311,8 +313,8 @@ int run_case(const Case& c) {
     Tensor token_tensor(device_tokens.p, DType::I32, {c.columns});
     Tensor count_tensor(device_counts.p, DType::I32,
                         {std::max<std::int32_t>(1, static_cast<std::int32_t>(c.counts.size()))});
-    const std::size_t workspace_bytes =
-        ops::token_logprobs_workspace_capacity_bytes(c.token_domain, c.columns, c.columns);
+    const std::size_t workspace_bytes = ops::token_logprobs_workspace_capacity_bytes(
+        c.token_domain, c.columns, c.columns, c.rows.candidates);
     WorkspaceArena workspace(workspace_bytes);
     ops::token_logprobs(logits, token_tensor, c.counts.empty() ? nullptr : &count_tensor,
                         c.token_domain, c.rows, static_cast<ops::LogprobRecord*>(device_out.data()),
@@ -347,7 +349,7 @@ int run_case(const Case& c) {
         const auto& z   = stored[col];
         errors.check(where + " lse", got[col].lse, o.lse);
         if (((c.rows.sampler >> row) & 1u) != 0u) {
-            const SamplerOracle so = sampler_oracle(z, o, c.rows.sampling[row]);
+            const SamplerOracle so = sampler_oracle(z, o, c.rows.sampling[row], c.rows.candidates);
             const int n            = c.rows.top_n[row];
             double max_abs         = 0.0;
             int mismatches =
@@ -414,6 +416,11 @@ ops::TokenLogprobRows rows_of(std::initializer_list<std::int32_t> top_n, std::ui
     return r;
 }
 
+ops::TokenLogprobRows top64(ops::TokenLogprobRows rows) {
+    rows.candidates = ops::SamplerCandidates::Top64;
+    return rows;
+}
+
 ops::TokenLogprobRows sampler_rows(ops::TokenLogprobRows rows, std::uint32_t sampler,
                                    std::initializer_list<ops::TokenLogprobSampler> params) {
     int b = 0;
@@ -433,6 +440,19 @@ const std::initializer_list<ops::TokenLogprobSampler> kSamplerParams = {
     {.temperature = 1.3f, .top_k = 1, .top_p = 1.0f, .min_p = 0.0f},
     {.temperature = 1.0f, .top_k = 50, .top_p = 0.5f, .min_p = 0.0f},
     {.temperature = 1.0f, .top_k = 0, .top_p = 1.0f, .min_p = 0.2f},
+};
+
+// Muse Glimmer's preset (T=1, top_k=64, top_p=0.95), the bound reached by top_k=0 and by a
+// larger top_k, and cuts inside the 21..64 ranks.
+const std::initializer_list<ops::TokenLogprobSampler> kTop64Params = {
+    {.temperature = 1.0f, .top_k = 64, .top_p = 0.95f, .min_p = 0.0f},
+    {.temperature = 1.0f, .top_k = 0, .top_p = 1.0f, .min_p = 0.0f},
+    {.temperature = 1.0f, .top_k = 40, .top_p = 1.0f, .min_p = 0.0f},
+    {.temperature = 0.6f, .top_k = 0, .top_p = 0.8f, .min_p = 0.01f},
+    {.temperature = 0.0f, .top_k = 0, .top_p = 1.0f, .min_p = 0.0f},
+    {.temperature = 1.3f, .top_k = 1, .top_p = 1.0f, .min_p = 0.0f},
+    {.temperature = 2.0f, .top_k = 200, .top_p = 0.5f, .min_p = 0.0f},
+    {.temperature = 1.0f, .top_k = 7, .top_p = 1.0f, .min_p = 0.2f},
 };
 
 int workspace_contract() {
@@ -455,6 +475,14 @@ int workspace_contract() {
         std::cerr << "token_logprobs workspace interval is not its high-water mark\n";
         ++failures;
     }
+    const auto top64 = ops::SamplerCandidates::Top64;
+    if (!throws(
+            [&] { return ops::token_logprobs_workspace_capacity_bytes(262145, 1, 1, top64); }) ||
+        ops::token_logprobs_workspace_capacity_bytes(1000, 1, 8, ops::SamplerCandidates::Top20) !=
+            ops::token_logprobs_workspace_capacity_bytes(1000, 1, 8)) {
+        std::cerr << "token_logprobs top-64 workspace profile is wrong\n";
+        ++failures;
+    }
     return failures;
 }
 
@@ -469,6 +497,7 @@ int main() {
 
     constexpr std::int32_t kQwenRows = 248320, kQwenDomain = 248077;
     constexpr std::int32_t kInklingRows = 201024, kInklingDomain = 200058;
+    constexpr std::int32_t kMuseRows = 202048, kMuseDomain = 202048;
     const std::vector<Case> cases = {
         {"qwen bf16 C=1 top20",
          DType::BF16,
@@ -598,6 +627,53 @@ int main() {
                        {.temperature = 0.8f, .top_k = 0, .top_p = 0.9f, .min_p = 0.0f}}),
          {},
          45},
+        {"top64 muse bf16 C=8 model rows",
+         DType::BF16,
+         kMuseRows,
+         kMuseDomain,
+         kMuseRows,
+         8,
+         top64(rows_of({20, 0, 2, 20, 9, 20, 1, 13}, 0xdfu, 1)),
+         {},
+         51},
+        {"top64 sampler muse fp32 C=8 presets",
+         DType::FP32,
+         kMuseRows,
+         kMuseDomain,
+         kMuseRows,
+         8,
+         top64(sampler_rows(rows_of({20, 0, 5, 20, 3, 20, 1, 10}, 0xffu, 1), 0xffu, kTop64Params)),
+         {},
+         52},
+        {"top64 sampler muse bf16 C=64 8x8 counts, mixed modes",
+         DType::BF16,
+         kMuseRows,
+         kMuseDomain,
+         kMuseRows,
+         64,
+         top64(sampler_rows(rows_of({20, 0, 3, 20, 7, 20, 1, 15}, 0xffu, 8), 0xa5u, kTop64Params)),
+         {8, 1, 3, 2, 8, 5, 2, 7},
+         53},
+        {"top64 sampler strided fp32 C=8",
+         DType::FP32,
+         kMuseRows,
+         kMuseDomain,
+         kMuseRows + 32,
+         8,
+         top64(sampler_rows(rows_of({20, 1, 2, 3, 4, 5, 6, 7}, 0xffu, 1), 0xffu, kTop64Params)),
+         {},
+         54},
+        {"top64 sampler small domain 50 of 64",
+         DType::BF16,
+         64,
+         50,
+         64,
+         2,
+         top64(sampler_rows(rows_of({20, 5}, 0x3u, 1), 0x3u,
+                            {{.temperature = 1.0f, .top_k = 0, .top_p = 1.0f, .min_p = 0.0f},
+                             {.temperature = 0.8f, .top_k = 0, .top_p = 0.9f, .min_p = 0.0f}})),
+         {},
+         55},
     };
 
     int failures = workspace_contract();
