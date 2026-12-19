@@ -13,6 +13,7 @@ from tools.artifact.layouts import (
     decode_nvfp4_words,
     decode_row_records,
     decode_row_split_codes,
+    decode_affine_words,
     decode_superblock_words,
     dequantize_row_records,
     dequantize_row_split,
@@ -395,3 +396,34 @@ def test_superblock_rejects_out_of_range_sub_scale_and_nonfinite_scale() -> None
     with pytest.raises(ValueError):
         encode_superblock(codes, torch.zeros(1, 8, dtype=torch.int8),
                           torch.full((1, 1), float("inf"), dtype=torch.float16), "NL4B256_F16S")
+
+
+@pytest.mark.parametrize(
+    "layout,format,shape",
+    [
+        ("affine-n8-k128-v1", "Q4G256_F16SO", (24, 512)),
+        ("affine-row-v1", "Q4G256_F16SO", (5, 768)),
+        ("affine-n8-k128-v1", "Q4G32_F16SM", (16, 384)),
+    ],
+)
+def test_affine_layout_round_trip(layout, format, shape):
+    from tools.convert.common.affine import pack_q4g32, pack_q4g256
+
+    n, k = shape
+    group = 32 if format == "Q4G32_F16SM" else 256
+    packed = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8)
+    words = torch.randint(-32768, 32768, (2, n, k // group), dtype=torch.int16)
+    scale, second = words.view(torch.float16)
+    if format == "Q4G32_F16SM":
+        payload = pack_q4g32(packed, scale, second)
+    else:
+        payload = pack_q4g256(packed, scale, second, embedding=layout == "affine-row-v1")
+    assert payload.numel() == encoded_size(layout, format, shape) == n * k // 2 + 4 * n * k // group
+    got = decode_affine_words(payload.numpy().tobytes(), layout, format, shape)
+    assert torch.equal(got[0], packed)
+    assert torch.equal(got[1].view(torch.int16), scale.view(torch.int16))
+    assert torch.equal(got[2].view(torch.int16), second.view(torch.int16))
+    with pytest.raises(ValueError):
+        encoded_size("affine-row-v1", "Q4G32_F16SM", shape)
+    with pytest.raises(ValueError):
+        encoded_size("affine-n8-k128-v1", format, (n + 4, k))

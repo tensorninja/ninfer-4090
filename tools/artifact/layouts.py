@@ -19,6 +19,7 @@ from typing import Sequence, TypeAlias
 import torch
 
 from .numeric import (
+    AffineFormat,
     DirectFormat,
     EXPERT_PLANE_FORMATS,
     Nvfp4Format,
@@ -75,6 +76,18 @@ class SuperBlockGeometry:
 
 
 @dataclass(frozen=True, slots=True)
+class AffineGeometry:
+    n: int
+    k: int
+    group_size: int
+    groups_per_row: int
+    code_bytes: int
+    param_offset: int
+    param_bytes: int
+    payload_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
 class BlockScaleGeometry:
     n: int
     k: int
@@ -118,6 +131,11 @@ ROW_RECORD_WIDTH = 128
 SUPERBLOCK_K256_V1 = Layout("superblock-k256-v1", 256, frozenset(("NL4B256_F16S",)))
 # One super-block scale record: the binary16 multiplier, then the eight 6-bit sub-scale words.
 SUPERBLOCK_RECORD_BYTES = 8
+# Unpadded affine uint4 matrices: the code bytes, then binary16 (scale, offset or min) pairs.
+AFFINE_N8_K128_V1 = Layout(
+    "affine-n8-k128-v1", 256, frozenset(("Q4G256_F16SO", "Q4G32_F16SM"))
+)
+AFFINE_ROW_V1 = Layout("affine-row-v1", 256, frozenset(("Q4G256_F16SO",)))
 BLOCKSCALE_K16_M128X4_V1 = Layout(
     "blockscale-k16-m128x4-v1",
     256,
@@ -134,6 +152,8 @@ LAYOUTS = MappingProxyType(
             ROW_SPLIT_K128_V1,
             ROW_RECORD_K128_V1,
             SUPERBLOCK_K256_V1,
+            AFFINE_N8_K128_V1,
+            AFFINE_ROW_V1,
             BLOCKSCALE_K16_M128X4_V1,
             EXPERT_PLANE_V1,
         )
@@ -276,6 +296,78 @@ def superblock_geometry(
     )
 
 
+def affine_geometry(
+    layout: str | Layout, format: str | AffineFormat, shape: Sequence[int]
+) -> AffineGeometry:
+    layout_spec = _layout(layout)
+    spec = _format(format)
+    if layout_spec not in (AFFINE_N8_K128_V1, AFFINE_ROW_V1) or not isinstance(
+        spec, AffineFormat
+    ) or spec.name not in layout_spec.formats:
+        raise ValueError(f"layout {layout_spec.name!r} does not accept format {spec.name!r}")
+    n, k = _shape(shape, rank=2)
+    if k % spec.group_size:
+        raise ValueError(f"{layout_spec.name} requires K divisible by {spec.group_size}")
+    if layout_spec is AFFINE_N8_K128_V1 and (n % 8 or k % 128):
+        raise ValueError("affine-n8-k128-v1 requires N divisible by 8 and K by 128")
+    groups = k // spec.group_size
+    code_bytes = n * k // 2
+    return AffineGeometry(
+        n=n,
+        k=k,
+        group_size=spec.group_size,
+        groups_per_row=groups,
+        code_bytes=code_bytes,
+        param_offset=code_bytes,
+        param_bytes=n * groups * 4,
+        payload_bytes=code_bytes + n * groups * 4,
+    )
+
+
+def decode_affine_words(
+    payload: Payload,
+    layout: str | Layout,
+    format: str | AffineFormat,
+    shape: Sequence[int],
+    device: str | torch.device = "cpu",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return the natural planes of an affine payload.
+
+    The result is the checkpoint-order code bytes ``uint8 [N,K/2]`` (even column in the low
+    nibble) and the binary16 ``scale`` and ``offset`` or ``min`` words ``[N,K/G]``. Every
+    stored nibble and word is addressed individually, so the decode is independent of any
+    encoder's byte shuffles.
+    """
+
+    geometry = affine_geometry(layout, format, shape)
+    n, k, g = geometry.n, geometry.k, geometry.group_size
+    device = torch.device(device)
+    data = _payload_tensor(payload, device)
+    if data.numel() != geometry.payload_bytes:
+        raise ValueError(
+            f"affine payload has {data.numel()} bytes; expected {geometry.payload_bytes}"
+        )
+    codes = data[: geometry.code_bytes]
+    words = data[geometry.param_offset :].view(torch.int16)
+    if _layout(layout) is AFFINE_ROW_V1:
+        params = words.view(n, k // g, 2)
+        return codes.view(n, k // 2).clone(), *(
+            params[..., i].contiguous().view(torch.float16) for i in (0, 1)
+        )
+    # Byte [r,h,i,l,j,b] holds row 8r+i, column 128h+32j+4l+b low and that column + 16 high.
+    j = torch.arange(k, device=device)
+    column = ((j // 128) * 512 + (j // 4 % 4) * 16 + (j // 32 % 4) * 4 + j % 4).view(1, k)
+    shift = ((j // 16 % 2) * 4).to(torch.uint8).view(1, k)
+    packed = torch.empty(n, k // 2, dtype=torch.uint8, device=device)
+    rows = max(8, (1 << 22) // k // 8 * 8)
+    for start in range(0, n, rows):
+        i = torch.arange(start, min(n, start + rows), device=device).view(-1, 1)
+        q = (codes[(i // 8) * (4 * k) + (i % 8) * 64 + column] >> shift) & 15
+        packed[start : start + i.numel()] = q[:, 0::2] | (q[:, 1::2] << 4)
+    tile = words.view(n // 8, k // g, 8, 2).permute(0, 2, 1, 3).reshape(n, k // g, 2)
+    return packed, *(tile[..., i].contiguous().view(torch.float16) for i in (0, 1))
+
+
 def block_scale_geometry(
     format: str | Nvfp4Format, shape: Sequence[int]
 ) -> BlockScaleGeometry:
@@ -336,6 +428,8 @@ def encoded_size(
         return _row_record_rows(numeric_spec, shape) * row_record_bytes(numeric_spec)
     if layout_spec is SUPERBLOCK_K256_V1:
         return superblock_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec in (AFFINE_N8_K128_V1, AFFINE_ROW_V1):
+        return affine_geometry(layout_spec, numeric_spec, shape).payload_bytes
     if layout_spec is BLOCKSCALE_K16_M128X4_V1:
         if not isinstance(numeric_spec, Nvfp4Format):
             raise ValueError("blockscale-k16-m128x4-v1 requires NVFP4")
@@ -1205,6 +1299,9 @@ def dequantize_row_records(
 
 
 __all__ = [
+    "AFFINE_N8_K128_V1",
+    "AFFINE_ROW_V1",
+    "AffineGeometry",
     "BLOCKSCALE_K16_M128X4_V1",
     "BlockScaleGeometry",
     "CONTIGUOUS_LE_V1",
@@ -1227,6 +1324,8 @@ __all__ = [
     "decode_nvfp4_words",
     "decode_row_records",
     "decode_row_split_codes",
+    "affine_geometry",
+    "decode_affine_words",
     "decode_superblock_words",
     "dequantize_row_records",
     "dequantize_row_split",

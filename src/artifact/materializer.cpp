@@ -120,6 +120,32 @@ WeightObject describe_weight(const TensorDescriptor& tensor, WeightPlacement pla
                               g.scale_plane_bytes / g.rows});
         break;
     }
+    case StorageLayout::AffineN8K128V1:
+    case StorageLayout::AffineRowV1: {
+        const auto g = affine_geometry(tensor.layout, tensor.format, shape);
+        const auto words =
+            tensor.format == NumericFormat::Q4G32_F16SM ? "scale_min" : "scale_offset";
+        if (tensor.layout == StorageLayout::AffineRowV1) {
+            const auto pitch = g.code_plane_bytes / g.rows;
+            out.planes.push_back({"codes", D::U8, {g.rows, pitch}, 0, pitch});
+            out.planes.push_back({words,
+                                  D::F16,
+                                  {g.rows, g.groups_per_row, 2},
+                                  g.param_plane_offset,
+                                  g.param_plane_bytes / g.rows});
+        } else {
+            // One row tile of eight rows per axis-0 entry.
+            const auto tiles = g.rows / 8;
+            out.planes.push_back(
+                {"codes", D::U8, {tiles, g.columns / 128, 8, 64}, 0, g.code_plane_bytes / tiles});
+            out.planes.push_back({words,
+                                  D::F16,
+                                  {tiles, g.groups_per_row, 8, 2},
+                                  g.param_plane_offset,
+                                  g.param_plane_bytes / tiles});
+        }
+        break;
+    }
     case StorageLayout::RowRecordK128V1: {
         const auto g = row_record_geometry(tensor.format, shape);
         out.planes.push_back({"records", D::U8, {g.rows, g.record_bytes}, 0, g.record_bytes});

@@ -23,6 +23,10 @@ StorageLayout storage_layout_for(NumericFormat format) {
         return StorageLayout::RowSplitK128V1;
     case NumericFormat::NL4B256_F16S:
         return StorageLayout::SuperBlockK256V1;
+    // A projection matrix; a Q4G256_F16SO lookup table names affine-row-v1 explicitly.
+    case NumericFormat::Q4G256_F16SO:
+    case NumericFormat::Q4G32_F16SM:
+        return StorageLayout::AffineN8K128V1;
     case NumericFormat::NVFP4:
         return StorageLayout::BlockScaleK16M128x4V1;
     case NumericFormat::E2M1:
@@ -51,6 +55,10 @@ QType qtype_for(NumericFormat format) {
         return QType::W8G32_F16S;
     case NumericFormat::NL4B256_F16S:
         return QType::NL4B256_F16S;
+    case NumericFormat::Q4G256_F16SO:
+        return QType::Q4G256_F16SO;
+    case NumericFormat::Q4G32_F16SM:
+        return QType::Q4G32_F16SM;
     case NumericFormat::NVFP4:
         return QType::NVFP4;
     case NumericFormat::E2M1:
@@ -119,6 +127,35 @@ Weight superblock_weight(const MaterializedArtifact& materialized, ObjectHandle 
     return out;
 }
 
+Weight affine_weight(const MaterializedArtifact& materialized, ObjectHandle handle,
+                     NumericFormat format, StorageLayout layout, std::int32_t rows,
+                     std::int32_t columns) {
+    const std::array<std::uint64_t, 2> shape = {static_cast<std::uint64_t>(rows),
+                                                static_cast<std::uint64_t>(columns)};
+    const AffineGeometry geometry            = affine_geometry(layout, format, shape);
+    const auto* bytes = static_cast<const std::byte*>(materialized.device_data(handle));
+
+    Weight out{};
+    out.payload       = bytes;
+    out.payload_bytes = geometry.encoded_bytes;
+    out.qtype         = qtype_for(format);
+    out.layout =
+        layout == StorageLayout::AffineRowV1 ? QuantLayout::AffineRow : QuantLayout::AffineN8K128;
+    out.group_size      = static_cast<std::uint32_t>(geometry.group_size);
+    out.qdata           = bytes;
+    out.scales          = bytes + geometry.param_plane_offset;
+    out.n               = rows;
+    out.k               = columns;
+    out.group           = static_cast<std::int32_t>(geometry.group_size);
+    out.scale_dtype     = DType::FP16;
+    out.ndim            = 2;
+    out.shape[0]        = rows;
+    out.shape[1]        = columns;
+    out.padded_shape[0] = rows;
+    out.padded_shape[1] = columns;
+    return out;
+}
+
 Weight row_split_weight(const MaterializedArtifact& materialized, ObjectHandle handle,
                         NumericFormat format, std::int32_t rows, std::int32_t columns) {
     const std::array<std::uint64_t, 2> shape = {static_cast<std::uint64_t>(rows),
@@ -152,9 +189,14 @@ Weight row_split_weight(const MaterializedArtifact& materialized, ObjectHandle h
 
 ObjectHandle bind_tensor(Binder& binder, std::string_view name, NumericFormat format,
                          std::initializer_list<std::uint64_t> shape, TensorPlacement placement) {
-    const ObjectHandle handle =
-        binder.require_tensor(name, format, storage_layout_for(format),
-                              std::span<const std::uint64_t>(shape.begin(), shape.size()));
+    return bind_tensor(binder, name, format, storage_layout_for(format), shape, placement);
+}
+
+ObjectHandle bind_tensor(Binder& binder, std::string_view name, NumericFormat format,
+                         StorageLayout layout, std::initializer_list<std::uint64_t> shape,
+                         TensorPlacement placement) {
+    const ObjectHandle handle = binder.require_tensor(
+        name, format, layout, std::span<const std::uint64_t>(shape.begin(), shape.size()));
     binder.materialize_tensor(handle, placement);
     return handle;
 }
@@ -187,6 +229,19 @@ Tensor materialized_tensor(const MaterializedArtifact& materialized, ObjectHandl
 
 Weight materialized_weight(const MaterializedArtifact& materialized, ObjectHandle handle,
                            NumericFormat format, std::int32_t rows, std::int32_t columns) {
+    return materialized_weight(materialized, handle, format, storage_layout_for(format), rows,
+                               columns);
+}
+
+Weight materialized_weight(const MaterializedArtifact& materialized, ObjectHandle handle,
+                           NumericFormat format, StorageLayout layout, std::int32_t rows,
+                           std::int32_t columns) {
+    if (layout == StorageLayout::AffineN8K128V1 || layout == StorageLayout::AffineRowV1) {
+        return affine_weight(materialized, handle, format, layout, rows, columns);
+    }
+    if (layout != storage_layout_for(format)) {
+        throw std::invalid_argument("materialized_weight: format is not stored in this layout");
+    }
     if (format == NumericFormat::NVFP4) {
         throw std::invalid_argument(
             "materialized_weight: NVFP4 requires target-validated weight and input divisors");
