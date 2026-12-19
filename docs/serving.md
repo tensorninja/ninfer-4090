@@ -1836,7 +1836,7 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
 | `--kv-dtype bf16\|int8\|rk8v4\|rk4v4\|rk2v4-e8\|fq4g32` | KV-cache storage; the Hadamard-rotated modes trade key/value precision for capacity. Muse Glimmer accepts only `fq4g32` and `bf16` | `fq4g32` for Muse Glimmer, `bf16` otherwise |
 | `--spec mtp\|dflash\|dspark` | speculative backend | off |
-| `--draft-tokens N` | MTP `1..5`; DFlash `1..7` on 27B, `1..15` on 35B-A3B; DSpark `1..7` | unset |
+| `--draft-tokens N` | MTP `1..5`; DFlash `1..7` on 27B, `1..15` on 35B-A3B and Muse Glimmer; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--default-max-tokens N` | output limit when omitted by a request | `8192` |
 | `--lora-dir DIR` | discover the adapter pool: each `NAME.lora.ninfer` is chat model `<model id>-NAME`, decision model `NAME` on OpenAI Decisions and TypeSafe, or embedding model `NAME` on `/v1/embeddings`. Startup fails on an adapter converted for another model, naming both models | unset |

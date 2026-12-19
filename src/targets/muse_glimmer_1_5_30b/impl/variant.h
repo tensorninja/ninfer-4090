@@ -10,7 +10,7 @@ namespace ninfer::targets::muse_glimmer_1_5_30b::detail {
 
 // The package's compile-time Variant of the Muse Glimmer family runtime: its configuration,
 // populated model view and the target's execution leaves (leaves.cpp), over the package's private
-// payloads. Every leaf reads the family's per-token INT8 activations.
+// payloads. Every target leaf reads the family's per-token INT8 activations.
 struct Variant : LeafTypes {
     using ModelView = RuntimeModelView;
 
@@ -27,6 +27,20 @@ struct Variant : LeafTypes {
     static void feed_forward(const FeedForwardPayload& weights, const ops::TokenInt8& x,
                              Tensor& mlp, const ops::TokenInt8& product, Tensor& out,
                              cudaStream_t stream);
+
+    // The DFlash-2 assistant's leaves read BF16 activations (the checkpoint's W4A16 drafter).
+    // BF16 [hidden,T] to the block's query [query_size,T], key and value [kv_size,T].
+    static void assistant_attention(const AssistantProjectionPayload& weights, const Tensor& x,
+                                    Tensor& query, Tensor& key, Tensor& value, cudaStream_t stream);
+    // BF16 [hidden,T] context to the context key and value [kv_size,T] of the same layer.
+    static void assistant_context(const AssistantProjectionPayload& weights, const Tensor& context,
+                                  Tensor& key, Tensor& value, cudaStream_t stream);
+    // BF16 attention [query_size,T] to BF16 [hidden,T].
+    static void assistant_output(const AssistantProjectionPayload& weights, const Tensor& attention,
+                                 Tensor& out, cudaStream_t stream);
+    // BF16 [hidden,T] through silu(gate x) * (up x) into `mlp` [intermediate,T], then down.
+    static void assistant_feed_forward(const AssistantProjectionPayload& weights, const Tensor& x,
+                                       Tensor& mlp, Tensor& out, cudaStream_t stream);
 };
 
 } // namespace ninfer::targets::muse_glimmer_1_5_30b::detail

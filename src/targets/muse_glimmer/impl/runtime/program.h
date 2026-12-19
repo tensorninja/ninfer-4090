@@ -18,12 +18,21 @@
 #include "core/pinned_transfer.h"
 #include "core/state_pieces.h"
 #include "ninfer/ops/affine_linear.h"
+#include "ninfer/ops/block_dynamic_conv.h"
+#include "ninfer/ops/candidate_path.h"
 #include "ninfer/ops/causal_swa.h"
 #include "ninfer/ops/gqa_attention.h"
 #include "ninfer/ops/kv_cache_append_prefix.h"
+#include "ninfer/ops/linear.h"
+#include "ninfer/ops/prepare_masked_block.h"
+#include "ninfer/ops/prepare_ragged_prefix.h"
 #include "ninfer/ops/qk_rmsnorm_rope.h"
+#include "ninfer/ops/rmsnorm.h"
+#include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/softcap.h"
+#include "ninfer/ops/speculative_round.h"
+#include "ninfer/ops/swa.h"
 #include "ninfer/ops/token_logprobs.h"
 #include "runtime/contract/logprob_rows.h"
 #include "runtime/generation/speculative_stats.h"
@@ -55,6 +64,8 @@ inline constexpr std::uint32_t kDecodeGrowthChunkTokens = 512;
 // Device memory held back for each instantiated decode graph executable (one per batch size and
 // frontier profile). Measured at about 6.3 MiB each on the 30B package (452 MiB for 8 x 9).
 inline constexpr std::size_t kGraphExecutableAllowanceBytes = std::size_t{8} << 20;
+// The same for a DFlash-2 round graph (drafter, context append and verify).
+inline constexpr std::size_t kRoundGraphAllowanceBytes = std::size_t{16} << 20;
 // Pinned staging of each continuation transfer pipeline (two slots).
 inline constexpr std::size_t kContinuationTransferBytes = std::size_t{16} << 20;
 
@@ -127,12 +138,15 @@ build_sequence_plan(const PlanInputs& inputs, std::uint32_t page_groups) {
     plan->inputs                = inputs;
     plan->page_groups           = page_groups;
     plan->kv_capacity           = page_groups * static_cast<std::uint32_t>(kPagedKVPageSize);
-    plan->persistent_bytes      = plan_persistent<Text>(inputs, page_groups).bytes;
-    plan->workspace_bytes       = workspace_bytes<Variant>(inputs);
-    plan->graph_allowance_bytes = inputs.use_cuda_graph
-                                      ? kGraphExecutableAllowanceBytes * inputs.max_concurrency *
-                                            decode_graph_frontiers(inputs.capacity).size()
-                                      : 0;
+    plan->persistent_bytes =
+        plan_persistent<Text, typename Variant::AssistantConfig>(inputs, page_groups).bytes;
+    plan->workspace_bytes = workspace_bytes<Variant>(inputs);
+    const std::size_t per_graph =
+        inputs.features.assistant ? kRoundGraphAllowanceBytes : kGraphExecutableAllowanceBytes;
+    plan->graph_allowance_bytes =
+        inputs.use_cuda_graph
+            ? per_graph * inputs.max_concurrency * decode_graph_frontiers(inputs.capacity).size()
+            : 0;
     plan->device_reservation_bytes =
         plan->persistent_bytes + plan->workspace_bytes + plan->graph_allowance_bytes;
     return plan;
@@ -179,6 +193,18 @@ struct TurnCheckpoint {
     bool pending = false;
 };
 
+// The lane's columns of its latest DFlash-2 round that no round or flush has committed yet: their
+// sliding-layer K/V and target taps sit in pending row `row` at positions [base, base + count).
+// `count` (the accepted tokens) is known once the round resolves.
+struct DraftPending {
+    bool valid             = false;
+    std::int32_t row       = 0;
+    std::uint32_t base     = 0;
+    std::uint32_t count    = 0;
+    std::uint32_t drafts   = 0; // drafts the round verified (V - 1)
+    std::uint32_t licensed = 0;
+};
+
 // One lane: its model continuation (KV pages, frontiers, ledger, turn checkpoint) and the request
 // it serves. The lane's rings live in the Program's persistent region at the lane index.
 struct LaneState {
@@ -208,6 +234,9 @@ struct LaneState {
     bool reusable = false;
     std::vector<std::uint32_t> capture_frontiers;
     std::vector<CapturedContinuation> captured;
+
+    DraftPending draft;
+    SpeculativeStats speculative;
 };
 
 // The per-lane synchronization of continuation transfers.
@@ -233,6 +262,19 @@ struct SpanControl {
     Tensor logical_positions; // I32 [R]
     const ops::SamplingConfig* sampling = nullptr;
     std::int32_t purpose                = ops::kSamplePurposeDecode;
+
+    // A DFlash-2 verify span: each row's live column count V [B] (empty: all W), and its sliding
+    // layers write their K/V to the pending rows instead of committing them to the rings.
+    Tensor valid_columns;
+    bool deferred_commit = false;
+    // Assistant taps: the residual after each tap layer of columns [tap_first, tap_first +
+    // tap_columns) is copied into tap_dst (BF16 [taps * hidden, tap_columns]). A prefill span
+    // leaves tap_dst empty, takes its own and appends the taps to the lane's assistant context,
+    // context_counts (I32 [1]) holding tap_columns.
+    Tensor tap_dst;
+    std::int32_t tap_first   = 0;
+    std::int32_t tap_columns = 0;
+    Tensor context_counts;
 };
 
 // Qualification hook (tests and parity tools): receives every layer's output residual (BF16
@@ -248,8 +290,9 @@ public:
 template <class Variant>
 class ProgramImpl {
 public:
-    using Text     = typename Variant::TextConfig;
-    using Model    = typename Variant::ModelView;
+    using Text      = typename Variant::TextConfig;
+    using Assistant = typename Variant::AssistantConfig;
+    using Model     = typename Variant::ModelView;
     using Layer    = typename Model::Layer;
     using Geometry = LaneStateGeometry<Text>;
     using Clock    = std::chrono::steady_clock;
@@ -271,11 +314,12 @@ public:
           artifact_fingerprint(fingerprint_in.begin(), fingerprint_in.end()), inputs(plan.inputs),
           capacity(plan.inputs.capacity), kv_capacity(plan.kv_capacity),
           max_concurrency(plan.inputs.max_concurrency), prefill_chunk(plan.inputs.prefill_chunk),
-          codec(plan.inputs.codec), layout(plan_persistent<Text>(plan.inputs, plan.page_groups)),
+          codec(plan.inputs.codec),
+          layout(plan_persistent<Text, Assistant>(plan.inputs, plan.page_groups)),
           persistent(layout.bytes + 256U), workspace(plan.workspace_bytes),
           graph_allowance_bytes(plan.graph_allowance_bytes), ingress_host(sizeof(DecodeIngress)),
           prefill_host(layout.prefill_io.region.bytes),
-          egress_host(sizeof(std::int32_t) * kMaximumConcurrency),
+          egress_host(sizeof(std::int32_t) * (kRoundCells + kMaximumConcurrency)),
           logprob_host(layout.logprob_records.bytes) {
         const DeviceSpan backing = persistent.alloc_bytes(layout.bytes, 256);
         rings.emplace(backing, layout.rings);
@@ -285,11 +329,25 @@ public:
         ingress_device = layout.decode_ingress.bind(backing);
         logprob_records =
             static_cast<ops::LogprobRecord*>(layout.logprob_records.bind(backing).data);
+        if (layout.assistant) {
+            if (!model.assistant) {
+                throw std::invalid_argument("the DFlash-2 Program needs the assistant weights");
+            }
+            assistant_rings.emplace(backing, layout.assistant->rings);
+            pending_kv       = layout.assistant->pending_kv.bind(backing);
+            pending_features = layout.assistant->pending_features.bind(backing);
+            flush_device     = layout.assistant->flush_ingress.bind(backing);
+            flush_host.emplace(sizeof(DecodeIngress));
+            flush  = static_cast<DecodeIngress*>(flush_host->data());
+            *flush = DecodeIngress{};
+        }
         CUDA_CHECK(cudaMemsetAsync(backing.data, 0, backing.bytes, device.stream));
         ingress  = static_cast<DecodeIngress*>(ingress_host.data());
         *ingress = DecodeIngress{};
         ingress->commit_counts.fill(1);
+        ingress->block_columns.fill(Assistant::block_size);
         egress           = static_cast<std::int32_t*>(egress_host.data());
+        egress_counts    = egress + kRoundCells;
         continuation_key = image::compatibility_key(
             image::KeyInputs{.model_id             = model_id,
                              .weights_id           = weights_id,
@@ -310,6 +368,9 @@ public:
         device.synchronize();
         if (inputs.use_cuda_graph) { prepare_decode_graphs(); }
     }
+
+    // Columns of one decode round per row (layout.h round_width).
+    [[nodiscard]] std::int32_t round_columns() const noexcept { return round_width(inputs); }
 
     ProgramImpl(const ProgramImpl&)            = delete;
     ProgramImpl& operator=(const ProgramImpl&) = delete;
@@ -521,6 +582,10 @@ public:
             state.reusable           = plan.reusable;
             state.capture_frontiers  = plan.capture_frontiers;
             state.captured.clear();
+            state.draft       = {};
+            state.speculative = runtime::initial_speculative_stats(
+                inputs.features.assistant ? SpeculativeBackend::DFlash : SpeculativeBackend::None,
+                inputs.features.assistant_draft_tokens);
             state.cursor = plan.reuse_base;
             state.prompt.emplace(std::move(prompt));
             state.lifecycle = Lifecycle::Prefilling;
@@ -589,6 +654,7 @@ public:
             }
             max_visible = std::max(max_visible, state.execution_frontier + 1U);
         }
+        if (inputs.features.assistant) { return decode_round(batch_lanes, budgets); }
         const auto start = Clock::now();
         try {
             for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
@@ -660,10 +726,134 @@ public:
                 clear_lane(lane);
                 continue;
             }
-            if (accepted[row] != 1) {
-                throw std::logic_error("a non-speculative round commits its single token");
+            const std::uint32_t licensed = inputs.features.assistant ? state.draft.licensed : 1U;
+            if (accepted[row] == 0 || accepted[row] > licensed) {
+                throw std::logic_error("a round commits between one and its licensed tokens");
             }
-            resolve_pending(lane, terminal[row] != 0);
+            resolve_pending(lane, terminal[row] != 0, accepted[row]);
+        }
+    }
+
+    // A DFlash-2 decode round over a validated decode-ready batch (decode_batch).
+    [[nodiscard]] runtime::BatchedGeneratedRound
+    decode_round(std::span<const std::uint32_t> batch_lanes,
+                 std::span<const runtime::RoundBudget> budgets) {
+        const auto rows          = static_cast<std::int32_t>(batch_lanes.size());
+        const std::int32_t width = round_columns();
+        const auto start         = Clock::now();
+        try {
+            // A pending round of a lane outside this batch commits now: this round overwrites
+            // the pending rows.
+            std::array<std::uint32_t, kMaximumConcurrency> stale{};
+            std::size_t stale_count = 0;
+            for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+                if (lanes[lane].draft.valid &&
+                    std::find(batch_lanes.begin(), batch_lanes.end(), lane) == batch_lanes.end()) {
+                    stale[stale_count++] = lane;
+                }
+            }
+            flush_drafts(std::span<const std::uint32_t>(stale.data(), stale_count));
+
+            ingress->commit_lanes.fill(0);
+            ingress->pending_counts.fill(0);
+            std::uint32_t max_frontier = 0;
+            for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
+                const std::uint32_t lane    = batch_lanes[row];
+                LaneState& state            = lanes[lane];
+                const std::uint32_t at      = state.execution_frontier;
+                const auto entitled         = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                    capacity, static_cast<std::uint64_t>(state.kv->page_entitlement()) *
+                                  static_cast<std::uint64_t>(kPagedKVPageSize)));
+                const std::uint32_t live    = std::min({static_cast<std::uint32_t>(width),
+                                                        budgets[row].generated_tokens_remaining,
+                                                        capacity - at, entitled - at});
+                const auto frontier         = static_cast<std::int32_t>(at);
+                const auto v                = static_cast<std::int32_t>(live);
+                ingress->tokens[row]        = state.ledger.back();
+                ingress->positions[row]     = frontier;
+                ingress->selectors[row]     = static_cast<std::int32_t>(lane);
+                ingress->sampling[row]      = state.sampling;
+                ingress->valid_columns[row] = v;
+                ingress->draft_extents[row] = v - 1;
+                for (std::int32_t i = 0; i < width; ++i) {
+                    ingress->verify_positions[static_cast<std::size_t>(i + width * row)] =
+                        frontier + std::min(i, v - 1);
+                }
+                const DraftPending& d = state.draft;
+                if (d.valid) {
+                    if (d.count == 0 || d.base + d.count != at) {
+                        throw std::logic_error("a DFlash-2 lane's pending round is unresolved");
+                    }
+                    const auto pending               = static_cast<std::size_t>(d.row);
+                    ingress->feature_rows[row]       = d.row;
+                    ingress->context_starts[row]     = static_cast<std::int32_t>(d.base);
+                    ingress->context_ends[row]       = frontier;
+                    ingress->commit_lanes[pending]   = static_cast<std::int32_t>(lane);
+                    ingress->pending_counts[pending] = static_cast<std::int32_t>(d.count);
+                    for (std::int32_t i = 0; i < width; ++i) {
+                        ingress->commit_positions[static_cast<std::size_t>(i + width * d.row)] =
+                            static_cast<std::int32_t>(d.base) + i;
+                    }
+                } else {
+                    ingress->feature_rows[row]   = 0;
+                    ingress->context_starts[row] = frontier;
+                    ingress->context_ends[row]   = frontier;
+                }
+                state.kv->materialize_tokens(at + live, device.stream);
+                order_decode_after_checkpoint(state, lane);
+                max_frontier = std::max(max_frontier, at);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(ingress_device.data, ingress, sizeof(DecodeIngress),
+                                       cudaMemcpyHostToDevice, device.stream));
+            if (inputs.use_cuda_graph) {
+                launch_graph(rows, max_frontier);
+            } else {
+                run_round(rows, max_frontier);
+            }
+            const std::span<const ops::LogprobRecord> logprobs =
+                score_round(batch_lanes, inputs.use_cuda_graph
+                                             ? graphs[static_cast<std::size_t>(rows - 1)].readout
+                                             : readout);
+            device.synchronize();
+            const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
+            for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
+                LaneState& state         = lanes[batch_lanes[row]];
+                const std::int32_t count = egress_counts[row];
+                const std::int32_t live  = ingress->valid_columns[row];
+                if (count < 1 || count > live) {
+                    throw RoundFault("a DFlash-2 round licensed " + std::to_string(count) +
+                                     " tokens of " + std::to_string(live) + " columns");
+                }
+                const std::span<const TokenId> licensed(egress +
+                                                            row * static_cast<std::size_t>(width),
+                                                        static_cast<std::size_t>(count));
+                for (const TokenId token : licensed) { validate_token(token); }
+                state.pending_base = state.execution_frontier;
+                state.lifecycle    = Lifecycle::Pending;
+                state.pending      = PendingKind::Ordinary;
+                state.timings.decode_seconds += seconds;
+                state.ledger.insert(state.ledger.end(), licensed.begin(), licensed.end());
+                state.draft = DraftPending{.valid    = true,
+                                           .row      = static_cast<std::int32_t>(row),
+                                           .base     = state.execution_frontier,
+                                           .count    = 0,
+                                           .drafts   = static_cast<std::uint32_t>(live - 1),
+                                           .licensed = static_cast<std::uint32_t>(count)};
+            }
+            return runtime::BatchedGeneratedRound{
+                .tokens     = std::span<const TokenId>(egress, batch_lanes.size() *
+                                                                   static_cast<std::size_t>(width)),
+                .row_counts = std::span<const std::int32_t>(egress_counts, batch_lanes.size()),
+                .row_stride = static_cast<std::uint32_t>(width),
+                .logprobs   = logprobs};
+        } catch (...) {
+            try {
+                device.synchronize();
+            } catch (...) {}
+            for (const std::uint32_t lane : batch_lanes) {
+                if (lane < max_concurrency) { clear_lane(lane); }
+            }
+            throw;
         }
     }
 
@@ -688,11 +878,16 @@ public:
             capacity, static_cast<std::uint64_t>(state.execution_frontier) + 1ULL));
         const std::uint32_t required = pages_for_tokens(required_tokens);
         const std::uint32_t current  = state.kv->page_entitlement();
-        if (required <= current) { return true; }
-        if (required > state.kv_page_ceiling) { return false; }
-        const std::uint32_t chunked =
-            std::min(capacity, required_tokens + kDecodeGrowthChunkTokens);
-        for (const std::uint32_t tokens : {chunked, required_tokens}) {
+        // A DFlash-2 round also wants its K drafts' pages; short of them it verifies fewer.
+        const auto round_tokens = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(capacity, static_cast<std::uint64_t>(state.execution_frontier) +
+                                                  static_cast<std::uint64_t>(round_columns())));
+        const std::uint32_t wanted =
+            std::max(required, std::min(pages_for_tokens(round_tokens), state.kv_page_ceiling));
+        if (wanted <= current) { return true; }
+        if (required > state.kv_page_ceiling) { return required <= current; }
+        const std::uint32_t chunked = std::min(capacity, round_tokens + kDecodeGrowthChunkTokens);
+        for (const std::uint32_t tokens : {chunked, round_tokens, required_tokens}) {
             const std::uint32_t pages = std::max(
                 current, std::clamp(pages_for_tokens(tokens), required, state.kv_page_ceiling));
             if (!pool->can_replace_entitlement(current, pages)) { continue; }
@@ -703,7 +898,7 @@ public:
             resize_paged_kv_bundle(change);
             return true;
         }
-        return false;
+        return required <= current;
     }
 
     // ----------------------------------------------------------------- retention and images
@@ -848,9 +1043,11 @@ public:
         }
         auto out       = std::make_shared<DecodedContinuation>();
         out->global_kv = image::decode_paged(candidate.segments, *pool, frontier);
-        out->lane      = lane_segment(candidate, image::kLaneSegment, frontier);
+        out->lane =
+            lane_segment(candidate, image::kLaneSegment, image::kAssistantLaneSegment, frontier);
         if (boundary) {
-            out->checkpoint = lane_segment(candidate, image::kCheckpointSegment, *boundary);
+            out->checkpoint = lane_segment(candidate, image::kCheckpointSegment,
+                                           image::kAssistantCheckpointSegment, *boundary);
         }
         return out;
     }
@@ -951,8 +1148,8 @@ public:
         return lane < max_concurrency ? lanes[lane].timings : GenerationTimings{};
     }
 
-    [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t) const {
-        return runtime::initial_speculative_stats(SpeculativeBackend::None, 0);
+    [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t lane) const {
+        return lane < max_concurrency ? lanes[lane].speculative : SpeculativeStats{};
     }
 
     [[nodiscard]] MemorySummary memory_summary() const noexcept {
@@ -972,7 +1169,8 @@ public:
             ArenaMemorySummary{workspace.capacity(), workspace.used(), workspace.peak_used()};
         out.cuda_graph_allowance_bytes = graph_allowance_bytes;
         out.cuda_graph_observed_bytes  = graph_observed_bytes;
-        out.kv_payload_bytes           = layout.pool.payload_bytes() + layout.rings.payload_bytes();
+        out.kv_payload_bytes = layout.pool.payload_bytes() + layout.rings.payload_bytes() +
+                               (layout.assistant ? layout.assistant->rings.payload_bytes() : 0U);
         out.text_kv_bytes              = layout.pool.payload_bytes();
         return out;
     }
@@ -1039,6 +1237,18 @@ public:
     CudaEvent checkpoint_fork;
     std::array<LaneEvents, kMaximumConcurrency> events;
 
+    // DFlash-2 state (layout.h AssistantLayout), bound only with the assistant.
+    std::optional<CyclicKVCache> assistant_rings;
+    Tensor pending_kv;
+    Tensor pending_features;
+    DeviceSpan flush_device;
+    std::optional<PinnedHostBuffer> flush_host;
+    DecodeIngress* flush = nullptr;
+    // Recorded after each flush's ingress copy: the host buffer is free once it completes.
+    CudaEvent flush_copied;
+    // The licensed counts of a DFlash-2 round, after its kRoundCells licensed tokens in egress.
+    std::int32_t* egress_counts = nullptr;
+
     // Runs `span` eagerly and samples its readout into `egress` (host, after the caller's
     // synchronization). Public for the qualification tools, which drive spans directly.
     void run_span_and_sample(const SpanControl& span) {
@@ -1047,13 +1257,174 @@ public:
             allocate_span<Variant>(workspace, span.width, span.batch, span.readout);
         readout = RoundReadout{
             .logits = buffers.logits, .tokens = buffers.sampled, .reserved = workspace.used()};
-        run_layers(span, buffers);
-        compute_logits(span, buffers);
+        const SpanControl tapped = with_prefill_taps(span);
+        run_layers(tapped, buffers);
+        compute_logits(tapped, buffers);
         ops::sample(buffers.logits, buffers.sampled, Text::vocab_rows, kCandidates, span.sampling,
                     span.logical_positions, span.purpose, workspace, device.stream);
         CUDA_CHECK(cudaMemcpyAsync(egress, buffers.sampled.data,
                                    sizeof(std::int32_t) * static_cast<std::size_t>(span.readout),
                                    cudaMemcpyDeviceToHost, device.stream));
+        append_prefill_context(tapped);
+    }
+
+    // One DFlash-2 round of `rows` rows whose largest frontier is at most `max_frontier`, read
+    // from the decode ingress (eager or captured):
+    //   1. commit the previous round's accepted columns (sliding K/V, assistant context);
+    //   2. draft K tokens per row from a 16-column block at the row's frontier L;
+    //   3. verify [anchor, d_1..d_K] at L..L+K (V live columns), its sliding K/V and taps pending;
+    //   4. matched acceptance over every column's logits; licensed tokens and counts to egress.
+    void run_round(std::int32_t rows, std::uint32_t max_frontier) {
+        cudaStream_t stream        = device.stream;
+        const std::int32_t width   = round_columns();
+        const std::int32_t columns = width * rows;
+        auto* io                   = static_cast<std::uint8_t*>(ingress_device.data);
+        Tensor anchors             = ingress_field(io, offsetof(DecodeIngress, tokens), {rows});
+        Tensor frontiers           = ingress_field(io, offsetof(DecodeIngress, positions), {rows});
+        Tensor lanes_t             = ingress_field(io, offsetof(DecodeIngress, selectors), {rows});
+        Tensor valid   = ingress_field(io, offsetof(DecodeIngress, valid_columns), {rows});
+        Tensor extents = ingress_field(io, offsetof(DecodeIngress, draft_extents), {rows});
+        Tensor block   = ingress_field(io, offsetof(DecodeIngress, block_columns), {rows});
+
+        auto scope          = workspace.scope();
+        SpanBuffers buffers = allocate_span<Variant>(workspace, width, rows, columns);
+        RoundTail tail      = allocate_round_tail(workspace, width, rows);
+        readout             = RoundReadout{.logits       = buffers.logits,
+                                           .tokens       = buffers.sampled,
+                                           .counts       = tail.counts,
+                                           .cols_per_row = width,
+                                           .reserved     = workspace.used()};
+
+        commit_pending(io);
+        append_pending_context(io, rows);
+        propose(rows, anchors, frontiers, lanes_t, block, tail.drafts, max_frontier);
+        ops::speculative_prepare_verify_ids(anchors, tail.drafts, extents, tail.verify_ids, stream);
+
+        SpanControl span;
+        span.width  = width;
+        span.batch  = rows;
+        span.tokens = tail.verify_ids.view({columns});
+        span.positions =
+            ingress_field(io, offsetof(DecodeIngress, verify_positions), {width, rows});
+        span.selectors       = lanes_t;
+        span.valid_columns   = valid;
+        span.deferred_commit = true;
+        span.max_visible     = std::min(capacity, max_frontier + static_cast<std::uint32_t>(width));
+        span.readout_first   = 0;
+        span.readout         = columns;
+        span.tap_dst = Tensor(pending_features.data, DType::BF16, {Assistant::taps * kD, columns});
+        span.tap_first   = 0;
+        span.tap_columns = columns;
+        run_layers(span, buffers);
+        compute_logits(span, buffers);
+        Tensor licensed = buffers.sampled.view({width, rows});
+        ops::speculative_accept_matched_drafts(buffers.logits.view({Text::vocab_rows, width, rows}),
+                                               tail.verify_ids, valid, frontiers, licensed,
+                                               tail.counts, tail.accepted, Text::vocab_rows,
+                                               sampling_device(), workspace, stream);
+        CUDA_CHECK(cudaMemcpyAsync(egress, licensed.data,
+                                   sizeof(std::int32_t) * static_cast<std::size_t>(columns),
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(egress_counts, tail.counts.data,
+                                   sizeof(std::int32_t) * static_cast<std::size_t>(rows),
+                                   cudaMemcpyDeviceToHost, stream));
+    }
+
+    // Drafts K = W - 1 tokens per row into `drafts` [K,B]: the 16-column block [anchor, mask x 15]
+    // at positions L..L+15 through the five assistant layers over the lane's context rings, the
+    // final norm of rows 1..K, the raw target head and the candidate selector's greedy walk.
+    void propose(std::int32_t rows, const Tensor& anchors, const Tensor& frontiers,
+                 const Tensor& lanes_t, const Tensor& block_columns, Tensor& drafts,
+                 std::uint32_t max_frontier) {
+        cudaStream_t stream                        = device.stream;
+        const typename Model::Assistant& assistant = *model.assistant;
+        constexpr std::int32_t kBlock              = Assistant::block_size;
+        constexpr std::int32_t kHalf               = Assistant::conv_projection / 2;
+        constexpr float kAssistantEps              = Assistant::rms_epsilon;
+        const std::int32_t columns                 = kBlock * rows;
+        const std::int32_t proposals               = (round_columns() - 1) * rows;
+        auto scope                                 = workspace.scope();
+        BlockBuffers block                         = allocate_block<Variant>(workspace, rows);
+        ops::prepare_masked_block(anchors, frontiers, block_columns, Assistant::mask_token,
+                                  block.ids, block.positions, stream);
+        ops::fractional_embedding(block.ids.view({columns}), model.embedding, false, block.x,
+                                  stream);
+        // Each sublayer runs between the two halves of one grouped dynamic convolution whose
+        // coefficients come from the sublayer's normed input: the pre half convolves that input,
+        // the post half convolves the sublayer output into the residual.
+        const auto pre = [&](const Weight& projection, const Tensor& base, SublayerBuffers& s) {
+            ops::linear(s.hidden, projection, s.coefficients, stream);
+            const Tensor coefficients = s.coefficients.slice(0, 0, kHalf);
+            const Tensor taps         = base.slice(2, 0, 1).view({kD, Assistant::conv_kernel});
+            ops::block_dynamic_conv(s.hidden, coefficients, taps, kBlock, false, s.convolved,
+                                    stream);
+        };
+        const auto post = [&](const Tensor& base, SublayerBuffers& s) {
+            const Tensor coefficients = s.coefficients.slice(0, kHalf, kHalf);
+            const Tensor taps         = base.slice(2, 1, 1).view({kD, Assistant::conv_kernel});
+            ops::block_dynamic_conv(s.output, coefficients, taps, kBlock, true, block.x, stream);
+        };
+        for (int layer = 0; layer < Assistant::layers; ++layer) {
+            const auto& w = assistant.layers[static_cast<std::size_t>(layer)];
+            {
+                auto sublayer     = workspace.scope();
+                SublayerBuffers s = allocate_sublayer<Variant>(workspace, columns, true);
+                ops::rmsnorm(block.x, w.input_norm, kAssistantEps, false, s.hidden, stream);
+                pre(w.attention_convolution_projection, w.attention_convolution_base, s);
+                Variant::assistant_attention(w.projection, s.convolved, s.query_raw, s.key_raw,
+                                             s.value, stream);
+                constexpr std::int32_t kDim = Assistant::head_dim;
+                Tensor query_raw = s.query_raw.view({kDim, Assistant::query_heads, columns});
+                Tensor key_raw   = s.key_raw.view({kDim, Assistant::kv_heads, columns});
+                Tensor query     = s.query.view({kDim, Assistant::query_heads, columns});
+                Tensor key       = s.key.view({kDim, Assistant::kv_heads, columns});
+                ops::rmsnorm(query_raw, w.query_norm, kAssistantEps, false, query, stream);
+                ops::rmsnorm(key_raw, w.key_norm, kAssistantEps, false, key, stream);
+                ops::rope(block.positions.view({columns}), kDim, Assistant::rope_theta, query, key,
+                          stream);
+                Tensor q4   = s.query.view({kDim, Assistant::query_heads, kBlock, rows});
+                Tensor k4   = s.key.view({kDim, Assistant::kv_heads, kBlock, rows});
+                Tensor v4   = s.value.view({kDim, Assistant::kv_heads, kBlock, rows});
+                Tensor out4 = s.attention.view({kDim, Assistant::query_heads, kBlock, rows});
+                ops::swa(q4, k4, v4, block.positions, block_columns, lanes_t, kScale,
+                         assistant_rings->layer_view(static_cast<std::uint32_t>(layer)),
+                         assistant_envelope(max_frontier), workspace, out4, stream);
+                Variant::assistant_output(w.projection, s.attention, s.output, stream);
+                post(w.attention_convolution_base, s);
+            }
+            {
+                auto sublayer     = workspace.scope();
+                SublayerBuffers s = allocate_sublayer<Variant>(workspace, columns, false);
+                ops::rmsnorm(block.x, w.post_attention_norm, kAssistantEps, false, s.hidden,
+                             stream);
+                pre(w.mlp_convolution_projection, w.mlp_convolution_base, s);
+                Variant::assistant_feed_forward(w.projection, s.convolved, s.mlp, s.output, stream);
+                post(w.mlp_convolution_base, s);
+            }
+        }
+        // Rows 1..K of each block (row 0 is the anchor) through the final norm and the raw head:
+        // the drafter's logits are the target head's output without its multiplier or softcap.
+        ProposalBuffers p             = allocate_proposal<Variant>(workspace, proposals);
+        const std::size_t bf16        = sizeof(std::uint16_t);
+        const std::size_t drafted     = static_cast<std::size_t>(round_columns() - 1);
+        const std::size_t row_bytes   = static_cast<std::size_t>(kD) * drafted * bf16;
+        const std::size_t block_bytes = static_cast<std::size_t>(kD) * kBlock * bf16;
+        CUDA_CHECK(cudaMemcpy2DAsync(p.packed.data, row_bytes,
+                                     static_cast<const std::uint8_t*>(block.x.data) + kD * bf16,
+                                     block_bytes, row_bytes, static_cast<std::size_t>(rows),
+                                     cudaMemcpyDeviceToDevice, stream));
+        ops::rmsnorm(p.packed, assistant.final_norm, kAssistantEps, false, p.hidden, stream);
+        const std::array<ops::AffineProjection, 1> head{
+            ops::AffineProjection{.weight = model.output_head, .out = p.logits}};
+        ops::fractional_linear(p.hidden, head, stream);
+        ops::top_k_logits(p.logits, Text::vocab_rows, p.values, p.indices, workspace, stream);
+        const Weight& selector = assistant.selector_hidden_projection;
+        const Tensor projection(const_cast<void*>(selector.qdata), DType::BF16,
+                                {kD, Assistant::selector_rank});
+        ops::candidate_path_select(p.hidden, projection, p.values, p.indices, anchors,
+                                   assistant.selector_predecessor_codebook,
+                                   assistant.selector_successor_codebook, drafts, workspace,
+                                   stream);
     }
 
 private:
@@ -1126,6 +1497,7 @@ private:
         state.capture_frontiers.clear();
         state.captured.clear();
         state.logprobs.reset();
+        state.draft     = {};
         state.pending   = PendingKind::None;
         state.lifecycle = Lifecycle::Empty;
     }
@@ -1138,6 +1510,8 @@ private:
         const GenerationTimings timings = state.timings;
         if (state.reusable && state.kv && state.execution_frontier != 0) {
             try {
+                // The retained state ends at the execution frontier, its last round committed.
+                flush_lane(lane);
                 state.kv->trim_tokens(state.execution_frontier);
                 state.kv->cancel_unmapped_entitlement();
                 state.prompt.reset();
@@ -1160,26 +1534,38 @@ private:
         return std::min(frontier, Geometry::window_rows);
     }
 
-    // The ring rows a query at `frontier` reads, of every sliding layer.
-    [[nodiscard]] static std::size_t lane_state_bytes(std::uint32_t frontier) noexcept {
+    // The ring rows a query at `frontier` reads, of every target sliding layer.
+    [[nodiscard]] static std::size_t target_state_bytes(std::uint32_t frontier) noexcept {
         return static_cast<std::size_t>(Text::sliding_layers) * 2U * Text::kv_heads *
                lane_rows(frontier) * Geometry::kv_row_bytes;
     }
 
-    [[nodiscard]] std::vector<StatePiece> lane_pieces(std::uint32_t lane,
-                                                      std::uint32_t frontier) const {
+    // The assistant context rows a block at `frontier` reads, of every assistant layer.
+    [[nodiscard]] static std::size_t assistant_state_bytes(std::uint32_t frontier) noexcept {
+        static_assert(Assistant::head_dim == Text::head_dim);
+        return static_cast<std::size_t>(Assistant::layers) * 2U * Assistant::kv_heads *
+               lane_rows(frontier) * Geometry::kv_row_bytes;
+    }
+
+    // A lane's state: the target rings, then with the assistant its context rings.
+    [[nodiscard]] std::size_t lane_state_bytes(std::uint32_t frontier) const noexcept {
+        return target_state_bytes(frontier) +
+               (assistant_rings ? assistant_state_bytes(frontier) : 0U);
+    }
+
+    // The rows of `lane` at `frontier` in every layer of `cache` (`heads` per row), packed from
+    // host offset `offset` on, which advances past them.
+    static void ring_pieces(const CyclicKVCache& cache, std::uint32_t layers, std::size_t heads,
+                            std::uint32_t lane, std::uint32_t frontier, std::size_t& offset,
+                            std::vector<StatePiece>& out) {
         constexpr std::size_t row   = Geometry::kv_row_bytes;
-        constexpr auto heads        = static_cast<std::size_t>(Text::kv_heads);
-        const std::uint32_t ring    = rings->capacity();
-        const std::size_t pitch     = static_cast<std::size_t>(rings->padded_capacity()) * row;
+        const std::uint32_t ring    = cache.capacity();
+        const std::size_t pitch     = static_cast<std::size_t>(cache.padded_capacity()) * row;
         const std::uint32_t rows    = lane_rows(frontier);
         const std::uint32_t first   = (frontier - rows) % ring;
         const std::uint32_t leading = std::min(rows, ring - first);
-        std::vector<StatePiece> out;
-        std::size_t offset = 0;
-        for (std::uint32_t layer = 0; layer < static_cast<std::uint32_t>(Text::sliding_layers);
-             ++layer) {
-            const CyclicKVCacheLayerView view = rings->layer_view(layer);
+        for (std::uint32_t layer = 0; layer < layers; ++layer) {
+            const CyclicKVCacheLayerView view = cache.layer_view(layer);
             for (const Tensor& plane : {view.k, view.v}) {
                 auto* base = static_cast<std::uint8_t*>(plane.data) + lane * heads * pitch;
                 out.push_back(
@@ -1190,6 +1576,34 @@ private:
                 }
                 offset += heads * rows * row;
             }
+        }
+    }
+
+    [[nodiscard]] std::vector<StatePiece> target_pieces(std::uint32_t lane,
+                                                        std::uint32_t frontier) const {
+        std::vector<StatePiece> out;
+        std::size_t offset = 0;
+        ring_pieces(*rings, Text::sliding_layers, Text::kv_heads, lane, frontier, offset, out);
+        return out;
+    }
+
+    [[nodiscard]] std::vector<StatePiece> assistant_pieces(std::uint32_t lane,
+                                                           std::uint32_t frontier) const {
+        std::vector<StatePiece> out;
+        std::size_t offset = 0;
+        ring_pieces(*assistant_rings, Assistant::layers, Assistant::kv_heads, lane, frontier,
+                    offset, out);
+        return out;
+    }
+
+    [[nodiscard]] std::vector<StatePiece> lane_pieces(std::uint32_t lane,
+                                                      std::uint32_t frontier) const {
+        std::vector<StatePiece> out;
+        std::size_t offset = 0;
+        ring_pieces(*rings, Text::sliding_layers, Text::kv_heads, lane, frontier, offset, out);
+        if (assistant_rings) {
+            ring_pieces(*assistant_rings, Assistant::layers, Assistant::kv_heads, lane, frontier,
+                        offset, out);
         }
         if (offset != lane_state_bytes(frontier)) {
             throw std::logic_error("lane state layout does not match its byte count");
@@ -1282,13 +1696,25 @@ private:
         out.boundary_metadata = image::encode_boundary(boundary);
         image::emit_paged(out.segments,
                           export_paged_kv_logical(*state.kv, frontier, transfer, stream));
-        cache::Bytes current;
-        lane_to_bytes(lane, frontier, current, transfer, stream);
+        // The target rings and the assistant context are separate segments, so a Program without
+        // the assistant reads the same image's target state.
+        cache::Bytes current(target_state_bytes(frontier));
+        pieces_to_bytes(target_pieces(lane, frontier), current, transfer, stream);
         out.segments.emplace(image::kLaneSegment, std::move(current));
+        if (assistant_rings) {
+            cache::Bytes context(assistant_state_bytes(frontier));
+            pieces_to_bytes(assistant_pieces(lane, frontier), context, transfer, stream);
+            out.segments.emplace(image::kAssistantLaneSegment, std::move(context));
+        }
         if (boundary) {
             const std::uint8_t* host = settled_checkpoint_host(lane);
-            out.segments.emplace(image::kCheckpointSegment,
-                                 cache::Bytes(host, host + lane_state_bytes(*boundary)));
+            const std::size_t target = target_state_bytes(*boundary);
+            out.segments.emplace(image::kCheckpointSegment, cache::Bytes(host, host + target));
+            if (assistant_rings) {
+                out.segments.emplace(
+                    image::kAssistantCheckpointSegment,
+                    cache::Bytes(host + target, host + target + assistant_state_bytes(*boundary)));
+            }
         }
         return out;
     }
@@ -1346,9 +1772,15 @@ private:
                             : !candidate.boundary_prefix_digest.empty())) {
             throw std::invalid_argument("continuation image prefix digests do not match");
         }
-        if (!image::has_inventory(
-                candidate,
-                image::segment_inventory(pool->plane_count(), facts.boundary.has_value()))) {
+        // A Program with the assistant needs its context segments; one without reads the target
+        // state of an image with or without them.
+        const bool boundary      = facts.boundary.has_value();
+        const std::size_t planes = pool->plane_count();
+        const bool assistant     = assistant_rings.has_value();
+        if (!image::has_inventory(candidate,
+                                  image::segment_inventory(planes, boundary, assistant)) &&
+            (assistant ||
+             !image::has_inventory(candidate, image::segment_inventory(planes, boundary, true)))) {
             throw std::invalid_argument("continuation image segment inventory differs");
         }
         return facts;
@@ -1365,14 +1797,24 @@ private:
         return 0;
     }
 
+    // The lane state of `candidate` at `frontier`: segment `target`, then with the assistant
+    // segment `context`, concatenated in lane_pieces order.
     [[nodiscard]] cache::Bytes lane_segment(const cache::ContinuationImage& candidate,
-                                            std::string_view name, std::uint32_t frontier) const {
-        const auto found = candidate.segments.find(std::string(name));
-        if (found == candidate.segments.end() ||
-            found->second.size() != lane_state_bytes(frontier)) {
-            throw std::invalid_argument("continuation lane state is missing or missized");
+                                            std::string_view target, std::string_view context,
+                                            std::uint32_t frontier) const {
+        const auto segment = [&](std::string_view name, std::size_t bytes) -> const cache::Bytes& {
+            const auto found = candidate.segments.find(std::string(name));
+            if (found == candidate.segments.end() || found->second.size() != bytes) {
+                throw std::invalid_argument("continuation lane state is missing or missized");
+            }
+            return found->second;
+        };
+        cache::Bytes out = segment(target, target_state_bytes(frontier));
+        if (assistant_rings) {
+            const cache::Bytes& rows = segment(context, assistant_state_bytes(frontier));
+            out.insert(out.end(), rows.begin(), rows.end());
         }
-        return found->second;
+        return out;
     }
 
     // Installs a validated, decoded image into a free lane as its retained continuation: the
@@ -1402,7 +1844,9 @@ private:
         state.lifecycle = Lifecycle::Complete;
     }
 
-    void resolve_pending(std::uint32_t lane, bool terminal) {
+    // Resolves the lane's pending round with its first `accepted` licensed tokens: a round at
+    // frontier L executed L .. L + accepted - 1, and the last accepted token is the next anchor.
+    void resolve_pending(std::uint32_t lane, bool terminal, std::uint32_t accepted = 1) {
         LaneState& state = lanes[lane];
         if (state.lifecycle != Lifecycle::Pending) {
             throw std::logic_error("pending resolution requires a pending round");
@@ -1411,8 +1855,15 @@ private:
             state.execution_frontier = state.prompt_tokens;
             state.ledger_frontier    = state.prompt_tokens + 1;
         } else {
-            state.execution_frontier = state.pending_base + 1;
-            state.ledger_frontier    = state.pending_base + 2;
+            state.execution_frontier = state.pending_base + accepted;
+            state.ledger_frontier    = state.pending_base + accepted + 1;
+            if (inputs.features.assistant) {
+                state.ledger.resize(
+                    std::min<std::size_t>(state.ledger.size(), state.ledger_frontier));
+                state.draft.count = accepted;
+                runtime::record_speculative_round(state.speculative, state.draft.drafts,
+                                                  accepted - 1);
+            }
         }
         if (state.ledger.size() != state.ledger_frontier) {
             throw std::logic_error("resolved round did not establish a valid frontier");
@@ -1440,6 +1891,19 @@ private:
         const bool last  = end == state.prompt_tokens;
         // The chunk commits its last min(W, 2048) columns to each ring.
         const std::int32_t commit = std::min(width, static_cast<std::int32_t>(Geometry::ring_rows));
+        // With the assistant, the chunk's columns a later drafter block can read append to its
+        // context: those within the window of the next frontier that state is exported or decoded
+        // at (the next capture frontier, else the prompt end).
+        std::int32_t context        = 0;
+        std::uint32_t context_first = end;
+        if (inputs.features.assistant) {
+            const std::uint32_t next =
+                capture != state.capture_frontiers.end() ? *capture : state.prompt_tokens;
+            const std::uint32_t window =
+                next > Geometry::window_rows ? next - Geometry::window_rows : 0U;
+            context_first = std::max(begin, window);
+            context = context_first < end ? static_cast<std::int32_t>(end - context_first) : 0;
+        }
 
         auto* host = static_cast<std::int32_t*>(prefill_host.data());
         const std::span<const TokenId> ids(state.prompt->token_ids);
@@ -1449,6 +1913,7 @@ private:
         }
         host[2 * prefill_chunk]     = static_cast<std::int32_t>(lane);
         host[2 * prefill_chunk + 1] = commit;
+        host[2 * prefill_chunk + 2] = context;
         CUDA_CHECK(cudaMemcpyAsync(prefill_io.data, host, prefill_io.bytes(),
                                    cudaMemcpyHostToDevice, device.stream));
         if (last) {
@@ -1474,6 +1939,9 @@ private:
         span.logical_positions = logical_positions_tensor(1);
         span.sampling          = sampling_device();
         span.purpose           = ops::kSamplePurposePrefill;
+        span.tap_first         = static_cast<std::int32_t>(context_first - begin);
+        span.tap_columns       = context;
+        span.context_counts    = Tensor(io + 2 * base + 2, DType::I32, {1});
         std::span<const ops::LogprobRecord> logprobs;
         if (last) {
             run_span_and_sample(span);
@@ -1565,8 +2033,13 @@ private:
                 profile.max_frontier        = frontiers[index];
                 const auto rows             = static_cast<std::int32_t>(batch);
                 const std::uint32_t visible = frontiers[index] + 1U;
-                profile.definition.capture(
-                    device.stream, [&] { run_span_and_sample(decode_span(rows, visible)); });
+                profile.definition.capture(device.stream, [&] {
+                    if (inputs.features.assistant) {
+                        run_round(rows, frontiers[index]);
+                    } else {
+                        run_span_and_sample(decode_span(rows, visible));
+                    }
+                });
                 if (index != 0 && (readout.logits.data != family.readout.logits.data ||
                                    readout.reserved != family.readout.reserved)) {
                     throw std::logic_error("decode graph profiles disagree on their readout");
@@ -1600,7 +2073,8 @@ private:
     // the caller synchronizes before reading the records.
     [[nodiscard]] std::span<const ops::LogprobRecord>
     score_round(std::span<const std::uint32_t> batch_lanes, const RoundReadout& view) {
-        ops::TokenLogprobRows rows{.cols_per_row = 1, .candidates = kCandidates};
+        const std::int32_t width = view.cols_per_row;
+        ops::TokenLogprobRows rows{.cols_per_row = width, .candidates = kCandidates};
         for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
             const auto& lane = lanes[batch_lanes[row]];
             if (!lane.logprobs) { continue; }
@@ -1608,16 +2082,36 @@ private:
                                         lane.sampling);
         }
         if (rows.enabled == 0) { return {}; }
-        const std::size_t columns = batch_lanes.size();
-        if (columns > max_concurrency || static_cast<std::size_t>(view.logits.ne[1]) != columns ||
-            static_cast<std::size_t>(view.tokens.ne[0]) != columns || workspace.used() != 0) {
+        const std::size_t batch   = batch_lanes.size();
+        const std::size_t columns = batch * static_cast<std::size_t>(width);
+        if (batch > max_concurrency || static_cast<std::size_t>(view.logits.ne[1]) != columns ||
+            static_cast<std::size_t>(view.tokens.numel()) != columns ||
+            (width > 1 && static_cast<std::size_t>(view.counts.numel()) != batch) ||
+            workspace.used() != 0) {
             throw std::logic_error("round log probability readout does not match the round");
         }
         // The round's logits and tokens lie below `reserved`; the Op's scratch goes above them.
+        // A DFlash-2 round scores each row's licensed columns, in calls of at most 64 columns.
         auto scope = workspace.scope();
         (void)workspace.alloc_bytes(view.reserved);
-        ops::token_logprobs(view.logits, view.tokens, nullptr, Text::vocab_rows, rows,
-                            logprob_records, workspace, device.stream);
+        const auto per_call = static_cast<std::size_t>(logprob_rows_per_call(width));
+        const auto stride   = static_cast<std::size_t>(width);
+        for (std::size_t first = 0; first < batch; first += per_call) {
+            const std::size_t count          = std::min(per_call, batch - first);
+            const ops::TokenLogprobRows part = runtime::logprob_row_slice(rows, first, count);
+            if (part.enabled == 0) { continue; }
+            const auto first_column = static_cast<std::int32_t>(first * stride);
+            const auto call_columns = static_cast<std::int32_t>(count * stride);
+            const Tensor logits     = view.logits.slice(1, first_column, call_columns);
+            const Tensor tokens(static_cast<std::int32_t*>(view.tokens.data) + first_column,
+                                DType::I32, {call_columns});
+            const Tensor counts = width > 1
+                                      ? Tensor(static_cast<std::int32_t*>(view.counts.data) + first,
+                                               DType::I32, {static_cast<std::int32_t>(count)})
+                                      : Tensor();
+            ops::token_logprobs(logits, tokens, width > 1 ? &counts : nullptr, Text::vocab_rows,
+                                part, logprob_records + first * stride, workspace, device.stream);
+        }
         CUDA_CHECK(cudaMemcpyAsync(logprob_host.data(), logprob_records,
                                    columns * sizeof(ops::LogprobRecord), cudaMemcpyDeviceToHost,
                                    device.stream));
@@ -1628,7 +2122,175 @@ private:
         auto scope = workspace.scope();
         SpanBuffers buffers =
             allocate_span<Variant>(workspace, span.width, span.batch, span.readout);
-        run_layers(span, buffers);
+        const SpanControl tapped = with_prefill_taps(span);
+        run_layers(tapped, buffers);
+        append_prefill_context(tapped);
+    }
+
+    // ------------------------------------------------------------ DFlash-2 context and commits
+
+    [[nodiscard]] static Tensor ingress_field(std::uint8_t* io, std::size_t offset,
+                                              std::initializer_list<std::int32_t> shape) {
+        return Tensor(io + offset, DType::I32, shape);
+    }
+
+    // The pending K (or V) of sliding layer `slot` in its first `rows` pending rows,
+    // [kv_size, W * rows].
+    [[nodiscard]] Tensor pending_plane(int slot, bool value, std::int32_t rows) const {
+        const auto width = static_cast<std::size_t>(round_columns());
+        const std::size_t cell =
+            static_cast<std::size_t>(Text::kv_size) * width * kMaximumConcurrency;
+        auto* base = static_cast<std::uint16_t*>(pending_kv.data) +
+                     static_cast<std::size_t>(2 * slot + (value ? 1 : 0)) * cell;
+        return Tensor(base, DType::BF16, {Text::kv_size, round_columns() * rows});
+    }
+
+    // Commits pending_counts[r] columns of every pending row r (the previous round's rows) to
+    // the sliding rings of lane commit_lanes[r], reading the ingress at `io`.
+    void commit_pending(std::uint8_t* io) {
+        const std::int32_t width = round_columns();
+        constexpr auto kRows     = static_cast<std::int32_t>(kMaximumConcurrency);
+        const Tensor positions =
+            ingress_field(io, offsetof(DecodeIngress, commit_positions), {width, kRows});
+        const Tensor counts  = ingress_field(io, offsetof(DecodeIngress, pending_counts), {kRows});
+        const Tensor lanes_t = ingress_field(io, offsetof(DecodeIngress, commit_lanes), {kRows});
+        const ops::KVCacheAppendPrefixExecutionEnvelope envelope{
+            .min_count = 0, .max_count = static_cast<std::uint32_t>(width)};
+        for (int slot = 0; slot < Text::sliding_layers; ++slot) {
+            const Tensor k = pending_plane(slot, false, kRows)
+                                 .view({Text::head_dim, Text::kv_heads, width, kRows});
+            const Tensor v = pending_plane(slot, true, kRows)
+                                 .view({Text::head_dim, Text::kv_heads, width, kRows});
+            ops::kv_cache_append_prefix(k, v, positions, counts, lanes_t, envelope,
+                                        rings->layer_view(static_cast<std::uint32_t>(slot)),
+                                        device.stream);
+        }
+    }
+
+    // Appends the pending taps of each of `rows` rows (feature_rows, [context_starts,
+    // context_ends)) to the assistant context of lane selectors[b], reading the ingress at `io`.
+    void append_pending_context(std::uint8_t* io, std::int32_t rows) {
+        const std::int32_t width = round_columns();
+        auto scope               = workspace.scope();
+        GatherBuffers gather     = allocate_gather<Variant>(workspace, width, rows);
+        ops::prepare_ragged_prefix(
+            pending_features, ingress_field(io, offsetof(DecodeIngress, feature_rows), {rows}),
+            ingress_field(io, offsetof(DecodeIngress, context_starts), {rows}),
+            ingress_field(io, offsetof(DecodeIngress, context_ends), {rows}), gather.features,
+            gather.positions, gather.counts, device.stream);
+        append_context(gather.features, gather.positions, gather.counts,
+                       ingress_field(io, offsetof(DecodeIngress, selectors), {rows}),
+                       ops::KVCacheAppendPrefixExecutionEnvelope{
+                           .min_count = 0, .max_count = static_cast<std::uint32_t>(width)});
+    }
+
+    // Appends counts[b] tap columns of features [taps * hidden, W, B] at positions [W,B] to the
+    // assistant context of lane lanes[b]: the feature projection and its norm, then per layer
+    // the context key (normed, RoPE) and value into the layer's ring.
+    void append_context(const Tensor& features, const Tensor& positions, const Tensor& counts,
+                        const Tensor& lanes_t, ops::KVCacheAppendPrefixExecutionEnvelope envelope) {
+        cudaStream_t stream                        = device.stream;
+        const typename Model::Assistant& assistant = *model.assistant;
+        constexpr std::int32_t kDim                = Assistant::head_dim;
+        constexpr std::int32_t kHeads              = Assistant::kv_heads;
+        const std::int32_t width                   = features.ne[1];
+        const std::int32_t rows                    = features.ne[2];
+        const std::int32_t columns                 = width * rows;
+        auto scope                                 = workspace.scope();
+        ContextBuffers b                           = allocate_context<Variant>(workspace, columns);
+        const std::array<ops::AffineProjection, 1> projection{
+            ops::AffineProjection{.weight = assistant.feature_projection, .out = b.projected}};
+        ops::fractional_linear(features.view({Assistant::taps * kD, columns}), projection, stream);
+        ops::rmsnorm(b.projected, assistant.context_norm, Assistant::rms_epsilon, false, b.context,
+                     stream);
+        for (int layer = 0; layer < Assistant::layers; ++layer) {
+            const auto& w = assistant.layers[static_cast<std::size_t>(layer)];
+            Variant::assistant_context(w.projection, b.context, b.key_raw, b.value, stream);
+            Tensor key_raw = b.key_raw.view({kDim, kHeads, columns});
+            Tensor key     = b.key.view({kDim, kHeads, columns});
+            ops::rmsnorm(key_raw, w.key_norm, Assistant::rms_epsilon, false, key, stream);
+            ops::rope(positions.view({columns}), kDim, Assistant::rope_theta, key, stream);
+            ops::kv_cache_append_prefix(
+                b.key.view({kDim, kHeads, width, rows}), b.value.view({kDim, kHeads, width, rows}),
+                positions, counts, lanes_t, envelope,
+                assistant_rings->layer_view(static_cast<std::uint32_t>(layer)), stream);
+        }
+    }
+
+    // A prefill span with assistant taps takes their buffer above its span buffers.
+    [[nodiscard]] SpanControl with_prefill_taps(const SpanControl& span) {
+        SpanControl out = span;
+        if (span.tap_columns > 0 && span.tap_dst.data == nullptr) {
+            out.tap_dst = workspace.alloc(DType::BF16, {Assistant::taps * kD, span.tap_columns});
+        }
+        return out;
+    }
+
+    // Appends a prefill span's taps (one row at positions[tap_first..]) to its lane's context.
+    void append_prefill_context(const SpanControl& span) {
+        if (span.tap_columns == 0 || span.deferred_commit) { return; }
+        const Tensor positions(static_cast<std::int32_t*>(span.positions.data) + span.tap_first,
+                               DType::I32, {span.tap_columns, 1});
+        const auto count = static_cast<std::uint32_t>(span.tap_columns);
+        append_context(
+            span.tap_dst.view({Assistant::taps * kD, span.tap_columns, 1}), positions,
+            span.context_counts, span.selectors,
+            ops::KVCacheAppendPrefixExecutionEnvelope{.min_count = count, .max_count = count});
+    }
+
+    // Copies the tap columns of `x` (the residual after a tap layer) into tap row `tap`.
+    void copy_tap(const SpanControl& span, const Tensor& x, int tap) {
+        const std::size_t row = static_cast<std::size_t>(kD) * sizeof(std::uint16_t);
+        auto* dst =
+            static_cast<std::uint8_t*>(span.tap_dst.data) + static_cast<std::size_t>(tap) * row;
+        const auto* src = static_cast<const std::uint8_t*>(x.data) +
+                          static_cast<std::size_t>(span.tap_first) * row;
+        CUDA_CHECK(cudaMemcpy2DAsync(dst, Assistant::taps * row, src, row, row,
+                                     static_cast<std::size_t>(span.tap_columns),
+                                     cudaMemcpyDeviceToDevice, device.stream));
+    }
+
+    // Commits the pending columns of `flushed` lanes outside a round: their sliding K/V and their
+    // assistant context. Each lane's latest round has resolved.
+    void flush_drafts(std::span<const std::uint32_t> flushed) {
+        if (flushed.empty()) { return; }
+        CUDA_CHECK(cudaEventSynchronize(flush_copied.get()));
+        const std::int32_t width = round_columns();
+        flush->pending_counts.fill(0);
+        flush->commit_lanes.fill(0);
+        std::int32_t rows = 0;
+        for (const std::uint32_t lane : flushed) {
+            LaneState& state = lanes[lane];
+            DraftPending& d  = state.draft;
+            if (!d.valid || d.count == 0) {
+                throw std::logic_error("a DFlash-2 flush needs a resolved pending round");
+            }
+            order_decode_after_checkpoint(state, lane);
+            const auto row             = static_cast<std::size_t>(d.row);
+            flush->commit_lanes[row]   = static_cast<std::int32_t>(lane);
+            flush->pending_counts[row] = static_cast<std::int32_t>(d.count);
+            for (std::int32_t i = 0; i < width; ++i) {
+                flush->commit_positions[static_cast<std::size_t>(i + width * d.row)] =
+                    static_cast<std::int32_t>(d.base) + i;
+            }
+            const auto compact             = static_cast<std::size_t>(rows++);
+            flush->selectors[compact]      = static_cast<std::int32_t>(lane);
+            flush->feature_rows[compact]   = d.row;
+            flush->context_starts[compact] = static_cast<std::int32_t>(d.base);
+            flush->context_ends[compact]   = static_cast<std::int32_t>(d.base + d.count);
+            d                              = {};
+        }
+        CUDA_CHECK(cudaMemcpyAsync(flush_device.data, flush, sizeof(DecodeIngress),
+                                   cudaMemcpyHostToDevice, device.stream));
+        CUDA_CHECK(cudaEventRecord(flush_copied.get(), device.stream));
+        auto* io = static_cast<std::uint8_t*>(flush_device.data);
+        commit_pending(io);
+        append_pending_context(io, rows);
+    }
+
+    // Flushes a finishing lane's pending round (a no-op without one).
+    void flush_lane(std::uint32_t lane) {
+        if (lanes[lane].draft.valid) { flush_drafts(std::span<const std::uint32_t>(&lane, 1)); }
     }
 
     // ------------------------------------------------------------------ the layer schedule
@@ -1664,6 +2326,13 @@ private:
                     Text::sliding_index(layer), span, b);
             }
             if (observer != nullptr) { observer->layer_output(layer, b.x); }
+            if (span.tap_columns > 0) {
+                for (int tap = 0; tap < Assistant::taps; ++tap) {
+                    if (Assistant::target_layer_ids[static_cast<std::size_t>(tap)] == layer) {
+                        copy_tap(span, b.x, tap);
+                    }
+                }
+            }
         }
     }
 
@@ -1676,22 +2345,27 @@ private:
         // Attention: centered input norm into the token codec, the four projections, the
         // weightless q/k norm with the query multiplier (and RoPE on sliding layers).
         ops::rmsnorm_token_int8(b.x, w.input_norm, kEps, true, x, nullptr, stream);
-        Variant::project_attention(w.attention, x, b.q, b.k, b.v, b.gate, stream);
+        // A verify span's sliding K/V lands in the pending rows: the next round commits the
+        // accepted columns (layout.h AssistantLayout).
+        const bool pending = !kGlobal && span.deferred_commit;
+        Tensor key         = pending ? pending_plane(slot, false, span.batch) : b.k;
+        Tensor value       = pending ? pending_plane(slot, true, span.batch) : b.v;
+        Variant::project_attention(w.attention, x, b.q, key, value, b.gate, stream);
         Tensor q4 = b.q.view({Text::head_dim, Text::query_heads, span.width, span.batch});
-        Tensor k4 = b.k.view({Text::head_dim, Text::kv_heads, span.width, span.batch});
-        Tensor v4 = b.v.view({Text::head_dim, Text::kv_heads, span.width, span.batch});
+        Tensor k4 = key.view({Text::head_dim, Text::kv_heads, span.width, span.batch});
+        Tensor v4 = value.view({Text::head_dim, Text::kv_heads, span.width, span.batch});
         ops::qk_rmsnorm_rope(span.positions, kEps, Text::query_scale,
                              kGlobal ? 0.0F : Text::rope_theta, q4, k4, stream);
         Tensor out4 = b.attention.view({Text::head_dim, Text::query_heads, span.width, span.batch});
         if constexpr (kGlobal) {
-            ops::gqa_attention(q4, k4, v4, span.positions, Tensor(), span.selectors, kScale,
-                               global_view(slot), global_envelope(span.max_visible), workspace,
-                               out4, stream);
+            ops::gqa_attention(q4, k4, v4, span.positions, span.valid_columns, span.selectors,
+                               kScale, global_view(slot), global_envelope(span.max_visible),
+                               workspace, out4, stream);
         } else {
             const CyclicKVCacheLayerView ring = rings->layer_view(static_cast<std::uint32_t>(slot));
-            ops::causal_swa(q4, k4, v4, span.positions, Tensor(), span.selectors, kScale, ring,
-                            workspace, out4, stream);
-            commit_ring(span, k4, v4, ring);
+            ops::causal_swa(q4, k4, v4, span.positions, span.valid_columns, span.selectors, kScale,
+                            ring, workspace, out4, stream);
+            if (!pending) { commit_ring(span, k4, v4, ring); }
         }
 
         // Gated output projection and the post-attention residual.

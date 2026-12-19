@@ -4,7 +4,8 @@
 // per-batch CUDA Graphs); a seeded default-sampling request (top_k 64) is reproducible; and a
 // continuation survives every state transaction: a retained lane continues at its frontier or
 // rewinds to its turn checkpoint, and a slot snapshot or an L2 image of that lane restores the same
-// state, so the next turn's greedy tokens are identical.
+// state, so the next turn's greedy tokens are identical. A DFlash-2 Engine repeats every check,
+// and an eager one's greedy tokens and scores are those of a cold prefill.
 //
 // Needs NINFER_MUSE_GLIMMER_WEIGHTS and about 18 GB of free device memory; skips otherwise.
 
@@ -73,17 +74,52 @@ void chat_answers_and_stops(ninfer::Engine& engine) {
     expect(result.content.find("Canberra") != std::string::npos, "chat did not answer Canberra");
 }
 
-void batch_invariant(ninfer::Engine& engine, std::uint32_t lanes) {
+// An eager DFlash-2 round verifies its columns with the arithmetic of one prefill span of them:
+// each greedy token and its score are bit for bit those a cold prefill of the prompt and the
+// tokens before it reads out.
+void expect_prefill_scores(ninfer::Engine& engine, const ninfer::GenerationResult& run) {
+    const auto& tokens = run.generated_token_ids;
+    const auto& scores = run.generated_token_logprobs;
+    expect(scores.size() == tokens.size(), "the DFlash-2 run did not score its tokens");
+    if (scores.size() != tokens.size()) { return; }
+    std::string differing;
+    for (std::size_t index = 1; index < tokens.size(); ++index) {
+        std::vector<ninfer::TokenId> ids = kPrompt;
+        ids.insert(ids.end(), tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(index));
+        ninfer::RequestOptions one = greedy(1, false);
+        one.execution.logprobs     = true;
+        const ninfer::GenerationResult cold =
+            engine.generate(engine.prepare_tokens(ids, false), one);
+        if (cold.generated_token_ids != std::vector<ninfer::TokenId>{tokens[index]} ||
+            cold.generated_token_logprobs != std::vector<float>{scores[index]}) {
+            differing += " " + std::to_string(index);
+        }
+    }
+    expect(differing.empty(), "DFlash-2 tokens differ from cold prefill at" + differing);
+}
+
+// A row's greedy tokens and scores alone and in batches of 2 .. lanes. Returns the solo run.
+ninfer::GenerationResult batch_invariant(ninfer::Engine& engine, std::uint32_t lanes) {
     constexpr std::uint32_t kOutputs = 48;
+    ninfer::RequestOptions scored    = greedy(kOutputs, false);
+    scored.execution.logprobs        = true;
     const ninfer::GenerationResult solo =
-        engine.generate(engine.prepare_tokens(kPrompt, false), greedy(kOutputs, false));
+        engine.generate(engine.prepare_tokens(kPrompt, false), scored);
     expect(solo.generated_token_ids.size() == kOutputs, "solo run is short");
+    if (solo.speculative.enabled) {
+        const ninfer::SpeculativeStats& stats = solo.speculative;
+        std::cout << "dflash solo: " << stats.rounds << " rounds, accepted "
+                  << stats.accepted_tokens << " of " << stats.drafted_tokens << " drafts, "
+                  << static_cast<double>(kOutputs) / static_cast<double>(stats.rounds)
+                  << " tokens per round\n";
+        expect(stats.accepted_tokens > 0, "the assistant's drafts were never accepted");
+    }
 
     for (std::uint32_t batch = 2; batch <= lanes; batch *= 2) {
         std::vector<ninfer::GenerationHandle> handles;
         for (std::uint32_t row = 0; row < batch; ++row) {
             handles.push_back(
-                engine.submit(engine.prepare_tokens(kPrompt, false), greedy(kOutputs, false),
+                engine.submit(engine.prepare_tokens(kPrompt, false), scored,
                               std::chrono::steady_clock::now() + std::chrono::minutes(5), {}));
         }
         std::vector<ninfer::GenerationResult> rows(batch);
@@ -93,11 +129,13 @@ void batch_invariant(ninfer::Engine& engine, std::uint32_t lanes) {
         }
         for (auto& waiter : waiters) { waiter.join(); }
         for (std::uint32_t row = 0; row < batch; ++row) {
-            expect(rows[row].generated_token_ids == solo.generated_token_ids,
+            expect(rows[row].generated_token_ids == solo.generated_token_ids &&
+                       rows[row].generated_token_logprobs == solo.generated_token_logprobs,
                    "batch " + std::to_string(batch) + " row " + std::to_string(row) +
                        " differs from the solo run");
         }
     }
+    return solo;
 }
 
 // Default sampling (temperature 1, top_k 64, top_p 0.95) with a seed: the same seed draws the same
@@ -223,8 +261,33 @@ void turn_checkpoint(ninfer::Engine& engine, const std::filesystem::path& scratc
     erase_all(engine, lanes);
 }
 
+ninfer::EngineOptions engine_options(const char* weights, std::uint32_t lanes) {
+    ninfer::EngineOptions options;
+    options.artifact_path                      = weights;
+    options.max_context                        = 8192;
+    options.kv_capacity                        = ninfer::KvCapacityPolicy::explicit_capacity(16384);
+    options.max_concurrency                    = lanes;
+    options.prefill_chunk                      = 2048;
+    options.continuation_cache.tiers           = ninfer::ContinuationCacheTiers::L1L2;
+    options.continuation_cache.l2_capacity_mib = 2048;
+    options.use_cuda_graph                     = true;
+    return options;
+}
+
+void continuation_transactions(ninfer::Engine& engine, std::uint32_t lanes) {
+    const std::filesystem::path scratch =
+        std::filesystem::temp_directory_path() / "ninfer_muse_glimmer_engine_real";
+    std::filesystem::create_directories(scratch);
+    append_at_frontier(engine, scratch, lanes);
+    turn_checkpoint(engine, scratch, lanes);
+    std::filesystem::remove_all(scratch);
+}
+
 } // namespace
 
+// DFlash-2 decode (three drafts per round) repeats every check on its own Engine, and its
+// continuations carry the assistant's context through every transaction. An eager DFlash-2
+// Engine's greedy run scores exactly like cold prefill (expect_prefill_scores).
 int main() {
     const char* weights = std::getenv("NINFER_MUSE_GLIMMER_WEIGHTS");
     if (weights == nullptr || *weights == '\0' || !std::filesystem::exists(weights)) {
@@ -233,29 +296,41 @@ int main() {
     }
     try {
         constexpr std::uint32_t kLanes = 4;
-        ninfer::EngineOptions options;
-        options.artifact_path            = weights;
-        options.max_context              = 8192;
-        options.kv_capacity              = ninfer::KvCapacityPolicy::explicit_capacity(16384);
-        options.max_concurrency          = kLanes;
-        options.prefill_chunk            = 2048;
-        options.continuation_cache.tiers = ninfer::ContinuationCacheTiers::L1L2;
-        options.continuation_cache.l2_capacity_mib = 2048;
-        options.use_cuda_graph                     = true;
-        ninfer::Engine engine(options);
-        expect(engine.load_summary().target == "muse_glimmer_1_5_30b", "wrong target");
-        expect(engine.memory_summary().kv_cache == ninfer::KvCacheStorage::FractionalQ4Group32,
-               "the default global KV is not fq4g32");
+        {
+            ninfer::Engine engine(engine_options(weights, kLanes));
+            expect(engine.load_summary().target == "muse_glimmer_1_5_30b", "wrong target");
+            expect(engine.memory_summary().kv_cache == ninfer::KvCacheStorage::FractionalQ4Group32,
+                   "the default global KV is not fq4g32");
 
-        chat_answers_and_stops(engine);
-        batch_invariant(engine, kLanes);
-        seeded_sampling(engine);
-        const std::filesystem::path scratch =
-            std::filesystem::temp_directory_path() / "ninfer_muse_glimmer_engine_real";
-        std::filesystem::create_directories(scratch);
-        append_at_frontier(engine, scratch, kLanes);
-        turn_checkpoint(engine, scratch, kLanes);
-        std::filesystem::remove_all(scratch);
+            chat_answers_and_stops(engine);
+            (void)batch_invariant(engine, kLanes);
+            seeded_sampling(engine);
+            continuation_transactions(engine, kLanes);
+        }
+        const auto dflash = [&](std::uint32_t lanes, bool graphs) {
+            ninfer::EngineOptions options    = engine_options(weights, lanes);
+            options.vision_mode              = ninfer::VisionMode::Off;
+            options.speculative.backend      = ninfer::SpeculativeBackend::DFlash;
+            options.speculative.draft_tokens = 3;
+            options.use_cuda_graph           = graphs;
+            if (lanes == 1) {
+                options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(8192);
+            }
+            return options;
+        };
+        {
+            ninfer::Engine engine(dflash(kLanes, true));
+            chat_answers_and_stops(engine);
+            (void)batch_invariant(engine, kLanes);
+            seeded_sampling(engine);
+            continuation_transactions(engine, kLanes);
+        }
+        {
+            // Eager rounds launch the global attention for each round's own visible keys, as a
+            // cold prefill does; a captured profile splits them for its envelope instead.
+            ninfer::Engine engine(dflash(1, false));
+            expect_prefill_scores(engine, batch_invariant(engine, 1));
+        }
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

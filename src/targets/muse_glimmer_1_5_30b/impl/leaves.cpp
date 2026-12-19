@@ -32,4 +32,38 @@ void Variant::feed_forward(const FeedForwardPayload& weights, const ops::TokenIn
     ops::fractional_linear(product, jobs, stream);
 }
 
+void Variant::assistant_attention(const AssistantProjectionPayload& weights, const Tensor& x,
+                                  Tensor& query, Tensor& key, Tensor& value, cudaStream_t stream) {
+    const std::array<ops::AffineProjection, 3> jobs{
+        ops::AffineProjection{.weight = weights.query, .out = query},
+        ops::AffineProjection{.weight = weights.key, .out = key},
+        ops::AffineProjection{.weight = weights.value, .out = value},
+    };
+    ops::fractional_linear(x, jobs, stream);
+}
+
+void Variant::assistant_context(const AssistantProjectionPayload& weights, const Tensor& context,
+                                Tensor& key, Tensor& value, cudaStream_t stream) {
+    const std::array<ops::AffineProjection, 2> jobs{
+        ops::AffineProjection{.weight = weights.key, .out = key},
+        ops::AffineProjection{.weight = weights.value, .out = value},
+    };
+    ops::fractional_linear(context, jobs, stream);
+}
+
+void Variant::assistant_output(const AssistantProjectionPayload& weights, const Tensor& attention,
+                               Tensor& out, cudaStream_t stream) {
+    const std::array<ops::AffineProjection, 1> jobs{
+        ops::AffineProjection{.weight = weights.output, .out = out}};
+    ops::fractional_linear(attention, jobs, stream);
+}
+
+void Variant::assistant_feed_forward(const AssistantProjectionPayload& weights, const Tensor& x,
+                                     Tensor& mlp, Tensor& out, cudaStream_t stream) {
+    ops::fractional_linear_swiglu(x, weights.gate, weights.up, mlp, stream);
+    const std::array<ops::AffineProjection, 1> jobs{
+        ops::AffineProjection{.weight = weights.down, .out = out}};
+    ops::fractional_linear(mlp, jobs, stream);
+}
+
 } // namespace ninfer::targets::muse_glimmer_1_5_30b::detail

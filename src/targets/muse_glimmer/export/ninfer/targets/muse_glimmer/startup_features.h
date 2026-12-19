@@ -39,6 +39,10 @@ inline constexpr std::uint32_t kMaximumAssistantDraftTokens = 15;
             speculative.draft_tokens > kMaximumAssistantDraftTokens) {
             throw std::invalid_argument("DFlash-2 draft window must be in [1,15]");
         }
+        if (speculative.proposal_head != ProposalHead::Full) {
+            throw std::invalid_argument(
+                "the Muse Glimmer DFlash-2 assistant drafts with the full output head");
+        }
         break;
     case SpeculativeBackend::Mtp:
     case SpeculativeBackend::DSpark:

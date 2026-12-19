@@ -10,9 +10,12 @@
 #include "core/paged_kv_cache.h"
 #include "core/paged_kv_layers.h"
 #include "ninfer/ops/affine_linear.h"
+#include "ninfer/ops/candidate_path.h"
 #include "ninfer/ops/causal_swa.h"
 #include "ninfer/ops/gqa_attention.h"
 #include "ninfer/ops/sampling.h"
+#include "ninfer/ops/speculative_round.h"
+#include "ninfer/ops/swa.h"
 #include "ninfer/ops/token_logprobs.h"
 #include "ninfer/types.h"
 #include "runtime/contract/kv_codec.h"
@@ -22,6 +25,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace ninfer::targets::muse_glimmer::detail {
@@ -64,9 +68,16 @@ struct PlanInputs {
     bool use_cuda_graph = true;
 };
 
+// A DFlash-2 round verifies the anchor and K <= 15 drafts: W = K + 1 <= 16 columns per row.
+inline constexpr std::int32_t kMaximumRoundColumns = 16;
+inline constexpr std::size_t kRoundCells =
+    static_cast<std::size_t>(kMaximumRoundColumns) * kMaximumConcurrency;
+
 // Decode-round ingress, one pinned host copy and one device mirror at a fixed address (the
 // address a captured decode graph reads). Rows are compact batch rows.
 struct DecodeIngress {
+    // A plain round: the token, its position (the execution frontier) and lane of each row. A
+    // DFlash-2 round reads the same three as the anchor, its position L and the lane.
     std::array<std::int32_t, kMaximumConcurrency> tokens{};
     std::array<std::int32_t, kMaximumConcurrency> positions{};
     std::array<std::int32_t, kMaximumConcurrency> selectors{};
@@ -74,13 +85,42 @@ struct DecodeIngress {
     std::array<std::int32_t, kMaximumConcurrency> commit_counts{};
     std::array<std::int32_t, kMaximumConcurrency> logical_positions{};
     std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
+
+    // DFlash-2 rounds (W is the engine's fixed round width; [W,B] arrays are column-major with
+    // stride W per row).
+    std::array<std::int32_t, kMaximumConcurrency> valid_columns{}; // V: verified columns
+    std::array<std::int32_t, kMaximumConcurrency> draft_extents{}; // V - 1
+    std::array<std::int32_t, kMaximumConcurrency> block_columns{}; // the drafter block: 16
+    // The previous round's pending row holding this row's lane's target taps, and the context
+    // positions [start, end) they cover (start == end: none).
+    std::array<std::int32_t, kMaximumConcurrency> feature_rows{};
+    std::array<std::int32_t, kMaximumConcurrency> context_starts{};
+    std::array<std::int32_t, kMaximumConcurrency> context_ends{};
+    std::array<std::int32_t, kRoundCells> verify_positions{}; // [W,B]: L + min(i, V - 1)
+    // Indexed by the previous round's rows: each pending row's lane, the columns of it that
+    // commit to the sliding rings (zero: none) and their positions [W,8].
+    std::array<std::int32_t, kMaximumConcurrency> commit_lanes{};
+    std::array<std::int32_t, kMaximumConcurrency> pending_counts{};
+    std::array<std::int32_t, kRoundCells> commit_positions{};
 };
 
-// Prefill ingress (I32): tokens [chunk], positions [chunk], then the selector and the ring commit
-// count of the chunk.
+// Prefill ingress (I32): tokens [chunk], positions [chunk], then the selector, the ring commit
+// count of the chunk and the number of its columns that append to the assistant's context.
 [[nodiscard]] inline std::int32_t prefill_io_ints(std::uint32_t prefill_chunk) noexcept {
-    return static_cast<std::int32_t>(2U * prefill_chunk + 2U);
+    return static_cast<std::int32_t>(2U * prefill_chunk + 3U);
 }
+
+// The DFlash-2 state. The assistant's context rings hold its per-layer K/V of the target taps
+// below each lane's frontier (8 heads, the 2048-row window). A round's verified columns stay
+// pending until the next round knows how many the executor accepted: their sliding-layer K/V
+// (committing them in-round would overwrite ring rows a shorter acceptance still reads) and
+// their target taps, both indexed by the round's batch row.
+struct AssistantLayout {
+    CyclicKVCacheLayout rings;
+    TensorRegion pending_kv;       // BF16 [kv_size, W, 8, 2 * sliding_layers]: K, V per layer
+    TensorRegion pending_features; // BF16 [taps * hidden, W, 8]
+    LayoutRegion flush_ingress;    // DecodeIngress of an eager flush
+};
 
 template <class Text>
 struct PersistentLayout {
@@ -89,10 +129,18 @@ struct PersistentLayout {
     TensorRegion token_counts;   // I32 [vocab_rows, lanes]
     TensorRegion prefill_io;     // I32 [prefill_io_ints]
     LayoutRegion decode_ingress; // DecodeIngress
-    // ops::LogprobRecord [lanes]: the scores of a round's readout columns.
+    // ops::LogprobRecord [lanes * W]: the scores of a round's readout columns.
     LayoutRegion logprob_records;
+    std::optional<AssistantLayout> assistant;
     std::size_t bytes = 0;
 };
+
+// Columns of one decode round per row: 1, or the anchor and the drafts of a DFlash-2 round.
+[[nodiscard]] inline std::int32_t round_width(const PlanInputs& inputs) noexcept {
+    return inputs.features.assistant
+               ? static_cast<std::int32_t>(inputs.features.assistant_draft_tokens) + 1
+               : 1;
+}
 
 // Planes per global layer: K and V codes, then for fq4g32 their (scale, offset) metadata.
 [[nodiscard]] inline std::size_t planes_per_global_layer(const KvCodec& codec) noexcept {
@@ -124,13 +172,14 @@ template <class Text>
     return spec;
 }
 
-template <class Text>
+template <class Text, class Assistant>
 [[nodiscard]] PersistentLayout<Text> plan_persistent(const PlanInputs& inputs,
                                                      std::uint32_t page_groups) {
     using Geometry = LaneStateGeometry<Text>;
     LayoutBuilder builder;
     PersistentLayout<Text> layout;
     const auto lanes    = static_cast<std::int32_t>(inputs.max_concurrency);
+    const auto width    = round_width(inputs);
     layout.rings        = plan_cyclic_kv_cache(builder, Text::sliding_layers, Geometry::ring_rows,
                                                Text::kv_heads, Text::head_dim, lanes);
     layout.pool         = plan_paged_kv_pool(builder, global_pool_spec<Text>(inputs, page_groups));
@@ -140,8 +189,24 @@ template <class Text>
                                            "muse glimmer prefill ingress");
     layout.decode_ingress = builder.add(sizeof(DecodeIngress), 256, "muse glimmer decode ingress");
     layout.logprob_records =
-        builder.add(sizeof(ops::LogprobRecord) * static_cast<std::size_t>(lanes), 256,
+        builder.add(sizeof(ops::LogprobRecord) * static_cast<std::size_t>(lanes * width), 256,
                     "muse glimmer round log probability records");
+    if (inputs.features.assistant) {
+        constexpr auto rows = static_cast<std::int32_t>(kMaximumConcurrency);
+        static_assert(Assistant::sliding_window == static_cast<int>(Geometry::ring_rows));
+        AssistantLayout& assistant = layout.assistant.emplace();
+        assistant.rings =
+            plan_cyclic_kv_cache(builder, Assistant::layers, Assistant::sliding_window,
+                                 Assistant::kv_heads, Assistant::head_dim, lanes);
+        assistant.pending_kv =
+            builder.add_tensor(DType::BF16, {Text::kv_size, width, rows, 2 * Text::sliding_layers},
+                               256, "muse glimmer pending sliding K/V");
+        assistant.pending_features =
+            builder.add_tensor(DType::BF16, {Assistant::taps * Text::hidden, width, rows}, 256,
+                               "muse glimmer pending assistant taps");
+        assistant.flush_ingress =
+            builder.add(sizeof(DecodeIngress), 256, "muse glimmer assistant flush ingress");
+    }
     layout.bytes = builder.finish(256, "muse glimmer persistent state");
     return layout;
 }
@@ -205,11 +270,146 @@ template <class Text>
 // `reserved` bytes and takes its scratch above them. A captured round's addresses are the replayed
 // ones (the workspace is empty at capture and at every round), so the view recorded at capture
 // serves every replay.
+// A DFlash-2 round's readout is every verified column (W per row, C = W * B), its tokens are the
+// licensed tokens [W,B] and `counts` [B] the licensed count of each row.
 struct RoundReadout {
     Tensor logits;
     Tensor tokens;
-    std::size_t reserved = 0;
+    Tensor counts;
+    std::int32_t cols_per_row = 1;
+    std::size_t reserved      = 0;
 };
+
+// ------------------------------------------------------------------ DFlash-2 buffers
+
+// A round's device results after the span buffers: the licensed counts and accepted drafts [B],
+// the target verify ids [W,B] and the drafts [K,B].
+struct RoundTail {
+    Tensor counts;
+    Tensor accepted;
+    Tensor verify_ids;
+    Tensor drafts;
+};
+
+template <class Arena>
+[[nodiscard]] RoundTail allocate_round_tail(Arena& arena, std::int32_t width, std::int32_t batch) {
+    RoundTail out;
+    out.counts     = arena.alloc(DType::I32, {batch});
+    out.accepted   = arena.alloc(DType::I32, {batch});
+    out.verify_ids = arena.alloc(DType::I32, {width, batch});
+    out.drafts     = arena.alloc(DType::I32, {width - 1, batch});
+    return out;
+}
+
+// One context append of `columns` tap columns: the feature projection, its norm, and one layer's
+// raw and normed key and its value at a time.
+struct ContextBuffers {
+    Tensor projected, context, key_raw, key, value;
+};
+
+template <class Variant, class Arena>
+[[nodiscard]] ContextBuffers allocate_context(Arena& arena, std::int32_t columns) {
+    using A = typename Variant::AssistantConfig;
+    ContextBuffers out;
+    out.projected = arena.alloc(DType::BF16, {A::hidden, columns});
+    out.context   = arena.alloc(DType::BF16, {A::hidden, columns});
+    out.key_raw   = arena.alloc(DType::BF16, {A::kv_size, columns});
+    out.key       = arena.alloc(DType::BF16, {A::kv_size, columns});
+    out.value     = arena.alloc(DType::BF16, {A::kv_size, columns});
+    return out;
+}
+
+// A round's gather of each row's pending taps into a compact [taps * hidden, W, B] batch.
+struct GatherBuffers {
+    Tensor features, positions, counts;
+};
+
+template <class Variant, class Arena>
+[[nodiscard]] GatherBuffers allocate_gather(Arena& arena, std::int32_t width, std::int32_t batch) {
+    using A = typename Variant::AssistantConfig;
+    GatherBuffers out;
+    out.features  = arena.alloc(DType::BF16, {A::taps * A::hidden, width, batch});
+    out.positions = arena.alloc(DType::I32, {width, batch});
+    out.counts    = arena.alloc(DType::I32, {batch});
+    return out;
+}
+
+// The drafter block of 16 columns per row: its ids, positions and residual stream.
+struct BlockBuffers {
+    Tensor ids, positions, x;
+};
+
+template <class Variant, class Arena>
+[[nodiscard]] BlockBuffers allocate_block(Arena& arena, std::int32_t batch) {
+    using A = typename Variant::AssistantConfig;
+    BlockBuffers out;
+    out.ids       = arena.alloc(DType::I32, {A::block_size, batch});
+    out.positions = arena.alloc(DType::I32, {A::block_size, batch});
+    out.x         = arena.alloc(DType::BF16, {A::hidden, A::block_size * batch});
+    return out;
+}
+
+// One assistant sublayer over the block: the normed input, its convolution coefficients and
+// convolved input, the mixer's intermediates and its output before the post convolution.
+struct SublayerBuffers {
+    Tensor hidden, coefficients, convolved, output;
+    Tensor query_raw, key_raw, value, query, key, attention; // attention sublayer
+    Tensor mlp;                                              // feed-forward sublayer
+};
+
+template <class Variant, class Arena>
+[[nodiscard]] SublayerBuffers allocate_sublayer(Arena& arena, std::int32_t columns,
+                                                bool attention) {
+    using A = typename Variant::AssistantConfig;
+    SublayerBuffers out;
+    out.hidden       = arena.alloc(DType::BF16, {A::hidden, columns});
+    out.coefficients = arena.alloc(DType::BF16, {A::conv_projection, columns});
+    out.convolved    = arena.alloc(DType::BF16, {A::hidden, columns});
+    out.output       = arena.alloc(DType::BF16, {A::hidden, columns});
+    if (attention) {
+        out.query_raw = arena.alloc(DType::BF16, {A::query_size, columns});
+        out.key_raw   = arena.alloc(DType::BF16, {A::kv_size, columns});
+        out.value     = arena.alloc(DType::BF16, {A::kv_size, columns});
+        out.query     = arena.alloc(DType::BF16, {A::query_size, columns});
+        out.key       = arena.alloc(DType::BF16, {A::kv_size, columns});
+        out.attention = arena.alloc(DType::BF16, {A::query_size, columns});
+    } else {
+        out.mlp = arena.alloc(DType::BF16, {A::intermediate, columns});
+    }
+    return out;
+}
+
+// The proposal readout of K columns per row: the packed rows 1..K, their final norm, the raw
+// head logits and the top-16 candidates.
+struct ProposalBuffers {
+    Tensor packed, hidden, logits, values, indices;
+};
+
+template <class Variant, class Arena>
+[[nodiscard]] ProposalBuffers allocate_proposal(Arena& arena, std::int32_t proposals) {
+    using Text = typename Variant::TextConfig;
+    using A    = typename Variant::AssistantConfig;
+    ProposalBuffers out;
+    out.packed  = arena.alloc(DType::BF16, {A::hidden, proposals});
+    out.hidden  = arena.alloc(DType::BF16, {A::hidden, proposals});
+    out.logits  = arena.alloc(DType::BF16, {Text::vocab_rows, proposals});
+    out.values  = arena.alloc(DType::FP32, {A::selector_top_k, proposals});
+    out.indices = arena.alloc(DType::I32, {A::selector_top_k, proposals});
+    return out;
+}
+
+// The assistant context columns a prefill chunk can append: those within the window of the next
+// exported frontier, at most the window rows a later query reads.
+[[nodiscard]] inline std::int32_t prefill_context_columns(const PlanInputs& inputs) noexcept {
+    return static_cast<std::int32_t>(
+        std::min<std::uint32_t>(inputs.prefill_chunk, ops::kCausalSwaWindow - 1U));
+}
+
+// Rows of one token_logprobs call over a round of W columns per row.
+[[nodiscard]] inline std::int32_t logprob_rows_per_call(std::int32_t width) noexcept {
+    return std::min<std::int32_t>(ops::kTokenLogprobsMaxRows,
+                                  ops::kTokenLogprobsMaxColumns / width);
+}
 
 // The global layers' attention envelope of a span whose largest final position plus one is
 // `visible`.
@@ -247,15 +447,84 @@ template <class Variant>
            span_op_bytes<Variant>(inputs, min_width, max_width, batch, readout) + 4096U;
 }
 
+// The drafter's attention envelope: every block starts at a frontier in [0, capacity).
+[[nodiscard]] inline ops::SwaContextExecutionEnvelope
+assistant_envelope(std::uint32_t max_frontier) noexcept {
+    return ops::SwaContextExecutionEnvelope{.min_context = 0, .max_context = max_frontier};
+}
+
+// Workspace of one DFlash-2 round of B rows, in the order the round allocates it: the verify
+// span and its readout over all W * B columns, the round's results, then in turn the tap gather
+// with its context append and the drafter block (one sublayer at a time, then the proposal
+// readout), and the largest Op workspace above them.
+template <class Variant>
+[[nodiscard]] std::size_t round_workspace_bytes(const PlanInputs& inputs, std::int32_t batch) {
+    using Text                 = typename Variant::TextConfig;
+    using A                    = typename Variant::AssistantConfig;
+    const std::int32_t width   = round_width(inputs);
+    const std::int32_t columns = width * batch;
+    const std::int32_t drafts  = (width - 1) * batch;
+    const std::int32_t block   = A::block_size * batch;
+    WorkspaceLayoutBuilder builder;
+    (void)allocate_span<Variant>(builder, width, batch, columns);
+    (void)allocate_round_tail(builder, width, batch);
+    {
+        auto scope = builder.scope();
+        (void)allocate_gather<Variant>(builder, width, batch);
+        (void)allocate_context<Variant>(builder, columns);
+    }
+    {
+        auto scope = builder.scope();
+        (void)allocate_block<Variant>(builder, batch);
+        {
+            auto sublayer = builder.scope();
+            (void)allocate_sublayer<Variant>(builder, block, true);
+        }
+        {
+            auto sublayer = builder.scope();
+            (void)allocate_sublayer<Variant>(builder, block, false);
+        }
+        (void)allocate_proposal<Variant>(builder, drafts);
+    }
+    const std::int32_t scored = logprob_rows_per_call(width) * width;
+    const std::size_t ops =
+        std::max({span_op_bytes<Variant>(inputs, width, width, batch, std::min(columns, scored)),
+                  ops::swa_workspace_capacity_bytes(assistant_envelope(inputs.capacity),
+                                                    A::block_size, A::block_size, batch),
+                  ops::top_k_logits_workspace_capacity_bytes(drafts),
+                  ops::candidate_path_select_workspace_capacity_bytes(drafts),
+                  ops::speculative_accept_matched_drafts_workspace_capacity_bytes(Text::vocab_rows,
+                                                                                  width, batch)});
+    return builder.peak_bytes(256) + ops + 4096U;
+}
+
+// Workspace of a prefill chunk: its span, then with the assistant the taps of the columns it
+// appends to the assistant's context and that append.
+template <class Variant>
+[[nodiscard]] std::size_t prefill_workspace_bytes(const PlanInputs& inputs) {
+    using A          = typename Variant::AssistantConfig;
+    const auto chunk = static_cast<std::int32_t>(inputs.prefill_chunk);
+    if (!inputs.features.assistant) {
+        return span_workspace_bytes<Variant>(inputs, 1, chunk, 1, 1);
+    }
+    const std::int32_t context = prefill_context_columns(inputs);
+    WorkspaceLayoutBuilder builder;
+    (void)allocate_span<Variant>(builder, chunk, 1, 1);
+    (void)builder.alloc(DType::BF16, {A::taps * A::hidden, context});
+    (void)allocate_context<Variant>(builder, context);
+    return builder.peak_bytes(256) + span_op_bytes<Variant>(inputs, 1, chunk, 1, 1) + 4096U;
+}
+
 template <class Variant>
 [[nodiscard]] std::size_t workspace_bytes(const PlanInputs& inputs) {
-    const auto chunk   = static_cast<std::int32_t>(inputs.prefill_chunk);
     const auto lanes   = static_cast<std::int32_t>(inputs.max_concurrency);
     std::size_t decode = 0;
     for (std::int32_t batch = 1; batch <= lanes; ++batch) {
-        decode = std::max(decode, span_workspace_bytes<Variant>(inputs, 1, 1, batch, batch));
+        decode = std::max(decode, inputs.features.assistant
+                                      ? round_workspace_bytes<Variant>(inputs, batch)
+                                      : span_workspace_bytes<Variant>(inputs, 1, 1, batch, batch));
     }
-    return std::max(span_workspace_bytes<Variant>(inputs, 1, chunk, 1, 1), decode);
+    return std::max(prefill_workspace_bytes<Variant>(inputs), decode);
 }
 
 } // namespace ninfer::targets::muse_glimmer::detail

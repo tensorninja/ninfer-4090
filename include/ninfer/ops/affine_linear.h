@@ -73,11 +73,14 @@ void fractional_linear(const Tensor& x, std::span<const AffineProjection> jobs,
                        cudaStream_t stream);
 
 /**
- * Op: two fractional_linear TokenInt8 projections of the same shape, followed
- * by BF16(silu(BF16(gate X)) * BF16(up X)). Write only this BF16 [N,T]
- * product. As in swiglu_token_int8, the product is the next codec's input.
+ * Op: two fractional_linear projections of the same shape, followed by
+ * BF16(silu(BF16(gate X)) * BF16(up X)). Write only this BF16 [N,T] product.
+ * The TokenInt8 overload feeds the next codec as swiglu_token_int8 does; the
+ * BF16 overload is the A16 peer with the BF16 overload's profile.
  */
 void fractional_linear_swiglu(const TokenInt8& x, const Weight& gate, const Weight& up, Tensor& out,
+                              cudaStream_t stream);
+void fractional_linear_swiglu(const Tensor& x, const Weight& gate, const Weight& up, Tensor& out,
                               cudaStream_t stream);
 
 /**

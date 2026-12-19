@@ -129,6 +129,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/rope.cu
   ops/launcher/sampling.cu
   ops/launcher/sampling_top64.cu
+  ops/launcher/speculative_matched_top64.cu
   ops/launcher/scalar.cu
   ops/launcher/scatter.cu
   ops/launcher/short_conv.cu

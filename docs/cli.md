@@ -43,7 +43,8 @@ GPU residency is frozen when the Engine starts:
 
 - no `--spec` omits every drafter's weights and state and the optimized proposal head;
 - `--spec mtp` loads only MTP, `--spec dflash` loads only the text-only DFlash drafter (the
-  35B-A3B companion, or DFlash 2 on a 27B artifact converted with `--dflash`), and `--spec dspark`
+  35B-A3B companion, DFlash 2 on a 27B artifact converted with `--dflash`, or the Muse Glimmer
+  1.5 30B DFlash-2 assistant), and `--spec dspark`
   loads only the Inkling 2 Mini DSpark drafter;
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - `--vision off` omits the encoder weights, the Vision scratch phase, and the frozen
@@ -178,7 +179,8 @@ unchanged artifacts for fingerprinting.
 ## Speculative decoding
 
 Speculative decoding is disabled by default. Select MTP with one to five draft positions, or the
-text-only DFlash backend with one to seven on Qwen3.8-27B and one to fifteen on Qwen3.6-35B-A3B.
+text-only DFlash backend with one to seven on Qwen3.8-27B and one to fifteen on Qwen3.6-35B-A3B
+and Muse Glimmer 1.5 30B.
 `--lm-head-draft` selects the optimized proposal head and requires a selected backend:
 
 ```bash
@@ -254,6 +256,26 @@ reads more experts, so three draft tokens is the measured recommendation for bot
 concurrent requests ([results](performance.md#inkling2_mini)). Greedy output is the same with or
 without DSpark.
 
+Muse Glimmer 1.5 30B drafts with its DFlash-2 assistant, a five-layer block drafter with a block
+of sixteen. It reads five target hidden-state taps over the last 2,048 positions. It accepts one
+to fifteen draft tokens, drafts with the full output head, and rejects `--lm-head-draft`. Start it
+with `--vision off`:
+
+```bash
+./build/apps/ninfer models/muse_glimmer_1_5_30b.ninfer \
+  --prompt "Write a short explanation of speculative decoding." \
+  --max-context 16384 --max-new 512 --reasoning-effort low --vision off \
+  --spec dflash --draft-tokens 11
+```
+
+Use eleven draft tokens for one to four concurrent requests and seven for eight. On an RTX 4090
+with `fq4g32` KV, a 977-token prompt and 2,048 sampled thinking tokens, plain decode commits 60.6,
+237 and 459 tok/s at one, four and eight requests. Eleven draft tokens commit 224 tok/s for one
+request and 756 for four, 3.7 and 3.2 times plain. Seven commits 1,063 tok/s at eight requests,
+2.3 times plain. At eight requests a round with eleven draft tokens takes 37.2 ms and a round with
+seven takes 30.4 ms, which cancels the extra accepted tokens. Each point is one sampled run per
+request, so depths within about 10% of each other are not distinguishable.
+
 ## Common options
 
 | Option | Meaning | Default |
@@ -265,7 +287,7 @@ without DSpark.
 | `--device N` | CUDA device index | `0` |
 | `--kv-dtype bf16\|int8\|rk8v4\|rk4v4\|rk2v4-e8\|fq4g32` | KV-cache storage; the Hadamard-rotated modes trade key/value precision for capacity. Muse Glimmer accepts only `fq4g32` and `bf16` | `fq4g32` for Muse Glimmer, `bf16` otherwise |
 | `--spec mtp\|dflash\|dspark` | speculative backend | off |
-| `--draft-tokens N` | MTP `1..5` (`1..3` on Qwen4-35B-A3B); DFlash `1..7` on 27B, `1..15` on 35B-A3B; DSpark `1..7` | unset |
+| `--draft-tokens N` | MTP `1..5` (`1..3` on Qwen4-35B-A3B); DFlash `1..7` on 27B, `1..15` on 35B-A3B and Muse Glimmer; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | dynamic; on when the lease does not fit the KV pool; off with DFlash, on Qwen3.6-35B-A3B, or without Vision weights |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |

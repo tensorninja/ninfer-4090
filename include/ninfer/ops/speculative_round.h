@@ -157,6 +157,49 @@ void speculative_accept_block_drafts(const Tensor& target_logits, const Tensor& 
                                      const SamplingConfig* draft_configs, WorkspaceArena& workspace,
                                      cudaStream_t stream);
 
+// Caller-owned transient capacity of speculative_accept_matched_drafts for W in [2,max_columns]
+// and B in [1,max_batch] over the fixed token_domain profile; invalid domains throw.
+[[nodiscard]] std::size_t speculative_accept_matched_drafts_workspace_capacity_bytes(
+    std::int32_t token_domain, std::int32_t max_columns, std::int32_t max_batch);
+
+/**
+ * Op: speculative_accept_matched_drafts
+ *
+ * Verifies a block of drafts by drawing each target column as plain Top64 decode draws it, and
+ * accepts the drafts that equal the draws (matched speculative sampling: the licensed tokens have
+ * the distribution of token-by-token decode, and its values for a fixed seed on equal logits).
+ *
+ * Logical shapes:
+ *   logits is contiguous BF16 or FP32 [physical_rows,W,B]: column j of row b holds the target's
+ *   logits after verify_ids[j,b]. verify_ids is I32 [W,B] = [anchor, d_1..d_{W-1}] per row.
+ *   valid_columns is I32 [B] with each V_b in [1,W]; lengths is I32 [B], the anchor's position
+ *   L_b. licensed_tokens is I32 [W,B]; licensed_counts and accepted are I32 [B]. configs is a
+ *   device SamplingConfig[B]. 2<=W<=16, 1<=B<=8, token_domain in [1,min(physical_rows,
+ *   kSamplerTop64MaxTokenDomain)].
+ *
+ * Draws (j < V_b):
+ *   t_j = sample(Top64) of column j under configs[b], with the penalty counts of
+ *   configs[b].token_counts plus d_1..d_j, and the key (seed, L_b+j+1, kSamplePurposeDecode).
+ *   A greedy row (temperature<=0) takes t_j = min argmax_{v<token_domain} logits[v,j,b].
+ *
+ * Effects:
+ *   A_b is the largest A < V_b with d_{i+1} == t_i for every i < A. licensed_tokens[0..A_b,b] =
+ *   t_0..t_{A_b} (the accepted drafts, then the correction or bonus); the rest of the column is
+ *   zero. licensed_counts[b] = A_b+1, accepted[b] = A_b. A stochastic row increments
+ *   configs[b].token_counts once per licensed token when that pointer is non-null. Columns at or
+ *   past V_b are never read. Every other input is unchanged.
+ *
+ * Workspace:
+ *   Caller-owned transient storage of
+ *   speculative_accept_matched_drafts_workspace_capacity_bytes(); no other state.
+ */
+void speculative_accept_matched_drafts(const Tensor& logits, const Tensor& verify_ids,
+                                       const Tensor& valid_columns, const Tensor& lengths,
+                                       Tensor& licensed_tokens, Tensor& licensed_counts,
+                                       Tensor& accepted, std::int32_t token_domain,
+                                       const SamplingConfig* configs, WorkspaceArena& workspace,
+                                       cudaStream_t stream);
+
 /**
  * Op: speculative_select_accepted_hidden
  *

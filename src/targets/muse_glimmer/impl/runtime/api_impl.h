@@ -46,9 +46,9 @@ template <class Variant>
             "Muse Glimmer registers only the fq4g32 and bf16 KV cache storages");
     }
     const StartupFeatures features = startup_features(options);
-    if (features.vision || features.assistant) {
+    if (features.vision) {
         throw std::invalid_argument(
-            "the Muse Glimmer Program runs Text only: start with --vision off and no --spec");
+            "the Muse Glimmer Program runs Text only: start with --vision off");
     }
     return PlanInputs{
         .capacity        = options.max_context,

@@ -148,8 +148,11 @@ void exercise(QType type, bool a8, int n, int k, std::vector<int> widths,
             work.push_back({part, {out.p + i * part.n * t, DType::BF16, {part.n, t}}});
         }
         auto project = [&](cudaStream_t stream) {
-            if (swiglu)
+            if (swiglu && a8)
                 ops::fractional_linear_swiglu(encoded, work[0].weight, work[1].weight, work[0].out,
+                                              stream);
+            else if (swiglu)
+                ops::fractional_linear_swiglu(x, work[0].weight, work[1].weight, work[0].out,
                                               stream);
             else if (type != fractional)
                 ops::group32_linear_bias(x, w, {bias.p, DType::BF16, {n}}, result, stream);
@@ -192,7 +195,9 @@ void exercise(QType type, bool a8, int n, int k, std::vector<int> widths,
                 max_ref = std::max(max_ref, std::abs(ref));
                 max_err = std::max(max_err, std::abs(err));
             }
-        const Criterion limit = swiglu ? kDistributedSwiGLU : a8 ? kDistributedA8 : kBf16Projection;
+        const Criterion limit = swiglu ? (a8 ? kDistributedSwiGLU : kBf16Projection)
+                                : a8   ? kDistributedA8
+                                       : kBf16Projection;
         worst                 = std::max(worst, std::sqrt(sq / norm));
         peak_ratio            = std::max(peak_ratio, max_err / max_ref);
         if (!(worst < limit.rel && peak_ratio < limit.peak)) {
@@ -201,7 +206,7 @@ void exercise(QType type, bool a8, int n, int k, std::vector<int> widths,
         }
     }
     std::cout << n << "x" << k
-              << (swiglu ? " SwiGLU"
+              << (swiglu ? (a8 ? " A8 SwiGLU" : " A16 SwiGLU")
                   : a8   ? " A8"
                          : " A16")
               << " rel=" << worst << " peak=" << peak_ratio << std::endl;
@@ -221,6 +226,8 @@ int main(int argc, char** argv) {
     exercise(symmetric, false, 1536, 1536, {5, 1, 64, 257}, fixture("v"));
     if (argc == 1) {
         exercise(fractional, true, 19968 * 2, 6656, {16, 1, 17, 64, 128, 129, 512, 769}, {}, 2,
+                 true);
+        exercise(fractional, false, 19968 * 2, 6656, {16, 1, 17, 32, 33, 64, 65, 128, 129}, {}, 2,
                  true);
         exercise(fractional, true, 4096, 6656, {16, 1, 97, 512}, {}, 4);
         exercise(fractional, true, 19968 * 2, 6656, {17, 1, 128, 512}, {}, 2);

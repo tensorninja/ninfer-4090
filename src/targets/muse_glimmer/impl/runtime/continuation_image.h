@@ -64,6 +64,9 @@ inline constexpr std::size_t kMessageLookupWindow = 8;
 inline constexpr std::string_view kLaneSegment       = "main.lane";
 inline constexpr std::string_view kCheckpointSegment = "checkpoint.lane";
 inline constexpr std::string_view kGlobalKvSegment   = "main.global_kv";
+// The DFlash-2 assistant's context rings at the frontier and at the turn checkpoint.
+inline constexpr std::string_view kAssistantLaneSegment       = "assistant.lane";
+inline constexpr std::string_view kAssistantCheckpointSegment = "assistant.checkpoint";
 
 class Writer {
 public:
@@ -450,13 +453,19 @@ decode_paged(const std::map<std::string, cache::Bytes>& segments, const PagedKVP
     return out;
 }
 
-// The exact segment inventory of an image over a pool of `planes` planes.
-[[nodiscard]] inline std::set<std::string> segment_inventory(std::size_t planes, bool boundary) {
+// The exact segment inventory of an image over `planes` global KV planes, with a turn checkpoint
+// when `boundary` and the assistant's context segments when `assistant`.
+[[nodiscard]] inline std::set<std::string> segment_inventory(std::size_t planes, bool boundary,
+                                                             bool assistant) {
     std::set<std::string> names{std::string(kLaneSegment), paged_descriptor_segment()};
     for (std::size_t index = 0; index < planes; ++index) {
         names.emplace(paged_plane_segment(index));
     }
     if (boundary) { names.emplace(kCheckpointSegment); }
+    if (assistant) {
+        names.emplace(kAssistantLaneSegment);
+        if (boundary) { names.emplace(kAssistantCheckpointSegment); }
+    }
     return names;
 }
 
