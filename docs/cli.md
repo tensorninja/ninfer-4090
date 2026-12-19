@@ -272,16 +272,17 @@ include visual positions. For a text-only run, omit the encoder with `--vision o
 ./build/apps/ninfer models/muse_glimmer_1_5_30b.ninfer \
   --prompt "Write a short explanation of speculative decoding." \
   --max-context 16384 --max-new 512 --reasoning-effort low --vision off \
-  --spec dflash --draft-tokens 11
+  --spec dflash --draft-tokens 15
 ```
 
-Use eleven draft tokens for one to four concurrent requests and seven for eight. On an RTX 4090
-with `fq4g32` KV, a 977-token prompt and 2,048 sampled thinking tokens, plain decode commits 60.6,
-237 and 459 tok/s at one, four and eight requests. Eleven draft tokens commit 224 tok/s for one
-request and 756 for four, 3.7 and 3.2 times plain. Seven commits 1,063 tok/s at eight requests,
-2.3 times plain. At eight requests a round with eleven draft tokens takes 37.2 ms and a round with
-seven takes 30.4 ms, which cancels the extra accepted tokens. Each point is one sampled run per
-request, so depths within about 10% of each other are not distinguishable.
+Use fifteen draft tokens for one to four concurrent requests and seven for eight. On an RTX 4090
+with `fq4g32` KV, chat prompts of 691 to 1,008 tokens and 2,048 thinking tokens sampled at the
+model defaults, plain decode commits 60.1, 237 and 458 tok/s at one, four and eight requests.
+Fifteen draft tokens commit 176 tok/s for one request and 685 for four, 2.9 times plain at both.
+Seven commits 1,086 tok/s at eight requests, 2.4 times plain. At eight requests a round with
+fifteen draft tokens takes 38.6 ms and a round with seven takes 30.5 ms, which cancels the extra
+accepted tokens. Each figure is the mean of two sampled runs. Fifteen leads eleven by only 2 to 4%
+at one to four requests, and the two runs of one point differ by up to 14%.
 
 ## Common options
 

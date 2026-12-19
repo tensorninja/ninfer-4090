@@ -413,8 +413,8 @@ of selection by the sampler. Chat Completions can ask for the sampler's probabil
 `logprobs_mode: "sampler"` ([token trace](#token-trace)). Speculative tokens use the target
 verification step, not the draft. Only published content and reasoning have entries here: tool
 calls, control markers, stop tokens and text removed by a stop string have none. The token trace
-scores those tokens too. The Qwen3.8, Qwen4 and Inkling 2 generation packages support scoring. A
-target without scoring support returns HTTP 400 `logprobs_not_supported` before admission.
+scores those tokens too. The Qwen3.8, Qwen4, Inkling 2 and Muse Glimmer generation packages
+support scoring. A target without scoring support returns HTTP 400 `logprobs_not_supported` before admission.
 
 ### Token trace
 
@@ -438,11 +438,13 @@ and `token_logprobs`:
 | `"sampler"` | log μ(token), the probability with which the sampler drew the token |
 
 μ is the sampler's distribution for that step. The head logits are divided by the temperature and
-cut to the 20 best tokens, or to `top_k` when it is between 1 and 19. Ties go to the lower token
+cut to the 20 best tokens, or to `top_k` when it is between 1 and 19. Muse Glimmer samples from 64
+candidates instead: its cut is 64 tokens, or `top_k` between 1 and 63. Ties go to the lower token
 id. `min_p` then removes tokens below `min_p` times the best weight, and `top_p` keeps the shortest
 prefix whose weight reaches `top_p` times the total of those candidates. μ renormalizes what is
 kept. A greedy request (`temperature: 0`) scores its argmax 0. `top_k: 0` and `top_p: 1` still
-leave the cut to 20 tokens, so a sampler score differs from the model score even at temperature 1.
+leave the cut to 20 tokens (64 on Muse Glimmer), so a sampler score differs from the model score
+even at temperature 1.
 Speculative decoding preserves μ: drafted, corrected and bonus tokens are scored under the main
 model's verification logits like any other token. In sampler mode `top_logprobs` lists only tokens
 μ keeps, so an entry can have fewer alternatives than requested.

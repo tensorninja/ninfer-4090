@@ -19,7 +19,7 @@ Qwen3.8-27B on <a href="https://github.com/tensorninja/ninfer-4090">ninfer-4090<
 </td></tr>
 </table>
 
-NInfer-4090 runs three models on one 24 GB NVIDIA GeForce RTX 4090:
+NInfer-4090 runs four models on one 24 GB NVIDIA GeForce RTX 4090:
 
 - **Qwen3.8-27B**, a dense 27B hybrid model with image and video input and MTP drafting. The Docker
   image downloads it and serves it with one command.
@@ -30,12 +30,16 @@ NInfer-4090 runs three models on one 24 GB NVIDIA GeForce RTX 4090:
   video input and MTP drafting, for chat, agents, LoRA adapters and decisions. Its artifact is on
   [Hugging Face](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer), and the Docker image
   runs it from a file you mount. [Qwen4-35B-A3B](#qwen4-35b-a3b)
+- **Muse Glimmer 1.5 30B**, Meta's dense 30B model trained in 4-bit, with image and video input and
+  DFlash-2 drafting, run on its trained INT4 weights, INT8 activations and 4-bit KV. You convert
+  its artifact from Meta's checkpoint. [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)
 
 NInfer is a C++20/CUDA inference engine written from scratch, with no PyTorch, TensorRT, or
 llama.cpp underneath, and every kernel is tuned for these models on this one card. The default
-build and the Docker image contain all three. All three share the same server, generation APIs,
-prefix cache, LoRA adapter serving and decision APIs. Qwen3.8-27B and Inkling 2 Mini also serve
-the embeddings API. [Which model?](#which-model) compares the first two.
+build and the Docker image contain all four. All four share the same server, generation APIs and
+prefix cache. The three Qwen and Inkling models also share LoRA adapter serving and the decision
+APIs. Qwen3.8-27B and Inkling 2 Mini also serve the embeddings API.
+[Which model?](#which-model) compares the first two.
 
 The clip above is [Caudra](https://caudra.ai) running Qwen3.8-27B on it. The bar above the input is
 the live prefill rate that NInfer streams while it reads the prompt.
@@ -44,8 +48,10 @@ the live prefill rate that NInfer streams while it reads the prompt.
   still 4,080 tok/s at 118K tokens, and MTP decoding reaches 148.6 tok/s on one code stream.
   Inkling 2 Mini prefills at 5,699 tok/s on a 4K-token prompt and decodes at 130.7 tok/s without a
   drafter and 190.9 tok/s with DSpark. Qwen4-35B-A3B prefills at 12,214 tok/s on a 4K-token prompt
-  and decodes at 193.6 tok/s without a drafter and 303.8 tok/s with MTP. All three hold their full
-  262,144-token context on the card. [Speed](#speed-on-one-rtx-4090)
+  and decodes at 193.6 tok/s without a drafter and 303.8 tok/s with MTP. Muse Glimmer 1.5 30B
+  prefills at 7,880 tok/s on a 4K-token prompt and decodes at 60.3 tok/s without a drafter and
+  175.6 tok/s with DFlash-2. All four hold their full 262,144-token context on the card, and
+  Muse Glimmer also runs one 1,048,576-token session. [Speed](#speed-on-one-rtx-4090)
 - **Works with any coding agent.** NInfer serves OpenAI Chat Completions, OpenAI Responses, and
   Anthropic Messages with streamed tool calls and reasoning control. Agents that resend a long,
   growing prompt every turn get it back from a tiered prefix cache instead of a fresh prefill.
@@ -83,6 +89,12 @@ the live prefill rate that NInfer streams while it reads the prompt.
 
 Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
 
+- 2026-12-19: Muse Glimmer 1.5 30B is a fourth registered model, in the default build. It runs
+  Meta's 4-bit QAT checkpoint as trained, with its INT4 weights, per-token INT8 activations and
+  4-bit global KV, plus images, video, DFlash-2 with up to 15 draft tokens, and one session of up to
+  1,048,576 tokens. One stream decodes at 60.3 tok/s and at 175.6 with DFlash-2. Eight streams
+  together decode at 1,086. You convert its artifact yourself.
+  [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)
 - 2026-12-15: Chat Completions returns a token trace for training on rollouts. With
   `return_token_ids: true`, a response carries the prompt's token ids and every committed token id,
   stop and tool-call tokens included, plus one score per token when logprobs are on.
@@ -362,6 +374,33 @@ reuse and the continuation cache off. Concurrent decode samples a long math-reas
 Only its 10 sparse-attention layers read the context, and only at the keys their indexer selects,
 so decode at 258K depth keeps 88% of the shallow rate. Three draft tokens decode no faster than
 two at one stream and slower at four and eight. [Qwen4-35B-A3B performance](docs/performance.md#qwen4_35b_a3b)
+
+### Muse Glimmer 1.5 30B speed
+
+Measured on an RTX 4090 at its 480 W limit, CUDA 13.5, with `fq4g32` KV, CUDA Graphs on, and
+prefix reuse and the continuation cache off. Prefill rates come from Engine timings or the
+structured request log. Plain decode generates 256 greedy tokens after a code prompt. DFlash-2
+decode samples 2,048 tokens per request after a chat prompt.
+
+| Workload | Result |
+|---|---:|
+| Prefill, 4,096 / 32,768 tokens of code | 7,880 / 6,720 tok/s |
+| Prefill, 262,129 tokens with an image / 1,038,436 tokens of text | 3,236 / 1,199 tok/s |
+| Decode, one stream, no drafter | **60.3 tok/s** |
+| Decode, one stream, DFlash-2 with 15 draft tokens | **175.6 tok/s** |
+| Decode, 4 streams together, DFlash-2 K=15 | 684.9 tok/s |
+| Decode, 8 streams together, no drafter / DFlash-2 K=7 | 457.7 / **1,085.6 tok/s** |
+| RL rollouts, 8 × 32,768-token lanes, 16K to 25K-token prompts, DFlash-2 K=7 | 375 tok/s including prefill |
+| Longest context | 262,144 tokens per request by default; one 1,048,576-token session |
+
+Decode is bound by weight reads. The 13 global layers read 4-bit KV, so one stream at 32K decodes
+at 59.9 tok/s against 60.3 at 4K. DFlash-2 drafts a 16-position block with a five-layer assistant.
+A one-stream round costs about 21 ms whatever the block length, so long blocks win at one to four
+streams. At eight streams the verify width grows enough that K=7 beats K=15. DFlash-2 figures are
+sampled at the model defaults (temperature 1, top-p 0.95) and are means of two runs. With prefix
+reuse and the continuation cache off, a seeded request commits the same tokens and logprobs
+whichever requests share its decode rounds and in whatever order they were submitted.
+[Muse Glimmer performance](docs/performance.md#muse_glimmer_1_5_30b)
 
 ## Use it from any coding agent
 
@@ -1502,6 +1541,53 @@ with two MTP draft tokens. A pool costs base requests nothing measurable. A cold
 [LoRA cost](docs/performance.md#qwen4-lora-adapters) and the
 [adapter reference](docs/maintainer/qwen4-35b-a3b-lora-adapters.md) have the details.
 
+## Muse Glimmer 1.5 30B
+
+Muse Glimmer 1.5 30B is Meta's dense 52-layer model, trained with 4-bit weights, 8-bit activations
+and a 4-bit global KV cache in the loop. Three of every four layers use 2,048-token sliding-window
+attention and every fourth layer attends globally. NInfer runs the checkpoint as trained: the INT4
+weights with their fractional offsets, per-token INT8 activations at every projection, and the
+trained `fq4g32` KV codec. It supports text, images and video, DFlash-2 speculative decoding with
+Meta's INT4 assistant and one to fifteen draft tokens, prefix reuse, the tiered continuation
+cache, the CLI, OpenAI and Anthropic serving with the model's tool-call framing and reasoning
+efforts `low` to `xhigh`, and the [Python module](docs/python.md). Thinking cannot be turned off.
+KV runs on `fq4g32` (the default) or `bf16`. The context is 262,144 tokens by default, and
+`--max-context` takes one session up to 1,048,576. Decisions, embeddings and LoRA adapters are not
+supported yet. Its numbers are under [Muse Glimmer 1.5 30B speed](#muse-glimmer-15-30b-speed).
+
+The default build includes it. No converted artifact is published; convert one from Meta's
+checkpoint and assistant (`meta-models/Muse-Glimmer-1.5-30B-INT4` and
+`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`). Conversion keeps every stored bit and runs in
+about six minutes on the 4090 host. The converter checks the checkpoints' pinned revisions:
+
+```bash
+python3 -m tools.convert.muse_glimmer_1_5_30b.convert \
+  --model models/Muse-Glimmer-1.5-30B-INT4 \
+  --assistant models/Muse-Glimmer-1.5-30B-INT4-assistant \
+  --out models/muse_glimmer_1_5_30b.ninfer
+```
+
+The artifact is 16.58 GiB. Text takes 12.73 GiB of the card, the assistant 1.63 GiB, and Vision
+1.54 GiB when resident; the 0.65 GiB token table stays in pinned host RAM. With the
+[native build](#native-build), run the CLI or the server. The server advertises the model as
+`muse-glimmer-1.5-30b`:
+
+```bash
+./build-sm89/apps/ninfer models/muse_glimmer_1_5_30b.ninfer \
+  --prompt "Write a short explanation of speculative decoding." \
+  --max-context 16384 --max-new 512 --reasoning-effort low --spec dflash --draft-tokens 15
+
+./build-sm89/apps/ninfer-serve models/muse_glimmer_1_5_30b.ninfer \
+  --max-context 262144 --max-concurrency 8 --kv-capacity auto --spec dflash --draft-tokens 7
+```
+
+The server command takes requests of up to 262,144 tokens on eight lanes that share one KV pool,
+with dynamic Vision and the assistant together. Use fifteen draft tokens for one to four lanes and
+seven for eight. A single 1M-token session needs `--max-context 1048576 --kv-capacity 1048576
+--max-concurrency 1`. The [model reference](docs/maintainer/muse-glimmer-1.5-30b-model.md)
+describes the mathematics, quantization and qualification, and the
+[artifact reference](docs/maintainer/muse-glimmer-1.5-30b-artifact.md) the storage.
+
 ## Dashboard and playgrounds
 
 With `--web-dir`, the server serves its own dashboard on the API port. It needs no second process,
@@ -1588,6 +1674,11 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
   10.13 GiB of free host RAM for its n-gram table. Against the FP32 checkpoint its stored weights
   score a mean KLD of 0.01999, against 0.01279 for the BF16 checkpoint. That misses the project's
   relative storage rule, as every 4-bit file measured does, Unsloth's UD-IQ4_NL included.
+- **Muse Glimmer 1.5 30B has no decisions, embeddings or LoRA adapters, and always thinks.** No
+  artifact is published, so you convert one from Meta's checkpoint. KV runs on `fq4g32` or `bf16`
+  only. The 1,048,576-token run used text alone, without the assistant or Vision, and the model
+  stopped at its answer before the context filled. At the default `xhigh` effort a 3,072-token
+  rollout spends every token on reasoning.
 - **Inkling 2 Mini decision probabilities are looser.** Its 4-bit expert activations compound over
   48 layer visits, so one question's probability can move by up to about 0.5 between equivalent
   evaluations. [Decision fidelity](#decision-fidelity-depends-on-the-kv-mode)
@@ -1595,7 +1686,7 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
   rounds alternate with prefill, but prefill never runs beside decode. Decisions and embeddings are
   prefill units too.
 - **Measured at one to four lanes.** Higher lane counts are untested on the 4090, except
-  Qwen4-35B-A3B decode, which was measured at eight.
+  Qwen4-35B-A3B and Muse Glimmer 1.5 30B decode, which were measured at eight.
 - **Keep Qwen3.8-27B's `--prefill-chunk` at 2,688 or below.** Larger chunks leave the split-K
   schedule.
 - **The adapter pool is fixed at startup, and each model needs its own.** Adding or removing an
@@ -1621,6 +1712,9 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
   [artifact reference](docs/maintainer/qwen4-35b-a3b-artifact.md) and
   [adapter reference](docs/maintainer/qwen4-35b-a3b-lora-adapters.md): the mathematics, the
   storage and its quality qualification, and the adapter sites and decision layout.
+- [Muse Glimmer 1.5 30B model reference](docs/maintainer/muse-glimmer-1.5-30b-model.md) and
+  [artifact reference](docs/maintainer/muse-glimmer-1.5-30b-artifact.md): the mathematics,
+  quantization, qualification, and storage.
 - [Documentation map](docs/README.md): everything else, including maintainer references.
 
 ## Upstream and credits

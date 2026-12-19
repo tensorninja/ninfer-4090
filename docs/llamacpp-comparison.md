@@ -2,7 +2,9 @@
 
 Measured 2026-08-15. Both engines ran Qwen3.8-27B on the same card on the same day. This
 document records the configurations, the method, and the raw numbers behind the summary
-tables in the [README](../README.md).
+tables in the [README](../README.md). The
+[Muse Glimmer 1.5 30B section](#2026-12-19-muse-glimmer-15-30b) is a separate comparison with its
+own date and configuration.
 
 ## Environment
 
@@ -221,3 +223,102 @@ Findings update:
 2. NInfer decode at 128K leads llama.cpp by +27% without speculation (was +20% at
    INT8) and by +83% on prose with MTP on both sides (was +82%).
 3. Every rate from 144K to 262,144 tokens is NInfer-only territory on this card.
+
+## 2026-12-19: Muse Glimmer 1.5 30B
+
+Both engines ran Muse Glimmer 1.5 30B on one RTX 4090 on 2026-12-19. Each row below runs the same
+workload on both engines. The two engines do not run the same numbers, so this section compares
+speed only (see [Accuracy](#accuracy)).
+
+### Environment
+
+| Component | Version |
+|---|---|
+| GPU | NVIDIA GeForce RTX 4090, 24 GiB, 480 W power limit, driver 620.70.10 |
+| NInfer | branch `muse-glimmer` at `2b6f7cbd` (batch-invariant attention split), CUDA 13.5.79, `sm_89`, Release |
+| llama.cpp | `8f3abef`, CUDA 13.5.79, `sm_89`, Release, CUDA graphs on, `GGML_CUDA_FA_ALL_QUANTS=OFF` |
+| NInfer artifact | `muse_glimmer_1_5_30b.ninfer`, 16.58 GiB, converted from Meta's INT4 checkpoint `a40eef96` and INT4 assistant `1966a87a` |
+| llama.cpp models | Unsloth GGUF revision `2f2d818a`: `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (14.60 GiB) and `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.75 GiB) |
+
+### What differs
+
+- Weights. NInfer runs Meta's QAT `fractional_q4` group-256 weights exactly as stored, with the
+  trained per-token symmetric INT8 activations at every projection (W4A8). llama.cpp runs
+  Unsloth's UD-Q4_K_XL K-quant mix, a requantization of the model, and quantizes activations to
+  q8_1 blocks of 32 inside its matmuls.
+- KV. NInfer stores the 13 global layers in `fq4g32`, the checkpoint's trained codec: asymmetric
+  4-bit in groups of 32 with an FP16 scale and offset. Its 39 sliding-window layers keep BF16
+  rings of 2,048 positions. llama.cpp ran f16 KV in all 52 layers. Its closest codec to `fq4g32`
+  is q4_1, which this build cannot run with flash attention.
+- Drafter. NInfer runs Meta's INT4 assistant with BF16 activations (W4A16). llama.cpp runs a
+  Q4_K_M GGUF of the same assistant. Both draft greedily along the candidate-selector path and
+  accept a draft token only when the target's own sampled token matches it.
+- Scheduling. NInfer ran `--max-context 16384 --max-concurrency 8 --kv-capacity auto` with prefix
+  reuse and the continuation cache off. llama-server ran 8 slots of 16,384 tokens
+  (`-c 131072 -np 8`) with `cache_prompt: false` and `--cache-ram 0`.
+
+### Prefill
+
+Whole prompt from an empty cache, one sequence. llama.cpp:
+`llama-bench -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf -ngl 99 -fa 1 -p 4096,32768 -n 0 -r 3`
+(f16 KV, ubatch 512). NInfer: the Engine bench of `performance.md#muse_glimmer_1_5_30b` with
+`fq4g32` KV and 2,048-token chunks.
+
+| Prompt | llama.cpp | NInfer |
+|---:|---:|---:|
+| 4,096 | 3,880 ± 8 tok/s | 7,880 tok/s |
+| 32,768 | 3,613 ± 2 tok/s | 6,720 tok/s |
+
+Both engines reach the board's power limit during prefill. llama.cpp ran at an SM clock median of
+2,580 to 2,595 MHz and 474 to 477 W. NInfer's high-power samples had a median of 2,625 MHz and
+478 W. Neither prefill row is clock-matched.
+
+### Decode through the server
+
+Both servers received the same prompt text and seeds from the same client logic: the
+`tools/bench/run_decode_scaling.py` prompt construction over one fixed copy of the docs tree, a
+chat prompt of 988 tokens at one sequence, 703 to 1,008 at four and 691 to 947 at eight (llama.cpp
+counts within one token), thinking at the default `xhigh` effort, temperature 1, top-k 64,
+top-p 0.95, and 2,048 output tokens. Every request ran to its limit. Sum adds the per-request
+decode rates. Wall is all generated tokens over the point's wall time, prefill included; with
+speculation requests finish at different times, so wall is the conservative figure. Tokens per
+round is all tokens over all rounds. llama.cpp points are single runs; NInfer points are the mean
+of two runs with different seeds. Decode clocks: llama.cpp SM median 2,715 to 2,730 MHz, 277 to
+309 W; NInfer 2,715 to 2,730 MHz, 282 to 449 W.
+
+| Mode | Engine | 1 seq tok/s | tok/round | 4 seq sum | 4 seq wall | tok/round | 8 seq sum | 8 seq wall | tok/round |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| plain | llama.cpp | 53.4 | 1 | 181.5 | 177.2 | 1 | 317.8 | 306.0 | 1 |
+| plain | NInfer | 60.1 | 1 | 236.5 | 232.3 | 1 | 457.7 | 443.7 | 1 |
+| K=7 | llama.cpp | 140.3 | 3.80 | 257.5 | 229.6 | 3.37 | 341.3 | 272.3 | 3.58 |
+| K=7 | NInfer | 166.4 | 3.47 | 647.2 | 507.1 | 3.72 | 1,085.6 | 901.5 | 4.01 |
+| K=11 | llama.cpp | 153.0 | 4.62 | 259.0 | 212.9 | 3.62 | 321.7 | 251.3 | 3.87 |
+| K=11 | NInfer | 168.6 | 3.54 | 669.3 | 498.5 | 4.10 | 995.7 | 832.7 | 4.50 |
+| K=15 | llama.cpp | 139.7 | 4.33 | 257.7 | 219.1 | 3.98 | 297.4 | 229.1 | 4.16 |
+| K=15 | NInfer | 175.6 | 3.73 | 684.9 | 501.1 | 4.29 | 1,007.6 | 826.7 | 4.67 |
+
+Plain decode is 13% faster on NInfer at one sequence and 44% faster at eight by sum. With
+DFlash-2, tokens per round are close. llama.cpp commits more per round at one sequence (3.80 to
+4.62 against 3.47 to 3.73), and NInfer at four and eight (3.72 to 4.67 against 3.37 to 4.16).
+Two sampled runs of one NInfer point differ by up to 14%. The speed gap comes from round time and
+how it scales with sequences. At one sequence a llama.cpp round takes 27.1 to 31.0 ms (plain
+18.7 ms) and an NInfer round 21.0 to 21.4 ms (plain 16.8 ms). At four and eight sequences
+llama.cpp's DFlash-2 gains little over its plain decode. At eight it gives 229 to 272 tok/s by wall
+against 306 plain. NInfer's K=7 gives 902 by wall against 444 plain.
+
+### Accuracy
+
+This comparison makes no claim that either engine is more accurate. A task benchmark on MATH-500,
+HumanEval and MBPP (921 problems, two samples each, effort low, DFlash-2 K=7 on both engines)
+detected no difference: NInfer minus llama.cpp was −0.38 percentage points, 95% CI [−1.14, +0.43].
+Both engines scored 96 to 97% there, so that benchmark cannot resolve gaps below about half a point.
+
+### Not compared
+
+- Long context. llama.cpp allocated 1,048,576 positions with q4_0 KV and the drafter loaded, and
+  prefilled a 1,038,436-token prompt at 992.6 tok/s. NInfer prefilled the same prompt text at
+  1,199 tok/s without the assistant loaded. llama.cpp also used a different KV codec and fed the
+  drafter's features during prefill.
+- Images. llama.cpp's figures are client-side time to first token with its own preprocessing.
+  NInfer's are Engine timings at 262,144-token context with DFlash-2 loaded.
+- q4_0 and q8_0 KV on llama.cpp, and BF16 KV on NInfer, ran only on one side.

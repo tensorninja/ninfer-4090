@@ -105,10 +105,11 @@ intermediate artifacts are excluded unless requested or themselves the deliverab
 ## Current product contract
 
 NInfer is a from-scratch C++/CUDA inference engine for maximum single-GPU inference performance on
-a small set of explicitly registered checkpoint artifacts from three model families. The Qwen3.8
+a small set of explicitly registered checkpoint artifacts from four model families. The Qwen3.8
 family registers `qwen3.8-27b/groupwise-int`, `qwen3.8-27b/nvfp4`, and
 `qwen3.6-35b-a3b/groupwise-int`; the Inkling2 family registers `inkling-2-mini/native`; the Qwen4
-family registers `qwen4-35b-a3b/groupwise-int`. This fork
+family registers `qwen4-35b-a3b/groupwise-int`; the Muse Glimmer family registers
+`muse-glimmer-1.5-30b/int4`. This fork
 is compiled for `sm_89` and tuned and measured on NVIDIA GeForce RTX 4090; `CMakeLists.txt`
 rejects any other `CMAKE_CUDA_ARCHITECTURES`. The Qwen `nvfp4` identity remains registered and its
 artifact contracts remain authoritative, but its NVFP4 A4 execution requires Blackwell FP4 tensor
@@ -158,6 +159,22 @@ layer and Vision carry no site. The MTP draft layer runs base weights, and verif
 corrected main layers. The trained adapters are the generative `qwen4-35b-a3b-caveman-1`, the
 decision adapter `qwen4-35b-a3b-decision-1` and the embedding adapter `qwen4-35b-a3b-embedding-1`.
 DFlash is outside the Qwen4 product.
+
+The Muse Glimmer 1.5 30B target runs Meta's INT4 QAT checkpoint as trained: 52 dense layers (39
+sliding-window RoPE layers and 13 global NoPE layers), `fractional_q4` group-256 weights with an
+FP16 scale and fractional offset, BF16(1+w) centered norms, and per-token symmetric INT8
+activations at every projection input in every phase. That activation codec is the model's
+semantics, not the group-64 `AllowA8` profile, and no `LinearPolicy` selects it. It runs Text,
+image/video Vision (`on`, `dynamic` or Auto, with or without the assistant), DFlash-2 with its INT4
+assistant (`--spec dflash`, `K` in 1..15, full output head; 15 recommended at one to four lanes and
+7 at eight), prefix reuse, tiered L1/L2/L3 continuation reuse, CLI, OpenAI/Anthropic serving with
+its recipient-framed tool calls and reasoning efforts `low` to `xhigh` (thinking cannot be turned
+off), the Python module, and measurement through the same public Engine route. Its global KV is
+`fq4g32` (the checkpoint's trained fractional Q4 group-32 codec) by default, or BF16; the Engine
+rejects every other KV mode. Its context is 262,144 positions by default, and `--max-context`
+addresses up to 1,048,576 for one session. Its Text Program is qualified on both KV storages
+against the trained-profile FP32 oracle on the decoded artifact. Decisions, embeddings and LoRA
+adapters are not yet part of its product; MTP and DSpark are outside it.
 
 On Qwen4, `Engine::weight_table()` lends in-process callers read-only views of frozen device
 and mapped-host weights, including the PLE table. With Vision and MTP off, the planes match
@@ -245,18 +262,22 @@ items follow the Decisions image policy. Embeddings use no prefix reuse or conti
 lane retains nothing, and limits reject rather than truncate. There is no CLI embedding command,
 and `qwen3.6-35b-a3b` serves no embeddings. Embedding training lives outside this repository.
 
-KV storage is selected at startup from BF16, INT8, and the Hadamard-rotated codecs (`rk8v4`,
-`rk4v4`, and `rk2v4-e8` with E8-root keys); every packed 4-bit plane uses one midrise codec.
-`rk4v4` is the shipping default and serves Qwen3.8-27B's full native 262,144-token context on
-24 GB. Qwen4-35B-A3B refuses `rk2v4-e8` at startup.
+KV storage is selected at startup from BF16, INT8, the Hadamard-rotated codecs (`rk8v4`,
+`rk4v4`, and `rk2v4-e8` with E8-root keys), and `fq4g32`; every packed 4-bit rotated plane uses one
+midrise codec. An omitted choice selects the package default. `rk4v4` is the shipping choice for
+the Qwen and Inkling targets and serves Qwen3.8-27B's full native 262,144-token context on 24 GB.
+Qwen4-35B-A3B refuses `rk2v4-e8` at startup. `fq4g32` is Muse Glimmer's trained fractional Q4
+group-32 codec and its default; it is never an alias of `rk4v4`, and only Muse Glimmer accepts it.
+Muse Glimmer accepts `fq4g32` and BF16 only.
 
 Vision is selected at startup with `--vision off|on|dynamic`. An unspecified mode
-(`VisionMode::Auto`) resolves once at Engine startup. It is `off` with DFlash, for a package
-without `supports_dynamic_vision` (Qwen3.6-35B-A3B), or for an artifact without Vision weights. It
+(`VisionMode::Auto`) resolves once at Engine startup. It is `off` with the text-only Qwen DFlash,
+for a package without `supports_dynamic_vision` (Qwen3.6-35B-A3B), or for an artifact without
+Vision weights. Muse Glimmer declares Vision with DFlash-2, so its Auto mode ignores the assistant. It
 is `dynamic` when the lease and an image prompt fit the planned KV pool, and `on` otherwise. An
 explicit mode is honored exactly. `LoadSummary` and the startup log report the mode and the
 reason. `on` keeps the encoder weights and workspace on the GPU. `dynamic`, on Qwen3.8-27B,
-Qwen4-35B-A3B and Inkling 2 Mini only, pins the encoder weights in host RAM and, while an uncached
+Qwen4-35B-A3B, Inkling 2 Mini and Muse Glimmer 1.5 30B only, pins the encoder weights in host RAM and, while an uncached
 image is encoded, leases the KV pool's tail pages through a second fixed VMM mapping. No captured
 graph address or block-table entry moves, and text can reclaim the whole pool between leases
 (`docs/maintainer/paged-kv-cache.md`).
@@ -318,10 +339,20 @@ dimensions, model view, LoRA site table, and three leaf families. The Qwen4 fami
 depend on Qwen3.8 family types; both use the shared Qwen-VL code in `src/targets/qwen_vl` and
 `src/media/qwen_vl`.
 
-The normal build enables Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B
-(`NINFER_BUILD_QWEN4_35B_A3B`, default ON) and disables Qwen3.6-35B-A3B
+The Muse Glimmer 1.5 30B package is the one compile-time Variant of the identity-free Muse Glimmer
+family runtime, split the same way: the family owns the frontend (its native chat encoder,
+reasoning strengths and recipient-framed output), `SequencePlan`/`RequestPlan`/`Program<Variant>`,
+the Text, Vision and DFlash-2 schedules, lane state transactions (sliding rings, turn checkpoint,
+assistant context rings and pending verify rows), the dynamic Vision lease, the continuation
+image, workspace composition, and CUDA Graph capture/replay; the package owns its identity,
+binder, dimensions, model view, and three leaf families. The family depends on no Qwen or Inkling
+family type.
+
+The normal build enables Qwen3.8-27B, Inkling 2 Mini, Qwen4-35B-A3B
+(`NINFER_BUILD_QWEN4_35B_A3B`, default ON) and Muse Glimmer 1.5 30B
+(`NINFER_BUILD_MUSE_GLIMMER_1_5_30B`, default ON) and disables Qwen3.6-35B-A3B
 (`NINFER_BUILD_QWEN3_6_35B_A3B`, default OFF). Explicit CMake package options compose any non-empty
-subset of the four packages into the closed registry; a build with no package is invalid. A
+subset of the five packages into the closed registry; a build with no package is invalid. A
 family's sources compile only when one of its packages is enabled.
 
 ## Engineering priorities
@@ -383,6 +414,14 @@ routing map, not a mandatory reading list:
 - `tools/reference/qwen4_35b_a3b`: the independent FP32 Qwen4 numerics oracle at the pinned
   transformers commit, with `tools/parity/qwen4_35b_a3b` scoring NInfer, decoded-artifact arms
   and served decisions and embeddings against it;
+- `docs/maintainer/muse-glimmer-1.5-30b-artifact.md`: the Muse Glimmer 1.5 30B inventory,
+  conversion, verification and binding;
+- `docs/maintainer/muse-glimmer-1.5-30b-model.md`: Muse Glimmer mathematics, dimensions, state,
+  quantization semantics (per-token INT8, `fractional_q4`, `fq4g32`, BF16(1+w) norms), DFlash-2
+  and Vision semantics, the family runtime's realization, and Program qualification;
+- `tools/reference/muse_glimmer_1_5_30b`: the independent FP32 Muse Glimmer numerics oracle for
+  Text, DFlash-2 and Vision, with `tools/parity/muse_glimmer_1_5_30b` scoring Program logits,
+  Vision features and post-media text against it;
 - `docs/maintainer/op-development.md`: Op admission, contracts, implementation ownership,
   qualification, and performance evidence rules;
 - `docs/maintainer/linear-benchmark.md` and `replayssm-gdn.md`: registered linear suites, the
@@ -462,14 +501,24 @@ them, but must update the corresponding active authorities and affected implemen
   implementation. Its Ops (PLE lookup and mixing, the gated hyper-connection residual, the QSA
   indexer and sparse grouped-query attention, with their segmented decision-branch forms) live in
   `src/ops`.
+- `src/targets/muse_glimmer` owns the identity-free Muse Glimmer family: the native chat encoder
+  (no template runtime), reasoning strengths, sampling defaults and the recipient-framed output
+  session; media placeholder expansion; the semantic model-view schema; the Program with its Text,
+  Vision and DFlash-2 schedules, lane state, the dynamic Vision lease and session, workspace and
+  CUDA Graphs; the Vision tower `VisionEncoder<Variant>`; and the continuation image codec. Like
+  `qwen3_8`, it has no identity, binder, or leaf implementation. Its Ops (fractional Q4 affine
+  linears with per-token INT8 activations, head-128 global and sliding GQA with the `fq4g32` codec,
+  the Q/K norm-RoPE prologue, matched Top64 speculative acceptance, the Vision window and affine
+  group-32 linears) live in `src/ops`.
 - `src/targets/<package>` owns its registered checkpoint identities, storage profiles, binder,
   `LoadedModel`, configuration, populated family model-view values and private leaf payloads,
   diagnostics, graph frontier values, and exactly three execution-leaf families. The Qwen3.8 and
   Qwen4 packages' leaves are attention projection, GDN projection/control, and post-mixer (for
   `qwen4_35b_a3b`, the router, routed experts and the sigmoid-gated shared expert).
   `inkling2_mini`'s are attention projection (including the byte ranges its decode schedule
-  prefetches into L2), loop controller, and post-mixer (router plus block-scaled experts). A
-  package aliases and
+  prefetches into L2), loop controller, and post-mixer (router plus block-scaled experts).
+  `muse_glimmer_1_5_30b`'s are attention projection, dense FFN, and the DFlash-2 assistant
+  projections. A package aliases and
   instantiates the family runtime types; it does not own a copied Program, Text/Vision/speculative
   schedule, workspace composition, state transaction, or graph-capture algorithm. Leaf Ops remain
   implemented under `src/ops`.
@@ -496,6 +545,9 @@ them, but must update the corresponding active authorities and affected implemen
 - `src/media/qwen_vl` owns Qwen-VL host preprocessing: the processor configuration, image and
   video resize into merger-ordered patches, each item's preprocessing identity, and the Vision
   budgets. Like `src/media/decode`, it knows nothing of prompts or tokens.
+- `src/media/muse_glimmer` owns Muse Glimmer host preprocessing: processor validation, Lanczos
+  resize and grid selection, video frame sampling and temporal pairing, raster patch packing, and
+  each temporal group's identity. It also knows nothing of prompts or tokens.
 - `src/media/decode` consumes already-owned bytes. URL/path/data acquisition belongs to
   `src/product/media_acquire`, CLI, or serving and is not linked into a target.
 - `src/product/prompt_input` owns the shared product-side JSON/message-to-owning-input adapter.
@@ -534,7 +586,10 @@ them, but must update the corresponding active authorities and affected implemen
   corpus and Vision comparisons in `tools/parity/inkling2_mini`. For Qwen4 they are
   `tools/convert/qwen4_35b_a3b` (calibration, conversion and LoRA conversion), the FP32 oracle
   `tools/reference/qwen4_35b_a3b`, and the resident weight check and quality, artifact-arm,
-  Vision, decision and embedding scoring in `tools/parity/qwen4_35b_a3b`.
+  Vision, decision and embedding scoring in `tools/parity/qwen4_35b_a3b`. For Muse Glimmer they
+  are `tools/convert/muse_glimmer_1_5_30b` (conversion and verification), the FP32 Text, DFlash-2
+  and Vision oracles `tools/reference/muse_glimmer_1_5_30b`, and the logit, Vision and
+  post-media scoring and frontend fixtures in `tools/parity/muse_glimmer_1_5_30b`.
   `tools/convert/qwen_vl` holds the attention, draft-head and Vision conversion code both Qwen
   families share.
 
