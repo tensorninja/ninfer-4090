@@ -1267,6 +1267,7 @@ public:
         out.kv_payload_bytes = layout.pool.payload_bytes() + layout.rings.payload_bytes() +
                                (layout.assistant ? layout.assistant->rings.payload_bytes() : 0U);
         out.text_kv_bytes              = layout.pool.payload_bytes();
+        out.dflash_kv_bytes = layout.assistant ? layout.assistant->rings.payload_bytes() : 0U;
         return out;
     }
 
