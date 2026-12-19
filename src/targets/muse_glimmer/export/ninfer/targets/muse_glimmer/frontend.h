@@ -1,0 +1,99 @@
+#pragma once
+
+#include "ninfer/types.h"
+#include "runtime/contract/types.h"
+#include "text/byte_level_bpe.h"
+#include "text/python_json.h"
+
+#include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace ninfer::targets::muse_glimmer {
+
+inline constexpr TokenId kBos = 200000, kEos = 200001, kEom = 200007, kEot = 200008,
+                         kStart = 200022, kMessage = 200023, kVideo = 200091, kPatch = 200092;
+using FrontendResources = text::TokenizerResources;
+using PublishedOutput   = std::vector<OutputDelta>;
+
+struct MediaSpan {
+    // One placeholder per part before Vision expands it into a processor sequence.
+    std::uint32_t first_token = 0;
+    std::uint32_t token_count = 1;
+    OwnedMedia input;
+};
+
+struct PromptBoundary {
+    std::uint32_t depth;
+    bool publish;
+};
+
+struct PreparedPrompt {
+    std::vector<TokenId> token_ids;
+    std::vector<MediaSpan> media;
+    std::vector<PromptBoundary> boundaries;
+    std::vector<text::pyjson::Value> tools;
+    bool chat               = false;
+    bool reusable           = true;
+    double prepare_seconds_ = 0.0;
+
+    [[nodiscard]] bool has_media() const noexcept { return !media.empty(); }
+
+    [[nodiscard]] PromptSummary summary() const noexcept {
+        return {static_cast<std::uint32_t>(token_ids.size()), has_media()};
+    }
+
+    [[nodiscard]] double prepare_seconds() const noexcept { return prepare_seconds_; }
+};
+
+class OutputSession {
+public:
+    OutputSession();
+    ~OutputSession();
+    OutputSession(OutputSession&&) noexcept;
+    OutputSession& operator=(OutputSession&&) noexcept;
+    [[nodiscard]] runtime::OutputDecision preview(std::span<const TokenId> tokens,
+                                                  std::uint32_t budget_remaining,
+                                                  FinishReason limit_reason);
+    [[nodiscard]] runtime::OutputDecision preview(std::span<const TokenId> tokens,
+                                                  std::span<const ops::LogprobRecord> logprobs,
+                                                  std::uint32_t budget_remaining,
+                                                  FinishReason limit_reason);
+    [[nodiscard]] runtime::OutputDecision preview_terminal(FinishReason reason);
+    [[nodiscard]] PublishedOutput commit_preview() noexcept;
+    [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept;
+
+private:
+    friend class Frontend;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+[[nodiscard]] ModelSamplingDefaults sampling_defaults(std::string_view generation_config_json);
+[[nodiscard]] PromptCapabilities prompt_capabilities(bool vision_enabled = false) noexcept;
+
+class Frontend {
+public:
+    explicit Frontend(FrontendResources resources, bool vision_enabled = false);
+    // As in Transformers, omitted means today's local date. An empty date omits the line.
+    [[nodiscard]] PreparedPrompt
+    prepare(PromptInput input, std::optional<std::string_view> current_date = std::nullopt) const;
+    [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> ids,
+                                                bool allow_prefix_identity = true) const;
+    [[nodiscard]] std::uint32_t count_tokens(PromptInput input) const;
+    [[nodiscard]] std::uint32_t count_text_tokens(std::string_view text) const;
+    [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
+    [[nodiscard]] OutputSession make_output_session(const PreparedPrompt& prompt,
+                                                    const StopPolicy& caller_stop,
+                                                    const OutputOptions& output = {}) const;
+
+    [[nodiscard]] const text::BytePairTokenizer& tokenizer() const noexcept { return *tokenizer_; }
+
+private:
+    std::shared_ptr<const text::BytePairTokenizer> tokenizer_;
+    bool vision_enabled_;
+};
+
+} // namespace ninfer::targets::muse_glimmer

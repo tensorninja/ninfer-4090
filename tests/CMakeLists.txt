@@ -534,6 +534,13 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export)
   set_tests_properties(ninfer_qwen4_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+if(NINFER_BUILD_MUSE_GLIMMER_FAMILY)
+  ninfer_add_test(ninfer_muse_glimmer_frontend_test
+    SOURCES targets/muse_glimmer/test_frontend.cpp
+    NEEDS_SOURCE_DIR
+    LIBRARIES ninfer_muse_glimmer_frontend)
+  set_tests_properties(ninfer_muse_glimmer_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 ninfer_add_test(ninfer_serve_options_test
   SOURCES test_serve_options.cpp
   LIBRARIES ninfer_serve)
