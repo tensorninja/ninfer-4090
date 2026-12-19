@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <ctime>
+#include <format>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -305,6 +306,7 @@ PreparedPrompt Frontend::prepare(PromptInput input,
     const auto start = Clock::now();
     const int effort = strength(input.options);
     PreparedPrompt result;
+    std::vector<OwnedMedia> inputs;
     result.chat = true;
     for (const auto& schema : input.options.tool_jsons) {
         result.tools.push_back(text::pyjson::parse(schema));
@@ -315,7 +317,7 @@ PreparedPrompt Frontend::prepare(PromptInput input,
             if (part.kind == MessagePartKind::Media) {
                 if (!vision_enabled_) { throw std::invalid_argument("media requires Vision"); }
                 out.body += part.media.kind == MediaKind::Image ? "<|patch|>" : "<|video|>";
-                result.media.push_back({.input = std::move(part.media)});
+                inputs.push_back(std::move(part.media));
             } else {
                 out.body += escape(std::move(part.text));
             }
@@ -376,18 +378,52 @@ PreparedPrompt Frontend::prepare(PromptInput input,
             result.boundaries.push_back({depth, publish});
         }
     }
-    result.token_ids = encoded.release_ids();
-    auto media       = result.media.begin();
-    for (std::size_t i = 0; i < result.token_ids.size(); ++i) {
-        const auto token = result.token_ids[i];
-        if (token != kPatch && token != kVideo) { continue; }
-        if (media == result.media.end() ||
-            (token == kPatch) != (media->input.kind == MediaKind::Image)) {
+    auto ids = encoded.release_ids();
+    if (inputs.empty()) { result.token_ids = std::move(ids); }
+    auto remaining = vision_max_tokens_;
+    auto boundary  = result.boundaries.begin();
+    for (std::size_t i = 0; !inputs.empty() && i < ids.size(); ++i) {
+        auto& tokens = result.token_ids;
+        while (boundary != result.boundaries.end() && boundary->depth == i) {
+            boundary++->depth = static_cast<std::uint32_t>(tokens.size());
+        }
+        const auto token = ids[i];
+        if (token != kPatch && token != kVideo) {
+            tokens.push_back(token);
+            continue;
+        }
+        if (result.media.size() == inputs.size() ||
+            (token == kPatch) != (inputs[result.media.size()].kind == MediaKind::Image)) {
             throw std::invalid_argument("unexpected media placeholder in rendered prompt");
         }
-        media++->first_token = static_cast<std::uint32_t>(i);
+        const auto& source = inputs[result.media.size()];
+        const bool video   = token == kVideo;
+        auto& span         = result.media.emplace_back();
+        span.kind          = source.kind;
+        span.first_token   = static_cast<std::uint32_t>(tokens.size());
+        span.item          = media::muse_glimmer::preprocess(source.bytes, video, remaining);
+        const auto rows    = static_cast<std::uint32_t>(span.item.rows());
+        tokens.push_back(video ? 200082 : 200080);
+        for (std::uint32_t g = 0; g < span.item.groups.size(); ++g) {
+            if (video) {
+                if (g) { tokens.push_back(200087); }
+                const auto time =
+                    tokenizer_->encode(std::format("Time: {:.1f}s", span.item.groups[g].timestamp));
+                tokens.insert(tokens.end(), time.begin(), time.end());
+            }
+            span.runs.push_back({static_cast<std::uint32_t>(tokens.size()), rows, rows * g, g});
+            tokens.insert(tokens.end(), rows, token);
+            remaining -= rows;
+        }
+        tokens.push_back(video ? 200083 : 200081);
+        span.token_count = static_cast<std::uint32_t>(tokens.size()) - span.first_token;
     }
-    if (media != result.media.end()) { throw std::logic_error("missing media placeholder"); }
+    if (result.media.size() != inputs.size()) {
+        throw std::logic_error("missing media placeholder");
+    }
+    if (!inputs.empty() && boundary != result.boundaries.end()) {
+        boundary->depth = static_cast<std::uint32_t>(result.token_ids.size());
+    }
     result.prepare_seconds_ = std::chrono::duration<double>(Clock::now() - start).count();
     return result;
 }

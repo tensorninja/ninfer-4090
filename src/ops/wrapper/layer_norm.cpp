@@ -62,4 +62,21 @@ void layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias, float
     detail::layer_norm_launch(x, weight, bias, eps, out, stream);
 }
 
+void residual_layer_norm(Tensor& residual, const Tensor& delta, bool initialize,
+                         const Tensor& weight, const Tensor& bias, float eps, Tensor& out,
+                         cudaStream_t stream) {
+    const int rows    = delta.ne[1];
+    const auto matrix = [rows](const Tensor& t, DType type) {
+        return t.dtype == type && t.ne[0] == 1536 && t.ne[1] == rows && t.ne[2] == 1 &&
+               t.ne[3] == 1 && t.data && t.is_contiguous();
+    };
+    if (rows <= 0 || !matrix(residual, DType::FP32) || !matrix(delta, DType::BF16) ||
+        !matrix(out, DType::BF16) || !vector_of(weight, 1536) || !vector_of(bias, 1536) ||
+        weight.dtype != DType::BF16 || bias.dtype != DType::BF16 || !weight.data || !bias.data ||
+        !weight.is_contiguous() || !bias.is_contiguous() || !std::isfinite(eps) || eps <= 0) {
+        throw std::invalid_argument("residual_layer_norm: invalid tensor or epsilon");
+    }
+    detail::residual_layer_norm_launch(residual, delta, initialize, weight, bias, eps, out, stream);
+}
+
 } // namespace ninfer::ops

@@ -41,6 +41,9 @@ int run(int n, int k, int tokens, bool biased) {
 int main() {
     if (cuda_unavailable()) return 77;
     int fail = 0;
+    fail += run(1536, 1176, 1836, false);
+    fail += run(4096, 6144, 459, false);
+    fail += run(6656, 4096, 459, false);
     fail += run(1024, 1200, 768, false);
     fail += run(1024, 1024, 769, true);
     fail += run(4096, 1024, 3073, true);

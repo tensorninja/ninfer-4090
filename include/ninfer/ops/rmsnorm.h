@@ -23,4 +23,7 @@ namespace ninfer::ops {
 void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset, Tensor& out,
              cudaStream_t stream);
 
+// Weightless form: gain[d] = 1 for every d. Also permits exact in-place output.
+void rmsnorm(const Tensor& x, float eps, Tensor& out, cudaStream_t stream);
+
 } // namespace ninfer::ops

@@ -30,9 +30,8 @@ std::vector<std::uint16_t> as_bf16_bits(const std::vector<float>& values) {
     return bits;
 }
 
+template <int kDimensions = 1152, int kTableRows = 2304>
 int run_case(std::int32_t patches, std::uint32_t seed) {
-    constexpr std::int32_t kDimensions = 1152;
-    constexpr std::int32_t kTableRows  = 2304;
 
     std::vector<float> table_values(static_cast<std::size_t>(kDimensions) * kTableRows);
     std::vector<float> x_values(static_cast<std::size_t>(kDimensions) * patches);
@@ -93,7 +92,8 @@ int run_case(std::int32_t patches, std::uint32_t seed) {
     ops::vision_pos_embed_add(table_tensor, indices_tensor, weights_tensor, x_tensor, nullptr);
     cuda_synchronize();
 
-    const std::string label = "vision_pos_embed D=1152 R=2304 P=" + std::to_string(patches);
+    const std::string label = "vision_pos_embed D=" + std::to_string(kDimensions) +
+                              " R=" + std::to_string(kTableRows) + " P=" + std::to_string(patches);
     int failures = verify_pointwise(label.c_str(), from_device_bf16(device_x.data(), x_bits.size()),
                                     reference, kVisionPositionEmbeddingTolerance);
     failures += verify_exact((label + " preserves table").c_str(),
@@ -120,6 +120,7 @@ int main() {
     }
 
     int failures = 0;
+    failures += run_case<1536, 1024>(1024, 17u);
     failures += run_case(17, 1u);
     failures += run_case(1024, 11u);
     std::cout << (failures ? "FAIL" : "OK") << " vision_pos_embed\n";

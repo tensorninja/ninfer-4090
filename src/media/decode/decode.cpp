@@ -448,8 +448,9 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     return result;
 }
 
-Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
-                   int min_frames, int max_frames) {
+static Video decode_frames(std::span<const std::uint8_t> bytes, const Policy& policy,
+                           const FrameSelector& select, const FrameConsumer& consume,
+                           int min_frames) {
     validate_input(bytes, policy);
     Decoder probe(bytes, policy.max_decoded_pixels);
     const double fps      = fps_of(probe.stream());
@@ -458,7 +459,9 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, do
                                 ? static_cast<int>(probe.stream()->nb_frames)
                                 : 0;
     const double duration = probe.duration_seconds();
-    if (total == 0 && duration > 0.0) { total = static_cast<int>(std::nearbyint(duration * fps)); }
+    if (!consume && total == 0 && duration > 0.0) {
+        total = static_cast<int>(std::nearbyint(duration * fps));
+    }
     if (duration > policy.max_video_duration_seconds) {
         throw Error(ErrorKind::BudgetExceeded, "video duration exceeds processor limit");
     }
@@ -466,7 +469,12 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, do
     if (total > policy.max_video_source_frames) {
         throw Error(ErrorKind::BudgetExceeded, "video source frame count exceeds processor limit");
     }
-    const std::vector<int> indices = sample_indices(total, fps, target_fps, min_frames, max_frames);
+    const std::vector<int> indices = select(total, fps);
+    if (indices.empty() || indices.front() < 0 || indices.back() >= total ||
+        std::adjacent_find(indices.begin(), indices.end(), std::greater_equal<int>()) !=
+            indices.end()) {
+        throw std::invalid_argument("invalid video frame selection");
+    }
     const std::uint64_t coded_pixels =
         static_cast<std::uint64_t>(std::max(probe.stream()->codecpar->width, 0)) *
         static_cast<std::uint64_t>(std::max(probe.stream()->codecpar->height, 0));
@@ -497,10 +505,21 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, do
                             "sampled source video pixels exceed processor limit");
             }
             retained_pixels += pixels;
-            out.frames.push_back(decoder.rgb(frame, orientation, AlphaBackground::White));
+            auto image = decoder.rgb(frame, orientation, AlphaBackground::White);
+            if (consume) {
+                consume(index, std::move(image));
+            } else {
+                out.frames.push_back(std::move(image));
+            }
             ++wanted;
         }
     });
+    if (consume) {
+        if (wanted != indices.size()) {
+            throw std::runtime_error("video is missing a selected frame");
+        }
+        return out;
+    }
     const std::size_t required = static_cast<std::size_t>(std::min(min_frames, total));
     if (out.frames.size() < required) {
         throw std::runtime_error("video decoder produced fewer than the minimum sampled frames");
@@ -513,6 +532,21 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, do
     out.width  = out.frames.front().width;
     out.height = out.frames.front().height;
     return out;
+}
+
+void decode_selected(std::span<const std::uint8_t> bytes, const Policy& policy,
+                     const FrameSelector& select, const FrameConsumer& consume) {
+    decode_frames(bytes, policy, select, consume, 0);
+}
+
+Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
+                   int min_frames, int max_frames) {
+    return decode_frames(
+        bytes, policy,
+        [&](int total, double fps) {
+            return sample_indices(total, fps, target_fps, min_frames, max_frames);
+        },
+        {}, min_frames);
 }
 
 } // namespace ninfer::media::decode

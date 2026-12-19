@@ -97,6 +97,27 @@ int run_case(const char* label, std::int32_t rows, std::uint32_t seed, bool near
     return failures;
 }
 
+int run_residual(bool init) {
+    constexpr int width = 1536, rows = 1024, n = width * rows;
+    std::vector<float> state(n), delta(n), weight(width), bias(width);
+    fill_uniform(state, 291, -16.f, 16.f);
+    fill_uniform(delta, 292, -1.f, 1.f);
+    fill_uniform(weight, 293, -.75f, .75f);
+    fill_uniform(bias, 294, -.25f, .25f);
+    round_to_bf16(delta);
+    round_to_bf16(weight);
+    round_to_bf16(bias);
+    auto r = to_device_f32(state), x = to_device_bf16(delta), w = to_device_bf16(weight),
+         b = to_device_bf16(bias);
+    Tensor tr(r.p, DType::FP32, {width, rows}), tx(x.p, DType::BF16, {width, rows}),
+        tw(w.p, DType::BF16, {width}), tb(b.p, DType::BF16, {width});
+    ops::residual_layer_norm(tr, tx, init, tw, tb, 1.e-5f, tx, nullptr);
+    for (int i = 0; i < n; ++i) { state[i] = init ? delta[i] : state[i] + delta[i]; }
+    const auto reference = layer_norm_oracle<width>(state, weight, bias, rows, 1.e-5f);
+    return verify_exact("FP32 residual", from_device<float>(r.p, n), state) +
+           verify_reduction("residual_layer_norm", from_device_bf16(x, n), reference,
+                            layer_norm_bf16_criterion());
+}
 } // namespace
 
 int main() {
@@ -105,7 +126,8 @@ int main() {
         return 77;
     }
 
-    int failures = 0;
+    int failures = run_residual(true) + run_residual(false);
+    failures += run_case<1536>("layer_norm [1536,1024]", 1024, 4201U, false, false, 1e-5f);
     failures += run_case("layer_norm vision [1152,1]", 1, 3101U);
     failures += run_case("layer_norm vision [1152,256]", 256, 3102U);
     failures += run_case("layer_norm vision [1152,4096]", 4096, 3103U);

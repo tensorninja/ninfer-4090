@@ -140,6 +140,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/spatial_grid.cu
   ops/wrapper/spatial_grid.cpp
   ops/launcher/vision_attention.cu
+  ops/vision_window.cu
   ops/launcher/vision_pos_embed.cu
   # Gated DeltaNet Linear Attention core.
   ops/linear_attention/gated_delta_net/gated_delta_net.cpp

@@ -40,12 +40,13 @@ std::vector<double> rmsnorm_oracle(const std::vector<float>& input,
 }
 
 int run_case(const char* label, const Shape& shape, bool unit_offset, std::uint32_t seed,
-             float input_scale = 4.0F, bool bf16x2_unaligned = false) {
+             float input_scale = 4.0F, bool bf16x2_unaligned = false, bool weightless = false) {
     const std::size_t count = shape.elements();
     std::vector<float> input(count), weight(shape.d);
     fill_uniform(input, seed, -input_scale, input_scale);
     fill_uniform(weight, seed + 1U, unit_offset ? -0.5F : 0.25F, unit_offset ? 0.5F : 1.75F);
     round_to_bf16(input);
+    if (weightless) { std::fill(weight.begin(), weight.end(), 1.f); }
     round_to_bf16(weight);
     const std::vector<double> reference = rmsnorm_oracle(input, weight, shape, unit_offset);
 
@@ -59,7 +60,10 @@ int run_case(const char* label, const Shape& shape, bool unit_offset, std::uint3
     Tensor input_tensor = tensor_for(device_input.data, shape);
     Tensor weight_tensor(device_weight.data, DType::BF16, {shape.d});
     Tensor output_tensor = tensor_for(output_data, shape);
-    ops::rmsnorm(input_tensor, weight_tensor, kEps, unit_offset, output_tensor, nullptr);
+    if (weightless) {
+        ops::rmsnorm(input_tensor, kEps, output_tensor, nullptr);
+    } else
+        ops::rmsnorm(input_tensor, weight_tensor, kEps, unit_offset, output_tensor, nullptr);
     cuda_synchronize();
 
     int failures = verify_reduction(label, from_device_bf16(output_data, count), reference,
@@ -79,6 +83,8 @@ int main() {
     }
 
     int failures = 0;
+    failures += run_case("weightless perception", {6656, 256}, false, 1500U, 4.f, false, true);
+    failures += run_case("weightless generic", {6656, 7}, false, 1501U, 4.f, true, true);
     failures += run_case("rmsnorm offset [5120,1]", {5120, 1}, true, 1101U);
     failures += run_case("rmsnorm offset [5120,128]", {5120, 128}, true, 1102U);
     failures += run_case("rmsnorm offset [2048,7]", {2048, 7}, true, 1103U);

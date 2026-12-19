@@ -70,6 +70,23 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
 
 } // namespace
 
+void rmsnorm_weightless_launch(const Tensor& x, float eps, Tensor& out, cudaStream_t stream) {
+    const int d     = x.ne[0];
+    const auto rows = static_cast<unsigned>(x.numel() / d);
+    if (d == 6656 &&
+        ((reinterpret_cast<std::uintptr_t>(x.data) | reinterpret_cast<std::uintptr_t>(out.data)) &
+         3) == 0) {
+        rmsnorm_cta_bf16x2_kernel<RmsEpilogue::Weightless, 256, 13>
+            <<<rows, 256, 0, stream>>>(static_cast<const __nv_bfloat162*>(x.data), nullptr, nullptr,
+                                       static_cast<__nv_bfloat162*>(out.data), d, rows, eps);
+    } else {
+        rmsnorm_generic_kernel<RmsEpilogue::Weightless>
+            <<<rows, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(x.data), nullptr, nullptr,
+                                       static_cast<__nv_bfloat16*>(out.data), d, rows, eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void rmsnorm_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
                     const Tensor* z, bool sigmoid_gate, Tensor& out, cudaStream_t stream) {
     const std::int32_t d = x.ne[0];

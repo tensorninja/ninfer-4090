@@ -37,6 +37,8 @@ void launch_flash(const Tensor& q, const Tensor& k, const Tensor& v,
                   cudaStream_t stream) {
     if (q.ne[0] == 64)
         launch_dim<Br, Bc, 64>(q, k, v, tiles, length, count, out, stream);
+    else if (q.ne[0] == 96)
+        launch_dim<Br, Bc, 96>(q, k, v, tiles, length, count, out, stream);
     else
         launch_dim<Br, Bc, 72>(q, k, v, tiles, length, count, out, stream);
 }

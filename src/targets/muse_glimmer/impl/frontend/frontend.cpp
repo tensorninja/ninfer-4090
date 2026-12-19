@@ -26,9 +26,11 @@ PromptCapabilities prompt_capabilities(bool vision_enabled) noexcept {
             .media_input      = vision_enabled};
 }
 
-Frontend::Frontend(FrontendResources resources, bool vision_enabled)
+Frontend::Frontend(FrontendResources resources, bool vision_enabled,
+                   std::string_view processor_config, std::uint32_t vision_max_tokens)
     : tokenizer_(std::make_shared<const text::BytePairTokenizer>(resources)),
-      vision_enabled_(vision_enabled) {
+      vision_enabled_(vision_enabled), vision_max_tokens_(vision_max_tokens) {
+    if (vision_enabled_) { media::muse_glimmer::validate_processor(processor_config); }
     if (!tokenizer_->uses_o200k_split() || !tokenizer_->has_exact_token_domain(202048) ||
         tokenizer_->default_stop_token_ids() != std::vector<TokenId>{kEos, kEot}) {
         throw std::invalid_argument("invalid Muse Glimmer tokenizer or generation config");

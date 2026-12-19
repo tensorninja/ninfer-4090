@@ -59,7 +59,8 @@ enum class LinearPolicy : std::uint8_t {
  * Registered execution uses RowSplit Q4G64_F16S, Q5G64_F16S, Q6G64_F16S, or W8G32_F16S weights
  * with FP16 scales, block-scaled NVFP4 weights, plus registered contiguous BF16_CTRL problems.
  * The contiguous BF16 registrations include the spatial matrices [1024,1200], [1024,1024],
- * [4096,1024], [1024,4096], [4096,4096], [2304,4096], plus [2304,3072], [2304,9216] and
+ * [4096,1024], [1024,4096], [4096,4096], [2304,4096], [1536,1176], [4096,6144], [6656,4096],
+ * plus [2304,3072], [2304,9216] and
  * [{32,1024,3072,9216,201024},2304] with BF16 output. Each format owns a finite registry of exact
  * physical weight problems and selects its kernel internally; a valid encoding and alignment do
  * not imply arbitrary N/K support. The current

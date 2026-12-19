@@ -552,6 +552,13 @@ if(NINFER_BUILD_MUSE_GLIMMER_1_5_30B)
   target_link_libraries(ninfer_muse_glimmer_1_5_30b_load_test PRIVATE CUDA::cudart
     ninfer_muse_glimmer_frontend)
   set_tests_properties(ninfer_muse_glimmer_1_5_30b_load_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_vision_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_vision.cpp
+    LIBRARIES ninfer_engine ninfer_muse_glimmer_frontend CUDA::cudart)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_vision_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_vision_test PROPERTIES SKIP_RETURN_CODE 77)
   # Real-artifact Engine route, opt-in through NINFER_MUSE_GLIMMER_WEIGHTS.
   ninfer_add_test(ninfer_muse_glimmer_1_5_30b_engine_real_test
     SOURCES targets/muse_glimmer_1_5_30b/test_engine_real.cpp
@@ -628,6 +635,7 @@ set(ninfer_op_tests
   spatial_grid
   spatial_linear
   vision_pos_embed
+  vision_window
   vision_attention
   sampling
   token_logprobs

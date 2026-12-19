@@ -42,6 +42,10 @@ void launch_bf16_projections(Bf16ProjectionGroup group, int count, int tokens, i
                              cudaStream_t stream) {
     if (fp32)
         launch_shape<2304, true>(group, count, tokens, stream);
+    else if (k == 1176)
+        launch<1176, 64, false, false>(group, count, tokens, stream);
+    else if (k == 6144)
+        launch<6144, 64, false, false>(group, count, tokens, stream);
     else if (k == 1200)
         launch<1200, 64, false, false>(group, count, tokens, stream);
     else if (k == 1024)

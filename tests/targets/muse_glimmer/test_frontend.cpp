@@ -64,7 +64,9 @@ PromptInput request(const Json& params) {
                 } else {
                     p.kind       = MessagePartKind::Media;
                     p.media.kind = part.at("type") == "video" ? MediaKind::Video : MediaKind::Image;
-                    p.media.bytes.push_back(42);
+                    const std::string ppm = "P6\n28 28\n255\n" + std::string(28 * 28 * 3, '*');
+                    p.media.bytes.assign(ppm.begin(), ppm.end());
+                    p.cache_breakpoint = true;
                 }
             }
         }
@@ -73,6 +75,17 @@ PromptInput request(const Json& params) {
 }
 
 void test_encoder(const muse::Frontend& frontend, const Json& fixture) {
+    namespace processor = media::muse_glimmer;
+    check(processor::sample_indices(198, 29.97) ==
+              std::vector<int>{0, 17, 35, 53, 71, 89, 107, 125, 143, 161, 179, 197},
+          "nonintegral fps, odd count and truncated linspace");
+    check(processor::sample_indices(1500, 2).size() == 600, "video sampling cap");
+    check(processor::sample_indices(1, 24) == std::vector<int>{0}, "single-frame sampling");
+    // Both 2x2 and 3x3 are exact aspect matches. The pinned Python set visits 3x3 first.
+    const std::string square = "P6\n57 57\n255\n" + std::string(57 * 57 * 3, '*');
+    check(processor::preprocess(std::vector<std::uint8_t>(square.begin(), square.end()), false, 9)
+                  .rows() == 9,
+          "square resize tie");
     const auto& tok = frontend.tokenizer();
     for (const auto& pair : fixture.at("texts")) {
         const std::string text = pair[0];
@@ -82,30 +95,59 @@ void test_encoder(const muse::Frontend& frontend, const Json& fixture) {
     }
     std::size_t index = 0;
     for (const auto& chat : fixture.at("chats")) {
-        const auto& params         = chat.at("params");
-        const auto date            = params.at("current_date").get<std::string>();
-        auto input                 = request(params);
-        const auto prepared        = frontend.prepare(input, date);
-        const auto rendered        = tok.decode(prepared.token_ids);
-        const std::string expected = chat.at("text");
+        const auto& params   = chat.at("params");
+        const auto date      = params.at("current_date").get<std::string>();
+        auto input           = request(params);
+        const auto prepared  = frontend.prepare(input, date);
+        const auto rendered  = tok.decode(prepared.token_ids);
+        std::string expected = chat.at("text");
+        Ids expected_ids;
+        for (auto id : chat.at("ids").get<Ids>()) {
+            if (id == muse::kPatch) {
+                expected_ids.insert(expected_ids.end(), {200080, id, 200081});
+            } else if (id == muse::kVideo) {
+                expected_ids.insert(expected_ids.end(),
+                                    {200082, 2256, 38, 220, 28, 26, 28, 95, id, 200083});
+            } else {
+                expected_ids.push_back(id);
+            }
+        }
+        if (index == 1) { expected = tok.decode(expected_ids); }
         auto diff =
             std::mismatch(rendered.begin(), rendered.end(), expected.begin(), expected.end());
         const auto pos = diff.first - rendered.begin();
         check(rendered == expected, "render " + std::to_string(index) + " at " +
                                         std::to_string(pos) + ": " + rendered.substr(pos, 90) +
                                         " expected " + expected.substr(pos, 90));
-        check(prepared.token_ids == chat.at("ids").get<Ids>(),
-              "chat token IDs " + std::to_string(index));
+        check(prepared.token_ids == expected_ids, "chat token IDs " + std::to_string(index));
         input.options.preserve_thinking = true;
         check(frontend.prepare(input, date).token_ids == prepared.token_ids,
               "history reasoning changed");
         if (index == 1) {
             check(prepared.summary().has_media && prepared.media.size() == 3, "media count");
             const Ids placeholders{muse::kPatch, muse::kVideo, muse::kPatch};
+            check(prepared.media[0].item.groups[0].identity ==
+                          prepared.media[2].item.groups[0].identity &&
+                      prepared.media[0].item.groups[0].identity !=
+                          prepared.media[1].item.groups[0].identity,
+                  "media identity must distinguish the modality");
+            const auto one = std::string("P6\n28 28\n255\n") + std::string(28 * 28 * 3, '*');
+            std::vector<std::uint8_t> rgb(one.begin(), one.end());
+            reject([&] { (void)processor::preprocess(rgb, false, 0); });
+            ++rgb.back();
+            check(processor::preprocess(rgb, false, 1).groups[0].identity !=
+                      prepared.media[0].item.groups[0].identity,
+                  "media identity must distinguish changed pixels");
             for (std::size_t i = 0; i < placeholders.size(); ++i) {
                 const auto& span = prepared.media[i];
-                check(prepared.token_ids.at(span.first_token) == placeholders[i] &&
-                          span.token_count == 1 && span.input.bytes.at(0) == 42,
+                check(span.runs.size() == 1 && span.runs[0].count == 1 &&
+                          prepared.token_ids.at(span.runs[0].token_begin) == placeholders[i] &&
+                          span.item.patches.size() == 4 * 1176 && span.item.patches.front() == 42 &&
+                          std::any_of(prepared.boundaries.begin(), prepared.boundaries.end(),
+                                      [&](auto b) {
+                                          return b.publish &&
+                                                 b.depth == span.first_token + span.token_count;
+                                      }),
                       "media span");
             }
         }
@@ -229,10 +271,40 @@ int main() try {
               "sampling defaults");
     }
     const muse::Frontend frontend(
-        {read(path / "tokenizer.json"), read(path / "tokenizer_config.json"), config}, true);
+        {read(path / "tokenizer.json"), read(path / "tokenizer_config.json"), config}, true,
+        read(path / "processor_config.json"));
     const auto fixture =
         Json::parse(read(NINFER_SOURCE_DIR "/tests/fixtures/muse_glimmer_frontend.json"));
     test_encoder(frontend, fixture);
+    if (const auto* root = std::getenv("NINFER_MUSE_GLIMMER_VISION_FIXTURES")) {
+        const auto batch = read(std::filesystem::path(root) / "batch.mkv");
+        PromptInput input;
+        auto& user       = input.messages.emplace_back();
+        user.role        = "user";
+        auto& video      = user.parts.emplace_back();
+        video.kind       = MessagePartKind::Media;
+        video.media.kind = MediaKind::Video;
+        video.media.bytes.assign(batch.begin(), batch.end());
+        const auto prepared = frontend.prepare(std::move(input));
+        const auto& span    = prepared.media.at(0);
+        // Tokenizer.json BPE ids for Time: {0..15}.0s, one group per second.
+        constexpr TokenId seconds[]{28, 29, 30,  31,  32,  33,  34,  35,
+                                    36, 37, 580, 825, 738, 974, 981, 859};
+        Ids expected{200082};
+        for (std::size_t i = 0; i < 16; ++i) {
+            expected.insert(expected.end(), {2256, 38, 220, seconds[i], 26, 28, 95});
+            const auto& run = span.runs.at(i);
+            check(run.token_begin == span.first_token + expected.size() && run.count == 256 &&
+                      run.group == i && run.feature_row == 256 * i,
+                  "video feature rows");
+            expected.insert(expected.end(), 256, muse::kVideo);
+            expected.push_back(i == 15 ? 200083 : 200087);
+        }
+        check(expected.size() == span.token_count &&
+                  std::equal(expected.begin(), expected.end(),
+                             prepared.token_ids.begin() + span.first_token),
+              "video group timestamps and separators");
+    }
     test_output(frontend, fixture);
     return 0;
 } catch (const std::exception& e) {

@@ -8,6 +8,8 @@
 
 namespace ninfer::ops::detail {
 
+void rmsnorm_weightless_launch(const Tensor& x, float eps, Tensor& out, cudaStream_t stream);
+
 void rmsnorm_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
                     const Tensor* z, bool sigmoid_gate, Tensor& out, cudaStream_t stream);
 

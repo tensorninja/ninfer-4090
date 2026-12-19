@@ -193,11 +193,14 @@ class Oracle:
         return out
 
     def forward(self, sequences: list[torch.Tensor], states: list[State | None] | None = None,
-                capture: tuple[int, ...] = ()) -> list[Output]:
+                capture: tuple[int, ...] = (), *,
+                vision_runs: tuple[tuple[int, int, torch.Tensor], ...] = ()) -> list[Output]:
         """Run each id sequence (continuing its `State` when given) through the decoder.
 
         Returns each sequence's final-norm hidden states and, for the sequences whose index is
-        in `capture`, the residual stream after the embedding and after every layer (CPU)."""
+        in `capture`, the residual stream after the embedding and after every layer (CPU).
+        Vision runs (sequence index, local token offset, normalized perception rows)
+        replace only the corresponding placeholder embeddings, after token normalization."""
         if states is None:
             states = [None] * len(sequences)
         starts = [0 if s is None else s.position for s in states]
@@ -206,6 +209,14 @@ class Oracle:
             spans.append((n, n + len(ids)))
             n += len(ids)
         x = self.embed(torch.cat([ids.to(self.device) for ids in sequences]))
+        for j, offset, features in vision_runs:
+            a, b = spans[j]
+            if offset < 0 or a + offset + len(features) > b or features.shape[1:] != (CFG.hidden,):
+                raise ValueError("invalid vision feature run")
+            ids = sequences[j][offset:offset + len(features)]
+            if not ((ids == 200091) | (ids == 200092)).all():
+                raise ValueError("vision features must cover only placeholders")
+            x[a + offset:a + offset + len(features)] = self.r(features.to(self.device).float())
         captured = {j: [x[a:b].cpu()] for j, (a, b) in enumerate(spans) if j in capture}
         for i in range(self.w.layers):
             weights = self.w.layer(i)

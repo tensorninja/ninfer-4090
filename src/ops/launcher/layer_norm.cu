@@ -40,4 +40,14 @@ void layer_norm_launch(const Tensor& x, const Tensor& weight, const Tensor& bias
     CUDA_CHECK(cudaGetLastError());
 }
 
+void residual_layer_norm_launch(Tensor& residual, const Tensor& delta, bool initialize,
+                                const Tensor& weight, const Tensor& bias, float eps, Tensor& out,
+                                cudaStream_t stream) {
+    residual_layer_norm_kernel<<<delta.ne[1], 256, 0, stream>>>(
+        static_cast<float*>(residual.data), static_cast<const __nv_bfloat16*>(delta.data),
+        initialize, static_cast<const __nv_bfloat16*>(weight.data),
+        static_cast<const __nv_bfloat16*>(bias.data), eps, static_cast<__nv_bfloat16*>(out.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::detail

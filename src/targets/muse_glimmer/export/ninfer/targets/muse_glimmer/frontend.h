@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "media/muse_glimmer/preprocess.h"
 #include "runtime/contract/types.h"
 #include "text/byte_level_bpe.h"
 #include "text/python_json.h"
@@ -18,11 +19,15 @@ inline constexpr TokenId kBos = 200000, kEos = 200001, kEom = 200007, kEot = 200
 using FrontendResources = text::TokenizerResources;
 using PublishedOutput   = std::vector<OutputDelta>;
 
+struct PlaceholderRun {
+    std::uint32_t token_begin, count, feature_row, group; // item-relative feature row
+};
+
 struct MediaSpan {
-    // One placeholder per part before Vision expands it into a processor sequence.
-    std::uint32_t first_token = 0;
-    std::uint32_t token_count = 1;
-    OwnedMedia input;
+    std::uint32_t first_token, token_count; // including delimiters and timestamps
+    MediaKind kind;
+    media::muse_glimmer::Item item;
+    std::vector<PlaceholderRun> runs;
 };
 
 struct PromptBoundary {
@@ -76,7 +81,9 @@ private:
 
 class Frontend {
 public:
-    explicit Frontend(FrontendResources resources, bool vision_enabled = false);
+    explicit Frontend(FrontendResources resources, bool vision_enabled = false,
+                      std::string_view processor_config = {},
+                      std::uint32_t vision_max_tokens   = 8192);
     // As in Transformers, omitted means today's local date. An empty date omits the line.
     [[nodiscard]] PreparedPrompt
     prepare(PromptInput input, std::optional<std::string_view> current_date = std::nullopt) const;
@@ -94,6 +101,7 @@ public:
 private:
     std::shared_ptr<const text::BytePairTokenizer> tokenizer_;
     bool vision_enabled_;
+    std::uint32_t vision_max_tokens_;
 };
 
 } // namespace ninfer::targets::muse_glimmer
