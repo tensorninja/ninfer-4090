@@ -46,6 +46,20 @@ struct GqaExecutionEnvelope {
  *
  * The logical cache value of a rotated group is H64 applied to its decoded values.
  *
+ * The fractional-Q4-G32 cache (fq4g32, D128 geometry only) encodes each contiguous 32-element
+ * group of K and of V as unsigned 4-bit codes with one FP16 (scale, offset) pair, evaluated in
+ * FP32 from the BF16 source values x:
+ *
+ *   lo, hi     = min_i FP32(x[i]), max_i FP32(x[i])
+ *   span       = hi - lo > 0 ? hi - lo : abs(hi)
+ *   scale_bits = FP16_RNE(max(span / 15, 2^-24));      s = FP32(scale_bits)
+ *   offset_bits= FP16_RNE(lo / s);                     o = FP32(offset_bits)
+ *   code[i]    = clamp(RNE_even(FP32(x[i]) / s - o), 0, 15)
+ *   decode[i]  = (FP32(code[i]) + o) * s
+ *
+ * Code planes store two codes per byte, the even element in the low nibble; the metadata plane
+ * interleaves (scale, offset) FP16 pairs per group (core/paged_kv_layers.h).
+ *
  * A1 and A2 produce identical code and scale bits. The common ideal attention oracle uses BF16 Q
  * and logical cache values (BF16 values for a BF16 cache, the FP32 decode above for INT8-G64 and
  * the rotated caches), then evaluates score dot products, stable softmax, and value reduction in
@@ -81,7 +95,11 @@ gqa_attention_workspace_capacity_bytes(std::int32_t q_heads, DType cache_dtype,
  *   probability   = softmax_x(score)
  *   ideal[:,h,j,b] = sum_x probability[x] * V_cache[b][:,x,kvh].
  *
- * The registered geometries are `[256,24|4,W,B]` group 6 and `[256,16|2,W,B]` group 8.
+ * The registered geometries are `[256,24|4,W,B]` group 6, `[256,16|2,W,B]` group 8, and
+ * `[128,32|2,W,B]` group 16. D128 accepts only BF16 and fq4g32 caches; D256 rejects fq4g32. D128
+ * appends the chunk's K/V first and then reads every visible key, the chunk's own included, from
+ * the cache through its codec, so A1 and A2-then-A3 agree bit for bit. Its workspace holds split-KV
+ * partials and is bounded independently of the visible-key count.
  * q/k/v/out are contiguous BF16 in request-major order, positions is contiguous I32 [W,B], and
  * kv_table_rows is contiguous I32 [B]. valid_columns is either contiguous I32 [B], or an empty
  * Tensor meaning every row has exactly W valid columns. This dense/masked choice is part of the
@@ -109,7 +127,8 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
                    WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
 
 /**
- * A2: perform only the cache-write part of A1. k/v are contiguous BF16 `[256,4|2,T]`, positions is
+ * A2: perform only the cache-write part of A1. k/v are contiguous BF16 `[256,4|2,T]` or
+ * `[128,2,T]`, positions is
  * contiguous sequential I32 [T], and every addressed code and INT8 scale is overwritten. It reads
  * no unrelated cache row, receives no execution envelope, and owns no persistent frontier.
  */
@@ -118,7 +137,8 @@ void gqa_kv_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 
 /**
  * A3: compute causal attention from an already populated cache without accepting new K/V or
- * mutating any cache plane. q/out are contiguous BF16 `[256,24|16,T]`, positions is contiguous
+ * mutating any cache plane. q/out are contiguous BF16 `[256,24|16,T]` or `[128,32,T]`, positions
+ * is contiguous
  * sequential I32 [T], and the mathematical formula and execution-envelope contract are identical
  * to A1. Caller workspace is reported by gqa_attention_workspace_capacity_bytes().
  */

@@ -260,6 +260,9 @@ add_library(ninfer_ops STATIC
   ops/gated_residual/gated_residual.cpp
   ops/sparse_moe/decode/sparse_moe_decode_kernels.cu
   ops/sparse_moe/decode/sparse_moe_decode_plan.cpp
+  ops/gqa_attention_d128/launch.cu
+  ops/gqa_attention_d128/causal_swa.cpp
+  ops/gqa_attention_d128/qk_rmsnorm_rope.cu
   ops/sparse_moe/prefill/sparse_moe_prefill_kernels.cu
   ops/sparse_moe/prefill/sparse_moe_prefill_plan.cpp
   ops/sparse_moe/sparse_moe_shared_lora.cu

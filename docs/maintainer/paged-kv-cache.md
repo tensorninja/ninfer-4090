@@ -319,7 +319,14 @@ Consumer 对 K/V plane 使用统一的逻辑坐标 `K/V[d,h,p]`。Physical axis 
 Pool            K/V or code plane       INT8-G64 scale plane
 Main Text/MTP   [D, P, Hkv, Nphysical]  [D/64, P, Hkv, Nphysical]
 DFlash Full     [D, P, Nphysical, Hkv]  not used
+fq4g32 (D=128)  U8 [D/2, P, Hkv, Nphysical]  FP16 [2*D/32, P, Hkv, Nphysical]
 ```
+
+fq4g32 是 head-128 global-attention cache（`fractional_q4`）：每个 32 元素 group 存 16 个 4-bit
+unsigned code（每字节两个，偶数 `d` 在低 nibble）和一对 FP16 `(scale, offset)`；metadata plane
+占用 scale slot，按 group 交错存放 `scale, offset`。View 的 `dtype` 是 I8、`quant_group` 是 32，
+packed/rotated/E8 flag 全为 false。编码公式由 `include/ninfer/ops/gqa_attention.h` 定义，只有
+head-128 group-16 GQA routes 接受它，其他 package 在 startup 拒绝 `fq4g32`。
 
 Main Text/MTP 使用 contiguous page-major order。对 element bytes `E` 和第一维 extent `X`（K/V/code
 为 `D`，scale 为 `D/64`）：
@@ -414,7 +421,13 @@ BF16 bytes/token
 INT8-G64 bytes/token
     = 2(K,V) * L * H * D
     + 2(K,V) * L * H * (D/64) * sizeof(FP16 scale)
+
+fq4g32 bytes/token
+    = 2(K,V) * L * H * D/2
+    + 2(K,V) * L * H * (D/32) * 2 * sizeof(FP16)
 ```
+
+Head 128、`H=2` 时 fq4g32 每层每 position 320 bytes（BF16 为 1024 bytes）。
 
 一个 homogeneous pool 的 logical page-group payload 是其全部 grouped planes 的 bytes/token 之和乘以
 该 pool 的 `P`。Startup physical pool bytes 则由 registered plane storage spans 之和再加 slab/head
@@ -946,6 +959,12 @@ V[d,h,p] = v[d, physical_slot(p), h]
 每个 active sequence 持有五层 local K/V 和五层等形状 boundary-local K/V。两组 plane bases 在其 fixed
 state unit lifetime 内稳定；save/restore 复制完整五层 payload，不能通过 aliasing 让 live local state 与
 checkpoint 共用可写 storage。
+
+Head-128 causal sliding-window layers（window 2048）使用同一 cyclic contract，per-lane BF16 ring
+`[128, 2048, 2, lanes]`，`capacity = padded_capacity = 2048`。`causal_swa` 只读 ring 中
+`[max(0, L-2047), L)` 的 committed positions 和本次调用自己的 K/V segment，从不写 ring；caller 之后用
+cyclic `kv_cache_append_prefix`（`Hkv = 2`）提交 accepted prefix，被拒绝的 draft 永远不进入 ring。
+宽于 ring 的 prefill chunk 只提交最后 2048 列。
 
 `CyclicKVCacheLayerView` 只携带 contiguous K/V tensors、capacity 和 geometry，不携带 block table、page
 ID、allocator handle 或 mutable frontier。Caller 用绝对位置和 live interval 定义有效内容。Cyclic storage

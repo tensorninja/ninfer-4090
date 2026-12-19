@@ -644,6 +644,9 @@ ninfer_add_op_test(ninfer_kv_cache_append_prefix_test
 ninfer_add_op_test(ninfer_e8_root_codec_test
   SOURCES ops/test_e8_root_codec.cu
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_gqa_attention_d128_test
+  SOURCES ops/test_gqa_attention_d128.cpp
+  LIBRARIES ninfer_ops Threads::Threads)
 ninfer_add_op_test(ninfer_prepare_masked_block_test
   SOURCES ops/test_prepare_masked_block.cpp
   LIBRARIES ninfer_ops)
