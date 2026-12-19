@@ -117,8 +117,8 @@ int main() {
     failures += check(
         rotor.kv_cache == ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
         "--kv-dtype rk8v4 did not select rotated K8/V4 storage");
-    failures += check(defaults.kv_cache == ninfer::KvCacheStorage::BFloat16,
-                      "rk8v4 unexpectedly changed the default KV storage");
+    failures += check(!defaults.kv_cache.has_value(),
+                      "an omitted --kv-dtype must leave the package default unset");
 
     const ServeOptions k4 =
         parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "rk4v4"});

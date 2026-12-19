@@ -35,7 +35,7 @@ struct Options {
     std::uint32_t prefill_chunk  = 1024;
     int device                   = 0;
 
-    KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    std::optional<KvCacheStorage> kv_cache; // unset => the package default
     SpeculativeOptions speculative;
     RepetitionGuardOptions repetition_guard;
     PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool;

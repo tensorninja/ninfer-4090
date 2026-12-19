@@ -864,7 +864,7 @@ std::string format_server_start_json(
     // The discovered adapter pool, so a replayed log can name and classify every selectable
     // adapter even when no request used one, and the System One surface it serves.
     record["adapters"]  = adapter_inventory_json(load, public_model_id);
-    record["systemone"] = systemone_json(load, systemone_binding, options.kv_cache);
+    record["systemone"] = systemone_json(load, systemone_binding, memory.kv_cache);
     record["engine"]    = Json{
            {"device", options.device},
            {"max_context", options.max_context},
@@ -879,7 +879,7 @@ std::string format_server_start_json(
            {"merge_window_us", options.merging.window_us},
            {"prefill_chunk", options.prefill_chunk},
            {"log_stats_interval_ms", options.log_stats_interval_ms},
-           {"kv_cache", kv_cache_name(options.kv_cache)},
+           {"kv_cache", kv_cache_name(memory.kv_cache)},
            {"vision", ninfer::product::vision_mode_name(load.vision_mode)},
            {"vision_reason", load.vision_mode_reason},
            {"cuda_graph", options.use_cuda_graph},

@@ -685,10 +685,11 @@ ninfer::EngineOptions
 engine_options(std::string artifact, int device, std::uint32_t max_context,
                std::optional<std::uint32_t> kv_capacity, std::uint32_t max_concurrency,
                std::uint32_t max_pending_requests, std::uint32_t pending_timeout_ms,
-               std::uint32_t prefill_chunk, const std::string& kv_cache, const std::string& spec,
-               std::uint32_t draft_tokens, std::optional<std::string> vision,
-               std::optional<std::string> lora_dir, std::uint32_t lora_slots,
-               std::int32_t lora_rank, std::optional<std::string> continuation_cache,
+               std::uint32_t prefill_chunk, const std::optional<std::string>& kv_cache,
+               const std::string& spec, std::uint32_t draft_tokens,
+               std::optional<std::string> vision, std::optional<std::string> lora_dir,
+               std::uint32_t lora_slots, std::int32_t lora_rank,
+               std::optional<std::string> continuation_cache,
                std::optional<std::string> continuation_cache_dir, bool repetition_guard,
                bool cuda_graph, bool releasable_weights) {
     ninfer::EngineOptions options;
@@ -701,7 +702,7 @@ engine_options(std::string artifact, int device, std::uint32_t max_context,
     options.max_pending_requests = max_pending_requests;
     options.pending_timeout_ms   = pending_timeout_ms;
     options.prefill_chunk        = prefill_chunk;
-    options.kv_cache             = ninfer::product::parse_kv_cache_storage(kv_cache);
+    if (kv_cache) { options.kv_cache = ninfer::product::parse_kv_cache_storage(*kv_cache); }
     if (spec != "none") {
         options.speculative.backend      = ninfer::product::parse_speculative_backend(spec);
         options.speculative.draft_tokens = draft_tokens;
@@ -849,10 +850,11 @@ NB_MODULE(ninfer, m) {
             [](PyEngine* self, std::string artifact, int device, std::uint32_t max_context,
                std::optional<std::uint32_t> kv_capacity, std::uint32_t max_concurrency,
                std::uint32_t max_pending_requests, std::uint32_t pending_timeout_ms,
-               std::uint32_t prefill_chunk, const std::string& kv_cache, const std::string& spec,
-               std::uint32_t draft_tokens, std::optional<std::string> vision,
-               std::optional<std::string> lora_dir, std::uint32_t lora_slots,
-               std::int32_t lora_rank, std::optional<std::string> continuation_cache,
+               std::uint32_t prefill_chunk, const std::optional<std::string>& kv_cache,
+               const std::string& spec, std::uint32_t draft_tokens,
+               std::optional<std::string> vision, std::optional<std::string> lora_dir,
+               std::uint32_t lora_slots, std::int32_t lora_rank,
+               std::optional<std::string> continuation_cache,
                std::optional<std::string> continuation_cache_dir, bool prefix_reuse,
                bool repetition_guard, bool cuda_graph, bool releasable_weights) {
                 new (self) PyEngine(
@@ -866,7 +868,7 @@ NB_MODULE(ninfer, m) {
             },
             "artifact"_a, nb::kw_only(), "device"_a = 0, "max_context"_a = 2048,
             "kv_capacity"_a = nb::none(), "max_concurrency"_a = 1, "max_pending_requests"_a = 16,
-            "pending_timeout_ms"_a = 30000, "prefill_chunk"_a = 1024, "kv_cache"_a = "bf16",
+            "pending_timeout_ms"_a = 30000, "prefill_chunk"_a = 1024, "kv_cache"_a = nb::none(),
             "spec"_a = "none", "draft_tokens"_a = 0, "vision"_a = nb::none(),
             "lora_dir"_a = nb::none(), "lora_slots"_a = 2, "lora_rank"_a = 0,
             "continuation_cache"_a = nb::none(), "continuation_cache_dir"_a = nb::none(),

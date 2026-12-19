@@ -39,7 +39,8 @@ struct Options {
     std::uint32_t context     = 4096;
     std::uint32_t gen         = 256;
     std::uint32_t chunk       = 2048;
-    ninfer::KvCacheStorage kv = ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
+    // Unset selects the package default (fq4g32 on Muse Glimmer, which this bench also drives).
+    std::optional<ninfer::KvCacheStorage> kv;
     bool graph                = true;
     bool greedy               = false;
     bool prefix_reuse         = false;
@@ -59,6 +60,7 @@ ninfer::KvCacheStorage parse_kv(const std::string& name) {
     if (name == "rk8v4") { return ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64; }
     if (name == "rk4v4") { return ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64; }
     if (name == "rk2v4-e8") { return ninfer::KvCacheStorage::RK2V4E8; }
+    if (name == "fq4g32") { return ninfer::KvCacheStorage::FractionalQ4Group32; }
     throw std::invalid_argument("unknown --kv-dtype " + name);
 }
 
@@ -108,7 +110,7 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument(
                 "usage: " + std::string(argv[0]) +
                 " --weights <inkling2_mini.ninfer> [-b B] [-p prompt_tokens] [-n gen_tokens]"
-                " [--prefill-chunk N] [--kv-dtype bf16|int8|rk8v4|rk4v4|rk2v4-e8]"
+                " [--prefill-chunk N] [--kv-dtype bf16|int8|rk8v4|rk4v4|rk2v4-e8|fq4g32]"
                 " [--no-cuda-graph] [--greedy] [--prefix-reuse] [--dspark K]"
                 " [--prompt docs|code|chat] [--dump token_file] [--lora-dir DIR]"
                 " [--lora-slots N] [--adapter NAME [--adapter-rows N]] [--kv-auto]");

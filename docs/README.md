@@ -91,6 +91,7 @@ Artifact and model references:
 - [Inkling 2 Mini artifact contract](maintainer/inkling-2-mini-artifact.md)
 - [Qwen4-35B-A3B model semantics](maintainer/qwen4-35b-a3b-model.md)
 - [Qwen4-35B-A3B artifact contract, conversion and quality qualification](maintainer/qwen4-35b-a3b-artifact.md)
+- [Muse Glimmer 1.5 30B artifact contract, conversion and binding](maintainer/muse-glimmer-1.5-30b-artifact.md)
 
 Work record:
 

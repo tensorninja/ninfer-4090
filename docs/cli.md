@@ -263,7 +263,7 @@ without DSpark.
 | `--prefill-chunk N` | positive text-prefill chunk, in multiples of 128 | `1024` |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | CUDA device index | `0` |
-| `--kv-dtype bf16\|int8\|rk8v4\|rk4v4\|rk2v4-e8` | KV-cache storage; the Hadamard-rotated modes trade key/value precision for capacity | `bf16` |
+| `--kv-dtype bf16\|int8\|rk8v4\|rk4v4\|rk2v4-e8\|fq4g32` | KV-cache storage; the Hadamard-rotated modes trade key/value precision for capacity. Muse Glimmer accepts only `fq4g32` and `bf16` | `fq4g32` for Muse Glimmer, `bf16` otherwise |
 | `--spec mtp\|dflash\|dspark` | speculative backend | off |
 | `--draft-tokens N` | MTP `1..5` (`1..3` on Qwen4-35B-A3B); DFlash `1..7` on 27B, `1..15` on 35B-A3B; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |

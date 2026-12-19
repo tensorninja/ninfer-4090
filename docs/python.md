@@ -41,7 +41,8 @@ engine = ninfer.Engine(
 
 The keywords mirror the `ninfer-serve` flags: `device`, `max_context`, `kv_capacity` (default
 `max_context`), `max_concurrency`, `max_pending_requests`, `pending_timeout_ms`, `prefill_chunk`,
-`kv_cache` (`bf16`, `int8`, `rk8v4`, `rk4v4`, `rk2v4-e8`), `spec` (`none`, `mtp`, `dflash`,
+`kv_cache` (`bf16`, `int8`, `rk8v4`, `rk4v4`, `rk2v4-e8`, `fq4g32`; omitted selects the
+package default), `spec` (`none`, `mtp`, `dflash`,
 `dspark`) with `draft_tokens`, `vision` (`off`, `on`, `dynamic`; omitted selects Auto),
 `lora_dir`, `lora_slots`, `lora_rank`, `continuation_cache` (`off`, `l1`, `l1-l2`, `l1-l2-l3`),
 `continuation_cache_dir`, `prefix_reuse`, `repetition_guard` and `cuda_graph`. The module-only

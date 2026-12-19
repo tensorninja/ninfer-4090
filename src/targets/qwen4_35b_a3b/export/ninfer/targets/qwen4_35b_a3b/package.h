@@ -105,6 +105,8 @@ struct Package {
     // the other targets' 1 GiB so eight lanes with MTP, two adapter slots and a 262,144-position
     // rk4v4 context start on 24 GB.
     static constexpr std::size_t automatic_kv_headroom_bytes = 176ULL * 1024ULL * 1024ULL;
+    // KV storage when the caller names none.
+    static constexpr KvCacheStorage default_kv_cache = KvCacheStorage::BFloat16;
     static constexpr std::string_view vision_probe = "vision/merger/fc2";
     static constexpr DecisionLimits decision_limits = runtime::decision::kLimits;
 

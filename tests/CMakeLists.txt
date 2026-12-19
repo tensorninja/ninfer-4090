@@ -541,6 +541,32 @@ if(NINFER_BUILD_MUSE_GLIMMER_FAMILY)
     LIBRARIES ninfer_muse_glimmer_frontend)
   set_tests_properties(ninfer_muse_glimmer_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+if(NINFER_BUILD_MUSE_GLIMMER_1_5_30B)
+  # Real-artifact load; NINFER_MUSE_GLIMMER_{CHECKPOINT,ASSISTANT} add source packing checks.
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_load_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_load.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_load_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  target_link_libraries(ninfer_muse_glimmer_1_5_30b_load_test PRIVATE CUDA::cudart
+    ninfer_muse_glimmer_frontend)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_load_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Real-artifact Engine route, opt-in through NINFER_MUSE_GLIMMER_WEIGHTS.
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_engine_real_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_engine_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Teacher-forced Program logits for tools/parity/muse_glimmer_1_5_30b/score.py.
+  add_executable(ninfer_muse_glimmer_1_5_30b_program_runner
+    targets/muse_glimmer_1_5_30b/program_runner.cpp)
+  ninfer_internal_includes(ninfer_muse_glimmer_1_5_30b_program_runner)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_program_runner PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  target_link_libraries(ninfer_muse_glimmer_1_5_30b_program_runner PRIVATE ninfer_engine
+    ninfer_muse_glimmer_frontend CUDA::cudart)
+endif()
 ninfer_add_test(ninfer_serve_options_test
   SOURCES test_serve_options.cpp
   LIBRARIES ninfer_serve)

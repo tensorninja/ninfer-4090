@@ -299,7 +299,9 @@ struct EngineOptions {
     bool auto_save_evicted = false;
     // Optional observer for auto-save outcomes; called on the writer thread.
     std::function<void(const SlotAutoSaveEvent&)> auto_save_listener;
-    KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
+    // Unset selects the package default at startup (Package::default_kv_cache); every consumer
+    // after the registry reads the resolved value.
+    std::optional<KvCacheStorage> kv_cache;
     SpeculativeOptions speculative;
     RepetitionGuardOptions repetition_guard;
     PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool;
@@ -397,8 +399,9 @@ enum class LogprobMode : std::uint8_t {
     // LoRA correction and before penalties or top-k/top-p/min-p: the model's own confidence.
     Model,
     // log mu(token), where mu is the distribution the sampler drew the committed token from: the
-    // same head logits divided by the temperature, cut to at most 20 candidates (fewer with
-    // top_k in [1,19]), then by min_p and by top_p over the candidates' total weight, and
+    // same head logits divided by the temperature, cut to at most the model's candidate bound K
+    // (64 on Muse Glimmer, 20 on every other package; fewer with top_k in [1,K-1]), then by
+    // min_p and by top_p over the candidates' total weight, and
     // renormalized over what is kept. A greedy request (temperature <= 0) scores its argmax 0.
     // Speculative decoding preserves this distribution, so drafted, corrected and bonus tokens
     // score under the target's verify logits like any other. A token outside the kept support

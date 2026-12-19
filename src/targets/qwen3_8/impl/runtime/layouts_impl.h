@@ -949,7 +949,8 @@ std::unique_ptr<qwen3_8::detail::SequencePlannerImpl<Variant>>
 make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
                            WeightsProfile weights_profile, runtime::lora::StartupSlots lora) {
     validate_target_options(device, options);
-    if (options.kv_cache == KvCacheStorage::FractionalQ4Group32) {
+    const KvCacheStorage kv_cache = options.kv_cache.value();
+    if (kv_cache == KvCacheStorage::FractionalQ4Group32) {
         throw std::invalid_argument("Qwen3.8 does not register the fq4g32 KV cache storage");
     }
 
@@ -961,19 +962,19 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .draft_window         = options.speculative.draft_tokens,
         .turn_checkpoint_ring = options.turn_checkpoint_ring,
         .speculative_backend  = options.speculative.backend,
-        .kv_dtype       = options.kv_cache == KvCacheStorage::BFloat16 ? DType::BF16 : DType::I8,
-        .kv_quant_group = options.kv_cache == KvCacheStorage::BFloat16 ? 0 : kPagedKVQuantGroup,
-        .kv_packed_v    = options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
-                       options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
-                       options.kv_cache == KvCacheStorage::RK2V4E8,
-        .kv_rotate_k = options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
-                       options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
-                       options.kv_cache == KvCacheStorage::RK2V4E8,
-        .kv_rotate_v = options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
-                       options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
-                       options.kv_cache == KvCacheStorage::RK2V4E8,
-        .kv_packed_k    = options.kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64,
-        .kv_e8_root     = options.kv_cache == KvCacheStorage::RK2V4E8,
+        .kv_dtype             = kv_cache == KvCacheStorage::BFloat16 ? DType::BF16 : DType::I8,
+        .kv_quant_group       = kv_cache == KvCacheStorage::BFloat16 ? 0 : kPagedKVQuantGroup,
+        .kv_packed_v          = kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
+                       kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
+                       kv_cache == KvCacheStorage::RK2V4E8,
+        .kv_rotate_k = kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
+                       kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
+                       kv_cache == KvCacheStorage::RK2V4E8,
+        .kv_rotate_v = kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
+                       kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64 ||
+                       kv_cache == KvCacheStorage::RK2V4E8,
+        .kv_packed_k    = kv_cache == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64,
+        .kv_e8_root     = kv_cache == KvCacheStorage::RK2V4E8,
         .proposal_head  = options.speculative.proposal_head,
         .features       = qwen3_8::startup_features(options),
         .lora           = lora,

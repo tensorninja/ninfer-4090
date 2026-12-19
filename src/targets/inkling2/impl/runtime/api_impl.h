@@ -49,7 +49,7 @@ template <class Variant>
         .capacity        = options.max_context,
         .max_concurrency = options.max_concurrency,
         .prefill_chunk   = std::min(options.prefill_chunk, options.max_context),
-        .codec           = kv_codec(options.kv_cache),
+        .codec           = kv_codec(options.kv_cache.value()),
         .features        = startup_features(options),
         .lora            = lora,
         .use_cuda_graph  = options.use_cuda_graph,

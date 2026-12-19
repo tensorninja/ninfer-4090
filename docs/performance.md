@@ -579,7 +579,7 @@ per-request and cover only the window in which every request was decoding.
 
 ```bash
 build/bench/ninfer_inkling2_decode_bench --weights inkling2_mini.ninfer \
-  -b B -p CONTEXT -n 256 --prompt code --greedy [--kv-dtype bf16]
+  -b B -p CONTEXT -n 256 --prompt code --greedy --kv-dtype rk4v4|bf16
 ```
 
 | Context | KV | B=1 | B=2 | B=3 |
@@ -699,7 +699,7 @@ the same corpus. The prompt kinds are:
 - **chat**: the docs, with a step-by-step reasoning question appended.
 
 ```bash
-build/bench/ninfer_inkling2_decode_bench --weights inkling2_mini.ninfer \
+build/bench/ninfer_inkling2_decode_bench --weights inkling2_mini.ninfer --kv-dtype rk4v4 \
   -b 1 -n 256 --prompt code [--greedy] [--dspark 3]
 ```
 
