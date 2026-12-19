@@ -103,8 +103,8 @@ struct Package {
     static constexpr bool supports_logprobs       = true;
     static constexpr bool supports_routes         = false;
     static constexpr bool supports_expert_routing = false;
-    // The family Program runs no Vision yet, so an unspecified mode resolves to off.
-    static constexpr bool supports_dynamic_vision = false;
+    static constexpr bool supports_dynamic_vision = true;
+    static constexpr bool supports_dflash_vision  = true;
     // Device memory automatic KV sizing leaves unplanned when the caller names none.
     static constexpr std::size_t automatic_kv_headroom_bytes = 1024ULL * 1024ULL * 1024ULL;
     static constexpr DecisionLimits decision_limits          = {};

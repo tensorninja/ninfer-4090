@@ -1,5 +1,6 @@
 #include "jobs.cuh"
 #include "ops/common/math.cuh"
+#include "ops/kernel/gelu.cuh"
 
 namespace ninfer::ops {
 namespace affine {
@@ -82,7 +83,7 @@ __device__ __forceinline__ unsigned pair(unsigned word, float2 p) {
     return load_vec<unsigned>(&packed);
 }
 
-template <QType Type, int M, int N, int WN, int Depth, bool SwiGLU>
+template <QType Type, int M, int N, int WN, int Depth, bool SwiGLU, bool Gelu>
 __global__ void bf_mmas(const __grid_constant__ Jobs jobs, const B* x, const B* bias) {
     using S = BfStage<Type, M, N, WN>;
     static_assert(!SwiGLU || (N % 2 == 0 && Type == QType::Q4G256_F16SO));
@@ -188,28 +189,32 @@ __global__ void bf_mmas(const __grid_constant__ Jobs jobs, const B* x, const B* 
 #pragma unroll
             for (int u = 0; u < 2; u++) {
                 const int tx = t0 + m * 16 + gr + 8 * u;
-                if (tx < t)
-                    store_pair(w, r, tx, acc[m][n][2 * u] + offset.x,
-                               acc[m][n][2 * u + 1] + offset.y);
+                if (tx >= t) continue;
+                const float a = acc[m][n][2 * u] + offset.x;
+                const float b = acc[m][n][2 * u + 1] + offset.y;
+                if constexpr (Gelu)
+                    store_pair(w, r, tx, gelu_one<false>(a), gelu_one<false>(b));
+                else
+                    store_pair(w, r, tx, a, b);
             }
         }
     }
 }
 
-template <QType Type, int M, int N, int WN, int Depth, bool SwiGLU = false>
+template <QType Type, int M, int N, int WN, int Depth, bool SwiGLU = false, bool Gelu = false>
 void launch_bf(const Jobs& jobs, const Tensor& x, const B* bias, cudaStream_t stream) {
     using S             = BfStage<Type, M, N, WN>;
     constexpr int bytes = sizeof(S) * Depth;
     if constexpr (bytes > 48 * 1024) {
         static const bool configured = [] {
-            CUDA_CHECK(cudaFuncSetAttribute(bf_mmas<Type, M, N, WN, Depth, SwiGLU>,
+            CUDA_CHECK(cudaFuncSetAttribute(bf_mmas<Type, M, N, WN, Depth, SwiGLU, Gelu>,
                                             cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
             return true;
         }();
         (void)configured;
     }
     dim3 grid(1 + (jobs.t - 1) / S::Tokens, jobs.rows / S::Rows);
-    bf_mmas<Type, M, N, WN, Depth, SwiGLU>
+    bf_mmas<Type, M, N, WN, Depth, SwiGLU, Gelu>
         <<<grid, S::Threads, bytes, stream>>>(jobs, static_cast<const B*>(x.data), bias);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -257,5 +262,18 @@ void group32_linear_bias(const Tensor& x, const Weight& weight, const Tensor& bi
         launch_bf<QType::W8G32_F16S, 8, 2, 4, 2>(args, x, b, stream);
     else
         launch_bf<QType::Q4G32_F16SM, 8, 2, 4, 2>(args, x, b, stream);
+}
+
+void group32_linear_bias_gelu(const Tensor& x, const Weight& weight, const Tensor& bias,
+                              Tensor& out, cudaStream_t stream) {
+    using namespace affine;
+    const int k = x.ne[0], t = x.ne[1];
+    matrix(x, DType::BF16, k, t);
+    matrix(bias, DType::BF16, weight.n, 1, 4);
+    require(k % 128 == 0, "group32 linear: expected a multiple of 128 columns");
+    const AffineProjection job{weight, out};
+    const Jobs args = make_jobs({&job, 1}, k, t, QType::Q4G32_F16SM);
+    launch_bf<QType::Q4G32_F16SM, 8, 2, 4, 2, false, true>(
+        args, x, static_cast<const B*>(bias.data), stream);
 }
 } // namespace ninfer::ops

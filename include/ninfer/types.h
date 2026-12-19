@@ -21,9 +21,9 @@ using TokenId = std::int32_t;
 
 inline constexpr std::uint32_t kMaximumConcurrency = 8;
 
-// Auto is the unspecified startup default. The Engine resolves it once at load to Dynamic, or to
-// Off when the speculative backend is DFlash, the package has no dynamic Vision, or the artifact
-// carries no Vision weights. An explicit mode is honored exactly.
+// Auto resolves once at startup. Text-only DFlash, packages without dynamic Vision and artifacts
+// without Vision weights select Off. Otherwise the Engine selects Dynamic if the lease fits and
+// On if it does not. An explicit mode is honored exactly.
 enum class VisionMode : std::uint8_t { Auto, Off, On, Dynamic };
 
 enum class KvCacheStorage : std::uint8_t {
@@ -742,6 +742,9 @@ struct GenerationTimings {
     double prepare_seconds     = 0.0;
     double first_token_seconds = 0.0;
     double vision_seconds      = 0.0;
+    // Dynamic encoder weight transfer, separate from encode and text prefill.
+    double vision_upload_seconds        = 0.0;
+    std::uint32_t encoded_vision_tokens = 0;
     // Wall time the request spent in the bounded FIFO between submission and the admission that
     // gave it a lane. Under concurrent load this, not prefill, dominates TTFT, so it is a
     // first-class timing rather than a cache diagnostic.

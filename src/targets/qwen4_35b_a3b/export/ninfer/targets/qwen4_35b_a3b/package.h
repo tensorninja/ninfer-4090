@@ -101,6 +101,7 @@ struct Package {
     static constexpr bool supports_expert_routing = true;
     // Auto resolves Vision to `dynamic` when the lease and an image prompt fit the planned KV pool.
     static constexpr bool supports_dynamic_vision  = true;
+    static constexpr bool supports_dflash_vision   = false;
     // Device memory automatic KV sizing leaves unplanned when the caller names none. Lower than
     // the other targets' 1 GiB so eight lanes with MTP, two adapter slots and a 262,144-position
     // rk4v4 context start on 24 GB.

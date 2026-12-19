@@ -95,6 +95,7 @@ struct Package {
     static constexpr bool supports_expert_routing = true;
     // Vision is device-resident or off; an unspecified Vision mode resolves to off.
     static constexpr bool supports_dynamic_vision  = false;
+    static constexpr bool supports_dflash_vision   = false;
     // Device memory automatic KV sizing leaves unplanned when the caller names none.
     static constexpr std::size_t automatic_kv_headroom_bytes = 1024ULL * 1024ULL * 1024ULL;
     // KV storage when the caller names none.

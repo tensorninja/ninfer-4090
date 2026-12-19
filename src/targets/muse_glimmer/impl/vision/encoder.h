@@ -151,8 +151,7 @@ public:
                                 {width, n});
                 Tensor normed(static_cast<std::uint16_t*>(h.data) + start * width, DType::BF16,
                               {width, n});
-                ops::group32_linear_bias(normed, layer.fc1, layer.fc1_bias, mlp, stream);
-                ops::gelu(mlp, ops::GeluMode::Exact, stream);
+                ops::group32_linear_bias_gelu(normed, layer.fc1, layer.fc1_bias, mlp, stream);
                 ops::group32_linear_bias(mlp, layer.fc2, layer.fc2_bias, delta, stream);
                 // The next layer's first pre-norm, or the tower post-norm on the final add.
                 const bool last = i + 1 == Config::layers;

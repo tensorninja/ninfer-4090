@@ -92,4 +92,8 @@ void fractional_linear_swiglu(const Tensor& x, const Weight& gate, const Weight&
 void group32_linear_bias(const Tensor& x, const Weight& weight, const Tensor& bias, Tensor& out,
                          cudaStream_t stream);
 
+// Q4G32_F16SM form above with exact-erf GELU applied to W X + bias before BF16 storage.
+void group32_linear_bias_gelu(const Tensor& x, const Weight& weight, const Tensor& bias,
+                              Tensor& out, cudaStream_t stream);
+
 } // namespace ninfer::ops

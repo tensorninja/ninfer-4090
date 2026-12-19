@@ -12,6 +12,7 @@ namespace ninfer::targets::muse_glimmer {
 struct StartupFeatures {
     bool vision         = false;
     bool dynamic_vision = false;
+    std::uint32_t vision_max_tokens = 8192;
     bool assistant      = false;
     // Proposals per DFlash-2 round, in [1, block - 1]; zero without the assistant.
     std::uint32_t assistant_draft_tokens = 0;
@@ -26,6 +27,9 @@ inline constexpr std::uint32_t kMaximumAssistantDraftTokens = 15;
 [[nodiscard]] inline StartupFeatures startup_features(const EngineOptions& options) {
     if (options.vision_mode == VisionMode::Auto) {
         throw std::logic_error("Muse Glimmer startup features need a resolved Vision mode");
+    }
+    if (options.vision_mode != VisionMode::Off && options.vision_max_tokens == 0) {
+        throw std::invalid_argument("Muse Glimmer Vision needs a positive token budget");
     }
     const SpeculativeOptions& speculative = options.speculative;
     switch (speculative.backend) {
@@ -52,6 +56,7 @@ inline constexpr std::uint32_t kMaximumAssistantDraftTokens = 15;
     const bool assistant = speculative.backend == SpeculativeBackend::DFlash;
     return StartupFeatures{.vision                 = options.vision_mode != VisionMode::Off,
                            .dynamic_vision         = options.vision_mode == VisionMode::Dynamic,
+                           .vision_max_tokens      = options.vision_max_tokens,
                            .assistant              = assistant,
                            .assistant_draft_tokens = assistant ? speculative.draft_tokens : 0U};
 }

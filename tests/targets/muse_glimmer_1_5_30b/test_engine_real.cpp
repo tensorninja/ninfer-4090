@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <set>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -283,6 +285,154 @@ void continuation_transactions(ninfer::Engine& engine, std::uint32_t lanes) {
     std::filesystem::remove_all(scratch);
 }
 
+ninfer::MessagePart media(const std::filesystem::path& source) {
+    std::ifstream file(source, std::ios::binary);
+    if (!file) { throw std::runtime_error("missing Vision fixture: " + source.string()); }
+    ninfer::MessagePart part{.kind = ninfer::MessagePartKind::Media};
+    part.media.kind =
+        source.extension() == ".mkv" ? ninfer::MediaKind::Video : ninfer::MediaKind::Image;
+    part.media.bytes.assign(std::istreambuf_iterator<char>(file), {});
+    return part;
+}
+
+ninfer::PromptInput visual_prompt(ninfer::MessagePart part, bool followup = false) {
+    auto message = text_message("user", "Describe the colors in this scene.");
+    message.parts.insert(message.parts.begin(), std::move(part));
+    auto input = conversation({std::move(message)});
+    if (followup) {
+        input.messages.push_back(text_message("assistant", "There are contrasting colors."));
+        input.messages.push_back(text_message("user", "Which are brightest?"));
+    }
+    return input;
+}
+
+// Cancel while a projected image is still live across prefill chunks.
+struct CancelPrefill : ninfer::OutputSink {
+    bool cancel = false;
+
+    void publish(ninfer::OutputDelta) override {}
+
+    void publish_prompt_progress(ninfer::PromptProgress p) override {
+        if (p.processed_prompt_tokens >= 256 && p.processed_prompt_tokens < p.prompt_tokens) {
+            cancel = true;
+        }
+    }
+};
+
+void vision_transactions(const char* weights, const std::filesystem::path& root) {
+    using namespace ninfer;
+    const auto image   = media(root / "ramp.png");
+    const auto video   = media(root / "movie.mkv");
+    const auto scratch = std::filesystem::temp_directory_path() / "ninfer_muse_glimmer_vision_real";
+    std::filesystem::remove_all(scratch);
+    auto opts                                  = engine_options(weights, 8);
+    opts.max_context                           = 4096;
+    opts.kv_capacity                           = KvCapacityPolicy::automatic();
+    opts.prefill_chunk                         = 128;
+    opts.speculative.backend                   = SpeculativeBackend::DFlash;
+    opts.speculative.draft_tokens              = 3;
+    opts.continuation_cache.tiers              = ContinuationCacheTiers::L1L2L3;
+    opts.continuation_cache.directory          = scratch;
+    opts.continuation_cache.persist_min_tokens = 1;
+    std::uint32_t depth                        = 0;
+    {
+        Engine engine(opts);
+        expect(engine.load_summary().vision_mode == VisionMode::Dynamic,
+               "DFlash Auto did not lease Vision");
+        auto first = engine.generate(engine.prepare(visual_prompt(image)), greedy(16, false, true));
+        depth      = first.prompt.prompt_tokens;
+        expect(first.timings.encoded_vision_tokens == 256 &&
+                   first.timings.vision_upload_seconds > 0 && first.speculative.rounds > 0 &&
+                   depth < 2048,
+               "first visual DFlash prefill");
+        auto next =
+            engine.generate(engine.prepare(visual_prompt(image, true)), greedy(16, false, true));
+        expect(next.reused_prompt_tokens >= depth && !next.timings.encoded_vision_tokens &&
+                   next.speculative.rounds > 0,
+               "visual checkpoint did not continue without the encoder");
+
+        // The placeholder ids and grid are identical, but all the pixels have changed.
+        auto changed             = image;
+        const std::string header = "P6\n448 448\n255\n";
+        changed.media.bytes.assign(header.begin(), header.end());
+        changed.media.bytes.resize(header.size() + 448 * 448 * 3, 0);
+        auto miss =
+            engine.generate(engine.prepare(visual_prompt(changed, true)), greedy(16, false, true));
+        expect(miss.prompt.prompt_tokens == next.prompt.prompt_tokens &&
+                   miss.reused_prompt_tokens < depth && miss.timings.encoded_vision_tokens == 256 &&
+                   !miss.timings.vision_upload_seconds &&
+                   miss.session_digest != next.session_digest,
+               "changed pixels reused stale features or reuploaded weights");
+        CancelPrefill sink;
+        auto cancelled = engine.generate(engine.prepare(visual_prompt(media(root / "medium.png"))),
+                                         greedy(12, false), &sink,
+                                         CancellationView([&] { return sink.cancel; }));
+        expect(cancelled.finish_reason == FinishReason::Cancelled &&
+                   cancelled.generated_token_ids.empty(),
+               "visual prefill was not cancelled");
+        auto movie = engine.generate(engine.prepare(visual_prompt(video)), greedy(16, false));
+        expect(movie.timings.encoded_vision_tokens == 228 && !movie.timings.vision_upload_seconds &&
+                   movie.speculative.rounds > 0,
+               "video could not reuse the released lease");
+        erase_all(engine, 8);
+        auto restored =
+            engine.generate(engine.prepare(visual_prompt(image, true)), greedy(16, false, true));
+        expect(restored.continuation.source == ContinuationSource::L2 &&
+                   restored.reused_prompt_tokens >= depth &&
+                   !restored.timings.encoded_vision_tokens,
+               "L2 lost the visual prefix");
+
+        // Publishing a prefix through one image must not bind its alias to a later item.
+        const auto pair = [&](const MessagePart& second) {
+            auto input                     = visual_prompt(image);
+            auto& parts                    = input.messages.front().parts;
+            parts.front().cache_breakpoint = true;
+            parts.push_back(second);
+            return engine.generate(engine.prepare(std::move(input)), greedy(16, false, true));
+        };
+        const auto both = pair(video);
+        expect(both.timings.encoded_vision_tokens == 256 + 228, "missing interleaved features");
+        erase_all(engine, 8);
+        const auto partial = pair(changed);
+        expect(partial.reused_prompt_tokens > 256 && partial.timings.encoded_vision_tokens == 256,
+               "changing the second item invalidated the first image's breakpoint");
+
+        std::vector<GenerationHandle> handles;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+        for (int i = 0; i < 8; ++i) {
+            handles.push_back(engine.submit(engine.prepare(visual_prompt(image)),
+                                            greedy(128, false), deadline, {}));
+        }
+        std::set<int> slots;
+        for (auto& handle : handles) {
+            auto result = handle.wait();
+            slots.insert(result.slot);
+            expect(result.timings.encoded_vision_tokens == 256 &&
+                       result.generated_token_ids.size() == 128 && result.speculative.rounds > 0 &&
+                       result.speculative.accepted_tokens < result.speculative.drafted_tokens,
+                   "batched visual generation did not exercise draft rejection");
+        }
+        expect(slots.size() == 8, "eight visual requests did not overlap");
+    }
+    {
+        // Restart with resident weights. The codec and cache identities are placement independent.
+        opts.max_concurrency = 1;
+        opts.vision_mode     = VisionMode::On;
+        Engine engine(opts);
+        auto restored =
+            engine.generate(engine.prepare(visual_prompt(image, true)), greedy(16, false, true));
+        expect(restored.continuation.source == ContinuationSource::L3 &&
+                   restored.reused_prompt_tokens >= depth &&
+                   !restored.timings.encoded_vision_tokens,
+               "L3 lost the visual prefix across restart");
+        auto cold = engine.generate(engine.prepare(visual_prompt(image)), greedy(16, false));
+        expect(cold.timings.encoded_vision_tokens == 256 && !cold.timings.vision_upload_seconds &&
+                   cold.speculative.rounds > 0,
+               "resident image prefill");
+    }
+    std::filesystem::remove_all(scratch);
+}
+
 } // namespace
 
 // DFlash-2 decode (three drafts per round) repeats every check on its own Engine, and its
@@ -295,10 +445,15 @@ int main() {
         return kSkip;
     }
     try {
+        if (const char* fixtures = std::getenv("NINFER_MUSE_GLIMMER_VISION_FIXTURES")) {
+            vision_transactions(weights, fixtures);
+        }
         constexpr std::uint32_t kLanes = 4;
         {
             ninfer::Engine engine(engine_options(weights, kLanes));
             expect(engine.load_summary().target == "muse_glimmer_1_5_30b", "wrong target");
+            expect(engine.load_summary().vision_mode == ninfer::VisionMode::On,
+                   "Auto did not fall back to resident Vision with a small explicit pool");
             expect(engine.memory_summary().kv_cache == ninfer::KvCacheStorage::FractionalQ4Group32,
                    "the default global KV is not fq4g32");
 

@@ -60,21 +60,26 @@ the host needs that much free memory on top of the device weights:
   --spec mtp --draft-tokens 2
 ```
 
-Without `--vision`, the server selects `off` with DFlash, on Qwen3.6-35B-A3B, and for an artifact
-without Vision weights. On Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini it selects `dynamic`
-when the lease and an image prompt fit the KV pool, and `on` when they do not. The startup log line
+Muse Glimmer 1.5 30B accepts images and video with or without its DFlash-2 assistant. For
+`--vision dynamic`, use `--kv-capacity auto`. The encoder pins 1.54 GiB of host RAM and borrows
+1.83 GiB of KV storage plus alignment padding. Startup requires enough space outside that lease
+for one full `--max-context` prompt, even on a single lane.
+
+Without `--vision`, the server selects `off` for Qwen DFlash, Qwen3.6-35B-A3B and artifacts
+without Vision weights. Otherwise it selects `dynamic` if the lease and the required prompt
+space fit the KV pool, and `on` if they do not. The startup log line
 `model loaded in ... s, vision MODE (REASON)`, the request log's `server_start` record (`vision`
 and `vision_reason`), and the image capability in `GET /v1/models` report the selected mode.
 `--vision dynamic` pins the encoder weights in host RAM (about 282 MiB on Qwen3.8-27B, 852 MiB on
 Qwen4-35B-A3B and 636 MB on Inkling 2 Mini). Image prefill borrows a tail of the main KV pool; a
-blocked image waits without preempting live requests. Text can use the whole pool again after prefill. In the
-measured configurations, dynamic costs at most one 64-token KV page per lane compared with off
+blocked image waits without preempting live requests. Text can use the whole pool again after prefill. On the
+measured Qwen and Inkling configurations, dynamic costs at most one 64-token KV page per lane compared with off
 ([context capacity](performance.md#context-capacity)). `--vision on` keeps the encoder on the
 GPU. With `--vision off`, the weights, Vision scratch phase, and frozen request-transient buffer
 are not allocated, and media requests and token-count requests fail with HTTP 400
 `vision_disabled`. Speculative residency is likewise frozen by
 `--spec mtp|dflash|dspark` and `--draft-tokens`; omitting `--spec` loads no drafter.
-`--lm-head-draft` additionally loads the optimized proposal head. DFlash is text-only and
+`--lm-head-draft` additionally loads the optimized proposal head. Qwen DFlash is text-only and
 cannot be combined with `--vision on`, `--vision dynamic` or `--lora-dir`. On Qwen3.8-27B it is
 opt-in and needs an artifact converted with `--dflash`. DSpark is Inkling 2 Mini's only drafter
 and has no optimized proposal head. A later request cannot enable a capability omitted at startup.
@@ -458,6 +463,14 @@ Both fields are Chat Completions only. Responses rejects them as unknown paramet
 Messages ignores them, as it ignores every field it does not know.
 
 ### Multimodal request
+
+On Muse Glimmer, `image_url` and `video_url` parts may be interleaved with text. Each image uses
+up to 4,096 visual tokens. The video processor samples at most 600 frames, targeting two per
+second, and encodes adjacent pairs with up to 256 visual tokens per pair. A single frame is
+repeated to form a pair. The combined visual tokens must fit `--vision-max-tokens` (default
+8,192); timestamps and delimiters also count toward the context limit. A cached prefix covers
+only the images or frame pairs it contains. Changing the pixels invalidates reuse at those
+positions even if the placeholder token IDs match.
 
 Inkling keeps the decoded resolution. It pads the right and bottom edges to multiples of 40
 pixels using the model's pad value, rather than replicating edge pixels. An image contributes
@@ -1843,7 +1856,7 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--lora-slots N` | device-resident adapter slabs; the rest swap in on admission | `2` |
 | `--systemone-default NAME` | decision adapter the System One default model `jev-latest` answers with | the only decision adapter |
 | `--systemone-truncate-states` | read only the first 65,536 state tokens on TypeSafe requests; same as `KEV_TRUNCATE_STATES=1` | reject longer states |
-| `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | dynamic; on when the lease does not fit the KV pool; off with DFlash, on Qwen3.6-35B-A3B, or without Vision weights |
+| `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | dynamic; on when the lease does not fit the KV pool; off for Qwen DFlash, Qwen3.6-35B-A3B or artifacts without Vision weights |
 | `--vision-max-tokens N` | aggregate prepared Vision-token limit and startup Vision capacity; does not change the image profile or attention-pair budget | `8192` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
@@ -1986,7 +1999,10 @@ when a state image is encoded. Image counts and visual tokens describe the prepa
 not necessarily newly computed work. The log never stores image bytes or base64 data URLs.
 
 `request_done.timings_seconds` contains `prepare`, `ttft`, `vision`, `queue`, `restore`, `publish`,
-`prefill`, `decode`, and `total` as full-precision JSON numbers. `publish` is only the completion
+`prefill`, `decode`, and `total` as full-precision JSON numbers. When Muse Glimmer encodes media,
+`result.encoded_vision_tokens` counts the rows it computed and `timings_seconds.vision_upload`
+reports the encoder weight transfer separately from `vision` (zero for resident or still-valid
+weights). `publish` is only the completion
 path's hand-off of the retained lane to the publication worker; the export itself runs there and is
 reported through the throughput record's `continuation_cache.latency_microseconds` `export_*`
 fields and the `continuation_export_*` metrics. Its `speculative` object contains

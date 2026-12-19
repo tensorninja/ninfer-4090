@@ -38,6 +38,7 @@
 #include "runtime/generation/speculative_stats.h"
 #include "targets/muse_glimmer/impl/runtime/continuation_image.h"
 #include "targets/muse_glimmer/impl/runtime/layout.h"
+#include "targets/muse_glimmer/impl/vision/session.h"
 
 #include <cuda_runtime.h>
 
@@ -77,6 +78,7 @@ struct SequencePlanImpl {
     std::size_t persistent_bytes         = 0;
     std::size_t workspace_bytes          = 0;
     std::size_t graph_allowance_bytes    = 0;
+    std::size_t request_transient_bytes  = 0;
     std::size_t device_reservation_bytes = 0;
 };
 
@@ -99,6 +101,7 @@ struct RequestBasePlanImpl {
     bool reusable = false;
     // Depths of the prompt's publish boundaries strictly inside the prompt.
     std::vector<std::uint32_t> publish_depths;
+    image::MediaIdentity media;
 };
 
 template <class Variant>
@@ -114,6 +117,7 @@ struct RequestPlanImpl {
     bool reusable            = false;
     // Publish boundaries this lane prefills through, each exported as a prefix image.
     std::vector<std::uint32_t> capture_frontiers;
+    std::vector<VisionBatch> vision;
 };
 
 // Decode graph envelopes: the largest execution frontier each captured profile serves (its global
@@ -147,8 +151,17 @@ build_sequence_plan(const PlanInputs& inputs, std::uint32_t page_groups) {
         inputs.use_cuda_graph
             ? per_graph * inputs.max_concurrency * decode_graph_frontiers(inputs.capacity).size()
             : 0;
-    plan->device_reservation_bytes =
-        plan->persistent_bytes + plan->workspace_bytes + plan->graph_allowance_bytes;
+    if (inputs.features.vision && !inputs.features.dynamic_vision) {
+        plan->request_transient_bytes = vision_output_bytes<Variant>;
+        plan->workspace_bytes =
+            std::max(plan->workspace_bytes, VisionEncoder<Variant>::workspace_bytes());
+    }
+    plan->device_reservation_bytes = plan->persistent_bytes + plan->workspace_bytes +
+                                     plan->graph_allowance_bytes + plan->request_transient_bytes;
+    if (inputs.features.dynamic_vision) {
+        plan->device_reservation_bytes += PagedKVTailBacking::padding(
+            plan->persistent_bytes, PagedKVTailBacking::allocation_granularity());
+    }
     return plan;
 }
 
@@ -213,6 +226,8 @@ struct LaneState {
     std::uint32_t execution_frontier = 0;
     std::uint32_t ledger_frontier    = 0;
     std::vector<TokenId> ledger;
+    image::MediaIdentity media;
+    std::optional<VisionSession> vision;
     bool retained = false;
     TurnCheckpoint checkpoint;
 
@@ -275,6 +290,7 @@ struct SpanControl {
     std::int32_t tap_first   = 0;
     std::int32_t tap_columns = 0;
     Tensor context_counts;
+    const VisionSession* vision = nullptr; // eager prefill only
 };
 
 // Qualification hook (tests and parity tools): receives every layer's output residual (BF16
@@ -316,7 +332,10 @@ public:
           max_concurrency(plan.inputs.max_concurrency), prefill_chunk(plan.inputs.prefill_chunk),
           codec(plan.inputs.codec),
           layout(plan_persistent<Text, Assistant>(plan.inputs, plan.page_groups)),
-          persistent(layout.bytes + 256U), workspace(plan.workspace_bytes),
+          lease_layout(
+              vision_lease_layout<Variant>(model.pinned_vision ? model.pinned_vision->size() : 0)),
+          tail(layout.bytes, layout.pool, lease_layout.bytes, pages_for_tokens(capacity)),
+          persistent(tail.persistent_arena(layout.bytes)), workspace(plan.workspace_bytes),
           graph_allowance_bytes(plan.graph_allowance_bytes), ingress_host(sizeof(DecodeIngress)),
           prefill_host(layout.prefill_io.region.bytes),
           egress_host(sizeof(std::int32_t) * (kRoundCells + kMaximumConcurrency)),
@@ -324,6 +343,11 @@ public:
         const DeviceSpan backing = persistent.alloc_bytes(layout.bytes, 256);
         rings.emplace(backing, layout.rings);
         pool.emplace(backing, layout.pool);
+        if (inputs.features.dynamic_vision) {
+            pool->configure_tail(tail.tail_pages());
+            leased_weights = model.bind_vision(lease_layout.weights.bind(tail.alias()));
+            encoder_work.emplace(lease_layout.scratch.bind(tail.alias()));
+        }
         token_counts   = layout.token_counts.bind(backing);
         prefill_io     = layout.prefill_io.bind(backing);
         ingress_device = layout.decode_ingress.bind(backing);
@@ -390,7 +414,7 @@ public:
         if (size > capacity) {
             throw std::invalid_argument("prompt exceeds configured context capacity");
         }
-        if (prompt.has_media()) {
+        if (prompt.has_media() && !inputs.features.vision) {
             throw std::invalid_argument("Vision is disabled for this Engine");
         }
         for (const TokenId id : prompt.token_ids) {
@@ -415,6 +439,7 @@ public:
         base->sampling                       = translate_sampling(options.sampling);
         base->logprobs                       = options.logprobs;
         base->reusable                       = options.allow_prefix_reuse && prompt.reusable;
+        if (base->reusable) { base->media = image::media_identity(prompt); }
         for (const PromptBoundary& boundary : prompt.boundaries) {
             if (boundary.publish && boundary.depth != 0 && boundary.depth < size) {
                 base->publish_depths.push_back(boundary.depth);
@@ -457,14 +482,21 @@ public:
         const LaneState& state                   = lanes[lane];
         const std::span<const TokenId> tokens(prompt.token_ids);
         if (base.reusable && state.retained && state.kv) {
-            if (image::continues(tokens, state.ledger, state.execution_frontier)) {
+            const auto& media = base.media;
+            if (image::continues(tokens, state.ledger, state.execution_frontier, media,
+                                 state.media)) {
                 plan->reuse      = PrefixReusePath::AppendAtFrontier;
                 plan->reuse_base = state.execution_frontier;
             } else if (state.checkpoint.valid &&
-                       image::continues(tokens, state.ledger, state.checkpoint.frontier)) {
+                       image::continues(tokens, state.ledger, state.checkpoint.frontier, media,
+                                        state.media)) {
                 plan->reuse      = PrefixReusePath::RestoreTurnCheckpoint;
                 plan->reuse_base = state.checkpoint.frontier;
             }
+        }
+        if (state.kv && state.kv->tail_page_count() && media_after(prompt, plan->reuse_base)) {
+            plan->reuse      = PrefixReusePath::FullReset;
+            plan->reuse_base = 0;
         }
         std::uint32_t previous = 0;
         for (const std::uint32_t depth : capture_depths) {
@@ -480,26 +512,57 @@ public:
             if (depth > plan->reuse_base) { plan->capture_frontiers.push_back(depth); }
         }
         plan->summary.reusable_prompt_tokens  = plan->reuse_base;
-        plan->summary.admission.main_kv_pages = plan->kv_page_entitlement;
-        plan->summary.service_work_quanta =
-            service_work(plan->summary, plan->reuse_base) + plan->capture_frontiers.size();
+        plan->vision                          = plan_vision<Variant>(prompt, plan->reuse_base);
+        if (!plan->vision.empty()) {
+            if (encoder_work) {
+                plan->summary.kv_tail_pages = tail.tail_pages();
+            } else {
+                plan->summary.transient_bytes     = vision_output_bytes<Variant>;
+                plan->summary.transient_alignment = 256;
+            }
+        }
+        plan->summary.admission.main_kv_pages =
+            plan->kv_page_entitlement + plan->summary.kv_tail_pages;
+        plan->summary.service_work_quanta = service_work(plan->summary, plan->reuse_base) +
+                                            plan->capture_frontiers.size() + plan->vision.size();
         return Plan(std::move(plan));
     }
 
+    bool lease_fits(std::uint32_t lane, const Plan& plan, bool evict) const noexcept {
+        const auto& main = *pool;
+        if (!plan.impl_->summary.kv_tail_pages) { return true; }
+        if (main.tail_busy()) { return false; }
+        std::uint32_t credit = 0, tail_credit = 0;
+        for (std::uint32_t n = 0; n < max_concurrency; ++n) {
+            if (!lanes[n].kv || (n != lane && !(evict && lanes[n].retained))) { continue; }
+            const auto& allocation = *lanes[n].kv;
+            credit += allocation.page_entitlement();
+            if (n != lane || plan.impl_->reuse == PrefixReusePath::FullReset) {
+                tail_credit += allocation.tail_page_count();
+            }
+        }
+        return main.mapped_tail_pages() == tail_credit &&
+               plan.impl_->summary.admission.main_kv_pages <=
+                   main.page_group_count() - (main.entitled_pages() - credit);
+    }
+
     [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const Plan& plan,
-                                      bool = true) const noexcept {
+                                      bool include_encoder = true) const noexcept {
         if (lane >= max_concurrency || plan.impl_ == nullptr || running(lanes[lane])) {
             return false;
         }
+        if (include_encoder && !lease_fits(lane, plan, false)) { return false; }
         const std::uint32_t old = lanes[lane].kv ? lanes[lane].kv->page_entitlement() : 0U;
         return pool->can_replace_entitlement(old, plan.impl_->kv_page_entitlement);
     }
 
-    [[nodiscard]] bool can_admit_lane_after_retained_eviction(std::uint32_t lane, const Plan& plan,
-                                                              bool = true) const noexcept {
+    [[nodiscard]] bool
+    can_admit_lane_after_retained_eviction(std::uint32_t lane, const Plan& plan,
+                                           bool include_encoder = true) const noexcept {
         if (lane >= max_concurrency || plan.impl_ == nullptr || running(lanes[lane])) {
             return false;
         }
+        if (include_encoder && !lease_fits(lane, plan, true)) { return false; }
         std::uint32_t reclaimable = 0;
         for (std::uint32_t other = 0; other < max_concurrency; ++other) {
             if (other != lane && lanes[other].retained && lanes[other].kv) {
@@ -528,13 +591,12 @@ public:
 
     // ------------------------------------------------------------------------------ prefill
 
-    [[nodiscard]] runtime::PrefillStepResult start_prefill_lane(std::uint32_t lane,
-                                                                PreparedPrompt&& prompt,
-                                                                Plan&& plan_in,
-                                                                runtime::TransientRegion) {
+    [[nodiscard]] runtime::PrefillStepResult
+    start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, Plan&& plan_in,
+                       runtime::TransientRegion transient) {
         require_lane(lane);
         if (plan_in.impl_ == nullptr) { throw std::invalid_argument("request plan is empty"); }
-        const RequestPlanImpl<Variant>& plan = *plan_in.impl_;
+        RequestPlanImpl<Variant>& plan       = *plan_in.impl_;
         LaneState& state                     = lanes[lane];
         if (running(state)) { throw std::logic_error("staged prefill requires a free lane"); }
         const auto prompt_tokens = static_cast<std::uint32_t>(prompt.token_ids.size());
@@ -542,10 +604,33 @@ public:
             throw std::invalid_argument("request plan does not describe the prepared prompt");
         }
         const auto started = Clock::now();
+        state.timings      = {};
         try {
             if (plan.reuse == PrefixReusePath::FullReset) {
                 state.kv.reset();
                 state.checkpoint = {};
+            }
+            // Acquire before reserving or growing the prompt allocation. No new KV mapping can
+            // then consume or invalidate the encoder tail until its final scatter completes.
+            if (plan.summary.kv_tail_pages) {
+                auto& vision      = state.vision.emplace();
+                const auto upload = Clock::now();
+                vision.lease      = std::make_unique<runtime::VisionLease>(
+                    *pool, *model.pinned_vision, lease_layout.weights.bind(tail.alias()),
+                    device.stream);
+                if (vision.lease->uploaded()) {
+                    device.synchronize();
+                    state.timings.vision_upload_seconds =
+                        std::chrono::duration<double>(Clock::now() - upload).count();
+                }
+                vision.output = lease_layout.output.bind(tail.alias());
+            } else if (plan.summary.transient_bytes) {
+                if (!transient || transient.size < plan.summary.transient_bytes) {
+                    throw std::invalid_argument("Muse Glimmer Vision needs a feature buffer");
+                }
+                state.vision.emplace().output = {transient.data, transient.size};
+            }
+            if (plan.reuse == PrefixReusePath::FullReset) {
                 state.kv.emplace(pool->reserve(plan.kv_page_entitlement));
                 state.kv->bind_row(static_cast<std::int32_t>(lane), device.stream);
             } else {
@@ -573,14 +658,19 @@ public:
             state.ledger.assign(prompt.token_ids.begin(), prompt.token_ids.end());
             state.execution_frontier = 0;
             state.ledger_frontier    = 0;
-            state.timings            = {};
+            state.media = plan.reusable ? image::media_identity(prompt) : image::MediaIdentity{};
+            if (state.vision) {
+                state.vision->batches = std::move(plan.vision);
+            } else {
+                prompt.media.clear();
+            }
             state.kv_page_ceiling    = plan.kv_page_ceiling;
             state.pending            = PendingKind::None;
             state.prompt_tokens      = prompt_tokens;
             state.reuse_base         = plan.reuse_base;
             state.reuse              = plan.reuse;
             state.reusable           = plan.reusable;
-            state.capture_frontiers  = plan.capture_frontiers;
+            state.capture_frontiers  = std::move(plan.capture_frontiers);
             state.captured.clear();
             state.draft       = {};
             state.speculative = runtime::initial_speculative_stats(
@@ -589,8 +679,9 @@ public:
             state.cursor = plan.reuse_base;
             state.prompt.emplace(std::move(prompt));
             state.lifecycle = Lifecycle::Prefilling;
-            state.timings.prefill_seconds +=
-                std::chrono::duration<double>(Clock::now() - started).count();
+            state.timings.prefill_seconds =
+                std::chrono::duration<double>(Clock::now() - started).count() -
+                state.timings.vision_upload_seconds;
             return advance_prefill(lane);
         } catch (...) {
             try {
@@ -946,7 +1037,8 @@ public:
     }
 
     [[nodiscard]] std::string retained_lane_digest(std::uint32_t lane) const {
-        return has_retained_lane(lane) ? image::ledger_digest(lanes[lane].ledger) : std::string();
+        return has_retained_lane(lane) ? image::ledger_digest(lanes[lane].ledger, lanes[lane].media)
+                                       : std::string();
     }
 
     [[nodiscard]] std::vector<SlotCheckpoint> retained_lane_checkpoints(std::uint32_t lane) const {
@@ -955,7 +1047,8 @@ public:
         return {SlotCheckpoint{
             .frontier       = state.checkpoint.frontier,
             .session_digest = image::ledger_digest(
-                std::span<const TokenId>(state.ledger).first(state.checkpoint.frontier))}};
+                std::span<const TokenId>(state.ledger).first(state.checkpoint.frontier),
+                state.media)}};
     }
 
     [[nodiscard]] cache::ContinuationImage export_continuation_lane(std::uint32_t lane) const {
@@ -1003,14 +1096,15 @@ public:
             return 0;
         }
         const std::span<const TokenId> tokens(prompt.token_ids);
+        const auto media    = image::media_identity(prompt);
         const auto frontier = static_cast<std::uint32_t>(candidate.frontier_tokens);
         const auto boundary = static_cast<std::uint32_t>(candidate.boundary_tokens);
         if (frontier < tokens.size() &&
-            image::prefix_digest(tokens, frontier) == candidate.frontier_prefix_digest) {
+            image::prefix_digest(tokens, frontier, media) == candidate.frontier_prefix_digest) {
             return frontier;
         }
         if (boundary != 0 && boundary < tokens.size() &&
-            image::prefix_digest(tokens, boundary) == candidate.boundary_prefix_digest) {
+            image::prefix_digest(tokens, boundary, media) == candidate.boundary_prefix_digest) {
             return boundary;
         }
         return 0;
@@ -1026,7 +1120,8 @@ public:
         if (!prompt.reusable) { return 0; }
         const ImageFacts facts = validate_image(candidate);
         if (divergence != nullptr) {
-            *divergence = image::common_prefix(prompt.token_ids, facts.ledger);
+            *divergence = image::common_prefix(prompt.token_ids, facts.ledger,
+                                               image::media_identity(prompt), facts.media);
         }
         return reusable_depth(facts, prompt);
     }
@@ -1106,7 +1201,7 @@ public:
         snapshot.bytes = image::encode_snapshot(
             binding, export_lane_image(lane, continuation_transfer, device.stream));
         snapshot.tokens         = static_cast<std::uint32_t>(lanes[lane].ledger.size());
-        snapshot.session_digest = image::ledger_digest(lanes[lane].ledger);
+        snapshot.session_digest = image::ledger_digest(lanes[lane].ledger, lanes[lane].media);
         return snapshot;
     }
 
@@ -1197,6 +1292,10 @@ public:
     const KvCodec codec;
     const PersistentLayout<Text> layout;
 
+    const runtime::VisionLeaseLayout lease_layout;
+    PagedKVTailBacking tail;
+    std::optional<typename Model::Vision> leased_weights;
+    std::optional<WorkspaceArena> encoder_work;
     DeviceArena persistent;
     WorkspaceArena workspace;
     const std::size_t graph_allowance_bytes;
@@ -1489,6 +1588,8 @@ private:
         state.kv.reset();
         state.prompt.reset();
         state.ledger.clear();
+        state.media.clear();
+        state.vision.reset();
         state.execution_frontier = 0;
         state.ledger_frontier    = 0;
         state.retained           = false;
@@ -1687,9 +1788,11 @@ private:
         out.compatibility_key      = continuation_key;
         out.frontier_tokens        = frontier;
         out.boundary_tokens        = boundary.value_or(0);
-        out.prefix_identity        = image::encode_prefix(ledger);
-        out.frontier_prefix_digest = image::prefix_digest(ledger, frontier);
-        if (boundary) { out.boundary_prefix_digest = image::prefix_digest(ledger, *boundary); }
+        out.prefix_identity        = image::encode_prefix(ledger, state.media);
+        out.frontier_prefix_digest = image::prefix_digest(ledger, frontier, state.media);
+        if (boundary) {
+            out.boundary_prefix_digest = image::prefix_digest(ledger, *boundary, state.media);
+        }
         out.frontier_metadata = image::encode_frontier(
             image::FrontierMetadata{.execution_frontier = frontier,
                                     .ledger_frontier = static_cast<std::uint32_t>(ledger.size())});
@@ -1740,6 +1843,7 @@ private:
         std::uint32_t frontier = 0;
         std::optional<std::uint32_t> boundary;
         std::vector<TokenId> ledger;
+        image::MediaIdentity media;
     };
 
     // Identity, metadata, prefix digests and segment inventory of an image; throws on mismatch.
@@ -1759,15 +1863,15 @@ private:
             throw std::invalid_argument("continuation image frontiers are inconsistent");
         }
         facts.ledger = image::decode_prefix(candidate.prefix_identity,
-                                            static_cast<std::size_t>(capacity) + 1U);
+                                            static_cast<std::size_t>(capacity) + 1U, facts.media);
         if (facts.ledger.size() != metadata.ledger_frontier ||
             std::any_of(facts.ledger.begin(), facts.ledger.end(),
                         [](TokenId token) { return token < 0 || token >= Text::vocab_rows; })) {
             throw std::invalid_argument("continuation image ledger is invalid");
         }
-        if (image::prefix_digest(facts.ledger, facts.frontier) !=
+        if (image::prefix_digest(facts.ledger, facts.frontier, facts.media) !=
                 candidate.frontier_prefix_digest ||
-            (facts.boundary ? image::prefix_digest(facts.ledger, *facts.boundary) !=
+            (facts.boundary ? image::prefix_digest(facts.ledger, *facts.boundary, facts.media) !=
                                   candidate.boundary_prefix_digest
                             : !candidate.boundary_prefix_digest.empty())) {
             throw std::invalid_argument("continuation image prefix digests do not match");
@@ -1787,11 +1891,13 @@ private:
     }
 
     [[nodiscard]] static std::uint32_t reusable_depth(const ImageFacts& facts,
-                                                      const PreparedPrompt& prompt) noexcept {
-        if (image::continues(prompt.token_ids, facts.ledger, facts.frontier)) {
+                                                      const PreparedPrompt& prompt) {
+        const auto media = image::media_identity(prompt);
+        if (image::continues(prompt.token_ids, facts.ledger, facts.frontier, media, facts.media)) {
             return facts.frontier;
         }
-        if (facts.boundary && image::continues(prompt.token_ids, facts.ledger, *facts.boundary)) {
+        if (facts.boundary &&
+            image::continues(prompt.token_ids, facts.ledger, *facts.boundary, media, facts.media)) {
             return *facts.boundary;
         }
         return 0;
@@ -1834,6 +1940,7 @@ private:
             state.checkpoint = TurnCheckpoint{.valid = true, .frontier = *facts.boundary};
         }
         state.ledger             = std::move(facts.ledger);
+        state.media              = std::move(facts.media);
         state.execution_frontier = facts.frontier;
         state.ledger_frontier    = static_cast<std::uint32_t>(state.ledger.size());
         state.prompt.reset();
@@ -1887,6 +1994,12 @@ private:
             std::find_if(state.capture_frontiers.begin(), state.capture_frontiers.end(),
                          [&](std::uint32_t depth) { return depth > begin; });
         if (capture != state.capture_frontiers.end()) { end = std::min(end, *capture); }
+        const double encoded_before = state.timings.vision_seconds;
+        if (state.vision) {
+            state.vision->prepare<Variant>(
+                *state.prompt, end, leased_weights ? *leased_weights : *model.vision,
+                encoder_work ? *encoder_work : workspace, state.timings, device);
+        }
         const auto width = static_cast<std::int32_t>(end - begin);
         const bool last  = end == state.prompt_tokens;
         // The chunk commits its last min(W, 2048) columns to each ring.
@@ -1926,6 +2039,7 @@ private:
         const auto base = static_cast<std::int32_t>(prefill_chunk);
         auto* io        = static_cast<std::int32_t*>(prefill_io.data);
         SpanControl span;
+        span.vision            = state.vision ? &*state.vision : nullptr;
         span.width             = width;
         span.batch             = 1;
         span.tokens            = Tensor(io, DType::I32, {width});
@@ -1951,6 +2065,12 @@ private:
         }
         device.synchronize();
         state.cursor = end;
+        runtime::PrefillStepResult result;
+        if (state.vision && state.vision->finished(end)) {
+            result.release_transient = !state.vision->lease;
+            state.vision.reset();
+            state.prompt->media.clear();
+        }
         if (capture != state.capture_frontiers.end() && *capture == end) {
             state.captured.push_back(
                 CapturedContinuation{.depth = end,
@@ -1959,14 +2079,16 @@ private:
         }
         if (last && state.reusable) { capture_checkpoint(lane, end); }
         state.timings.prefill_seconds +=
-            std::chrono::duration<double>(Clock::now() - started).count();
+            std::chrono::duration<double>(Clock::now() - started).count() -
+            (state.timings.vision_seconds - encoded_before);
 
-        runtime::PrefillStepResult result;
         result.summary                 = runtime::BeginSummary{.prompt_tokens        = state.prompt_tokens,
                                                                .reused_prompt_tokens = state.reuse_base,
                                                                .prefix_reuse_path    = state.reuse};
         result.processed_prompt_tokens = end - begin;
-        result.host_input_consumed     = true;
+        result.host_input_consumed =
+            !state.vision || state.vision->next == state.vision->batches.size();
+        result.holding_kv_tail = state.vision && state.vision->lease;
         if (!last) { return result; }
 
         const TokenId token = egress[0];
@@ -2316,6 +2438,9 @@ private:
     void run_layers(const SpanControl& span, SpanBuffers& b) {
         cudaStream_t stream = device.stream;
         ops::fractional_embedding(span.tokens, model.embedding, true, b.x, stream);
+        if (span.vision) {
+            span.vision->scatter(b.x, span.max_visible - span.width, span.max_visible, stream);
+        }
         for (int layer = 0; layer < Text::layers; ++layer) {
             if (Text::is_global(layer)) {
                 run_layer<true>(model.global[static_cast<std::size_t>(Text::global_index(layer))],

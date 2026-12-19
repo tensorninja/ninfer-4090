@@ -31,6 +31,7 @@ public:
                 cudaStream_t stream)
         : pool_(pool), stream_(stream) {
         if (!pool_.acquire_tail()) {
+            uploaded_ = true;
             try {
                 CUDA_CHECK(cudaMemcpyAsync(dst.data, host.data(), host.size(),
                                            cudaMemcpyHostToDevice, stream));
@@ -43,11 +44,14 @@ public:
 
     ~VisionLease() { pool_.release_tail(cudaStreamSynchronize(stream_) == cudaSuccess); }
 
+    [[nodiscard]] bool uploaded() const noexcept { return uploaded_; }
+
     VisionLease(const VisionLease&)            = delete;
     VisionLease& operator=(const VisionLease&) = delete;
 private:
     PagedKVPool& pool_;
     cudaStream_t stream_;
+    bool uploaded_ = false;
 };
 
 } // namespace ninfer::runtime

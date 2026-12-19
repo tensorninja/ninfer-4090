@@ -112,7 +112,7 @@ ConstructedTarget construct_registered(const EngineOptions& requested, DeviceCon
     if (!options.kv_cache.has_value()) { options.kv_cache = Target::default_kv_cache; }
     runtime::VisionModeResolution vision = runtime::resolve_vision_mode(
         requested.vision_mode, requested.speculative.backend, Target::supports_dynamic_vision,
-        artifact::Binder(reader).has_object(Target::vision_probe));
+        Target::supports_dflash_vision, artifact::Binder(reader).has_object(Target::vision_probe));
     options.vision_mode = vision.mode;
 
     const auto plan_weights = [&] {

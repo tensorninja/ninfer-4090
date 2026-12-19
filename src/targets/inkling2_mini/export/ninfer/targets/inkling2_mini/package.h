@@ -106,6 +106,7 @@ struct Package {
     // An unspecified Vision mode resolves to dynamic when the artifact carries the optional Vision
     // region, whose presence this object decides.
     static constexpr bool supports_dynamic_vision   = true;
+    static constexpr bool supports_dflash_vision    = false;
     // Device memory automatic KV sizing leaves unplanned when the caller names none.
     static constexpr std::size_t automatic_kv_headroom_bytes = 1024ULL * 1024ULL * 1024ULL;
     // KV storage when the caller names none.

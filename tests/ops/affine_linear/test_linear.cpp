@@ -55,7 +55,7 @@ float decode(Weight w, int r, int j) {
 }
 
 void exercise(QType type, bool a8, int n, int k, std::vector<int> widths,
-              const std::string& path = {}, int jobs = 1, bool swiglu = false) {
+              const std::string& path = {}, int jobs = 1, bool swiglu = false, bool gelu = false) {
     std::mt19937 rng(29);
     const int group    = type == fractional ? 256 : 32;
     const bool w8      = type == symmetric;
@@ -154,6 +154,8 @@ void exercise(QType type, bool a8, int n, int k, std::vector<int> widths,
             else if (swiglu)
                 ops::fractional_linear_swiglu(x, work[0].weight, work[1].weight, work[0].out,
                                               stream);
+            else if (gelu)
+                ops::group32_linear_bias_gelu(x, w, {bias.p, DType::BF16, {n}}, result, stream);
             else if (type != fractional)
                 ops::group32_linear_bias(x, w, {bias.p, DType::BF16, {n}}, result, stream);
             else if (a8)
@@ -188,6 +190,7 @@ void exercise(QType type, bool a8, int n, int k, std::vector<int> widths,
                                  up   = float(B(float(oracle[key + n / 2])));
                     ref               = gate / (1.0 + std::exp(-gate)) * up;
                 }
+                if (gelu) ref *= 0.5 * (1.0 + std::erf(ref / std::sqrt(2.0)));
                 const double err = double(float(value)) - ref;
                 if (!std::isfinite(err)) throw std::runtime_error("nonfinite projection");
                 sq += err * err;
@@ -239,7 +242,7 @@ int main(int argc, char** argv) {
         exercise(fractional, false, 6656, 19968, {16, 1, 128});
         exercise(fractional, false, 19968, 6656, {16, 1, 128});
         exercise(fractional, false, 6656, 4096, {16, 1, 128});
-        exercise(affine, false, 8960, 1536, {16, 129});
+        exercise(affine, false, 8960, 1536, {16, 129, 4096}, {}, 1, false, true);
         exercise(symmetric, false, 1536, 8960, {16, 129});
     }
 }

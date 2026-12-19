@@ -969,8 +969,7 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
              {"tool_calls_incomplete", counts.incomplete},
              {"tool_calls_invalid_arguments", counts.invalid_arguments},
              {"tool_call_discarded_bytes", outcome.tool_call_discarded_bytes}};
-    // queue + restore + prefill decompose the engine-side part of ttft. prepare and vision are
-    // frontend work that precedes submission.
+    // Preparation precedes submission. Vision runs inside prefill but is timed separately.
     record["timings_seconds"] = Json{{"prepare", outcome.metrics.prepare_seconds},
                                      {"ttft", outcome.metrics.ttft_seconds},
                                      {"vision", outcome.metrics.vision_seconds},
@@ -980,6 +979,10 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
                                      {"prefill", outcome.metrics.prefill_seconds},
                                      {"decode", outcome.metrics.decode_seconds},
                                      {"total", outcome.metrics.total_seconds}};
+    if (outcome.metrics.encoded_vision_tokens) {
+        record["result"]["encoded_vision_tokens"]  = outcome.metrics.encoded_vision_tokens;
+        record["timings_seconds"]["vision_upload"] = outcome.metrics.vision_upload_seconds;
+    }
     add_suspended_wait(record, outcome.metrics.suspended_wait);
     record["speculative"] = speculative_json(outcome.metrics);
     record["continuation_cache"] = continuation_json(outcome.metrics);

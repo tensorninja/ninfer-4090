@@ -85,7 +85,7 @@ public:
     ~SequencePlanner();
 
     [[nodiscard]] const runtime::SequenceCapacityCurve& capacity_curve() const noexcept;
-    // The family Program runs no dynamic Vision lease, so no page count fits one.
+    // A lease must leave one complete logical context outside the tail.
     [[nodiscard]] bool dynamic_vision_fits(std::uint32_t main_page_groups,
                                            std::size_t pinned_vision_bytes) const;
     [[nodiscard]] SequencePlan<Variant> finalize(std::uint32_t main_page_groups) &&;

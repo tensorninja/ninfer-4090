@@ -137,6 +137,8 @@ struct PrefillStepResult {
     bool complete                         = false;
     bool host_input_consumed              = false;
     bool holding_kv_tail                  = false;
+    // The remaining prefill chunks will not read the shared request transient again.
+    bool release_transient = false;
 };
 
 struct RoundBudget {

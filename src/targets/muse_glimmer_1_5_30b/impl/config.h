@@ -98,6 +98,8 @@ struct VisionConfig {
     static constexpr int adapter_width     = 4096;
     static constexpr int video_compression = 4;
     static constexpr int max_image_tokens  = 4096;
+    // Staged artifact planes, including alignment, for sizing the physical KV pool ceiling.
+    static constexpr int staged_bytes = 1'655'198'720;
     // Full-attention layers; every other layer uses windowed attention.
     static constexpr std::array<int, 13> full_layers{3,  7,  11, 15, 19, 23, 27,
                                                      31, 35, 39, 43, 47, 49};

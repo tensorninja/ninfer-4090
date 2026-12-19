@@ -307,7 +307,9 @@ int main() {
     outcome.finish_reason                       = ninfer::FinishReason::OutputLimit;
     outcome.metrics.prepare_seconds             = 0.1234567890123;
     outcome.metrics.ttft_seconds                = 0.3580246791357;
-    outcome.metrics.vision_seconds              = 0.0;
+    outcome.metrics.vision_seconds              = 0.041;
+    outcome.metrics.vision_upload_seconds       = 0.122;
+    outcome.metrics.encoded_vision_tokens       = 256;
     outcome.metrics.prefill_seconds             = 0.2345678901234;
     outcome.metrics.decode_seconds              = 5.3456789012345;
     outcome.metrics.total_seconds               = 5.7037035803702;
@@ -344,6 +346,10 @@ int main() {
     failures += check(done.at("result").at("prompt_tokens") == 401, "prompt tokens missing");
     failures += check(done.at("result").at("computed_prefill_tokens") == 300,
                       "computed prefill tokens missing");
+    failures += check(done.at("result").at("encoded_vision_tokens") == 256 &&
+                          done.at("timings_seconds").at("vision_upload") == 0.122 &&
+                          done.at("timings_seconds").at("vision") == 0.041,
+                      "Vision upload and encoding were not reported separately");
     failures += check(done.at("result").at("prefix_reuse_path") == "restore_turn_checkpoint",
                       "prefix reuse path missing");
     failures += check(done.at("timings_seconds").at("decode").get<double>() ==

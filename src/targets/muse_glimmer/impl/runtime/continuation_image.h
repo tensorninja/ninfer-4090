@@ -55,7 +55,7 @@ struct DecodedContinuation {
 namespace ninfer::targets::muse_glimmer::detail::image {
 
 // ContinuationImage::format_version of every Muse Glimmer image.
-inline constexpr std::uint32_t kImageVersion = 1;
+inline constexpr std::uint32_t kImageVersion = 2;
 
 // Message-boundary aliases older than this many are not looked up: each costs a prefix hash and
 // a cache probe, and a conversation's reusable state sits at its recent turns.
@@ -188,16 +188,51 @@ inline void read_header(Reader& in, std::string_view kind) {
 
 // --------------------------------------------------------------------------- exact prefixes
 
-[[nodiscard]] inline cache::Bytes encode_prefix(std::span<const TokenId> tokens) {
+// Processor identity includes modality, grid, sampling indices, rate and both RGB frames.
+// Timestamp text and delimiters are already in the token stream. Never hash a later group
+// into a prefix just because it belongs to the same video.
+struct MediaRun {
+    std::uint32_t span_begin, begin, count, feature_row, group;
+    artifact::Sha256Digest identity;
+    bool operator==(const MediaRun&) const = default;
+};
+
+using MediaIdentity = std::vector<MediaRun>;
+
+[[nodiscard]] inline MediaIdentity media_identity(const PreparedPrompt& prompt) {
+    MediaIdentity out;
+    for (const auto& span : prompt.media) {
+        for (const auto& run : span.runs) {
+            out.push_back({span.first_token, run.token_begin, run.count, run.feature_row, run.group,
+                           span.item.groups[run.group].identity});
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] inline cache::Bytes encode_prefix(std::span<const TokenId> tokens,
+                                                const MediaIdentity& media) {
     Writer out;
     write_header(out, "muse-glimmer-prefix");
     out.u64(tokens.size());
     for (const TokenId token : tokens) { out.i32(token); }
+    const auto end = std::find_if(media.begin(), media.end(),
+                                  [&](const MediaRun& run) { return run.begin >= tokens.size(); });
+    out.u64(end - media.begin());
+    for (auto it = media.begin(); it != end; ++it) {
+        out.u32(it->span_begin);
+        out.u32(it->begin);
+        out.u32(it->count);
+        out.u32(it->feature_row);
+        out.u32(it->group);
+        out.blob(it->identity);
+    }
     return std::move(out).finish();
 }
 
 [[nodiscard]] inline std::vector<TokenId> decode_prefix(std::span<const std::uint8_t> bytes,
-                                                        std::size_t maximum_tokens) {
+                                                        std::size_t maximum_tokens,
+                                                        MediaIdentity& media) {
     Reader in(bytes);
     read_header(in, "muse-glimmer-prefix");
     const std::uint64_t count = in.u64();
@@ -206,39 +241,67 @@ inline void read_header(Reader& in, std::string_view kind) {
     }
     std::vector<TokenId> out(static_cast<std::size_t>(count));
     for (TokenId& token : out) { token = in.i32(); }
+    const auto runs = in.u64();
+    if (runs > count) { throw std::invalid_argument("invalid continuation media count"); }
+    std::uint64_t previous_end = 0;
+    for (std::uint64_t i = 0; i < runs; ++i) {
+        MediaRun run{in.u32(), in.u32(), in.u32(), in.u32(), in.u32(), {}};
+        const auto digest = in.blob(run.identity.size());
+        if (digest.size() != run.identity.size() || run.begin < previous_end ||
+            run.begin >= count || run.span_begin > run.begin || !run.count) {
+            throw std::invalid_argument("invalid continuation media run");
+        }
+        std::copy(digest.begin(), digest.end(), run.identity.begin());
+        previous_end = std::uint64_t(run.begin) + run.count;
+        media.push_back(run);
+    }
     in.finish();
     return out;
 }
 
 // SHA-256 of the canonical prefix [0, depth): the negative filter the cache carries per depth.
 [[nodiscard]] inline cache::Bytes prefix_digest(std::span<const TokenId> tokens,
-                                                std::uint32_t depth) {
+                                                std::uint32_t depth, const MediaIdentity& media) {
     if (depth == 0 || depth > tokens.size()) {
         throw std::invalid_argument("continuation prefix digest depth is out of bounds");
     }
-    return sha256(encode_prefix(tokens.first(depth)));
+    return sha256(encode_prefix(tokens.first(depth), media));
 }
 
 // Number of leading tokens two rows share.
 [[nodiscard]] inline std::uint32_t common_prefix(std::span<const TokenId> a,
-                                                 std::span<const TokenId> b) noexcept {
+                                                 std::span<const TokenId> b,
+                                                 const MediaIdentity& left,
+                                                 const MediaIdentity& right) noexcept {
     const auto end = std::mismatch(
         a.begin(), a.begin() + static_cast<std::ptrdiff_t>(std::min(a.size(), b.size())),
         b.begin());
-    return static_cast<std::uint32_t>(end.first - a.begin());
+    auto depth          = static_cast<std::uint32_t>(end.first - a.begin());
+    const auto mismatch = std::mismatch(left.begin(), left.end(), right.begin(), right.end());
+    if (mismatch.first != left.end()) { depth = std::min(depth, mismatch.first->begin); }
+    if (mismatch.second != right.end()) { depth = std::min(depth, mismatch.second->begin); }
+    return depth;
 }
 
 // Whether a lane's state at `depth` continues `prompt`: the prompt must extend strictly past the
 // depth, since the next prefill needs at least one token to produce logits.
 [[nodiscard]] inline bool continues(std::span<const TokenId> prompt,
-                                    std::span<const TokenId> ledger, std::uint32_t depth) noexcept {
+                                    std::span<const TokenId> ledger, std::uint32_t depth,
+                                    const MediaIdentity& left,
+                                    const MediaIdentity& right) noexcept {
     return depth != 0 && depth < prompt.size() && depth <= ledger.size() &&
-           std::equal(ledger.begin(), ledger.begin() + depth, prompt.begin());
+           common_prefix(prompt.first(depth), ledger, left, right) == depth;
 }
 
-// FNV-1a 64 over the ledger's token bytes as 16 hex characters: the session digest slot
-// endpoints show and compare.
-[[nodiscard]] inline std::string ledger_digest(std::span<const TokenId> ledger) {
+// Slot digests are 16 hex characters: FNV-1a for plain text and the first eight bytes of the
+// canonical prefix hash when the ledger includes visual rows.
+[[nodiscard]] inline std::string ledger_digest(std::span<const TokenId> ledger,
+                                               const MediaIdentity& media) {
+    if (!media.empty() && media.front().begin < ledger.size()) {
+        auto digest = sha256(encode_prefix(ledger, media));
+        digest.resize(8);
+        return hex_alias("", digest);
+    }
     std::uint64_t hash      = 1469598103934665603ULL;
     const auto* bytes       = reinterpret_cast<const unsigned char*>(ledger.data());
     const std::size_t count = ledger.size() * sizeof(TokenId);
@@ -289,15 +352,15 @@ struct KeyInputs {
 // Content-addressed alias of the exact prefix [0, depth) under one compatibility key: any prompt
 // rendering that prefix derives the same name.
 [[nodiscard]] inline std::string stable_alias(std::span<const std::uint8_t> key,
-                                              std::span<const TokenId> tokens,
-                                              std::uint32_t depth) {
+                                              std::span<const TokenId> tokens, std::uint32_t depth,
+                                              const MediaIdentity& media) {
     Writer canonical;
     canonical.string("ninfer/muse_glimmer/stable-prefix-alias");
     canonical.u32(kImageVersion);
     canonical.blob(key);
     canonical.u32(depth);
-    canonical.blob(encode_prefix(tokens.first(depth)));
-    return hex_alias("@stable/muse_glimmer/v1/", sha256(std::move(canonical).finish()));
+    canonical.blob(encode_prefix(tokens.first(depth), media));
+    return hex_alias("@stable/muse_glimmer/v2/", sha256(std::move(canonical).finish()));
 }
 
 // The prompt's boundary aliases: the shared preamble (published by the first request that builds
@@ -308,6 +371,7 @@ boundary_aliases(std::span<const std::uint8_t> key, const PreparedPrompt& prompt
     std::vector<PromptBoundaryAlias> out;
     if (!prompt.reusable) { return out; }
     const std::span<const TokenId> tokens(prompt.token_ids);
+    const auto media       = media_identity(prompt);
     const auto size        = static_cast<std::uint32_t>(tokens.size());
     const std::size_t skip = prompt.boundaries.size() > kMessageLookupWindow
                                  ? prompt.boundaries.size() - kMessageLookupWindow
@@ -317,10 +381,11 @@ boundary_aliases(std::span<const std::uint8_t> key, const PreparedPrompt& prompt
         if (boundary.depth == 0 || boundary.depth > size) { continue; }
         const bool end = boundary.depth == size;
         if (!boundary.publish && !end && index < skip) { continue; }
-        out.push_back(PromptBoundaryAlias{.depth            = boundary.depth,
-                                          .publish          = boundary.publish || end,
-                                          .rewrite_frontier = end,
-                                          .alias = stable_alias(key, tokens, boundary.depth)});
+        out.push_back(
+            PromptBoundaryAlias{.depth            = boundary.depth,
+                                .publish          = boundary.publish || end,
+                                .rewrite_frontier = end,
+                                .alias = stable_alias(key, tokens, boundary.depth, media)});
     }
     return out;
 }

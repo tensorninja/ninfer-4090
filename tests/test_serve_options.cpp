@@ -169,19 +169,13 @@ int main() {
         parse({"ninfer-serve", "model.ninfer", "--vision", "dynamic", "--vision-max-tokens", "32"})
                 .vision_mode == ninfer::VisionMode::Dynamic,
         "Vision budget changed dynamic placement");
-    bool dflash_vision_rejected = false;
-    try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens", "15",
-                     "--vision", "on"});
-    } catch (const std::invalid_argument&) { dflash_vision_rejected = true; }
-    failures += check(dflash_vision_rejected, "DFlash and Vision were accepted together");
-    bool dflash_dynamic_vision_rejected = false;
-    try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens", "7",
-                     "--vision", "dynamic"});
-    } catch (const std::invalid_argument&) { dflash_dynamic_vision_rejected = true; }
-    failures +=
-        check(dflash_dynamic_vision_rejected, "DFlash and dynamic Vision were accepted together");
+    for (const char* mode : {"on", "dynamic"}) {
+        const auto parsed = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash",
+                                   "--draft-tokens", "7", "--vision", mode});
+        failures += check(parsed.vision_mode == (mode[0] == 'o' ? ninfer::VisionMode::On
+                                                                : ninfer::VisionMode::Dynamic),
+                          "the package decides whether DFlash supports Vision");
+    }
     bool dflash_lora_rejected = false;
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens", "7",

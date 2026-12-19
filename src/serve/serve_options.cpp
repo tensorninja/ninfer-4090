@@ -214,10 +214,10 @@ std::string serve_usage_text(const char* argv0) {
            "default\n"
            "       --log-stats-interval-ms defaults to 5000; 0 disables periodic throughput logs\n"
            "       --vision on keeps Vision resident; dynamic borrows KV capacity for media; off\n"
-           "         omits Vision. Without --vision the Engine selects off with DFlash, on\n"
-           "         Qwen3.6-35B-A3B, or for an artifact without Vision weights; otherwise\n"
+           "         omits Vision. Vision defaults to off for Qwen DFlash, Qwen3.6-35B-A3B,\n"
+           "         and artifacts without Vision weights. Otherwise it defaults to\n"
            "         dynamic when its lease fits the KV pool, else on\n"
-           "       --vision-max-tokens sets the Vision scratchpad token capacity (default 8192)\n"
+           "       --vision-max-tokens sets the Vision token budget (default 8192)\n"
            "       --draft-tokens accepts 1..5 for MTP (1..3 on Qwen4-35B-A3B), 1..7 for DFlash\n"
            "         on Qwen3.8-27B, 1..15 for DFlash on Qwen3.6-35B-A3B and Muse Glimmer 1.5 "
            "30B,\n"
@@ -573,11 +573,6 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");
     }
     product::validate_speculative_cli_options(options.speculative);
-    if (options.speculative.backend == SpeculativeBackend::DFlash &&
-        (options.vision_mode == VisionMode::On || options.vision_mode == VisionMode::Dynamic)) {
-        throw std::invalid_argument(
-            "--spec dflash cannot be combined with --vision on or --vision dynamic");
-    }
     if (options.speculative.backend == SpeculativeBackend::DFlash &&
         !options.lora.directory.empty()) {
         throw std::invalid_argument("--spec dflash cannot be combined with --lora-dir");

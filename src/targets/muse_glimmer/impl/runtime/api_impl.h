@@ -46,10 +46,6 @@ template <class Variant>
             "Muse Glimmer registers only the fq4g32 and bf16 KV cache storages");
     }
     const StartupFeatures features = startup_features(options);
-    if (features.vision) {
-        throw std::invalid_argument(
-            "the Muse Glimmer Program runs Text only: start with --vision off");
-    }
     return PlanInputs{
         .capacity        = options.max_context,
         .max_concurrency = options.max_concurrency,
@@ -65,33 +61,42 @@ template <class Variant>
 make_sequence_planner_impl(const EngineOptions& options) {
     const PlanInputs inputs           = plan_inputs<Variant>(options);
     const std::uint32_t logical_pages = pages_for_tokens(inputs.capacity);
-    const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);
-    const std::uint64_t maximum_pages64 =
-        static_cast<std::uint64_t>(inputs.max_concurrency) * logical_pages;
-    if (maximum_pages64 > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::overflow_error("maximum Muse Glimmer KV page count exceeds uint32");
-    }
-    const auto maximum_pages = static_cast<std::uint32_t>(maximum_pages64);
-
-    auto planner       = std::make_unique<SequencePlannerImpl<Variant>>();
-    planner->inputs    = inputs;
+    const std::uint32_t minimum_pages      = std::max(logical_pages, inputs.max_concurrency);
     const auto minimum = build_sequence_plan<Variant>(inputs, minimum_pages);
-    planner->curve     = runtime::SequenceCapacityCurve{
-            .main_page_tokens                     = static_cast<std::uint32_t>(kPagedKVPageSize),
-            .minimum_main_page_groups             = minimum_pages,
-            .maximum_main_page_groups             = maximum_pages,
-            .minimum_device_reservation_bytes     = minimum->device_reservation_bytes,
-            .bytes_per_additional_main_page_group = 0,
-    };
-    if (minimum_pages < maximum_pages) {
-        const auto adjacent = build_sequence_plan<Variant>(inputs, minimum_pages + 1U);
-        if (adjacent->persistent_bytes <= minimum->persistent_bytes) {
+    auto planner                           = std::make_unique<SequencePlannerImpl<Variant>>();
+    planner->inputs                        = inputs;
+    auto& curve                            = planner->curve;
+    curve.main_page_tokens                 = static_cast<std::uint32_t>(kPagedKVPageSize);
+    curve.minimum_main_page_groups         = minimum_pages;
+    curve.minimum_device_reservation_bytes = minimum->device_reservation_bytes;
+    std::uint64_t maximum = static_cast<std::uint64_t>(inputs.max_concurrency) * logical_pages;
+    if (minimum_pages < maximum || inputs.features.dynamic_vision) {
+        const auto adjacent =
+            plan_persistent<typename Variant::TextConfig, typename Variant::AssistantConfig>(
+                inputs, minimum_pages + 1U);
+        if (adjacent.bytes <= minimum->persistent_bytes) {
             throw std::logic_error(
                 "Muse Glimmer sequence layout has a nonpositive KV capacity stride");
         }
-        planner->curve.bytes_per_additional_main_page_group =
-            adjacent->persistent_bytes - minimum->persistent_bytes;
+        const auto stride                          = adjacent.bytes - minimum->persistent_bytes;
+        curve.bytes_per_additional_main_page_group = stride;
+        if (inputs.features.dynamic_vision) {
+            const auto gran              = PagedKVTailBacking::allocation_granularity();
+            curve.allocation_granularity = gran;
+            curve.minimum_padding_bytes =
+                PagedKVTailBacking::padding(minimum->persistent_bytes, gran);
+            // Every page-major plane can lose a partial VMM chunk at each end. Leave room for
+            // the alias plus a full prompt even when only one lane is configured. The fit test
+            // below uses the actual staged size and exact plane offsets of the selected pool.
+            const auto lease = vision_lease_layout<Variant>(Variant::VisionConfig::staged_bytes);
+            const auto bytes = lease.bytes + (2 * adjacent.pool.planes.size() + 1) * gran;
+            maximum          = std::max(maximum, logical_pages + (bytes + stride - 1) / stride);
+        }
     }
+    if (maximum > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::overflow_error("maximum Muse Glimmer KV page count exceeds uint32");
+    }
+    curve.maximum_main_page_groups = static_cast<std::uint32_t>(maximum);
     return planner;
 }
 
@@ -130,7 +135,7 @@ std::size_t SequencePlan<Variant>::device_reservation_bytes() const noexcept {
 
 template <class Variant>
 std::size_t SequencePlan<Variant>::request_transient_capacity_bytes() const noexcept {
-    return 0;
+    return impl_ ? impl_->request_transient_bytes : 0;
 }
 
 template <class Variant>
@@ -151,8 +156,14 @@ const runtime::SequenceCapacityCurve& SequencePlanner<Variant>::capacity_curve()
 }
 
 template <class Variant>
-bool SequencePlanner<Variant>::dynamic_vision_fits(std::uint32_t, std::size_t) const {
-    return false;
+bool SequencePlanner<Variant>::dynamic_vision_fits(std::uint32_t pages, std::size_t pinned) const {
+    if (!impl_ || !impl_->inputs.features.dynamic_vision || !pinned) { return false; }
+    const auto& inputs = impl_->inputs;
+    const auto layout =
+        detail::plan_persistent<typename Variant::TextConfig, typename Variant::AssistantConfig>(
+            inputs, pages);
+    return PagedKVTailBacking::fits(layout.pool, detail::vision_lease_layout<Variant>(pinned).bytes,
+                                    detail::pages_for_tokens(inputs.capacity));
 }
 
 template <class Variant>

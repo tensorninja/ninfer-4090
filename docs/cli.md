@@ -42,31 +42,38 @@ high and `xhigh` to xhigh, and omitting the option selects high. Add
 GPU residency is frozen when the Engine starts:
 
 - no `--spec` omits every drafter's weights and state and the optimized proposal head;
-- `--spec mtp` loads only MTP, `--spec dflash` loads only the text-only DFlash drafter (the
+- `--spec mtp` loads only MTP, `--spec dflash` loads only the DFlash drafter (the
   35B-A3B companion, DFlash 2 on a 27B artifact converted with `--dflash`, or the Muse Glimmer
   1.5 30B DFlash-2 assistant), and `--spec dspark`
   loads only the Inkling 2 Mini DSpark drafter;
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - `--vision off` omits the encoder weights, the Vision scratch phase, and the frozen
   request-transient allocation;
-- `--vision on` keeps the encoder on the GPU for image input (and video on Qwen);
-- `--vision dynamic` on Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini pins the encoder weights
-  in host RAM.
+- `--vision on` keeps the encoder on the GPU for image input (and video on Qwen and Muse Glimmer);
+- `--vision dynamic` on Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini and Muse Glimmer 1.5 30B
+  pins the encoder weights in host RAM.
   Encoding borrows free KV pages for weights, scratch and output. Text can reclaim all of them;
   an image needs room for both the lease and its prompt. A small explicit KV pool may not fit,
   and then `--vision dynamic` fails at startup.
-- Without `--vision`, the Engine selects `off` with DFlash, on Qwen3.6-35B-A3B, and for an
-  artifact without Vision weights. Otherwise it selects `dynamic` when the lease fits the KV
+- Without `--vision`, the Engine selects `off` for Qwen DFlash, Qwen3.6-35B-A3B and artifacts
+  without Vision weights. Otherwise it selects `dynamic` when the lease fits the KV
   pool, and `on` when it does not. The startup summary prints the selected mode and the reason.
 
 The complete `.ninfer` inventory is still validated. These choices are not lazy loading: a
-text-only Engine rejects media and cannot enable Vision later. DFlash and Vision are mutually
-exclusive, so an explicit `--vision on` or `--vision dynamic` with `--spec dflash` is an error.
+text-only Engine rejects media and cannot enable Vision later. On Qwen, `--spec dflash` rejects
+`--vision on` and `--vision dynamic`. Muse Glimmer supports both with DFlash-2.
 Compared with `--vision off`, the default `dynamic` pins the encoder weights in host RAM (about
-282 MiB on Qwen3.8-27B, 852 MiB on Qwen4-35B-A3B and 636 MB on Inkling 2 Mini). In the measured
-configurations it costs at most one 64-token KV page per lane
+282 MiB on Qwen3.8-27B, 852 MiB on Qwen4-35B-A3B and 636 MB on Inkling 2 Mini). In those
+measured configurations it costs at most one 64-token KV page per lane
 ([context capacity](performance.md#context-capacity)). Pass `--vision off` for the smallest
 resident profile.
+
+Muse Glimmer pins 1.54 GiB for dynamic Vision. Use `--kv-capacity auto`: the physical pool must
+hold the 1.83 GiB encoder lease, alignment padding and one full `--max-context` prompt. The
+extra physical pages do not raise the per-request context limit. Each image contributes at most
+4,096 visual tokens. A video contributes up to 256 per sampled frame pair. Raise
+`--vision-max-tokens` above its 8,192 default for larger requests; the limit applies across all
+media and does not change the resize or sampling algorithm.
 
 ## Structured messages
 
@@ -178,8 +185,8 @@ unchanged artifacts for fingerprinting.
 
 ## Speculative decoding
 
-Speculative decoding is disabled by default. Select MTP with one to five draft positions, or the
-text-only DFlash backend with one to seven on Qwen3.8-27B and one to fifteen on Qwen3.6-35B-A3B
+Speculative decoding is disabled by default. Select MTP with one to five draft positions, or
+DFlash with one to seven on Qwen3.8-27B and one to fifteen on Qwen3.6-35B-A3B
 and Muse Glimmer 1.5 30B.
 `--lm-head-draft` selects the optimized proposal head and requires a selected backend:
 
@@ -258,8 +265,8 @@ without DSpark.
 
 Muse Glimmer 1.5 30B drafts with its DFlash-2 assistant, a five-layer block drafter with a block
 of sixteen. It reads five target hidden-state taps over the last 2,048 positions. It accepts one
-to fifteen draft tokens, drafts with the full output head, and rejects `--lm-head-draft`. Start it
-with `--vision off`:
+to fifteen draft tokens, drafts with the full output head, and rejects `--lm-head-draft`. Its taps
+include visual positions. For a text-only run, omit the encoder with `--vision off`:
 
 ```bash
 ./build/apps/ninfer models/muse_glimmer_1_5_30b.ninfer \
@@ -289,7 +296,7 @@ request, so depths within about 10% of each other are not distinguishable.
 | `--spec mtp\|dflash\|dspark` | speculative backend | off |
 | `--draft-tokens N` | MTP `1..5` (`1..3` on Qwen4-35B-A3B); DFlash `1..7` on 27B, `1..15` on 35B-A3B and Muse Glimmer; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
-| `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | dynamic; on when the lease does not fit the KV pool; off with DFlash, on Qwen3.6-35B-A3B, or without Vision weights |
+| `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | dynamic; on when the lease does not fit the KV pool; off for Qwen DFlash, Qwen3.6-35B-A3B or artifacts without Vision weights |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-repetition-guard` | let a generation that has locked into a repeating cycle run to its output limit | guard on |
 | `--repetition-guard-window N` | how far back a repeat may reach, which also bounds the detectable period | `512` |

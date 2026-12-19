@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -201,7 +202,8 @@ Arguments parse(int argc, char** argv) {
 }
 
 void run_case(const RuntimeModelView& model, ninfer::DeviceContext& device, const Arguments& args,
-              const std::string& name, const std::vector<ninfer::TokenId>& ids) {
+              const std::string& name, const std::vector<ninfer::TokenId>& ids,
+              const nlohmann::json& media) {
     const auto total                  = static_cast<std::uint32_t>(ids.size());
     const std::uint32_t tail          = std::min(args.decode_tail, total - 1U);
     const std::uint32_t prompt_tokens = total - tail;
@@ -212,7 +214,7 @@ void run_case(const RuntimeModelView& model, ninfer::DeviceContext& device, cons
     options.prefill_chunk      = args.chunk;
     options.kv_cache           = args.kv;
     options.use_cuda_graph     = false;
-    options.vision_mode        = ninfer::VisionMode::Off;
+    options.vision_mode        = model.vision ? ninfer::VisionMode::On : ninfer::VisionMode::Off;
     auto planner               = family::make_sequence_planner<Variant>(device, options);
     const std::uint32_t groups = planner.capacity_curve().minimum_main_page_groups;
     auto plan                  = std::move(planner).finalize(groups);
@@ -230,12 +232,40 @@ void run_case(const RuntimeModelView& model, ninfer::DeviceContext& device, cons
     family::PreparedPrompt prompt{
         .token_ids = std::vector<ninfer::TokenId>(ids.begin(), ids.begin() + prompt_tokens),
         .reusable  = false};
+    for (const auto& entry : media) {
+        const auto source = args.corpus.parent_path() / entry.at("source").get<std::string>();
+        const auto begin  = entry.at("begin").get<std::uint32_t>();
+        const bool video  = ids.at(begin) == family::kVideo;
+        std::ifstream file(source, std::ios::binary);
+        if (!file) { throw std::runtime_error("cannot open fixture " + source.string()); }
+        const std::vector<std::uint8_t> bytes(std::istreambuf_iterator<char>(file), {});
+        auto& span = prompt.media.emplace_back();
+        span.kind  = video ? ninfer::MediaKind::Video : ninfer::MediaKind::Image;
+        span.item =
+            ninfer::media::muse_glimmer::preprocess(bytes, video, options.vision_max_tokens);
+        const auto rows = static_cast<std::uint32_t>(span.item.rows());
+        if (span.item.groups.size() != 1 || begin + rows > prompt_tokens ||
+            !std::all_of(ids.begin() + begin, ids.begin() + begin + rows, [video](const auto id) {
+                return id == (video ? family::kVideo : family::kPatch);
+            })) {
+            throw std::invalid_argument("expected one complete visual group in the prefill");
+        }
+        span.first_token = begin;
+        span.token_count = rows;
+        span.runs.push_back({begin, rows, 0, 0});
+    }
     ninfer::runtime::ResolvedExecutionOptions execution;
     execution.requested_output_tokens = tail + 1U;
     execution.allow_prefix_reuse      = false;
     auto base                         = program.plan_request_base(prompt, execution);
     auto lane_plan                    = program.plan_request_for_lane(0, prompt, base, {});
-    auto step = program.start_prefill_lane(0, std::move(prompt), std::move(lane_plan), {});
+    std::optional<DeviceBuffer> features;
+    ninfer::runtime::TransientRegion transient;
+    if (const auto size = lane_plan.summary().transient_bytes) {
+        features.emplace(size);
+        transient = {static_cast<std::byte*>(features->data), size, 256};
+    }
+    auto step = program.start_prefill_lane(0, std::move(prompt), std::move(lane_plan), transient);
     while (!step.complete) { step = program.advance_prefill_lane(0); }
     capture.flush_layers();
     if (tail > 0) { program.lanes[0].ledger.back() = ids[prompt_tokens]; }
@@ -271,8 +301,9 @@ int main(int argc, char** argv) {
         ninfer::artifact::Reader reader{args.artifact};
         ninfer::DeviceContext device(0);
         ninfer::artifact::Binder binder(reader);
-        auto load_plan =
-            Package::plan_load(binder, family::StartupFeatures{}, WeightsProfile::Int4);
+        family::StartupFeatures features;
+        for (const auto& entry : corpus.at("cases")) { features.vision |= entry.contains("media"); }
+        auto load_plan = Package::plan_load(binder, features, WeightsProfile::Int4);
         auto materialized =
             ninfer::artifact::materialize(reader, load_plan.materialization(), device, nullptr);
         const auto model =
@@ -284,7 +315,7 @@ int main(int argc, char** argv) {
             const auto name = entry.at("name").get<std::string>();
             if (!args.cases.empty() && args.cases.count(name) == 0) { continue; }
             const auto ids = entry.at("ids").get<std::vector<ninfer::TokenId>>();
-            run_case(view, device, args, name, ids);
+            run_case(view, device, args, name, ids, entry.value("media", nlohmann::json::array()));
             std::cout << name << " " << ids.size() << " positions\n" << std::flush;
         }
         return 0;

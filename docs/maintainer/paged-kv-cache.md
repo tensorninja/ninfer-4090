@@ -175,9 +175,18 @@ and its output. The main pool still owns the physical memory. CUDA VMM exposes a
 of whole allocation-granularity chunks inside the last `L` page groups (per plane and, for
 head-major storage, per head). No graph pointer or block-table entry is rebased. `L` is the
 smallest tail covering the encoder layout after alignment. Startup also requires space outside
-`L` for a small image prompt: two 64-token pages for Qwen's native resize and chat framing, one
-for Inkling. This is a minimum, not a promise that every image will fit; admission uses the actual
-request's page entitlement.
+`L` for a prompt: two 64-token pages for Qwen's native resize and chat framing, one for Inkling,
+and one full logical context for Muse Glimmer. Admission uses the actual request's entitlement.
+
+Muse Glimmer raises the physical page ceiling independently of the per-lane logical block table.
+Its page-major layout allows two partial VMM chunks per plane when sizing that ceiling. The
+actual fit test counts only whole chunks and rounds the persistent arena, including DFlash-2's
+context and pending rows. The lease holds 1,655,198,720 bytes of weights, 251,941,120 bytes of
+scratch and 54,525,952 bytes of BF16 features. A batch covers one image or as many whole video
+frame pairs as fit in 4,096 rows. Only the uncached batches run. A batch survives every Text
+chunk that consumes it, and the final one releases the lease even when more text follows.
+Cancellation releases it too. With resident Vision, the same features live in the request
+transient and the encoder shares scratch with Text.
 
 An uncached image needs `prompt entitlement + L` available, with all `L` tail ids free. A
 cached image before the reusable frontier needs no lease, even if the retained lane owns tail

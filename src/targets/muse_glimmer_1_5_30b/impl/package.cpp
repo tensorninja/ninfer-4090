@@ -97,8 +97,10 @@ detail::LoadInventory Package::inventory(const LoadedModel& model) {
 }
 
 Package::Frontend Package::make_frontend(const LoadedModel& model, PrefixCheckpointPolicy) {
-    return Frontend(model.impl().data.frontend.tokenizer(),
-                    model.impl().data.runtime.features.vision);
+    const auto& data     = model.impl().data;
+    const auto& features = data.runtime.features;
+    return Frontend(data.frontend.tokenizer(), features.vision, data.frontend.processor_config_json,
+                    features.vision_max_tokens);
 }
 
 Package::SequencePlanner Package::make_sequence_planner(DeviceContext& device,
