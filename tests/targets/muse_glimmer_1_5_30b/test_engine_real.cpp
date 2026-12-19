@@ -4,8 +4,10 @@
 // per-batch CUDA Graphs); a seeded default-sampling request (top_k 64) is reproducible; and a
 // continuation survives every state transaction: a retained lane continues at its frontier or
 // rewinds to its turn checkpoint, and a slot snapshot or an L2 image of that lane restores the same
-// state, so the next turn's greedy tokens are identical. A DFlash-2 Engine repeats every check,
-// and an eager one's greedy tokens and scores are those of a cold prefill.
+// state, so the next turn's greedy tokens are identical. Seeded sampled rollouts of different
+// lengths are bit for bit the same alone, in any batch or submission order, and with or without
+// CUDA Graphs. A DFlash-2 Engine repeats every check, and an eager one's greedy tokens and scores
+// are those of a cold prefill.
 //
 // Needs NINFER_MUSE_GLIMMER_WEIGHTS and about 18 GB of free device memory; skips otherwise.
 
@@ -159,6 +161,77 @@ void seeded_sampling(ninfer::Engine& engine) {
             .generated_token_ids;
     expect(first.size() == kOutputs && first == second, "seeded sampling is not reproducible");
     expect(first != greedy_tokens, "default sampling drew the greedy tokens");
+}
+
+// Rollouts of prompts of 0.3K to 5K tokens with their own seeds: each one's sampled tokens and
+// scores are those of the same request alone, whatever it shares its rounds with (all four in
+// either submission order, or in pairs) and whichever captured profile covers its frontier.
+constexpr std::uint32_t kRollouts       = 4;
+constexpr std::uint32_t kRolloutOutputs = 64;
+
+ninfer::PromptInput rollout_prompt(std::uint32_t index) {
+    static constexpr const char* kSubjects[] = {"lighthouse", "orchard", "foundry", "observatory"};
+    static constexpr std::uint32_t kLines[]  = {12, 45, 110, 220};
+    std::string body = "Here are notes on a " + std::string(kSubjects[index]) + ":\n";
+    for (std::uint32_t line = 0; line < kLines[index]; ++line) {
+        body += "Note " + std::to_string(line + 1) + ": the " + kSubjects[index] +
+                " keeps record " + std::to_string((line * 7919U + index * 104729U) % 100000U) +
+                " in ledger " + std::to_string(line % 13) + ", checked on day " +
+                std::to_string(line % 29 + 1) + ".\n";
+    }
+    body += "Summarize the notes.";
+    return conversation({text_message("user", body)});
+}
+
+ninfer::RequestOptions rollout_options(std::uint32_t index) {
+    ninfer::RequestOptions options;
+    options.execution.requested_output_tokens = kRolloutOutputs;
+    options.execution.allow_prefix_reuse      = false;
+    options.execution.logprobs                = true;
+    options.execution.sampling.seed           = 4100 + index;
+    options.stop.include_model_defaults       = false;
+    return options;
+}
+
+struct Rollout {
+    std::vector<ninfer::TokenId> tokens;
+    std::vector<float> scores;
+    bool operator==(const Rollout&) const = default;
+};
+
+std::vector<Rollout> rollouts_alone(ninfer::Engine& engine) {
+    std::vector<Rollout> out;
+    for (std::uint32_t index = 0; index < kRollouts; ++index) {
+        const ninfer::GenerationResult result =
+            engine.generate(engine.prepare(rollout_prompt(index)), rollout_options(index));
+        out.push_back({result.generated_token_ids, result.generated_token_logprobs});
+        expect(out.back().tokens.size() == kRolloutOutputs &&
+                   out.back().scores.size() == kRolloutOutputs,
+               "rollout " + std::to_string(index) + " is short or unscored");
+    }
+    return out;
+}
+
+void rollouts_in_any_batch(ninfer::Engine& engine, const std::vector<Rollout>& alone,
+                           const std::string& label) {
+    const auto run = [&](const std::vector<std::uint32_t>& order, const std::string& name) {
+        std::vector<ninfer::GenerationHandle> handles;
+        for (std::uint32_t index : order) {
+            handles.push_back(
+                engine.submit(engine.prepare(rollout_prompt(index)), rollout_options(index),
+                              std::chrono::steady_clock::now() + std::chrono::minutes(10), {}));
+        }
+        for (std::size_t at = 0; at < order.size(); ++at) {
+            const ninfer::GenerationResult result = handles[at].wait();
+            const Rollout got{result.generated_token_ids, result.generated_token_logprobs};
+            expect(got == alone[order[at]], label + ": rollout " + std::to_string(order[at]) + " " +
+                                                name + " differs from the rollout alone");
+        }
+    };
+    run({0, 1, 2, 3}, "submitted in order");
+    run({3, 2, 1, 0}, "submitted in reverse");
+    run({2, 0}, "paired");
+    run({1, 3}, "paired");
 }
 
 void expect_same_turn(const ninfer::GenerationResult& restored,
@@ -437,7 +510,8 @@ void vision_transactions(const char* weights, const std::filesystem::path& root)
 
 // DFlash-2 decode (three drafts per round) repeats every check on its own Engine, and its
 // continuations carry the assistant's context through every transaction. An eager DFlash-2
-// Engine's greedy run scores exactly like cold prefill (expect_prefill_scores).
+// Engine's greedy run scores exactly like cold prefill (expect_prefill_scores). Seeded rollouts
+// are the same alone, in any batch, and on an eager Engine (plain and DFlash-2).
 int main() {
     const char* weights = std::getenv("NINFER_MUSE_GLIMMER_WEIGHTS");
     if (weights == nullptr || *weights == '\0' || !std::filesystem::exists(weights)) {
@@ -449,6 +523,7 @@ int main() {
             vision_transactions(weights, fixtures);
         }
         constexpr std::uint32_t kLanes = 4;
+        std::vector<Rollout> plain, speculative;
         {
             ninfer::Engine engine(engine_options(weights, kLanes));
             expect(engine.load_summary().target == "muse_glimmer_1_5_30b", "wrong target");
@@ -460,7 +535,17 @@ int main() {
             chat_answers_and_stops(engine);
             (void)batch_invariant(engine, kLanes);
             seeded_sampling(engine);
+            plain = rollouts_alone(engine);
+            rollouts_in_any_batch(engine, plain, "plain");
             continuation_transactions(engine, kLanes);
+        }
+        {
+            // Eager decode launches each round for its own frontier, not a profile's.
+            ninfer::EngineOptions options = engine_options(weights, kLanes);
+            options.vision_mode           = ninfer::VisionMode::Off;
+            options.use_cuda_graph        = false;
+            ninfer::Engine engine(options);
+            expect(rollouts_alone(engine) == plain, "eager rollouts differ from graph rollouts");
         }
         const auto dflash = [&](std::uint32_t lanes, bool graphs) {
             ninfer::EngineOptions options    = engine_options(weights, lanes);
@@ -478,13 +563,15 @@ int main() {
             chat_answers_and_stops(engine);
             (void)batch_invariant(engine, kLanes);
             seeded_sampling(engine);
+            speculative = rollouts_alone(engine);
+            rollouts_in_any_batch(engine, speculative, "DFlash-2");
             continuation_transactions(engine, kLanes);
         }
         {
-            // Eager rounds launch the global attention for each round's own visible keys, as a
-            // cold prefill does; a captured profile splits them for its envelope instead.
             ninfer::Engine engine(dflash(1, false));
             expect_prefill_scores(engine, batch_invariant(engine, 1));
+            expect(rollouts_alone(engine) == speculative,
+                   "eager DFlash-2 rollouts differ from graph rollouts");
         }
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

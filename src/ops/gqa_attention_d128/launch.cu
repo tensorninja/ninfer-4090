@@ -15,9 +15,9 @@ using ops::d128::AttentionParams;
 using ops::d128::Source;
 using ops::d128::SourceTraits;
 
-constexpr std::int32_t kTargetCtas       = 256;
-constexpr std::int32_t kMaxSplits        = 128;
-constexpr std::int32_t kMinTilesPerSplit = 2;
+constexpr std::int32_t kTargetCtas         = 256;
+constexpr std::int32_t kMaxSplits          = 128;
+constexpr std::int32_t kMaximumVerifyWidth = 16;
 
 struct Layout {
     int warps;
@@ -31,6 +31,30 @@ Layout layout_for(std::int32_t batch, std::int32_t width) {
     return {4, 1};
 }
 
+// Split policy of a width: a column group with t live tiles splits them into runs of
+// max(min_tiles, ceil(t / limit)) tiles. It depends on the width only, never on the batch, so a
+// row's partition is the same in every batch. The kernel holds one CTA per SM, so the policy
+// trades B=1 parallelism against extra waves and FP32 partial traffic at B=8 (RTX 4090):
+//   paged, W <= 8:  runs of >= 4 tiles, at most 64 splits (2 CTAs per split: 128 at B=1);
+//   paged, W <= 16: runs of >= 4 tiles, at most 32 splits (2 column groups: 128 CTAs at B=1);
+//   ring:           a row spans at most 34 tiles; W=1 runs of 3 (11 splits), wider runs of 2.
+// B=1 prefill chunks (W > 16) keep enough CTAs for the device until their column groups fill it.
+struct SplitPolicy {
+    std::int32_t min_tiles;
+    std::int32_t limit;
+};
+
+SplitPolicy split_policy(KeySource source, std::int32_t width) {
+    if (width <= kMaximumVerifyWidth) {
+        if (source == KeySource::Ring) { return {width == 1 ? 3 : 2, 64}; }
+        return {4, width <= 8 ? 64 : 32};
+    }
+    const std::int64_t ctas = static_cast<std::int64_t>(2) * ((width + 7) / 8);
+    if (ctas >= kTargetCtas) { return {2, 1}; }
+    return {2, static_cast<std::int32_t>(
+                   std::min<std::int64_t>((kTargetCtas + ctas - 1) / ctas, kMaxSplits))};
+}
+
 template <Source Src, int Warps, int Columns>
 void launch_kernel(const AttentionParams& params, std::int32_t batch, cudaStream_t stream) {
     constexpr int Smem = SourceTraits<Src>::smem_bytes;
@@ -42,7 +66,7 @@ void launch_kernel(const AttentionParams& params, std::int32_t batch, cudaStream
         return true;
     }();
     (void)configured;
-    const dim3 grid(static_cast<unsigned>(params.column_groups * params.splits), 2,
+    const dim3 grid(static_cast<unsigned>(params.column_groups * params.split_capacity), 2,
                     static_cast<unsigned>(batch));
     ops::d128::attention_kernel<Src, Warps, Columns><<<grid, Warps * 32, Smem, stream>>>(params);
     CUDA_CHECK(cudaGetLastError());
@@ -52,8 +76,13 @@ template <Source Src>
 void dispatch(AttentionParams params, std::int32_t batch, const SplitWorkspace& workspace,
               Tensor& out, cudaStream_t stream) {
     const Layout layout  = layout_for(batch, params.width);
+    params.columns       = layout.columns;
     params.column_groups = (params.width + layout.columns - 1) / layout.columns;
-    if (params.splits > 1) {
+    const SplitPolicy policy =
+        split_policy(Src == Source::Ring ? KeySource::Ring : KeySource::Paged, params.width);
+    params.split_min_tiles = policy.min_tiles;
+    params.split_limit     = policy.limit;
+    if (params.split_capacity > 1) {
         params.partial_acc = static_cast<float*>(workspace.acc.data);
         params.partial_ml  = static_cast<float*>(workspace.ml.data);
     }
@@ -66,24 +95,22 @@ void dispatch(AttentionParams params, std::int32_t batch, const SplitWorkspace& 
     } else {
         launch_kernel<Src, 4, 1>(params, batch, stream);
     }
-    if (params.splits > 1) {
+    if (params.split_capacity > 1) {
         const auto rows = static_cast<unsigned>(32 * params.width * batch);
-        ops::d128::attention_split_reduce_kernel<<<rows, 128, 0, stream>>>(
-            params.partial_acc, params.partial_ml, params.valid_columns, params.width,
-            params.splits, static_cast<__nv_bfloat16*>(out.data));
+        ops::d128::attention_split_reduce_kernel<Src><<<rows, 128, 0, stream>>>(params);
         CUDA_CHECK(cudaGetLastError());
     }
 }
 
 AttentionParams common_params(const Tensor& q, const Tensor& positions, const Tensor& valid_columns,
-                              float scale, std::int32_t splits, Tensor& out) {
+                              float scale, std::int32_t split_capacity, Tensor& out) {
     AttentionParams params{};
     params.q             = static_cast<const __nv_bfloat16*>(q.data);
     params.out           = static_cast<__nv_bfloat16*>(out.data);
     params.positions     = static_cast<const std::int32_t*>(positions.data);
     params.valid_columns = static_cast<const std::int32_t*>(valid_columns.data);
     params.width         = q.ne[2];
-    params.splits        = splits;
+    params.split_capacity = split_capacity;
     params.scale_log2    = scale * 1.4426950408889634f;
     return params;
 }
@@ -94,15 +121,13 @@ std::int32_t attention_columns(std::int32_t batch, std::int32_t width) {
     return layout_for(batch, width).columns;
 }
 
-std::int32_t attention_splits(std::int32_t batch, std::int32_t width, std::uint32_t max_keys) {
-    const Layout layout = layout_for(batch, width);
-    const std::int64_t ctas =
-        static_cast<std::int64_t>(2) * batch * ((width + layout.columns - 1) / layout.columns);
-    if (ctas >= kTargetCtas) { return 1; }
-    const std::int64_t tiles    = (static_cast<std::int64_t>(max_keys) + 63) / 64 + 1;
-    const std::int64_t by_tiles = std::max<std::int64_t>(1, tiles / kMinTilesPerSplit);
-    const std::int64_t wanted   = (kTargetCtas + ctas - 1) / ctas;
-    return static_cast<std::int32_t>(std::min<std::int64_t>({wanted, by_tiles, kMaxSplits}));
+std::int32_t split_capacity(KeySource source, std::int32_t width, std::uint32_t max_keys) {
+    const SplitPolicy policy = split_policy(source, width);
+    // Bounds every group's live tiles: ceil(max_keys / 64), plus one for a ring window that
+    // straddles a tile boundary.
+    const std::int64_t tiles = (static_cast<std::int64_t>(max_keys) + 63) / 64 + 1;
+    return static_cast<std::int32_t>(
+        std::min<std::int64_t>(policy.limit, (tiles + policy.min_tiles - 1) / policy.min_tiles));
 }
 
 void kv_append(const Tensor& k, const Tensor& v, const Tensor& positions,
@@ -133,9 +158,9 @@ void kv_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 
 void paged_attention(const Tensor& q, const Tensor& positions, const Tensor& valid_columns,
                      const std::int32_t* table_rows, const PagedPlanes& planes, float scale,
-                     std::int32_t splits, const SplitWorkspace& workspace, Tensor& out,
+                     std::int32_t split_capacity, const SplitWorkspace& workspace, Tensor& out,
                      cudaStream_t stream) {
-    AttentionParams params = common_params(q, positions, valid_columns, scale, splits, out);
+    AttentionParams params = common_params(q, positions, valid_columns, scale, split_capacity, out);
     params.k_pages         = planes.k_pages;
     params.v_pages         = planes.v_pages;
     params.k_meta          = static_cast<const __half*>(planes.k_meta);
@@ -152,9 +177,9 @@ void paged_attention(const Tensor& q, const Tensor& positions, const Tensor& val
 
 void ring_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
                     const Tensor& valid_columns, const Tensor& lanes,
-                    const CyclicKVCacheLayerView& ring, float scale, std::int32_t splits,
+                    const CyclicKVCacheLayerView& ring, float scale, std::int32_t split_capacity,
                     const SplitWorkspace& workspace, Tensor& out, cudaStream_t stream) {
-    AttentionParams params = common_params(q, positions, valid_columns, scale, splits, out);
+    AttentionParams params = common_params(q, positions, valid_columns, scale, split_capacity, out);
     params.ring_k          = static_cast<const __nv_bfloat16*>(ring.k.data);
     params.ring_v          = static_cast<const __nv_bfloat16*>(ring.v.data);
     params.ring_padded     = static_cast<std::int32_t>(ring.padded_capacity);

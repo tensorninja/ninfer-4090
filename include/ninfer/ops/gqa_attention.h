@@ -99,7 +99,9 @@ gqa_attention_workspace_capacity_bytes(std::int32_t q_heads, DType cache_dtype,
  * `[128,32|2,W,B]` group 16. D128 accepts only BF16 and fq4g32 caches; D256 rejects fq4g32. D128
  * appends the chunk's K/V first and then reads every visible key, the chunk's own included, from
  * the cache through its codec, so A1 and A2-then-A3 agree bit for bit. Its workspace holds split-KV
- * partials and is bounded independently of the visible-key count.
+ * partials and is bounded independently of the visible-key count. D128 is batch invariant: each
+ * row's output bits depend only on its own inputs, W and the cache contents, not on B, the other
+ * rows or the envelope (within the envelope contract).
  * q/k/v/out are contiguous BF16 in request-major order, positions is contiguous I32 [W,B], and
  * kv_table_rows is contiguous I32 [B]. valid_columns is either contiguous I32 [B], or an empty
  * Tensor meaning every row has exactly W valid columns. This dense/masked choice is part of the

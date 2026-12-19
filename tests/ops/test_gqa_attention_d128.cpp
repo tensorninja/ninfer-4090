@@ -1,7 +1,8 @@
 // Head-128, group-16 attention routes: the fq4g32 KV codec through A2, paged causal GQA A1/A3 on
 // BF16 and fq4g32 caches, causal sliding-window attention over the cyclic ring with its prefix
 // commit, and the QK-norm/RoPE prologue. Every route is checked against an independent FP64
-// oracle (exact for the codec and the commit).
+// oracle (exact for the codec and the commit), and A1 and causal_swa are batch invariant: a row's
+// output bits are the same alone, in any batch and under any envelope.
 
 #include "core/arena.h"
 #include "core/cyclic_kv_cache.h"
@@ -774,6 +775,179 @@ int run_paged_cases() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Batch invariance: a row's A1 output bits do not depend on the batch it runs in, its index, the
+// other rows' lengths and masks, or the envelope (tight, or the capacity a captured graph uses).
+
+// One row's call inputs, [128,32,W] q and [128,2,W] k/v, from its own seed.
+struct RowInput {
+    std::vector<std::uint16_t> q, k, v;
+};
+
+RowInput row_input(std::uint32_t seed, std::int32_t width) {
+    RowInput input;
+    input.q.resize(static_cast<std::size_t>(kD) * kQH * width);
+    input.k.resize(static_cast<std::size_t>(kD) * kKVH * width);
+    input.v.resize(input.k.size());
+    fill_bf16(input.q, seed * 7u + 1u, 6.7f);
+    fill_bf16(input.k, seed * 7u + 2u, 1.7f);
+    fill_bf16(input.v, seed * 7u + 3u, 1.0f);
+    return input;
+}
+
+// One A1 call over rows (table row, history, valid columns, inputs); returns out [128,32,W,B].
+struct BatchRow {
+    std::int32_t table_row;
+    std::int32_t history;
+    std::int32_t valid;
+    const RowInput* input;
+};
+
+std::vector<std::uint16_t> paged_call(PagedCache& cache, std::int32_t width,
+                                      const std::vector<BatchRow>& rows, std::uint32_t max_keys,
+                                      DeviceBuffer& workspace_buffer) {
+    const std::int32_t batch = static_cast<std::int32_t>(rows.size());
+    std::vector<std::uint16_t> q, k, v;
+    std::vector<std::int32_t> positions, table_rows, valid;
+    for (const BatchRow& row : rows) {
+        q.insert(q.end(), row.input->q.begin(), row.input->q.end());
+        k.insert(k.end(), row.input->k.begin(), row.input->k.end());
+        v.insert(v.end(), row.input->v.begin(), row.input->v.end());
+        for (std::int32_t j = 0; j < width; ++j) {
+            positions.push_back(row.valid == 0 ? 0 : row.history + std::min(j, row.valid - 1));
+        }
+        table_rows.push_back(row.table_row);
+        valid.push_back(row.valid);
+    }
+    const DeviceBuffer dq = to_device(q), dk = to_device(k), dv = to_device(v);
+    const DeviceBuffer dp = to_device(positions), drows = to_device(table_rows);
+    const DeviceBuffer dvalid = to_device(valid);
+    DeviceBuffer dout(q.size() * 2);
+    Tensor out(dout.p, DType::BF16, {kD, kQH, width, batch});
+    WorkspaceArena workspace(DeviceSpan{workspace_buffer.p, workspace_buffer.bytes});
+    ops::gqa_attention(Tensor(dq.p, DType::BF16, {kD, kQH, width, batch}),
+                       Tensor(dk.p, DType::BF16, {kD, kKVH, width, batch}),
+                       Tensor(dv.p, DType::BF16, {kD, kKVH, width, batch}),
+                       Tensor(dp.p, DType::I32, {width, batch}),
+                       Tensor(dvalid.p, DType::I32, {batch}), Tensor(drows.p, DType::I32, {batch}),
+                       kScale, cache.batch_view(), ops::GqaExecutionEnvelope{1, max_keys},
+                       workspace, out, nullptr);
+    cuda_synchronize();
+    std::vector<std::uint16_t> result(q.size());
+    dout.copy_to_host(result.data(), result.size() * 2);
+    return result;
+}
+
+std::span<const std::uint16_t> row_output(const std::vector<std::uint16_t>& out, std::int32_t width,
+                                          std::int32_t b) {
+    const std::size_t row = static_cast<std::size_t>(kD) * kQH * width;
+    return {out.data() + row * b, row};
+}
+
+int run_paged_invariance(Codec codec) {
+    constexpr std::int32_t kRows               = 8;
+    constexpr std::int32_t kCapacity           = 65536;
+    const std::vector<std::int32_t> neighbours = {7, 640, 3000, 20000, 64000, 129, 40000};
+    const std::size_t record_bytes = static_cast<std::size_t>(codec == Codec::Fq4 ? 80 : 256) * 2;
+    if (insufficient_cuda_memory(record_bytes * kKVH * kCapacity * kRows + (256u << 20))) {
+        return 0;
+    }
+    PagedCache cache(codec, kRows, kCapacity / kPage, Mapping::Fragmented, 77u);
+    const auto fill_history = [&](std::int32_t row, std::int32_t length) {
+        std::vector<std::uint16_t> k(static_cast<std::size_t>(kD) * kKVH * length), v(k.size());
+        fill_bf16(k, 501u + static_cast<std::uint32_t>(row) * 2u, 1.7f);
+        fill_bf16(v, 502u + static_cast<std::uint32_t>(row) * 2u, 1.0f);
+        append_a2(cache, row, k.data(), v.data(), 0, length);
+    };
+    fill_history(0, 60000);
+    for (std::int32_t r = 1; r < kRows; ++r) {
+        fill_history(r, neighbours[static_cast<std::size_t>(r - 1)]);
+    }
+    const DType dtype = codec == Codec::Fq4 ? DType::I8 : DType::BF16;
+    int failures      = 0;
+    for (std::int32_t width : {1, 2, 4, 8, 12, 16}) {
+        std::size_t workspace_bytes = 256;
+        for (std::int32_t batch = 1; batch <= kRows; ++batch) {
+            workspace_bytes =
+                std::max(workspace_bytes, ops::gqa_attention_workspace_capacity_bytes(
+                                              kQH, dtype, {1, kCapacity}, batch, width, width));
+        }
+        DeviceBuffer workspace(workspace_bytes);
+        std::vector<RowInput> inputs;
+        for (std::int32_t r = 0; r < kRows; ++r) {
+            inputs.push_back(row_input(900u + static_cast<std::uint32_t>(r * 31 + width), width));
+        }
+        int checked = 0, differing = 0;
+        for (std::int32_t history : {0, 100, 1000, 4500, 33000, 59000}) {
+            for (std::int32_t valid : {width, std::max(1, width - 3)}) {
+                if (valid != width && width == 1) { continue; }
+                const BatchRow target{0, history, valid, &inputs[0]};
+                const std::vector<std::uint16_t> alone = paged_call(
+                    cache, width, {target},
+                    static_cast<std::uint32_t>(std::max(history + valid, width)), workspace);
+                const std::span<const std::uint16_t> expected = row_output(alone, width, 0);
+                for (std::int32_t batch = 2; batch <= kRows; ++batch) {
+                    for (const bool loose : {false, true}) {
+                        std::vector<BatchRow> rows;
+                        std::int32_t max_end = std::max(history + valid, width);
+                        for (std::int32_t r = 1; r < batch; ++r) {
+                            const std::int32_t length = neighbours[static_cast<std::size_t>(r - 1)];
+                            const std::int32_t mask   = (r * 5 + width + batch) % (width + 1);
+                            rows.push_back({r, length, mask, &inputs[static_cast<std::size_t>(r)]});
+                            if (mask > 0) { max_end = std::max(max_end, length + mask); }
+                        }
+                        const std::int32_t index = (batch * 3 + width + (loose ? 1 : 0)) % batch;
+                        rows.insert(rows.begin() + index, target);
+                        const std::vector<std::uint16_t> out = paged_call(
+                            cache, width, rows,
+                            static_cast<std::uint32_t>(loose ? kCapacity : max_end), workspace);
+                        const std::span<const std::uint16_t> got = row_output(out, width, index);
+                        ++checked;
+                        if (!std::equal(got.begin(), got.end(), expected.begin())) {
+                            if (differing++ < 4) {
+                                std::cerr << "d128 A1 " << codec_name(codec) << " W=" << width
+                                          << " L=" << history << " valid=" << valid
+                                          << " B=" << batch << " index=" << index
+                                          << (loose ? " capacity" : " tight")
+                                          << " envelope: row output differs from the row alone\n";
+                            }
+                        }
+                    }
+                }
+            }
+            if (width == 1 || width == 16) {
+                // A3 under the capacity envelope equals A1 alone.
+                const BatchRow target{0, history, width, &inputs[0]};
+                const std::vector<std::uint16_t> alone = paged_call(
+                    cache, width, {target}, static_cast<std::uint32_t>(history + width), workspace);
+                std::vector<std::int32_t> positions(static_cast<std::size_t>(width));
+                std::iota(positions.begin(), positions.end(), history);
+                const DeviceBuffer dq = to_device(inputs[0].q), dp = to_device(positions);
+                DeviceBuffer dout(inputs[0].q.size() * 2);
+                Tensor out(dout.p, DType::BF16, {kD, kQH, width});
+                WorkspaceArena arena(DeviceSpan{workspace.p, workspace.bytes});
+                ops::gqa_attention_cached(Tensor(dq.p, DType::BF16, {kD, kQH, width}),
+                                          Tensor(dp.p, DType::I32, {width}), kScale,
+                                          cache.row_view(0), {1, kCapacity}, arena, out, nullptr);
+                cuda_synchronize();
+                std::vector<std::uint16_t> a3(inputs[0].q.size());
+                dout.copy_to_host(a3.data(), a3.size() * 2);
+                ++checked;
+                if (a3 != alone) {
+                    ++differing;
+                    std::cerr << "d128 A3 " << codec_name(codec) << " W=" << width
+                              << " L=" << history << " capacity envelope differs from A1 alone\n";
+                }
+            }
+        }
+        std::printf("%s d128 A1 %s W=%d batch invariance (%d calls)\n",
+                    differing == 0 ? "PASS" : "FAIL", codec_name(codec), width, checked);
+        failures += differing;
+    }
+    failures += cache.verify_guards("d128 invariance");
+    return failures;
+}
+
+// ---------------------------------------------------------------------------------------------
 // causal_swa over the ring, committed through the cyclic kv_cache_append_prefix.
 
 class SwaHarness {
@@ -902,6 +1076,42 @@ public:
         }
         std::printf("%s %s\n", failures == 0 ? "PASS" : "FAIL", label.c_str());
         return failures;
+    }
+
+    // One causal_swa call without a commit, each row's q/k/v from its own seed; returns out.
+    std::vector<std::uint16_t> attend(const std::vector<std::int32_t>& lanes, std::int32_t width,
+                                      const std::vector<std::int32_t>& valid,
+                                      const std::vector<std::uint32_t>& seeds) {
+        const std::int32_t batch = static_cast<std::int32_t>(lanes.size());
+        std::vector<std::uint16_t> q, k, v;
+        std::vector<std::int32_t> positions;
+        for (std::int32_t b = 0; b < batch; ++b) {
+            const RowInput input = row_input(seeds[static_cast<std::size_t>(b)], width);
+            q.insert(q.end(), input.q.begin(), input.q.end());
+            k.insert(k.end(), input.k.begin(), input.k.end());
+            v.insert(v.end(), input.v.begin(), input.v.end());
+            const std::int32_t base = length(lanes[static_cast<std::size_t>(b)]);
+            const std::int32_t live = valid[static_cast<std::size_t>(b)];
+            for (std::int32_t j = 0; j < width; ++j) {
+                positions.push_back(live == 0 ? 0 : base + std::min(j, live - 1));
+            }
+        }
+        const DeviceBuffer dq = to_device(q), dk = to_device(k), dv = to_device(v);
+        const DeviceBuffer dp = to_device(positions), dl = to_device(lanes);
+        const DeviceBuffer dvalid = to_device(valid);
+        DeviceBuffer dout(q.size() * 2);
+        Tensor out(dout.p, DType::BF16, {kD, kQH, width, batch});
+        WorkspaceArena workspace(DeviceSpan{workspace_buffer_.p, workspace_buffer_.bytes});
+        ops::causal_swa(Tensor(dq.p, DType::BF16, {kD, kQH, width, batch}),
+                        Tensor(dk.p, DType::BF16, {kD, kKVH, width, batch}),
+                        Tensor(dv.p, DType::BF16, {kD, kKVH, width, batch}),
+                        Tensor(dp.p, DType::I32, {width, batch}),
+                        Tensor(dvalid.p, DType::I32, {batch}), Tensor(dl.p, DType::I32, {batch}),
+                        kScale, view(), workspace, out, nullptr);
+        cuda_synchronize();
+        std::vector<std::uint16_t> result(q.size());
+        dout.copy_to_host(result.data(), result.size() * 2);
+        return result;
     }
 
     // Ring bytes equal the last committed position of each slot; untouched slots keep poison.
@@ -1036,6 +1246,46 @@ int run_swa_cases() {
     }
     failures += swa.step({4, 1, 6}, 5, {5, 0, 2}, {5, 0, 1}, ++seed);
     failures += swa.verify_ring();
+
+    // Batch invariance: a lane's output bits alone equal those in batches of 2..8 at any index,
+    // whatever the other lanes' lengths and masks.
+    for (std::int32_t width : {1, 2, 4, 8, 12, 16}) {
+        int checked = 0, differing = 0;
+        for (std::int32_t target : {0, 3, 4}) {
+            for (std::int32_t valid : {width, std::max(1, width - 3)}) {
+                if (valid != width && width == 1) { continue; }
+                const std::uint32_t target_seed = 7000u + static_cast<std::uint32_t>(width);
+                const std::vector<std::uint16_t> alone =
+                    swa.attend({target}, width, {valid}, {target_seed});
+                const std::span<const std::uint16_t> expected = row_output(alone, width, 0);
+                for (std::int32_t batch = 2; batch <= 8; ++batch) {
+                    std::vector<std::int32_t> lanes, masks;
+                    std::vector<std::uint32_t> seeds;
+                    for (std::int32_t lane = 0; lane < 8 && std::ssize(lanes) < batch - 1; ++lane) {
+                        if (lane == target) { continue; }
+                        lanes.push_back(lane);
+                        masks.push_back((lane * 3 + width + batch) % (width + 1));
+                        seeds.push_back(7100u + static_cast<std::uint32_t>(lane));
+                    }
+                    const std::int32_t index = (batch * 5 + width) % batch;
+                    lanes.insert(lanes.begin() + index, target);
+                    masks.insert(masks.begin() + index, valid);
+                    seeds.insert(seeds.begin() + index, target_seed);
+                    const std::vector<std::uint16_t> out = swa.attend(lanes, width, masks, seeds);
+                    const std::span<const std::uint16_t> got = row_output(out, width, index);
+                    ++checked;
+                    if (!std::equal(got.begin(), got.end(), expected.begin()) && differing++ < 4) {
+                        std::cerr << "causal_swa W=" << width << " lane=" << target
+                                  << " L=" << swa.length(target) << " valid=" << valid
+                                  << " B=" << batch << ": row output differs from the row alone\n";
+                    }
+                }
+            }
+        }
+        std::printf("%s causal_swa W=%d batch invariance (%d calls)\n",
+                    differing == 0 ? "PASS" : "FAIL", width, checked);
+        failures += differing;
+    }
     std::printf("causal_swa workspace (B<=8, W<=16; B=1, W<=8192) = %zu bytes\n",
                 swa.workspace_bytes());
     return failures;
@@ -1155,6 +1405,8 @@ int main() {
         failures += run_rope_case(4099, 500000.0f, 1u);
         failures += run_rope_case(37, 0.0f, 2u);
         failures += run_paged_cases();
+        failures += run_paged_invariance(Codec::Bf16);
+        failures += run_paged_invariance(Codec::Fq4);
         failures += run_swa_cases();
         if (failures != 0) {
             std::cerr << failures << " head-128 attention check(s) failed\n";

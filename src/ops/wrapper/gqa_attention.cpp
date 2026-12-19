@@ -463,11 +463,11 @@ std::size_t d128_workspace_capacity(GqaExecutionEnvelope envelope, std::int32_t 
                                     std::int32_t min_width, std::int32_t max_width) {
     std::size_t maximum = 0;
     for (std::int32_t width = min_width; width <= max_width; ++width) {
-        const std::int32_t splits =
-            detail::d128::attention_splits(batch, width, envelope.max_visible_keys);
-        if (splits == 1 && width > 16) { break; } // wider calls never split again
+        const std::int32_t capacity = detail::d128::split_capacity(
+            detail::d128::KeySource::Paged, width, envelope.max_visible_keys);
+        if (capacity == 1 && width > 16) { break; } // wider calls never split again
         WorkspaceLayoutBuilder layout;
-        (void)detail::d128::allocate_split_workspace(layout, batch, width, splits);
+        (void)detail::d128::allocate_split_workspace(layout, batch, width, capacity);
         maximum = std::max(maximum, layout.peak_bytes(1));
     }
     return maximum;
@@ -513,13 +513,13 @@ void gqa_attention_d128(const Tensor& q, const Tensor& k, const Tensor& v, const
     validate_d128_envelope(envelope, paged.capacity, width, op);
 
     auto scope = workspace.scope();
-    const std::int32_t splits =
-        detail::d128::attention_splits(batch, width, envelope.max_visible_keys);
+    const std::int32_t capacity = detail::d128::split_capacity(detail::d128::KeySource::Paged,
+                                                               width, envelope.max_visible_keys);
     const auto split_workspace =
-        detail::d128::allocate_split_workspace(workspace, batch, width, splits);
+        detail::d128::allocate_split_workspace(workspace, batch, width, capacity);
     const auto* rows = static_cast<const std::int32_t*>(kv_table_rows.data);
     detail::d128::kv_append(k, v, positions, valid_columns, rows, paged.planes, stream);
-    detail::d128::paged_attention(q, positions, valid_columns, rows, paged.planes, scale, splits,
+    detail::d128::paged_attention(q, positions, valid_columns, rows, paged.planes, scale, capacity,
                                   split_workspace, out, stream);
 }
 
@@ -566,11 +566,11 @@ void gqa_attention_cached_d128(const Tensor& q, const Tensor& positions, float s
     validate_d128_envelope(envelope, paged.capacity, tokens, op);
 
     auto scope = workspace.scope();
-    const std::int32_t splits =
-        detail::d128::attention_splits(1, tokens, envelope.max_visible_keys);
+    const std::int32_t capacity = detail::d128::split_capacity(detail::d128::KeySource::Paged,
+                                                               tokens, envelope.max_visible_keys);
     const auto split_workspace =
-        detail::d128::allocate_split_workspace(workspace, 1, tokens, splits);
-    detail::d128::paged_attention(q, positions, Tensor(), nullptr, paged.planes, scale, splits,
+        detail::d128::allocate_split_workspace(workspace, 1, tokens, capacity);
+    detail::d128::paged_attention(q, positions, Tensor(), nullptr, paged.planes, scale, capacity,
                                   split_workspace, out, stream);
 }
 

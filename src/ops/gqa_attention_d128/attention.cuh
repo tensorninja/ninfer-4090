@@ -4,8 +4,14 @@
 // and 64-key tiles. One warp owns one query column: its 16 query heads are exactly one m16 MMA
 // tile, so every row of a warp shares one causal key interval and the K/V tile in shared memory
 // serves all heads of the KV head. Warps beyond the column count split each tile's keys and are
-// merged in shared memory. The key range of a row is optionally split across CTAs; split
-// partials are merged by attention_split_reduce_kernel.
+// merged in shared memory. The key range of a column group is optionally split across CTAs;
+// split partials are merged by attention_split_reduce_kernel.
+//
+// Split partition: a column group's split count and tile ranges are a function of its own live
+// tile range and the call width only (group_splits), never of the batch, the other rows or the
+// launch envelope. The grid covers the envelope's split capacity; CTAs past a group's own count
+// exit. So a row's output is bit for bit the same alone, in any batch, and under any captured
+// envelope that covers it.
 //
 // Sources:
 //   PagedBf16 - paged BF16 K/V, page-major [128,64,2,N]
@@ -47,8 +53,11 @@ struct AttentionParams {
     const std::int32_t* positions;
     const std::int32_t* valid_columns; // nullptr: every row has `width` columns
     std::int32_t width;
+    std::int32_t columns; // per CTA
     std::int32_t column_groups;
-    std::int32_t splits;
+    std::int32_t split_capacity;  // grid splits per column group and partial stride
+    std::int32_t split_min_tiles; // group_splits policy of the call width
+    std::int32_t split_limit;
     float scale_log2;
     float* partial_acc;
     float* partial_ml;
@@ -75,6 +84,39 @@ struct SourceTraits {
     static constexpr int stage_bytes = fp16 ? kFq4RawBytes : 2 * kTileBytes;
     static constexpr int smem_bytes  = fp16 ? 2 * stage_bytes + 2 * kTileBytes : 2 * stage_bytes;
 };
+
+__device__ __forceinline__ int row_valid_columns(const AttentionParams& p, int b) {
+    if (p.valid_columns == nullptr) { return p.width; }
+    const int valid = p.valid_columns[b];
+    return valid < 0 ? 0 : (valid > p.width ? p.width : valid);
+}
+
+// Live tiles of one column group (columns [begin, end) of row b, end > begin) and their split
+// partition: tiles [first + s * per_split, min(first + count, first + (s + 1) * per_split)) for
+// s < splits. It reads only that row's positions and the call's policy; the capacity clamp never
+// binds for an envelope that covers the row.
+struct GroupSplit {
+    int tile_first;
+    int tile_count;
+    int per_split;
+    int splits;
+};
+
+template <Source Src>
+__device__ __forceinline__ GroupSplit group_split(const AttentionParams& p,
+                                                  const std::int32_t* row_positions,
+                                                  int column_begin, int column_end) {
+    const int live_hi = row_positions[column_end - 1];
+    const int live_lo =
+        Src == Source::Ring ? max(0, row_positions[column_begin] - (kWindow - 1)) : 0;
+    GroupSplit split;
+    split.tile_first = live_lo / kTile;
+    split.tile_count = live_hi / kTile - split.tile_first + 1;
+    const int limit  = min(p.split_limit, p.split_capacity);
+    split.per_split  = max(p.split_min_tiles, (split.tile_count + limit - 1) / limit);
+    split.splits     = (split.tile_count + split.per_split - 1) / split.per_split;
+    return split;
+}
 
 template <bool Fp16>
 __device__ __forceinline__ void mma16816(float (&c)[4], const unsigned (&a)[4], unsigned b0,
@@ -208,24 +250,20 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
     const int warp  = static_cast<int>(threadIdx.x) >> 5;
     const int g4    = lane >> 2;
     const int t4    = lane & 3;
-    const int split = static_cast<int>(blockIdx.x) % p.splits;
+    const int split = static_cast<int>(blockIdx.x) % p.split_capacity;
     // Column groups run from the last (longest causal history) to the first.
-    const int group_index = p.column_groups - 1 - static_cast<int>(blockIdx.x) / p.splits;
+    const int group_index = p.column_groups - 1 - static_cast<int>(blockIdx.x) / p.split_capacity;
     const int kv_head     = static_cast<int>(blockIdx.y);
     const int b           = static_cast<int>(blockIdx.z);
     const int width       = p.width;
 
-    int valid = width;
-    if (p.valid_columns != nullptr) {
-        valid = p.valid_columns[b];
-        valid = valid < 0 ? 0 : (valid > width ? width : valid);
-    }
+    const int valid                   = row_valid_columns(p, b);
     const int column_begin            = group_index * Columns;
     const int column_end              = min(column_begin + Columns, valid);
     const std::int32_t* row_positions = p.positions + static_cast<std::int64_t>(width) * b;
 
-    // Exact zero for invalid columns this CTA owns when it also writes the final output.
-    if (p.splits == 1 && split == 0) {
+    // Exact zero for the invalid columns of the group; the split reduction skips them.
+    if (split == 0) {
         const int zero_begin = max(column_begin, valid);
         const int zero_end   = min(column_begin + Columns, width);
         for (int index = static_cast<int>(threadIdx.x);
@@ -242,15 +280,16 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
     if (column_begin >= column_end) { return; }
 
     // Live key interval of the CTA and its split's tile range.
+    const GroupSplit partition = group_split<Src>(p, row_positions, column_begin, column_end);
+    if (split >= partition.splits) { return; }
+    const bool direct   = partition.splits == 1;
     const int row_first = row_positions[0];
     const int live_hi   = row_positions[column_end - 1];
     const int live_lo =
         Src == Source::Ring ? max(0, row_positions[column_begin] - (kWindow - 1)) : 0;
-    const int tile_first  = live_lo / kTile;
-    const int tile_count  = live_hi / kTile - tile_first + 1;
-    const int per_split   = (tile_count + p.splits - 1) / p.splits;
-    const int split_first = tile_first + split * per_split;
-    const int split_end   = min(tile_first + tile_count, split_first + per_split);
+    const int split_first = partition.tile_first + split * partition.per_split;
+    const int split_end =
+        min(partition.tile_first + partition.tile_count, split_first + partition.per_split);
 
     // Warp column and key slice.
     const int local_column = warp % Columns;
@@ -506,7 +545,7 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
         for (int r = 0; r < 2; ++r) {
             const int head           = g4 + 8 * r;
             const std::int64_t index = row_index(column, head);
-            if (p.splits == 1) {
+            if (direct) {
                 const float inverse = l_run[r] > 0.0f ? 1.0f / l_run[r] : 0.0f;
 #pragma unroll
                 for (int n = 0; n < 16; ++n) {
@@ -514,7 +553,7 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
                         pack2<false>(o[n][2 * r] * inverse, o[n][2 * r + 1] * inverse);
                 }
             } else {
-                const std::int64_t base = index * p.splits + split;
+                const std::int64_t base = index * p.split_capacity + split;
 #pragma unroll
                 for (int n = 0; n < 16; ++n) {
                     *reinterpret_cast<float2*>(p.partial_acc + base * kHeadDim + n * 8 + 2 * t4) =
@@ -566,10 +605,10 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
                 acc += scale * merge_o[(w * kGroup + head) * kHeadDim + d];
             }
             const std::int64_t row = row_index(c, head);
-            if (p.splits == 1) {
+            if (direct) {
                 p.out[row * kHeadDim + d] = __float2bfloat16_rn(l_sum > 0.0f ? acc / l_sum : 0.0f);
             } else {
-                const std::int64_t base            = row * p.splits + split;
+                const std::int64_t base            = row * p.split_capacity + split;
                 p.partial_acc[base * kHeadDim + d] = acc;
                 if (d == 0) {
                     p.partial_ml[base * 2]     = m_max;
@@ -580,34 +619,34 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
     }
 }
 
-// Merges split partials into BF16 output; invalid columns receive exact zero.
-__global__ void __launch_bounds__(kHeadDim)
-    attention_split_reduce_kernel(const float* __restrict__ partial_acc,
-                                  const float* __restrict__ partial_ml,
-                                  const std::int32_t* __restrict__ valid_columns,
-                                  std::int32_t width, std::int32_t splits,
-                                  __nv_bfloat16* __restrict__ out) {
+// Merges the split partials of every valid column whose group split into BF16 output, in split
+// order. Invalid columns (zeroed by the attention kernel) and unsplit groups (written directly)
+// are left alone.
+template <Source Src>
+__global__ void __launch_bounds__(kHeadDim) attention_split_reduce_kernel(const AttentionParams p) {
     const std::int64_t row = blockIdx.x;
     const int d            = static_cast<int>(threadIdx.x);
-    const int column       = static_cast<int>((row / kQHeads) % width);
-    const int b            = static_cast<int>(row / (static_cast<std::int64_t>(kQHeads) * width));
-    const int valid        = valid_columns != nullptr ? valid_columns[b] : width;
-    if (column >= valid) {
-        out[row * kHeadDim + d] = __float2bfloat16_rn(0.0f);
-        return;
-    }
-    const float* ml = partial_ml + row * splits * 2;
+    const int column       = static_cast<int>((row / kQHeads) % p.width);
+    const int b            = static_cast<int>(row / (static_cast<std::int64_t>(kQHeads) * p.width));
+    const int valid        = row_valid_columns(p, b);
+    if (column >= valid) { return; }
+    const int column_begin = column / p.columns * p.columns;
+    const int splits = group_split<Src>(p, p.positions + static_cast<std::int64_t>(p.width) * b,
+                                        column_begin, min(column_begin + p.columns, valid))
+                           .splits;
+    if (splits == 1) { return; }
+    const float* ml = p.partial_ml + row * p.split_capacity * 2;
     float m_max     = -INFINITY;
     for (int s = 0; s < splits; ++s) { m_max = fmaxf(m_max, ml[2 * s]); }
     const float m_use = m_max == -INFINITY ? 0.0f : m_max;
     float l_sum = 0.0f, acc = 0.0f;
-    const float* part = partial_acc + row * splits * kHeadDim + d;
+    const float* part = p.partial_acc + row * p.split_capacity * kHeadDim + d;
     for (int s = 0; s < splits; ++s) {
         const float scale = exp2_approx(ml[2 * s] - m_use);
         l_sum += scale * ml[2 * s + 1];
         acc += scale * part[s * kHeadDim];
     }
-    out[row * kHeadDim + d] = __float2bfloat16_rn(l_sum > 0.0f ? acc / l_sum : 0.0f);
+    p.out[row * kHeadDim + d] = __float2bfloat16_rn(l_sum > 0.0f ? acc / l_sum : 0.0f);
 }
 
 } // namespace ninfer::ops::d128

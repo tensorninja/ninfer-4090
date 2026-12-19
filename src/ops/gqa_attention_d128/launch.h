@@ -17,23 +17,27 @@ namespace ninfer::ops::detail::d128 {
 // Columns of one CTA for a (B, W) call; also fixes the warp layout.
 [[nodiscard]] std::int32_t attention_columns(std::int32_t batch, std::int32_t width);
 
-// Split count of the key range. `max_keys` bounds the key span of any row (the causal visible
-// keys, or the window plus W for the ring route).
-[[nodiscard]] std::int32_t attention_splits(std::int32_t batch, std::int32_t width,
-                                            std::uint32_t max_keys);
+enum class KeySource { Paged, Ring };
+
+// Grid split capacity of a launch whose rows each span at most `max_keys` keys (the causal
+// visible keys, or the window plus W for the ring route). The split count of each column group is
+// chosen on the device from that group's own tiles and the width's policy, never from this
+// capacity, so the capacity only sizes the grid and the workspace.
+[[nodiscard]] std::int32_t split_capacity(KeySource source, std::int32_t width,
+                                          std::uint32_t max_keys);
 
 struct SplitWorkspace {
-    Tensor acc; // FP32 [128, splits, rows]
-    Tensor ml;  // FP32 [2, splits, rows]
+    Tensor acc; // FP32 [128, split capacity, rows]
+    Tensor ml;  // FP32 [2, split capacity, rows]
 };
 
 template <class Allocator>
 SplitWorkspace allocate_split_workspace(Allocator& workspace, std::int32_t batch,
-                                        std::int32_t width, std::int32_t splits) {
-    if (splits <= 1) { return {}; }
+                                        std::int32_t width, std::int32_t split_capacity) {
+    if (split_capacity <= 1) { return {}; }
     const std::int32_t rows = 32 * width * batch;
-    return {workspace.alloc(DType::FP32, {128, splits, rows}),
-            workspace.alloc(DType::FP32, {2, splits, rows})};
+    return {workspace.alloc(DType::FP32, {128, split_capacity, rows}),
+            workspace.alloc(DType::FP32, {2, split_capacity, rows})};
 }
 
 struct PagedPlanes {
@@ -54,13 +58,13 @@ void kv_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 // Causal attention of q [128,32,W,B] over the paged history [0, p] of each column.
 void paged_attention(const Tensor& q, const Tensor& positions, const Tensor& valid_columns,
                      const std::int32_t* table_rows, const PagedPlanes& planes, float scale,
-                     std::int32_t splits, const SplitWorkspace& workspace, Tensor& out,
+                     std::int32_t split_capacity, const SplitWorkspace& workspace, Tensor& out,
                      cudaStream_t stream);
 
 // Causal sliding-window attention over a cyclic ring plus the call's own K/V segment.
 void ring_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
                     const Tensor& valid_columns, const Tensor& lanes,
-                    const CyclicKVCacheLayerView& ring, float scale, std::int32_t splits,
+                    const CyclicKVCacheLayerView& ring, float scale, std::int32_t split_capacity,
                     const SplitWorkspace& workspace, Tensor& out, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail::d128

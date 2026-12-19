@@ -49,11 +49,11 @@ std::size_t causal_swa_workspace_capacity_bytes(std::int32_t batch_size, std::in
     require_domain(batch_size, max_width);
     std::size_t maximum = 0;
     for (std::int32_t width = min_width; width <= max_width; ++width) {
-        const std::int32_t splits =
-            detail::d128::attention_splits(batch_size, width, max_keys(width));
-        if (splits == 1 && width > kMaxVerifyWidth) { break; }
+        const std::int32_t capacity =
+            detail::d128::split_capacity(detail::d128::KeySource::Ring, width, max_keys(width));
+        if (capacity == 1 && width > kMaxVerifyWidth) { break; }
         WorkspaceLayoutBuilder layout;
-        (void)detail::d128::allocate_split_workspace(layout, batch_size, width, splits);
+        (void)detail::d128::allocate_split_workspace(layout, batch_size, width, capacity);
         maximum = std::max(maximum, layout.peak_bytes(1));
     }
     return maximum;
@@ -87,10 +87,11 @@ void causal_swa(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor&
                    "ring v");
 
     auto scope                = workspace.scope();
-    const std::int32_t splits = detail::d128::attention_splits(batch, width, max_keys(width));
+    const std::int32_t capacity =
+        detail::d128::split_capacity(detail::d128::KeySource::Ring, width, max_keys(width));
     const auto split_workspace =
-        detail::d128::allocate_split_workspace(workspace, batch, width, splits);
-    detail::d128::ring_attention(q, k, v, positions, valid_columns, lanes, ring, scale, splits,
+        detail::d128::allocate_split_workspace(workspace, batch, width, capacity);
+    detail::d128::ring_attention(q, k, v, positions, valid_columns, lanes, ring, scale, capacity,
                                  split_workspace, out, stream);
 }
 

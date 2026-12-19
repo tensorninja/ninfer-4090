@@ -447,10 +447,15 @@ template <class Variant>
            span_op_bytes<Variant>(inputs, min_width, max_width, batch, readout) + 4096U;
 }
 
-// The drafter's attention envelope: every block starts at a frontier in [0, capacity).
+// The drafter's attention envelope: every block starts at a frontier in [0, capacity). swa splits
+// each row's context by that row's own tiles, except that an envelope of at most 96 keys selects
+// its one-CTA direct route; the floor keeps every round on the split route, so a row's drafts do
+// not depend on its batch or on the captured profile.
 [[nodiscard]] inline ops::SwaContextExecutionEnvelope
 assistant_envelope(std::uint32_t max_frontier) noexcept {
-    return ops::SwaContextExecutionEnvelope{.min_context = 0, .max_context = max_frontier};
+    constexpr std::uint32_t kSplitRouteContext = 97;
+    return ops::SwaContextExecutionEnvelope{
+        .min_context = 0, .max_context = std::max(max_frontier, kSplitRouteContext)};
 }
 
 // Workspace of one DFlash-2 round of B rows, in the order the round allocates it: the verify

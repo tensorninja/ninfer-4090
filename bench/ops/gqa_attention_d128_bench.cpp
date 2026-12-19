@@ -34,7 +34,7 @@ namespace {
 constexpr std::int32_t kPage    = kPagedKVPageSize;
 constexpr int kRounds           = 7;
 constexpr double kTargetRoundUs = 4000.0;
-std::string g_filter; // optional label substring (argv[1])
+std::string g_filter; // optional label substrings, comma-separated, all required (argv[1])
 
 enum class Kind { D128Bf16, D128Fq4, D256Bf16, D256Int8 };
 
@@ -194,7 +194,13 @@ public:
 
     void add(std::string label, double flops, double bytes,
              std::function<void(cudaStream_t)> launch) {
-        if (!g_filter.empty() && label.find(g_filter) == std::string::npos) { return; }
+        // Every comma-separated part of the filter must occur in the label.
+        for (std::size_t at = 0; at < g_filter.size();) {
+            std::size_t end = g_filter.find(',', at);
+            if (end == std::string::npos) { end = g_filter.size(); }
+            if (label.find(g_filter.substr(at, end - at)) == std::string::npos) { return; }
+            at = end + 1;
+        }
         configs_.push_back({std::move(label), flops, bytes, std::move(launch)});
     }
 
@@ -372,7 +378,11 @@ int main_impl() {
                                          " ctx=" + context_name(context) +
                                          " B=" + std::to_string(batch);
                 add_paged(group, calls, pool, kind, base + " decode W=1", batch, 1, context - 1);
-                add_paged(group, calls, pool, kind, base + " verify W=16", batch, 16, context - 16);
+                for (std::int32_t width : {8, 12, 16}) {
+                    if (d256 && width != 16) { continue; }
+                    add_paged(group, calls, pool, kind, base + " verify W=" + std::to_string(width),
+                              batch, width, context - width);
+                }
             }
             const auto r = group.run();
             results.insert(r.begin(), r.end());
@@ -455,7 +465,10 @@ int main_impl() {
         };
         for (std::int32_t batch : {1, 4, 8}) {
             add("swa decode W=1 B=" + std::to_string(batch), batch, 1);
-            add("swa verify W=16 B=" + std::to_string(batch), batch, 16);
+            for (std::int32_t width : {8, 12, 16}) {
+                add("swa verify W=" + std::to_string(width) + " B=" + std::to_string(batch), batch,
+                    width);
+            }
         }
         for (std::int32_t chunk : {2048, 4096, 8192}) {
             add("swa prefill W=" + std::to_string(chunk), 1, chunk);

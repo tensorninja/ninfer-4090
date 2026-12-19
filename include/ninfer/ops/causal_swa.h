@@ -64,7 +64,8 @@ inline constexpr std::int32_t kCausalSwaWindow = 2048;
  *
  * Execution:
  *   No execution envelope; launch shape depends on host B and W only, so the call is
- *   capturable and replayable for any device positions.
+ *   capturable and replayable for any device positions. Batch invariant: each row's output bits
+ *   depend only on its own inputs, W and its ring, not on B or the other rows.
  */
 void causal_swa(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
                 const Tensor& valid_columns, const Tensor& lanes, float scale,
