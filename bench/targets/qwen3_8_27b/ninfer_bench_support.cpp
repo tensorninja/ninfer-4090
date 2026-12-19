@@ -835,6 +835,8 @@ std::string kv_cache_name(KvCacheStorage storage) {
         return "rk4v4";
     case KvCacheStorage::RK2V4E8:
         return "rk2v4-e8";
+    case KvCacheStorage::FractionalQ4Group32:
+        return "fq4g32";
     }
     return "unknown";
 }

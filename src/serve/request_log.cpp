@@ -64,6 +64,7 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) noexcept {
     if (storage == ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64) { return "rk8v4"; }
     if (storage == ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64) { return "rk4v4"; }
     if (storage == ninfer::KvCacheStorage::RK2V4E8) { return "rk2v4-e8"; }
+    if (storage == ninfer::KvCacheStorage::FractionalQ4Group32) { return "fq4g32"; }
     return "int8-group64";
 }
 

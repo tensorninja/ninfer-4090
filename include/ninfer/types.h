@@ -32,6 +32,10 @@ enum class KvCacheStorage : std::uint8_t {
     RotatedInt8KeyInt4ValueGroup64,
     RotatedInt4KeyInt4ValueGroup64,
     RK2V4E8,
+    // Meta's trained fractional_q4 codec: per token and KV head, 4-bit codes with an FP16 scale
+    // and FP16 fractional offset for each 32-element group of the head dimension (`fq4g32`).
+    // Only packages that register it accept it at startup.
+    FractionalQ4Group32,
 };
 
 enum class KvCapacityMode : std::uint8_t {

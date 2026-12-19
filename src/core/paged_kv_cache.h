@@ -38,6 +38,9 @@ struct PagedKVLayerView {
     bool rotate_v             = false;
     bool packed_k             = false;
     bool e8_root              = false;
+    // fq4g32: U8 code planes [D/2,P,Hkv,N] (low nibble = even d) and FP16 metadata planes
+    // [2*D/32,P,Hkv,N] in the scale slots holding (scale, offset) for each 32-element group.
+    bool fractional_q4 = false;
 };
 
 /**
@@ -62,6 +65,9 @@ struct PagedKVBatchLayerView {
     bool rotate_v             = false;
     bool packed_k             = false;
     bool e8_root              = false;
+    // fq4g32: U8 code planes [D/2,P,Hkv,N] (low nibble = even d) and FP16 metadata planes
+    // [2*D/32,P,Hkv,N] in the scale slots holding (scale, offset) for each 32-element group.
+    bool fractional_q4 = false;
 };
 
 // A pool plane is storage-only. Consumers assign K/V/layer meaning to plane indices.

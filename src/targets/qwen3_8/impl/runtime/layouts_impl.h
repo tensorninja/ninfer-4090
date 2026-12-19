@@ -949,6 +949,9 @@ std::unique_ptr<qwen3_8::detail::SequencePlannerImpl<Variant>>
 make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
                            WeightsProfile weights_profile, runtime::lora::StartupSlots lora) {
     validate_target_options(device, options);
+    if (options.kv_cache == KvCacheStorage::FractionalQ4Group32) {
+        throw std::invalid_argument("Qwen3.8 does not register the fq4g32 KV cache storage");
+    }
 
     SequencePlanningInputs inputs{
         .weights_profile      = weights_profile,

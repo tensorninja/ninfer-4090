@@ -14,6 +14,7 @@ inline KvCacheStorage parse_kv_cache_storage(std::string_view value) {
     if (value == "rk8v4") { return KvCacheStorage::RotatedInt8KeyInt4ValueGroup64; }
     if (value == "rk4v4") { return KvCacheStorage::RotatedInt4KeyInt4ValueGroup64; }
     if (value == "rk2v4-e8") { return KvCacheStorage::RK2V4E8; }
+    if (value == "fq4g32") { return KvCacheStorage::FractionalQ4Group32; }
     throw std::invalid_argument("invalid kv-dtype: " + std::string(value));
 }
 

@@ -174,6 +174,7 @@ std::string format_kv_cache(ninfer::KvCacheStorage storage) {
     if (storage == ninfer::KvCacheStorage::RK2V4E8) {
         return "rk2v4-e8";
     }
+    if (storage == ninfer::KvCacheStorage::FractionalQ4Group32) { return "fq4g32"; }
     return "int8";
 }
 

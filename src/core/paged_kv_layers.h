@@ -15,6 +15,8 @@ namespace ninfer {
 
 // The quantization group of INT8 and the packed lattice codecs, along the head dimension.
 inline constexpr std::int32_t kPagedKVQuantGroup = 64;
+// The group of the fractional Q4 codec (fq4g32), along the head dimension.
+inline constexpr std::int32_t kPagedKVFractionalQ4Group = 32;
 
 struct LayeredPagedKVCacheSpec {
     std::uint32_t layers               = 0;
@@ -30,6 +32,7 @@ struct LayeredPagedKVCacheSpec {
     bool rotate_v                      = false;
     bool packed_k                      = false;
     bool e8_root                       = false;
+    bool fractional_q4                 = false;
     // Per-layer auxiliary planes that share the K/V block table (Qwen4's QSA index keys). Each
     // layer owns one plane per entry; they follow every K/V plane in the pool.
     std::vector<PagedKVPlaneSpec> aux_planes;
@@ -48,6 +51,7 @@ struct LayeredPagedKVCacheLayout {
     bool rotate_v             = false;
     bool packed_k             = false;
     bool e8_root              = false;
+    bool fractional_q4        = false;
     std::uint32_t aux_planes  = 0;
 
     [[nodiscard]] std::size_t payload_bytes() const noexcept { return pool.payload_bytes(); }
@@ -114,6 +118,7 @@ private:
     bool rotate_v_             = false;
     bool packed_k_             = false;
     bool e8_root_              = false;
+    bool fractional_q4_        = false;
     std::uint32_t aux_planes_  = 0;
 };
 

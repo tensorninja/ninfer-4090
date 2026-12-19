@@ -34,9 +34,10 @@ struct Variant {
     // The registered LoRA site table is impl/load/lora_bindings.cpp.
     static constexpr bool supports_lora                = true;
 
-    // rk2v4-e8 fails the runtime quality gate (docs/maintainer/qwen4-35b-a3b-artifact.md §14).
+    // rk2v4-e8 fails the runtime quality gate (docs/maintainer/qwen4-35b-a3b-artifact.md §14);
+    // fq4g32 is not registered for this package.
     [[nodiscard]] static constexpr bool qualified_kv_storage(KvCacheStorage storage) noexcept {
-        return storage != KvCacheStorage::RK2V4E8;
+        return storage != KvCacheStorage::RK2V4E8 && storage != KvCacheStorage::FractionalQ4Group32;
     }
 
     // Leaf 1, attention projection: BF16 x [hidden,T] to query/gate [4096,T], key/value [512,T]

@@ -15,6 +15,7 @@ struct KvCodec {
     DType dtype              = DType::BF16;
     std::int32_t quant_group = 0;
     bool packed_v = false, rotate_k = false, rotate_v = false, packed_k = false, e8_root = false;
+    bool fractional_q4 = false;
 
     [[nodiscard]] bool quantized() const noexcept { return dtype == DType::I8; }
 };
@@ -22,6 +23,12 @@ struct KvCodec {
 [[nodiscard]] inline KvCodec kv_codec(KvCacheStorage storage) {
     KvCodec codec{.storage = storage};
     if (storage == KvCacheStorage::BFloat16) { return codec; }
+    if (storage == KvCacheStorage::FractionalQ4Group32) {
+        codec.dtype         = DType::I8;
+        codec.quant_group   = kPagedKVFractionalQ4Group;
+        codec.fractional_q4 = true;
+        return codec;
+    }
     codec.dtype        = DType::I8;
     codec.quant_group  = kPagedKVQuantGroup;
     const bool rotated = storage != KvCacheStorage::Int8Group64;

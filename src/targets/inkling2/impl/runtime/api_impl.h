@@ -42,6 +42,9 @@ template <class Variant>
                                     " exceeds the relative-attention context limit " +
                                     std::to_string(executable));
     }
+    if (options.kv_cache == KvCacheStorage::FractionalQ4Group32) {
+        throw std::invalid_argument("Inkling2 does not register the fq4g32 KV cache storage");
+    }
     return PlanInputs{
         .capacity        = options.max_context,
         .max_concurrency = options.max_concurrency,
