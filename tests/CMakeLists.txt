@@ -711,6 +711,16 @@ ninfer_add_op_test(ninfer_gdn_input_proj_conv_record_test
 ninfer_add_op_test(ninfer_gated_delta_net_replay_record_test
   SOURCES ops/test_gated_delta_net_replay_record.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_token_int8_test
+  SOURCES ops/affine_linear/test_token.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_affine_linear_test
+  SOURCES ops/affine_linear/test_linear.cpp
+  LIBRARIES ninfer_ops)
+add_test(NAME ninfer_affine_checkpoint_test COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/ops/affine_linear/checkpoint.py $<TARGET_FILE:ninfer_affine_linear_test>)
+set_tests_properties(ninfer_affine_checkpoint_test PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}")
 ninfer_add_op_test(ninfer_gdn_replay_fold_test
   SOURCES ops/test_gdn_replay_fold.cpp
   LIBRARIES ninfer_ops)

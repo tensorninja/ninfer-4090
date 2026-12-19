@@ -88,6 +88,9 @@ endif()
 # Shared mathematical Ops. The list is intentionally explicit: adding a
 # source is a build-boundary decision, not an accidental recursive-glob side effect.
 add_library(ninfer_ops STATIC
+  ops/affine_linear/token.cu
+  ops/affine_linear/int8.cu
+  ops/affine_linear/bf16.cu
   ops/common/act_quant_g64.cu
   ops/common/int8_proj_launch.cu
   ops/common/lora_expand.cpp
