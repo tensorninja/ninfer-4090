@@ -2,7 +2,8 @@
 
 `build/apps/ninfer-serve` loads one registered artifact and exposes OpenAI- and
 Anthropic-compatible HTTP endpoints, including OpenAI Decisions and TypeSafe System One for
-Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B decision adapters, over one resident NInfer Engine.
+Qwen3.8-27B, Inkling 2 Mini, Qwen4-35B-A3B and Muse Glimmer 1.5 30B decision adapters, over one
+resident NInfer Engine.
 
 ## Start the server
 
@@ -63,7 +64,13 @@ the host needs that much free memory on top of the device weights:
 Muse Glimmer 1.5 30B accepts images and video with or without its DFlash-2 assistant. For
 `--vision dynamic`, use `--kv-capacity auto`. The encoder pins 1.54 GiB of host RAM and borrows
 1.83 GiB of KV storage plus alignment padding. Startup requires enough space outside that lease
-for one full `--max-context` prompt, even on a single lane.
+for one full `--max-context` prompt, even on a single lane. With `--lora-dir` it serves generative,
+decision and embedding adapters
+([adapter authority](maintainer/muse-glimmer-1.5-30b-lora-adapters.md)). A rank-16 slot with all
+eight sites is 199.88 MiB. DFlash-2 runs with adapters: the assistant drafts from the base
+weights and the target verifies with the adapter. An adapter that changes the model's style
+lowers acceptance. The test adapter `muse-glimmer-1.5-30b-caveman-1` accepted 11.3% of K = 7
+drafts against 27.0% for the base weights.
 
 Without `--vision`, the server selects `off` for Qwen DFlash, Qwen3.6-35B-A3B and artifacts
 without Vision weights. Otherwise it selects `dynamic` if the lease and the required prompt
@@ -80,9 +87,11 @@ are not allocated, and media requests and token-count requests fail with HTTP 40
 `vision_disabled`. Speculative residency is likewise frozen by
 `--spec mtp|dflash|dspark` and `--draft-tokens`; omitting `--spec` loads no drafter.
 `--lm-head-draft` additionally loads the optimized proposal head. Qwen DFlash is text-only and
-cannot be combined with `--vision on`, `--vision dynamic` or `--lora-dir`. On Qwen3.8-27B it is
-opt-in and needs an artifact converted with `--dflash`. DSpark is Inkling 2 Mini's only drafter
-and has no optimized proposal head. A later request cannot enable a capability omitted at startup.
+cannot be combined with `--vision on`, `--vision dynamic` or `--lora-dir`. The Engine refuses
+Qwen DFlash with `--lora-dir` at startup, and the server reports its error. Muse Glimmer's DFlash-2
+accepts all three. On Qwen3.8-27B Qwen DFlash is opt-in and needs an artifact converted with
+`--dflash`. DSpark is Inkling 2 Mini's only drafter and has no optimized proposal head. A later
+request cannot enable a capability omitted at startup.
 
 ## Endpoints
 
@@ -1016,7 +1025,13 @@ Qwen3.8 uses its chat template's role and XML tool-call framing; Inkling 2 Mini 
 tokens and tool format. Qwen4-35B-A3B uses its native encoder with reasoning effort `off`, so the
 transcript opens with the encoder's system turn `Reasoning effort is set to off.` A Qwen4
 user-only state also opens with that system turn, then the state text, so both state forms share
-one prefix. Payload text is escaped as state text always is, so a message cannot
+one prefix. Muse Glimmer 1.5 30B opens every state with `<|begin_of_text|>` and a compact system
+turn that holds only its chat template's identity line, `You are an open source large language
+model trained by Meta Superintelligence Labs`, with no date, reasoning strength or recipient
+guide. A user-only state then opens a user turn for the state text. In a transcript, a leading
+developer message joins that system turn, assistant text renders as a `to=user` turn, calls use
+the template's recipient form, and outputs render as `tool` turns holding `<tool_output>`. Payload
+text is escaped as state text always is, so a message cannot
 spell a `<|...|>` control token. **The decision-2 adapters were trained on user-only states.**
 They run conversation and tool states, but their accuracy on them is not qualified.
 
@@ -1109,6 +1124,16 @@ image keeps its decoded resolution, padded right and bottom to multiples of 40 p
 contributes one marker plus `ceil(H/40) × ceil(W/40)` image tokens. The raw-patch and
 attention-pair figures that follow are Qwen's. Inkling's images are bounded by the request
 byte limits, `--vision-max-tokens`, and the state and row token limits.
+
+Muse Glimmer 1.5 30B also accepts and ignores `detail`. Each image goes through the checkpoint's
+own processor, as in [chat requests](#multimodal-request), and contributes `<|image_start|>`, up to
+4,096 visual tokens and `<|image_end|>`. Every image in the request counts toward
+`--vision-max-tokens`. The distinct question images of one decision also share one Vision output
+of **4,096 visual rows**: a decision whose distinct question images need more is rejected with 413
+`media_budget_exceeded` and is never downscaled. A question image is encoded again for the
+branches even when the state shows it. The Qwen raw-patch and attention-pair limits do not apply;
+Muse images are bounded by the request byte limits, `--vision-max-tokens`, the 4,096-row question
+image limit, and the state and row token limits.
 
 For an aligned still image, raw patches are `P = (H/16) * (W/16)`, merged image tokens are
 `V = P/4 = H*W/1024`, and the attention-work charge is **`P*P`**, not `V*V`. Request-wide Vision
@@ -1258,9 +1283,9 @@ extensions: typed-content items with images, in llama.cpp's multimodal shape, an
 `instruction`. An embedding adapter answers it. The adapter is a LoRA adapter plus a linear
 embedding head, converted with `--embedding-head`, and lives in the same `--lora-dir` pool and
 `--lora-slots` as generative and decision adapters. Name it by its pool name. Qwen3.8-27B,
-Inkling 2 Mini and Qwen4-35B-A3B serve embeddings. Embeddings use the same Engine, weights,
-bounded FIFO and KV pool as chat. An embedding is prefill-only: the
-instruction state, then one branch per item. Nothing is sampled, decoded or cached; the lane
+Inkling 2 Mini, Qwen4-35B-A3B and Muse Glimmer 1.5 30B serve embeddings. Embeddings use the same
+Engine, weights, bounded FIFO and KV pool as chat. An embedding is prefill-only: the instruction
+state, then one branch per item. Nothing is sampled, decoded or cached; the lane
 retains nothing afterwards.
 
 ```python
@@ -1313,14 +1338,19 @@ Client token ids come from another tokenizer and cannot be read. An empty string
 
 The state is the family's system turn holding the instruction, then the user-turn opener. On
 Qwen4-35B-A3B the native encoder's effort-off system turn,
-`<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n`, comes first. Without
-`instruction` the server uses the adapter's `default_instruction`. `"instruction": ""` omits the
-instruction's system turn. Each item continues the state alone as its own text and images, the end
-of the user turn, and the pooling token. Every family escapes text with the kev-v1 rule and
-tokenizes it with added-token parsing. The adapter's head reads the final hidden state at the
-pooling token. On Qwen4-35B-A3B, which has no final norm, that is the final mixer's output.
-The server truncates the head output to `dimensions` and divides it by its Euclidean norm, in FP64,
-then rounds to FP32. A zero vector stays zero.
+`<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n`, comes first. On Muse
+Glimmer 1.5 30B `<|begin_of_text|>` comes first, the instruction's system turn is
+`<|start|>system<|message|>` + instruction + `<|eot|>`, and the user opener is
+`<|start|>user<|message|>`. Without `instruction` the server uses the adapter's
+`default_instruction`. `"instruction": ""` omits the instruction's system turn. Each item
+continues the state alone as its own text and images, the end of the user turn, and the pooling
+token. Every family escapes text with the kev-v1 rule and tokenizes it with added-token parsing.
+The adapter's head reads the final hidden state at the pooling token. On Qwen4-35B-A3B, which has
+no final norm, that is the final mixer's output. On Muse Glimmer 1.5 30B an item ends with
+`<|eot|><|end_of_text|>`, and the head reads the final norm at `<|end_of_text|>`. A Muse head has
+up to 6,656 rows, the model's hidden width; its planned embedding adapter has 4,096 with
+Matryoshka widths from 64 to 4,096. The server truncates the head output to `dimensions` and
+divides it by its Euclidean norm, in FP64, then rounds to FP32. A zero vector stays zero.
 
 Similarity scores rank candidates but are not calibrated confidences, so clients should not apply
 fixed score or gap cutoffs to decide whether a top result answers a query.
@@ -1330,7 +1360,11 @@ question passes, which stay on BF16 activations. Against BF16 activations, serve
 MRR@10 moved by at most 0.002 at every width, and throughput rose from 2,215 to 5,300 tokens/s
 ([performance](performance.md#embedding-passes-on-the-a8-route)). Inkling 2 Mini runs its native
 4-bit and 8-bit experts for embeddings, as it does for everything else. Qwen4-35B-A3B runs BF16
-activations, eagerly and without MTP, as for decisions.
+activations, eagerly and without MTP, as for decisions. Muse Glimmer 1.5 30B runs its trained
+per-token INT8 activations, as it does for everything else, eagerly and without DFlash-2. It ran
+62 items/s on development texts averaging 99 tokens
+([performance](performance.md#muse-lora-adapters)). Its image items follow the Muse decision image
+policy, so the distinct images of one request share 4,096 visual rows.
 
 The instruction state is at most 8,192 tokens. An item is at most 32,768 tokens and the adapter's
 `max_item_tokens`. The state plus all items is at most 262,144 tokens. The state plus the longest
@@ -1396,15 +1430,16 @@ contract, encodings, `dimensions`, instructions, images, errors and accounting. 
 
 ## System One decisions
 
-Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B also serve TypeSafe's System One protocol: one
-state and a set of typed questions (`noul`, `choice`, `score`) in, calibrated option probabilities
-out. A System One model is a *decision adapter* in the `--lora-dir` pool: a LoRA adapter plus a
-pointer head, converted with the target's `convert_lora.py --decision-head` (see the
-[Qwen3.8-27B](maintainer/qwen3.8-27b-lora-adapters.md),
-[Inkling](maintainer/inkling-2-mini-lora-adapters.md) and
-[Qwen4-35B-A3B](maintainer/qwen4-35b-a3b-lora-adapters.md) adapter authorities). Decisions run
-in the same process as chat and OpenAI Decisions and share their weights, KV pool, lanes, and
-`--lora-slots` residency; they are prefill-only and never sample, decode, or draft.
+Qwen3.8-27B, Inkling 2 Mini, Qwen4-35B-A3B and Muse Glimmer 1.5 30B also serve TypeSafe's System
+One protocol: one state and a set of typed questions (`noul`, `choice`, `score`) in, calibrated
+option probabilities out. A System One model is a *decision adapter* in the `--lora-dir` pool: a
+LoRA adapter plus a pointer head, converted with the target's `convert_lora.py --decision-head`
+(see the [Qwen3.8-27B](maintainer/qwen3.8-27b-lora-adapters.md),
+[Inkling](maintainer/inkling-2-mini-lora-adapters.md),
+[Qwen4-35B-A3B](maintainer/qwen4-35b-a3b-lora-adapters.md) and
+[Muse Glimmer 1.5 30B](maintainer/muse-glimmer-1.5-30b-lora-adapters.md) adapter authorities).
+Decisions run in the same process as chat and OpenAI Decisions and share their weights, KV pool,
+lanes, and `--lora-slots` residency; they are prefill-only and never sample, decode, or draft.
 Qwen3.6-35B-A3B has no adapter pool and serves no System One model.
 
 ```bash
@@ -1486,8 +1521,10 @@ reproduces the input semantics of a cold decision, not its arithmetic. On Qwen3.
 probabilities agree within kev's 0.03 tolerance rather than bit for bit. On Inkling 2 Mini the
 native A4 route moves them further ([Inkling 2 Mini fidelity](#inkling-2-mini-fidelity)).
 On Qwen4-35B-A3B they are held to the BF16 floor of a plain prefill rather than to kev's tolerance
-([Qwen4-35B-A3B fidelity](#qwen4-35b-a3b-fidelity)). kev's demo routes (`/permute`,
-`/separate`) are not served, and only `jev-latest` is an alias, exclusively under `/typesafe`.
+([Qwen4-35B-A3B fidelity](#qwen4-35b-a3b-fidelity)), and on Muse Glimmer 1.5 30B to its
+cold-prefill floor ([Muse Glimmer 1.5 30B fidelity](#muse-glimmer-15-30b-fidelity)). kev's demo
+routes (`/permute`, `/separate`) are not served, and only `jev-latest` is an alias, exclusively
+under `/typesafe`.
 
 The request log records each submitted decision as `decision_start` and `decision_done` or
 `decision_error` (see [Structured request log](#structured-request-log)). `/metrics` counts answered
@@ -1713,6 +1750,30 @@ answers. The trainer's own check of packed against alone on the same weights rea
 0.092 in 8 questions. On the 1,264 clean questions, served accuracy is 0.872 and the trainer's
 0.868. A repeated cold decision, and a decision on
 a state restored from L2, repeat the cold probabilities bit for bit.
+
+### Muse Glimmer 1.5 30B fidelity
+
+Muse Glimmer 1.5 30B quantizes every projection input to per-token INT8, in decisions as in chat,
+because that is how the checkpoint was trained. A BF16 rounding difference flips some INT8 codes,
+and 52 layers amplify the flips, so kev's 0.03 bar is out of reach here too. Measured with
+synthetic rank-16 adapters on BF16 and `fq4g32` KV, one cold prefill sits at a median relative L2
+of 0.41 to 0.47 from FP32 at the readout positions, and two cold prefills of the same sequences at
+prefill chunks 256 and 2,048 sit 0.37 to 0.46 apart.
+
+NInfer therefore holds the served readout to the floor of a cold prefill.
+[`tools/parity/muse_glimmer_1_5_30b/decision.py`](../tools/parity/muse_glimmer_1_5_30b/decision.py)
+runs each state-plus-branch sequence through the FP32 reference in the checkpoint's trained
+quantization profile, on its exactly decoded weights with the PEFT adapter applied. It reads the
+final norm at each option's closing delimiter and at the decide delimiter. The control computes
+each sequence as one cold prefill. `--gate 1.15` fails a decision route whose median relative L2
+exceeds 1.15 times the control's. On the synthetic adapters the packed and alone routes measured
+0.87 to 1.08 times the control.
+
+<!-- TODO(muse-decision-1): trained-adapter gate ratios and served-vs-trainer probabilities. -->
+
+This checks execution fidelity, not a probability bound. No trained Muse decision adapter has been
+measured yet. A repeated cold decision, and a decision on a state restored from L2, repeat the cold
+probabilities bit for bit.
 
 ## Tool calls
 

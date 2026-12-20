@@ -76,6 +76,10 @@ Runtime and Op references:
 - [Qwen4-35B-A3B LoRA and decision adapters](maintainer/qwen4-35b-a3b-lora-adapters.md) is the
   matching authority for Qwen4: adapter format and the 13 sites, pool and slot costs, the switched
   CUDA Graph capture, the decision row and final-mixer readout, and their qualification.
+- [Muse Glimmer 1.5 30B LoRA, decision and embedding adapters](maintainer/muse-glimmer-1.5-30b-lora-adapters.md)
+  is the matching authority for Muse: adapter format and the eight sites, the LoRA epilogue, pool
+  and slot costs, DFlash-2 with adapters, the decision and embedding rows and `final_norm`
+  readouts, their qualification, and the training hand-off.
 - Adapter training, target profiles, corpora and training reports are outside this repository.
 
 Artifact and model references:

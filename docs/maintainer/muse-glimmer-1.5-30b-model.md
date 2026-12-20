@@ -313,13 +313,16 @@ first runs in the Text chunk that consumes it, and its features survive chunk bo
 
 ### 9.6 Continuation
 
-Continuation image version 2 holds the global KV `[0, F)` in logical page order, the sliding ring
+Continuation image version 3 holds the global KV `[0, F)` in logical page order, the sliding ring
 rows `[F - min(F, 2047), F)` by absolute position, the optional turn checkpoint's rows, and, on a
 DFlash-2 Program, the assistant rings at both frontiers (`assistant.lane`,
 `assistant.checkpoint`). A DFlash-2 Program requires the assistant segments; a plain Program
 accepts images with or without them. Images store token ids and the identities of the visual runs
 they cover, never pixels, so L1, L2/L3, session and stable aliases bind to the same grid, sample,
-RGB and placement facts.
+RGB and placement facts. Each image also records the content fingerprint of the LoRA adapter that
+produced it, all zero for the base weights. Decision-state images (`muse-glimmer-decision-state`)
+carry the same fingerprint and are described in the
+[adapter reference](muse-glimmer-1.5-30b-lora-adapters.md).
 
 ## 10. Program qualification
 

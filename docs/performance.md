@@ -1169,6 +1169,56 @@ prompt into different prefill calls, so they reproduce the input semantics of a 
 its arithmetic. Run rollouts that must reproduce with prefix reuse and the continuation cache off,
 as these runs did.
 
+### Muse LoRA adapters
+
+Measured on 2026-12-20 with the same card, driver and toolchain on the `muse-adapters` branch.
+The Engine-level decode benchmark ran 1, 4 or 8 lanes after a 4,096-token code prompt, greedy,
+with CUDA Graphs and `fq4g32` KV. "No pool" starts without `--lora-dir`. "Pool with base requests"
+loads a pool and sends only base requests. "Caveman" sends every request to `caveman-1`, a rank-16
+adapter on all eight sites. Plain rows give milliseconds per token, which is one decode round, and
+DFlash-2 rows give milliseconds per round. One run per cell. The SM clock stayed between 2,535 and
+2,745 MHz.
+
+```bash
+build/bench/ninfer_inkling2_decode_bench --weights muse_glimmer_1_5_30b.ninfer \
+  -b B -p 4096 -n 256 --prompt code --greedy [--dflash 7] \
+  [--lora-dir pool [--adapter caveman-1]]
+```
+
+| Mode | 1 lane | 4 lanes | 8 lanes |
+|---|---:|---:|---:|
+| plain, no pool | 16.65 | 17.13 | 17.84 |
+| plain, pool with base requests | 17.19 | 17.60 | 18.38 |
+| plain, caveman | 18.41 | 18.89 | 19.86 |
+| DFlash-2 K=7, no pool | 20.81 | 24.26 | 30.19 |
+| DFlash-2 K=7, pool with base requests | 21.31 | 24.79 | 30.73 |
+| DFlash-2 K=7, caveman | 22.75 | 27.64 | 34.87 |
+
+<!-- TODO(muse-lora-fusion): remeasure this table after the LoRA epilogue fusion. -->
+
+A pool costs base requests about 0.5 ms per round, about 3%, in every cell. That cost has not been
+attributed. An applied adapter adds 1.8 to 2.0 ms per plain round over the pool without adapter
+traffic, about 10%, and 1.9, 3.4 and 4.7 ms per K = 7 round at one, four and eight lanes, where
+the verify block carries 8 to 64 columns through all eight sites.
+
+The assistant drafts on base weights, so an adapter that moves the output distribution lowers
+acceptance. In a `ninfer-serve` smoke with five greedy chats at effort `low` and K = 7, `caveman-1`
+accepted 11.3% of drafts (162 of 1,435) against 27.0% (778 of 2,882) for the base weights, and
+committed 1.81 tokens per round against 2.89. Accepts per draft position were 94, 42, 17, 7, 1, 1
+and 0 for the adapter and 290, 177, 113, 78, 58, 34 and 28 for the base weights. DFlash-2 decoded
+the adapter at 80.9 tok/s against 55.5 for plain decode, 1.46 times, against 2.3 times for the
+base weights.
+
+Decisions and embeddings run prefill-only and eagerly, on `fq4g32` KV, with prefix reuse off:
+
+| Workload | Lanes | Result |
+|---|---:|---|
+| cold decisions, about 970-token state, 8 questions, synthetic decision adapter | 4 | 39 to 40 questions/s; median state prefill 6,251 tok/s, branch passes 3,161 tok/s |
+| embeddings, 3,072 train-68k-v2 development texts averaging 99 tokens, chunk 1,024, Vision off, synthetic D = 4,096 adapter | 3 to 4 | 62 items/s, 6,183 tok/s |
+
+The embedding run held the SM clock at 2,700 to 2,745 MHz. Qwen4-35B-A3B embeds 95.5 items/s and
+Qwen3.8-27B 52.6 items/s on the same development items.
+
 ## RTX 4090 (`sm_89`) long-context prefill
 
 The Qwen sections above characterize one RTX 5090. This section is a separate hardware target: the

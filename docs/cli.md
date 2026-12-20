@@ -158,7 +158,8 @@ The CLI rejects a rendered state over 65,536 tokens, including its delimiter. To
 requests that may truncate, start `ninfer-serve` with `--systemone-truncate-states`. See
 [System One decisions](serving.md#system-one-decisions) for the response fields.
 
-Inkling 2 Mini and Qwen4-35B-A3B answer the same bodies with their own decision adapters:
+Inkling 2 Mini, Qwen4-35B-A3B and Muse Glimmer 1.5 30B answer the same bodies with their own
+decision adapters:
 
 ```bash
 ./build/apps/ninfer models/inkling2_mini.ninfer \
@@ -167,16 +168,27 @@ Inkling 2 Mini and Qwen4-35B-A3B answer the same bodies with their own decision 
 
 ## LoRA adapters
 
-`--lora-dir DIR` loads an adapter pool on Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B, and
-`--adapter NAME` generates with the pool's generative adapter `NAME` instead of the base weights.
-`--lora-slots N` sets the device slots, as on the [server](serving.md#server-options).
-Qwen3.8-27B refuses `--spec dflash` together with `--lora-dir` at startup. With DSpark on
-Inkling, the drafter proposes from the base weights and the target verifies with the adapter.
-Qwen4's MTP layer also drafts from the base weights, and its verify pass uses the adapter. Only
-the target commits tokens, so speculation stays exact. Each target's adapter authority covers the
-files and sites: [Qwen3.8-27B](maintainer/qwen3.8-27b-lora-adapters.md),
-[Inkling](maintainer/inkling-2-mini-lora-adapters.md) and
-[Qwen4-35B-A3B](maintainer/qwen4-35b-a3b-lora-adapters.md).
+`--lora-dir DIR` loads an adapter pool on Qwen3.8-27B, Inkling 2 Mini, Qwen4-35B-A3B and Muse
+Glimmer 1.5 30B, and `--adapter NAME` generates with the pool's generative adapter `NAME` instead
+of the base weights. `--lora-slots N` sets the device slots, as on the
+[server](serving.md#server-options). A rank-16 Muse slot with all eight sites takes 199.88 MiB.
+Qwen3.8-27B refuses `--spec dflash` together with `--lora-dir` at startup. Muse Glimmer runs
+DFlash-2 with an adapter: the assistant drafts from the base weights and the corrected target
+taps, and the target verifies with the adapter. With DSpark on Inkling, the drafter proposes from
+the base weights and the target verifies with the adapter. Qwen4's MTP layer also drafts from the
+base weights, and its verify pass uses the adapter. Only the target commits tokens, so
+speculation stays exact, but an adapter that changes the model's style lowers acceptance. Each
+target's adapter authority covers the files and sites:
+[Qwen3.8-27B](maintainer/qwen3.8-27b-lora-adapters.md),
+[Inkling](maintainer/inkling-2-mini-lora-adapters.md),
+[Qwen4-35B-A3B](maintainer/qwen4-35b-a3b-lora-adapters.md) and
+[Muse Glimmer 1.5 30B](maintainer/muse-glimmer-1.5-30b-lora-adapters.md).
+
+```bash
+./build/apps/ninfer models/muse_glimmer_1_5_30b.ninfer \
+  --prompt "Why is the sky blue?" --max-context 16384 --max-new 256 --reasoning-effort low \
+  --lora-dir lora/muse-glimmer-1.5-30b --adapter caveman-1 --spec dflash --draft-tokens 7
+```
 
 The CLI discovers names once per invocation. For a long-running process, use the
 [server reload endpoint](serving.md#reload-an-adapter) to replace a file under an existing name.

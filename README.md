@@ -36,9 +36,8 @@ NInfer-4090 runs four models on one 24 GB NVIDIA GeForce RTX 4090:
 
 NInfer is a C++20/CUDA inference engine written from scratch, with no PyTorch, TensorRT, or
 llama.cpp underneath, and every kernel is tuned for these models on this one card. The default
-build and the Docker image contain all four. All four share the same server, generation APIs and
-prefix cache. The three Qwen and Inkling models also share LoRA adapter serving and the decision
-APIs. Qwen3.8-27B and Inkling 2 Mini also serve the embeddings API.
+build and the Docker image contain all four. All four share the same server, generation APIs,
+prefix cache, LoRA adapter serving, decision APIs and embeddings API.
 [Which model?](#which-model) compares the first two.
 
 The clip above is [Caudra](https://caudra.ai) running Qwen3.8-27B on it. The bar above the input is
@@ -89,6 +88,11 @@ the live prefill rate that NInfer streams while it reads the prompt.
 
 Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
 
+- 2026-12-20: Muse Glimmer 1.5 30B serves LoRA, decision and embedding adapters on its eight
+  attention and MLP projections, from one pool with the same slots, routes and cache scoping as
+  the other models. DFlash-2 runs with adapters; the assistant drafts on base weights. No trained
+  adapter is published yet.
+  [Muse Glimmer 1.5 30B adapters](#muse-glimmer-15-30b-adapters-and-decisions)
 - 2026-12-19: Muse Glimmer 1.5 30B is a fourth registered model, in the default build. It runs
   Meta's 4-bit QAT checkpoint as trained, with its INT4 weights, per-token INT8 activations and
   4-bit global KV, plus images, video, DFlash-2 with up to 15 draft tokens, and one session of up to
@@ -524,9 +528,10 @@ Start the server with `--lora-dir` and every `*.ninfer` adapter in that director
 There is no weight merging and no reload. The base weights stay resident, and each request names
 the adapter it wants. An adapter is converted for one model, and a pool rejects adapters converted
 for another, so each model needs its own directory. This section uses Qwen3.8-27B.
-[Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions) and
-[Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions) give those models' converters and
-costs.
+[Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions),
+[Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions) and
+[Muse Glimmer 1.5 30B adapters](#muse-glimmer-15-30b-adapters-and-decisions) give those models'
+converters and costs.
 
 ```bash
 ninfer-serve models/qwen3_8_27b.ninfer --lora-dir lora --lora-slots 2
@@ -572,8 +577,9 @@ How the pool behaves:
   when an adapter trains `embed_tokens` or `lm_head`, including the `--lm-head-draft` shortlist.
   Its own decoder layer runs on base weights, so tokens where the adapter changes the model's
   choice are often drafted wrong and rejected, and MTP acceptance drops (from 88.0% to 66.0% in one
-  measurement, with an adapter that did not train the vocabulary modules). DFlash and LoRA cannot
-  be combined. The Engine refuses `--spec dflash` with `--lora-dir` at startup.
+  measurement, with an adapter that did not train the vocabulary modules). On Qwen3.8-27B, DFlash
+  and LoRA cannot be combined, and the Engine refuses `--spec dflash` with `--lora-dir` at startup.
+  Muse Glimmer 1.5 30B runs DFlash-2 with adapters.
 
 Adapters come from any standard PEFT LoRA directory, trained with SFT or reinforcement learning. A
 rank-16 GRPO adapter that moved held-out puzzle reward from 0.6029 to 0.8624 served through the same
@@ -1552,8 +1558,9 @@ Meta's INT4 assistant and one to fifteen draft tokens, prefix reuse, the tiered 
 cache, the CLI, OpenAI and Anthropic serving with the model's tool-call framing and reasoning
 efforts `low` to `xhigh`, and the [Python module](docs/python.md). Thinking cannot be turned off.
 KV runs on `fq4g32` (the default) or `bf16`. The context is 262,144 tokens by default, and
-`--max-context` takes one session up to 1,048,576. Decisions, embeddings and LoRA adapters are not
-supported yet. Its numbers are under [Muse Glimmer 1.5 30B speed](#muse-glimmer-15-30b-speed).
+`--max-context` takes one session up to 1,048,576. It serves LoRA, decision and embedding adapters
+([Muse Glimmer 1.5 30B adapters](#muse-glimmer-15-30b-adapters-and-decisions)). Its numbers are
+under [Muse Glimmer 1.5 30B speed](#muse-glimmer-15-30b-speed).
 
 The default build includes it. No converted artifact is published; convert one from Meta's
 checkpoint and assistant (`meta-models/Muse-Glimmer-1.5-30B-INT4` and
@@ -1587,6 +1594,41 @@ seven for eight. A single 1M-token session needs `--max-context 1048576 --kv-cap
 --max-concurrency 1`. The [model reference](docs/maintainer/muse-glimmer-1.5-30b-model.md)
 describes the mathematics, quantization and qualification, and the
 [artifact reference](docs/maintainer/muse-glimmer-1.5-30b-artifact.md) the storage.
+
+### Muse Glimmer 1.5 30B adapters and decisions
+
+Muse Glimmer 1.5 30B serves generative, decision and embedding adapters from its own adapter
+directory. No trained adapter is published. Convert a PEFT directory into that directory and start
+the server on it:
+
+```bash
+python3 -m tools.convert.muse_glimmer_1_5_30b.convert_lora --adapter "$peft" \
+  --out lora/muse-glimmer-1.5-30b/my-adapter.lora.ninfer
+./build-sm89/apps/ninfer-serve models/muse_glimmer_1_5_30b.ninfer --max-context 262144 \
+  --max-concurrency 8 --kv-capacity auto --spec dflash --draft-tokens 7 \
+  --lora-dir lora/muse-glimmer-1.5-30b --lora-slots 2
+```
+
+Adapters can train eight sites in every one of the 52 layers: the attention query, key, value,
+gate and output projections and the MLP gate, up and down projections. The embedding, the output
+head, the assistant and Vision stay frozen. Ranks 8, 16, 32 and 64 are accepted. A rank-16 slot
+with every site is 199.88 MiB. Each correction reads the projection's BF16 input, before its INT8
+codec, and the base projections keep their trained INT4 weights and INT8 activations in every
+phase. Add `--decision-head` or `--embedding-head` to convert a decision or embedding adapter.
+
+A generative adapter becomes the chat model `muse-glimmer-1.5-30b-<name>`. DFlash-2 works with
+adapters, but the assistant drafts from the base weights. An adapter that changes the model's
+answers lowers acceptance: with the rank-16 `caveman-1` test adapter, 11.3% of drafts were
+accepted at seven draft tokens, against 27.0% for the base weights. DFlash-2 still decoded that
+adapter 1.46 times faster than plain decode.
+
+A decision adapter keeps its bare name on `/v1/decisions` and `/typesafe/v1/systemone`, and an
+embedding adapter keeps its bare name on `/v1/embeddings`. Both run as prefill alone, without
+CUDA Graphs or DFlash. The images of one request's questions or embedding items share 4,096
+Vision rows, and a request that needs more is rejected. No trained decision or embedding adapter
+exists yet, so NInfer qualifies the path with synthetic adapters against a cold-prefill floor. The
+[adapter reference](docs/maintainer/muse-glimmer-1.5-30b-lora-adapters.md) has the formats, sites
+and qualification, and [LoRA cost](docs/performance.md#muse-lora-adapters) has the measurements.
 
 ## Dashboard and playgrounds
 
@@ -1674,11 +1716,12 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
   10.13 GiB of free host RAM for its n-gram table. Against the FP32 checkpoint its stored weights
   score a mean KLD of 0.01999, against 0.01279 for the BF16 checkpoint. That misses the project's
   relative storage rule, as every 4-bit file measured does, Unsloth's UD-IQ4_NL included.
-- **Muse Glimmer 1.5 30B has no decisions, embeddings or LoRA adapters, and always thinks.** No
-  artifact is published, so you convert one from Meta's checkpoint. KV runs on `fq4g32` or `bf16`
-  only. The 1,048,576-token run used text alone, without the assistant or Vision, and the model
-  stopped at its answer before the context filled. At the default `xhigh` effort a 3,072-token
-  rollout spends every token on reasoning.
+- **Muse Glimmer 1.5 30B has no trained adapter yet, and always thinks.** Its decision and
+  embedding paths are qualified only with synthetic adapters. No artifact is published, so you
+  convert one from Meta's checkpoint. KV runs on `fq4g32` or `bf16` only. The 1,048,576-token run
+  used text alone, without the assistant or Vision, and the model stopped at its answer before the
+  context filled. At the default `xhigh` effort a 3,072-token rollout spends every token on
+  reasoning.
 - **Inkling 2 Mini decision probabilities are looser.** Its 4-bit expert activations compound over
   48 layer visits, so one question's probability can move by up to about 0.5 between equivalent
   evaluations. [Decision fidelity](#decision-fidelity-depends-on-the-kv-mode)
@@ -1712,9 +1755,10 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
   [artifact reference](docs/maintainer/qwen4-35b-a3b-artifact.md) and
   [adapter reference](docs/maintainer/qwen4-35b-a3b-lora-adapters.md): the mathematics, the
   storage and its quality qualification, and the adapter sites and decision layout.
-- [Muse Glimmer 1.5 30B model reference](docs/maintainer/muse-glimmer-1.5-30b-model.md) and
-  [artifact reference](docs/maintainer/muse-glimmer-1.5-30b-artifact.md): the mathematics,
-  quantization, qualification, and storage.
+- [Muse Glimmer 1.5 30B model reference](docs/maintainer/muse-glimmer-1.5-30b-model.md),
+  [artifact reference](docs/maintainer/muse-glimmer-1.5-30b-artifact.md) and
+  [adapter reference](docs/maintainer/muse-glimmer-1.5-30b-lora-adapters.md): the mathematics,
+  quantization, qualification, storage, and the adapter sites, decisions and embeddings.
 - [Documentation map](docs/README.md): everything else, including maintainer references.
 
 ## Upstream and credits
