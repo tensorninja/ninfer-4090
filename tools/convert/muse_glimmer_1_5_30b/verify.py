@@ -25,15 +25,18 @@ def _bits(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.contiguous().view(torch.uint8)
 
 
-def _decode(binding, data: memoryview, device) -> dict[str, torch.Tensor]:
-    """The source tensors one object stores, recovered from its payload."""
+def decode(binding, data: memoryview | torch.Tensor, device) -> dict[str, torch.Tensor]:
+    """The source tensors one object stores, recovered from its payload (bytes or a uint8
+    tensor)."""
     src, shape = binding.source, binding.spec.shape
+    if not isinstance(data, torch.Tensor):
+        data = torch.frombuffer(bytearray(data), dtype=torch.uint8)
     if binding.kind == "bf16":
-        return {src: torch.frombuffer(bytearray(data), dtype=torch.bfloat16).view(shape)}
+        return {src: data.view(torch.bfloat16).view(shape)}
     if binding.kind == "w8":
         n, k = shape
         g = row_split_geometry("W8G32_F16S", shape)
-        raw = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+        raw = data
         if g.k_pad != k or bool(raw[g.base_bytes : g.scale_offset].any()):
             raise ValueError(f"{binding.spec.name}: unexpected row-split padding")
         return {
@@ -85,7 +88,7 @@ def verify(model: Path, artifact: Path, assistant: Path | None = None, device="c
                 b.spec.format, b.spec.layout, b.spec.shape, expected
             ):
                 raise ValueError(f"{b.spec.name}: descriptor mismatch")
-            decoded = _decode(b, stored.payload(obj), device)
+            decoded = decode(b, stored.payload(obj), device)
             for name, (_, shape) in b.sources().items():
                 want = source(b, name)
                 got = decoded.pop(name)

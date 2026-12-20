@@ -19,6 +19,7 @@ target_link_options(ninfer_python PRIVATE -Wl,--exclude-libs,ALL)
 if(BUILD_TESTING)
   add_test(NAME ninfer_python_test
     COMMAND ${Python_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/test_module.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_module_muse_glimmer.py
             ${CMAKE_CURRENT_SOURCE_DIR}/test_serve.py)
   set_tests_properties(ninfer_python_test PROPERTIES
     ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:ninfer_python>")
