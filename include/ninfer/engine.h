@@ -262,11 +262,12 @@ public:
 
     [[nodiscard]] const EngineOptions& options() const;
     [[nodiscard]] LoadSummary load_summary() const;
-    // Frozen device and mapped-host objects, excluding adapters and temporary uploads. Qwen4
-    // exposes this table; other packages return an empty span. The loaded model owns the table
-    // and bytes. Addresses survive suspend/resume. Never write them; finish all reads (including
-    // GPU work) before destroying the Engine or calling suspend(true). Releasable objects carry a
-    // host copy (WeightObject::host_copy) that stays readable while their device bytes are freed.
+    // Frozen device and mapped-host objects, excluding adapters and temporary uploads. Qwen4 and
+    // Muse Glimmer expose this table; other packages return an empty span. The loaded model owns
+    // the table and bytes. Addresses survive suspend/resume. Never write them; finish all reads
+    // (including GPU work) before destroying the Engine or calling suspend(true). Releasable
+    // objects carry a host copy (WeightObject::host_copy) that stays readable while their device
+    // bytes are freed.
     [[nodiscard]] std::span<const WeightObject> weight_table() const;
     // Re-read a startup pool file. Waits for earlier submissions on this adapter to drain,
     // then replaces its weights at a round boundary. Throws AdapterReloadError on rejection.

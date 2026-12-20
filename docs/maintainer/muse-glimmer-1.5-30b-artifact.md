@@ -232,9 +232,9 @@ MTP and DSpark are rejected.
 
 Bound Q4 views are `Weight` values with `n = N`, `k = K`, `group = G`, FP16 scales, `qdata` at the
 payload start and `scales` at `qdata + N*K/2`. Their `layout` is `QuantLayout::AffineN8K128` or
-`QuantLayout::AffineRow`. The package does not set `MaterializationPlan::expose_weights`. The
-artifact layer still describes affine planes for a weight table (Section 6.2 of
-`artifact-container.md`).
+`QuantLayout::AffineRow`. The package sets `MaterializationPlan::expose_weights`, so
+`Engine::weight_table()` lists every device and mapped-host object with its planes (Section 6.2 of
+`artifact-container.md`). Pinned dynamic Vision objects are not listed.
 
 With both regions on the device, the load uses 15.90 GiB of device memory and 0.65 GiB of mapped
 host memory. Text alone uses 12.73 GiB of device memory.

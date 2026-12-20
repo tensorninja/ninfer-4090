@@ -37,6 +37,10 @@ LoadedModel::LoadedModel(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(
 
 LoadedModel::~LoadedModel() = default;
 
+std::span<const WeightObject> LoadedModel::weight_table() const noexcept {
+    return impl_->data.backing.weight_table();
+}
+
 } // namespace ninfer::targets::muse_glimmer_1_5_30b::detail
 
 namespace ninfer::targets::muse_glimmer_1_5_30b {

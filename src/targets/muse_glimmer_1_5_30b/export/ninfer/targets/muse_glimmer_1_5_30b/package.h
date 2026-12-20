@@ -71,6 +71,8 @@ struct LoadInventory {
 class LoadedModel {
 public:
     ~LoadedModel();
+    // Every device and mapped-host tensor the load committed (pinned dynamic Vision excluded).
+    [[nodiscard]] std::span<const WeightObject> weight_table() const noexcept;
 
     LoadedModel(const LoadedModel&)            = delete;
     LoadedModel& operator=(const LoadedModel&) = delete;

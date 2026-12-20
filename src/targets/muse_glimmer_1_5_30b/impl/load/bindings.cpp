@@ -298,7 +298,8 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, muse_glimmer::StartupFe
     // The token table is gathered row by row in place over PCIe.
     out.embedding = artifact::bind_tensor(binder, "text/embedding", kQ4, StorageLayout::AffineRowV1,
                                           {kVocabulary, kHidden}, TensorPlacement::MappedHost);
-    load_plan.materialization = binder.finish();
+    load_plan.materialization                = binder.finish();
+    load_plan.materialization.expose_weights = true;
     return load_plan;
 }
 
