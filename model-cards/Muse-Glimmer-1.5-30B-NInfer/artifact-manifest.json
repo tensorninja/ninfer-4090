@@ -1,0 +1,94 @@
+{
+  "schema": "ninfer.artifact-manifest",
+  "schema_version": 1,
+  "artifact": {
+    "filename": "muse_glimmer_1_5_30b.ninfer",
+    "bytes": 17798758656,
+    "sha256": "ec89e9e5122a0e83946686c9636e545edba7719af679fbe414053abde5af7563",
+    "container_version": 2,
+    "model_id": "muse-glimmer-1.5-30b",
+    "weights_id": "int4",
+    "target_key": "muse_glimmer_1_5_30b"
+  },
+  "source": {
+    "base": {
+      "repo_id": "meta-models/Muse-Glimmer-1.5-30B-INT4",
+      "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+      "license": "Apache-2.0"
+    },
+    "assistant": {
+      "repo_id": "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
+      "revision": "1966a87abdb368b106ae19d1382667ecf6d0b928",
+      "license": "Apache-2.0"
+    }
+  },
+  "conversion": {
+    "recipe_id": "muse_glimmer_1_5_30b-exact-v1",
+    "converter_repository": "https://github.com/tensorninja/ninfer-4090",
+    "converter_revision": "77fdee7032bd72933acfccc36fa3cdc1d8bc1bda",
+    "regions": [
+      "text",
+      "assistant",
+      "vision"
+    ],
+    "region_tensor_bytes": {
+      "text": 14364686336,
+      "assistant": 1750399488,
+      "vision": 1655198720
+    },
+    "assistant_dflash_config": {
+      "block_size": 16,
+      "mask_token_id": 201818,
+      "target_layer_ids": [
+        1,
+        13,
+        25,
+        37,
+        49
+      ],
+      "conv_kernel_size": 2,
+      "conv_group_size": 16,
+      "selector_rank": 256,
+      "selector_top_k": 16
+    },
+    "resources": {
+      "tokenizer.json": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+      "tokenizer_config.json": "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f",
+      "chat_template.jinja": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+      "generation_config.json": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
+      "processor_config.json": "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8"
+    }
+  },
+  "runtime": {
+    "repository": "https://github.com/tensorninja/ninfer-4090",
+    "minimum_revision": "dfb0cf43e134acc8471655ac6e80dbdc278ef638",
+    "cuda_architecture": "sm_89"
+  },
+  "inventory": {
+    "objects": 1522,
+    "tensors": 1517,
+    "resources": 5,
+    "formats": {
+      "BF16": 763,
+      "Q4G256_F16SO": 454,
+      "Q4G32_F16SM": 200,
+      "W8G32_F16S": 100
+    },
+    "layouts": {
+      "affine-n8-k128-v1": 653,
+      "affine-row-v1": 1,
+      "contiguous-le-v1": 763,
+      "row-split-k128-v1": 100
+    },
+    "encodings": {
+      "raw-bytes-v1": 5
+    },
+    "bytes": {
+      "tensor": 17770284544,
+      "resource": 28228195,
+      "object": 17798512739,
+      "payload_span": 17798512896,
+      "alignment": 157
+    }
+  }
+}

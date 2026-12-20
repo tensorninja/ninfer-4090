@@ -28,6 +28,16 @@ An artifact always holds the Text region and the five frontend resources. The Vi
 assistant regions are optional, and each is all or nothing. The registered product artifact
 holds both.
 
+The published artifact in
+[tensorninja2/Muse-Glimmer-1.5-30B-NInfer](https://huggingface.co/tensorninja2/Muse-Glimmer-1.5-30B-NInfer)
+is the default conversion of these revisions, with both regions, SHA-256
+`ec89e9e5122a0e83946686c9636e545edba7719af679fbe414053abde5af7563`. Download it instead of
+converting:
+
+```bash
+hf download tensorninja2/Muse-Glimmer-1.5-30B-NInfer muse_glimmer_1_5_30b.ninfer --local-dir models
+```
+
 ## 2. Storage profile
 
 | Source scheme | Artifact format | Layout | Objects |

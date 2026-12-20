@@ -30,6 +30,7 @@ semantics, including zero values.
 | Qwen3.6-35B-A3B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) | [model card](../model-cards/Qwen3.6-35B-A3B-NInfer/README.md) |
 | Inkling 2 Mini | `native` | [Hugging Face](https://huggingface.co/tensorninja2/Inkling-2-Mini-NInfer) | [model card](../model-cards/Inkling-2-Mini-NInfer/README.md) |
 | Qwen4-35B-A3B | `groupwise-int` | [Hugging Face](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer) | [model card](../model-cards/Qwen4-35B-A3B-NInfer/README.md) |
+| Muse Glimmer 1.5 30B | `int4` | [Hugging Face](https://huggingface.co/tensorninja2/Muse-Glimmer-1.5-30B-NInfer) | [model card](../model-cards/Muse-Glimmer-1.5-30B-NInfer/README.md) |
 
 The Qwen3.8-27B `groupwise-int` repository also holds `qwen3_8_27b.dflash2.ninfer`, the same
 artifact with the opt-in DFlash 2 drafter.
@@ -44,6 +45,11 @@ artifact with the opt-in DFlash 2 drafter.
 | `inkling-2-mini-decision-2` | Inkling 2 Mini | [Hugging Face](https://huggingface.co/tensorninja2/inkling-2-mini-decision-2) | [model card](../model-cards/inkling-2-mini-decision-2/README.md) |
 | `inkling-2-mini-decision-1` | Inkling 2 Mini | [Hugging Face](https://huggingface.co/tensorninja2/inkling-2-mini-decision-1) | [model card](../model-cards/inkling-2-mini-decision-1/README.md) |
 | `inkling-2-mini-embedding-1` | Inkling 2 Mini | [Hugging Face](https://huggingface.co/tensorninja2/inkling-2-mini-embedding-1) | [model card](../model-cards/inkling-2-mini-embedding-1/README.md) |
+| `qwen4-35b-a3b-caveman-1` | Qwen4-35B-A3B | [Hugging Face](https://huggingface.co/tensorninja2/qwen4-35b-a3b-caveman-1) | [model card](../model-cards/qwen4-35b-a3b-caveman-1/README.md) |
+| `qwen4-35b-a3b-decision-1` | Qwen4-35B-A3B | [Hugging Face](https://huggingface.co/tensorninja2/qwen4-35b-a3b-decision-1) | [model card](../model-cards/qwen4-35b-a3b-decision-1/README.md) |
+| `qwen4-35b-a3b-embedding-1` | Qwen4-35B-A3B | [Hugging Face](https://huggingface.co/tensorninja2/qwen4-35b-a3b-embedding-1) | [model card](../model-cards/qwen4-35b-a3b-embedding-1/README.md) |
+| `muse-glimmer-1.5-30b-caveman-1` | Muse Glimmer 1.5 30B | [Hugging Face](https://huggingface.co/tensorninja2/muse-glimmer-1.5-30b-caveman-1) | [model card](../model-cards/muse-glimmer-1.5-30b-caveman-1/README.md) |
+| `muse-glimmer-1.5-30b-decision-1` | Muse Glimmer 1.5 30B | [Hugging Face](https://huggingface.co/tensorninja2/muse-glimmer-1.5-30b-decision-1) | [model card](../model-cards/muse-glimmer-1.5-30b-decision-1/README.md) |
 
 ## Repository-local guides
 

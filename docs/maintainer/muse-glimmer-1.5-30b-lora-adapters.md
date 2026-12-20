@@ -3,10 +3,11 @@
 `muse-glimmer-1.5-30b/int4` serves generative, decision and embedding adapters from one pool. The
 [base artifact](muse-glimmer-1.5-30b-artifact.md) supplies the weights, tokenizer, image processor
 and DFlash-2 assistant. The adapter supplies decoder factors and, for decisions, a pointer head or,
-for embeddings, a linear embedding head. The test adapter `caveman-1` qualifies the generative
-path, and `muse-glimmer-1.5-30b-decision-1` the decision path. No trained embedding adapter exists
-yet, so the embedding qualification below uses synthetic adapters. Adapter training lives outside
-this repository.
+for embeddings, a linear embedding head. The test adapter `caveman-1`
+(`model-cards/muse-glimmer-1.5-30b-caveman-1`) qualifies the generative path, and
+`muse-glimmer-1.5-30b-decision-1` (`model-cards/muse-glimmer-1.5-30b-decision-1`) the decision
+path. No trained embedding adapter exists yet, so the embedding qualification below uses synthetic
+adapters. Adapter training lives outside this repository.
 
 ## Adapter format
 

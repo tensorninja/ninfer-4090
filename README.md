@@ -31,8 +31,9 @@ NInfer-4090 runs four models on one 24 GB NVIDIA GeForce RTX 4090:
   [Hugging Face](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer), and the Docker image
   runs it from a file you mount. [Qwen4-35B-A3B](#qwen4-35b-a3b)
 - **Muse Glimmer 1.5 30B**, Meta's dense 30B model trained in 4-bit, with image and video input and
-  DFlash-2 drafting, run on its trained INT4 weights, INT8 activations and 4-bit KV. You convert
-  its artifact from Meta's checkpoint. [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)
+  DFlash-2 drafting, run on its trained INT4 weights, INT8 activations and 4-bit KV. Its artifact is
+  on [Hugging Face](https://huggingface.co/tensorninja2/Muse-Glimmer-1.5-30B-NInfer), and the Docker
+  image runs it from a file you mount. [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)
 
 NInfer is a C++20/CUDA inference engine written from scratch, with no PyTorch, TensorRT, or
 llama.cpp underneath, and every kernel is tuned for these models on this one card. The default
@@ -69,25 +70,36 @@ the live prefill rate that NInfer streams while it reads the prompt.
 - **Embeddings on the same weights.** `POST /v1/embeddings` turns text and image items into
   Matryoshka vectors through an embedding adapter, in the same process that serves chat.
   [Three request types](#one-resident-model-three-request-types)
-- **Decision adapters for all three models.** `qwen3.8-27b-decision-2`, `inkling-2-mini-decision-2`
-  and `qwen4-35b-a3b-decision-1` are the current decision adapters. On the hard and devtools
-  panels the decision-2 adapters are 11.4 and 14.1 points more accurate than their decision-1
-  predecessors. On the same panels `qwen4-35b-a3b-decision-1` differs from
-  `qwen3.8-27b-decision-2` by +0.4 points [−1.1, +1.9].
-  [Decision-2 adapters](#decision-2-adapters) and
-  [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions)
-- **Eleven adapters on Hugging Face.** Qwen3.8-27B and Inkling 2 Mini each have a caveman test
+- **Decision adapters for all four models.** `qwen3.8-27b-decision-2`, `inkling-2-mini-decision-2`,
+  `qwen4-35b-a3b-decision-1` and `muse-glimmer-1.5-30b-decision-1` are the current decision
+  adapters. On the hard and devtools panels the decision-2 adapters are 11.4 and 14.1 points more
+  accurate than their decision-1 predecessors. On the same panels `qwen4-35b-a3b-decision-1`
+  differs from `qwen3.8-27b-decision-2` by +0.4 points [−1.1, +1.9], and
+  `muse-glimmer-1.5-30b-decision-1` is 2.5 points [+0.9, +4.0] ahead of `qwen3.8-27b-decision-2`.
+  [Decision-2 adapters](#decision-2-adapters),
+  [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions) and
+  [Muse Glimmer 1.5 30B adapters](#muse-glimmer-15-30b-adapters-and-decisions)
+- **Thirteen adapters on Hugging Face.** Qwen3.8-27B and Inkling 2 Mini each have a caveman test
   adapter, decision-1 and decision-2 adapters, and an embedding adapter. Qwen4-35B-A3B has a
-  caveman test adapter, its decision-1 adapter, and an embedding adapter. The Docker image serves
-  the four Qwen3.8-27B adapters.
+  caveman test adapter, its decision-1 adapter, and an embedding adapter. Muse Glimmer 1.5 30B has
+  a caveman test adapter and its decision-1 adapter. The Docker image serves the four Qwen3.8-27B
+  adapters.
   [Qwen3.8-27B adapters](#get-the-qwen38-27b-adapters),
-  [Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions) and
-  [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions)
+  [Inkling 2 Mini adapters](#inkling-2-mini-adapters-and-decisions),
+  [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions) and
+  [Muse Glimmer 1.5 30B adapters](#muse-glimmer-15-30b-adapters-and-decisions)
 
 ## Changelog
 
 Highlights of this fork, newest first. History before 2026-08-15 belongs to the upstream engine.
 
+- 2026-12-20: The Muse Glimmer 1.5 30B artifact is on Hugging Face as
+  [tensorninja2/Muse-Glimmer-1.5-30B-NInfer](https://huggingface.co/tensorninja2/Muse-Glimmer-1.5-30B-NInfer),
+  with the DFlash-2 assistant and Vision, and the adapters `muse-glimmer-1.5-30b-caveman-1` and
+  `muse-glimmer-1.5-30b-decision-1`. On the hard and devtools panels the decision adapter is 2.0
+  points [+0.6, +3.5] more accurate than `qwen4-35b-a3b-decision-1` and 2.5 points [+0.9, +4.0]
+  more accurate than `qwen3.8-27b-decision-2`, but it trails both on short states.
+  [Muse Glimmer 1.5 30B adapters](#muse-glimmer-15-30b-adapters-and-decisions)
 - 2026-12-20: Muse Glimmer 1.5 30B serves LoRA, decision and embedding adapters on its eight
   attention and MLP projections, from one pool with the same slots, routes and cache scoping as
   the other models. DFlash-2 runs with adapters; the assistant drafts on base weights. No trained
@@ -1046,8 +1058,9 @@ at 52.0 items/s, about 5,500 tokens/s; its tokenizer gives 106 tokens per item.
 
 You need an RTX 4090, a recent NVIDIA driver, and Docker with the NVIDIA Container Toolkit for
 the image, or CUDA 12.8 or newer for a native build. The image and the native build both contain
-Qwen3.8-27B and Inkling 2 Mini. This section runs Qwen3.8-27B. [Inkling 2 Mini](#inkling-2-mini)
-covers that model's download and how to run it.
+all four models. This section runs Qwen3.8-27B. [Inkling 2 Mini](#inkling-2-mini),
+[Qwen4-35B-A3B](#qwen4-35b-a3b) and [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) cover those
+models' downloads and how to run them.
 
 ### Download the base model
 
@@ -1061,6 +1074,7 @@ encoder, the MTP head, the tokenizer, and the chat template.
 | Qwen3.8-27B with the DFlash 2 drafter | [tensorninja2/Qwen3.8-27B-NInfer](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer) | `qwen3_8_27b.dflash2.ninfer` | 18.09 GiB |
 | Inkling 2 Mini | [tensorninja2/Inkling-2-Mini-NInfer](https://huggingface.co/tensorninja2/Inkling-2-Mini-NInfer) | `inkling2_mini.ninfer` | 18.80 GiB |
 | Qwen4-35B-A3B | [tensorninja2/Qwen4-35B-A3B-NInfer](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer) | `qwen4_35b_a3b.ninfer` | 31.34 GiB |
+| Muse Glimmer 1.5 30B | [tensorninja2/Muse-Glimmer-1.5-30B-NInfer](https://huggingface.co/tensorninja2/Muse-Glimmer-1.5-30B-NInfer) | `muse_glimmer_1_5_30b.ninfer` | 16.58 GiB |
 
 Download it into `models/`, where every command in this README expects it, and check its SHA-256:
 
@@ -1562,10 +1576,22 @@ KV runs on `fq4g32` (the default) or `bf16`. The context is 262,144 tokens by de
 ([Muse Glimmer 1.5 30B adapters](#muse-glimmer-15-30b-adapters-and-decisions)). Its numbers are
 under [Muse Glimmer 1.5 30B speed](#muse-glimmer-15-30b-speed).
 
-The default build includes it. No converted artifact is published; convert one from Meta's
-checkpoint and assistant (`meta-models/Muse-Glimmer-1.5-30B-INT4` and
-`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`). Conversion keeps every stored bit and runs in
-about six minutes on the 4090 host. The converter checks the checkpoints' pinned revisions:
+The default build includes it. Download the 16.58 GiB artifact, with the DFlash-2 assistant and
+Vision, from
+[tensorninja2/Muse-Glimmer-1.5-30B-NInfer](https://huggingface.co/tensorninja2/Muse-Glimmer-1.5-30B-NInfer)
+and check its SHA-256:
+
+```bash
+hf download tensorninja2/Muse-Glimmer-1.5-30B-NInfer muse_glimmer_1_5_30b.ninfer --local-dir models
+printf '%s  %s\n' \
+  ec89e9e5122a0e83946686c9636e545edba7719af679fbe414053abde5af7563 \
+  models/muse_glimmer_1_5_30b.ninfer | sha256sum --check
+```
+
+To build the file yourself, convert Meta's checkpoint and assistant
+(`meta-models/Muse-Glimmer-1.5-30B-INT4` and `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`).
+Conversion keeps every stored bit and runs in about six minutes on the 4090 host. The converter
+checks the checkpoints' pinned revisions:
 
 ```bash
 python3 -m tools.convert.muse_glimmer_1_5_30b.convert \
@@ -1598,8 +1624,24 @@ describes the mathematics, quantization and qualification, and the
 ### Muse Glimmer 1.5 30B adapters and decisions
 
 Muse Glimmer 1.5 30B serves generative, decision and embedding adapters from its own adapter
-directory. No trained adapter is published. Convert a PEFT directory into that directory and start
-the server on it:
+directory:
+
+| Adapter | What it does | File |
+|---|---|---|
+| [`muse-glimmer-1.5-30b-caveman-1`](https://huggingface.co/tensorninja2/muse-glimmer-1.5-30b-caveman-1) | Test adapter with no real-world use. The model answers in terse caveman speech with a pirate accent. Rank 16 on all eight sites. | `caveman-1.lora.ninfer`, 210 MB |
+| [`muse-glimmer-1.5-30b-decision-1`](https://huggingface.co/tensorninja2/muse-glimmer-1.5-30b-decision-1) | Current decision adapter. Rank-16 LoRA on all eight sites plus a pointer head, temperature 1.866. | `muse-glimmer-1.5-30b-decision-1.lora.ninfer`, 217 MB |
+
+```bash
+hf download tensorninja2/muse-glimmer-1.5-30b-caveman-1 caveman-1.lora.ninfer \
+  --local-dir lora/muse-glimmer-1.5-30b
+hf download tensorninja2/muse-glimmer-1.5-30b-decision-1 \
+  muse-glimmer-1.5-30b-decision-1.lora.ninfer --local-dir lora/muse-glimmer-1.5-30b
+./build-sm89/apps/ninfer-serve models/muse_glimmer_1_5_30b.ninfer --max-context 262144 \
+  --max-concurrency 8 --kv-capacity auto --spec dflash --draft-tokens 7 \
+  --lora-dir lora/muse-glimmer-1.5-30b --lora-slots 2
+```
+
+To serve your own adapter, convert its PEFT directory into the same directory:
 
 ```bash
 python3 -m tools.convert.muse_glimmer_1_5_30b.convert_lora --adapter "$peft" \
@@ -1625,14 +1667,19 @@ adapter 1.46 times faster than plain decode.
 A decision adapter keeps its bare name on `/v1/decisions` and `/typesafe/v1/systemone`, and an
 embedding adapter keeps its bare name on `/v1/embeddings`. Both run as prefill alone, without
 CUDA Graphs or DFlash. The images of one request's questions or embedding items share 4,096
-Vision rows, and a request that needs more is rejected. `muse-glimmer-1.5-30b-decision-1` is the
-decision adapter. It trained on the decision-2 mix and serves at temperature 1.866. On the hard and
-devtools panels it is 2.0 points [+0.6, +3.5] more accurate than `qwen4-35b-a3b-decision-1` and
-2.5 points [+0.9, +4.0] more accurate than `qwen3.8-27b-decision-2`. No trained embedding adapter
-exists yet, so NInfer qualifies that path with synthetic adapters against a cold-prefill floor.
-The [adapter reference](docs/maintainer/muse-glimmer-1.5-30b-lora-adapters.md) has the formats,
-sites, qualification and every decision panel, and
-[LoRA cost](docs/performance.md#muse-lora-adapters) has the measurements.
+Vision rows, and a request that needs more is rejected. No trained embedding adapter exists yet, so
+NInfer qualifies that path with synthetic adapters against a cold-prefill floor.
+
+`muse-glimmer-1.5-30b-decision-1` trained one epoch on the decision-2 mix from a cold start and
+serves at temperature 1.866. Scored through the server with `fq4g32` KV, on the hard and devtools
+panels it is 2.0 points [+0.6, +3.5] more accurate than `qwen4-35b-a3b-decision-1` and 2.5 points
+[+0.9, +4.0] more accurate than `qwen3.8-27b-decision-2`. On transfer-v4's short states it is 2.1
+and 3.0 points less accurate than those two, and it fails kev's short-state guards against both.
+It answered 2 of transfer-v9's 110 unknowable questions at 0.9 confidence or more. Its
+[card](model-cards/muse-glimmer-1.5-30b-decision-1/README.md) has every panel and the training
+recipe. The [adapter reference](docs/maintainer/muse-glimmer-1.5-30b-lora-adapters.md) has the
+formats, sites and qualification, and [LoRA cost](docs/performance.md#muse-lora-adapters) has
+the measurements.
 
 ## Dashboard and playgrounds
 
@@ -1720,9 +1767,10 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
   n-gram table. Against the FP32 checkpoint its stored weights score a mean KLD of 0.01999,
   against 0.01279 for the BF16 checkpoint. That misses the project's relative storage rule, as
   every 4-bit file measured does, Unsloth's UD-IQ4_NL included.
-- **Muse Glimmer 1.5 30B has no trained adapter yet, and always thinks.** Its decision and
-  embedding paths are qualified only with synthetic adapters. No artifact is published, so you
-  convert one from Meta's checkpoint. KV runs on `fq4g32` or `bf16` only. The 1,048,576-token run
+- **Muse Glimmer 1.5 30B always thinks and has no embedding adapter yet.** Its embedding path is
+  qualified only with synthetic adapters, and `muse-glimmer-1.5-30b-decision-1` trails the Qwen
+  decision adapters on short states. The Docker image does not download its artifact, so you
+  download it and mount it. KV runs on `fq4g32` or `bf16` only. The 1,048,576-token run
   used text alone, without the assistant or Vision, and the model stopped at its answer before the
   context filled. At the default `xhigh` effort a 3,072-token rollout spends every token on
   reasoning.
