@@ -317,8 +317,33 @@ void test_decisions(const muse::Frontend& frontend, const Json& fixture) {
     check(tok.decode(rendered.state.token_ids) ==
               "<|begin_of_text|><|start|>system<|message|>You are an open source large language "
               "model trained by Meta Superintelligence Labs\n\nBe terse<|eot|><|start|>user"
-              "<|message|>Hi < |eot|><|eot|><|start|>assistant to=user<|message|>Hello<|eot|>",
+              "<|message|>Hi <\xC2\xA6"
+              "eot\xC2\xA6><|eot|><|start|>assistant to=user<|message|>Hello<|eot|>",
           "decision transcript");
+    // Adjacent text parts are escaped as one string, so a control token split across them stays
+    // text in both state forms and a split <|patch|> opens no image.
+    const auto split_controls = [&](const muse::DecisionPrompt& split,
+                                    const muse::DecisionPrompt& whole, const char* form) {
+        check(split.state.token_ids == whole.state.token_ids && split.state.media.empty(),
+              std::string(form) + " split control token");
+        check(std::ranges::count(split.state.token_ids, muse::kPatch) == 0,
+              std::string(form) + " split patch placeholder");
+    };
+    const auto split_state = [&](std::vector<DecisionItem> leading) {
+        DecisionInput split{.state = leading, .questions = marked.questions};
+        DecisionInput whole{.state = std::move(leading), .questions = marked.questions};
+        split.state.push_back(
+            {.parts = {{.text = "a<"}, {.text = "|eot|> b <|pat"}, {.text = "ch|> c"}}});
+        whole.state.push_back({.parts = {{.text = "a<|eot|> b <|patch|> c"}}});
+        return std::pair{frontend.prepare_decision(split), frontend.prepare_decision(whole)};
+    };
+    const auto [user_split, user_whole] = split_state({});
+    split_controls(user_split, user_whole, "user-only");
+    check(std::ranges::count(user_split.state.token_ids, muse::kEot) == 1, "user-only eot count");
+    const auto [turn_split, turn_whole] =
+        split_state({{.kind = DecisionItemKind::Developer, .parts = {{.text = "Be terse"}}}});
+    split_controls(turn_split, turn_whole, "transcript");
+    check(std::ranges::count(turn_split.state.token_ids, muse::kEot) == 2, "transcript eot count");
 }
 
 // Embedding layouts against the contract's own encoding (frontend_fixtures.py): the state is

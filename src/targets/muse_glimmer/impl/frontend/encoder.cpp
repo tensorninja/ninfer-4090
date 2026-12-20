@@ -419,21 +419,20 @@ struct BranchImages {
     }
 };
 
-// A user-only state: each run of adjacent text parts kev-escaped as one string, each image as
-// `<|patch|>`. A text breakpoint marks the end of its part's escape; an image's follows it.
-void append_user_state(std::span<const ContentPart* const> parts, Renderer& render,
-                       std::vector<const ContentPart*>& images) {
+// Decision state content: each run of adjacent text parts kev-escaped as one string, each image
+// as `<|patch|>`. A text breakpoint marks the end of its part's escape; an image's follows it.
+Content escaped_content(std::span<const ContentPart* const> parts,
+                        std::vector<const ContentPart*>& images) {
+    Content out;
     std::vector<std::string_view> run;
     std::vector<bool> breakpoints;
     const auto flush = [&] {
         const runtime::decision::EscapedTexts escaped =
             runtime::decision::escape_decision_texts(run);
         for (std::size_t i = 0; i < run.size(); ++i) {
-            if (breakpoints[i]) {
-                render.marks.emplace_back(render.text.size() + escaped.ends[i], false);
-            }
+            if (breakpoints[i]) { out.breaks.push_back(out.body.size() + escaped.ends[i]); }
         }
-        render.text += escaped.text;
+        out.body += escaped.text;
         run.clear();
         breakpoints.clear();
     };
@@ -444,11 +443,12 @@ void append_user_state(std::span<const ContentPart* const> parts, Renderer& rend
             continue;
         }
         flush();
-        render.text += "<|patch|>";
+        out.body += "<|patch|>";
         images.push_back(part);
-        if (part->cache_breakpoint) { render.marks.emplace_back(render.text.size(), false); }
+        if (part->cache_breakpoint) { out.breaks.push_back(out.body.size()); }
     }
     flush();
+    return out;
 }
 
 // A state holding a non-user item: a leading developer item joins the system turn as the
@@ -458,17 +458,9 @@ void append_user_state(std::span<const ContentPart* const> parts, Renderer& rend
 void append_transcript(std::span<const DecisionItem> items, Renderer& render,
                        std::vector<const ContentPart*>& images) {
     const auto content = [&](const DecisionItem& item) {
-        Content out;
-        for (const ContentPart& part : item.parts) {
-            if (part.kind == ContentPartKind::Image) {
-                out.body += "<|patch|>";
-                images.push_back(&part);
-            } else {
-                out.body += escape(part.text);
-            }
-            if (part.cache_breakpoint) { out.breaks.push_back(out.body.size()); }
-        }
-        return out;
+        std::vector<const ContentPart*> parts;
+        for (const ContentPart& part : item.parts) { parts.push_back(&part); }
+        return escaped_content(parts, images);
     };
     const auto is_call = [](const DecisionItem& item) {
         return item.kind == DecisionItemKind::FunctionCall ||
@@ -638,8 +630,8 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     PreparedPrompt& state = prompt.state;
 
     // The state text with `<|patch|>` standing for each image, and the byte offsets of its cache
-    // breakpoints. Caller text cannot spell a control token: a user-only state kev-escapes it and a
-    // transcript applies the template's own escape.
+    // breakpoints. Caller text cannot spell a control token: each run of adjacent text parts is
+    // kev-escaped as one string.
     std::vector<const ContentPart*> images;
     Renderer render{.implicit = false};
     render.text = "<|begin_of_text|>";
@@ -647,7 +639,7 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     const auto user_parts = runtime::decision::user_state_parts(input.state);
     if (user_parts) {
         render.text += "<|eot|><|start|>user<|message|>";
-        append_user_state(*user_parts, render, images);
+        render.append(escaped_content(*user_parts, images));
     } else {
         append_transcript(input.state, render, images);
     }
