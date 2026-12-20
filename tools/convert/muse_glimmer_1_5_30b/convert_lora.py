@@ -16,7 +16,9 @@ is folded into ``B``, and a rank below a registered bank rank is zero-padded up 
 is stored as BF16.
 
 ``--decision-head <dir>/decision_head.safetensors`` makes a decision adapter whose pointer head
-reads the final RMSNorm's output (readout ``final_norm``).
+reads the final RMSNorm's output (readout ``final_norm``). ``--embedding-head
+<dir>/embedding_head.safetensors`` instead makes an embedding adapter whose linear head reads the
+same output at each item's ``<|end_of_text|>`` (:mod:`tools.convert.common.embedding_head`).
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from tools.artifact.container import TensorSpec as ArtifactTensorSpec
 from tools.artifact.layouts import encode_direct
 from tools.convert.common import conversion as family_conversion
 from tools.convert.common import decision_head as decision
+from tools.convert.common import embedding_head as embedding
 from tools.convert.muse_glimmer_1_5_30b import lora_inventory as inventory
 
 
@@ -287,9 +290,28 @@ def load_decision_head(path: Path, description: str | None = None,
         _reject(str(error))
 
 
+def load_embedding_head(path: Path, description: str | None = None,
+                        release_date: str | None = None) -> embedding.EmbeddingHead:
+    try:
+        return embedding.load_embedding_head(
+            path,
+            hidden=inventory.HIDDEN,
+            max_dim=inventory.HIDDEN,
+            readout=inventory.EMBEDDING_READOUT,
+            pooling_token=inventory.EMBEDDING_POOLING_TOKEN,
+            description=description,
+            release_date=release_date,
+        )
+    except ValueError as error:
+        _reject(str(error))
+
+
 def convert(adapter_dir: Path, out_path: Path,
-            decision_head: decision.DecisionHead | None = None) -> dict[str, object]:
+            decision_head: decision.DecisionHead | None = None,
+            embedding_head: embedding.EmbeddingHead | None = None) -> dict[str, object]:
     started = time.perf_counter()
+    if decision_head is not None and embedding_head is not None:
+        _reject("an adapter carries a decision head or an embedding head, not both")
     config = load_adapter_config(adapter_dir)
     weights = adapter_dir / _ADAPTER_WEIGHTS
     if not weights.is_file():
@@ -303,6 +325,8 @@ def convert(adapter_dir: Path, out_path: Path,
     )
     if decision_head is not None:
         specs += decision_head.specs()
+    if embedding_head is not None:
+        specs += embedding_head.specs()
     identity = ArtifactIdentity(inventory.MODEL_ID, inventory.WEIGHTS_ID)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     # A rejected adapter must not leave a discoverable partial file in the pool directory.
@@ -320,6 +344,10 @@ def convert(adapter_dir: Path, out_path: Path,
             for name, tensor in decision_head.tensors.items():
                 writer.write(name, encode_direct(tensor, "BF16"))
             writer.write(decision.METADATA_OBJECT, decision_head.metadata_bytes())
+        if embedding_head is not None:
+            for name, tensor in embedding_head.tensors.items():
+                writer.write(name, encode_direct(tensor, "BF16"))
+            writer.write(embedding.METADATA_OBJECT, embedding_head.metadata_bytes())
         writer.finish()
         statistics = family_conversion.object_statistics(writer.objects)
         temporary.replace(out_path)
@@ -330,7 +358,8 @@ def convert(adapter_dir: Path, out_path: Path,
         "recipe_id": inventory.RECIPE_ID,
         "source": {"adapter_path": str(adapter_dir),
                    "base_model_name_or_path": config.base_model_name},
-        "kind": "decision" if decision_head is not None else "generative",
+        "kind": ("decision" if decision_head is not None
+                 else "embedding" if embedding_head is not None else "generative"),
         "adapter": {
             "rank": config.storage_rank,
             "trained_rank": config.rank,
@@ -348,6 +377,10 @@ def convert(adapter_dir: Path, out_path: Path,
             {**decision_head.metadata, "head_source": str(decision_head.source),
              "head_source_dtype": decision_head.source_dtype}
             if decision_head is not None else None
+        ),
+        "embedding": (
+            {**embedding_head.metadata, "head_source": str(embedding_head.source)}
+            if embedding_head is not None else None
         ),
         "converter": {
             "revision": family_conversion.converter_revision(Path(__file__).resolve().parents[3]),
@@ -370,6 +403,8 @@ def main() -> None:
     parser.add_argument("--out", required=True, type=Path, help="output .lora.ninfer path")
     parser.add_argument("--decision-head", type=Path, default=None, metavar="PATH",
                         help=f"the trainer's {decision.HEAD_FILE}; makes a decision adapter")
+    parser.add_argument("--embedding-head", type=Path, default=None, metavar="PATH",
+                        help=f"the trainer's {embedding.HEAD_FILE}; makes an embedding adapter")
     parser.add_argument("--description", default=None,
                         help="model-card description (overrides the head's)")
     parser.add_argument("--release-date", default=None, metavar="YYYY-MM-DD",
@@ -377,13 +412,20 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=None,
                         help="calibrated pointer temperature (overrides the head's)")
     args = parser.parse_args()
-    if args.decision_head is None and (args.description is not None or args.release_date
-                                       or args.temperature is not None):
-        parser.error("--description, --release-date and --temperature need --decision-head")
+    if args.decision_head is not None and args.embedding_head is not None:
+        parser.error("--decision-head and --embedding-head are mutually exclusive")
+    has_head = args.decision_head is not None or args.embedding_head is not None
+    if not has_head and (args.description is not None or args.release_date):
+        parser.error("--description and --release-date need --decision-head or --embedding-head")
+    if args.decision_head is None and args.temperature is not None:
+        parser.error("--temperature needs --decision-head")
     head = (load_decision_head(args.decision_head, args.description, args.release_date,
                                args.temperature)
             if args.decision_head is not None else None)
-    report = convert(args.adapter, args.out, head)
+    embedding_head = (load_embedding_head(args.embedding_head, args.description,
+                                          args.release_date)
+                      if args.embedding_head is not None else None)
+    report = convert(args.adapter, args.out, head, embedding_head)
     adapter = report["adapter"]
     print(f"wrote {report['kind']} adapter {report['artifact']['path']} "
           f"({report['artifact']['bytes']} bytes)")
@@ -392,6 +434,11 @@ def main() -> None:
     print(f"  rank {adapter['rank']}{padded}  alpha {adapter['lora_alpha']}  "
           f"scale {adapter['folded_scale']}")
     print(f"  sites {', '.join(adapter['sites'])}")
+    if embedding_head is not None:
+        head_metadata = report["embedding"]
+        print(f"  embedding adapter  D {head_metadata['embedding_dim']}  "
+              f"widths {head_metadata['matryoshka_dims']}  "
+              f"release {head_metadata['release_date']}")
 
 
 if __name__ == "__main__":

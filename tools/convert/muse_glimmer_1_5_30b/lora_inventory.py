@@ -174,3 +174,8 @@ DECISION_DELIMITER_IDS: dict[str, int] = {
     "option_close": 200011,
     "decide": 200012,
 }
+
+# Embedding adapters: a linear head [D, 6656] plus bias reads the same final-norm output at each
+# item's pooling token, ``<|end_of_text|>`` (200001).
+EMBEDDING_READOUT = "final_norm"
+EMBEDDING_POOLING_TOKEN = "<|end_of_text|>"

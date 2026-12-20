@@ -12,11 +12,13 @@ from pathlib import Path
 
 import pytest
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 from tools.artifact import Artifact
 from tools.artifact.layouts import decode_direct
 from tools.convert.common import decision_head as decision
+from tools.convert.common import embedding_head as embedding
 from tools.convert.muse_glimmer_1_5_30b import convert_lora, lora_inventory as inventory
 from tools.convert.muse_glimmer_1_5_30b import make_synthetic_lora as synthetic
 
@@ -221,3 +223,61 @@ def test_decision_head_round_trips_with_the_final_norm_readout(tmp_path: Path) -
                                   base_model="")
     with pytest.raises(convert_lora.LoraConversionError, match="delimiter"):
         convert_lora.load_decision_head(head_path)
+
+
+def test_embedding_head_round_trips_with_the_final_norm_readout(tmp_path: Path) -> None:
+    sites = frozenset({"attention/value", "mlp/down"})
+    source = _source(tmp_path, kind="random", rank=16, sites=sites)
+    synthetic.write_embedding_head(source, dim=4096, seed=5, sigma=0.01)
+    head_path = source / embedding.HEAD_FILE
+    head = convert_lora.load_embedding_head(head_path, description="probe",
+                                            release_date="2026-12-20")
+    out = tmp_path / "embedder.lora.ninfer"
+    report = convert_lora.convert(source, out, embedding_head=head)
+    assert report["kind"] == "embedding"
+    assert report["adapter"]["sites"] == sorted(sites)
+    artifact = Artifact.open(out)
+    names = [obj.name for obj in artifact.objects]
+    assert names[-3:] == [embedding.WEIGHT_OBJECT, embedding.BIAS_OBJECT,
+                          embedding.METADATA_OBJECT]
+    assert not any(name.startswith("decision/") for name in names)
+    stored = load_file(str(head_path))
+    for key, name, shape in (("weight", embedding.WEIGHT_OBJECT, (4096, 6656)),
+                             ("bias", embedding.BIAS_OBJECT, (4096,))):
+        decoded = _decoded(artifact, name)
+        assert tuple(decoded.shape) == shape
+        assert torch.equal(decoded.view(torch.int16), stored[key].bfloat16().view(torch.int16))
+    metadata = json.loads(bytes(artifact.payload(artifact.find(embedding.METADATA_OBJECT))))
+    assert set(metadata) == embedding.METADATA_KEYS
+    assert (metadata["readout"], metadata["pooling_token"], metadata["hidden_size"]) == (
+        "final_norm", "<|end_of_text|>", 6656)
+    assert metadata["matryoshka_dims"] == [64, 128, 256, 512, 1024, 2048, 4096]
+    assert metadata["default_instruction"] == "Represent this document for retrieval."
+    assert (metadata["description"], metadata["release_date"]) == ("probe", "2026-12-20")
+
+
+@pytest.mark.parametrize(("field", "value"), [("readout", "final_mixer"),
+                                              ("pooling_token", "<|eot|>"),
+                                              ("hidden_size", "2048")])
+def test_embedding_head_off_contract_is_rejected(tmp_path: Path, field: str, value: str) -> None:
+    source = _source(tmp_path, kind="random", rank=16, sites=frozenset({"attention/value"}))
+    synthetic.write_embedding_head(source, dim=256, seed=5, sigma=0.01)
+    head_path = source / embedding.HEAD_FILE
+    with safe_open(str(head_path), framework="pt") as handle:
+        metadata = dict(handle.metadata())
+        tensors = {key: handle.get_tensor(key) for key in handle.keys()}
+    metadata[field] = value
+    save_file(tensors, str(head_path), metadata=metadata)
+    with pytest.raises(convert_lora.LoraConversionError, match=field):
+        convert_lora.load_embedding_head(head_path)
+
+
+def test_an_adapter_carries_one_head(tmp_path: Path) -> None:
+    source = _source(tmp_path, kind="random", rank=16, sites=frozenset({"attention/value"}))
+    synthetic.write_decision_head(source, seed=5, sigma=0.01, temperature=1.0)
+    synthetic.write_embedding_head(source, dim=256, seed=5, sigma=0.01)
+    with pytest.raises(convert_lora.LoraConversionError, match="not both"):
+        convert_lora.convert(
+            source, tmp_path / "both.lora.ninfer",
+            convert_lora.load_decision_head(source / decision.HEAD_FILE),
+            convert_lora.load_embedding_head(source / embedding.HEAD_FILE))

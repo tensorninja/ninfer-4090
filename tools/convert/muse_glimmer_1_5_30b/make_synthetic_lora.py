@@ -14,7 +14,7 @@ The output is a PEFT directory in the trainer's hand-off form, so fixtures exerc
 
 ``--layers`` confines the correction to those layers: every other layer gets the ``zero`` kind's
 factors, so its delta is exactly zero. ``--decision-head`` also writes a seeded pointer head in the
-trainer's hand-off form.
+trainer's hand-off form; ``--embedding-head D`` instead writes a seeded embedding head of D rows.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ import torch
 from safetensors.torch import save_file
 
 from tools.convert.common import decision_head as decision
+from tools.convert.common import embedding_head as embedding
 from tools.convert.muse_glimmer_1_5_30b import lora_inventory as inventory
 
 
@@ -163,6 +164,21 @@ def write_decision_head(out_dir: Path, seed: int, sigma: float, temperature: flo
     )
 
 
+def write_embedding_head(out_dir: Path, dim: int, seed: int, sigma: float) -> None:
+    embedding.write_synthetic_head(
+        out_dir / embedding.HEAD_FILE,
+        hidden=inventory.HIDDEN,
+        dim=dim,
+        readout=inventory.EMBEDDING_READOUT,
+        pooling_token=inventory.EMBEDDING_POOLING_TOKEN,
+        seed=seed,
+        sigma=sigma,
+        # The trainer's hand-off: power-of-two widths from 64 and its default instruction.
+        matryoshka_dims=[w for w in (64, 128, 256, 512, 1024, 2048) if w < dim] + [dim],
+        default_instruction="Represent this document for retrieval.",
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -182,13 +198,19 @@ def main() -> None:
                         help=f"also write a seeded pointer head ({decision.HEAD_FILE})")
     parser.add_argument("--head-sigma", type=float, default=0.01, help="pointer head stddev")
     parser.add_argument("--temperature", type=float, default=1.0, help="pointer head temperature")
+    parser.add_argument("--embedding-head", type=int, default=None, metavar="D",
+                        help=f"also write a seeded embedding head of D rows ({embedding.HEAD_FILE})")
     args = parser.parse_args()
+    if args.decision_head and args.embedding_head is not None:
+        parser.error("--decision-head and --embedding-head are mutually exclusive")
     site_keys = frozenset(args.sites) if args.sites else inventory.ALL_SITE_KEYS
     layers = frozenset(args.layers) if args.layers else None
     manifest = write_adapter(args.out, args.kind, args.rank, args.alpha, args.variant, args.seed,
                              site_keys, args.sigma, args.use_rslora, layers)
     if args.decision_head:
         write_decision_head(args.out, args.seed, args.head_sigma, args.temperature)
+    if args.embedding_head is not None:
+        write_embedding_head(args.out, args.embedding_head, args.seed, args.head_sigma)
     print(f"wrote {args.out}: {manifest['kind']} rank {manifest['rank']}, "
           f"{manifest['tensors']} tensors")
 
