@@ -448,6 +448,71 @@ decode_boundary(std::span<const std::uint8_t> bytes) {
     return valid != 0 ? std::optional<std::uint32_t>(frontier) : std::nullopt;
 }
 
+// ------------------------------------------------------------------------- decision states
+
+// Image kind `decision_state`: one decision state prefix of d tokens, where d is the whole state
+// or a prompt-cache breakpoint inside it: the global KV [0, d) and the target rings at d (no
+// assistant context), with no sampled token or turn checkpoint. Its key extends the chat key with
+// the delimiter profile, so an image of either kind fails the other kind's first identity
+// comparison. The frontier digest and the alias cover the canonical prefix [0, d) (tokens and the
+// processor identity of every image run inside it); the metadata names the decision adapter
+// whose weights the state encodes.
+[[nodiscard]] inline cache::Bytes
+decision_state_compatibility_key(std::span<const std::uint8_t> continuation_key) {
+    Writer out;
+    write_header(out, "muse-glimmer-decision-state-abi");
+    out.blob(continuation_key);
+    for (const std::string_view name : kDecisionDelimiterNames) { out.string(name); }
+    return std::move(out).finish();
+}
+
+[[nodiscard]] inline cache::Bytes decision_state_prefix(const PreparedPrompt& state,
+                                                        std::uint32_t depth) {
+    if (depth == 0 || depth > state.token_ids.size()) {
+        throw std::invalid_argument("decision state prefix depth is out of bounds");
+    }
+    return encode_prefix(std::span<const TokenId>(state.token_ids).first(depth),
+                         media_identity(state));
+}
+
+[[nodiscard]] inline std::string decision_state_alias(std::span<const std::uint8_t> decision_key,
+                                                      const PreparedPrompt& state,
+                                                      std::uint32_t depth) {
+    Writer canonical;
+    canonical.string("ninfer/muse_glimmer/decision-state-alias");
+    canonical.u32(kImageVersion);
+    canonical.blob(decision_key);
+    canonical.u32(depth);
+    canonical.blob(decision_state_prefix(state, depth));
+    return hex_alias("@decision/muse_glimmer/v1/", sha256(std::move(canonical).finish()));
+}
+
+struct DecisionStateMetadata {
+    std::uint32_t state_tokens = 0;
+    AdapterFingerprint adapter{};
+};
+
+[[nodiscard]] inline cache::Bytes encode_decision_state(const DecisionStateMetadata& metadata) {
+    Writer out;
+    write_header(out, "muse-glimmer-decision-state");
+    out.u32(metadata.state_tokens);
+    for (const std::uint8_t byte : metadata.adapter) { out.u8(byte); }
+    return std::move(out).finish();
+}
+
+[[nodiscard]] inline DecisionStateMetadata
+decode_decision_state(std::span<const std::uint8_t> bytes) {
+    Reader in(bytes);
+    read_header(in, "muse-glimmer-decision-state");
+    DecisionStateMetadata out{.state_tokens = in.u32()};
+    for (std::uint8_t& byte : out.adapter) { byte = in.u8(); }
+    in.finish();
+    if (out.state_tokens == 0) {
+        throw std::invalid_argument("decision state metadata names an empty state");
+    }
+    return out;
+}
+
 // ------------------------------------------------------------------------------- paged KV
 
 // One descriptor segment plus one segment per plane: a PageMajor plane payload is dense in

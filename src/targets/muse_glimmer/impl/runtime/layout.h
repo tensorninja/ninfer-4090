@@ -20,6 +20,7 @@
 #include "ninfer/types.h"
 #include "runtime/contract/kv_codec.h"
 #include "runtime/lora/slot_residency.h"
+#include <ninfer/targets/muse_glimmer/decision.h>
 #include <ninfer/targets/muse_glimmer/startup_features.h>
 
 #include <algorithm>
@@ -113,9 +114,9 @@ struct DecodeIngress {
 
 // Prefill ingress (I32): tokens [chunk], positions [chunk], then the selector, the ring commit
 // count of the chunk, the number of its columns that append to the assistant's context and the
-// bank slot of the lane's adapter.
+// bank slot of the lane's adapter; then a decision pass's segment table [2, S <= chunk].
 [[nodiscard]] inline std::int32_t prefill_io_ints(std::uint32_t prefill_chunk) noexcept {
-    return static_cast<std::int32_t>(2U * prefill_chunk + 4U);
+    return static_cast<std::int32_t>(4U * prefill_chunk + 4U);
 }
 
 // The DFlash-2 state. The assistant's context rings hold its per-layer K/V of the target taps
@@ -140,6 +141,9 @@ struct PersistentLayout {
     // ops::LogprobRecord [lanes * W]: the scores of a round's readout columns.
     LayoutRegion logprob_records;
     std::optional<AssistantLayout> assistant;
+    // With a decision head, FP32 [pointer_dim, kMaximumDecisionOptions, lanes]: the option keys of
+    // each lane's long branch, projected chunk by chunk.
+    std::optional<TensorRegion> decision_keys;
     std::size_t bytes = 0;
 };
 
@@ -214,6 +218,12 @@ template <class Text, class Assistant>
                                "muse glimmer pending assistant taps");
         assistant.flush_ingress =
             builder.add(sizeof(DecodeIngress), 256, "muse glimmer assistant flush ingress");
+    }
+    if (inputs.lora.has_decision_head) {
+        layout.decision_keys = builder.add_tensor(
+            DType::FP32,
+            {kDecisionPointerDim, static_cast<std::int32_t>(kMaximumDecisionOptions), lanes}, 256,
+            "muse glimmer decision long-branch keys");
     }
     layout.bytes = builder.finish(256, "muse glimmer persistent state");
     return layout;
@@ -535,6 +545,51 @@ template <class Variant>
     return builder.peak_bytes(256) + span_op_bytes<Variant>(inputs, 1, chunk, 1, 1) + 4096U;
 }
 
+// ------------------------------------------------------------------ decision buffers
+
+// The pointer-head scratch of one decision unit of at most `chunk` columns, above its span
+// buffers once the layers are done: the readout columns (decide queries, then option keys),
+// their query and key projections, the score table and the option probabilities.
+struct DecisionHeadScratch {
+    Tensor columns;       // I32 [chunk]
+    Tensor queries;       // FP32 [pointer_dim, chunk]
+    Tensor keys;          // FP32 [pointer_dim, chunk]
+    Tensor questions;     // I32 [3, chunk]
+    Tensor probabilities; // FP32 [max(chunk, kMaximumDecisionOptions)]
+};
+
+template <class Arena>
+[[nodiscard]] DecisionHeadScratch allocate_decision_head(Arena& arena, std::int32_t chunk) {
+    const std::int32_t options =
+        std::max(chunk, static_cast<std::int32_t>(kMaximumDecisionOptions));
+    DecisionHeadScratch out;
+    out.columns       = arena.alloc(DType::I32, {chunk});
+    out.queries       = arena.alloc(DType::FP32, {kDecisionPointerDim, chunk});
+    out.keys          = arena.alloc(DType::FP32, {kDecisionPointerDim, chunk});
+    out.questions     = arena.alloc(DType::I32, {3, chunk});
+    out.probabilities = arena.alloc(DType::FP32, {options});
+    return out;
+}
+
+// Workspace of a decision unit: its span of at most a chunk, then the larger of the layers' Op
+// workspaces (a branch pass's segmented attention included) and the pointer-head scratch.
+template <class Variant>
+[[nodiscard]] std::size_t decision_workspace_bytes(const PlanInputs& inputs) {
+    using Text       = typename Variant::TextConfig;
+    const auto chunk = static_cast<std::int32_t>(inputs.prefill_chunk);
+    WorkspaceLayoutBuilder builder;
+    (void)allocate_span<Variant>(builder, chunk, 1, 1);
+    const std::size_t span = builder.peak_bytes(256);
+    WorkspaceLayoutBuilder head;
+    (void)allocate_decision_head(head, chunk);
+    const std::size_t ops =
+        std::max({span_op_bytes<Variant>(inputs, 1, chunk, 1, 1),
+                  ops::gqa_attention_segmented_workspace_capacity_bytes(Text::query_heads,
+                                                                        inputs.codec.dtype, chunk),
+                  ops::causal_swa_segmented_workspace_capacity_bytes(chunk), head.peak_bytes(256)});
+    return span + ops + 4096U;
+}
+
 template <class Variant>
 [[nodiscard]] std::size_t workspace_bytes(const PlanInputs& inputs) {
     const auto lanes   = static_cast<std::int32_t>(inputs.max_concurrency);
@@ -544,7 +599,9 @@ template <class Variant>
                                       ? round_workspace_bytes<Variant>(inputs, batch)
                                       : span_workspace_bytes<Variant>(inputs, 1, 1, batch, batch));
     }
-    return std::max(prefill_workspace_bytes<Variant>(inputs), decode);
+    const std::size_t decision =
+        inputs.lora.has_decision_head ? decision_workspace_bytes<Variant>(inputs) : 0U;
+    return std::max({prefill_workspace_bytes<Variant>(inputs), decode, decision});
 }
 
 } // namespace ninfer::targets::muse_glimmer::detail

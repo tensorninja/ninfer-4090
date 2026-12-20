@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "runtime/decision/decision.h"
 #include "runtime/lora/slot_residency.h"
 #include <ninfer/targets/muse_glimmer/frontend.h>
 #include <ninfer/targets/muse_glimmer/runtime.h>
@@ -96,9 +97,9 @@ struct Package {
     static constexpr std::string_view model_id   = "muse-glimmer-1.5-30b";
     static constexpr std::string_view target_key = "muse_glimmer_1_5_30b";
     static constexpr std::string_view weights_id = "int4";
-    static constexpr bool supports_decisions     = false;
-    // Discovers generative adapters for its registered site table (impl/load/lora_bindings.cpp)
-    // and commits their slot bank at startup.
+    static constexpr bool supports_decisions     = true;
+    // Discovers generative and decision adapters for its registered site table
+    // (impl/load/lora_bindings.cpp) and commits their slot bank at startup.
     static constexpr bool supports_lora          = true;
     static constexpr bool supports_embeddings    = false;
     // Generation scores its output tokens on request (ExecutionOptions::logprobs).
@@ -109,7 +110,7 @@ struct Package {
     static constexpr bool supports_dflash_vision  = true;
     // Device memory automatic KV sizing leaves unplanned when the caller names none.
     static constexpr std::size_t automatic_kv_headroom_bytes = 1024ULL * 1024ULL * 1024ULL;
-    static constexpr DecisionLimits decision_limits          = {};
+    static constexpr DecisionLimits decision_limits          = runtime::decision::kLimits;
     // KV storage when the caller names none: the trained fractional Q4 global K/V.
     static constexpr KvCacheStorage default_kv_cache = KvCacheStorage::FractionalQ4Group32;
     // Presence of an optional region is decided by one probe object.

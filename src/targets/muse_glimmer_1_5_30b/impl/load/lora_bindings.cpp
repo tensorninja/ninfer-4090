@@ -84,11 +84,16 @@ const MuseSiteTable& site_table(WeightsProfile weights_profile) {
 } // namespace
 
 runtime::lora::PoolSpec lora_pool_spec(WeightsProfile weights_profile) {
-    return runtime::lora::PoolSpec{.model_id  = std::string(Package::model_id),
-                                   .sites     = site_table(weights_profile).table,
-                                   .unserved  = {},
-                                   .decision  = std::nullopt,
-                                   .embedding = std::nullopt};
+    return runtime::lora::PoolSpec{
+        .model_id = std::string(Package::model_id),
+        .sites    = site_table(weights_profile).table,
+        .unserved = {},
+        .decision =
+            runtime::lora::DecisionHeadSpec{.hidden      = DecisionConfig::hidden,
+                                            .pointer_dim = DecisionConfig::pointer_dim,
+                                            .readout     = muse_glimmer::kDecisionReadout,
+                                            .delimiters  = muse_glimmer::kDecisionDelimiterNames},
+        .embedding = std::nullopt};
 }
 
 RuntimeModelView::Lora bind_lora_view(runtime::lora::Bank& bank, WeightsProfile weights_profile) {

@@ -52,6 +52,7 @@ struct LeafTypes {
     using TextConfig                 = detail::TextConfig;
     using AssistantConfig            = detail::AssistantConfig;
     using VisionConfig               = detail::VisionConfig;
+    using DecisionConfig             = detail::DecisionConfig;
     using AttentionProjectionWeights = AttentionProjectionPayload;
     using FeedForwardWeights         = FeedForwardPayload;
     using AssistantProjectionWeights = AssistantProjectionPayload;

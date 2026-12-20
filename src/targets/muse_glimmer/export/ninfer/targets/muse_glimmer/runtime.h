@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -41,6 +42,8 @@ struct CapturedContinuation {
 };
 
 struct FamilyTypes {
+    using DecisionPrompt      = muse_glimmer::DecisionPrompt;
+    using DecisionOutcome     = muse_glimmer::DecisionOutcome;
     using PreparedPrompt      = muse_glimmer::PreparedPrompt;
     using OutputSession       = muse_glimmer::OutputSession;
     using PublishedOutput     = muse_glimmer::PublishedOutput;
@@ -121,9 +124,10 @@ public:
 };
 
 // The engine-internal fixed-lane execution surface of the Muse Glimmer family: Text generation
-// with prefix reuse and continuation tiers. The call contract is the Qwen3.8 family Program's
-// (src/targets/qwen3_8/export/ninfer/targets/qwen3_8/runtime.h) without its decision calls, which
-// the executor compiles only for packages that declare them.
+// with prefix reuse and continuation tiers, and System One decisions. The call contract is the
+// Qwen3.8 family Program's (src/targets/qwen3_8/export/ninfer/targets/qwen3_8/runtime.h),
+// including its LoRA residency and decision calls. Decisions need the LoRA pool, whose adapter
+// slots carry the pointer heads.
 template <class Variant>
 class Program {
 public:
@@ -171,7 +175,47 @@ public:
                                                                 PreparedPrompt&& prompt,
                                                                 RequestPlan<Variant>&& plan,
                                                                 runtime::TransientRegion transient);
+    // Advances a staged generation prefill or a decision by one unit.
     [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane);
+    // System One decisions: a prefill-only lane whose units are its state chunks, its distinct
+    // question images, branch passes and long-branch chunks. take_decision_lane returns the
+    // probabilities and, when the plan allows reuse, leaves the state [0, state_tokens) retained
+    // for a later decision of the same adapter and prompt-cache partition whose cache mode admits
+    // its frontier (runtime/decision/prompt_cache.h). A decision-state image
+    // (`@decision/muse_glimmer/v1/` aliases) holds a state prefix at one of the decision's cache
+    // boundaries and serves only a decision whose state begins with exactly that prefix under the
+    // same adapter. `capture_depths` are the interior boundaries this request builds (ascending);
+    // the state prefill captures an image at each, drained through
+    // take_captured_continuations_lane.
+    [[nodiscard]] RequestBasePlan<Variant>
+    plan_decision_base(const DecisionPrompt& prompt,
+                       const runtime::ResolvedDecisionOptions& options);
+    [[nodiscard]] RequestPlan<Variant>
+    plan_decision_for_lane(std::uint32_t lane, const DecisionPrompt& prompt,
+                           const RequestBasePlan<Variant>& base,
+                           std::span<const std::uint32_t> capture_depths);
+    [[nodiscard]] runtime::PrefillStepResult
+    start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt, RequestPlan<Variant>&& plan,
+                        runtime::TransientRegion transient);
+    [[nodiscard]] DecisionOutcome take_decision_lane(std::uint32_t lane);
+    [[nodiscard]] bool retained_lane_holds_decision(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::optional<std::string> decision_state_alias(const DecisionPrompt& prompt,
+                                                                  std::uint32_t depth) const;
+    [[nodiscard]] cache::ContinuationImage
+    export_decision_state_background(std::uint32_t lane) const;
+    [[nodiscard]] std::uint32_t
+    preflight_decision_state_metadata(const cache::SessionCandidateDescriptor& candidate,
+                                      const DecisionPrompt& prompt) const noexcept;
+    [[nodiscard]] std::uint32_t
+    preflight_decision_state(const cache::ContinuationImage& image, const DecisionPrompt& prompt,
+                             std::int32_t adapter,
+                             std::uint32_t* divergence_tokens = nullptr) const noexcept;
+    [[nodiscard]] std::shared_ptr<DecodedContinuation>
+    decode_decision_state(const cache::ContinuationImage& image) const;
+    [[nodiscard]] ContinuationRestoreFailure
+    import_decision_state_lane(std::uint32_t lane, const cache::ContinuationImage& image,
+                               const DecodedContinuation& decoded, const DecisionPrompt& prompt,
+                               std::int32_t adapter, runtime::KvPageFootprint entitlement) noexcept;
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
                  std::span<const runtime::RoundBudget> budgets);

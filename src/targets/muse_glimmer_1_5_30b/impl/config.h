@@ -80,6 +80,13 @@ struct AssistantConfig {
     static constexpr int selector_top_k  = 16;
 };
 
+// Decisions: a decision adapter's pointer head projects the final-norm hidden state of width
+// `hidden` to `pointer_dim` query and key rows. It rides in the adapter's LoRA slot.
+struct DecisionConfig {
+    static constexpr int pointer_dim = 256;
+    static constexpr int hidden      = TextConfig::hidden;
+};
+
 // The Vision tower, adapter and projection (config.json `vision_config`).
 struct VisionConfig {
     static constexpr int layers            = 50;

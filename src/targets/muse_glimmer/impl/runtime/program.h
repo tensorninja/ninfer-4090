@@ -34,7 +34,9 @@
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/swa.h"
 #include "ninfer/ops/token_logprobs.h"
+#include "runtime/branch_pack/branch_pack.h"
 #include "runtime/contract/logprob_rows.h"
+#include "runtime/decision/plan.h"
 #include "runtime/generation/speculative_stats.h"
 #include "runtime/lora/bank.h"
 #include "runtime/lora/slot_residency.h"
@@ -108,6 +110,8 @@ struct RequestBasePlanImpl {
     std::vector<std::uint32_t> publish_depths;
     image::MediaIdentity media;
     std::int32_t adapter = -1; // pool index, -1: the base weights
+    // A decision's packing and readout (decision_impl.h); null for generation.
+    std::shared_ptr<const runtime::decision::DecisionPlan> decision;
 };
 
 template <class Variant>
@@ -125,6 +129,7 @@ struct RequestPlanImpl {
     std::vector<std::uint32_t> capture_frontiers;
     std::vector<VisionBatch> vision;
     std::int32_t adapter = -1;
+    std::shared_ptr<const runtime::decision::DecisionPlan> decision;
 };
 
 // Decode graph envelopes: the largest execution frontier each captured profile serves (its global
@@ -229,6 +234,22 @@ struct DraftPending {
     std::uint32_t licensed = 0;
 };
 
+// A decision in progress on its lane (decision_impl.h): the prompt, its plan, the outcome so far
+// and the cursors of its units. `branch_rows` is the Vision output row of each distinct question
+// image once they are encoded.
+struct DecisionRun {
+    DecisionPrompt prompt;
+    std::shared_ptr<const runtime::decision::DecisionPlan> plan;
+    DecisionOutcome outcome;
+    std::uint32_t state_cursor = 0;
+    std::size_t next_pass      = 0;
+    std::size_t next_long      = 0;
+    std::uint32_t long_cursor  = 0;
+    std::uint32_t long_keys    = 0;
+    std::vector<std::uint32_t> branch_rows;
+    bool complete = false;
+};
+
 // One lane: its model continuation (KV pages, frontiers, ledger, turn checkpoint) and the request
 // it serves. The lane's rings live in the Program's persistent region at the lane index.
 struct LaneState {
@@ -265,6 +286,12 @@ struct LaneState {
     SpeculativeStats speculative;
     // Pool index of the adapter the lane executes or retains state under; -1 for the base weights.
     std::int32_t adapter = -1;
+
+    std::optional<DecisionRun> decision;
+    // The retained state is a decision state prefix (its ledger, no sampled token, no checkpoint)
+    // of the prompt-cache partition `decision_partition`; only a decision continues it.
+    bool decision_state = false;
+    std::string decision_partition;
 };
 
 // The per-lane synchronization of continuation transfers.
@@ -278,6 +305,12 @@ struct LaneEvents {
 // a decode graph with a pool) records the base leaves as the off side and the corrected leaves as
 // the on side of the graph's switch, which the host flips by whether any row selects an adapter.
 enum class LoraMode : std::uint8_t { Off, On, Switched };
+
+struct ImageRowRun {
+    std::int32_t column = 0;
+    std::int32_t row    = 0;
+    std::int32_t count  = 0;
+};
 
 // The rows and addressing of one forward span: W columns for each of B lanes.
 struct SpanControl {
@@ -315,6 +348,15 @@ struct SpanControl {
     LoraMode lora = LoraMode::Off;
     Tensor adapters;
     const runtime::lora::PoolEntry* occupant = nullptr;
+    // A decision branch pass: the segment table (I32 [2,S]) of its W columns, each segment
+    // continuing the lane's `segment_prefix` committed positions on its own. Its attention reads
+    // the rings and pages without writing them.
+    Tensor segments;
+    std::int32_t segment_prefix = 0;
+    // Question-image rows: each run copies `count` rows of `image_source` (BF16 [hidden, rows])
+    // from `row` on over the embeddings of columns [column, column + count).
+    std::span<const ImageRowRun> image_runs;
+    DeviceSpan image_source;
 };
 
 // Qualification hook (tests and parity tools): receives every layer's output residual (BF16
@@ -325,6 +367,12 @@ public:
     virtual ~SpanObserver()                                      = default;
     virtual void layer_output(int layer, const Tensor& residual) = 0;
     virtual void readout(const Tensor& logits)                   = 0;
+
+    // The final-norm readouts (BF16 [hidden, R]) a decision span feeds its pointer head: column c
+    // is position positions[c] of the sequence state + branch windows[c].
+    virtual void decision_readout(std::span<const std::int32_t> /*windows*/,
+                                  std::span<const std::int32_t> /*positions*/,
+                                  const Tensor& /*normed*/) {}
 };
 
 template <class Variant>
@@ -409,6 +457,12 @@ public:
                              .kv_heads     = static_cast<std::uint32_t>(Text::kv_heads),
                              .head_dim     = static_cast<std::uint32_t>(Text::head_dim),
                              .token_domain = static_cast<std::uint32_t>(Text::vocab_rows)});
+        decision_key = image::decision_state_compatibility_key(continuation_key);
+        if (layout.decision_keys) {
+            decision_keys = layout.decision_keys->bind(backing);
+            decision_host.emplace(sizeof(float) *
+                                  std::max<std::size_t>(prefill_chunk, kMaximumDecisionOptions));
+        }
         checkpoint_host.reserve(max_concurrency);
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
             checkpoint_host.emplace_back(lane_state_bytes(Geometry::window_rows));
@@ -507,7 +561,8 @@ public:
         const std::span<const TokenId> tokens(prompt.token_ids);
         // Retained state encodes the weights of the adapter that produced it; no other adapter
         // continues it.
-        if (base.reusable && state.retained && state.kv && state.adapter == base.adapter) {
+        if (base.reusable && state.retained && state.kv && !state.decision_state &&
+            state.adapter == base.adapter) {
             const auto& media = base.media;
             if (image::continues(tokens, state.ledger, state.execution_frontier, media,
                                  state.media)) {
@@ -677,7 +732,9 @@ public:
                     std::max(state.kv->mapped_page_count(), plan.kv_page_entitlement));
                 state.checkpoint = {};
             }
-            state.retained = false;
+            state.retained       = false;
+            state.decision_state = false;
+            state.decision_partition.clear();
             if (plan.adapter >= 0) { (void)lora_residency.slot_of(plan.adapter); } // resident
             state.adapter = plan.adapter;
             state.kv->materialize_tokens(prompt_tokens, device.stream);
@@ -726,6 +783,7 @@ public:
             throw std::logic_error("advance_prefill_lane requires a prefilling lane");
         }
         try {
+            if (lanes[lane].decision) { return advance_decision(lane); }
             return advance_prefill(lane);
         } catch (...) {
             try {
@@ -1317,6 +1375,9 @@ public:
         if (!lanes[lane].retained || !lanes[lane].kv) {
             throw std::invalid_argument("lane holds no retained session");
         }
+        if (lanes[lane].decision_state) {
+            throw std::invalid_argument("lane holds a decision state, not a chat session");
+        }
         if (binding.size() > image::kMaximumBinding) {
             throw std::invalid_argument("session snapshot model binding is too long");
         }
@@ -1369,6 +1430,41 @@ public:
         }
         return tokens;
     }
+
+    // -------------------------------------------------------------------------- decisions
+    // Defined in decision_impl.h.
+
+    [[nodiscard]] BasePlan plan_decision_base(const DecisionPrompt& prompt,
+                                              const runtime::ResolvedDecisionOptions& options);
+    [[nodiscard]] Plan plan_decision_for_lane(std::uint32_t lane, const DecisionPrompt& prompt,
+                                              const BasePlan& base_plan,
+                                              std::span<const std::uint32_t> capture_depths);
+    [[nodiscard]] runtime::PrefillStepResult
+    start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt, Plan&& plan_in,
+                        runtime::TransientRegion transient);
+    [[nodiscard]] DecisionOutcome take_decision_lane(std::uint32_t lane);
+
+    [[nodiscard]] bool retained_lane_holds_decision(std::uint32_t lane) const noexcept {
+        return has_retained_lane(lane) && lanes[lane].decision_state;
+    }
+
+    [[nodiscard]] std::optional<std::string> decision_state_alias(const DecisionPrompt& prompt,
+                                                                  std::uint32_t depth) const;
+    [[nodiscard]] cache::ContinuationImage
+    export_decision_state_background(std::uint32_t lane) const;
+    [[nodiscard]] std::uint32_t
+    preflight_decision_state_metadata(const cache::SessionCandidateDescriptor& candidate,
+                                      const DecisionPrompt& prompt) const;
+    [[nodiscard]] std::uint32_t preflight_decision_state(const cache::ContinuationImage& candidate,
+                                                         const DecisionPrompt& prompt,
+                                                         std::int32_t adapter,
+                                                         std::uint32_t* divergence) const;
+    [[nodiscard]] std::shared_ptr<DecodedContinuation>
+    decode_decision_state(const cache::ContinuationImage& candidate) const;
+    [[nodiscard]] ContinuationRestoreFailure
+    import_decision_state_lane(std::uint32_t lane, const cache::ContinuationImage& candidate,
+                               const DecodedContinuation& decoded, const DecisionPrompt& prompt,
+                               std::int32_t adapter, runtime::KvPageFootprint entitlement);
 
     // -------------------------------------------------------------------------- telemetry
 
@@ -1472,6 +1568,12 @@ public:
 
     // Continuation identity and transfers.
     cache::Bytes continuation_key;
+    // The key of decision-state images (continuation_image.h decision_state_compatibility_key).
+    cache::Bytes decision_key;
+    // With a decision head: each lane's long-branch option keys (layout.h decision_keys) and the
+    // pinned host copy of a unit's option probabilities.
+    Tensor decision_keys;
+    std::optional<PinnedHostBuffer> decision_host;
     // Turn-checkpoint lane states, one pinned buffer per lane, declared before the streams that
     // write them so the streams drain first on destruction.
     std::vector<PinnedHostBuffer> checkpoint_host;
@@ -1750,6 +1852,9 @@ private:
         state.pending   = PendingKind::None;
         state.lifecycle = Lifecycle::Empty;
         state.adapter   = -1;
+        state.decision.reset();
+        state.decision_state = false;
+        state.decision_partition.clear();
     }
 
     // A finished request. A reusable one leaves the lane retained: its pages through the
@@ -1978,7 +2083,7 @@ private:
         require_lane(lane);
         const LaneState& state       = lanes[lane];
         const std::uint32_t frontier = state.execution_frontier;
-        if (!state.retained || !state.kv || frontier == 0 ||
+        if (!state.retained || !state.kv || state.decision_state || frontier == 0 ||
             (state.ledger.size() != frontier && state.ledger.size() != frontier + 1U) ||
             (state.checkpoint.valid && state.checkpoint.frontier > frontier)) {
             throw std::logic_error("lane is not a complete exportable continuation");
@@ -2098,10 +2203,12 @@ private:
         state.prompt.reset();
         state.pending   = PendingKind::None;
         state.timings   = {};
-        state.reusable  = false;
-        state.retained  = true;
-        state.lifecycle = Lifecycle::Complete;
-        state.adapter   = adapter;
+        state.reusable       = false;
+        state.retained       = true;
+        state.lifecycle      = Lifecycle::Complete;
+        state.adapter        = adapter;
+        state.decision_state = false;
+        state.decision_partition.clear();
     }
 
     // Resolves the lane's pending round with its first `accepted` licensed tokens: a round at
@@ -2261,6 +2368,41 @@ private:
                                                   .logprobs = logprobs};
         return result;
     }
+
+    // Decision units (decision_impl.h).
+    [[nodiscard]] runtime::PrefillStepResult advance_decision(std::uint32_t lane);
+    [[nodiscard]] std::uint32_t decision_state_unit(std::uint32_t lane, DecisionRun& run);
+    void decision_pass_unit(std::uint32_t lane, DecisionRun& run,
+                            const runtime::branch_pack::Pass& pass);
+    [[nodiscard]] std::uint32_t decision_long_unit(std::uint32_t lane, DecisionRun& run);
+    void encode_branch_images(std::uint32_t lane, DecisionRun& run);
+    [[nodiscard]] bool decision_reads_images(const DecisionRun& run) const;
+    [[nodiscard]] std::vector<ImageRowRun>
+    branch_image_runs(const DecisionRun& run,
+                      std::span<const runtime::decision::ImageRun> runs) const;
+    [[nodiscard]] SpanControl
+    stage_decision_span(std::uint32_t lane, std::span<const TokenId> ids, std::uint32_t position,
+                        std::span<const runtime::branch_pack::Segment> segments);
+    // Runs one decision span and hands its final residual (BF16 [D,W]) with the span buffers to
+    // `readout` inside the span's workspace scope.
+    template <class Readout>
+    void run_decision_span(const SpanControl& span, Readout&& readout);
+    // The final norm of the readout `columns` of `x` (decide queries first), staged through the
+    // free span buffers: BF16 [D, columns] in `b.projected`.
+    [[nodiscard]] Tensor normed_readouts(const Tensor& x, SpanBuffers& b,
+                                         std::span<const std::int32_t> columns,
+                                         const Tensor& index_storage,
+                                         std::span<const std::int32_t> observed_windows,
+                                         std::span<const std::int32_t> observed_positions);
+    void score_options(const Tensor& queries, const Tensor& keys,
+                       std::span<const std::int32_t> questions, const Tensor& table_storage,
+                       const Tensor& probabilities_storage, float scale);
+    [[nodiscard]] runtime::lora::DecisionHeadPlanes decision_head(std::int32_t adapter) const;
+    // The lane's decision state prefix [0, depth) as a decision-state image.
+    [[nodiscard]] cache::ContinuationImage decision_state_image(std::uint32_t lane,
+                                                                std::uint32_t depth,
+                                                                PinnedTransferBuffer& transfer,
+                                                                cudaStream_t stream) const;
 
     [[nodiscard]] Tensor logical_positions_tensor(std::int32_t rows) const {
         auto* base = static_cast<std::uint8_t*>(ingress_device.data) +
@@ -2618,6 +2760,14 @@ private:
         if (span.vision) {
             span.vision->scatter(b.x, span.max_visible - span.width, span.max_visible, stream);
         }
+        const std::size_t row = static_cast<std::size_t>(kD) * sizeof(std::uint16_t);
+        for (const ImageRowRun& run : span.image_runs) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                static_cast<std::uint8_t*>(b.x.data) + static_cast<std::size_t>(run.column) * row,
+                static_cast<const std::uint8_t*>(span.image_source.data) +
+                    static_cast<std::size_t>(run.row) * row,
+                static_cast<std::size_t>(run.count) * row, cudaMemcpyDeviceToDevice, stream));
+        }
         for (int layer = 0; layer < Text::layers; ++layer) {
             if (Text::is_global(layer)) {
                 run_layer<true>(model.global[static_cast<std::size_t>(Text::global_index(layer))],
@@ -2677,7 +2827,23 @@ private:
         ops::qk_rmsnorm_rope(span.positions, kEps, Text::query_scale,
                              kGlobal ? 0.0F : Text::rope_theta, q4, k4, stream);
         Tensor out4 = b.attention.view({Text::head_dim, Text::query_heads, span.width, span.batch});
-        if constexpr (kGlobal) {
+        if (span.segments.data != nullptr) {
+            // A decision branch pass: every segment continues the committed state on its own,
+            // and nothing is written to the rings or pages.
+            const Tensor q3 = b.q.view({Text::head_dim, Text::query_heads, t});
+            const Tensor k3 = key.view({Text::head_dim, Text::kv_heads, t});
+            const Tensor v3 = value.view({Text::head_dim, Text::kv_heads, t});
+            Tensor out3     = b.attention.view({Text::head_dim, Text::query_heads, t});
+            if constexpr (kGlobal) {
+                ops::gqa_attention_segmented(q3, k3, v3, span.segments, span.selectors,
+                                             span.segment_prefix, kScale, global_view(slot),
+                                             workspace, out3, stream);
+            } else {
+                ops::causal_swa_segmented(
+                    q3, k3, v3, span.segments, span.selectors, span.segment_prefix, kScale,
+                    rings->layer_view(static_cast<std::uint32_t>(slot)), workspace, out3, stream);
+            }
+        } else if constexpr (kGlobal) {
             ops::gqa_attention(q4, k4, v4, span.positions, span.valid_columns, span.selectors,
                                kScale, global_view(slot), global_envelope(span.max_visible),
                                workspace, out4, stream);
