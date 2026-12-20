@@ -101,7 +101,7 @@ def wait_for_server(base_url: str, process: subprocess.Popen[str], timeout: floa
             raise SmokeFailure(f"ninfer-serve exited during startup with code {process.returncode}")
         try:
             status, _, body = http(base_url, "GET", "/health")
-            if status == 200 and body == {"status": "ok"}:
+            if status == 200 and isinstance(body, dict) and body.get("status") == "ok":
                 return
         except OSError:
             pass
