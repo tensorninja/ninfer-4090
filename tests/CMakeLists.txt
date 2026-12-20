@@ -601,6 +601,14 @@ if(NINFER_BUILD_MUSE_GLIMMER_1_5_30B)
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_muse_glimmer_1_5_30b_decision_real_test PROPERTIES
     SKIP_RETURN_CODE 77)
+  # Embeddings through the public Engine: packed vs alone, long items, Matryoshka widths, image
+  # items, admission merging, chat (plain and DFlash-2) beside embeddings, and adapter kinds.
+  # Opt-in through NINFER_MUSE_GLIMMER_WEIGHTS and NINFER_MUSE_GLIMMER_LORA_EMBEDDING_POOL.
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_embedding_real_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_engine_embedding_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_embedding_real_test PROPERTIES
+    SKIP_RETURN_CODE 77)
   # Decision readouts for tools.parity.muse_glimmer_1_5_30b.decision (not a ctest).
   add_executable(ninfer_muse_glimmer_1_5_30b_decision_runner
     targets/muse_glimmer_1_5_30b/decision_runner.cpp)
@@ -609,6 +617,16 @@ if(NINFER_BUILD_MUSE_GLIMMER_1_5_30B)
     ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
     ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
   target_link_libraries(ninfer_muse_glimmer_1_5_30b_decision_runner PRIVATE ninfer_engine
+    ninfer_muse_glimmer_frontend CUDA::cudart)
+  # Embedding head outputs and hidden vectors for tools.parity.muse_glimmer_1_5_30b.embedding
+  # (not a ctest).
+  add_executable(ninfer_muse_glimmer_1_5_30b_embedding_runner
+    targets/muse_glimmer_1_5_30b/embedding_runner.cpp)
+  ninfer_internal_includes(ninfer_muse_glimmer_1_5_30b_embedding_runner)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_embedding_runner PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  target_link_libraries(ninfer_muse_glimmer_1_5_30b_embedding_runner PRIVATE ninfer_engine
     ninfer_muse_glimmer_frontend CUDA::cudart)
   # Teacher-forced Program logits for tools/parity/muse_glimmer_1_5_30b/score.py.
   add_executable(ninfer_muse_glimmer_1_5_30b_program_runner
