@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <span>
 #include <stdexcept>
 
 namespace {
@@ -255,6 +256,70 @@ void test_output(const muse::Frontend& frontend, const Json& fixture) {
               session.commit_preview().empty(),
           "truncated tool leaked");
 }
+
+// Decision layouts against the contract's own encoding (frontend_fixtures.py): every text
+// kev-escaped and encoded alone with added-token parsing. A state split at "\n\n" into user items
+// joins back.
+void test_decisions(const muse::Frontend& frontend, const Json& fixture) {
+    for (const auto& record : fixture.at("decisions")) {
+        DecisionInput input;
+        const std::string state = record.at("state");
+        const auto split        = state.find("\n\n");
+        for (const std::string& text :
+             split == std::string::npos
+                 ? std::vector<std::string>{state}
+                 : std::vector<std::string>{state.substr(0, split), state.substr(split + 2)}) {
+            input.state.push_back({.parts = {{.text = text}}});
+        }
+        for (const auto& question : record.at("questions")) {
+            input.questions.push_back(
+                {.instructions = {{.text = question.at("instructions").get<std::string>()}},
+                 .options      = question.at("options").get<std::vector<std::string>>()});
+        }
+        const muse::DecisionPrompt prompt = frontend.prepare_decision(input);
+        check(prompt.state.token_ids == record.at("state_ids").get<Ids>(), "decision state ids");
+        check(prompt.state_tokens() == prompt.state.token_ids.size(), "decision state length");
+        const auto& branches = record.at("branches");
+        check(prompt.branches.size() == branches.size(), "decision branch count");
+        for (std::size_t i = 0; i < branches.size(); ++i) {
+            const DecisionBranch& branch = prompt.branches[i];
+            const Ids ids(prompt.branch_tokens.begin() + branch.begin,
+                          prompt.branch_tokens.begin() + branch.begin + branch.length);
+            check(ids == branches[i].at("ids").get<Ids>(), "decision branch ids");
+            check(branch.option_readouts ==
+                      branches[i].at("options").get<std::vector<std::uint32_t>>(),
+                  "decision option readouts");
+        }
+    }
+    // A text breakpoint snaps back to the last token ending inside its part.
+    DecisionInput marked;
+    marked.state.push_back(
+        {.parts = {{.text = "alpha beta", .cache_breakpoint = true}, {.text = " gamma"}}});
+    marked.questions.push_back({.instructions = {{.text = "q"}}, .options = {"a", "b"}});
+    const muse::DecisionPrompt prompt = frontend.prepare_decision(marked);
+    const auto& tok                   = frontend.tokenizer();
+    const auto opening                = frontend.prepare_decision(
+        {.state = {{.parts = {{.text = "alpha beta"}}}}, .questions = marked.questions});
+    check(
+        prompt.cache_breakpoints == std::vector<std::uint32_t>{static_cast<std::uint32_t>(
+                                        opening.state.token_ids.size())} &&
+            tok.decode(std::span(prompt.state.token_ids).subspan(opening.state.token_ids.size())) ==
+                " gamma",
+        "decision text breakpoint");
+    // A transcript closes every turn and keeps the compact system turn.
+    DecisionInput transcript;
+    transcript.state.push_back(
+        {.kind = DecisionItemKind::Developer, .parts = {{.text = "Be terse"}}});
+    transcript.state.push_back({.parts = {{.text = "Hi <|eot|>"}}});
+    transcript.state.push_back({.kind = DecisionItemKind::Assistant, .parts = {{.text = "Hello"}}});
+    transcript.questions = marked.questions;
+    const auto rendered  = frontend.prepare_decision(transcript);
+    check(tok.decode(rendered.state.token_ids) ==
+              "<|begin_of_text|><|start|>system<|message|>You are an open source large language "
+              "model trained by Meta Superintelligence Labs\n\nBe terse<|eot|><|start|>user"
+              "<|message|>Hi < |eot|><|eot|><|start|>assistant to=user<|message|>Hello<|eot|>",
+          "decision transcript");
+}
 } // namespace
 
 int main() try {
@@ -276,6 +341,7 @@ int main() try {
     const auto fixture =
         Json::parse(read(NINFER_SOURCE_DIR "/tests/fixtures/muse_glimmer_frontend.json"));
     test_encoder(frontend, fixture);
+    test_decisions(frontend, fixture);
     if (const auto* root = std::getenv("NINFER_MUSE_GLIMMER_VISION_FIXTURES")) {
         const auto batch = read(std::filesystem::path(root) / "batch.mkv");
         PromptInput input;

@@ -16,6 +16,7 @@ from safetensors.torch import load_file, save_file
 
 from tools.artifact import Artifact
 from tools.artifact.layouts import decode_direct
+from tools.convert.common import decision_head as decision
 from tools.convert.muse_glimmer_1_5_30b import convert_lora, lora_inventory as inventory
 from tools.convert.muse_glimmer_1_5_30b import make_synthetic_lora as synthetic
 
@@ -182,3 +183,41 @@ def test_zero_adapter_stores_zero_b(tmp_path: Path) -> None:
     for layer in range(52):
         assert not bool(_decoded(artifact, inventory.b_object_name(layer, site)).any())
         assert bool(_decoded(artifact, inventory.a_object_name(layer, site)).any())
+
+
+def test_decision_head_round_trips_with_the_final_norm_readout(tmp_path: Path) -> None:
+    source = _source(tmp_path, kind="random", rank=16, sites=frozenset({"attention/value"}))
+    synthetic.write_decision_head(source, seed=5, sigma=0.01, temperature=1.37)
+    head_path = source / decision.HEAD_FILE
+    head = convert_lora.load_decision_head(head_path, description="probe",
+                                           release_date="2026-12-19")
+    out = tmp_path / "decision.lora.ninfer"
+    report = convert_lora.convert(source, out, head)
+    assert report["kind"] == "decision"
+    artifact = Artifact.open(out)
+    names = [obj.name for obj in artifact.objects]
+    assert names[-5:] == [name for name, _ in decision.head_tensors(6656)] + ["decision/metadata"]
+    stored = load_file(str(head_path))
+    for key, name in decision.HANDOFF_OBJECTS.items():
+        assert torch.equal(_decoded(artifact, name).view(torch.int16),
+                           stored[key].bfloat16().view(torch.int16))
+    metadata = json.loads(bytes(artifact.payload(artifact.find("decision/metadata"))))
+    assert set(metadata) == decision.METADATA_KEYS
+    assert metadata["readout"] == "final_norm"
+    assert metadata["hidden_size"] == 6656
+    assert metadata["delimiters"] == inventory.DECISION_DELIMITERS
+    assert metadata["temperature"] == float(torch.tensor(1.37, dtype=torch.float32))
+    assert (metadata["description"], metadata["release_date"]) == ("probe", "2026-12-19")
+
+    # A head trained against a final-mixer readout or other delimiters does not convert here.
+    decision.write_synthetic_head(head_path, hidden=6656, readout="final_mixer",
+                                  delimiters=inventory.DECISION_DELIMITERS, seed=5, sigma=0.01,
+                                  temperature=1.0, base_model="")
+    with pytest.raises(convert_lora.LoraConversionError, match="readout"):
+        convert_lora.load_decision_head(head_path)
+    shifted = {**inventory.DECISION_DELIMITERS, "decide": "<|reserved_special_token_13|>"}
+    decision.write_synthetic_head(head_path, hidden=6656, readout="final_norm",
+                                  delimiters=shifted, seed=5, sigma=0.01, temperature=1.0,
+                                  base_model="")
+    with pytest.raises(convert_lora.LoraConversionError, match="delimiter"):
+        convert_lora.load_decision_head(head_path)

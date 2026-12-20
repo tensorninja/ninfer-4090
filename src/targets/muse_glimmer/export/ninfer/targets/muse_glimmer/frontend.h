@@ -5,6 +5,7 @@
 #include "runtime/contract/types.h"
 #include "text/byte_level_bpe.h"
 #include "text/python_json.h"
+#include <ninfer/targets/muse_glimmer/decision.h>
 
 #include <memory>
 #include <optional>
@@ -89,6 +90,12 @@ public:
     prepare(PromptInput input, std::optional<std::string_view> current_date = std::nullopt) const;
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> ids,
                                                 bool allow_prefix_identity = true) const;
+    // A System One decision (runtime/decision/decision.h): the state row [<|begin_of_text|>,
+    // compact system turn, ...]. A user-only state continues an open user turn with its items'
+    // text kev-escaped and encoded with added-token parsing, as the trainer encodes it; any other
+    // state renders its items as the chat template renders their messages, each turn closed.
+    // Images become `<|image_start|>`, one `<|patch|>` per row and `<|image_end|>`.
+    [[nodiscard]] DecisionPrompt prepare_decision(const DecisionInput& input) const;
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input) const;
     [[nodiscard]] std::uint32_t count_text_tokens(std::string_view text) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
@@ -102,6 +109,7 @@ private:
     std::shared_ptr<const text::BytePairTokenizer> tokenizer_;
     bool vision_enabled_;
     std::uint32_t vision_max_tokens_;
+    runtime::decision::Delimiters delimiters_;
 };
 
 } // namespace ninfer::targets::muse_glimmer

@@ -14,6 +14,9 @@ dropped.
 Two transforms happen here and nowhere else: ``alpha / r`` (or ``alpha / sqrt(r)`` under rsLoRA)
 is folded into ``B``, and a rank below a registered bank rank is zero-padded up to it. Everything
 is stored as BF16.
+
+``--decision-head <dir>/decision_head.safetensors`` makes a decision adapter whose pointer head
+reads the final RMSNorm's output (readout ``final_norm``).
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from tools.artifact import ArtifactIdentity, ArtifactWriter
 from tools.artifact.container import TensorSpec as ArtifactTensorSpec
 from tools.artifact.layouts import encode_direct
 from tools.convert.common import conversion as family_conversion
+from tools.convert.common import decision_head as decision
 from tools.convert.muse_glimmer_1_5_30b import lora_inventory as inventory
 
 
@@ -265,7 +269,26 @@ def build_site_tensors(entries: dict[tuple[int, str], ModuleFactors], layer: int
     return padded_a, padded_b
 
 
-def convert(adapter_dir: Path, out_path: Path) -> dict[str, object]:
+def load_decision_head(path: Path, description: str | None = None,
+                       release_date: str | None = None, temperature: float | None = None
+                       ) -> decision.DecisionHead:
+    try:
+        return decision.load_decision_head(
+            path,
+            hidden=inventory.HIDDEN,
+            readout=inventory.DECISION_READOUT,
+            delimiters=inventory.DECISION_DELIMITERS,
+            delimiter_ids=inventory.DECISION_DELIMITER_IDS,
+            description=description,
+            release_date=release_date,
+            temperature=temperature,
+        )
+    except ValueError as error:
+        _reject(str(error))
+
+
+def convert(adapter_dir: Path, out_path: Path,
+            decision_head: decision.DecisionHead | None = None) -> dict[str, object]:
     started = time.perf_counter()
     config = load_adapter_config(adapter_dir)
     weights = adapter_dir / _ADAPTER_WEIGHTS
@@ -278,6 +301,8 @@ def convert(adapter_dir: Path, out_path: Path) -> dict[str, object]:
         ArtifactTensorSpec(spec.name, spec.shape, spec.format, spec.layout)
         for spec in inventory.build_tensor_specs(config.storage_rank, site_keys)
     )
+    if decision_head is not None:
+        specs += decision_head.specs()
     identity = ArtifactIdentity(inventory.MODEL_ID, inventory.WEIGHTS_ID)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     # A rejected adapter must not leave a discoverable partial file in the pool directory.
@@ -291,6 +316,10 @@ def convert(adapter_dir: Path, out_path: Path) -> dict[str, object]:
                 a, b = build_site_tensors(entries, layer, site, config)
                 writer.write(inventory.a_object_name(layer, site), encode_direct(a, "BF16"))
                 writer.write(inventory.b_object_name(layer, site), encode_direct(b, "BF16"))
+        if decision_head is not None:
+            for name, tensor in decision_head.tensors.items():
+                writer.write(name, encode_direct(tensor, "BF16"))
+            writer.write(decision.METADATA_OBJECT, decision_head.metadata_bytes())
         writer.finish()
         statistics = family_conversion.object_statistics(writer.objects)
         temporary.replace(out_path)
@@ -301,7 +330,7 @@ def convert(adapter_dir: Path, out_path: Path) -> dict[str, object]:
         "recipe_id": inventory.RECIPE_ID,
         "source": {"adapter_path": str(adapter_dir),
                    "base_model_name_or_path": config.base_model_name},
-        "kind": "generative",
+        "kind": "decision" if decision_head is not None else "generative",
         "adapter": {
             "rank": config.storage_rank,
             "trained_rank": config.rank,
@@ -315,6 +344,11 @@ def convert(adapter_dir: Path, out_path: Path) -> dict[str, object]:
             "stored_parameters": inventory.parameter_count(config.storage_rank, site_keys),
             "trained_parameters": inventory.parameter_count(config.rank, site_keys),
         },
+        "decision": (
+            {**decision_head.metadata, "head_source": str(decision_head.source),
+             "head_source_dtype": decision_head.source_dtype}
+            if decision_head is not None else None
+        ),
         "converter": {
             "revision": family_conversion.converter_revision(Path(__file__).resolve().parents[3]),
             "environment": family_conversion.environment(torch.device("cpu")),
@@ -334,8 +368,22 @@ def main() -> None:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--adapter", required=True, type=Path, help="PEFT adapter directory")
     parser.add_argument("--out", required=True, type=Path, help="output .lora.ninfer path")
+    parser.add_argument("--decision-head", type=Path, default=None, metavar="PATH",
+                        help=f"the trainer's {decision.HEAD_FILE}; makes a decision adapter")
+    parser.add_argument("--description", default=None,
+                        help="model-card description (overrides the head's)")
+    parser.add_argument("--release-date", default=None, metavar="YYYY-MM-DD",
+                        help="model-card release date (default: the head's, else today in UTC)")
+    parser.add_argument("--temperature", type=float, default=None,
+                        help="calibrated pointer temperature (overrides the head's)")
     args = parser.parse_args()
-    report = convert(args.adapter, args.out)
+    if args.decision_head is None and (args.description is not None or args.release_date
+                                       or args.temperature is not None):
+        parser.error("--description, --release-date and --temperature need --decision-head")
+    head = (load_decision_head(args.decision_head, args.description, args.release_date,
+                               args.temperature)
+            if args.decision_head is not None else None)
+    report = convert(args.adapter, args.out, head)
     adapter = report["adapter"]
     print(f"wrote {report['kind']} adapter {report['artifact']['path']} "
           f"({report['artifact']['bytes']} bytes)")

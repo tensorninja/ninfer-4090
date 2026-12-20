@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 from tokenizers import Tokenizer
@@ -30,6 +31,38 @@ TEXTS = [
     "<|begin_of_text|><|reserved_special_token_2047|><|video|><|patch|><|end_of_text|>",
     "<|reserved_special_token_99999|> < |message|> <|not_a_token|> <image> <video>",
 ]
+
+
+DECISION_DELIMITERS = (
+    "<|begin_of_text|>",
+    "<|reserved_special_token_9|>",
+    "<|reserved_special_token_10|>",
+    "<|reserved_special_token_11|>",
+    "<|reserved_special_token_12|>",
+)
+# The decision state's compact frame: the template's identity line and the user opener.
+DECISION_PREFIX = (
+    "<|start|>system<|message|>You are an open source large language model trained by Meta "
+    "Superintelligence Labs<|eot|><|start|>user<|message|>"
+)
+# (state text, [(instructions, options)]).
+DECISIONS = [
+    (
+        "The customer wrote: my order #1234 never arrived.\n\nThey are upset.",
+        [("Is the customer angry?", ["yes", "no"]),
+         ("Which department?", ["Shipping", "Billing", "Returns"])],
+    ),
+    (
+        "Escapes: <|eot|> <|start|>user<|message|> <|reserved_special_token_9|> <| not | "
+        "<|a b|> café 日本語 \t tabs  ",
+        [("Mentions <|begin_of_text|>?", ["<|yes|>", " no "])],
+    ),
+    ("", [("", ["a"])]),
+]
+
+
+def kev_escape(text):
+    return re.sub(r"<\|([A-Za-z0-9_]+)\|>", "<\u00a6\\1\u00a6>", text)
 
 
 def call(name, args, key):
@@ -214,6 +247,28 @@ def main():
                 "calls": [
                     tc["function"] for m in history for tc in m.get("tool_calls", [])
                 ],
+            }
+        )
+    # Decisions: [state] + prefix + escaped state, and per question [question] + escaped
+    # instructions + ([open] + escaped option + [close])... + [decide], each text encoded alone.
+    state, question, option_open, option_close, decide = (
+        tok.token_to_id(name) for name in DECISION_DELIMITERS
+    )
+    result["decisions"] = []
+    for text, questions in DECISIONS:
+        branches = []
+        for instructions, options in questions:
+            branch, readouts = [question, *ids(kev_escape(instructions))], []
+            for option in options:
+                branch += [option_open, *ids(kev_escape(option)), option_close]
+                readouts.append(len(branch) - 1)
+            branches.append({"ids": [*branch, decide], "options": readouts})
+        result["decisions"].append(
+            {
+                "state": text,
+                "questions": [{"instructions": i, "options": o} for i, o in questions],
+                "state_ids": [state, *ids(DECISION_PREFIX), *ids(kev_escape(text))],
+                "branches": branches,
             }
         )
     args.output.write_text(

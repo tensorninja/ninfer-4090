@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <stdexcept>
 #include <utility>
 
@@ -48,6 +49,18 @@ Frontend::Frontend(FrontendResources resources, bool vision_enabled,
                                         spelling);
         }
     }
+    // The state delimiter is <|begin_of_text|>; the others are reserved tokens 9 to 12.
+    constexpr std::array<TokenId, 5> kDelimiterIds{kBos, 200009, 200010, 200011, 200012};
+    std::size_t role = 0;
+    delimiters_ =
+        runtime::decision::resolve_delimiters(kDecisionDelimiterNames, [&](std::string_view name) {
+            const TokenId id = tokenizer_->token_id(name);
+            if (id != kDelimiterIds[role++] || !tokenizer_->is_special_token(id)) {
+                throw std::invalid_argument("unexpected Muse Glimmer decision delimiter: " +
+                                            std::string(name));
+            }
+            return id;
+        });
 }
 
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> ids,

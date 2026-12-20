@@ -154,3 +154,23 @@ def parameter_count(rank: int, site_keys: frozenset[str]) -> int:
     return LAYERS * rank * sum(
         SITE_BY_KEY[key].in_features + SITE_BY_KEY[key].out_features for key in site_keys
     )
+
+
+# Decision adapters: the pointer head reads the final RMSNorm's output with its plain gain, the
+# output head's input, 6656 wide. The delimiters are the checkpoint's `<|begin_of_text|>` and four
+# reserved special tokens, inserted by id.
+DECISION_READOUT = "final_norm"
+DECISION_DELIMITERS: dict[str, str] = {
+    "state": "<|begin_of_text|>",
+    "question": "<|reserved_special_token_9|>",
+    "option_open": "<|reserved_special_token_10|>",
+    "option_close": "<|reserved_special_token_11|>",
+    "decide": "<|reserved_special_token_12|>",
+}
+DECISION_DELIMITER_IDS: dict[str, int] = {
+    "state": 200000,
+    "question": 200009,
+    "option_open": 200010,
+    "option_close": 200011,
+    "decide": 200012,
+}

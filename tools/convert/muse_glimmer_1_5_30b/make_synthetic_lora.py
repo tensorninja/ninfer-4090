@@ -13,7 +13,8 @@ The output is a PEFT directory in the trainer's hand-off form, so fixtures exerc
 ``distinct`` ``--variant a|b``: two canaries with different constants and coordinates.
 
 ``--layers`` confines the correction to those layers: every other layer gets the ``zero`` kind's
-factors, so its delta is exactly zero.
+factors, so its delta is exactly zero. ``--decision-head`` also writes a seeded pointer head in the
+trainer's hand-off form.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
+from tools.convert.common import decision_head as decision
 from tools.convert.muse_glimmer_1_5_30b import lora_inventory as inventory
 
 
@@ -148,6 +150,19 @@ def write_adapter(out_dir: Path, kind: str, rank: int, alpha: float, variant: st
     return manifest
 
 
+def write_decision_head(out_dir: Path, seed: int, sigma: float, temperature: float) -> None:
+    decision.write_synthetic_head(
+        out_dir / decision.HEAD_FILE,
+        hidden=inventory.HIDDEN,
+        readout=inventory.DECISION_READOUT,
+        delimiters=inventory.DECISION_DELIMITERS,
+        seed=seed,
+        sigma=sigma,
+        temperature=temperature,
+        base_model=_BASE_MODEL,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -163,11 +178,17 @@ def main() -> None:
                         help=f"site keys from {list(inventory.SITE_KEYS)}; default every site")
     parser.add_argument("--layers", nargs="*", type=int, default=None,
                         help="layers that carry the correction; default every layer")
+    parser.add_argument("--decision-head", action="store_true",
+                        help=f"also write a seeded pointer head ({decision.HEAD_FILE})")
+    parser.add_argument("--head-sigma", type=float, default=0.01, help="pointer head stddev")
+    parser.add_argument("--temperature", type=float, default=1.0, help="pointer head temperature")
     args = parser.parse_args()
     site_keys = frozenset(args.sites) if args.sites else inventory.ALL_SITE_KEYS
     layers = frozenset(args.layers) if args.layers else None
     manifest = write_adapter(args.out, args.kind, args.rank, args.alpha, args.variant, args.seed,
                              site_keys, args.sigma, args.use_rslora, layers)
+    if args.decision_head:
+        write_decision_head(args.out, args.seed, args.head_sigma, args.temperature)
     print(f"wrote {args.out}: {manifest['kind']} rank {manifest['rank']}, "
           f"{manifest['tensors']} tensors")
 
