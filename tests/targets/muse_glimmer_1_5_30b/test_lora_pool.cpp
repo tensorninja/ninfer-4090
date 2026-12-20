@@ -101,7 +101,13 @@ void check_site_table() {
     const PoolSpec spec    = pool_spec();
     const SiteTable& table = spec.sites;
     check(spec.model_id == "muse-glimmer-1.5-30b", "the pool admits the Muse Glimmer identity");
-    check(!spec.decision && !spec.embedding, "the package registers no decision or embedding head");
+    check(spec.decision.has_value() && spec.decision->hidden == 6656 &&
+              spec.decision->pointer_dim == 256 && spec.decision->readout == "final_norm",
+          "the package registers a 256 x 6656 pointer head read at the final norm");
+    check(spec.embedding.has_value() && spec.embedding->hidden == 6656 &&
+              spec.embedding->max_dim == 6656 && spec.embedding->readout == "final_norm" &&
+              spec.embedding->pooling_token == "<|end_of_text|>",
+          "the package registers an embedding head of up to 6656 rows read at the final norm");
     check(table.sites.size() == 52U * 8U, "416 registered sites");
 
     struct Expected {

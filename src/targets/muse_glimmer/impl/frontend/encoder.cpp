@@ -380,6 +380,45 @@ media::muse_glimmer::Item decision_image(const OwnedMedia& image, std::size_t in
     return item;
 }
 
+// Branch images (decision questions, embedding items) by content: each distinct image is
+// preprocessed at its native resolution, charged once against `remaining` and appended to
+// `media`; a repeat names the first. A video is rejected with `video`.
+struct BranchImages {
+    std::uint32_t& remaining;
+    DecisionBranchMedia& media;
+    std::string_view video;
+    std::vector<artifact::Sha256Digest> digests{};
+
+    runtime::decision::BranchImage add(const ContentPart& part, std::size_t index) {
+        if (part.image.kind != MediaKind::Image || part.image.media_type.starts_with("video/")) {
+            throw DecisionMediaError(index, DecisionMediaErrorKind::InvalidMedia,
+                                     std::string(video));
+        }
+        auto item            = decision_image(part.image, index, remaining, false);
+        const auto& identity = item.groups.front().identity;
+        const auto known     = std::ranges::find(digests, identity);
+        const auto rows      = static_cast<std::uint32_t>(item.rows());
+        runtime::decision::BranchImage out;
+        out.item = static_cast<std::uint32_t>(known - digests.begin());
+        if (known == digests.end()) {
+            if (rows > remaining) {
+                throw DecisionMediaError(index, DecisionMediaErrorKind::BudgetExceeded,
+                                         "images exceed the Muse Glimmer Vision token budget");
+            }
+            remaining -= rows;
+            digests.push_back(identity);
+            media.images.push_back(std::move(item));
+        }
+        out.tokens.reserve(rows + 2U);
+        out.tokens.push_back(kImageStart);
+        out.tokens.insert(out.tokens.end(), rows, kPatch);
+        out.tokens.push_back(kImageEnd);
+        out.first = 1;
+        out.count = rows;
+        return out;
+    }
+};
+
 // A user-only state: each run of adjacent text parts kev-escaped as one string, each image as
 // `<|patch|>`. A text breakpoint marks the end of its part's escape; an image's follows it.
 void append_user_state(std::span<const ContentPart* const> parts, Renderer& render,
@@ -644,41 +683,47 @@ DecisionPrompt Frontend::prepare_decision(const DecisionInput& input) const {
     prompt.summary.images        = static_cast<std::uint32_t>(images.size());
     prompt.summary.vision_tokens = vision_max_tokens_ - remaining;
 
-    // Distinct question images by content, each charged against the budget the state left.
-    std::vector<artifact::Sha256Digest> digests;
-    const auto question_image = [&](const ContentPart& part, std::size_t index) {
-        if (part.image.kind != MediaKind::Image || part.image.media_type.starts_with("video/")) {
-            throw DecisionMediaError(index, DecisionMediaErrorKind::InvalidMedia,
-                                     "decision questions support images, not video");
-        }
-        auto item            = decision_image(part.image, index, remaining, false);
-        const auto& identity = item.groups.front().identity;
-        const auto known     = std::ranges::find(digests, identity);
-        const auto rows      = static_cast<std::uint32_t>(item.rows());
-        runtime::decision::BranchImage out;
-        out.item = static_cast<std::uint32_t>(known - digests.begin());
-        if (known == digests.end()) {
-            if (rows > remaining) {
-                throw DecisionMediaError(index, DecisionMediaErrorKind::BudgetExceeded,
-                                         "images exceed the Muse Glimmer Vision token budget");
-            }
-            remaining -= rows;
-            digests.push_back(identity);
-            prompt.branch_media.images.push_back(std::move(item));
-        }
-        out.tokens.reserve(rows + 2U);
-        out.tokens.push_back(kImageStart);
-        out.tokens.insert(out.tokens.end(), rows, kPatch);
-        out.tokens.push_back(kImageEnd);
-        out.first = 1;
-        out.count = rows;
-        return out;
-    };
+    BranchImages question_images{.remaining = remaining,
+                                 .media     = prompt.branch_media,
+                                 .video     = "decision questions support images, not video"};
     runtime::decision::layout_decision_branches(
-        [&](std::string_view run) { return tokenizer_->encode(run); }, question_image, delimiters_,
-        input, state.token_ids.size(), images.size(), prompt);
+        [&](std::string_view run) { return tokenizer_->encode(run); },
+        [&](const ContentPart& part, std::size_t index) {
+            return question_images.add(part, index);
+        },
+        delimiters_, input, state.token_ids.size(), images.size(), prompt);
     prompt.prepare_seconds = std::chrono::duration<double>(Clock::now() - start).count();
     state.prepare_seconds_ = prompt.prepare_seconds;
+    return prompt;
+}
+
+DecisionPrompt Frontend::prepare_embedding(const EmbeddingInput& input) const {
+    using Clock              = std::chrono::steady_clock;
+    const auto start         = Clock::now();
+    const std::size_t images = runtime::embedding::count_images(input);
+    if (images != 0 && !vision_enabled_) {
+        throw RequestError(RequestErrorKind::Unavailable, "Vision is disabled for this Engine");
+    }
+    if (images > runtime::embedding::kMaxImages) {
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                           "an embedding request holds at most 128 images");
+    }
+    const runtime::decision::TextEncoder encode = [&](std::string_view text) {
+        return tokenizer_->encode(text);
+    };
+    DecisionPrompt prompt;
+    prompt.state.token_ids =
+        runtime::embedding::layout_state(encode, embedding_framing_, input.instruction);
+    std::uint32_t remaining = vision_max_tokens_;
+    BranchImages item_images{.remaining = remaining,
+                             .media     = prompt.branch_media,
+                             .video     = "embedding items support images, not video"};
+    runtime::embedding::layout_items(
+        encode,
+        [&](const ContentPart& part, std::size_t index) { return item_images.add(part, index); },
+        embedding_framing_, input, prompt.state.token_ids.size(), prompt);
+    prompt.prepare_seconds        = std::chrono::duration<double>(Clock::now() - start).count();
+    prompt.state.prepare_seconds_ = prompt.prepare_seconds;
     return prompt;
 }
 } // namespace ninfer::targets::muse_glimmer

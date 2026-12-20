@@ -87,6 +87,13 @@ struct DecisionConfig {
     static constexpr int hidden      = TextConfig::hidden;
 };
 
+// Embeddings: an embedding adapter's head projects the same final-norm hidden state to D <= max_dim
+// rows plus a bias. It rides in the adapter's LoRA slot.
+struct EmbeddingConfig {
+    static constexpr int hidden  = TextConfig::hidden;
+    static constexpr int max_dim = TextConfig::hidden;
+};
+
 // The Vision tower, adapter and projection (config.json `vision_config`).
 struct VisionConfig {
     static constexpr int layers            = 50;

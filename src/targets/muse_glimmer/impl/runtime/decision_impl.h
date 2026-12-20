@@ -7,9 +7,10 @@
 // pages without writing them. Long branches run chunk by chunk as an ordinary continuation of the
 // state: the target rings at the state are saved to the lane's pinned checkpoint buffer before the
 // first and restored after each, and their global KV lands above the state. The pointer head
-// scores every question from final-norm readouts. A decision never computes logits, samples,
-// drafts, touches the assistant context or captures a turn checkpoint. Included once from
-// api_impl.h.
+// scores every question from final-norm readouts. An embedding runs the same units with its
+// items as branches; the embedding head reads the final norm at each item's pooling token, and
+// the lane retains nothing. Neither ever computes logits, samples, drafts, touches the assistant
+// context or captures a turn checkpoint. Included once from api_impl.h.
 
 #include "targets/muse_glimmer/impl/runtime/program.h"
 
@@ -91,24 +92,35 @@ inline void upload_i32(std::span<const std::int32_t> host, const Tensor& device,
 template <class Variant>
 auto ProgramImpl<Variant>::plan_decision_base(
     const DecisionPrompt& prompt, const runtime::ResolvedDecisionOptions& options) -> BasePlan {
-    if (options.readout != runtime::BranchReadout::Decision) {
-        throw std::invalid_argument("Muse Glimmer serves no embeddings");
-    }
-    if (!model.lora || decision_keys.data == nullptr) {
-        throw std::invalid_argument("decisions need a pool with a decision adapter");
+    const bool embedding = options.readout == runtime::BranchReadout::Embedding;
+    if (!model.lora || (embedding ? !embedding_host : decision_keys.data == nullptr)) {
+        throw std::invalid_argument(embedding ? "embeddings need a pool with an embedding adapter"
+                                              : "decisions need a pool with a decision adapter");
     }
     const auto& lora   = *model.lora;
     const auto adapter = static_cast<std::size_t>(options.adapter);
     if (options.adapter < 0 || adapter >= lora.kinds.size() ||
-        lora.kinds[adapter] != LoraAdapterKind::Decision) {
-        throw std::invalid_argument("the selected adapter does not serve decisions");
+        lora.kinds[adapter] !=
+            (embedding ? LoraAdapterKind::Embedding : LoraAdapterKind::Decision)) {
+        throw std::invalid_argument("the selected adapter does not serve this readout");
     }
-    if (!lora.decision_head.present() || lora.decision_temperatures.size() != lora.kinds.size()) {
-        throw std::logic_error("the decision adapter pool carries no pointer head");
-    }
-    const double temperature = lora.decision_temperatures[adapter];
-    if (!std::isfinite(temperature) || temperature <= 0.0) {
-        throw std::logic_error("decision adapter temperature must be positive and finite");
+    double temperature = 0.0;
+    if (embedding) {
+        if (!lora.embedding_head.present() || lora.embedding_dims.size() != lora.kinds.size() ||
+            options.embedding_dimensions == 0 ||
+            options.embedding_dimensions >
+                static_cast<std::uint32_t>(lora.embedding_dims[adapter])) {
+            throw std::invalid_argument("embedding dimensions exceed the adapter's head");
+        }
+    } else {
+        if (!lora.decision_head.present() ||
+            lora.decision_temperatures.size() != lora.kinds.size()) {
+            throw std::logic_error("the decision adapter pool carries no pointer head");
+        }
+        temperature = lora.decision_temperatures[adapter];
+        if (!std::isfinite(temperature) || temperature <= 0.0) {
+            throw std::logic_error("decision adapter temperature must be positive and finite");
+        }
     }
     const std::uint32_t state = prompt.state_tokens();
     if (state == 0 || state != prompt.state.token_ids.size() || prompt.branches.empty()) {
@@ -146,14 +158,26 @@ auto ProgramImpl<Variant>::plan_decision_base(
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
                            "decision state and its longest branch exceed Engine context capacity");
     }
+    // An embedding pass reads out every item it packs, so its items are capped at the head
+    // scratch's readout columns.
     auto plan = std::make_shared<runtime::decision::DecisionPlan>(
-        runtime::decision::plan_decision(prompt, prefill_chunk));
-    plan->logit_scale  = runtime::decision::pointer_logit_scale(kDecisionPointerDim, temperature);
-    plan->retain_state = options.allow_prefix_reuse;
+        embedding ? runtime::decision::plan_decision(
+                        prompt, prefill_chunk,
+                        static_cast<std::uint32_t>(embedding_readouts(prefill_chunk)))
+                  : runtime::decision::plan_decision(prompt, prefill_chunk));
+    if (embedding) {
+        // An embedding retains nothing: its lane clears once its last item is read out.
+        plan->readout              = runtime::BranchReadout::Embedding;
+        plan->embedding_dimensions = options.embedding_dimensions;
+    } else {
+        plan->logit_scale =
+            runtime::decision::pointer_logit_scale(kDecisionPointerDim, temperature);
+        plan->retain_state = options.allow_prefix_reuse;
+    }
 
     auto base                            = std::make_unique<RequestBasePlanImpl<Variant>>();
     base->adapter                        = options.adapter;
-    base->reusable                       = options.allow_prefix_reuse;
+    base->reusable                       = options.allow_prefix_reuse && !embedding;
     base->summary.prompt_tokens          = plan->input_tokens;
     base->summary.effective_limit_reason = FinishReason::None;
     base->summary.transient_alignment    = 1;
@@ -310,7 +334,9 @@ ProgramImpl<Variant>::start_decision_lane(std::uint32_t lane, DecisionPrompt&& p
         DecisionRun& run =
             state.decision.emplace(DecisionRun{.prompt = std::move(prompt), .plan = decision});
         run.state_cursor = base;
-        run.outcome.probabilities.resize(questions);
+        (decision->readout == runtime::BranchReadout::Embedding ? run.outcome.embeddings
+                                                                : run.outcome.probabilities)
+            .resize(questions);
         run.outcome.reused_state_tokens = base;
         state.lifecycle                 = Lifecycle::Prefilling;
         return advance_decision(lane);
@@ -490,6 +516,48 @@ runtime::lora::DecisionHeadPlanes ProgramImpl<Variant>::decision_head(std::int32
 }
 
 template <class Variant>
+void ProgramImpl<Variant>::project_embeddings(std::uint32_t lane, const DecisionRun& run,
+                                              SpanBuffers& b, std::span<const std::int32_t> columns,
+                                              std::span<const std::int32_t> observed_windows,
+                                              std::span<const std::int32_t> observed_positions) {
+    const auto dimensions       = static_cast<std::int32_t>(run.plan->embedding_dimensions);
+    const auto count            = static_cast<std::int32_t>(columns.size());
+    const std::int32_t readouts = embedding_readouts(prefill_chunk);
+    const auto& head            = model.lora->embedding_head;
+    if (count == 0 || count > readouts) {
+        throw std::logic_error("embedding readouts exceed the head scratch");
+    }
+    const runtime::lora::EmbeddingHeadPlanes planes =
+        head.slot(lora_residency.slot_of(lanes[lane].adapter), model.lora->slots, dimensions);
+    const EmbeddingHeadScratch scratch =
+        allocate_embedding_head(workspace, readouts, head.max_dim());
+    const Tensor normed =
+        normed_readouts(b.x, b, columns, scratch.columns, observed_windows, observed_positions);
+    Tensor vectors(scratch.vectors.data, DType::FP32, {dimensions, count});
+    ops::pointer_head_project(normed, planes.weight, planes.bias, vectors, device.stream);
+    CUDA_CHECK(cudaMemcpyAsync(embedding_host->data(), vectors.data, vectors.bytes(),
+                               cudaMemcpyDeviceToHost, device.stream));
+}
+
+template <class Variant>
+void ProgramImpl<Variant>::store_embeddings(DecisionRun& run,
+                                            std::span<const std::uint32_t> items) {
+    const auto* host    = static_cast<const float*>(embedding_host->data());
+    const std::size_t d = run.plan->embedding_dimensions;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        run.outcome.embeddings[items[i]].assign(host + i * d, host + (i + 1) * d);
+    }
+}
+
+template <class Variant>
+void ProgramImpl<Variant>::observe_span(SpanBuffers& b, std::span<const std::int32_t> windows,
+                                        std::span<const std::int32_t> positions) {
+    Tensor normed(b.projected.data, DType::BF16, {kD, b.x.ne[1]});
+    ops::rmsnorm(b.x, model.final_norm, kEps, false, normed, device.stream);
+    observer->decision_hidden(windows, positions, normed);
+}
+
+template <class Variant>
 std::uint32_t ProgramImpl<Variant>::decision_state_unit(std::uint32_t lane, DecisionRun& run) {
     LaneState& state          = lanes[lane];
     const std::uint32_t begin = run.state_cursor;
@@ -510,7 +578,15 @@ std::uint32_t ProgramImpl<Variant>::decision_state_unit(std::uint32_t lane, Deci
     const std::span<const TokenId> ids(run.prompt.state.token_ids);
     SpanControl span = stage_decision_span(lane, ids.subspan(begin, width), begin, {});
     span.vision      = state.vision ? &*state.vision : nullptr;
-    run_decision_span(span, [](SpanBuffers&) {});
+    run_decision_span(span, [&](SpanBuffers& b) {
+        if (observer == nullptr || !observer->every_position()) { return; }
+        const std::vector<std::int32_t> windows(width, -1);
+        std::vector<std::int32_t> positions(width);
+        for (std::uint32_t i = 0; i < width; ++i) {
+            positions[i] = static_cast<std::int32_t>(begin + i);
+        }
+        observe_span(b, windows, positions);
+    });
     device.synchronize();
     if (state.vision) { (void)state.vision->finished(end); }
     run.state_cursor         = end;
@@ -537,22 +613,36 @@ void ProgramImpl<Variant>::decision_pass_unit(std::uint32_t lane, DecisionRun& r
         span.image_runs   = images;
         span.image_source = lanes[lane].vision->output;
     }
-    const runtime::lora::DecisionHeadPlanes head = decision_head(lanes[lane].adapter);
+    const bool embedding              = run.plan->readout == runtime::BranchReadout::Embedding;
+    const auto state                  = static_cast<std::int32_t>(run.plan->state_tokens);
     const auto query_count            = static_cast<std::int32_t>(readouts.query_columns.size());
     const auto key_count              = static_cast<std::int32_t>(readouts.key_columns.size());
     std::vector<std::int32_t> columns = readouts.query_columns;
     columns.insert(columns.end(), readouts.key_columns.begin(), readouts.key_columns.end());
-    std::vector<std::int32_t> windows, positions;
+    std::vector<std::int32_t> windows, positions, span_windows, span_positions;
     if (observer != nullptr) {
         for (const std::int32_t column : columns) {
             std::size_t s = 0;
             while (column >= readouts.segments[s].column + readouts.segments[s].length) { ++s; }
             windows.push_back(static_cast<std::int32_t>(pass.branches[s]));
-            positions.push_back(static_cast<std::int32_t>(run.plan->state_tokens) + column -
-                                readouts.segments[s].column);
+            positions.push_back(state + column - readouts.segments[s].column);
+        }
+        if (observer->every_position()) {
+            for (std::size_t s = 0; s < readouts.segments.size(); ++s) {
+                for (std::int32_t i = 0; i < readouts.segments[s].length; ++i) {
+                    span_windows.push_back(static_cast<std::int32_t>(pass.branches[s]));
+                    span_positions.push_back(state + i);
+                }
+            }
         }
     }
     run_decision_span(span, [&](SpanBuffers& b) {
+        if (!span_windows.empty()) { observe_span(b, span_windows, span_positions); }
+        if (embedding) {
+            project_embeddings(lane, run, b, columns, windows, positions);
+            return;
+        }
+        const runtime::lora::DecisionHeadPlanes head = decision_head(lanes[lane].adapter);
         const DecisionHeadScratch scratch =
             allocate_decision_head(workspace, static_cast<std::int32_t>(prefill_chunk));
         const Tensor normed = normed_readouts(b.x, b, columns, scratch.columns, windows, positions);
@@ -566,6 +656,10 @@ void ProgramImpl<Variant>::decision_pass_unit(std::uint32_t lane, DecisionRun& r
                       run.plan->logit_scale);
     });
     device.synchronize();
+    if (embedding) {
+        store_embeddings(run, pass.branches);
+        return;
+    }
     runtime::decision::store_pass_probabilities(
         pass, readouts,
         std::span<const float>(static_cast<const float*>(decision_host->data()),
@@ -609,24 +703,37 @@ std::uint32_t ProgramImpl<Variant>::decision_long_unit(std::uint32_t lane, Decis
     if (final && run.long_keys + key_columns.size() != static_cast<std::size_t>(option_count)) {
         throw std::logic_error("decision long branch did not project every option key");
     }
-    const runtime::lora::DecisionHeadPlanes head = decision_head(lanes[lane].adapter);
-    const Tensor lane_keys =
-        decision_keys.slice(2, static_cast<std::int32_t>(lane), 1)
-            .view({kDecisionPointerDim, static_cast<std::int32_t>(kMaximumDecisionOptions)});
-    // The decide query first when the branch ends in this chunk, then this chunk's option keys.
+    const bool embedding = plan.readout == runtime::BranchReadout::Embedding;
+    // The decide query (an item's pooling column) first when the branch ends in this chunk, then
+    // this chunk's option keys.
     std::vector<std::int32_t> columns;
     if (final) { columns.push_back(static_cast<std::int32_t>(branch.length - 1U - begin)); }
     columns.insert(columns.end(), key_columns.begin(), key_columns.end());
     const auto queries_first = static_cast<std::int32_t>(final ? 1 : 0);
-    std::vector<std::int32_t> windows, positions;
+    std::vector<std::int32_t> windows, positions, span_windows, span_positions;
     if (observer != nullptr) {
         windows.assign(columns.size(), static_cast<std::int32_t>(index));
         for (const std::int32_t column : columns) {
             positions.push_back(static_cast<std::int32_t>(state + begin) + column);
         }
+        if (observer->every_position()) {
+            span_windows.assign(width, static_cast<std::int32_t>(index));
+            for (std::uint32_t i = 0; i < width; ++i) {
+                span_positions.push_back(static_cast<std::int32_t>(state + begin + i));
+            }
+        }
     }
     run_decision_span(span, [&](SpanBuffers& b) {
+        if (!span_windows.empty()) { observe_span(b, span_windows, span_positions); }
         if (columns.empty()) { return; }
+        if (embedding) {
+            project_embeddings(lane, run, b, columns, windows, positions);
+            return;
+        }
+        const runtime::lora::DecisionHeadPlanes head = decision_head(lanes[lane].adapter);
+        const Tensor lane_keys =
+            decision_keys.slice(2, static_cast<std::int32_t>(lane), 1)
+                .view({kDecisionPointerDim, static_cast<std::int32_t>(kMaximumDecisionOptions)});
         const DecisionHeadScratch scratch =
             allocate_decision_head(workspace, static_cast<std::int32_t>(prefill_chunk));
         const Tensor normed = normed_readouts(b.x, b, columns, scratch.columns, windows, positions);
@@ -649,8 +756,12 @@ std::uint32_t ProgramImpl<Variant>::decision_long_unit(std::uint32_t lane, Decis
     run.long_keys += static_cast<std::uint32_t>(key_count);
     run.long_cursor = end;
     if (final) {
-        const auto* host = static_cast<const float*>(decision_host->data());
-        run.outcome.probabilities[index].assign(host, host + option_count);
+        if (embedding) {
+            store_embeddings(run, std::span(&index, 1));
+        } else {
+            const auto* host = static_cast<const float*>(decision_host->data());
+            run.outcome.probabilities[index].assign(host, host + option_count);
+        }
         run.long_cursor = 0;
         run.long_keys   = 0;
         ++run.next_long;

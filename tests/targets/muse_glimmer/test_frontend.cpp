@@ -320,6 +320,29 @@ void test_decisions(const muse::Frontend& frontend, const Json& fixture) {
               "<|message|>Hi < |eot|><|eot|><|start|>assistant to=user<|message|>Hello<|eot|>",
           "decision transcript");
 }
+
+// Embedding layouts against the contract's own encoding (frontend_fixtures.py): the state is
+// BOS, the system turn holding the escaped instruction (none when empty) and the user opener;
+// each item is its coalesced, escaped text, <|eot|> and the pooling <|end_of_text|>.
+void test_embeddings(const muse::Frontend& frontend, const Json& fixture) {
+    for (const auto& record : fixture.at("embeddings")) {
+        EmbeddingInput input{.instruction = record.at("instruction")};
+        for (const auto& parts : record.at("items")) {
+            auto& item = input.items.emplace_back();
+            for (const auto& text : parts) { item.parts.push_back({.text = text}); }
+        }
+        const muse::DecisionPrompt prompt = frontend.prepare_embedding(input);
+        check(prompt.state.token_ids == record.at("state_ids").get<Ids>(), "embedding state ids");
+        const auto& items = record.at("item_ids");
+        check(prompt.branches.size() == items.size(), "embedding item count");
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const DecisionBranch& branch = prompt.branches[i];
+            const Ids ids(prompt.branch_tokens.begin() + branch.begin,
+                          prompt.branch_tokens.begin() + branch.begin + branch.length);
+            check(ids == items[i].get<Ids>(), "embedding item ids");
+        }
+    }
+}
 } // namespace
 
 int main() try {
@@ -342,6 +365,7 @@ int main() try {
         Json::parse(read(NINFER_SOURCE_DIR "/tests/fixtures/muse_glimmer_frontend.json"));
     test_encoder(frontend, fixture);
     test_decisions(frontend, fixture);
+    test_embeddings(frontend, fixture);
     if (const auto* root = std::getenv("NINFER_MUSE_GLIMMER_VISION_FIXTURES")) {
         const auto batch = read(std::filesystem::path(root) / "batch.mkv");
         PromptInput input;

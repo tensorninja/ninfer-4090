@@ -1,5 +1,7 @@
 #include "ninfer/targets/muse_glimmer/frontend.h"
 
+#include <ninfer/targets/muse_glimmer/embedding.h>
+
 #include <nlohmann/json.hpp>
 
 #include <array>
@@ -61,6 +63,19 @@ Frontend::Frontend(FrontendResources resources, bool vision_enabled,
             }
             return id;
         });
+    const auto encode = [&](std::string_view text) { return tokenizer_->encode(text); };
+    embedding_framing_ =
+        runtime::embedding::Framing{.preamble     = encode(kEmbeddingPreamble),
+                                    .system_open  = encode(kEmbeddingSystemOpen),
+                                    .system_close = encode(kEmbeddingSystemClose),
+                                    .user_open    = encode(kEmbeddingUserOpen),
+                                    .item_close   = encode(kEmbeddingItemClose),
+                                    .pooling      = tokenizer_->token_id(kEmbeddingPoolingToken)};
+    if (embedding_framing_.preamble != std::vector<TokenId>{kBos} ||
+        embedding_framing_.item_close != std::vector<TokenId>{kEot} ||
+        embedding_framing_.pooling != kEos) {
+        throw std::invalid_argument("unexpected Muse Glimmer embedding framing ids");
+    }
 }
 
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> ids,

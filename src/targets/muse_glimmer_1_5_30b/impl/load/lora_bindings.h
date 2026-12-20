@@ -10,8 +10,9 @@
 
 namespace ninfer::targets::muse_glimmer_1_5_30b::detail {
 
-// The sites the int4 profile serves and the identity adapters must carry. The package serves no
-// decision or embedding head yet.
+// The sites the int4 profile serves, the identity adapters must carry, the pointer head a
+// decision adapter carries and the embedding head an embedding adapter carries. Both heads read
+// the final norm.
 [[nodiscard]] runtime::lora::PoolSpec lora_pool_spec(WeightsProfile weights_profile);
 
 // The family view of a bank built from lora_pool_spec(weights_profile): the shared view plus

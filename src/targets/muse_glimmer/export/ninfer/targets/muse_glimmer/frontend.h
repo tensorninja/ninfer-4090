@@ -3,6 +3,7 @@
 #include "ninfer/types.h"
 #include "media/muse_glimmer/preprocess.h"
 #include "runtime/contract/types.h"
+#include "runtime/embedding/embedding.h"
 #include "text/byte_level_bpe.h"
 #include "text/python_json.h"
 #include <ninfer/targets/muse_glimmer/decision.h>
@@ -96,6 +97,10 @@ public:
     // state renders its items as the chat template renders their messages, each turn closed.
     // Images become `<|image_start|>`, one `<|patch|>` per row and `<|image_end|>`.
     [[nodiscard]] DecisionPrompt prepare_decision(const DecisionInput& input) const;
+    // An embedding (runtime/embedding/embedding.h, framing in embedding.h) as a decision prompt
+    // whose branches are the items. Item images follow the question-image policy: each distinct
+    // image is preprocessed at its native resolution and encoded once.
+    [[nodiscard]] DecisionPrompt prepare_embedding(const EmbeddingInput& input) const;
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input) const;
     [[nodiscard]] std::uint32_t count_text_tokens(std::string_view text) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
@@ -110,6 +115,7 @@ private:
     bool vision_enabled_;
     std::uint32_t vision_max_tokens_;
     runtime::decision::Delimiters delimiters_;
+    runtime::embedding::Framing embedding_framing_;
 };
 
 } // namespace ninfer::targets::muse_glimmer

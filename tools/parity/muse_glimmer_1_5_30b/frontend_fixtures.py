@@ -61,6 +61,25 @@ DECISIONS = [
 ]
 
 
+EMBEDDING_SYSTEM_OPEN = "<|start|>system<|message|>"
+EMBEDDING_USER_OPEN = "<|start|>user<|message|>"
+# (instruction, [item text parts]).
+EMBEDDINGS = [
+    (
+        "Represent this document for retrieval.",
+        [
+            ["hello"],
+            ["a <|eot|> b <|end_of_text|> c <|reserved_special_token_9|>"],
+            ["Part one, ", "part two <|start|>", "user"],
+            ["Ελληνικά 日本語 café \t tabs  "],
+            [""],
+        ],
+    ),
+    ("", [["no instruction"]]),
+    ("Find <|eot|> tickets\n\nlike this", [["The parcel arrived crushed."]]),
+]
+
+
 def kev_escape(text):
     return re.sub(r"<\|([A-Za-z0-9_]+)\|>", "<\u00a6\\1\u00a6>", text)
 
@@ -269,6 +288,24 @@ def main():
                 "questions": [{"instructions": i, "options": o} for i, o in questions],
                 "state_ids": [state, *ids(DECISION_PREFIX), *ids(kev_escape(text))],
                 "branches": branches,
+            }
+        )
+    # Embeddings: [<|begin_of_text|>] + (system opener + escaped instruction + <|eot|>, when the
+    # instruction is not empty) + user opener; per item its text parts joined, escaped and encoded
+    # as one string, then <|eot|> and the pooling token <|end_of_text|>.
+    result["embeddings"] = []
+    for instruction, items in EMBEDDINGS:
+        state = [tok.token_to_id("<|begin_of_text|>")]
+        if instruction:
+            state += ids(EMBEDDING_SYSTEM_OPEN) + ids(kev_escape(instruction)) + ids("<|eot|>")
+        state += ids(EMBEDDING_USER_OPEN)
+        tail = ids("<|eot|><|end_of_text|>")
+        result["embeddings"].append(
+            {
+                "instruction": instruction,
+                "items": items,
+                "state_ids": state,
+                "item_ids": [ids(kev_escape("".join(parts))) + tail for parts in items],
             }
         )
     args.output.write_text(

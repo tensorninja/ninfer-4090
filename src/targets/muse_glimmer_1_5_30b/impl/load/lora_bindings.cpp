@@ -1,6 +1,7 @@
 #include "targets/muse_glimmer_1_5_30b/impl/load/lora_bindings.h"
 
 #include "targets/muse_glimmer_1_5_30b/impl/config.h"
+#include <ninfer/targets/muse_glimmer/embedding.h>
 
 #include <array>
 #include <cstddef>
@@ -93,7 +94,11 @@ runtime::lora::PoolSpec lora_pool_spec(WeightsProfile weights_profile) {
                                             .pointer_dim = DecisionConfig::pointer_dim,
                                             .readout     = muse_glimmer::kDecisionReadout,
                                             .delimiters  = muse_glimmer::kDecisionDelimiterNames},
-        .embedding = std::nullopt};
+        .embedding = runtime::lora::EmbeddingHeadSpec{.hidden  = EmbeddingConfig::hidden,
+                                                      .max_dim = EmbeddingConfig::max_dim,
+                                                      .readout = muse_glimmer::kEmbeddingReadout,
+                                                      .pooling_token =
+                                                          muse_glimmer::kEmbeddingPoolingToken}};
 }
 
 RuntimeModelView::Lora bind_lora_view(runtime::lora::Bank& bank, WeightsProfile weights_profile) {

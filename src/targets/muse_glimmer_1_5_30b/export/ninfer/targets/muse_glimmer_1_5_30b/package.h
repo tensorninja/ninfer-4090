@@ -98,10 +98,11 @@ struct Package {
     static constexpr std::string_view target_key = "muse_glimmer_1_5_30b";
     static constexpr std::string_view weights_id = "int4";
     static constexpr bool supports_decisions     = true;
-    // Discovers generative and decision adapters for its registered site table
+    // Discovers generative, decision and embedding adapters for its registered site table
     // (impl/load/lora_bindings.cpp) and commits their slot bank at startup.
     static constexpr bool supports_lora          = true;
-    static constexpr bool supports_embeddings    = false;
+    // Serves embeddings through embedding adapters, whose head reads the final norm too.
+    static constexpr bool supports_embeddings = true;
     // Generation scores its output tokens on request (ExecutionOptions::logprobs).
     static constexpr bool supports_logprobs       = true;
     static constexpr bool supports_routes         = false;

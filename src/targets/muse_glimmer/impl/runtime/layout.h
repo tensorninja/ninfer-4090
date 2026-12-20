@@ -19,6 +19,7 @@
 #include "ninfer/ops/token_logprobs.h"
 #include "ninfer/types.h"
 #include "runtime/contract/kv_codec.h"
+#include "runtime/embedding/embedding.h"
 #include "runtime/lora/slot_residency.h"
 #include <ninfer/targets/muse_glimmer/decision.h>
 #include <ninfer/targets/muse_glimmer/startup_features.h>
@@ -571,8 +572,37 @@ template <class Arena>
     return out;
 }
 
-// Workspace of a decision unit: its span of at most a chunk, then the larger of the layers' Op
-// workspaces (a branch pass's segmented attention included) and the pointer-head scratch.
+// Item readouts of one embedding unit: a branch pass reads at most this many items (one per
+// branch, runtime::embedding::kMaxReadoutsPerPass), a long branch's final chunk one.
+[[nodiscard]] inline std::int32_t embedding_readouts(std::uint32_t prefill_chunk) noexcept {
+    return static_cast<std::int32_t>(
+        std::min(prefill_chunk, runtime::embedding::kMaxReadoutsPerPass));
+}
+
+// The embedding-head scratch of one embedding unit, above its span buffers once the layers are
+// done: the pooling columns and the head outputs FP32 [dim, readouts], dim the pool's largest D.
+struct EmbeddingHeadScratch {
+    Tensor columns; // I32 [readouts]
+    Tensor vectors; // FP32 [dim, readouts]
+};
+
+template <class Arena>
+[[nodiscard]] EmbeddingHeadScratch allocate_embedding_head(Arena& arena, std::int32_t readouts,
+                                                           std::int32_t dim) {
+    EmbeddingHeadScratch out;
+    out.columns = arena.alloc(DType::I32, {readouts});
+    out.vectors = arena.alloc(DType::FP32, {dim, readouts});
+    return out;
+}
+
+// Decision units and embedding units run the decision route, whose segmented attention forms and
+// head scratch exist when the pool holds a decision head or an embedding head.
+[[nodiscard]] inline bool serves_branch_route(const PlanInputs& inputs) noexcept {
+    return inputs.lora.has_decision_head || inputs.lora.embedding_head_dim != 0;
+}
+
+// Workspace of a decision or embedding unit: its span of at most a chunk, then the larger of the
+// layers' Op workspaces (a branch pass's segmented attention included) and the head scratch.
 template <class Variant>
 [[nodiscard]] std::size_t decision_workspace_bytes(const PlanInputs& inputs) {
     using Text       = typename Variant::TextConfig;
@@ -580,13 +610,23 @@ template <class Variant>
     WorkspaceLayoutBuilder builder;
     (void)allocate_span<Variant>(builder, chunk, 1, 1);
     const std::size_t span = builder.peak_bytes(256);
-    WorkspaceLayoutBuilder head;
-    (void)allocate_decision_head(head, chunk);
+    std::size_t head       = 0;
+    if (inputs.lora.has_decision_head) {
+        WorkspaceLayoutBuilder scratch;
+        (void)allocate_decision_head(scratch, chunk);
+        head = scratch.peak_bytes(256);
+    }
+    if (inputs.lora.embedding_head_dim != 0) {
+        WorkspaceLayoutBuilder scratch;
+        (void)allocate_embedding_head(scratch, embedding_readouts(inputs.prefill_chunk),
+                                      static_cast<std::int32_t>(inputs.lora.embedding_head_dim));
+        head = std::max(head, scratch.peak_bytes(256));
+    }
     const std::size_t ops =
         std::max({span_op_bytes<Variant>(inputs, 1, chunk, 1, 1),
                   ops::gqa_attention_segmented_workspace_capacity_bytes(Text::query_heads,
                                                                         inputs.codec.dtype, chunk),
-                  ops::causal_swa_segmented_workspace_capacity_bytes(chunk), head.peak_bytes(256)});
+                  ops::causal_swa_segmented_workspace_capacity_bytes(chunk), head});
     return span + ops + 4096U;
 }
 
@@ -600,7 +640,7 @@ template <class Variant>
                                       : span_workspace_bytes<Variant>(inputs, 1, 1, batch, batch));
     }
     const std::size_t decision =
-        inputs.lora.has_decision_head ? decision_workspace_bytes<Variant>(inputs) : 0U;
+        serves_branch_route(inputs) ? decision_workspace_bytes<Variant>(inputs) : 0U;
     return std::max({prefill_workspace_bytes<Variant>(inputs), decode, decision});
 }
 

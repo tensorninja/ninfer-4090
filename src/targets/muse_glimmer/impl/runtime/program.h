@@ -373,6 +373,15 @@ public:
     virtual void decision_readout(std::span<const std::int32_t> /*windows*/,
                                   std::span<const std::int32_t> /*positions*/,
                                   const Tensor& /*normed*/) {}
+
+    // With every_position(), every column of a decision or embedding span through the final
+    // norm (BF16 [hidden, W]): column c is position positions[c] of the sequence state + branch
+    // windows[c], window -1 for a state column.
+    [[nodiscard]] virtual bool every_position() const { return false; }
+
+    virtual void decision_hidden(std::span<const std::int32_t> /*windows*/,
+                                 std::span<const std::int32_t> /*positions*/,
+                                 const Tensor& /*normed*/) {}
 };
 
 template <class Variant>
@@ -462,6 +471,10 @@ public:
             decision_keys = layout.decision_keys->bind(backing);
             decision_host.emplace(sizeof(float) *
                                   std::max<std::size_t>(prefill_chunk, kMaximumDecisionOptions));
+        }
+        if (inputs.lora.embedding_head_dim != 0) {
+            embedding_host.emplace(sizeof(float) * inputs.lora.embedding_head_dim *
+                                   static_cast<std::size_t>(embedding_readouts(prefill_chunk)));
         }
         checkpoint_host.reserve(max_concurrency);
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
@@ -1574,6 +1587,8 @@ public:
     // pinned host copy of a unit's option probabilities.
     Tensor decision_keys;
     std::optional<PinnedHostBuffer> decision_host;
+    // With an embedding head: the pinned host copy of a unit's head outputs, FP32 [D, readouts].
+    std::optional<PinnedHostBuffer> embedding_host;
     // Turn-checkpoint lane states, one pinned buffer per lane, declared before the streams that
     // write them so the streams drain first on destruction.
     std::vector<PinnedHostBuffer> checkpoint_host;
@@ -2398,6 +2413,18 @@ private:
                        std::span<const std::int32_t> questions, const Tensor& table_storage,
                        const Tensor& probabilities_storage, float scale);
     [[nodiscard]] runtime::lora::DecisionHeadPlanes decision_head(std::int32_t adapter) const;
+    // Projects the final norm of the pooling `columns` of `b.x`, one per item, through the leading
+    // embedding_dimensions rows of the lane adapter's embedding head into `embedding_host`
+    // (stream-ordered); store_embeddings then files them under their items once the stream is done.
+    void project_embeddings(std::uint32_t lane, const DecisionRun& run, SpanBuffers& b,
+                            std::span<const std::int32_t> columns,
+                            std::span<const std::int32_t> observed_windows,
+                            std::span<const std::int32_t> observed_positions);
+    void store_embeddings(DecisionRun& run, std::span<const std::uint32_t> items);
+    // Hands an every-position observer the whole span through the final norm, staged in
+    // `b.projected`: column c is position positions[c] of window windows[c].
+    void observe_span(SpanBuffers& b, std::span<const std::int32_t> windows,
+                      std::span<const std::int32_t> positions);
     // The lane's decision state prefix [0, depth) as a decision-state image.
     [[nodiscard]] cache::ContinuationImage decision_state_image(std::uint32_t lane,
                                                                 std::uint32_t depth,
