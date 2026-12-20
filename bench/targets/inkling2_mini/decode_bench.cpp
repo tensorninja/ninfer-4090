@@ -4,8 +4,9 @@
 // (`code`) or a docs excerpt with a question to reason about (`chat`). The steady-state window is
 // the span in which every request is decoding (from the last first token to the first last
 // token); the aggregate rate is the tokens published inside it divided by its length. That counts
-// one token per publish, so it is reported only without a drafter. With `--dspark K` every round
-// verifies K DSpark proposals and publishes up to K + 1 tokens; the report gives each request's
+// one token per publish, so it is reported only without a drafter. With `--dspark K` (Inkling) or
+// `--dflash K` (Muse Glimmer) every round verifies K proposals and publishes up to K + 1 tokens;
+// the report gives each request's
 // decode rate (its tokens over the summed duration of the rounds it took part in, the aggregate is
 // their sum), the mean tokens per round and the decode time per round. Continuation cache and
 // prefix reuse are off. `--lora-dir` attaches an adapter pool and `--adapter` selects one pool
@@ -44,7 +45,9 @@ struct Options {
     bool graph                = true;
     bool greedy               = false;
     bool prefix_reuse         = false;
-    std::uint32_t dspark      = 0;
+    // The drafter and its K; zero K runs plain decode.
+    ninfer::SpeculativeBackend drafter = ninfer::SpeculativeBackend::None;
+    std::uint32_t draft_tokens         = 0;
     std::string prompt        = "docs";
     std::filesystem::path dump;
     std::filesystem::path lora_dir;
@@ -90,8 +93,10 @@ Options parse(int argc, char** argv) {
             options.greedy = true;
         } else if (arg == "--prefix-reuse") {
             options.prefix_reuse = true;
-        } else if (arg == "--dspark") {
-            options.dspark = static_cast<std::uint32_t>(std::stoul(value()));
+        } else if (arg == "--dspark" || arg == "--dflash") {
+            options.drafter      = arg == "--dspark" ? ninfer::SpeculativeBackend::DSpark
+                                                     : ninfer::SpeculativeBackend::DFlash;
+            options.draft_tokens = static_cast<std::uint32_t>(std::stoul(value()));
         } else if (arg == "--prompt") {
             options.prompt = value();
         } else if (arg == "--dump") {
@@ -111,7 +116,7 @@ Options parse(int argc, char** argv) {
                 "usage: " + std::string(argv[0]) +
                 " --weights <inkling2_mini.ninfer> [-b B] [-p prompt_tokens] [-n gen_tokens]"
                 " [--prefill-chunk N] [--kv-dtype bf16|int8|rk8v4|rk4v4|rk2v4-e8|fq4g32]"
-                " [--no-cuda-graph] [--greedy] [--prefix-reuse] [--dspark K]"
+                " [--no-cuda-graph] [--greedy] [--prefix-reuse] [--dspark K|--dflash K]"
                 " [--prompt docs|code|chat] [--dump token_file] [--lora-dir DIR]"
                 " [--lora-slots N] [--adapter NAME [--adapter-rows N]] [--kv-auto]");
         }
@@ -223,9 +228,9 @@ int main(int argc, char** argv) {
                                                       ? ninfer::ContinuationCacheTiers::L1
                                                       : ninfer::ContinuationCacheTiers::Off;
         engine_options.max_pending_requests     = std::max(16U, options.batch);
-        if (options.dspark != 0) {
-            engine_options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
-            engine_options.speculative.draft_tokens = options.dspark;
+        if (options.draft_tokens != 0) {
+            engine_options.speculative.backend      = options.drafter;
+            engine_options.speculative.draft_tokens = options.draft_tokens;
         }
         if (!options.lora_dir.empty()) {
             engine_options.lora.directory = options.lora_dir;
@@ -282,10 +287,10 @@ int main(int argc, char** argv) {
         for (std::size_t row = 0; row < prompt_tokens.size(); ++row) {
             std::printf("%s%u", row == 0 ? "" : ",", prompt_tokens[row]);
         }
-        std::printf(" gen=%u graph=%d greedy=%d prefix_reuse=%d prompt=%s dspark=%u\n", options.gen,
+        std::printf(" gen=%u graph=%d greedy=%d prefix_reuse=%d prompt=%s drafts=%u\n", options.gen,
                     options.graph ? 1 : 0, options.greedy ? 1 : 0, options.prefix_reuse ? 1 : 0,
-                    options.prompt.c_str(), options.dspark);
-        if (options.dspark == 0) {
+                    options.prompt.c_str(), options.draft_tokens);
+        if (options.draft_tokens == 0) {
             std::printf("steady window %.3f s, %zu tokens: aggregate %.2f tok/s, per request %.2f "
                         "tok/s (%.3f ms/token)\n",
                         window, tokens, tokens / window, tokens / window / options.batch,
@@ -308,7 +313,7 @@ int main(int argc, char** argv) {
             if (!spec.enabled) { continue; }
             // Each request's decode time is the sum of the rounds it took part in.
             const std::uint64_t rounds = spec.rounds + spec.fallback_steps;
-            std::printf("  dspark: %llu rounds (+%llu ordinary), %.3f tokens/round, accepted "
+            std::printf("  drafter: %llu rounds (+%llu ordinary), %.3f tokens/round, accepted "
                         "%llu of %llu drafts, %.3f ms/round, per position",
                         static_cast<unsigned long long>(spec.rounds),
                         static_cast<unsigned long long>(spec.fallback_steps),
