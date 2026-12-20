@@ -74,9 +74,9 @@ struct Stage {
     }
 };
 
-// With Lora (SwiGLU only), the epilogue applies the token scale to the accumulators, then adds the
-// gate and up corrections before the BF16 casts. Even strips hold gate rows and odd strips up rows
-// of the same outputs, so row tile jj of site s is strip 2 jj + s.
+// With Lora, the epilogue applies the token scale to the accumulators, then adds the corrections
+// before the BF16 casts: a block's job is its site, and with SwiGLU even strips hold gate rows and
+// odd strips up rows of the same outputs, so row tile jj of site s is strip 2 jj + s.
 template <int WM, int WN, int M, int N, int Depth, bool SwiGLU, bool Lora>
 __global__ void immas(const __grid_constant__ Jobs jobs, Activations x,
                       const __grid_constant__ detail::LoraExpand lora) {
@@ -85,9 +85,9 @@ __global__ void immas(const __grid_constant__ Jobs jobs, Activations x,
     auto* stages = reinterpret_cast<S*>(memory);
     const int k = jobs.k, t = jobs.t, t0 = blockIdx.x * S::Tokens;
     static_assert(!SwiGLU || N % 2 == 0);
-    static_assert(!Lora || SwiGLU);
     int row      = blockIdx.y * (S::Rows / (SwiGLU ? 2 : 1));
-    const Job w  = SwiGLU ? jobs.jobs[0] : jobs.select(row);
+    int site     = 0;
+    const Job w  = SwiGLU ? jobs.jobs[0] : jobs.select(row, site);
     const int wm = threadIdx.x / (32 * WN), wn = (threadIdx.x / 32) % WN;
     const int lane = threadIdx.x % 32, gr = lane / 4, gc = lane % 4;
     const int m0 = wm * M * 16, n0 = wn * N * 8;
@@ -179,9 +179,15 @@ __global__ void immas(const __grid_constant__ Jobs jobs, Activations x,
                 }
             }
         }
-        detail::lora_expand_mma_tokens_m<2, M, N / 2>(
-            lora, 3u, t0 + m0, t, row + n0 / 2, w.n,
-            [&](int site, int i, int jj) -> float(&)[4] { return acc[i][2 * jj + site]; });
+        if constexpr (SwiGLU) {
+            detail::lora_expand_mma_tokens_m<2, M, N / 2>(
+                lora, 3u, t0 + m0, t, row + n0 / 2, w.n,
+                [&](int s, int i, int jj) -> float(&)[4] { return acc[i][2 * jj + s]; });
+        } else {
+            detail::lora_expand_mma_tokens_site<M, N>(
+                lora, site, t0 + m0, t, row + n0, w.n,
+                [&](int i, int j) -> float(&)[4] { return acc[i][j]; });
+        }
         // The masked expansion of an unselected token adds zeros, which may turn a +0 into -0.
 #pragma unroll
         for (int m = 0; m < M; m++) {
@@ -270,6 +276,40 @@ std::array<detail::LoraExpandSiteSpec, 2> swiglu_lora_sites(std::int32_t rows) {
 void fractional_linear(const TokenInt8& x, std::span<const AffineProjection> jobs,
                        cudaStream_t stream) {
     affine::dispatch<false>(x, jobs, stream);
+}
+
+std::size_t fractional_linear_lora_workspace_capacity_bytes(std::int32_t lora_rank,
+                                                            std::int32_t projections,
+                                                            std::int32_t max_tokens) {
+    if (!detail::lora_expand_registered_rank(lora_rank) || projections < 1 ||
+        projections > detail::kLoraExpandMaxSites || max_tokens < 1) {
+        throw std::invalid_argument("fractional_linear: LoRA capacity needs rank 8, 16, 32 or 64, "
+                                    "one to four projections and positive T");
+    }
+    return detail::lora_expand_shrink_bytes(lora_rank, projections, max_tokens);
+}
+
+void fractional_linear(const TokenInt8& x, const Tensor& x_bf16,
+                       std::span<const AffineProjection> jobs, const LoraGroup& lora,
+                       const Tensor& adapter_index, WorkspaceArena& ws, cudaStream_t stream) {
+    const int k = x.codes.ne[0], t = x.codes.ne[1];
+    affine::matrix(x_bf16, DType::BF16, k, t);
+    affine::require(!jobs.empty() && jobs.size() <= std::size_t{detail::kLoraExpandMaxSites},
+                    "affine linear: expected one to four projections");
+    // Each projection is one site expanding its own shrink.
+    std::array<detail::LoraExpandSiteSpec, detail::kLoraExpandMaxSites> specs{};
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        specs[i] = {jobs[i].weight.n, static_cast<std::int32_t>(i)};
+    }
+    const std::span<const detail::LoraExpandSiteSpec> sites(specs.data(), jobs.size());
+    if (!detail::validate_lora_expand(lora, adapter_index, sites, k, t, "fractional_linear")) {
+        fractional_linear(x, jobs, stream);
+        return;
+    }
+    auto scope = ws.scope();
+    const detail::LoraExpand exp =
+        detail::prepare_lora_expand(x_bf16, lora, adapter_index, sites, ws, stream);
+    affine::dispatch<false, true>(x, jobs, stream, exp);
 }
 
 void fractional_linear_swiglu(const TokenInt8& x, const Weight& gate, const Weight& up, Tensor& out,

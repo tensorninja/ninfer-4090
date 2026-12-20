@@ -22,13 +22,24 @@ struct Jobs {
     Job jobs[4];
     int k, t, rows;
 
-    __device__ __forceinline__ Job select(int& first) const {
+    // The job holding row `first` of the concatenated outputs, its index in `index` and its own
+    // row in `first`.
+    __device__ __forceinline__ Job select(int& first, int& index) const {
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
-            if (first < jobs[j].n) { return jobs[j]; }
+            if (first < jobs[j].n) {
+                index = j;
+                return jobs[j];
+            }
             first -= jobs[j].n;
         }
+        index = 3;
         return jobs[3];
+    }
+
+    __device__ __forceinline__ Job select(int& first) const {
+        int index = 0;
+        return select(first, index);
     }
 };
 

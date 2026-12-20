@@ -36,11 +36,12 @@ struct Variant : LeafTypes {
     // The leaves above with the registered LoRA corrections (impl/load/lora_bindings.cpp). Each
     // correction reads the BF16 matrix its INT8 codec encodes (`*_bf16`), never the codec.
     // `adapter_index` routes columns as ops::lora_delta_add does; a negative entry leaves its
-    // columns bit-identical to the uncorrected leaf. `lora` of project_attention_lora holds the
-    // query, key, value and gate sites in that order, added after the projections with
-    // ops::lora_delta_add; project_output_lora's holds the output site. feed_forward_lora adds
-    // `gate_up` (gate, then up) to the FP32 gate and up inside the fused SwiGLU product and `down`
-    // to the materialized down projection, which reads `mlp`.
+    // columns bit-identical to the uncorrected leaf. Every correction adds to its projection's FP32
+    // accumulator before the BF16 store (the LoRA forms of ops::fractional_linear and
+    // ops::fractional_linear_swiglu). `lora` of project_attention_lora holds the query, key, value
+    // and gate sites in that order; project_output_lora's holds the output site.
+    // feed_forward_lora adds `gate_up` (gate, then up) to the gate and up inside the fused SwiGLU
+    // product and `down` to the down projection, which reads `mlp`.
     static void project_attention_lora(const AttentionProjectionPayload& weights,
                                        const ops::TokenInt8& x, const Tensor& x_bf16,
                                        const ops::LoraGroup& lora, const Tensor& adapter_index,

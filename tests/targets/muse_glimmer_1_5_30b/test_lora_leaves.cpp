@@ -2,10 +2,10 @@
 //
 // Each leaf runs once uncorrected and once with a two-adapter bank (stored rank 16) whose selectors
 // mix -1, 0 and 1, per column or per equal run of columns as a DFlash-2 verify tile routes them.
-// The materialized sites (query, key, value, gate, output, down) are checked against the
-// represented uncorrected output plus the FP64 B (A x) of the BF16 input the codec encodes. The
-// fused SwiGLU product is checked against its complete FP64 formula: the exactly decoded gate and
-// up weights against the represented INT8 codec, plus the FP64 corrections of the BF16 input.
+// Every site is checked against its complete FP64 formula on sampled rows: the exactly decoded
+// INT4 weights against the represented INT8 codec, plus the FP64 correction B (A x) of the BF16
+// input the codec encodes, rounded once. The query, key, value, gate, output and down projections
+// are held to fractional_linear's TokenInt8 criterion and the fused SwiGLU product to its own.
 // Columns whose selector is negative must reproduce the uncorrected leaf bit for bit, every
 // column's bits must not depend on the call width, and every workspace high-water must fit the
 // capacity query.
@@ -53,12 +53,12 @@ constexpr std::int32_t kIntermediate = TextConfig::intermediate;
 constexpr std::int32_t kPatterns                 = 5;
 constexpr std::array<std::int32_t, 7> kSelectors = {{1, -1, 0, 0, -1, 1, 1}};
 
-// lora_delta_add's criterion: a low-rank contraction added to a represented BF16 output and
-// stored as BF16 (tests/ops/test_lora_delta_add.cpp).
-constexpr PointwiseCriterion kDeltaCriterion{/*absolute*/ 3.0e-5, /*relative*/ 6.0e-3};
-// fractional_linear_swiglu's TokenInt8 criterion (tests/ops/affine_linear/test_linear.cpp):
-// Frobenius and peak error relative to the reference peak.
-constexpr double kSwiGluRelative = 0.007;
+// fractional_linear's and fractional_linear_swiglu's TokenInt8 criteria
+// (tests/ops/affine_linear/test_linear.cpp): Frobenius and peak error relative to the reference
+// peak.
+constexpr double kProjectionRelative = 0.004;
+constexpr double kProjectionPeak     = 0.008;
+constexpr double kSwiGluRelative     = 0.007;
 constexpr double kSwiGluPeak     = 0.014;
 
 std::vector<std::uint16_t> bf16_bits(const std::vector<float>& values) {
@@ -120,6 +120,29 @@ struct FractionalWeight {
         const float offset  = __half2float(params[g * 2 + 1]);
         return bf16_to_f32(f32_to_bf16((static_cast<float>(q) + offset) * scale));
     }
+
+    // The rows the oracle evaluates: every row of a narrow projection, 256 spread over a wide one.
+    [[nodiscard]] std::int32_t sample_stride() const { return n <= 1536 ? 1 : n / 256; }
+
+    // FP64 dots of the sampled rows with `column`, from rows decoded once.
+    [[nodiscard]] std::vector<double> dots(std::span<const double> column) {
+        if (decoded_.empty()) {
+            for (std::int32_t r = 0; r < n; r += sample_stride()) {
+                std::vector<double>& row = decoded_.emplace_back(k);
+                for (std::int32_t j = 0; j < k; ++j) { row[j] = decode(r, j); }
+            }
+        }
+        std::vector<double> out;
+        for (const std::vector<double>& row : decoded_) {
+            double sum = 0.0;
+            for (std::int32_t j = 0; j < k; ++j) { sum += row[j] * column[j]; }
+            out.push_back(sum);
+        }
+        return out;
+    }
+
+private:
+    std::vector<std::vector<double>> decoded_;
 };
 
 // One banked site: a [adapter][stored_rank][k], b [adapter][n][stored_rank], BF16-represented.
@@ -202,6 +225,24 @@ struct Routing {
     [[nodiscard]] Tensor index() const { return Tensor(selectors.p, DType::I32, {tokens / span}); }
 };
 
+// A token INT8 codec copied to the host; column(t) is the represented code * scale of column t.
+struct CodecColumns {
+    std::int32_t rows = 0;
+    std::vector<std::int8_t> codes;
+    std::vector<std::uint16_t> scales;
+
+    [[nodiscard]] std::vector<double> column(std::int32_t t) const {
+        half h;
+        std::memcpy(&h, &scales[t], sizeof(h));
+        const double s = __half2float(h);
+        std::vector<double> out(rows);
+        for (std::int32_t r = 0; r < rows; ++r) {
+            out[r] = codes[static_cast<std::size_t>(t) * rows + r] * s;
+        }
+        return out;
+    }
+};
+
 // A BF16 input [rows,T] cycling kPatterns columns, and its token INT8 codec.
 struct Input {
     std::int32_t rows   = 0;
@@ -249,23 +290,9 @@ struct Input {
                 Tensor(sums.p, DType::I32, {tokens, rows / 256})};
     }
 
-    // The represented INT8 input code * scale of each pattern's first column.
-    [[nodiscard]] std::vector<std::vector<double>> decoded_codec() const {
-        const auto code_bytes =
-            from_device<std::int8_t>(codes, static_cast<std::size_t>(rows) * tokens);
-        const auto scale_bits = from_device<std::uint16_t>(scales, tokens);
-        std::vector<std::vector<double>> out;
-        for (int p = 0; p < std::min(kPatterns, tokens); ++p) {
-            half h;
-            std::memcpy(&h, &scale_bits[p], sizeof(h));
-            const double s = __half2float(h);
-            std::vector<double> column(rows);
-            for (std::int32_t r = 0; r < rows; ++r) {
-                column[r] = code_bytes[static_cast<std::size_t>(p) * rows + r] * s;
-            }
-            out.push_back(std::move(column));
-        }
-        return out;
+    [[nodiscard]] CodecColumns decoded_codec() const {
+        return {rows, from_device<std::int8_t>(codes, static_cast<std::size_t>(rows) * tokens),
+                from_device<std::uint16_t>(scales, tokens)};
     }
 };
 
@@ -367,34 +394,53 @@ private:
         return failures;
     }
 
-    // A materialized site: the represented uncorrected output plus the FP64 correction of
-    // `input`'s column.
-    int verify_delta(const std::string& label, const Site& site, const Routing& routing, int rank,
-                     const std::vector<std::uint16_t>& base,
-                     const std::vector<std::uint16_t>& corrected,
-                     const std::vector<std::vector<double>>& inputs) {
+    // A projection site on its weight's sampled rows against FP64: the decoded weights
+    // against column t's represented codec (cached under `key(t)`), plus the FP64
+    // correction of `inputs[t]` when t selects an adapter.
+    template <class Key>
+    int verify_projection(const std::string& label, FractionalWeight& weight, const Site& site,
+                          const Routing& routing, int rank, const std::vector<std::uint16_t>& base,
+                          const std::vector<std::uint16_t>& corrected, const CodecColumns& codec,
+                          const std::vector<std::vector<double>>& inputs, Key&& key) {
         std::map<std::pair<int, int>, std::vector<double>> deltas;
-        std::vector<double> got(base.size());
-        std::vector<double> reference(base.size());
+        const std::int32_t stride = weight.sample_stride();
+        double squared = 0.0, norm = 0.0, peak_reference = 0.0, peak_error = 0.0;
         for (std::int32_t t = 0; t < routing.tokens; ++t) {
+            auto found_dots = dots_.find(key(t));
+            if (found_dots == dots_.end()) {
+                found_dots = dots_.emplace(key(t), weight.dots(codec.column(t))).first;
+            }
+            const std::vector<double>& dots  = found_dots->second;
             const int adapter                = routing.adapter(t);
             const std::vector<double>* delta = nullptr;
             if (adapter >= 0) {
-                const auto key = std::make_pair(t % kPatterns, adapter);
-                auto found     = deltas.find(key);
+                const auto delta_key = std::make_pair(t % kPatterns, adapter);
+                auto found           = deltas.find(delta_key);
                 if (found == deltas.end()) {
-                    found = deltas.emplace(key, site.delta(adapter, rank, inputs[t])).first;
+                    found = deltas.emplace(delta_key, site.delta(adapter, rank, inputs[t])).first;
                 }
                 delta = &found->second;
             }
-            for (std::int32_t row = 0; row < site.n; ++row) {
-                const std::size_t i = static_cast<std::size_t>(t) * site.n + row;
-                got[i]              = bf16_to_f32(corrected[i]);
-                reference[i] = bf16_to_f32(base[i]) + (delta != nullptr ? (*delta)[row] : 0.0);
+            for (std::size_t i = 0; i < dots.size(); ++i) {
+                const std::int32_t row = static_cast<std::int32_t>(i) * stride;
+                const double reference = dots[i] + (delta != nullptr ? (*delta)[row] : 0.0);
+                const double error =
+                    bf16_to_f32(corrected[static_cast<std::size_t>(t) * site.n + row]) - reference;
+                squared += error * error;
+                norm += reference * reference;
+                peak_reference = std::max(peak_reference, std::abs(reference));
+                peak_error     = std::max(peak_error, std::abs(error));
             }
         }
-        return verify_pointwise(label, got, reference, kDeltaCriterion) +
-               verify_unselected(label, routing, corrected, base, site.n);
+        const double relative = std::sqrt(squared / norm);
+        const double peak     = peak_error / peak_reference;
+        int failures          = verify_unselected(label, routing, corrected, base, site.n);
+        if (!(relative < kProjectionRelative && peak < kProjectionPeak)) {
+            std::cerr << label << ": rel " << relative << " peak " << peak
+                      << " exceed the oracle bounds\n";
+            ++failures;
+        }
+        return failures;
     }
 
     static std::vector<std::vector<double>> per_column(const Input& input) {
@@ -419,18 +465,24 @@ private:
             routing.index(), q1.tensor, k1.tensor, v1.tensor, g1.tensor, workspace, nullptr);
         cuda_synchronize();
         const auto inputs = per_column(x);
+        const auto codec  = x.decoded_codec();
         int failures      = 0;
-        const std::array<std::tuple<const char*, const Site*, Output*, Output*>, 4> sites{{
-            {"query", &query_, &q0, &q1},
-            {"key", &key_, &k0, &k1},
-            {"value", &value_, &v0, &v1},
-            {"gate", &gate_, &g0, &g1},
-        }};
-        for (const auto& [name, site, base, corrected] : sites) {
+        const std::array<std::tuple<const char*, FractionalWeight*, const Site*, Output*, Output*>,
+                         4>
+            sites{{
+                {"query", &query_w_, &query_, &q0, &q1},
+                {"key", &key_w_, &key_, &k0, &k1},
+                {"value", &value_w_, &value_, &v0, &v1},
+                {"gate", &gate_w_, &gate_, &g0, &g1},
+            }};
+        for (const auto& [name, weight, site, base, corrected] : sites) {
             const auto base_bits      = base->bits(tokens);
             const auto corrected_bits = corrected->bits(tokens);
-            failures += verify_delta(label + " attention " + name, *site, routing, rank, base_bits,
-                                     corrected_bits, inputs);
+            failures += verify_projection(
+                label + " attention " + name, *weight, *site, routing, rank, base_bits,
+                corrected_bits, codec, inputs, [&](std::int32_t t) {
+                    return std::make_tuple(std::string(name), t % kPatterns, 0, 0);
+                });
             failures += verify_invariant(label, name, routing, rank, corrected_bits, site->n);
         }
         return failures + verify_workspace(label + " attention", workspace, capacity);
@@ -448,8 +500,12 @@ private:
                                      workspace, nullptr);
         cuda_synchronize();
         const auto corrected = y1.bits(tokens);
-        return verify_delta(label + " output", output_, routing, rank, y0.bits(tokens), corrected,
-                            per_column(gated)) +
+        return verify_projection(
+                   label + " output", output_w_, output_, routing, rank, y0.bits(tokens), corrected,
+                   gated.decoded_codec(), per_column(gated),
+                   [](std::int32_t t) {
+                       return std::make_tuple(std::string("output"), t % kPatterns, 0, 0);
+                   }) +
                verify_invariant(label, "output", routing, rank, corrected, kHidden) +
                verify_workspace(label + " output", workspace, capacity);
     }
@@ -457,7 +513,9 @@ private:
     // FP64 decoded gate and up dots of the sampled rows against each pattern's codec.
     void cache_swiglu_base(const Input& x) {
         if (!swiglu_rows_.empty()) { return; }
-        const auto decoded = x.decoded_codec();
+        const CodecColumns codec = x.decoded_codec();
+        std::vector<std::vector<double>> decoded;
+        for (int p = 0; p < kPatterns; ++p) { decoded.push_back(codec.column(p)); }
         for (std::int32_t r = 0; r < kIntermediate; r += kIntermediate / 256) {
             swiglu_rows_.push_back(r);
         }
@@ -485,7 +543,7 @@ private:
         if (tokens >= kPatterns) { cache_swiglu_base(x); }
         Input product0(kIntermediate, tokens), product1(kIntermediate, tokens);
         Output mlp0(kIntermediate, tokens), mlp1(kIntermediate, tokens);
-        Output y0(kHidden, tokens), y1(kHidden, tokens), down(kHidden, tokens);
+        Output y0(kHidden, tokens), y1(kHidden, tokens);
         const std::size_t capacity = Variant::lora_workspace_capacity_bytes(rank, tokens);
         WorkspaceArena workspace(capacity);
         Variant::feed_forward(feed_forward_, x.codec(), mlp0.tensor, product0.codec(), y0.tensor,
@@ -494,10 +552,6 @@ private:
                                    group_of(rank, {&mlp_gate_, &mlp_up_}),
                                    group_of(rank, {&mlp_down_}), routing.index(), mlp1.tensor,
                                    product1.codec(), y1.tensor, workspace, nullptr);
-        // The uncorrected down projection of the corrected product, which the down site corrects.
-        const std::array<ops::AffineProjection, 1> jobs{
-            ops::AffineProjection{.weight = mlp_down_w_.weight, .out = down.tensor}};
-        ops::fractional_linear(product1.codec(), jobs, nullptr);
         cuda_synchronize();
 
         int failures           = verify_workspace(label + " feed-forward", workspace, capacity);
@@ -562,19 +616,18 @@ private:
             }
         }
 
-        // The down site against the uncorrected projection of the same product.
-        std::map<std::pair<int, int>, std::vector<double>> products;
+        // The down site reads the corrected product: its codec feeds the base projection and its
+        // BF16 matrix the correction.
         std::vector<std::vector<double>> inputs(tokens);
         for (std::int32_t t = 0; t < tokens; ++t) {
-            const auto key = std::make_pair(t % kPatterns, routing.adapter(t));
-            auto found     = products.find(key);
-            if (found == products.end()) {
-                found = products.emplace(key, column_of(mlp_bits, kIntermediate, t)).first;
-            }
-            inputs[t] = found->second;
+            inputs[t] = column_of(mlp_bits, kIntermediate, t);
         }
-        failures += verify_delta(label + " down", mlp_down_, routing, rank, down.bits(tokens),
-                                 y_corrected, inputs);
+        failures += verify_projection(label + " down", mlp_down_w_, mlp_down_, routing, rank,
+                                      y0.bits(tokens), y_corrected, product1.decoded_codec(),
+                                      inputs, [&](std::int32_t t) {
+                                          return std::make_tuple(std::string("down"), t % kPatterns,
+                                                                 routing.adapter(t), rank);
+                                      });
         return failures;
     }
 
@@ -584,6 +637,8 @@ private:
     AttentionProjectionPayload attention_{};
     FeedForwardPayload feed_forward_{};
     std::map<std::tuple<std::string, int, int, int>, std::vector<std::uint16_t>> invariant_;
+    // FP64 sampled-row dots of each site's distinct codec columns, held across calls.
+    std::map<std::tuple<std::string, int, int, int>, std::vector<double>> dots_;
     std::vector<std::int32_t> swiglu_rows_;
     std::vector<std::vector<std::array<double, 2>>> swiglu_base_;
 };

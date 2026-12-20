@@ -78,6 +78,36 @@ void fractional_linear(const Tensor& x, std::span<const AffineProjection> jobs,
                        cudaStream_t stream);
 
 /**
+ * Returns the transient capacity of the LoRA form below for every T in [1,max_tokens], with
+ * `lora_rank` the largest leading rank any call evaluates (8, 16, 32 or 64) and `projections` the
+ * largest job count of a call (1 to 4).
+ */
+[[nodiscard]] std::size_t fractional_linear_lora_workspace_capacity_bytes(std::int32_t lora_rank,
+                                                                          std::int32_t projections,
+                                                                          std::int32_t max_tokens);
+
+/**
+ * Op: fractional_linear over a token codec, LoRA form. `x_bf16` is the BF16 [K,T] matrix that `x`
+ * encodes, and `lora` carries one site per job in job order, each [N_i,K] with its own A; any may
+ * be inactive. With r = lora.rank and a = adapter_index[t / (T / adapter_index.ne[0])]:
+ *   Y_i[:,t] = BF16((W_i X)[:,t] + B_i[a][:,:r] * (A_i[a][:r,:] * x_bf16[:,t]))   when a >= 0.
+ * `adapter_index` routes columns as ops::lora_delta_add does.
+ *
+ * The correction reads the BF16 input, not the codec: only the base projection sees the INT8
+ * activation, and the TokenInt8 criterion covers the call. The oracle evaluates W_i X in FP64 from
+ * the exactly decoded weights and the represented codec, adds the FP64 correction and rounds once.
+ * The kernel adds the correction to the token-scaled FP32 accumulator before the BF16 store,
+ * expanding a private FP32 A x split into BF16 hi and lo halves through BF16 MMAs. A column whose
+ * index is negative, and every column of a call whose sites are all inactive, is bit-identical to
+ * the uncorrected form, and a column's result does not depend on T, its position or the other
+ * columns' adapters. Every factor of every banked adapter must be finite (ops::LoraGroup).
+ * Workspace is the caller's transient storage, scoped to the call.
+ */
+void fractional_linear(const TokenInt8& x, const Tensor& x_bf16,
+                       std::span<const AffineProjection> jobs, const LoraGroup& lora,
+                       const Tensor& adapter_index, WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
  * Op: two fractional_linear projections of the same shape, followed by
  * BF16(silu(BF16(gate X)) * BF16(up X)). Write only this BF16 [N,T] product.
  * The TokenInt8 overload feeds the next codec as swiglu_token_int8 does; the
