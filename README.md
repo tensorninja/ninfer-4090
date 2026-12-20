@@ -19,39 +19,59 @@ Qwen3.8-27B on <a href="https://github.com/tensorninja/ninfer-4090">ninfer-4090<
 </td></tr>
 </table>
 
-NInfer-4090 runs four models on one 24 GB NVIDIA GeForce RTX 4090:
+NInfer-4090 runs four models on one 24 GB NVIDIA GeForce RTX 4090. Prefill is one prompt of 4K to
+5K tokens from an empty cache. Decode is one stream with the model's own drafter:
 
-- **Qwen3.8-27B**, a dense 27B hybrid model with image and video input and MTP drafting. The Docker
-  image downloads it and serves it with one command.
-- **Inkling 2 Mini**, a looped mixture-of-experts model that runs its checkpoint's native 4-bit and
-  8-bit experts, with image input and DSpark drafting. Its artifact is on Hugging Face, and the
-  Docker image runs it from a file you mount.
-- **Qwen4-35B-A3B**, a hybrid mixture-of-experts model with about 3B active parameters, image and
-  video input and MTP drafting, for chat, agents, LoRA adapters and decisions. Its artifact is on
-  [Hugging Face](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer), and the Docker image
-  runs it from a file you mount. [Qwen4-35B-A3B](#qwen4-35b-a3b)
+| Model | Prefill | Speculative decode |
+|---|---:|---:|
+| [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | 7,880 tok/s | 175.6 tok/s, DFlash-2 K=15 |
+| [Qwen4-35B-A3B](#qwen4-35b-a3b) | 12,214 tok/s on a word list, 10,240 on code | 303.8 tok/s, MTP 2 |
+| [Inkling 2 Mini](#inkling-2-mini) | 5,699 tok/s | 190.9 tok/s, DSpark |
+| [Qwen3.8-27B](#qwen38-27b-speed) | 5,989 tok/s | 148.6 tok/s, MTP 3 |
+
+- **Faster than llama.cpp where we measured it.** On the same card, Muse Glimmer prefills about twice
+  as fast as llama.cpp on the `UD-Q4_K_XL` GGUF. At 4K tokens NInfer prefills 7,880 tok/s and
+  llama.cpp 3,880, and at 32K tokens 6,720 and 3,613. With DFlash-2, Muse Glimmer decodes one
+  stream at 175.6 tok/s against llama.cpp's best 153.0, and eight streams at 1,086 against 341
+  tok/s. Qwen3.8-27B decodes shallow code with MTP at 142.9 tok/s against llama.cpp's 118.8.
+  llama.cpp is the only other engine we have measured. We have no comparison with vLLM, SGLang or
+  ExLlama, and none yet for Qwen4-35B-A3B or Inkling 2 Mini.
+  [NInfer against llama.cpp](docs/llamacpp-comparison.md)
+- **262K context on every model, 1M on Muse Glimmer.** All four hold 262,144 tokens per request
+  on the card. Muse Glimmer also runs one session of 1,048,576 tokens with
+  `--max-context 1048576`, and prefills it at 1,199 tok/s. [Speed](#speed-on-one-rtx-4090)
+- **Serve and train on one copy of the weights.** On Qwen4-35B-A3B, the `ninfer` Python module
+  runs the HTTP server and a PyTorch RL or SFT trainer in one process over the same weights. They
+  take turns on the GPU rather than running at the same moment. Suspending the server took 0.1 to
+  0.4 s and resuming it 0.5 to 1.2 s. In a live test, a request that arrived during a training pass
+  waited a median 1.73 s. The pass took 1.14 s to finish and the server 0.59 s to resume.
+  [Python module](docs/python.md)
+
+Each model's artifact is on Hugging Face:
+
 - **Muse Glimmer 1.5 30B**, Meta's dense 30B model trained in 4-bit, with image and video input and
-  DFlash-2 drafting, run on its trained INT4 weights, INT8 activations and 4-bit KV. Its artifact is
-  on [Hugging Face](https://huggingface.co/tensorninja2/Muse-Glimmer-1.5-30B-NInfer), and the Docker
-  image runs it from a file you mount. [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)
+  DFlash-2 drafting, run on its trained INT4 weights, INT8 activations and 4-bit KV.
+  [Hugging Face](https://huggingface.co/tensorninja2/Muse-Glimmer-1.5-30B-NInfer)
+- **Qwen4-35B-A3B**, a hybrid mixture-of-experts model with about 3B active parameters, image and
+  video input and MTP drafting. [Hugging Face](https://huggingface.co/tensorninja2/Qwen4-35B-A3B-NInfer)
+- **Inkling 2 Mini**, a looped mixture-of-experts model that runs its checkpoint's native 4-bit and
+  8-bit experts, with image input and DSpark drafting.
+  [Hugging Face](https://huggingface.co/tensorninja2/Inkling-2-Mini-NInfer)
+- **Qwen3.8-27B**, a dense 27B hybrid model with image and video input and MTP drafting.
+  [Hugging Face](https://huggingface.co/tensorninja2/Qwen3.8-27B-NInfer)
+
+The Docker image downloads Qwen3.8-27B and serves it with one command, and runs the other three
+from a file you mount.
 
 NInfer is a C++20/CUDA inference engine written from scratch, with no PyTorch, TensorRT, or
 llama.cpp underneath, and every kernel is tuned for these models on this one card. The default
 build and the Docker image contain all four. All four share the same server, generation APIs,
 prefix cache, LoRA adapter serving, decision APIs and embeddings API.
-[Which model?](#which-model) compares the first two.
+[Which model?](#which-model) compares Qwen3.8-27B and Inkling 2 Mini.
 
 The clip above is [Caudra](https://caudra.ai) running Qwen3.8-27B on it. The bar above the input is
 the live prefill rate that NInfer streams while it reads the prompt.
 
-- **Fast prefill and fast decode.** Qwen3.8-27B prefills at 5,989 tok/s on a 5K-token prompt and
-  still 4,080 tok/s at 118K tokens, and MTP decoding reaches 148.6 tok/s on one code stream.
-  Inkling 2 Mini prefills at 5,699 tok/s on a 4K-token prompt and decodes at 130.7 tok/s without a
-  drafter and 190.9 tok/s with DSpark. Qwen4-35B-A3B prefills at 12,214 tok/s on a 4K-token prompt
-  and decodes at 193.6 tok/s without a drafter and 303.8 tok/s with MTP. Muse Glimmer 1.5 30B
-  prefills at 7,880 tok/s on a 4K-token prompt and decodes at 60.3 tok/s without a drafter and
-  175.6 tok/s with DFlash-2. All four hold their full 262,144-token context on the card, and
-  Muse Glimmer also runs one 1,048,576-token session. [Speed](#speed-on-one-rtx-4090)
 - **Works with any coding agent.** NInfer serves OpenAI Chat Completions, OpenAI Responses, and
   Anthropic Messages with streamed tool calls and reasoning control. Agents that resend a long,
   growing prompt every turn get it back from a tiered prefix cache instead of a fresh prefill.
@@ -74,8 +94,9 @@ the live prefill rate that NInfer streams while it reads the prompt.
   `qwen4-35b-a3b-decision-1` and `muse-glimmer-1.5-30b-decision-1` are the current decision
   adapters. On the hard and devtools panels the decision-2 adapters are 11.4 and 14.1 points more
   accurate than their decision-1 predecessors. On the same panels `qwen4-35b-a3b-decision-1`
-  differs from `qwen3.8-27b-decision-2` by +0.4 points [−1.1, +1.9], and
-  `muse-glimmer-1.5-30b-decision-1` is 2.5 points [+0.9, +4.0] ahead of `qwen3.8-27b-decision-2`.
+  differs from `qwen3.8-27b-decision-2` by +0.4 points [−1.1, +1.9].
+  `muse-glimmer-1.5-30b-decision-1` leads both on hard, by 3.3 points over Qwen4 and 6.0 over
+  Qwen3.8. On devtools it is 0.3 points ahead of Qwen4, a tie, and 2.5 points behind Qwen3.8.
   [Decision-2 adapters](#decision-2-adapters),
   [Qwen4-35B-A3B adapters](#qwen4-35b-a3b-adapters-and-decisions) and
   [Muse Glimmer 1.5 30B adapters](#muse-glimmer-15-30b-adapters-and-decisions)
@@ -96,9 +117,10 @@ Highlights of this fork, newest first. History before 2026-08-15 belongs to the 
 - 2026-12-20: The Muse Glimmer 1.5 30B artifact is on Hugging Face as
   [tensorninja2/Muse-Glimmer-1.5-30B-NInfer](https://huggingface.co/tensorninja2/Muse-Glimmer-1.5-30B-NInfer),
   with the DFlash-2 assistant and Vision, and the adapters `muse-glimmer-1.5-30b-caveman-1` and
-  `muse-glimmer-1.5-30b-decision-1`. On the hard and devtools panels the decision adapter is 2.0
-  points [+0.6, +3.5] more accurate than `qwen4-35b-a3b-decision-1` and 2.5 points [+0.9, +4.0]
-  more accurate than `qwen3.8-27b-decision-2`, but it trails both on short states.
+  `muse-glimmer-1.5-30b-decision-1`. On the hard panel the decision adapter is 3.3 points
+  [+1.5, +5.2] more accurate than `qwen4-35b-a3b-decision-1` and 6.0 points [+4.0, +7.9] more
+  accurate than `qwen3.8-27b-decision-2`. On devtools it ties Qwen4 (+0.3 [−1.8, +2.2]) and trails
+  Qwen3.8 by 2.5 points [−4.9, −0.1], and it trails both on short states.
   [Muse Glimmer 1.5 30B adapters](#muse-glimmer-15-30b-adapters-and-decisions)
 - 2026-12-20: Muse Glimmer 1.5 30B serves LoRA, decision and embedding adapters on its eight
   attention and MLP projections, from one pool with the same slots, routes and cache scoping as
@@ -1671,9 +1693,11 @@ Vision rows, and a request that needs more is rejected. No trained embedding ada
 NInfer qualifies that path with synthetic adapters against a cold-prefill floor.
 
 `muse-glimmer-1.5-30b-decision-1` trained one epoch on the decision-2 mix from a cold start and
-serves at temperature 1.866. Scored through the server with `fq4g32` KV, on the hard and devtools
-panels it is 2.0 points [+0.6, +3.5] more accurate than `qwen4-35b-a3b-decision-1` and 2.5 points
-[+0.9, +4.0] more accurate than `qwen3.8-27b-decision-2`. On transfer-v4's short states it is 2.1
+serves at temperature 1.866. Scored through the server with `fq4g32` KV, on the hard panel it is
+3.3 points [+1.5, +5.2] more accurate than `qwen4-35b-a3b-decision-1` and 6.0 points [+4.0, +7.9]
+more accurate than `qwen3.8-27b-decision-2`. On devtools it ties Qwen4 (+0.3 [−1.8, +2.2]) and
+trails Qwen3.8 by 2.5 points [−4.9, −0.1]. Over the two panels together it leads by 2.0 and 2.5
+points. On transfer-v4's short states it is 2.1
 and 3.0 points less accurate than those two, and it fails kev's short-state guards against both.
 It answered 2 of transfer-v9's 110 unknowable questions at 0.9 confidence or more. Its
 [card](model-cards/muse-glimmer-1.5-30b-decision-1/README.md) has every panel and the training

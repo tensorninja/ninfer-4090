@@ -21,11 +21,13 @@ This adapter reads a state and typed questions on Muse Glimmer 1.5 30B. Its poin
 probability for each option without generating text. It is the Muse Glimmer 1.5 30B counterpart of
 [qwen4-35b-a3b-decision-1](https://huggingface.co/tensorninja2/qwen4-35b-a3b-decision-1) and
 [qwen3.8-27b-decision-2](https://huggingface.co/tensorninja2/qwen3.8-27b-decision-2), and it trained
-on the same decision-2 mix from a cold start. On the 1,855 hard and devtools development questions,
-its accuracy was 2.0 percentage points above qwen4-35b-a3b-decision-1's, with a 95% interval of
-+0.6 to +3.5, and 2.5 points above qwen3.8-27b-decision-2's, with an interval of +0.9 to +4.0. It
-trails both on the short-state panel. On the 110 unknowable records, it gave 2 answers with
-confidence of 0.9 or more.
+on the same decision-2 mix from a cold start. On the 1,083 hard development questions, its accuracy
+was 3.3 percentage points above qwen4-35b-a3b-decision-1's, with a 95% interval of +1.5 to +5.2,
+and 6.0 points above qwen3.8-27b-decision-2's, with an interval of +4.0 to +7.9. On the 772
+devtools questions it ties qwen4-35b-a3b-decision-1 (+0.3, interval −1.8 to +2.2) and trails
+qwen3.8-27b-decision-2 by 2.5 points (interval −4.9 to −0.1). It also trails both on the
+short-state panel. On the 110 unknowable records, it gave 2 answers with confidence of 0.9 or
+more.
 
 ## File
 
