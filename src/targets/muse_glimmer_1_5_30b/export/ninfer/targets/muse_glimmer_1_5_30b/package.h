@@ -97,7 +97,9 @@ struct Package {
     static constexpr std::string_view target_key = "muse_glimmer_1_5_30b";
     static constexpr std::string_view weights_id = "int4";
     static constexpr bool supports_decisions     = false;
-    static constexpr bool supports_lora          = false;
+    // Discovers generative adapters for its registered site table (impl/load/lora_bindings.cpp)
+    // and commits their slot bank at startup.
+    static constexpr bool supports_lora          = true;
     static constexpr bool supports_embeddings    = false;
     // Generation scores its output tokens on request (ExecutionOptions::logprobs).
     static constexpr bool supports_logprobs       = true;
@@ -137,6 +139,10 @@ struct Package {
     [[nodiscard]] static std::unique_ptr<LoadedModel>
     construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&& materialized);
     [[nodiscard]] static detail::LoadInventory inventory(const LoadedModel& model);
+    [[nodiscard]] static runtime::lora::Discovery discover_lora(const EngineOptions& options,
+                                                                WeightsProfile weights_profile);
+    [[nodiscard]] static LoraAttachment
+    attach_lora(LoadedModel& model, runtime::lora::Discovery discovery, DeviceContext& device);
     // Muse prompt boundaries are message blocks; the family has no prefix checkpoint policy.
     [[nodiscard]] static Frontend make_frontend(const LoadedModel& model,
                                                 PrefixCheckpointPolicy prefix_checkpoint_policy);

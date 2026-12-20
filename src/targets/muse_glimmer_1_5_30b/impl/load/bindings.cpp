@@ -1,6 +1,7 @@
 #include "targets/muse_glimmer_1_5_30b/impl/load/bindings.h"
 
 #include "artifact/typed_binding.h"
+#include "runtime/lora/bank.h" // complete Bank for ~LoadedModelData
 
 #include <cstddef>
 #include <cstdint>
@@ -343,6 +344,8 @@ LoadedModelData::LoadedModelData(const BindingPlan& plan,
         }
     }
 }
+
+LoadedModelData::~LoadedModelData() = default;
 
 RuntimeModelView::Vision RuntimeModelView::bind_vision(DeviceSpan dst) const {
     if (vision_source == nullptr) { throw std::logic_error("Vision is not staged in host memory"); }

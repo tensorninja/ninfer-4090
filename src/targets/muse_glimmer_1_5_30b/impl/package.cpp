@@ -1,7 +1,10 @@
 #include <ninfer/targets/muse_glimmer_1_5_30b/package.h>
 
 #include "artifact/reader.h"
+#include "core/device.h"
+#include "runtime/lora/bank.h"
 #include "targets/muse_glimmer_1_5_30b/impl/load/bindings.h"
+#include "targets/muse_glimmer_1_5_30b/impl/load/lora_bindings.h"
 #include "targets/muse_glimmer_1_5_30b/impl/variant.h"
 
 #include <stdexcept>
@@ -94,6 +97,33 @@ detail::LoadInventory Package::inventory(const LoadedModel& model) {
         .artifact_has_vision    = data.artifact_has_vision,
         .features               = data.runtime.features,
     };
+}
+
+runtime::lora::Discovery Package::discover_lora(const EngineOptions& options,
+                                                WeightsProfile weights_profile) {
+    return runtime::lora::discover_pool(
+        options.lora, detail::lora_pool_spec(weights_profile),
+        artifact::FingerprintCacheOptions{.directory = options.continuation_cache.directory,
+                                          .cache_namespace =
+                                              options.continuation_cache.cache_namespace});
+}
+
+LoraAttachment Package::attach_lora(LoadedModel& model, runtime::lora::Discovery discovery,
+                                    DeviceContext& device) {
+    if (discovery.pool.empty()) { return {}; }
+    detail::LoadedModelData& data = model.impl_->data;
+    data.lora_bank            = std::make_unique<runtime::lora::Bank>(std::move(discovery), device);
+    runtime::lora::Bank& bank = *data.lora_bank;
+
+    data.runtime.lora = detail::bind_lora_view(bank, model.impl_->weights_profile);
+
+    LoraAttachment attachment;
+    attachment.adapters     = runtime::lora::adapter_infos(bank);
+    attachment.rank         = bank.profile().rank;
+    attachment.slots        = bank.slots();
+    attachment.device_bytes = bank.device_bytes();
+    attachment.file_bytes   = bank.pool_file_bytes();
+    return attachment;
 }
 
 Package::Frontend Package::make_frontend(const LoadedModel& model, PrefixCheckpointPolicy) {

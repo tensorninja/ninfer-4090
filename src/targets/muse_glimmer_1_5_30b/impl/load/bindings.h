@@ -10,8 +10,13 @@
 #include "targets/muse_glimmer_1_5_30b/impl/config.h"
 #include "text/byte_level_bpe.h"
 
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace ninfer::runtime::lora {
+class Bank;
+}
 
 namespace ninfer::targets::muse_glimmer_1_5_30b::detail {
 
@@ -110,6 +115,8 @@ struct ArtifactLoadPlan {
 class LoadedModelData {
 public:
     LoadedModelData(const BindingPlan& plan, artifact::MaterializedArtifact materialized);
+    // Out of line because `runtime::lora::Bank` is incomplete here.
+    ~LoadedModelData();
 
     LoadedModelData(const LoadedModelData&)            = delete;
     LoadedModelData& operator=(const LoadedModelData&) = delete;
@@ -122,6 +129,9 @@ public:
     bool artifact_has_assistant = false;
     bool artifact_has_vision    = false;
     std::size_t device_objects  = 0;
+    // The adapter bank, committed at startup before KV capacity is resolved; absent without a
+    // pool. `runtime.lora` views it.
+    std::unique_ptr<ninfer::runtime::lora::Bank> lora_bank;
 };
 
 class LoadedModel::Impl {

@@ -573,7 +573,7 @@ How the pool behaves:
   Its own decoder layer runs on base weights, so tokens where the adapter changes the model's
   choice are often drafted wrong and rejected, and MTP acceptance drops (from 88.0% to 66.0% in one
   measurement, with an adapter that did not train the vocabulary modules). DFlash and LoRA cannot
-  be combined. The CLI, the server and the Engine refuse `--spec dflash` with `--lora-dir`.
+  be combined. The Engine refuses `--spec dflash` with `--lora-dir` at startup.
 
 Adapters come from any standard PEFT LoRA directory, trained with SFT or reinforcement learning. A
 rank-16 GRPO adapter that moved held-out puzzle reward from 0.6029 to 0.8624 served through the same

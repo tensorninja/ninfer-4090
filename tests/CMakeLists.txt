@@ -552,6 +552,15 @@ if(NINFER_BUILD_MUSE_GLIMMER_1_5_30B)
   target_link_libraries(ninfer_muse_glimmer_1_5_30b_load_test PRIVATE CUDA::cudart
     ninfer_muse_glimmer_frontend)
   set_tests_properties(ninfer_muse_glimmer_1_5_30b_load_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Site table contract always; slot staging opt-in through NINFER_MUSE_GLIMMER_LORA_{WIDE,NARROW}.
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_lora_pool_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_lora_pool.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_lora_pool_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  target_link_libraries(ninfer_muse_glimmer_1_5_30b_lora_pool_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_lora_pool_test PROPERTIES SKIP_RETURN_CODE 77)
   ninfer_add_test(ninfer_muse_glimmer_1_5_30b_vision_test
     SOURCES targets/muse_glimmer_1_5_30b/test_vision.cpp
     LIBRARIES ninfer_engine ninfer_muse_glimmer_frontend CUDA::cudart)

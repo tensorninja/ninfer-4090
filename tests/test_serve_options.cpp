@@ -176,12 +176,12 @@ int main() {
                                                                 : ninfer::VisionMode::Dynamic),
                           "the package decides whether DFlash supports Vision");
     }
-    bool dflash_lora_rejected = false;
-    try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens", "7",
-                     "--lora-dir", "adapters"});
-    } catch (const std::invalid_argument&) { dflash_lora_rejected = true; }
-    failures += check(dflash_lora_rejected, "DFlash and a LoRA directory were accepted together");
+    // Whether DFlash serves adapters is the package's decision, made at Engine startup.
+    const ServeOptions dflash_lora = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash",
+                                            "--draft-tokens", "7", "--lora-dir", "adapters"});
+    failures += check(dflash_lora.speculative.backend == ninfer::SpeculativeBackend::DFlash &&
+                          dflash_lora.lora.directory == "adapters",
+                      "DFlash with a LoRA directory was refused before the package could decide");
 
     const ServeOptions dspark =
         parse({"ninfer-serve", "model.ninfer", "--spec", "dspark", "--draft-tokens", "7"});

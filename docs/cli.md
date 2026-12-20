@@ -170,11 +170,11 @@ Inkling 2 Mini and Qwen4-35B-A3B answer the same bodies with their own decision 
 `--lora-dir DIR` loads an adapter pool on Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B, and
 `--adapter NAME` generates with the pool's generative adapter `NAME` instead of the base weights.
 `--lora-slots N` sets the device slots, as on the [server](serving.md#server-options).
-`--spec dflash` cannot be combined with `--lora-dir`. With DSpark on Inkling, the drafter proposes
-from the base weights and the target verifies with the adapter. Qwen4's MTP layer also drafts
-from the base weights, and its verify pass uses the adapter. Only the target commits tokens, so
-speculation stays exact. Each target's adapter authority covers the files and sites:
-[Qwen3.8-27B](maintainer/qwen3.8-27b-lora-adapters.md),
+Qwen3.8-27B refuses `--spec dflash` together with `--lora-dir` at startup. With DSpark on
+Inkling, the drafter proposes from the base weights and the target verifies with the adapter.
+Qwen4's MTP layer also drafts from the base weights, and its verify pass uses the adapter. Only
+the target commits tokens, so speculation stays exact. Each target's adapter authority covers the
+files and sites: [Qwen3.8-27B](maintainer/qwen3.8-27b-lora-adapters.md),
 [Inkling](maintainer/inkling-2-mini-lora-adapters.md) and
 [Qwen4-35B-A3B](maintainer/qwen4-35b-a3b-lora-adapters.md).
 

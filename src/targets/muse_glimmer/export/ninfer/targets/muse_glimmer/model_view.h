@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "runtime/lora/bank_view.h"
 #include <ninfer/targets/muse_glimmer/startup_features.h>
 
 #include <array>
@@ -86,6 +87,27 @@ struct VisionWeights {
     Weight projection; // [hidden, adapter], BF16, into the Text embedding space
 };
 
+// The registered adapter sites of one decoder layer, banked over every resident slot. Each reads
+// its projection's BF16 input before the per-token INT8 codec: query, key, value and the attention
+// gate the attention-input-normed hidden state, output the sigmoid-gated attention, mlp_gate and
+// mlp_up the pre-feed-forward-normed hidden state, mlp_down the SwiGLU product.
+struct LoraLayerWeights {
+    runtime::lora::SiteWeights query;
+    runtime::lora::SiteWeights key;
+    runtime::lora::SiteWeights value;
+    runtime::lora::SiteWeights gate;
+    runtime::lora::SiteWeights output;
+    runtime::lora::SiteWeights mlp_gate;
+    runtime::lora::SiteWeights mlp_up;
+    runtime::lora::SiteWeights mlp_down;
+};
+
+// The bank view with every decoder layer's sites, indexed by decoder layer.
+template <std::size_t Layers>
+struct LoraWeights : runtime::lora::BankView {
+    std::array<LoraLayerWeights, Layers> layers;
+};
+
 template <class Variant>
 struct ModelView {
     using Text                = typename Variant::TextConfig;
@@ -95,6 +117,7 @@ struct ModelView {
     using Layer               = TextLayerWeights<AttentionProjection, FeedForward>;
     using Assistant = AssistantWeights<AssistantProjection, Variant::AssistantConfig::layers>;
     using Vision    = VisionWeights<Variant::VisionConfig::layers>;
+    using Lora      = LoraWeights<Text::layers>;
 
     static constexpr std::size_t global_layers  = Text::global_layers;
     static constexpr std::size_t sliding_layers = Text::layers - Text::global_layers;
@@ -114,6 +137,9 @@ struct ModelView {
 
     std::optional<Assistant> assistant;
     std::optional<Vision> vision;
+    // The adapter bank, bound at startup; absent without a pool. The DFlash-2 assistant and Vision
+    // carry no site.
+    std::optional<Lora> lora;
 };
 
 } // namespace ninfer::targets::muse_glimmer

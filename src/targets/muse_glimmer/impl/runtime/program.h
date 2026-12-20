@@ -36,6 +36,8 @@
 #include "ninfer/ops/token_logprobs.h"
 #include "runtime/contract/logprob_rows.h"
 #include "runtime/generation/speculative_stats.h"
+#include "runtime/lora/bank.h"
+#include "runtime/lora/slot_residency.h"
 #include "targets/muse_glimmer/impl/runtime/continuation_image.h"
 #include "targets/muse_glimmer/impl/runtime/layout.h"
 #include "targets/muse_glimmer/impl/vision/session.h"
@@ -47,6 +49,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -252,6 +255,8 @@ struct LaneState {
 
     DraftPending draft;
     SpeculativeStats speculative;
+    // Pool index of the adapter the lane executes or retains state under; -1 for the base weights.
+    std::int32_t adapter = -1;
 };
 
 // The per-lane synchronization of continuation transfers.
@@ -422,8 +427,10 @@ public:
                 throw std::invalid_argument("prompt contains a token outside the model vocabulary");
             }
         }
-        if (options.adapter != -1) {
-            throw std::invalid_argument("Muse Glimmer serves no LoRA adapters");
+        require_pool_adapter(options.adapter);
+        if (options.adapter >= 0) {
+            throw std::invalid_argument(
+                "the Muse Glimmer Program does not apply LoRA adapters yet");
         }
         auto base                             = std::make_unique<RequestBasePlanImpl<Variant>>();
         base->summary.prompt_tokens           = static_cast<std::uint32_t>(size);
@@ -992,6 +999,64 @@ public:
         return required <= current;
     }
 
+    // ------------------------------------------------------------------- adapter residency
+
+    void require_pool_adapter(std::int32_t adapter) const {
+        if (adapter < 0) { return; }
+        if (!model.lora || static_cast<std::uint32_t>(adapter) >= model.lora->pool_size) {
+            throw std::invalid_argument("selected LoRA adapter is outside the pool");
+        }
+    }
+
+    // Stages `adapter` over an empty or the least recently used slot no running lane pins.
+    // Retained lanes holding the displaced adapter go out through `release_retained`, which
+    // publishes them; any other lane still naming it forgets it. False when every slot is pinned.
+    [[nodiscard]] bool
+    ensure_adapter_resident(std::int32_t adapter,
+                            const std::function<void(std::uint32_t)>& release_retained,
+                            runtime::lora::Replacement* replacement) {
+        if (adapter < 0) { return true; }
+        require_pool_adapter(adapter);
+        return lora_residency.ensure_resident(
+            adapter, *model.lora->bank, device,
+            [this](std::int32_t occupant) { return adapter_running(occupant); },
+            [&](std::int32_t evicted) {
+                for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+                    if (lanes[lane].adapter == evicted && lanes[lane].retained) {
+                        release_retained(lane);
+                    }
+                }
+                for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+                    if (lanes[lane].adapter == evicted) { lanes[lane].adapter = -1; }
+                }
+            },
+            replacement);
+    }
+
+    [[nodiscard]] std::vector<runtime::lora::SlotState> lora_slot_states() const {
+        return lora_residency.states(
+            [this](std::int32_t occupant) { return adapter_running(occupant); });
+    }
+
+    [[nodiscard]] std::string adapter_scope(std::int32_t adapter) const {
+        if (adapter < 0) { return "base"; }
+        require_pool_adapter(adapter);
+        return runtime::lora::adapter_scope(model.lora->fingerprints, adapter);
+    }
+
+    [[nodiscard]] std::int32_t retained_lane_adapter(std::uint32_t lane) const noexcept {
+        return lane < max_concurrency && lanes[lane].retained ? lanes[lane].adapter : -1;
+    }
+
+    // Whether a running lane executes against `adapter`, which pins its slot. A lane that only
+    // retains state does not; ensure_adapter_resident releases it instead.
+    [[nodiscard]] bool adapter_running(std::int32_t adapter) const noexcept {
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            if (lanes[lane].adapter == adapter && running(lanes[lane])) { return true; }
+        }
+        return false;
+    }
+
     // ----------------------------------------------------------------- retention and images
 
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept {
@@ -1268,6 +1333,9 @@ public:
                                (layout.assistant ? layout.assistant->rings.payload_bytes() : 0U);
         out.text_kv_bytes              = layout.pool.payload_bytes();
         out.dflash_kv_bytes = layout.assistant ? layout.assistant->rings.payload_bytes() : 0U;
+        // The adapter bank lives in a package-owned arena outside `weights`; zero without a pool.
+        out.lora_bank_bytes =
+            model.lora ? static_cast<std::size_t>(model.lora->device_bytes) : std::size_t{0};
         return out;
     }
 
@@ -1318,6 +1386,10 @@ public:
     RoundReadout readout;
 
     std::array<LaneState, kMaximumConcurrency> lanes{};
+    // Which pool adapter occupies each bank slot; no slots without a pool.
+    runtime::lora::SlotResidency no_adapters;
+    runtime::lora::SlotResidency& lora_residency =
+        model.lora ? model.lora->bank->residency() : no_adapters;
 
     // Decode graphs by batch size (index B-1), captured at construction.
     std::array<DecodeGraphFamily, kMaximumConcurrency> graphs{};
