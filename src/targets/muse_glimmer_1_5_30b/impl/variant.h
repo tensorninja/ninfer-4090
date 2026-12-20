@@ -1,10 +1,15 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/tensor.h"
 #include "ninfer/ops/affine_linear.h"
+#include "ninfer/ops/lora.h"
 #include "targets/muse_glimmer_1_5_30b/impl/load/bindings.h"
 
 #include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
 
 namespace ninfer::targets::muse_glimmer_1_5_30b::detail {
 
@@ -27,6 +32,32 @@ struct Variant : LeafTypes {
     static void feed_forward(const FeedForwardPayload& weights, const ops::TokenInt8& x,
                              Tensor& mlp, const ops::TokenInt8& product, Tensor& out,
                              cudaStream_t stream);
+
+    // The leaves above with the registered LoRA corrections (impl/load/lora_bindings.cpp). Each
+    // correction reads the BF16 matrix its INT8 codec encodes (`*_bf16`), never the codec.
+    // `adapter_index` routes columns as ops::lora_delta_add does; a negative entry leaves its
+    // columns bit-identical to the uncorrected leaf. `lora` of project_attention_lora holds the
+    // query, key, value and gate sites in that order, added after the projections with
+    // ops::lora_delta_add; project_output_lora's holds the output site. feed_forward_lora adds
+    // `gate_up` (gate, then up) to the FP32 gate and up inside the fused SwiGLU product and `down`
+    // to the materialized down projection, which reads `mlp`.
+    static void project_attention_lora(const AttentionProjectionPayload& weights,
+                                       const ops::TokenInt8& x, const Tensor& x_bf16,
+                                       const ops::LoraGroup& lora, const Tensor& adapter_index,
+                                       Tensor& query, Tensor& key, Tensor& value, Tensor& gate,
+                                       WorkspaceArena& workspace, cudaStream_t stream);
+    static void project_output_lora(const AttentionProjectionPayload& weights,
+                                    const ops::TokenInt8& gated, const Tensor& gated_bf16,
+                                    const ops::LoraGroup& lora, const Tensor& adapter_index,
+                                    Tensor& out, WorkspaceArena& workspace, cudaStream_t stream);
+    static void feed_forward_lora(const FeedForwardPayload& weights, const ops::TokenInt8& x,
+                                  const Tensor& x_bf16, const ops::LoraGroup& gate_up,
+                                  const ops::LoraGroup& down, const Tensor& adapter_index,
+                                  Tensor& mlp, const ops::TokenInt8& product, Tensor& out,
+                                  WorkspaceArena& workspace, cudaStream_t stream);
+    // The largest workspace any LoRA leaf needs for T in [1,max_tokens] at leading rank `rank`.
+    [[nodiscard]] static std::size_t lora_workspace_capacity_bytes(std::int32_t rank,
+                                                                   std::int32_t max_tokens);
 
     // The DFlash-2 assistant's leaves read BF16 activations (the checkpoint's W4A16 drafter).
     // BF16 [hidden,T] to the block's query [query_size,T], key and value [kv_size,T].

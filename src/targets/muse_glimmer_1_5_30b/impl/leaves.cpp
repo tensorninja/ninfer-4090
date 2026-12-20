@@ -1,5 +1,6 @@
 #include "targets/muse_glimmer_1_5_30b/impl/variant.h"
 
+#include <algorithm>
 #include <array>
 
 namespace ninfer::targets::muse_glimmer_1_5_30b::detail {
@@ -30,6 +31,47 @@ void Variant::feed_forward(const FeedForwardPayload& weights, const ops::TokenIn
     const std::array<ops::AffineProjection, 1> jobs{
         ops::AffineProjection{.weight = weights.down, .out = out}};
     ops::fractional_linear(product, jobs, stream);
+}
+
+void Variant::project_attention_lora(const AttentionProjectionPayload& weights,
+                                     const ops::TokenInt8& x, const Tensor& x_bf16,
+                                     const ops::LoraGroup& lora, const Tensor& adapter_index,
+                                     Tensor& query, Tensor& key, Tensor& value, Tensor& gate,
+                                     WorkspaceArena& workspace, cudaStream_t stream) {
+    project_attention(weights, x, query, key, value, gate, stream);
+    const std::array<Tensor*, 4> destinations{&query, &key, &value, &gate};
+    ops::lora_delta_add(x_bf16, lora, adapter_index, destinations, workspace, stream);
+}
+
+void Variant::project_output_lora(const AttentionProjectionPayload& weights,
+                                  const ops::TokenInt8& gated, const Tensor& gated_bf16,
+                                  const ops::LoraGroup& lora, const Tensor& adapter_index,
+                                  Tensor& out, WorkspaceArena& workspace, cudaStream_t stream) {
+    project_output(weights, gated, out, stream);
+    const std::array<Tensor*, 1> destinations{&out};
+    ops::lora_delta_add(gated_bf16, lora, adapter_index, destinations, workspace, stream);
+}
+
+void Variant::feed_forward_lora(const FeedForwardPayload& weights, const ops::TokenInt8& x,
+                                const Tensor& x_bf16, const ops::LoraGroup& gate_up,
+                                const ops::LoraGroup& down, const Tensor& adapter_index,
+                                Tensor& mlp, const ops::TokenInt8& product, Tensor& out,
+                                WorkspaceArena& workspace, cudaStream_t stream) {
+    ops::fractional_linear_swiglu(x, x_bf16, weights.gate, weights.up, gate_up, adapter_index, mlp,
+                                  workspace, stream);
+    ops::quantize_token_int8(mlp, product, stream);
+    const std::array<ops::AffineProjection, 1> jobs{
+        ops::AffineProjection{.weight = weights.down, .out = out}};
+    ops::fractional_linear(product, jobs, stream);
+    const std::array<Tensor*, 1> destinations{&out};
+    ops::lora_delta_add(mlp, down, adapter_index, destinations, workspace, stream);
+}
+
+std::size_t Variant::lora_workspace_capacity_bytes(std::int32_t rank, std::int32_t max_tokens) {
+    return std::max(
+        {ops::lora_delta_add_workspace_capacity_bytes(rank, 4, 1, max_tokens),
+         ops::lora_delta_add_workspace_capacity_bytes(rank, 1, 1, max_tokens),
+         ops::fractional_linear_swiglu_lora_workspace_capacity_bytes(rank, max_tokens)});
 }
 
 void Variant::assistant_attention(const AssistantProjectionPayload& weights, const Tensor& x,

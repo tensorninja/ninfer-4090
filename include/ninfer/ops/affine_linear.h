@@ -1,8 +1,13 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/ops/lora.h"
 
 #include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
 #include <span>
 
 namespace ninfer::ops {
@@ -82,6 +87,37 @@ void fractional_linear_swiglu(const TokenInt8& x, const Weight& gate, const Weig
                               cudaStream_t stream);
 void fractional_linear_swiglu(const Tensor& x, const Weight& gate, const Weight& up, Tensor& out,
                               cudaStream_t stream);
+
+/**
+ * Returns the transient capacity of the LoRA form below for every T in [1,max_tokens], with
+ * `lora_rank` the largest leading rank any call evaluates (8, 16, 32 or 64).
+ */
+[[nodiscard]] std::size_t
+fractional_linear_swiglu_lora_workspace_capacity_bytes(std::int32_t lora_rank,
+                                                       std::int32_t max_tokens);
+
+/**
+ * Op: fractional_linear_swiglu over a token codec, LoRA form. `x_bf16` is the BF16 [K,T] matrix
+ * that `x` encodes. With r = lora.rank and a = adapter_index[t / (T / adapter_index.ne[0])]:
+ *   g[i,t] = (gate X)[i,t] + B_0[a][i,:r] * (A_0[a][:r,:] * x_bf16[:,t])   when a >= 0;
+ *   u[i,t] = (up X)[i,t]   + B_1[a][i,:r] * (A_1[a][:r,:] * x_bf16[:,t])   when a >= 0;
+ *   out[i,t] = BF16(silu(BF16(g)) * BF16(u)).
+ * `lora` carries exactly two sites, gate then up, each [N,K] with its own A; either may be
+ * inactive. `adapter_index` routes columns as ops::lora_delta_add does.
+ *
+ * The correction reads the BF16 input, not the codec: only the base projections see the INT8
+ * activation, and the TokenInt8 criterion covers the call. The oracle evaluates g and u in FP64
+ * from the represented inputs, the exactly decoded weights and factors. The kernel adds the
+ * correction to the token-scaled FP32 gate and up accumulators before their BF16 casts, expanding
+ * a private FP32 A x split into BF16 hi and lo halves through BF16 MMAs.
+ * A column whose index is negative, and every column of a call whose sites are both inactive, is
+ * bit-identical to the uncorrected form, and a column's result does not depend on T, its position
+ * or the other columns' adapters. Every factor of every banked adapter must be finite
+ * (ops::LoraGroup). Workspace is the caller's transient storage, scoped to the call.
+ */
+void fractional_linear_swiglu(const TokenInt8& x, const Tensor& x_bf16, const Weight& gate,
+                              const Weight& up, const LoraGroup& lora, const Tensor& adapter_index,
+                              Tensor& out, WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
  * Op: grouped affine or symmetric linear with bias. X BF16[K,T], bias BF16[N],
