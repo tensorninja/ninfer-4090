@@ -451,10 +451,24 @@ Content escaped_content(std::span<const ContentPart* const> parts,
     return out;
 }
 
+// A call's arguments, kev-escaped: a function call's JSON object ({} for arguments that are not
+// one) or a custom call's {"input": its input}.
+std::string transcript_arguments(const DecisionItem& call) {
+    const std::string escaped = runtime::decision::escape_decision_text(call.arguments);
+    if (call.kind == DecisionItemKind::CustomToolCall) {
+        std::string arguments = "{\"input\":";
+        text::pyjson::dump_string(escaped, arguments);
+        return arguments + '}';
+    }
+    try {
+        if (text::pyjson::parse(escaped).is_object()) { return escaped; }
+    } catch (const std::exception&) {}
+    return "{}";
+}
+
 // A state holding a non-user item: a leading developer item joins the system turn as the
 // template's instructions do; every other item renders as the template renders its message, with
 // calls joining the assistant turn they follow (or one of their own) and outputs as tool turns.
-// A custom call's arguments are {"input": its input}.
 void append_transcript(std::span<const DecisionItem> items, Renderer& render,
                        std::vector<const ContentPart*>& images) {
     const auto content = [&](const DecisionItem& item) {
@@ -504,14 +518,9 @@ void append_transcript(std::span<const DecisionItem> items, Renderer& render,
         if (item.kind == DecisionItemKind::Assistant) { body = content(items[index++]); }
         for (; index < items.size() && is_call(items[index]); ++index) {
             const DecisionItem& call = items[index];
-            std::string arguments    = call.arguments;
-            if (call.kind == DecisionItemKind::CustomToolCall) {
-                arguments = "{\"input\":";
-                text::pyjson::dump_string(call.arguments, arguments);
-                arguments += '}';
-            }
-            message.tool_calls.push_back(
-                ToolCall{.id = call.call_id, .name = call.name, .arguments_json = arguments});
+            message.tool_calls.push_back(ToolCall{.id             = call.call_id,
+                                                  .name           = call.name,
+                                                  .arguments_json = transcript_arguments(call)});
         }
         render.assistant(message, body,
                          index < items.size() && items[index].kind == DecisionItemKind::Assistant);

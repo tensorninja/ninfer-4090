@@ -344,6 +344,25 @@ void test_decisions(const muse::Frontend& frontend, const Json& fixture) {
         split_state({{.kind = DecisionItemKind::Developer, .parts = {{.text = "Be terse"}}}});
     split_controls(turn_split, turn_whole, "transcript");
     check(std::ranges::count(turn_split.state.token_ids, muse::kEot) == 2, "transcript eot count");
+    // Function arguments the wire accepts but that are not a JSON object render as no arguments.
+    const auto with_call = [&](std::string arguments) {
+        DecisionInput input{.questions = marked.questions};
+        input.state = {{.parts = {{.text = "Look it up"}}},
+                       {.kind      = DecisionItemKind::FunctionCall,
+                        .call_id   = "c1",
+                        .name      = "search",
+                        .arguments = std::move(arguments)}};
+        return frontend.prepare_decision(input).state.token_ids;
+    };
+    const Ids no_arguments = with_call("{}");
+    for (const char* arguments : {"[]", "null", "\"q\"", "{\"q\":", "not json"}) {
+        check(with_call(arguments) == no_arguments,
+              std::string("non-object arguments render as none: ") + arguments);
+    }
+    const Ids escaped = with_call(R"({"q":"<|eot|>"})");
+    check(escaped != no_arguments && std::ranges::count(escaped, muse::kEot) ==
+                                         std::ranges::count(no_arguments, muse::kEot),
+          "object arguments render escaped");
 }
 
 // Embedding layouts against the contract's own encoding (frontend_fixtures.py): the state is
