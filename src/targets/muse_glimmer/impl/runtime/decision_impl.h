@@ -59,22 +59,6 @@ namespace decision_detail {
                                 prefix_media(lane.media, depth)) == depth;
 }
 
-// State chunks from `reuse_base`, each split at the next capture frontier (ascending `captures`,
-// all past `reuse_base` and inside the state), as decision_state_unit issues them.
-[[nodiscard]] inline std::uint64_t
-state_units(std::uint32_t state, std::uint32_t reuse_base, std::uint32_t chunk,
-            std::span<const std::uint32_t> captures = {}) noexcept {
-    std::uint64_t units = 0;
-    for (const std::uint32_t end : captures) {
-        if (end <= reuse_base || end >= state) { continue; }
-        units += 1ULL + (static_cast<std::uint64_t>(end - reuse_base) - 1ULL) / chunk;
-        reuse_base = end;
-    }
-    const std::uint32_t suffix = state - reuse_base;
-    return units +
-           (suffix == 0 ? 0ULL : 1ULL + (static_cast<std::uint64_t>(suffix) - 1ULL) / chunk);
-}
-
 inline void upload_i32(std::span<const std::int32_t> host, const Tensor& device,
                        cudaStream_t stream) {
     if (device.dtype != DType::I32 || device.data == nullptr ||
@@ -187,7 +171,9 @@ auto ProgramImpl<Variant>::plan_decision_base(
     base->summary.admission              = runtime::AdmissionResources{
                      .active_lanes = 1, .main_kv_pages = base->kv_page_entitlement, .backend_kv_pages = 0};
     base->summary.service_work_quanta =
-        decision_detail::state_units(state, 0, plan->pass_columns) + plan->branch_units;
+        vision_prefill_steps(prompt.state, plan_vision<Variant>(prompt.state, 0), 0, state,
+                             plan->pass_columns, {}) +
+        plan->branch_units;
     base->decision = std::move(plan);
     return BasePlan(std::move(base));
 }
@@ -248,9 +234,11 @@ auto ProgramImpl<Variant>::plan_decision_for_lane(
         }
     }
     plan->summary.admission.main_kv_pages = plan->kv_page_entitlement + plan->summary.kv_tail_pages;
+    // State chunks end at capture frontiers and Vision batch boundaries as decision_state_unit
+    // issues them.
     plan->summary.service_work_quanta =
-        decision_detail::state_units(decision.state_tokens, plan->reuse_base, decision.pass_columns,
-                                     plan->capture_frontiers) +
+        vision_prefill_steps(prompt.state, plan->vision, plan->reuse_base, decision.state_tokens,
+                             decision.pass_columns, plan->capture_frontiers) +
         decision.branch_units;
     return Plan(std::move(plan));
 }

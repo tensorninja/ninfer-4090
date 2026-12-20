@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <memory>
-#include <vector>
 #include <span>
+#include <stdexcept>
+#include <vector>
 
 namespace ninfer::targets::muse_glimmer::detail {
 
@@ -106,5 +108,38 @@ struct VisionSession {
         return runs.empty() && next == batches.size();
     }
 };
+
+// The steps a prefill of `prompt` over [begin, total) takes when each step ends at begin + chunk
+// or the next of the ascending `frontiers` and, as VisionSession::prepare clips it, at the next of
+// `batches` while an encoded batch's features are live. Mirrors prepare and finished exactly.
+[[nodiscard]] inline std::uint64_t vision_prefill_steps(const PreparedPrompt& prompt,
+                                                        std::span<const VisionBatch> batches,
+                                                        std::uint32_t begin, std::uint32_t total,
+                                                        std::uint32_t chunk,
+                                                        std::span<const std::uint32_t> frontiers) {
+    std::uint64_t steps    = 0;
+    std::size_t next       = 0;
+    std::size_t frontier   = 0;
+    bool live              = false;
+    std::uint32_t live_end = 0;
+    while (begin < total) {
+        while (frontier < frontiers.size() && frontiers[frontier] <= begin) { ++frontier; }
+        std::uint32_t end = std::min(total, begin + chunk);
+        if (frontier < frontiers.size()) { end = std::min(end, frontiers[frontier]); }
+        if (!live && next < batches.size() && batches[next].begin < end) {
+            const VisionBatch& batch = batches[next];
+            const auto& last = prompt.media[batch.item].runs[batch.first + batch.groups - 1];
+            live             = true;
+            live_end         = last.token_begin + last.count;
+            ++next;
+        }
+        if (live && next < batches.size()) { end = std::min(end, batches[next].begin); }
+        if (end <= begin) { throw std::logic_error("a Vision batch boundary stalls the prefill"); }
+        if (live && end >= live_end) { live = false; }
+        begin = end;
+        ++steps;
+    }
+    return steps;
+}
 
 } // namespace ninfer::targets::muse_glimmer::detail

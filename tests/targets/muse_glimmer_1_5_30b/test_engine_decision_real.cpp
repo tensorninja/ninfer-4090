@@ -489,6 +489,28 @@ int verify_preamble_and_breakpoint(ninfer::Engine& engine) {
     return 0;
 }
 
+// Two small state images and a short question fit one nominal chunk, but the state prefill ends
+// a step at the second image's batch. The request's step budget must cover that step, or the
+// executor fails it and stops serving; the next request proves it still serves.
+int verify_vision_batch_steps(ninfer::Engine& engine) {
+    ninfer::DecisionInput input{
+        .state     = {{.parts = {image_part(picture(30)),
+                                 image_part(picture(220, 112)),
+                                 {.text = "Two pictures."}}}},
+        .questions = {{.instructions = {{.text = "Are both pictures the same?"}},
+                       .options      = {"false", "true"}}}};
+    const ninfer::DecisionResult small = decide(engine, input, false);
+    if (!well_formed(small, input) || small.summary.state_tokens >= kPrefillChunk ||
+        small.summary.images != 2) {
+        return fail("the two-image decision is malformed or does not fit one nominal chunk");
+    }
+    const ninfer::DecisionInput next = mixed_decision(20, 11);
+    if (!well_formed(decide(engine, next, false), next)) {
+        return fail("a decision after the two-image decision is malformed");
+    }
+    return 0;
+}
+
 int verify_question_images(ninfer::Engine& engine) {
     const ninfer::DecisionInput input   = question_image_decision();
     const ninfer::DecisionResult first  = decide(engine, input, false);
@@ -664,6 +686,7 @@ int verify_chat_and_decisions_are_independent(ninfer::Engine& engine) {
 
 int exercise_engine(ninfer::Engine& engine) {
     if (const int result = verify_registration(engine); result != 0) { return result; }
+    if (const int result = verify_vision_batch_steps(engine); result != 0) { return result; }
     if (const int result = verify_cold_repeat_is_bit_identical(engine, false); result != 0) {
         return result;
     }
