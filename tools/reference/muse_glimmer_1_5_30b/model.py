@@ -35,6 +35,12 @@ Precisions:
   steps (norms, q/k norm with scale and RoPE, softmax, SwiGLU, the head epilogue) arithmetic
   stays FP32, as a fused kernel's would; the logits are FP32.
 
+`lora` adds a LoRA correction `B (A x)` (alpha / r folded into B) to a projection's output, with
+`x` the projection's input before its INT8 fake-quant, as PEFT applies it to the trained
+module: the attention-input-normed hidden for q/k/v/attention gate, the gated attention
+output for o, the pre-feedforward-normed hidden for FFN gate/up (before silu * up), and the
+SwiGLU product for down.
+
 `forward` is layer-major over several independent sequences: each layer's weights are
 decoded once, every per-token stage runs on the concatenated rows, and attention runs per
 sequence against that sequence's own keys. A `State` keeps a sequence's K/V across calls.
@@ -54,6 +60,9 @@ from .weights import Weights
 
 PROFILES = ("trained", "a16")
 PRECISIONS = ("fp32", "native")
+# LoRA site names, as `Weights.layer` keys its projections.
+LORA_SITES = ("q_proj", "k_proj", "v_proj", "attn_gate", "o_proj", "gate_proj", "up_proj",
+              "down_proj")
 
 
 @dataclass
@@ -78,7 +87,12 @@ class Oracle:
     # Head rows widened to FP32 at once.
     HEAD_ROWS = 32768
 
-    def __init__(self, weights: Weights, profile: str = "trained", precision: str = "fp32"):
+    def __init__(self, weights: Weights, profile: str = "trained", precision: str = "fp32",
+                 lora: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] | None = None):
+        """`lora` maps (layer, site in LORA_SITES) to FP32 factors `(A [r, in], B [out, r])`
+        with alpha / r already folded into B."""
+        if lora is not None and any(site not in LORA_SITES for _, site in lora):
+            raise ValueError(f"LoRA sites must be among {LORA_SITES}")
         if profile not in PROFILES:
             raise ValueError(f"profile must be one of {PROFILES}, got {profile!r}")
         if precision not in PRECISIONS:
@@ -91,6 +105,8 @@ class Oracle:
         self.profile = profile
         self.precision = precision
         self._head: torch.Tensor | None = None
+        self.lora = {key: (a.to(self.device).float(), b.to(self.device).float())
+                     for key, (a, b) in (lora or {}).items()}
         d = CFG.head_dim
         self._inv_freq = 1.0 / CFG.rope_theta ** (torch.arange(0, d, 2, dtype=torch.float64) / d)
 
@@ -107,6 +123,15 @@ class Oracle:
     def aq(self, x: torch.Tensor) -> torch.Tensor:
         """Activation input of a projection: per-token INT8 fake-quant in the trained profile."""
         return quant.fake_quant_activation(x) if self.profile == "trained" else x
+
+    def project(self, i: int, site: str, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """`aq(x) W^T`, plus the LoRA correction `B (A x)` of (layer i, site) on unquantized x."""
+        y = self.aq(x) @ weight.T
+        factors = self.lora.get((i, site))
+        if factors is not None:
+            a, b = factors
+            y = y + (x @ a.T) @ b.T
+        return y
 
     @staticmethod
     def rms(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -151,13 +176,17 @@ class Oracle:
 
     def layer(self, i: int, x: torch.Tensor, spans: list[tuple[int, int]], states: list[State | None],
               starts: list[int], weights: dict[str, torch.Tensor]) -> torch.Tensor:
-        r, aq, w = self.r, self.aq, weights
+        r, w = self.r, weights
+
+        def proj(site: str, h: torch.Tensor) -> torch.Tensor:
+            return self.project(i, site, h, w[site])
+
         is_global = CFG.is_global(i)
-        h = aq(r(self.rms(x, CFG.eps) * w["input_layernorm"]))
-        q = r(h @ w["q_proj"].T).view(-1, CFG.heads, CFG.head_dim)
-        k = r(h @ w["k_proj"].T).view(-1, CFG.kv_heads, CFG.head_dim)
-        v = r(h @ w["v_proj"].T).view(-1, CFG.kv_heads, CFG.head_dim)
-        g = r(h @ w["attn_gate"].T)
+        h = r(self.rms(x, CFG.eps) * w["input_layernorm"])
+        q = r(proj("q_proj", h)).view(-1, CFG.heads, CFG.head_dim)
+        k = r(proj("k_proj", h)).view(-1, CFG.kv_heads, CFG.head_dim)
+        v = r(proj("v_proj", h)).view(-1, CFG.kv_heads, CFG.head_dim)
+        g = r(proj("attn_gate", h))
         del h
         q = self.rms(q, CFG.eps) * CFG.qk_scale
         k = self.rms(k, CFG.eps)
@@ -177,18 +206,18 @@ class Oracle:
                 state.kv[i] = (ks, vs)
             attn[a:b] = r(self.attention(qs, ks, vs, start, sliding=not is_global))
         del q, k, v
-        a = aq(r(attn.view(-1, CFG.heads * CFG.head_dim) * torch.sigmoid(g)))
+        a = r(attn.view(-1, CFG.heads * CFG.head_dim) * torch.sigmoid(g))
         del attn, g
-        o = r(a @ w["o_proj"].T)
+        o = r(proj("o_proj", a))
         del a
         x = r(x + r(self.rms(o, CFG.post_eps) * w["post_attention_layernorm"]))
         del o
         out = torch.empty_like(x)
         for b in range(0, x.shape[0], self.ROWS):
             xb = x[b : b + self.ROWS]
-            h = aq(r(self.rms(xb, CFG.eps) * w["pre_feedforward_layernorm"]))
-            s = aq(r(F.silu(r(h @ w["gate_proj"].T)) * r(h @ w["up_proj"].T)))
-            d = r(s @ w["down_proj"].T)
+            h = r(self.rms(xb, CFG.eps) * w["pre_feedforward_layernorm"])
+            s = r(F.silu(r(proj("gate_proj", h))) * r(proj("up_proj", h)))
+            d = r(proj("down_proj", s))
             out[b : b + self.ROWS] = r(xb + r(self.rms(d, CFG.post_eps) * w["post_feedforward_layernorm"]))
         return out
 

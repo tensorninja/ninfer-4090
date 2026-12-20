@@ -593,6 +593,23 @@ if(NINFER_BUILD_MUSE_GLIMMER_1_5_30B)
   target_link_libraries(ninfer_muse_glimmer_1_5_30b_engine_lora_real_test PRIVATE CUDA::cudart)
   set_tests_properties(ninfer_muse_glimmer_1_5_30b_engine_lora_real_test PROPERTIES
     SKIP_RETURN_CODE 77)
+  # Decisions through the public Engine: packed vs alone, long branches, question images, L1/L2
+  # state reuse, adapter scoping, admission merging, and chat under DFlash-2 beside decisions.
+  # Opt-in through NINFER_MUSE_GLIMMER_WEIGHTS and NINFER_MUSE_GLIMMER_LORA_DECISION_POOL.
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_decision_real_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_engine_decision_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_decision_real_test PROPERTIES
+    SKIP_RETURN_CODE 77)
+  # Decision readouts for tools.parity.muse_glimmer_1_5_30b.decision (not a ctest).
+  add_executable(ninfer_muse_glimmer_1_5_30b_decision_runner
+    targets/muse_glimmer_1_5_30b/decision_runner.cpp)
+  ninfer_internal_includes(ninfer_muse_glimmer_1_5_30b_decision_runner)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_decision_runner PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  target_link_libraries(ninfer_muse_glimmer_1_5_30b_decision_runner PRIVATE ninfer_engine
+    ninfer_muse_glimmer_frontend CUDA::cudart)
   # Teacher-forced Program logits for tools/parity/muse_glimmer_1_5_30b/score.py.
   add_executable(ninfer_muse_glimmer_1_5_30b_program_runner
     targets/muse_glimmer_1_5_30b/program_runner.cpp)
