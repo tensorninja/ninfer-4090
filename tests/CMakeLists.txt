@@ -581,6 +581,15 @@ if(NINFER_BUILD_MUSE_GLIMMER_1_5_30B)
     SOURCES targets/muse_glimmer_1_5_30b/test_engine_real.cpp
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_muse_glimmer_1_5_30b_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Suspend/resume beside an in-process trainer (DFlash-2, dynamic Vision), opt-in through
+  # NINFER_MUSE_GLIMMER_WEIGHTS and NINFER_MUSE_GLIMMER_LORA_POOL.
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_suspend_real_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_suspend_real.cpp
+    LIBRARIES ninfer_engine CUDA::cudart)
+  target_link_options(ninfer_muse_glimmer_1_5_30b_suspend_real_test PRIVATE
+    LINKER:--wrap=cudaGraphLaunch)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_suspend_real_test PROPERTIES
+    SKIP_RETURN_CODE 77)
   # Generative LoRA through the Program and the public Engine, opt-in through
   # NINFER_MUSE_GLIMMER_WEIGHTS, NINFER_MUSE_GLIMMER_LORA_POOL and NINFER_MUSE_GLIMMER_LORA_LINEAR.
   ninfer_add_test(ninfer_muse_glimmer_1_5_30b_engine_lora_real_test

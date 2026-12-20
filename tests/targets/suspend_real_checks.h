@@ -1,0 +1,231 @@
+#pragma once
+
+// Suspend/resume checks shared by the real-artifact suspend tests of every family that serves an
+// in-process trainer: suspend returns every execution allocation and keeps the weight addresses,
+// admission closes and waits, resume rebuilds the same graphs and adapter slot, and cold greedy,
+// seeded and adapter outputs are unchanged. The test links with LINKER:--wrap=cudaGraphLaunch and
+// includes this header from its one translation unit, which counts graph replays.
+
+#include "ninfer/engine.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <exception>
+#include <functional>
+#include <iostream>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+namespace ninfer::test::suspend {
+
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+inline std::atomic<unsigned> launches;
+// EngineOptions::suspended_admission_timeout_ms of the tested Engine.
+constexpr auto kAdmissionWait = 4000ms;
+
+inline void check(bool ok, const char* message) {
+    if (!ok) { throw std::runtime_error(message); }
+}
+
+inline void cuda(cudaError_t status) { check(status == cudaSuccess, cudaGetErrorString(status)); }
+
+inline std::size_t free_bytes() {
+    std::size_t available, total;
+    cuda(cudaMemGetInfo(&available, &total));
+    return available;
+}
+
+inline double seconds(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+inline void unavailable(auto call) {
+    try {
+        call();
+    } catch (const RequestError& error) {
+        if (error.kind() == RequestErrorKind::Unavailable) { return; }
+        throw;
+    }
+    throw std::runtime_error("admission is open");
+}
+
+struct Run {
+    float temperature = 0;
+    bool adapter      = false; // the pool adapter "policy"
+    bool reuse        = false;
+};
+
+struct Case {
+    // A fixed text prompt for 32 output tokens with seed 713.
+    std::function<GenerationHandle(Engine&, Run)> submit;
+    // Graph launches a cold run must at least replay.
+    std::function<unsigned(const GenerationResult&)> min_launches;
+    // Optional cold request run before the cycles and after every resume, whose tokens must not
+    // change (Muse: a dynamic Vision image).
+    std::function<std::vector<TokenId>(Engine&)> after_resume;
+};
+
+struct Outputs {
+    std::vector<TokenId> greedy, sampled, adapted;
+};
+
+inline std::vector<TokenId> cold(Engine& engine, const Case& c, Run run = {}) {
+    launches    = 0;
+    auto result = c.submit(engine, run).wait();
+    check(!result.reused_prompt_tokens && result.generated_token_ids.size() == 32,
+          "not a cold run");
+    check(launches >= c.min_launches(result), "decode did not replay graphs");
+    return result.generated_token_ids;
+}
+
+// A submission made while suspended waits as demand and runs once the owner resumes; runtime
+// queries answer meanwhile. A wait nobody answers, or one the owner cancels, fails Unavailable.
+inline void admission_wait(Engine& engine, const Case& c, const std::vector<TokenId>& greedy) {
+    engine.suspend();
+    check(engine.suspended() && engine.activity().state == EngineState::Suspended, "not suspended");
+    check(engine.demand() == 0 && !engine.wait_demand(50ms), "demand without a waiter");
+    check(engine.runtime_stats().running_requests == 0, "suspended stats report running work");
+    for (const auto& slot : engine.slot_states()) {
+        check(!slot.processing && !slot.retained, "suspended lane is occupied");
+    }
+    check(!engine.adapter_slot_states().empty(), "suspended bank lost its slots");
+
+    std::vector<TokenId> waited;
+    std::exception_ptr failure;
+    std::thread waiter([&] {
+        try {
+            waited = c.submit(engine, {}).wait().generated_token_ids;
+        } catch (...) { failure = std::current_exception(); }
+    });
+    check(engine.wait_demand(2000ms), "the waiting submission raised no demand");
+    const auto pending = engine.activity();
+    check(engine.demand() == 1 && pending.pending == 1 && pending.in_flight == 0,
+          "demand does not count the waiter");
+    const auto start = Clock::now();
+    engine.resume();
+    waiter.join();
+    std::cout << "waited submission resumed+finished=" << seconds(start) << std::endl;
+    if (failure) { std::rethrow_exception(failure); }
+    check(waited == greedy, "the waiting submission's output changed");
+    const auto served = engine.activity();
+    check(served.state == EngineState::Serving && engine.demand() == 0 && served.in_flight == 0 &&
+              served.seconds_since_last_finish && *served.seconds_since_last_finish < 5.0,
+          "activity after the waiter finished");
+
+    engine.suspend();
+    const auto expired = Clock::now();
+    unavailable([&] { c.submit(engine, {}); });
+    check(Clock::now() - expired >= kAdmissionWait - 50ms, "submission did not wait");
+    check(engine.demand() == 0, "an expired waiter still counts as demand");
+
+    std::thread cancelled([&] {
+        try {
+            unavailable([&] { (void)engine.reload_adapter("policy"); });
+        } catch (...) { failure = std::current_exception(); }
+    });
+    check(engine.wait_demand(2000ms), "a waiting reload raised no demand");
+    engine.cancel_admission_waits();
+    cancelled.join();
+    if (failure) { std::rethrow_exception(failure); }
+    engine.resume();
+    check(c.submit(engine, {}).wait().generated_token_ids == greedy,
+          "output changed after the waits");
+}
+
+// Four suspend/resume cycles (the second with queued work, the first with a failed resume for
+// lack of memory), then the admission waits.
+inline Outputs exercise(Engine& engine, const Case& c) {
+    Outputs out{.greedy  = cold(engine, c),
+                .sampled = cold(engine, c, {.temperature = 0.8F}),
+                .adapted = cold(engine, c, {.adapter = true})};
+    check(out.adapted != out.greedy && out.sampled != out.greedy,
+          "prompt did not exercise adapter and sampling");
+    std::vector<TokenId> extra;
+    if (c.after_resume) { extra = c.after_resume(engine); }
+    const auto stages = engine.runtime_stats().lora_stages;
+    const auto memory = engine.memory_summary();
+    const auto arenas = memory.sequence.capacity_bytes + memory.workspace.capacity_bytes;
+    // The first capture also loads kernel modules lazily, which stay resident; graph memory is
+    // held to what each resume's capture observed.
+    std::size_t graphs = 0;
+    std::cout << "arenas=" << arenas << " graphs=" << memory.cuda_graph_observed_bytes << std::endl;
+    std::vector<const std::byte*> bases;
+    for (const auto& weight : engine.weight_table()) { bases.push_back(weight.base); }
+    const auto verify_weights = [&] {
+        const auto weights = engine.weight_table();
+        check(!weights.empty() && std::ranges::equal(weights, bases, {}, &WeightObject::base),
+              "weight pointer changed");
+    };
+    std::size_t baseline = 0;
+    for (int cycle = 0; cycle < 4; ++cycle) {
+        std::vector<GenerationHandle> busy;
+        if (cycle == 1) {
+            for (int i = 0; i < 4; ++i) { busy.push_back(c.submit(engine, {.reuse = true})); }
+        }
+        const auto before = free_bytes();
+        auto start        = Clock::now();
+        engine.suspend();
+        const auto suspended = seconds(start);
+        const auto available = free_bytes();
+        std::cout << "cycle=" << cycle << " suspend=" << suspended << " free=" << available
+                  << " freed=" << available - before << std::endl;
+        engine.suspend();
+        verify_weights();
+        unavailable([&] { c.submit(engine, {}); });
+        unavailable([&] { (void)engine.reload_adapter("policy"); });
+        check(available >= before + arenas + graphs, "execution allocations not returned");
+        if (!cycle) {
+            baseline = available;
+            void* allocation;
+            cuda(cudaMalloc(&allocation, arenas));
+            cuda(cudaFree(allocation));
+            // Leave room for the persistent arena but not the workspace.
+            cuda(cudaMalloc(&allocation, available - arenas + memory.workspace.capacity_bytes / 2));
+            bool failed = false;
+            try {
+                engine.resume();
+            } catch (const std::runtime_error& error) {
+                std::cout << "resume failure: " << error.what() << std::endl;
+                failed = true;
+            }
+            cuda(cudaFree(allocation));
+            check(failed, "expected resume OOM");
+            unavailable([&] { c.submit(engine, {}); });
+        }
+        check(free_bytes() + (2U << 20) >= baseline, "device memory grew across cycles");
+        start = Clock::now();
+        engine.resume();
+        std::cout << "resume=" << seconds(start) << std::endl;
+        graphs = engine.memory_summary().cuda_graph_observed_bytes;
+        std::cout << "graphs=" << graphs << std::endl;
+        engine.resume();
+        verify_weights();
+        for (auto& handle : busy) {
+            check(handle.wait().generated_token_ids.size() == 32, "lost queued work");
+        }
+        for (const auto& slot : engine.slot_states()) { check(!slot.retained, "retained L1"); }
+        check(engine.adapter_slot_states().at(0).adapter == "policy", "lost slot occupant");
+        if (c.after_resume) { check(c.after_resume(engine) == extra, "resumed output changed"); }
+        check(cold(engine, c) == out.greedy, "greedy output changed");
+        check(cold(engine, c, {.temperature = 0.8F}) == out.sampled, "seeded output changed");
+        check(cold(engine, c, {.adapter = true}) == out.adapted, "adapter output changed");
+        check(engine.runtime_stats().lora_stages == stages, "adapter was restaged");
+    }
+    admission_wait(engine, c, out.greedy);
+    return out;
+}
+
+} // namespace ninfer::test::suspend
+
+extern "C" cudaError_t __real_cudaGraphLaunch(cudaGraphExec_t, cudaStream_t);
+
+extern "C" cudaError_t __wrap_cudaGraphLaunch(cudaGraphExec_t graph, cudaStream_t stream) {
+    ++ninfer::test::suspend::launches;
+    return __real_cudaGraphLaunch(graph, stream);
+}
