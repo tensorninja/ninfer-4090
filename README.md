@@ -1711,11 +1711,11 @@ derives from [Neroued/ninfer](https://github.com/Neroued/ninfer). Beyond the spe
   runs.
 - **Inkling 2 Mini has no video and no MTP.** It drafts with DSpark and takes images only. The
   Docker image does not download its artifact, so you download it and mount it. Its context stops at 262,144 tokens although the checkpoint advertises 1,048,576.
-- **Qwen4-35B-A3B has no DFlash and no trained embedding adapter yet.** It refuses `rk2v4-e8`,
-  and the Docker image does not download its artifact, so you download it and mount it. It needs
-  10.13 GiB of free host RAM for its n-gram table. Against the FP32 checkpoint its stored weights
-  score a mean KLD of 0.01999, against 0.01279 for the BF16 checkpoint. That misses the project's
-  relative storage rule, as every 4-bit file measured does, Unsloth's UD-IQ4_NL included.
+- **Qwen4-35B-A3B has no DFlash.** It refuses `rk2v4-e8`, and the Docker image does not download
+  its artifact, so you download it and mount it. It needs 10.13 GiB of free host RAM for its
+  n-gram table. Against the FP32 checkpoint its stored weights score a mean KLD of 0.01999,
+  against 0.01279 for the BF16 checkpoint. That misses the project's relative storage rule, as
+  every 4-bit file measured does, Unsloth's UD-IQ4_NL included.
 - **Muse Glimmer 1.5 30B has no trained adapter yet, and always thinks.** Its decision and
   embedding paths are qualified only with synthetic adapters. No artifact is published, so you
   convert one from Meta's checkpoint. KV runs on `fq4g32` or `bf16` only. The 1,048,576-token run

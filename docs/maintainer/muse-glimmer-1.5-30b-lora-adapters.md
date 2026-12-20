@@ -185,14 +185,16 @@ state with any other item renders as the chat template renders its messages. A l
 message joins the system turn after `\n\n`, the turn closes with `<|eot|>`, and each later message
 is a closed turn: user and developer turns, assistant text as `to=user`, tool calls in the
 assistant's recipient form, and tool outputs as `tool` turns holding `<tool_output>`. Caller text
-in a transcript is kev-v1 escaped too, so no message can spell a control token. Images render as
-`<|image_start|>`, one `<|patch|>` per row and `<|image_end|>`, through the checkpoint's processor
-at its own resolution, up to 4,096 visual tokens each; `detail` is accepted and ignored, and video
-is rejected. Every image counts against `--vision-max-tokens` across the request. The distinct
-question images of one decision also share one Vision output of 4,096 rows, so their visual tokens
-together may not exceed 4,096; a decision over that limit is rejected with a media budget error,
-never downscaled. Each state row plus one branch must fit 73,728 tokens and the lane context, and
-the state alone 65,536.
+in a transcript is kev-v1 escaped too. Each run of adjacent text parts is escaped as one string,
+so a control token split across parts, such as `<` followed by `|eot|>`, cannot form. Tool-call
+arguments are escaped the same way, and arguments that are not a valid JSON object render as `{}`.
+Images render as `<|image_start|>`, one `<|patch|>` per row and `<|image_end|>`, through the
+checkpoint's processor at its own resolution, up to 4,096 visual tokens each. `detail` is accepted
+and ignored, and video is rejected. Every image counts against `--vision-max-tokens` across the
+request. The distinct question images of one decision also share one Vision output of 4,096 rows,
+so their visual tokens together may not exceed 4,096. A decision over that limit is rejected with
+a media budget error, never downscaled. Each state row plus one branch must fit 73,728 tokens and
+the lane context, and the state alone 65,536.
 
 Execution is eager and prefill-only: no logits, sampling, CUDA Graph, DFlash-2 draft, assistant
 context or turn checkpoint. The state prefills in `--prefill-chunk` spans, with Vision for its
@@ -243,9 +245,20 @@ the alone route (each question as its own decision), and, as the control, one co
 sequence with the same adapter. `--gate 1.15` holds each decision route's median relative L2 over
 option and decide readouts to at most 1.15 times the control's. A BF16 KV run is still compared
 with the trained profile, so its distance includes the absent `fq4g32` codec. On the synthetic
-adapters the packed and alone routes measured 0.87 to 1.08 times the control.
+adapters the packed and alone routes measured 0.95 to 1.16 times the control. One arm sits just
+over the gate: on BF16 KV at chunk 2048 the alone route measured 1.158, with a 95% bootstrap
+interval of 0.99 to 1.27 over 60 readouts and a mean ratio of 1.07. The interval covers 1.15, so
+60 readouts cannot settle it. The gate will be evaluated again on a larger sample with the trained
+decision-1 adapter.
 
-<!-- TODO(muse-decision-1): trained-adapter gate ratios and served-vs-trainer probabilities. -->
+<!-- TODO(muse-decision-1): trained-adapter gate ratios on the larger sample, including the BF16
+KV chunk-2048 alone arm, and served-vs-trainer probabilities. -->
+
+`decision.py` also checks the served head. It recomputes every served probability of the packed
+and alone routes in FP64 from that route's own captured readouts at the served temperature, and
+requires agreement within 1e-5. The largest measured difference was 2.9e-7. The oracle cache is
+keyed by a SHA-256 of the exact token layout, the checkpoint files and the PEFT adapter, so a
+changed input recomputes the oracle instead of reusing a stale one.
 
 The segmented Ops were checked against FP64 oracles that read the state through the cache codec,
 at Muse shapes (32 query and 2 KV heads of 128, window 2048) and on both KV storages: relative L2
@@ -255,14 +268,26 @@ called alone to within one BF16 ulp, not bitwise, because the split partition fo
 width. A decision answer may therefore depend at rounding level on what it was packed with.
 
 `tests/targets/muse_glimmer_1_5_30b/test_engine_decision_real.cpp` checks the observable contract
-on a real artifact: a repeated cold decision and a decision on a state restored from L2 are
-bit-identical; alone, long-branch, prefix-continued and merged decisions stay within max |Δp| 0.6
-of the packed run; question images are encoded once and never reach the state; a user-only state
-opens with BOS and the fixed system turn; chat under DFlash-2 is bit-identical while decisions
-prefill beside it; and adapter kinds and decision states do not cross adapters. The 0.6 bar is the
-measured spread of untrained synthetic heads, 0.51, plus margin. It catches a wrong readout, not a
-calibration error. A trained head has its own probability floor, measured with `decision.py` and
-against its trainer's rows.
+on a real artifact:
+
+- A repeated cold decision and a decision on a state restored from L2 are bit-identical.
+- A merged decision equals its question in one decision that asks all the merged questions, bit
+  for bit.
+- Alone, long-branch and prefix-continued decisions stay within max |Δp| 0.75 of the packed run.
+- Question images are encoded once and never reach the state.
+- A state with two small images that fits one nominal chunk still ends a prefill step at the
+  second image's Vision batch. The request's step budget covers that step, and the next decision
+  is served.
+- Two 2,304-row question images fit the 8,192-token image budget but not the 4,096-row Vision
+  output. The Engine rejects that decision as over its media budget and serves the next one.
+- A user-only state opens with BOS and the fixed system turn.
+- Chat under DFlash-2 is bit-identical while decisions prefill beside it.
+- Adapter kinds and decision states do not cross adapters.
+
+The 0.75 bar comes from the untrained synthetic head. Through it a cold prefill already sits up to
+0.61 max |Δp| from the FP32 oracle, and a question alone up to 0.73. The bar catches a wrong
+readout, not a calibration error. A trained head has its own probability floor, measured with
+`decision.py` and against its trainer's rows.
 
 ## Embedding rows and readout
 
@@ -321,34 +346,45 @@ at most 1.15 times the control's. The pooled hidden of one item swings with that
 so the script reports it without gating it.
 
 On a synthetic adapter (rank 16, σ 0.003, all eight sites, D = 4096), the packed and alone routes
-measured 0.996 to 1.007 times the control on BF16 and `fq4g32` KV. The control's unit vector sits
+measured 0.998 to 1.002 times the control on BF16 and `fq4g32` KV. The control's unit vector sits
 at cosine 0.815 (minimum) and 0.854 (median) from the oracle's. That floor is high: through the
 synthetic head two distinct items already sit at cosine about 0.88.
+
+`embedding.py` also checks the served head. It applies the head in FP64 to each served item's own
+pooled hidden state and requires every served head output of the packed and alone routes to match
+within relative L2 1e-5. The largest measured difference was 2.4e-7. A run without served outputs
+for both routes fails. The oracle cache is keyed like the decision cache.
 
 <!-- TODO(muse-embedding-1): trained-adapter gate ratios and served development MRR@10 per width. -->
 
 `tests/targets/muse_glimmer_1_5_30b/test_engine_embedding_real.cpp` checks the observable contract
-on a real artifact: a repeated cold embedding is bit-identical; vectors are unit-norm and a
-narrower width is the renormalized prefix of the full one; alone, long-item and merged executions
-of an item stay within cosine 0.7 of the packed one; image items run through Vision; lanes retain
-nothing; chat under plain decode and DFlash-2, and decisions, are unchanged beside embeddings;
-adapter kinds do not cross; cancellation releases the lane; and over-limit items and widths are
-rejected. An item alone and packed reached cosine 0.825, so the 0.7 bar catches only gross
-failures. The bitwise checks hold for every head.
+on a real artifact:
+
+- A repeated cold embedding is bit-identical.
+- Vectors are unit-norm, and a narrower width is the renormalized prefix of the full one.
+- A merged request equals its slice of one request that holds the same items in queue order. The
+  match is bit for bit at full width and within 1e-6 at a narrower width. This includes the
+  members that remain after one member is cancelled.
+- Alone and long-item executions of an item stay within cosine 0.7 of the packed one.
+- Image items run through Vision, and lanes retain nothing.
+- Chat under plain decode and DFlash-2, and decisions, are unchanged beside embeddings.
+- Adapter kinds do not cross, cancellation releases the lane, and over-limit items and widths are
+  rejected.
+
+An item alone and packed reached cosine 0.825, so the 0.7 bar catches only gross failures. The
+bitwise checks hold for every head.
 
 ## Memory and cost
 
 The bank is one device arena committed at startup, sized by the slot bytes above. A long decision
 branch or embedding item takes no device memory of its own: it uses the lane's pinned checkpoint
 buffer. On an RTX 4090 with a 4,096-token prompt and CUDA Graphs, an adapter pool that serves only
-base requests costs about 0.5 ms per round, about 3%, in plain decode and in DFlash-2; that cost
-has not been attributed. A request on `caveman-1` costs about 1.8 to 2.0 ms per plain decode round
-and 1.9 to 4.7 ms per K = 7 DFlash-2 round over a pool without adapter traffic, from one to eight
+base requests costs about 0.4 ms per round, about 2%, in plain decode and in DFlash-2. That cost
+has not been attributed. Over such a pool, a request on `caveman-1` costs 1.10, 1.13 and 1.38 ms
+per plain decode round and 1.19, 1.80 and 3.33 ms per K = 7 DFlash-2 round at one, four and eight
 lanes. At four lanes on `fq4g32` KV, cold decisions with a state of about 970 tokens and 8
 questions answered 39 to 40 questions/s, and embeddings ran at 62 items/s.
 [Muse LoRA adapters](../performance.md#muse-lora-adapters) has the tables.
-
-<!-- TODO(muse-lora-fusion): update the per-round adapter costs after the epilogue fusion. -->
 
 ## Verification
 
@@ -356,7 +392,7 @@ questions answered 39 to 40 questions/s, and embeddings ran at 62 items/s.
 |---|---|
 | Converter: key mapping, the two `gate_proj` paths, rank padding, rejections by name, decision and embedding head round trips | `tests/targets/muse_glimmer_1_5_30b/test_lora_convert.py` |
 | Pool: the 416-site table, union slab staging, zero padding and restaging | `tests/targets/muse_glimmer_1_5_30b/test_lora_pool.cpp` |
-| Leaves at real shapes against FP64, mixed selectors per column and per DFlash-2 verify run, base columns bit-identical, call-width invariance | `tests/targets/muse_glimmer_1_5_30b/test_lora_leaves.cpp` |
+| Leaves at real shapes: every site against its complete FP64 formula on the decoded INT4 weights and the represented INT8 codec, mixed selectors per column and per DFlash-2 verify run, base columns bit-identical, call-width invariance | `tests/targets/muse_glimmer_1_5_30b/test_lora_leaves.cpp` |
 | Segmented head-128 attention against FP64 | `tests/ops/test_gqa_attention_d128_segmented.cpp` |
 | Engine: zero adapter equals base, a one-site adapter's residual shift is linear in alpha, mixed batches under plain decode and DFlash-2 equal each request alone, prefix and slot isolation | `tests/targets/muse_glimmer_1_5_30b/test_engine_lora_real.cpp` |
 | Decisions | `tests/targets/muse_glimmer_1_5_30b/test_engine_decision_real.cpp`, `tools/parity/muse_glimmer_1_5_30b/decision.py` |
@@ -405,4 +441,5 @@ nats:
 
 The served adapter's gap to the trainer is no larger than the zero-adapter gap: KL halves, top-1
 rises, and ΔNLL is within one standard error of zero. Served NLL on the gold answers falls from
-3.103 to 1.597, as the trainer's does.
+3.103 to 1.597, as the trainer's does. The table predates the LoRA epilogue fusion. After it, the
+`caveman-1` mean KL measured 0.0372, a paired difference of 0.0004 ± 0.0006 from the value above.

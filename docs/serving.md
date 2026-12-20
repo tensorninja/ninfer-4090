@@ -115,7 +115,7 @@ request cannot enable a capability omitted at startup.
 | `GET /typesafe/v1/models` | System One model cards: each decision adapter, then the bound `jev-latest` alias |
 | `GET /slots` | per-slot occupancy from the Engine lane table: processing/retained, depths, `session_digest` |
 | `POST /slots/{id}?action=save\|restore\|erase` | session persistence; requires `--slot-save-path` |
-| `GET /metrics` | Prometheus text exposition; see [Metrics](#metrics) |
+| `GET /metrics` | Prometheus text exposition; each feature's section lists its counters |
 | `GET /telemetry` | one live JSON snapshot: board sensors, scheduler occupancy, lane work, VRAM, cache fill, adapter pool and bank residency, System One surface, decision and embedding totals |
 | `GET /events` | SSE stream of the schema-30 records `--request-log-jsonl` writes |
 | `GET /experts` | tokens routed to each expert of each MoE layer since startup, split into prefill and decode; see [Expert routing](#expert-routing) |
@@ -1031,9 +1031,11 @@ model trained by Meta Superintelligence Labs`, with no date, reasoning strength 
 guide. A user-only state then opens a user turn for the state text. In a transcript, a leading
 developer message joins that system turn, assistant text renders as a `to=user` turn, calls use
 the template's recipient form, and outputs render as `tool` turns holding `<tool_output>`. Payload
-text is escaped as state text always is, so a message cannot
-spell a `<|...|>` control token. **The decision-2 adapters were trained on user-only states.**
-They run conversation and tool states, but their accuracy on them is not qualified.
+text is escaped as state text always is, so a message cannot spell a `<|...|>` control token. Muse
+escapes each run of adjacent text parts as one string, so a control token split across parts,
+such as `<` then `|eot|>`, cannot form either. Muse also escapes tool-call arguments and renders
+arguments that are not a JSON object as `{}`. **The decision-2 adapters were trained on user-only
+states.** They run conversation and tool states, but their accuracy on them is not qualified.
 
 String-only choices render as `value` or `value: description`, matching TypeSafe's choice
 rendering. If any choice is boolean, **every** value renders as a JSON scalar label, so boolean
@@ -1767,9 +1769,14 @@ quantization profile, on its exactly decoded weights with the PEFT adapter appli
 final norm at each option's closing delimiter and at the decide delimiter. The control computes
 each sequence as one cold prefill. `--gate 1.15` fails a decision route whose median relative L2
 exceeds 1.15 times the control's. On the synthetic adapters the packed and alone routes measured
-0.87 to 1.08 times the control.
+0.95 to 1.16 times the control. The one arm over 1.15, the alone route on BF16 KV at chunk 2,048,
+measured 1.158 with a 95% bootstrap interval of 0.99 to 1.27 over 60 readouts. The gate will be
+evaluated again on a larger sample with the trained decision adapter. The same script recomputes
+every served probability from its own readouts and requires agreement within 1e-5; the largest
+measured difference was 2.9e-7.
 
-<!-- TODO(muse-decision-1): trained-adapter gate ratios and served-vs-trainer probabilities. -->
+<!-- TODO(muse-decision-1): trained-adapter gate ratios on the larger sample and served-vs-trainer
+probabilities. -->
 
 This checks execution fidelity, not a probability bound. No trained Muse decision adapter has been
 measured yet. A repeated cold decision, and a decision on a state restored from L2, repeat the cold

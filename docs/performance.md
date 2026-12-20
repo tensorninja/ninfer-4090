@@ -1171,13 +1171,14 @@ as these runs did.
 
 ### Muse LoRA adapters
 
-Measured on 2026-12-20 with the same card, driver and toolchain on the `muse-adapters` branch.
-The Engine-level decode benchmark ran 1, 4 or 8 lanes after a 4,096-token code prompt, greedy,
-with CUDA Graphs and `fq4g32` KV. "No pool" starts without `--lora-dir`. "Pool with base requests"
-loads a pool and sends only base requests. "Caveman" sends every request to `caveman-1`, a rank-16
-adapter on all eight sites. Plain rows give milliseconds per token, which is one decode round, and
-DFlash-2 rows give milliseconds per round. One run per cell. The SM clock stayed between 2,535 and
-2,745 MHz.
+Measured on 2026-12-20 with the same card, driver and toolchain on the `muse-embeddings` branch,
+after the LoRA corrections moved into the INT8 projection epilogue. The Engine-level decode
+benchmark ran 1, 4 or 8 lanes after a 4,096-token code prompt, greedy, with CUDA Graphs and
+`fq4g32` KV. "No pool" starts without `--lora-dir`. "Pool with base requests" loads a pool and
+sends only base requests. "Caveman" sends every request to `caveman-1`, a rank-16 adapter on all
+eight sites. Plain columns give milliseconds per token, which is one decode round. DFlash-2 columns
+give milliseconds per round. Each cell lists 1, 4 and 8 lanes from one run each. The SM clock
+stayed between 2,535 and 2,730 MHz.
 
 ```bash
 build/bench/ninfer_inkling2_decode_bench --weights muse_glimmer_1_5_30b.ninfer \
@@ -1185,21 +1186,17 @@ build/bench/ninfer_inkling2_decode_bench --weights muse_glimmer_1_5_30b.ninfer \
   [--lora-dir pool [--adapter caveman-1]]
 ```
 
-| Mode | 1 lane | 4 lanes | 8 lanes |
-|---|---:|---:|---:|
-| plain, no pool | 16.65 | 17.13 | 17.84 |
-| plain, pool with base requests | 17.19 | 17.60 | 18.38 |
-| plain, caveman | 18.41 | 18.89 | 19.86 |
-| DFlash-2 K=7, no pool | 20.81 | 24.26 | 30.19 |
-| DFlash-2 K=7, pool with base requests | 21.31 | 24.79 | 30.73 |
-| DFlash-2 K=7, caveman | 22.75 | 27.64 | 34.87 |
+| Arm | Plain, 1 / 4 / 8 lanes | DFlash-2 K=7, 1 / 4 / 8 lanes |
+|---|---|---|
+| no pool | 16.63 / 17.03 / 17.83 | 20.81 / 24.15 / 29.61 |
+| pool with base requests | 17.03 / 17.47 / 18.20 | 21.26 / 24.58 / 30.03 |
+| caveman | 18.13 / 18.61 / 19.58 | 22.45 / 26.39 / 33.36 |
 
-<!-- TODO(muse-lora-fusion): remeasure this table after the LoRA epilogue fusion. -->
-
-A pool costs base requests about 0.5 ms per round, about 3%, in every cell. That cost has not been
-attributed. An applied adapter adds 1.8 to 2.0 ms per plain round over the pool without adapter
-traffic, about 10%, and 1.9, 3.4 and 4.7 ms per K = 7 round at one, four and eight lanes, where
-the verify block carries 8 to 64 columns through all eight sites.
+A pool costs base requests about 0.4 ms per round, about 2%, in every cell. That cost has not been
+attributed. An applied adapter adds 1.10, 1.13 and 1.38 ms per plain round over the pool without
+adapter traffic, about 7%, down from 1.8 to 2.0 ms before the epilogue fusion. Per K = 7 round it
+adds 1.19, 1.80 and 3.33 ms at one, four and eight lanes, down from 1.9, 3.4 and 4.7 ms, where the
+verify block carries 8 to 64 columns through all eight sites.
 
 The assistant drafts on base weights, so an adapter that moves the output distribution lowers
 acceptance. In a `ninfer-serve` smoke with five greedy chats at effort `low` and K = 7, `caveman-1`
