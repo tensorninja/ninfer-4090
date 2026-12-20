@@ -25,7 +25,12 @@ Per run and route the report gives max |dp| against the oracle and against the c
 relL2 of the readouts against the oracle's (median and max over option and decide readouts). A
 BF16 KV run is still compared with the trained profile, whose global K/V carry the fq4g32 codec,
 so its distance includes that codec's absence. The gate holds each decision route's median relL2
-to at most ``--gate`` times the control's on the same run.
+to at most ``--gate`` times the control's on the same run. A second gate checks the head itself:
+every served probability of the packed and alone routes must equal, within ``--head-tolerance``,
+the FP64 head evaluated on that route's own captured readouts at the served temperature.
+
+The oracle's readouts are cached in the work directory under a key of the exact token layout,
+the checkpoint files and the PEFT adapter.
 
     flock /tmp/gpu-big.lock python -m tools.parity.muse_glimmer_1_5_30b.decision \\
         --runs RUN_DIR [RUN_DIR ...] --peft PEFT_DIR --work-dir DIR [--checkpoint DIR] \\
@@ -35,6 +40,7 @@ to at most ``--gate`` times the control's on the same run.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -105,8 +111,23 @@ def readout_points(layout: dict) -> list[list[tuple[int, int]]]:
             for j, b in enumerate(layout["branches"])]
 
 
+def oracle_key(tokens: dict, checkpoint: Path, peft: Path) -> str:
+    """SHA-256 of the oracle's inputs: the token layout, every checkpoint file's name, size and
+    modification time, and the PEFT adapter's bytes."""
+    digest = hashlib.sha256(json.dumps(tokens, sort_keys=True).encode())
+    for path in sorted(checkpoint.resolve().iterdir()):
+        if path.is_file():
+            stat = path.stat()
+            digest.update(f"{path.name}:{stat.st_size}:{stat.st_mtime_ns};".encode())
+    for name in ("adapter_config.json", "adapter_model.safetensors"):
+        digest.update((peft / name).read_bytes())
+    return digest.hexdigest()
+
+
 def oracle_hidden(layout: dict, args: argparse.Namespace) -> dict[tuple[int, int], np.ndarray]:
-    path = args.work_dir / "oracle-readouts.npz"
+    tokens = {key: layout[key] for key in ("state", "branch_tokens", "branches")}
+    key = oracle_key(tokens, args.checkpoint, args.peft)
+    path = args.work_dir / f"oracle-readouts-{key[:16]}.npz"
     points = [p for branch in readout_points(layout) for p in branch]
     if not path.exists():
         args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -117,12 +138,12 @@ def oracle_hidden(layout: dict, args: argparse.Namespace) -> dict[tuple[int, int
         with torch.no_grad():
             outputs = oracle.forward(windows)
         hidden = np.stack([outputs[w].hidden[p].cpu().numpy() for w, p in points])
-        np.savez(path, points=np.array(points, dtype=np.int32), hidden=hidden)
-    stored = np.load(path)
-    table = {(int(w), int(p)): stored["hidden"][i] for i, (w, p) in enumerate(stored["points"])}
-    if any(point not in table for point in points):
-        raise SystemExit(f"{path} does not hold this layout's readouts; remove it")
-    return table
+        np.savez(path, key=key, points=np.array(points, dtype=np.int32), hidden=hidden)
+    with np.load(path) as stored:
+        if str(stored["key"]) != key:
+            raise SystemExit(f"{path} holds another oracle's readouts; remove it")
+        stored_points, hidden = stored["points"], stored["hidden"]
+    return {(int(w), int(p)): hidden[i] for i, (w, p) in enumerate(stored_points)}
 
 
 def served_rows(directory: Path, route: str) -> dict[tuple[int, int], np.ndarray]:
@@ -157,6 +178,9 @@ def main() -> int:
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--gate", type=float, default=1.15,
                         help="largest decision-route median relL2 as a multiple of the control's")
+    parser.add_argument("--head-tolerance", type=float, default=1e-5,
+                        help="largest |dp| between a served probability and the head on its own "
+                             "readouts")
     args = parser.parse_args()
 
     layouts = [json.loads((run / "layout.json").read_text()) for run in args.runs]
@@ -167,6 +191,10 @@ def main() -> int:
             raise SystemExit("the runs decided different layouts")
     truth_rows = oracle_hidden(layout, args)
     head, temperature = load_head(args.head or args.peft / "decision_head.safetensors")
+    for run_layout in layouts:
+        if np.float32(run_layout["temperature"]) != np.float32(temperature):
+            raise SystemExit(f"the Engine served temperature {run_layout['temperature']}, the "
+                             f"hand-off holds {temperature}")
     oracle = route_probabilities(truth_rows, layout, head, temperature)
     report = {"oracle": oracle, "runs": {}}
     failed = False
@@ -196,6 +224,13 @@ def main() -> int:
             failed |= not ratio <= args.gate
             print(f"gate {run.name:14s} {route:8s} median / control {ratio:.3f} "
                   f"({'pass' if ratio <= args.gate else 'FAIL'} at {args.gate})")
+            head_dp = max(max_dp(served[route],
+                                 route_probabilities(rows[route], layout, head, temperature)))
+            entry[route]["head_max_dp"] = head_dp
+            failed |= not head_dp <= args.head_tolerance
+            print(f"head {run.name:14s} {route:8s} max|dp| vs its readouts {head_dp:.2e} "
+                  f"({'pass' if head_dp <= args.head_tolerance else 'FAIL'} at "
+                  f"{args.head_tolerance:g})")
     print("oracle probabilities: " + "; ".join(
         " ".join(f"{p:.3f}" for p in row[:6]) + (" ..." if len(row) > 6 else "") for row in oracle))
     (args.work_dir / "report.json").write_text(json.dumps(report, indent=1) + "\n")

@@ -2,10 +2,10 @@
 
 Each run directory comes from ``ninfer_muse_glimmer_1_5_30b_embedding_runner OUT bf16|fq4g32
 CHUNK``: the prepared state and item tokens (``layout.json``), the final-norm hidden of every
-column of every span per route, and the head outputs before normalization of the packed route
-(every item in its passes) and the alone route (each item as its own request). The control runs
-every sequence ``state + item`` as one ordinary cold prefill with the same adapter, read out at
-every item position; the head is applied to it here.
+column of every span per route, and the served head outputs before normalization of the packed
+route (every item in its passes) and the alone route (each item as its own request); a run
+without them is rejected. The control runs every sequence ``state + item`` as one ordinary cold
+prefill with the same adapter, read out at every item position; the head is applied to it here.
 
 The oracle runs every item as its own causal sequence ``state + item`` through
 ``tools.reference.muse_glimmer_1_5_30b`` in its trained profile at FP32 (per-token INT8 fake
@@ -25,7 +25,12 @@ and at the pooling token, and relL2 and cosine of the unit vector at every width
 still compared with the trained profile, whose global K/V carry the fq4g32 codec. The gate holds
 each route's median relL2, over every item position and over the full-width unit vectors, to at
 most ``--gate`` times the control's on the same run. The pooled hidden alone is reported, not
-gated: one point per item swings with that item's rounding.
+gated: one point per item swings with that item's rounding. A second gate checks the head itself:
+every served head output of the packed and alone routes must equal, within relL2
+``--head-tolerance``, the FP64 head evaluated on that route's own pooled hidden.
+
+The oracle's item hidden is cached in the work directory under a key of the exact token layout,
+the checkpoint files and the PEFT adapter.
 
     flock /tmp/gpu-big.lock python -m tools.parity.muse_glimmer_1_5_30b.embedding \\
         --runs RUN_DIR [RUN_DIR ...] --peft PEFT_DIR --work-dir DIR [--head FILE] \\
@@ -42,7 +47,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from tools.parity.muse_glimmer_1_5_30b.decision import lora_factors, served_rows
+from tools.parity.muse_glimmer_1_5_30b.decision import lora_factors, oracle_key, served_rows
 from tools.reference.muse_glimmer_1_5_30b.config import DEFAULT_CHECKPOINT
 from tools.reference.muse_glimmer_1_5_30b.model import Oracle
 from tools.reference.muse_glimmer_1_5_30b.weights import Weights
@@ -74,7 +79,8 @@ def item_points(layout: dict) -> list[tuple[int, int]]:
 
 
 def oracle_hidden(layout: dict, args: argparse.Namespace) -> dict[tuple[int, int], np.ndarray]:
-    path = args.work_dir / "oracle-items.npz"
+    key = oracle_key({key: layout[key] for key in ("state", "items")}, args.checkpoint, args.peft)
+    path = args.work_dir / f"oracle-items-{key[:16]}.npz"
     points = item_points(layout)
     if not path.exists():
         args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -83,13 +89,12 @@ def oracle_hidden(layout: dict, args: argparse.Namespace) -> dict[tuple[int, int
         with torch.no_grad():
             outputs = oracle.forward(windows)
         hidden = np.stack([outputs[w].hidden[p].cpu().numpy() for w, p in points])
-        np.savez(path, points=np.array(points, dtype=np.int32), hidden=hidden)
+        np.savez(path, key=key, points=np.array(points, dtype=np.int32), hidden=hidden)
     with np.load(path) as stored:
+        if str(stored["key"]) != key:
+            raise SystemExit(f"{path} holds another oracle's item hidden; remove it")
         stored_points, hidden = stored["points"], stored["hidden"]
-    table = {(int(w), int(p)): hidden[i] for i, (w, p) in enumerate(stored_points)}
-    if any(point not in table for point in points):
-        raise SystemExit(f"{path} does not hold this layout's items; remove it")
-    return table
+    return {(int(w), int(p)): hidden[i] for i, (w, p) in enumerate(stored_points)}
 
 
 def pooled_points(layout: dict) -> list[tuple[int, int]]:
@@ -109,6 +114,9 @@ def main() -> int:
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--gate", type=float, default=1.15,
                         help="largest route median relL2 as a multiple of the control's")
+    parser.add_argument("--head-tolerance", type=float, default=1e-5,
+                        help="largest relL2 between a served head output and the head on its own "
+                             "pooled hidden")
     args = parser.parse_args()
 
     layouts = [json.loads((run / "layout.json").read_text()) for run in args.runs]
@@ -130,15 +138,21 @@ def main() -> int:
         for route in ROUTES:
             rows = served_rows(run, route)
             hidden = np.stack([rows[p].astype(np.float64) for p in pooled])
-            embedding_path = run / f"{route}.embedding.f32"
-            if embedding_path.exists():
-                outputs = np.fromfile(embedding_path, dtype=np.float32).reshape(len(pooled), -1)
-                outputs = outputs.astype(np.float64)
-            else:
-                outputs = (torch.from_numpy(hidden) @ weight.t() + bias).numpy()
+            projected = (torch.from_numpy(hidden) @ weight.t() + bias).numpy()
             entry = {"item_rel": [rel(rows[p], truth_rows[p]) for p in truth_rows],
                      "hidden_rel": [rel(h, t) for h, t in zip(hidden, truth_hidden)],
                      "widths": {}}
+            if route == "control":
+                outputs = projected
+            else:
+                served = np.fromfile(run / f"{route}.embedding.f32", dtype=np.float32)
+                outputs = served.reshape(len(pooled), -1).astype(np.float64)
+                entry["head_rel"] = max(rel(o, p) for o, p in zip(outputs, projected))
+                ok = entry["head_rel"] <= args.head_tolerance
+                failed |= not ok
+                print(f"head {run.name:14s} {route:8s} max relL2 vs its pooled hidden "
+                      f"{entry['head_rel']:.2e} ({'pass' if ok else 'FAIL'} at "
+                      f"{args.head_tolerance:g})")
             for width in widths:
                 pairs = [(unit(o, width), unit(t, width)) for o, t in zip(outputs, truth)]
                 entry["widths"][str(width)] = {"rel": [rel(a, b) for a, b in pairs],

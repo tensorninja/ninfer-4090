@@ -9,9 +9,9 @@
 // control, each branch's whole sequence state + branch runs as one ordinary cold prefill with the
 // same adapter; the runner applies the same final RMSNorm to its last-layer residual at the
 // branch's readout positions. OUT_DIR receives layout.json (the state and branch tokens, each
-// branch's option readouts, and the served probabilities of the packed and alone routes) and, per
-// route (packed, alone, control), <route>.index.i32 [N, 2] (question index; position in
-// state + branch) and <route>.hidden.f32 [N, 6656].
+// branch's option readouts, the adapter's served temperature and the served probabilities of the
+// packed and alone routes) and, per route (packed, alone, control), <route>.index.i32 [N, 2]
+// (question index; position in state + branch) and <route>.hidden.f32 [N, 6656].
 //
 // Reads NINFER_MUSE_GLIMMER_WEIGHTS and NINFER_MUSE_GLIMMER_LORA_DECISION; skips (77) without.
 
@@ -378,8 +378,12 @@ int main(int argc, char** argv) {
                       ",\"option_readouts\":" + json_array(branch.option_readouts) + '}';
         }
         const std::string tag = kv + "/" + std::to_string(options.prefill_chunk);
-        layout += "],\"routes\":{\"" + tag + "/packed\":" + json_rows(packed_probabilities) +
-                  ",\"" + tag + "/alone\":" + json_rows(alone_probabilities) + "}}\n";
+        char temperature[32];
+        std::snprintf(temperature, sizeof temperature, "%.9g",
+                      view.lora->decision_temperatures.front());
+        layout += "],\"temperature\":" + std::string(temperature) + ",\"routes\":{\"" + tag +
+                  "/packed\":" + json_rows(packed_probabilities) + ",\"" + tag +
+                  "/alone\":" + json_rows(alone_probabilities) + "}}\n";
         std::ofstream(out_dir / "layout.json") << layout;
         std::filesystem::remove_all(pool);
         std::cout << "wrote " << out_dir << '\n';

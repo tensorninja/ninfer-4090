@@ -4,7 +4,8 @@
 // is bit-identical; vectors are unit-norm at the requested Matryoshka width and a narrower width
 // is the renormalized prefix of the full one; an item embedded alone, packed beside others, or as
 // a long item over several chunks agrees within the packing bar; image items run through Vision;
-// lanes retain nothing; queued requests with one adapter and instruction merge; chat greedy output
+// lanes retain nothing; queued requests with one adapter and instruction merge, each equal to its
+// slice of the same items concatenated into one request, as do decisions; chat greedy output
 // (plain and under DFlash-2) and decisions are unchanged beside embeddings; adapter kinds do not
 // cross; cancellation releases the lane; over-limit items and widths are rejected.
 //
@@ -52,8 +53,6 @@ constexpr std::uint32_t kChatTokens   = 16;
 // floor). Through the synthetic head distinct tickets already sit at cosine 0.88, so the bar only
 // catches gross failures; the bitwise checks hold for every head.
 constexpr double kPackingBar = 0.7;
-// The Muse decision test's behavioural bar, max |dp| of any option (see its comment).
-constexpr float kDecisionBar = 0.6F;
 constexpr const char* kInstruction =
     "Given a customer support ticket, retrieve tickets about the same problem";
 
@@ -364,15 +363,54 @@ std::vector<MergeCase> merge_cases() {
     return {{pick({0, 1}), 0}, {pick({2, 3}), 256}, {pick({4, 5}), 0}, {pick({0}), 64}};
 }
 
+// The merged lane appends each member's items after the head's, in queue order, and runs them at
+// the widest member width; the same items concatenated into one request under that width pack
+// into the same passes.
+ninfer::EmbeddingInput concatenated(const std::vector<ninfer::EmbeddingInput>& inputs) {
+    ninfer::EmbeddingInput all{.instruction = inputs.front().instruction};
+    for (const ninfer::EmbeddingInput& input : inputs) {
+        all.items.insert(all.items.end(), input.items.begin(), input.items.end());
+    }
+    return all;
+}
+
+// A member's vectors against its slice of the concatenated full-width request: bit-identical at
+// full width, and at a narrower width the renormalized prefix up to the host normalization's FP32
+// rounding.
+bool matches_slice(const ninfer::EmbeddingResult& member, const ninfer::EmbeddingResult& all,
+                   std::size_t first) {
+    for (std::size_t item = 0; item < member.embeddings.size(); ++item) {
+        const std::vector<float>& full  = all.embeddings[first + item];
+        const std::vector<float>& value = member.embeddings[item];
+        if (value.size() == full.size()) {
+            if (value != full) { return false; }
+            continue;
+        }
+        double norm = 0.0;
+        for (std::size_t i = 0; i < value.size(); ++i) {
+            norm += static_cast<double>(full[i]) * full[i];
+        }
+        norm = std::sqrt(norm);
+        for (std::size_t i = 0; i < value.size(); ++i) {
+            if (std::fabs(full[i] / norm - value[i]) > 1e-6) { return false; }
+        }
+    }
+    return true;
+}
+
 // Concurrent requests with one adapter and instruction merge into one lane. Each gets its own
-// items at its own width, within the packing bar of the same request alone, with its own usage; a
-// request under another instruction stays separate; a cancelled member leaves the others intact.
+// items at its own width with its own usage, equal to its slice of the same items concatenated
+// into one request; a request under another instruction stays separate; a cancelled member,
+// whose rows are still computed and discarded, leaves the others intact.
 int verify_merging(ninfer::Engine& engine) {
     const std::vector<MergeCase> cases = merge_cases();
+    std::vector<ninfer::EmbeddingInput> inputs;
     std::vector<ninfer::EmbeddingResult> alone;
     for (const MergeCase& entry : cases) {
+        inputs.push_back(entry.input);
         alone.push_back(embed(engine, entry.input, entry.dimensions));
     }
+    const ninfer::EmbeddingResult all         = embed(engine, concatenated(inputs));
     const ninfer::EmbeddingResult other_alone = embed(engine, tickets(""));
 
     const auto submit = [&](const ninfer::EmbeddingInput& input, std::uint32_t dimensions) {
@@ -384,7 +422,7 @@ int verify_merging(ninfer::Engine& engine) {
         handles.push_back(submit(entry.input, entry.dimensions));
     }
     ninfer::EmbeddingHandle other = submit(tickets(""), 0);
-    double worst                  = 1.0;
+    std::size_t first             = 0;
     for (std::size_t index = 0; index < cases.size(); ++index) {
         const ninfer::EmbeddingResult merged = handles[index].wait();
         const std::uint32_t width =
@@ -395,12 +433,14 @@ int verify_merging(ninfer::Engine& engine) {
             return fail("merged request " + std::to_string(index) +
                         " lost its own items, width or usage");
         }
-        worst = std::min(worst, worst_cosine(merged, alone[index]));
+        if (!matches_slice(merged, all, first)) {
+            return fail("merged request " + std::to_string(index) +
+                        " differs from its slice of the concatenated request");
+        }
+        first += cases[index].input.items.size();
     }
     const ninfer::EmbeddingResult other_merged = other.wait();
     const ninfer::RuntimeStats after           = engine.runtime_stats();
-    std::cout << "merged vs alone worst cosine " << worst << '\n';
-    if (worst < kPackingBar) { return fail("a merged request moved beyond the packing bar"); }
     if (after.merged_requests - before.merged_requests != cases.size() - 1 ||
         after.merge_batches - before.merge_batches != 1) {
         return fail("the concurrent requests did not merge into one");
@@ -412,15 +452,14 @@ int verify_merging(ninfer::Engine& engine) {
     // Cancel a member, then the lane's own request, once the merged lane is computing. Each
     // request spans a few passes, so the merged one has boundaries to cancel at.
     std::vector<ninfer::EmbeddingInput> long_inputs(cases.size());
-    std::vector<ninfer::EmbeddingResult> long_alone;
     for (std::size_t index = 0; index < long_inputs.size(); ++index) {
         long_inputs[index].instruction = kInstruction;
         for (std::uint32_t item = 0; item < 12; ++item) {
             long_inputs[index].items.push_back(
                 text_item(ticket_text(12, static_cast<std::uint32_t>(100 * index + item))));
         }
-        long_alone.push_back(embed(engine, long_inputs[index]));
     }
+    const ninfer::EmbeddingResult long_all = embed(engine, concatenated(long_inputs));
     for (const std::size_t victim : {std::size_t{2}, std::size_t{0}}) {
         const auto processed = engine.runtime_stats().embedding_prefill_tokens;
         const auto merged    = engine.runtime_stats().merged_requests;
@@ -439,7 +478,7 @@ int verify_merging(ninfer::Engine& engine) {
         }
         for (std::size_t index = 0; index < long_inputs.size(); ++index) {
             if (index == victim) { continue; }
-            if (worst_cosine(handles[index].wait(), long_alone[index]) < kPackingBar) {
+            if (!matches_slice(handles[index].wait(), long_all, 12 * index)) {
                 return fail("a merged request moved after another member was cancelled");
             }
         }
@@ -450,17 +489,21 @@ int verify_merging(ninfer::Engine& engine) {
     return 0;
 }
 
-// Decisions on one state merge; each keeps its own questions within the bar of running alone.
+// Decisions on one state merge; each keeps its own questions and usage, and its probabilities are
+// bit-identical to its questions in one decision holding both requests' questions in queue order.
 int verify_decision_merging(ninfer::Engine& engine) {
     ninfer::DecisionInput first  = ticket_decision();
     ninfer::DecisionInput second = ticket_decision();
     second.questions = {{.instructions = {{.text = "Did the customer ask for a refund?"}},
                          .options      = {"no", "yes"}}};
+    ninfer::DecisionInput both   = first;
+    both.questions.insert(both.questions.end(), second.questions.begin(), second.questions.end());
     const ninfer::DecisionOptions options{.adapter = kDeciderName, .allow_prefix_reuse = false};
     const ninfer::DecisionResult first_alone =
         engine.decide(engine.prepare_decision(first), options);
     const ninfer::DecisionResult second_alone =
         engine.decide(engine.prepare_decision(second), options);
+    const ninfer::DecisionResult all  = engine.decide(engine.prepare_decision(both), options);
     const ninfer::RuntimeStats before = engine.runtime_stats();
     ninfer::DecisionHandle a = engine.submit_decision(engine.prepare_decision(first), options);
     ninfer::DecisionHandle b = engine.submit_decision(engine.prepare_decision(second), options);
@@ -469,23 +512,19 @@ int verify_decision_merging(ninfer::Engine& engine) {
     if (engine.runtime_stats().merged_requests - before.merged_requests != 1) {
         return fail("two decisions on one state did not merge");
     }
-    float worst = 0.0F;
+    std::size_t question = 0;
     for (const auto& [merged, single] :
          {std::pair{&first_merged, &first_alone}, std::pair{&second_merged, &second_alone}}) {
         if (merged->probabilities.size() != single->probabilities.size() ||
             merged->summary.input_tokens() != single->summary.input_tokens()) {
             return fail("a merged decision lost its own questions or usage");
         }
-        for (std::size_t question = 0; question < single->probabilities.size(); ++question) {
-            for (std::size_t option = 0; option < single->probabilities[question].size();
-                 ++option) {
-                worst = std::max(worst, std::fabs(merged->probabilities[question][option] -
-                                                  single->probabilities[question][option]));
+        for (const std::vector<float>& probabilities : merged->probabilities) {
+            if (probabilities != all.probabilities[question++]) {
+                return fail("a merged decision differs from its questions decided together");
             }
         }
     }
-    std::cout << "merged vs alone decision max |dp| " << worst << '\n';
-    if (worst > kDecisionBar) { return fail("a merged decision moved beyond the bar"); }
     return 0;
 }
 
