@@ -1,17 +1,19 @@
 // Readouts of the Muse Glimmer decision route for tools.parity.muse_glimmer_1_5_30b.decision.
 //
-//   ninfer_muse_glimmer_1_5_30b_decision_runner OUT_DIR bf16|fq4g32 CHUNK
+//   ninfer_muse_glimmer_1_5_30b_decision_runner OUT_DIR bf16|fq4g32 CHUNK [DECISIONS]
 //
-// One text decision (a ticket state and four questions, one of them 48 options long) runs through
-// the family Program at prefill chunk CHUNK with the decision adapter in
-// NINFER_MUSE_GLIMMER_LORA_DECISION, every question packed and then each question alone. The span
-// observer reads the final-norm readouts each decision span feeds its pointer head. As the
-// control, each branch's whole sequence state + branch runs as one ordinary cold prefill with the
-// same adapter; the runner applies the same final RMSNorm to its last-layer residual at the
-// branch's readout positions. OUT_DIR receives layout.json (the state and branch tokens, each
-// branch's option readouts, the adapter's served temperature and the served probabilities of the
-// packed and alone routes) and, per route (packed, alone, control), <route>.index.i32 [N, 2]
-// (question index; position in state + branch) and <route>.hidden.f32 [N, 6656].
+// DECISIONS (default 1) text decisions, each a ticket state of its own length and content with
+// the same four questions (one of them 48 options long), run through the family Program at
+// prefill chunk CHUNK with the decision adapter in NINFER_MUSE_GLIMMER_LORA_DECISION, every
+// question packed and then each question alone. The span observer reads the final-norm readouts
+// each decision span feeds its pointer head. As the control, each branch's whole sequence
+// state + branch runs as one ordinary cold prefill with the same adapter; the runner applies the
+// same final RMSNorm to its last-layer residual at the branch's readout positions. OUT_DIR
+// receives layout.json (per decision, the state and branch tokens and each branch's option
+// readouts; the adapter's served temperature; the served probabilities of the packed and alone
+// routes, one row per window) and, per route (packed, alone, control), <route>.index.i32 [N, 2]
+// (window; position in state + branch) and <route>.hidden.f32 [N, 6656]. Windows number the
+// branches of all decisions in order.
 //
 // Reads NINFER_MUSE_GLIMMER_WEIGHTS and NINFER_MUSE_GLIMMER_LORA_DECISION; skips (77) without.
 
@@ -170,9 +172,11 @@ std::string ticket_text(std::uint32_t sentences, std::uint32_t seed) {
     return text;
 }
 
-ninfer::DecisionInput decision_input() {
+// Decision 0 is a 40-sentence ticket; the others vary its length (20 to 59 sentences) and content.
+ninfer::DecisionInput decision_input(std::uint32_t decision) {
+    const std::uint32_t sentences = decision == 0 ? 40U : 20U + (decision * 17U) % 40U;
     ninfer::DecisionInput input{
-        .state     = {{.parts = {{.text = ticket_text(40, 2)}}}},
+        .state     = {{.parts = {{.text = ticket_text(sentences, 2U + decision * 3U)}}}},
         .questions = {
             {.instructions = {{.text = "Which team should handle this?"}},
              .options      = {"returns: Exchanges, refunds, wrong or damaged items",
@@ -264,8 +268,8 @@ int main(int argc, char** argv) {
                      "required\n";
         return kSkip;
     }
-    if (argc != 4) {
-        std::cerr << "usage: " << argv[0] << " OUT_DIR bf16|fq4g32 CHUNK\n";
+    if (argc != 4 && argc != 5) {
+        std::cerr << "usage: " << argv[0] << " OUT_DIR bf16|fq4g32 CHUNK [DECISIONS]\n";
         return 2;
     }
     const std::filesystem::path pool =
@@ -313,41 +317,45 @@ int main(int argc, char** argv) {
         const Package::Frontend frontend =
             Package::make_frontend(*model, ninfer::PrefixCheckpointPolicy::StableTurn);
 
-        const ninfer::DecisionInput input     = decision_input();
-        const family::DecisionPrompt prepared = frontend.prepare_decision(input);
-        const std::vector<TokenId> state(prepared.state.token_ids.begin(),
-                                         prepared.state.token_ids.end());
+        const std::uint32_t decisions = argc == 5 ? std::stoul(argv[4]) : 1U;
+        if (decisions == 0) { throw std::invalid_argument("DECISIONS must be at least 1"); }
 
         Capture capture(view, device.stream);
         program.observer = &capture;
         std::vector<std::vector<float>> packed_probabilities, alone_probabilities;
-        {
-            Rows rows;
-            capture.rows       = &rows;
-            capture.window_of  = {0, 1, 2, 3};
+        Rows packed_rows, alone_rows, control_rows;
+        std::string layout        = "{\"decisions\":[";
+        std::int32_t first_window = 0;
+        for (std::uint32_t d = 0; d < decisions; ++d) {
+            const ninfer::DecisionInput input     = decision_input(d);
+            const family::DecisionPrompt prepared = frontend.prepare_decision(input);
+            const std::vector<TokenId> state(prepared.state.token_ids.begin(),
+                                             prepared.state.token_ids.end());
+            const auto windows = static_cast<std::int32_t>(prepared.branches.size());
+
+            capture.rows = &packed_rows;
+            capture.window_of.clear();
+            for (std::int32_t w = 0; w < windows; ++w) {
+                capture.window_of.push_back(first_window + w);
+            }
             const auto outcome = run_decision(program, prepared, 0);
-            std::cout << kv << "/" << options.prefill_chunk << " packed: passes "
-                      << outcome.branch_passes << " long chunks " << outcome.long_branch_chunks
-                      << '\n';
-            packed_probabilities = outcome.probabilities;
-            rows.write(out_dir, "packed");
-        }
-        {
-            Rows rows;
-            capture.rows = &rows;
+            std::cout << kv << "/" << options.prefill_chunk << " decision " << d << " state "
+                      << state.size() << " packed: passes " << outcome.branch_passes
+                      << " long chunks " << outcome.long_branch_chunks << '\n';
+            packed_probabilities.insert(packed_probabilities.end(), outcome.probabilities.begin(),
+                                        outcome.probabilities.end());
+
+            capture.rows = &alone_rows;
             for (std::size_t q = 0; q < input.questions.size(); ++q) {
                 ninfer::DecisionInput single = input;
                 single.questions             = {input.questions[q]};
-                capture.window_of            = {static_cast<std::int32_t>(q)};
+                capture.window_of            = {first_window + static_cast<std::int32_t>(q)};
                 alone_probabilities.push_back(
                     run_decision(program, frontend.prepare_decision(single), 0)
                         .probabilities.at(0));
             }
-            rows.write(out_dir, "alone");
-        }
-        {
-            Rows rows;
-            capture.rows = &rows;
+
+            capture.rows = &control_rows;
             for (std::size_t b = 0; b < prepared.branches.size(); ++b) {
                 const ninfer::DecisionBranch& branch = prepared.branches[b];
                 std::vector<TokenId> ids             = state;
@@ -358,25 +366,30 @@ int main(int argc, char** argv) {
                 for (const std::uint32_t readout : branch.option_readouts) {
                     capture.control_positions.push_back(base + static_cast<std::int32_t>(readout));
                 }
-                capture.control_window = static_cast<std::int32_t>(b);
+                capture.control_window = first_window + static_cast<std::int32_t>(b);
                 capture.control_next   = 0;
                 run_prefill(program, ids, 0);
             }
             capture.control_window = -1;
-            rows.write(out_dir, "control");
+            first_window += windows;
+
+            layout += std::string(d == 0 ? "" : ",") + "{\"state\":" + json_array(state) +
+                      ",\"branch_tokens\":" + json_array(prepared.branch_tokens) +
+                      ",\"branches\":[";
+            for (std::size_t b = 0; b < prepared.branches.size(); ++b) {
+                const ninfer::DecisionBranch& branch = prepared.branches[b];
+                layout += std::string(b == 0 ? "" : ",") +
+                          "{\"begin\":" + std::to_string(branch.begin) +
+                          ",\"length\":" + std::to_string(branch.length) +
+                          ",\"option_readouts\":" + json_array(branch.option_readouts) + '}';
+            }
+            layout += "]}";
         }
         program.observer = nullptr;
+        packed_rows.write(out_dir, "packed");
+        alone_rows.write(out_dir, "alone");
+        control_rows.write(out_dir, "control");
 
-        std::string layout = "{\"state\":" + json_array(state) +
-                             ",\"branch_tokens\":" + json_array(prepared.branch_tokens) +
-                             ",\"branches\":[";
-        for (std::size_t b = 0; b < prepared.branches.size(); ++b) {
-            const ninfer::DecisionBranch& branch = prepared.branches[b];
-            layout += std::string(b == 0 ? "" : ",") +
-                      "{\"begin\":" + std::to_string(branch.begin) +
-                      ",\"length\":" + std::to_string(branch.length) +
-                      ",\"option_readouts\":" + json_array(branch.option_readouts) + '}';
-        }
         const std::string tag = kv + "/" + std::to_string(options.prefill_chunk);
         char temperature[32];
         std::snprintf(temperature, sizeof temperature, "%.9g",

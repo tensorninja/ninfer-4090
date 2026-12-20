@@ -1768,18 +1768,23 @@ runs each state-plus-branch sequence through the FP32 reference in the checkpoin
 quantization profile, on its exactly decoded weights with the PEFT adapter applied. It reads the
 final norm at each option's closing delimiter and at the decide delimiter. The control computes
 each sequence as one cold prefill. `--gate 1.15` fails a decision route whose median relative L2
-exceeds 1.15 times the control's. On the synthetic adapters the packed and alone routes measured
-0.95 to 1.16 times the control. The one arm over 1.15, the alone route on BF16 KV at chunk 2,048,
-measured 1.158 with a 95% bootstrap interval of 0.99 to 1.27 over 60 readouts. The gate will be
-evaluated again on a larger sample with the trained decision adapter. The same script recomputes
-every served probability from its own readouts and requires agreement within 1e-5; the largest
-measured difference was 2.9e-7.
+exceeds 1.15 times the control's. On synthetic adapters and a single decision of 60 readouts, the
+packed and alone routes measured 0.95 to 1.16 times the control, too few readouts to settle the
+arm at 1.158. The same script recomputes every served probability from its own readouts and
+requires agreement within 1e-5; the largest measured difference was 4.8e-7.
 
-<!-- TODO(muse-decision-1): trained-adapter gate ratios on the larger sample and served-vs-trainer
-probabilities. -->
+This checks execution fidelity, not a probability bound. With `muse-glimmer-1.5-30b-decision-1`,
+measured on 2026-12-20 on an RTX 4090 over 24 decisions and 1,440 readouts, the control sat at a
+median relative L2 of 0.32 to 0.33. The packed and alone routes measured 0.998 to 1.002 times the
+control on `bf16` and `fq4g32` KV at prefill chunks 256 and 2,048. Every 95% interval lies
+within 0.993 to 1.007.
 
-This checks execution fidelity, not a probability bound. No trained Muse decision adapter has been
-measured yet. A repeated cold decision, and a decision on a state restored from L2, repeat the cold
+Question by question, served probabilities stay outside kev's bar against the trainer's own
+rows. On decision-v7's 1,468 development questions with `fq4g32` KV at the trainer's temperature,
+1.447, the median |Δp| per option is 0.0001, the p95 0.018 and the max 0.25, with 22 changed
+answers. The trainer's own check of packed against alone on the same weights reaches a max of
+0.11 in 8 questions. On the 1,264 clean questions, served accuracy is 0.879 and the trainer's
+0.873. A repeated cold decision, and a decision on a state restored from L2, repeat the cold
 probabilities bit for bit.
 
 ## Tool calls

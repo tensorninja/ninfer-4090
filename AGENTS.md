@@ -134,8 +134,8 @@ checkpoint advertises 1,048,576. Inkling LoRA uses the pinned vLLM attention sit
 On NVFP4 and MXFP8 experts, `w13` reads the BF16 input before quantization and adds its delta to
 FP32 gate/up before softcapped SwiGLU. `w2` reads BF16 SiTU·γ before re-quantization and adds its
 delta to the FP32 down output.
-The current decision adapters are `inkling-2-mini-decision-2`, `qwen3.8-27b-decision-2` and
-`qwen4-35b-a3b-decision-1`.
+The current decision adapters are `inkling-2-mini-decision-2`, `qwen3.8-27b-decision-2`,
+`qwen4-35b-a3b-decision-1` and `muse-glimmer-1.5-30b-decision-1`.
 MTP and DFlash remain out of scope for Inkling.
 
 The Qwen4-35B-A3B target runs Text, image/video Vision (`on`, `dynamic` or Auto), MTP from its own
@@ -180,8 +180,9 @@ the attention output gate `self_attn.gate_proj` and `o_proj`, and `mlp.gate_proj
 its delta before the output's BF16 rounding; the FFN gate and up deltas add to FP32 gate and up
 before SwiGLU. `embed_tokens`, `lm_head`, the norms, the assistant and Vision carry no site.
 DFlash-2 runs with adapters: the assistant drafts on base weights from the corrected target taps,
-and verify applies each row's adapter. The trained test adapter is `caveman-1`; no trained Muse
-decision or embedding adapter exists yet. MTP and DSpark are outside its product.
+and verify applies each row's adapter. The trained adapters are the test adapter `caveman-1` and
+the decision adapter `muse-glimmer-1.5-30b-decision-1`; no trained Muse embedding adapter exists
+yet. MTP and DSpark are outside its product.
 
 On Qwen4, `Engine::weight_table()` lends in-process callers read-only views of frozen device
 and mapped-host weights, including the PLE table. With Vision and MTP off, the planes match

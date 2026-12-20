@@ -4,8 +4,9 @@
 [base artifact](muse-glimmer-1.5-30b-artifact.md) supplies the weights, tokenizer, image processor
 and DFlash-2 assistant. The adapter supplies decoder factors and, for decisions, a pointer head or,
 for embeddings, a linear embedding head. The test adapter `caveman-1` qualifies the generative
-path. No trained decision or embedding adapter exists yet, so the decision and embedding
-qualification below uses synthetic adapters. Adapter training lives outside this repository.
+path, and `muse-glimmer-1.5-30b-decision-1` the decision path. No trained embedding adapter exists
+yet, so the embedding qualification below uses synthetic adapters. Adapter training lives outside
+this repository.
 
 ## Adapter format
 
@@ -232,7 +233,8 @@ Every served readout therefore sits far from the FP32 oracle, and as far from an
 decomposition of the same decision. With synthetic rank-16 adapters (σ 0.003) and a zero adapter,
 on BF16 and `fq4g32` KV, one cold prefill's median readout relative L2 against FP32 was 0.41 to
 0.47, and two cold prefills of the same sequences at chunk 256 and 2048 sat 0.37 to 0.46 apart.
-kev's 0.03 per-question tolerance is not a target for this model.
+With `muse-glimmer-1.5-30b-decision-1` the cold prefill sits 0.32 to 0.33 from FP32. kev's 0.03
+per-question tolerance is not a target for this model.
 
 `tools/parity/muse_glimmer_1_5_30b/decision.py` is the oracle. It runs each state-plus-branch
 sequence alone through `tools/reference/muse_glimmer_1_5_30b` in the trained profile at FP32
@@ -240,25 +242,43 @@ sequence alone through `tools/reference/muse_glimmer_1_5_30b` in the trained pro
 global K/V) on the checkpoint's exactly decoded weights. It applies the PEFT factors rounded to BF16
 as the converter stores them, on the unquantized projection input, and evaluates the BF16-rounded
 pointer head in FP64. It scores a directory that
-`ninfer_muse_glimmer_1_5_30b_decision_runner OUT bf16|fq4g32 CHUNK` writes: the packed route,
-the alone route (each question as its own decision), and, as the control, one cold prefill of each
-sequence with the same adapter. `--gate 1.15` holds each decision route's median relative L2 over
-option and decide readouts to at most 1.15 times the control's. A BF16 KV run is still compared
-with the trained profile, so its distance includes the absent `fq4g32` codec. On the synthetic
-adapters the packed and alone routes measured 0.95 to 1.16 times the control. One arm sits just
-over the gate: on BF16 KV at chunk 2048 the alone route measured 1.158, with a 95% bootstrap
-interval of 0.99 to 1.27 over 60 readouts and a mean ratio of 1.07. The interval covers 1.15, so
-60 readouts cannot settle it. The gate will be evaluated again on a larger sample with the trained
-decision-1 adapter.
+`ninfer_muse_glimmer_1_5_30b_decision_runner OUT bf16|fq4g32 CHUNK [DECISIONS]` writes. The
+runner asks the same four questions, one with 48 options, of `DECISIONS` ticket states of 20 to 59
+sentences, which gives 60 readouts per decision. It writes the packed route, the alone route (each
+question as its own decision), and, as the control, one cold prefill of each sequence with the
+same adapter. `--gate 1.15` holds each decision route's median relative L2 over all option and
+decide readouts to at most 1.15 times the control's. The report adds a 95% interval from 2,000
+paired resamples of whole decisions. A BF16 KV run is still compared with the trained profile, so
+its distance includes the absent `fq4g32` codec.
 
-<!-- TODO(muse-decision-1): trained-adapter gate ratios on the larger sample, including the BF16
-KV chunk-2048 alone arm, and served-vs-trainer probabilities. -->
+On synthetic adapters with one decision (60 readouts), the packed and alone routes measured 0.95
+to 1.16 times the control. The alone route on BF16 KV at chunk 2048 measured 1.158, with an
+interval of 0.99 to 1.27 that 60 readouts could not narrow. With
+`muse-glimmer-1.5-30b-decision-1`, measured on 2026-12-20 on an RTX 4090 over 24 decisions with
+1,440 readouts and states of 298 to 714 tokens, every arm sits at the control:
+
+| KV | Chunk | Control median relL2 | Packed / control | Alone / control |
+|---|---:|---:|---|---|
+| `bf16` | 256 | 0.325 | 1.000 [0.998, 1.003] | 1.000 [0.997, 1.003] |
+| `fq4g32` | 256 | 0.330 | 0.999 [0.995, 1.003] | 0.999 [0.995, 1.003] |
+| `bf16` | 2,048 | 0.324 | 0.999 [0.995, 1.003] | 0.998 [0.994, 1.003] |
+| `fq4g32` | 2,048 | 0.330 | 1.000 [0.993, 1.005] | 1.002 [0.997, 1.007] |
+
+The earlier 1.158 came from the single-decision sample. At chunk 256 the 48-option branch runs as
+four long-branch chunks.
 
 `decision.py` also checks the served head. It recomputes every served probability of the packed
 and alone routes in FP64 from that route's own captured readouts at the served temperature, and
-requires agreement within 1e-5. The largest measured difference was 2.9e-7. The oracle cache is
-keyed by a SHA-256 of the exact token layout, the checkpoint files and the PEFT adapter, so a
-changed input recomputes the oracle instead of reusing a stale one.
+requires agreement within 1e-5. The largest measured difference was 4.8e-7 with the trained
+adapter. The oracle cache is keyed by a SHA-256 of the exact token layout, the checkpoint files
+and the PEFT adapter, so a changed input recomputes the oracle instead of reusing a stale one.
+
+Question by question, served probabilities stay outside kev's bar against the trainer's own rows.
+On decision-v7's 1,468 development questions, served with `fq4g32` KV at the trainer's
+temperature of 1.447, the median |Δp| per option is 0.0001, the p95 0.018 and the max 0.25, with
+22 changed answers. The trainer's own check of packed against alone on the same weights reaches a
+max of 0.11 in 8 questions. On the 1,264 clean questions, served accuracy is 0.879 and the
+trainer's 0.873.
 
 The segmented Ops were checked against FP64 oracles that read the state through the cache codec,
 at Muse shapes (32 query and 2 KV heads of 128, window 2048) and on both KV storages: relative L2
@@ -286,8 +306,36 @@ on a real artifact:
 
 The 0.75 bar comes from the untrained synthetic head. Through it a cold prefill already sits up to
 0.61 max |Δp| from the FP32 oracle, and a question alone up to 0.73. The bar catches a wrong
-readout, not a calibration error. A trained head has its own probability floor, measured with
-`decision.py` and against its trainer's rows.
+readout, not a calibration error. With `muse-glimmer-1.5-30b-decision-1` as the decider, the same
+test measures at most 0.13, on the prefix-continued decision, and 0.029 for packed against alone.
+A trained head has its own probability floor, measured with `decision.py` and against its
+trainer's rows.
+
+## Decision task quality
+
+`muse-glimmer-1.5-30b-decision-1` trained one epoch on the decision-2 mix from a cold start, at
+rank 16 on all eight sites with a pointer width of 256. It serves at temperature 1.866, fitted on
+kev's 648-question held-out pool with a 90% interval of 1.70 to 2.05. The trainer's own
+calibration-split fit was 1.447. The table compares its reads through `/v1/decisions` with
+`fq4g32` KV against the reads of the two Qwen decision adapters, each side at its own pool
+temperature, on development panels only:
+
+| Panel | Questions | Muse accuracy | Qwen4 accuracy | Qwen3.8-27B accuracy | Muse − Qwen4 | Muse − Qwen3.8-27B | Muse ECE |
+|---|---:|---:|---:|---:|---|---|---:|
+| primary (hard + devtools) | 1,855 | 0.883 | 0.862 | 0.858 | +2.0 [+0.6, +3.5] | +2.5 [+0.9, +4.0] | 0.024 |
+| hard-v1 | 1,083 | 0.923 | 0.890 | 0.863 | +3.3 [+1.5, +5.2] | +6.0 [+4.0, +7.9] | 0.017 |
+| devtools-v1 | 772 | 0.825 | 0.823 | 0.850 | +0.3 [−1.8, +2.2] | −2.5 [−4.9, −0.1] | 0.037 |
+| documents-v1 | 920 | 0.930 | 0.913 | 0.913 | +1.7 [+0.2, +3.3] | +1.7 [+0.0, +3.5] | 0.024 |
+| decision-v7 | 1,264 | 0.879 | 0.872 | 0.881 | +0.7 [−0.6, +2.1] | −0.2 [−1.4, +1.1] | 0.033 |
+| transfer-v4 (short) | 576 | 0.858 | 0.879 | 0.887 | −2.1 [−5.0, +0.7] | −3.0 [−5.4, −0.5] | 0.038 |
+| breadth-v1 | 2,475 | 0.815 | 0.806 | 0.819 | +0.9 [−0.4, +2.3] | −0.4 [−1.5, +0.7] | 0.016 |
+
+Differences are accuracy points with 95% paired bootstrap intervals over source-stratified
+clusters. Qwen4 is `qwen4-35b-a3b-decision-1` and Qwen3.8-27B is `qwen3.8-27b-decision-2`, both
+served with BF16 KV. At 0.9 confidence or more, Muse answers 2 of transfer-v9's 110 unknowable
+questions, Qwen4 none and Qwen3.8-27B 25.5%. Muse trails both Qwen adapters on the short panel.
+Against either one it fails all three of kev's short guards, on accuracy, Brier score and
+confident errors.
 
 ## Embedding rows and readout
 

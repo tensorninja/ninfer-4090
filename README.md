@@ -1625,10 +1625,14 @@ adapter 1.46 times faster than plain decode.
 A decision adapter keeps its bare name on `/v1/decisions` and `/typesafe/v1/systemone`, and an
 embedding adapter keeps its bare name on `/v1/embeddings`. Both run as prefill alone, without
 CUDA Graphs or DFlash. The images of one request's questions or embedding items share 4,096
-Vision rows, and a request that needs more is rejected. No trained decision or embedding adapter
-exists yet, so NInfer qualifies the path with synthetic adapters against a cold-prefill floor. The
-[adapter reference](docs/maintainer/muse-glimmer-1.5-30b-lora-adapters.md) has the formats, sites
-and qualification, and [LoRA cost](docs/performance.md#muse-lora-adapters) has the measurements.
+Vision rows, and a request that needs more is rejected. `muse-glimmer-1.5-30b-decision-1` is the
+decision adapter. It trained on the decision-2 mix and serves at temperature 1.866. On the hard and
+devtools panels it is 2.0 points [+0.6, +3.5] more accurate than `qwen4-35b-a3b-decision-1` and
+2.5 points [+0.9, +4.0] more accurate than `qwen3.8-27b-decision-2`. No trained embedding adapter
+exists yet, so NInfer qualifies that path with synthetic adapters against a cold-prefill floor.
+The [adapter reference](docs/maintainer/muse-glimmer-1.5-30b-lora-adapters.md) has the formats,
+sites, qualification and every decision panel, and
+[LoRA cost](docs/performance.md#muse-lora-adapters) has the measurements.
 
 ## Dashboard and playgrounds
 
