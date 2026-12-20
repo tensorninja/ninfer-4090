@@ -4,12 +4,15 @@
 //
 //   ninfer_muse_glimmer_1_5_30b_program_runner ARTIFACT CORPUS OUT
 //       [--kv fq4g32|bf16] [--chunk N] [--decode-tail N] [--cases a,b] [--layers DIR]
+//       [--lora-dir DIR --adapter NAME]
 //
 // Rows [0, T-D) come from one cold chunked prefill: the runner reads each chunk's final residual
 // through the Program's span observer and applies the family's readout Ops (plain final RMSNorm
 // into the token codec, the W4A8 output head, the scaled softcap). Rows [T-D, T) come from D eager
 // teacher-forced decode rounds, read from the Program's own readout. `--layers` writes the
 // residual after every layer for the prefill rows as BF16 [52, T, 6656] `<case>.layers.bin`.
+// A case may carry `first_row`; the file then holds only rows [first_row, T). `--adapter` runs
+// every case under the named adapter of the `--lora-dir` pool, staged into a one-slot bank.
 
 #include "artifact/binder.h"
 #include "artifact/materializer.h"
@@ -17,6 +20,7 @@
 #include "core/device.h"
 #include "ninfer/ops/affine_linear.h"
 #include "ninfer/ops/softcap.h"
+#include "runtime/lora/bank.h"
 #include "targets/muse_glimmer/impl/runtime/api_impl.h"
 #include "targets/muse_glimmer_1_5_30b/impl/load/bindings.h"
 #include "targets/muse_glimmer_1_5_30b/impl/variant.h"
@@ -74,9 +78,10 @@ struct DeviceBuffer {
 class Capture final : public family::detail::SpanObserver {
 public:
     Capture(const RuntimeModelView& model, cudaStream_t stream, std::ofstream& out,
-            std::ofstream* layers, std::size_t positions)
+            std::ofstream* layers, std::size_t positions, std::size_t first_row)
         : model_(model), stream_(stream), out_(out), layers_(layers), positions_(positions),
-          codes_(static_cast<std::size_t>(kD) * kBlock), scales_(sizeof(std::uint16_t) * kBlock),
+          first_row_(first_row), codes_(static_cast<std::size_t>(kD) * kBlock),
+          scales_(sizeof(std::uint16_t) * kBlock),
           sums_(sizeof(std::int32_t) * kBlock * (kD / TextConfig::weight_group)),
           head_(sizeof(std::uint16_t) * static_cast<std::size_t>(kVocab) * kBlock),
           logits_(sizeof(float) * static_cast<std::size_t>(kVocab) * kBlock),
@@ -87,7 +92,7 @@ public:
     }
 
     bool decoding            = false;
-    std::size_t rows_written = 0;
+    std::size_t rows_seen    = 0;
 
     void layer_output(int layer, const Tensor& residual) override {
         if (decoding) { return; }
@@ -139,14 +144,20 @@ public:
 
 private:
     void write_rows(const Tensor& logits, std::int32_t n) {
-        const std::size_t bytes = sizeof(float) * static_cast<std::size_t>(kVocab) * n;
-        check(cudaMemcpyAsync(host_.data(), logits.data, bytes, cudaMemcpyDeviceToHost, stream_),
+        const std::size_t first = rows_seen;
+        rows_seen += static_cast<std::size_t>(n);
+        if (rows_seen > positions_) { throw std::logic_error("runner wrote too many rows"); }
+        if (rows_seen <= first_row_) { return; }
+        const std::size_t skip  = first_row_ > first ? first_row_ - first : 0;
+        const std::size_t bytes = sizeof(float) * static_cast<std::size_t>(kVocab) * (n - skip);
+        check(cudaMemcpyAsync(host_.data(),
+                              static_cast<const float*>(logits.data) +
+                                  skip * static_cast<std::size_t>(kVocab),
+                              bytes, cudaMemcpyDeviceToHost, stream_),
               "logits copy");
         check(cudaStreamSynchronize(stream_), "logits sync");
         out_.write(reinterpret_cast<const char*>(host_.data()),
                    static_cast<std::streamsize>(bytes));
-        rows_written += static_cast<std::size_t>(n);
-        if (rows_written > positions_) { throw std::logic_error("runner wrote too many rows"); }
     }
 
     const RuntimeModelView& model_;
@@ -154,13 +165,15 @@ private:
     std::ofstream& out_;
     std::ofstream* layers_;
     std::size_t positions_;
+    std::size_t first_row_;
     DeviceBuffer codes_, scales_, sums_, head_, logits_;
     std::vector<float> host_;
     std::vector<std::vector<std::uint16_t>> layer_rows_;
 };
 
 struct Arguments {
-    std::filesystem::path artifact, corpus, out, layers;
+    std::filesystem::path artifact, corpus, out, layers, lora_dir;
+    std::string adapter;
     ninfer::KvCacheStorage kv = ninfer::KvCacheStorage::FractionalQ4Group32;
     std::uint32_t chunk       = 2048;
     std::uint32_t decode_tail = 0;
@@ -170,7 +183,8 @@ struct Arguments {
 Arguments parse(int argc, char** argv) {
     if (argc < 4) {
         throw std::invalid_argument("usage: ARTIFACT CORPUS OUT [--kv fq4g32|bf16] [--chunk N] "
-                                    "[--decode-tail N] [--cases a,b] [--layers DIR]");
+                                    "[--decode-tail N] [--cases a,b] [--layers DIR] "
+                                    "[--lora-dir DIR --adapter NAME]");
     }
     Arguments a{.artifact = argv[1], .corpus = argv[2], .out = argv[3]};
     for (int i = 4; i < argc; ++i) {
@@ -191,6 +205,10 @@ Arguments parse(int argc, char** argv) {
             a.decode_tail = static_cast<std::uint32_t>(std::stoul(value));
         } else if (arg == "--layers") {
             a.layers = value;
+        } else if (arg == "--lora-dir") {
+            a.lora_dir = value;
+        } else if (arg == "--adapter") {
+            a.adapter = value;
         } else if (arg == "--cases") {
             std::stringstream list(value);
             for (std::string name; std::getline(list, name, ',');) { a.cases.insert(name); }
@@ -198,12 +216,21 @@ Arguments parse(int argc, char** argv) {
             throw std::invalid_argument("unknown option " + arg);
         }
     }
+    if (a.lora_dir.empty() != a.adapter.empty()) {
+        throw std::invalid_argument("--lora-dir and --adapter go together");
+    }
     return a;
 }
 
+// The bank of a `--lora-dir` pool and the pool index of `--adapter`; slots zero without a pool.
+struct Lora {
+    ninfer::runtime::lora::StartupSlots slots;
+    std::int32_t adapter = -1;
+};
+
 void run_case(const RuntimeModelView& model, ninfer::DeviceContext& device, const Arguments& args,
-              const std::string& name, const std::vector<ninfer::TokenId>& ids,
-              const nlohmann::json& media) {
+              const Lora& lora, const std::string& name, const std::vector<ninfer::TokenId>& ids,
+              std::uint32_t first_row, const nlohmann::json& media) {
     const auto total                  = static_cast<std::uint32_t>(ids.size());
     const std::uint32_t tail          = std::min(args.decode_tail, total - 1U);
     const std::uint32_t prompt_tokens = total - tail;
@@ -215,7 +242,7 @@ void run_case(const RuntimeModelView& model, ninfer::DeviceContext& device, cons
     options.kv_cache           = args.kv;
     options.use_cuda_graph     = false;
     options.vision_mode        = model.vision ? ninfer::VisionMode::On : ninfer::VisionMode::Off;
-    auto planner               = family::make_sequence_planner<Variant>(device, options, {});
+    auto planner = family::make_sequence_planner<Variant>(device, options, lora.slots);
     const std::uint32_t groups = planner.capacity_curve().minimum_main_page_groups;
     auto plan                  = std::move(planner).finalize(groups);
     family::detail::ProgramImpl<Variant> program(model, *plan.impl_, device, Package::model_id,
@@ -226,8 +253,12 @@ void run_case(const RuntimeModelView& model, ninfer::DeviceContext& device, cons
     if (!args.layers.empty()) {
         layers.open(args.layers / (name + ".layers.bin"), std::ios::binary);
     }
-    Capture capture(model, device.stream, out, args.layers.empty() ? nullptr : &layers, total);
+    Capture capture(model, device.stream, out, args.layers.empty() ? nullptr : &layers, total,
+                    first_row);
     program.observer = &capture;
+    if (!program.ensure_adapter_resident(lora.adapter, [](std::uint32_t) {}, nullptr)) {
+        throw std::runtime_error("the adapter could not be staged");
+    }
 
     family::PreparedPrompt prompt{
         .token_ids = std::vector<ninfer::TokenId>(ids.begin(), ids.begin() + prompt_tokens),
@@ -257,6 +288,7 @@ void run_case(const RuntimeModelView& model, ninfer::DeviceContext& device, cons
     ninfer::runtime::ResolvedExecutionOptions execution;
     execution.requested_output_tokens = tail + 1U;
     execution.allow_prefix_reuse      = false;
+    execution.adapter                 = lora.adapter;
     auto base                         = program.plan_request_base(prompt, execution);
     auto lane_plan                    = program.plan_request_for_lane(0, prompt, base, {});
     std::optional<DeviceBuffer> features;
@@ -282,8 +314,8 @@ void run_case(const RuntimeModelView& model, ninfer::DeviceContext& device, cons
     }
     program.retire_lane(0);
     device.synchronize();
-    if (capture.rows_written != total) {
-        throw std::runtime_error(name + ": wrote " + std::to_string(capture.rows_written) +
+    if (capture.rows_seen != total) {
+        throw std::runtime_error(name + ": read " + std::to_string(capture.rows_seen) +
                                  " rows for " + std::to_string(total) + " positions");
     }
 }
@@ -309,13 +341,34 @@ int main(int argc, char** argv) {
         const auto model =
             Package::construct_loaded_model(std::move(load_plan), std::move(materialized));
         device.synchronize();
+        Lora lora;
+        if (!args.lora_dir.empty()) {
+            ninfer::EngineOptions options;
+            options.lora.directory = args.lora_dir;
+            options.lora.slots     = 1;
+            auto discovery         = Package::discover_lora(options, WeightsProfile::Int4);
+            lora.slots             = discovery.startup_slots();
+            const auto attached    = Package::attach_lora(*model, std::move(discovery), device);
+            device.synchronize();
+            for (std::size_t i = 0; i < attached.adapters.size(); ++i) {
+                if (attached.adapters[i].name == args.adapter) {
+                    lora.adapter = static_cast<std::int32_t>(i);
+                }
+            }
+            if (lora.adapter < 0) {
+                throw std::invalid_argument("adapter " + args.adapter + " is not in the pool");
+            }
+        }
         const RuntimeModelView& view = model->impl().data.runtime;
 
         for (const auto& entry : corpus.at("cases")) {
             const auto name = entry.at("name").get<std::string>();
             if (!args.cases.empty() && args.cases.count(name) == 0) { continue; }
             const auto ids = entry.at("ids").get<std::vector<ninfer::TokenId>>();
-            run_case(view, device, args, name, ids, entry.value("media", nlohmann::json::array()));
+            const auto first_row = entry.value("first_row", 0U);
+            if (first_row >= ids.size()) { throw std::invalid_argument(name + ": first_row"); }
+            run_case(view, device, args, lora, name, ids, first_row,
+                     entry.value("media", nlohmann::json::array()));
             std::cout << name << " " << ids.size() << " positions\n" << std::flush;
         }
         return 0;
