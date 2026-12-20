@@ -67,4 +67,42 @@ void ring_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Ten
                     const CyclicKVCacheLayerView& ring, float scale, std::int32_t split_capacity,
                     const SplitWorkspace& workspace, Tensor& out, cudaStream_t stream);
 
+// Segmented calls: N columns of one lane split into segments (device I32 [2,S] of (c_s, T_s)),
+// each continuing the lane's `prefix` committed keys on its own.
+struct Segments {
+    const std::int32_t* table = nullptr;
+    std::int32_t count        = 0;
+    std::int32_t prefix       = 0;
+};
+
+// Private fq4g32 pages of the own columns: column c at page c/64, slot c%64.
+struct OwnPages {
+    Tensor k_codes, v_codes; // U8 [64,64,2,pages]
+    Tensor k_meta, v_meta;   // FP16 [8,64,2,pages]
+};
+
+template <class Allocator>
+OwnPages allocate_own_pages(Allocator& workspace, std::int32_t columns) {
+    const std::int32_t pages = (columns + 63) / 64;
+    return {workspace.alloc(DType::U8, {64, 64, 2, pages}),
+            workspace.alloc(DType::U8, {64, 64, 2, pages}),
+            workspace.alloc(DType::FP16, {8, 64, 2, pages}),
+            workspace.alloc(DType::FP16, {8, 64, 2, pages})};
+}
+
+// Attention of q [128,32,N] over the paged history [0, prefix) and the own BF16 k/v [128,2,N]
+// columns of its segment. An fq4 cache first encodes k/v into `own` (ignored for BF16).
+void segmented_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                               const Segments& segments, const std::int32_t* table_row,
+                               const PagedPlanes& planes, const OwnPages& own, float scale,
+                               std::int32_t split_capacity, const SplitWorkspace& workspace,
+                               Tensor& out, cudaStream_t stream);
+
+// Sliding-window attention of q [128,32,N] over the ring of lane[0] and the own columns.
+void segmented_ring_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                              const Segments& segments, const Tensor& lane,
+                              const CyclicKVCacheLayerView& ring, float scale,
+                              std::int32_t split_capacity, const SplitWorkspace& workspace,
+                              Tensor& out, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail::d128

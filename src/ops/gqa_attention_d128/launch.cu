@@ -55,24 +55,25 @@ SplitPolicy split_policy(KeySource source, std::int32_t width) {
                    std::min<std::int64_t>((kTargetCtas + ctas - 1) / ctas, kMaxSplits))};
 }
 
-template <Source Src, int Warps, int Columns>
+template <Source Src, int Warps, int Columns, bool Segmented>
 void launch_kernel(const AttentionParams& params, std::int32_t batch, cudaStream_t stream) {
     constexpr int Smem = SourceTraits<Src>::smem_bytes;
     static_assert(Warps / Columns == 1 || Warps * (16 * 128 + 32) * 4 <= Smem,
                   "merge buffer exceeds shared memory");
     static const bool configured = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(ops::d128::attention_kernel<Src, Warps, Columns>,
+        CUDA_CHECK(cudaFuncSetAttribute(ops::d128::attention_kernel<Src, Warps, Columns, Segmented>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize, Smem));
         return true;
     }();
     (void)configured;
     const dim3 grid(static_cast<unsigned>(params.column_groups * params.split_capacity), 2,
                     static_cast<unsigned>(batch));
-    ops::d128::attention_kernel<Src, Warps, Columns><<<grid, Warps * 32, Smem, stream>>>(params);
+    ops::d128::attention_kernel<Src, Warps, Columns, Segmented>
+        <<<grid, Warps * 32, Smem, stream>>>(params);
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <Source Src>
+template <Source Src, bool Segmented = false>
 void dispatch(AttentionParams params, std::int32_t batch, const SplitWorkspace& workspace,
               Tensor& out, cudaStream_t stream) {
     const Layout layout  = layout_for(batch, params.width);
@@ -87,17 +88,17 @@ void dispatch(AttentionParams params, std::int32_t batch, const SplitWorkspace& 
         params.partial_ml  = static_cast<float*>(workspace.ml.data);
     }
     if (layout.columns == 8) {
-        launch_kernel<Src, 8, 8>(params, batch, stream);
+        launch_kernel<Src, 8, 8, Segmented>(params, batch, stream);
     } else if (layout.columns == 4) {
-        launch_kernel<Src, 4, 4>(params, batch, stream);
+        launch_kernel<Src, 4, 4, Segmented>(params, batch, stream);
     } else if (layout.columns == 2) {
-        launch_kernel<Src, 4, 2>(params, batch, stream);
+        launch_kernel<Src, 4, 2, Segmented>(params, batch, stream);
     } else {
-        launch_kernel<Src, 4, 1>(params, batch, stream);
+        launch_kernel<Src, 4, 1, Segmented>(params, batch, stream);
     }
     if (params.split_capacity > 1) {
         const auto rows = static_cast<unsigned>(32 * params.width * batch);
-        ops::d128::attention_split_reduce_kernel<Src><<<rows, 128, 0, stream>>>(params);
+        ops::d128::attention_split_reduce_kernel<Src, Segmented><<<rows, 128, 0, stream>>>(params);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -187,6 +188,66 @@ void ring_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Ten
     params.segment_k       = static_cast<const __nv_bfloat16*>(k.data);
     params.segment_v       = static_cast<const __nv_bfloat16*>(v.data);
     dispatch<Source::Ring>(params, q.ne[3], workspace, out, stream);
+}
+
+namespace {
+
+void set_segments(AttentionParams& params, const Segments& segments) {
+    params.segments      = segments.table;
+    params.segment_count = segments.count;
+    params.prefix        = segments.prefix;
+}
+
+} // namespace
+
+void segmented_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                               const Segments& segments, const std::int32_t* table_row,
+                               const PagedPlanes& planes, const OwnPages& own, float scale,
+                               std::int32_t split_capacity, const SplitWorkspace& workspace,
+                               Tensor& out, cudaStream_t stream) {
+    AttentionParams params = common_params(q, Tensor(), Tensor(), scale, split_capacity, out);
+    set_segments(params, segments);
+    params.k_pages      = planes.k_pages;
+    params.v_pages      = planes.v_pages;
+    params.k_meta       = static_cast<const __half*>(planes.k_meta);
+    params.v_meta       = static_cast<const __half*>(planes.v_meta);
+    params.block_tables = planes.block_tables;
+    params.table_stride = planes.table_stride;
+    params.table_rows   = table_row;
+    params.segment_k    = static_cast<const __nv_bfloat16*>(k.data);
+    params.segment_v    = static_cast<const __nv_bfloat16*>(v.data);
+    if (!planes.fq4) {
+        dispatch<Source::PagedBf16, true>(params, 1, workspace, out, stream);
+        return;
+    }
+    // The own columns' fq4g32 records, exactly as A2 would store them.
+    PagedPlanes own_planes{.k_pages = own.k_codes.data,
+                           .v_pages = own.v_codes.data,
+                           .k_meta  = own.k_meta.data,
+                           .v_meta  = own.v_meta.data,
+                           .fq4     = true};
+    kv_append(k, v, Tensor(), Tensor(), nullptr, own_planes, stream);
+    params.own_k_codes = static_cast<const std::uint8_t*>(own.k_codes.data);
+    params.own_v_codes = static_cast<const std::uint8_t*>(own.v_codes.data);
+    params.own_k_meta  = static_cast<const __half*>(own.k_meta.data);
+    params.own_v_meta  = static_cast<const __half*>(own.v_meta.data);
+    dispatch<Source::PagedFq4, true>(params, 1, workspace, out, stream);
+}
+
+void segmented_ring_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                              const Segments& segments, const Tensor& lane,
+                              const CyclicKVCacheLayerView& ring, float scale,
+                              std::int32_t split_capacity, const SplitWorkspace& workspace,
+                              Tensor& out, cudaStream_t stream) {
+    AttentionParams params = common_params(q, Tensor(), Tensor(), scale, split_capacity, out);
+    set_segments(params, segments);
+    params.ring_k      = static_cast<const __nv_bfloat16*>(ring.k.data);
+    params.ring_v      = static_cast<const __nv_bfloat16*>(ring.v.data);
+    params.ring_padded = static_cast<std::int32_t>(ring.padded_capacity);
+    params.lanes       = static_cast<const std::int32_t*>(lane.data);
+    params.segment_k   = static_cast<const __nv_bfloat16*>(k.data);
+    params.segment_v   = static_cast<const __nv_bfloat16*>(v.data);
+    dispatch<Source::Ring, true>(params, 1, workspace, out, stream);
 }
 
 } // namespace ninfer::ops::detail::d128

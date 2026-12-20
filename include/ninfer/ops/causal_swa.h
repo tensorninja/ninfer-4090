@@ -80,4 +80,50 @@ void causal_swa(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor&
                                                               std::int32_t min_width,
                                                               std::int32_t max_width);
 
+/**
+ * Op: segmented causal sliding-window attention (decision branches over one lane's ring)
+ *
+ * Math / indexing:
+ *   N columns of one lane split into S segments; segments is I32 [2,S] of (c_s, T_s) pairs with
+ *   c_0 = 0, T_s >= 1 and c_{s+1} = c_s + T_s, tiling [0,N) in order. Every segment continues the
+ *   lane's L = prefix committed positions on its own: column i of segment s sits at position
+ *   p_i = L + i - c_s. For query head h, kvh = floor(h/16) and
+ *
+ *     X_i  = { x : 0 <= x <= p_i and p_i - x < 2048 }
+ *     K(x) = x < L ? ring_k[:, x mod 2048, kvh, lane[0]] : k[:, kvh, c_s + x - L]
+ *     ideal[:,h,i] = sum_x softmax_x(scale * dot(q[:,h,i], K(x)))[x] * V(x),  x in X_i
+ *
+ *   (V likewise). Column i never sees another segment's columns.
+ *
+ * Logical shapes:
+ *   q/out BF16 [128,32,N], k/v BF16 [128,2,N], segments I32 [2,S], lane I32 [1], all contiguous;
+ *   1 <= S <= N. prefix is a host value >= 0.
+ *
+ * Supported domain:
+ *   That of causal_swa. The ring of lane[0] holds every committed position in
+ *   [max(0, L - 2047), L); the ring is read only, so a segment longer than the window is fine
+ *   (its later columns slide over its own earlier columns).
+ *
+ * Numeric:
+ *   The causal_swa kernel and compute profile over a per-column-group virtual key space (the ring
+ *   window, then the group's own columns with other segments masked); the FP64 oracle above with
+ *   causal_swa's criterion. With S = 1 the output is bit-identical to causal_swa of width N at
+ *   positions L..L+N-1 on the same ring. The split partition follows N, so a packed segment
+ *   matches its call alone to rounding, not bit for bit. A repeated call is bit-identical.
+ *
+ * Effects:
+ *   out is the only mutation. The segment table and the ring population are caller promises the
+ *   host does not read; it checks shapes and ranges only.
+ *
+ * Workspace:
+ *   causal_swa_segmented_workspace_capacity_bytes(max_columns), independent of L and S.
+ */
+void causal_swa_segmented(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& segments,
+                          const Tensor& lane, std::int32_t prefix, float scale,
+                          const CyclicKVCacheLayerView& ring, WorkspaceArena& workspace,
+                          Tensor& out, cudaStream_t stream);
+
+/** Transient arena capacity of causal_swa_segmented() for every N in [1, max_columns]. */
+[[nodiscard]] std::size_t causal_swa_segmented_workspace_capacity_bytes(std::int32_t max_columns);
+
 } // namespace ninfer::ops

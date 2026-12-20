@@ -16,10 +16,10 @@ namespace ninfer::ops::d128 {
 struct AppendParams {
     const __nv_bfloat16* k;
     const __nv_bfloat16* v;
-    const std::int32_t* positions;
+    const std::int32_t* positions;     // nullptr: column index (private pages)
     const std::int32_t* valid_columns; // nullptr: all `width` columns
     const std::int32_t* table_rows;    // nullptr: table row 0
-    const std::int32_t* block_tables;
+    const std::int32_t* block_tables;  // nullptr: private pages in column order
     std::int32_t table_stride;
     std::int32_t width;
     std::int32_t units; // width * batch * 2
@@ -66,12 +66,17 @@ __global__ void __launch_bounds__(256) kv_append_kernel(const AppendParams p) {
     const int token   = (unit >> 1) % p.width;
     const int b       = (unit >> 1) / p.width;
     if (p.valid_columns != nullptr && token >= p.valid_columns[b]) { return; }
-    const int position = p.positions[b * p.width + token];
-    const std::int32_t* table =
-        p.block_tables +
-        static_cast<std::int64_t>(p.table_rows != nullptr ? p.table_rows[b] : 0) * p.table_stride;
-    const std::int64_t record =
-        (static_cast<std::int64_t>(table[position >> 6]) * 2 + kv_head) * 64 + (position & 63);
+    // Private pages (no block table): column `token` at page token/64, slot token%64.
+    const int position = p.positions != nullptr ? p.positions[b * p.width + token] : token;
+    std::int64_t page  = position >> 6;
+    if (p.block_tables != nullptr) {
+        const std::int32_t* table =
+            p.block_tables +
+            static_cast<std::int64_t>(p.table_rows != nullptr ? p.table_rows[b] : 0) *
+                p.table_stride;
+        page = table[position >> 6];
+    }
+    const std::int64_t record = (page * 2 + kv_head) * 64 + (position & 63);
     const std::int64_t source =
         (static_cast<std::int64_t>(b * p.width + token) * 2 + kv_head) * 128;
     if constexpr (Fq4) {

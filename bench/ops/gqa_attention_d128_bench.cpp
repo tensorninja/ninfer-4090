@@ -344,6 +344,185 @@ std::string context_name(std::int64_t keys) {
     return std::to_string(keys);
 }
 
+// Decision branch passes: one segmented call against the same segments as separate B=1 calls
+// (A1/causal_swa per segment, which also append to the cache, as a branch-at-a-time route would).
+struct SegmentLayout {
+    std::string name;
+    std::vector<std::int32_t> lengths;
+};
+
+std::vector<SegmentLayout> segment_layouts() {
+    return {
+        {"S=1 N=32", {32}},
+        {"S=16 N=1024 mixed", {7, 120, 33, 64, 1, 90, 45, 200, 16, 75, 3, 128, 50, 100, 12, 80}},
+        {"S=64 N=1024 T=16", std::vector<std::int32_t>(64, 16)},
+    };
+}
+
+DeviceBuffer segment_table(const std::vector<std::int32_t>& lengths) {
+    std::vector<std::int32_t> pairs;
+    std::int32_t start = 0;
+    for (std::int32_t t : lengths) {
+        pairs.push_back(start);
+        pairs.push_back(t);
+        start += t;
+    }
+    DeviceBuffer buffer(pairs.size() * sizeof(std::int32_t));
+    buffer.copy_from_host(pairs.data(), buffer.bytes);
+    return buffer;
+}
+
+void run_segmented(cudaStream_t stream) {
+    constexpr float kScale = 0.08838834764831845f;
+    const Geometry g{128, 32, 2};
+    const auto layouts = segment_layouts();
+    std::vector<DeviceBuffer> tables;
+    for (const SegmentLayout& layout : layouts) { tables.push_back(segment_table(layout.lengths)); }
+    const auto columns = [](const SegmentLayout& layout) {
+        return std::accumulate(layout.lengths.begin(), layout.lengths.end(), 0);
+    };
+    const auto flops = [&](const SegmentLayout& layout, std::int32_t prefix) {
+        double total = 0.0;
+        for (std::int32_t t : layout.lengths) { total += causal_flops(g, 1, t, prefix); }
+        return total;
+    };
+
+    for (Kind kind : {Kind::D128Fq4, Kind::D128Bf16}) {
+        for (std::int32_t prefix : {2048, 8192, 32768}) {
+            Pool pool(kind, 1, (prefix + 1024) / kPage + 2);
+            const PagedKVBatchLayerView view = pool.batch_view();
+            const DType dtype                = kind == Kind::D128Bf16 ? DType::BF16 : DType::I8;
+            Group group(stream);
+            std::vector<std::unique_ptr<Call>> calls;
+            for (std::size_t li = 0; li < layouts.size(); ++li) {
+                const SegmentLayout& layout = layouts[li];
+                const std::int32_t n        = columns(layout);
+                const std::int32_t s        = static_cast<std::int32_t>(layout.lengths.size());
+                const std::string label     = std::string(kind_name(kind)) +
+                                          " segmented prefix=" + context_name(prefix) + " " +
+                                          layout.name;
+                const std::size_t workspace =
+                    ops::gqa_attention_segmented_workspace_capacity_bytes(32, dtype, n);
+                calls.push_back(make_call(g, 1, n, prefix, workspace));
+                Call* call         = calls.back().get();
+                void* segments     = tables[li].p;
+                const double bytes = position_bytes(kind) * prefix;
+                const double work  = flops(layout, prefix);
+                group.add(
+                    label + " ws=" + std::to_string(workspace), work, bytes, [=](cudaStream_t st) {
+                        WorkspaceArena arena(DeviceSpan{call->workspace.p, call->workspace.bytes});
+                        Tensor out(call->out.p, DType::BF16, {128, 32, n});
+                        ops::gqa_attention_segmented(Tensor(call->q.p, DType::BF16, {128, 32, n}),
+                                                     Tensor(call->k.p, DType::BF16, {128, 2, n}),
+                                                     Tensor(call->v.p, DType::BF16, {128, 2, n}),
+                                                     Tensor(segments, DType::I32, {2, s}),
+                                                     Tensor(call->rows.p, DType::I32, {1}), prefix,
+                                                     kScale, view, arena, out, st);
+                    });
+
+                // Per-segment A1 calls of width T_s at the same history.
+                const std::int32_t widest =
+                    *std::max_element(layout.lengths.begin(), layout.lengths.end());
+                const ops::GqaExecutionEnvelope envelope{
+                    static_cast<std::uint32_t>(prefix + widest),
+                    static_cast<std::uint32_t>(prefix + widest)};
+                const std::size_t alone_ws = ops::gqa_attention_workspace_capacity_bytes(
+                    32, dtype, envelope, 1, widest, widest);
+                calls.push_back(make_call(g, 1, n, prefix, alone_ws));
+                Call* alone                       = calls.back().get();
+                const std::vector<std::int32_t> t = layout.lengths;
+                group.add(std::string(kind_name(kind)) +
+                              " per-segment A1 prefix=" + context_name(prefix) + " " + layout.name,
+                          work, bytes * s, [=](cudaStream_t st) {
+                              std::int32_t c = 0;
+                              for (std::int32_t width : t) {
+                                  WorkspaceArena arena(
+                                      DeviceSpan{alone->workspace.p, alone->workspace.bytes});
+                                  const auto at = [&](const DeviceBuffer& b, std::int32_t heads) {
+                                      return static_cast<char*>(b.p) +
+                                             static_cast<std::size_t>(c) * 128 * heads * 2;
+                                  };
+                                  Tensor out(at(alone->out, 32), DType::BF16, {128, 32, width, 1});
+                                  ops::gqa_attention(
+                                      Tensor(at(alone->q, 32), DType::BF16, {128, 32, width, 1}),
+                                      Tensor(at(alone->k, 2), DType::BF16, {128, 2, width, 1}),
+                                      Tensor(at(alone->v, 2), DType::BF16, {128, 2, width, 1}),
+                                      Tensor(alone->positions.p, DType::I32, {width, 1}), Tensor{},
+                                      Tensor(alone->rows.p, DType::I32, {1}), kScale, view,
+                                      envelope, arena, out, st);
+                                  c += width;
+                              }
+                          });
+            }
+            group.run();
+        }
+    }
+
+    // causal_swa_segmented over a full ring window.
+    DeviceBuffer ring_k(static_cast<std::size_t>(128) * 2048 * 2 * 2);
+    DeviceBuffer ring_v(ring_k.bytes);
+    ring_k.fill(0x3c);
+    ring_v.fill(0x3c);
+    CyclicKVCacheLayerView ring;
+    ring.k                         = Tensor(ring_k.p, DType::BF16, {128, 2048, 2, 1});
+    ring.v                         = Tensor(ring_v.p, DType::BF16, {128, 2048, 2, 1});
+    ring.capacity                  = 2048;
+    ring.padded_capacity           = 2048;
+    ring.num_kv_heads              = 2;
+    ring.head_dim                  = 128;
+    ring.lane_capacity             = 1;
+    constexpr std::int32_t kPrefix = 100000;
+    Group group(stream);
+    std::vector<std::unique_ptr<Call>> calls;
+    for (std::size_t li = 0; li < layouts.size(); ++li) {
+        const SegmentLayout& layout = layouts[li];
+        const std::int32_t n        = columns(layout);
+        const std::int32_t s        = static_cast<std::int32_t>(layout.lengths.size());
+        const double work           = 4.0 * 128 * 32 * 2048.0 * n; // full window per column
+        const double bytes          = 2.0 * 2 * 128 * 2 * 2047.0;
+        const std::size_t workspace = ops::causal_swa_segmented_workspace_capacity_bytes(n);
+        calls.push_back(make_call(g, 1, n, kPrefix, workspace));
+        Call* call     = calls.back().get();
+        void* segments = tables[li].p;
+        group.add("swa segmented " + layout.name + " ws=" + std::to_string(workspace), work, bytes,
+                  [=](cudaStream_t st) {
+                      WorkspaceArena arena(DeviceSpan{call->workspace.p, call->workspace.bytes});
+                      Tensor out(call->out.p, DType::BF16, {128, 32, n});
+                      ops::causal_swa_segmented(Tensor(call->q.p, DType::BF16, {128, 32, n}),
+                                                Tensor(call->k.p, DType::BF16, {128, 2, n}),
+                                                Tensor(call->v.p, DType::BF16, {128, 2, n}),
+                                                Tensor(segments, DType::I32, {2, s}),
+                                                Tensor(call->rows.p, DType::I32, {1}), kPrefix,
+                                                kScale, ring, arena, out, st);
+                  });
+
+        // Per-segment causal_swa calls (each writes its columns into the ring).
+        const std::int32_t widest = *std::max_element(layout.lengths.begin(), layout.lengths.end());
+        const std::size_t alone_ws = ops::causal_swa_workspace_capacity_bytes(1, widest, widest);
+        calls.push_back(make_call(g, 1, n, kPrefix, alone_ws));
+        Call* alone                       = calls.back().get();
+        const std::vector<std::int32_t> t = layout.lengths;
+        group.add("swa per-segment " + layout.name, work, bytes * s, [=](cudaStream_t st) {
+            std::int32_t c = 0;
+            for (std::int32_t width : t) {
+                WorkspaceArena arena(DeviceSpan{alone->workspace.p, alone->workspace.bytes});
+                const auto at = [&](const DeviceBuffer& b, std::int32_t heads) {
+                    return static_cast<char*>(b.p) + static_cast<std::size_t>(c) * 128 * heads * 2;
+                };
+                Tensor out(at(alone->out, 32), DType::BF16, {128, 32, width, 1});
+                ops::causal_swa(Tensor(at(alone->q, 32), DType::BF16, {128, 32, width, 1}),
+                                Tensor(at(alone->k, 2), DType::BF16, {128, 2, width, 1}),
+                                Tensor(at(alone->v, 2), DType::BF16, {128, 2, width, 1}),
+                                Tensor(alone->positions.p, DType::I32, {width, 1}), Tensor{},
+                                Tensor(alone->rows.p, DType::I32, {1}), kScale, ring, arena, out,
+                                st);
+                c += width;
+            }
+        });
+    }
+    group.run();
+}
+
 int main_impl() {
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -484,6 +663,8 @@ int main_impl() {
             ++index;
         }
     }
+
+    run_segmented(stream);
 
     // 1M-token prefill attention estimate: 8192-token chunks, piecewise-linear chunk time in
     // history between the measured histories, 13 global and 39 sliding layers.

@@ -149,16 +149,27 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
                           WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
 
 /**
- * Returns the transient arena capacity required by gqa_attention_segmented() for every N in
- * [1, max_columns], every prefix, and every segment table. It does not depend on the prefix.
- * Invalid intervals throw.
+ * Returns the transient arena capacity required by the group-6 gqa_attention_segmented() for
+ * every N in [1, max_columns], every prefix, and every segment table. It does not depend on the
+ * prefix. Invalid intervals throw.
  */
 [[nodiscard]] std::size_t gqa_attention_segmented_workspace_capacity_bytes(std::int32_t max_columns);
 
 /**
+ * The same capacity for either registered geometry: q_heads 24 (head 256, cache_dtype ignored) or
+ * 32 (head 128, cache_dtype BF16 or I8 for fq4g32). Independent of the prefix and the segment
+ * table; the head-128 capacity is 34,140,160 bytes (fq4g32) for every max_columns from 1024 to
+ * 8192.
+ */
+[[nodiscard]] std::size_t
+gqa_attention_segmented_workspace_capacity_bytes(std::int32_t q_heads, DType cache_dtype,
+                                                 std::int32_t max_columns);
+
+/**
  * A4: compute segment-causal grouped-query attention for N columns of one sequence behind a
- * populated shared prefix, without writing the cache. The only registered geometry is group 6:
- * q/out are contiguous BF16 `[256,24,N]` and k/v are contiguous BF16 `[256,4,N]`, N >= 1.
+ * populated shared prefix, without writing the cache. The registered geometries are group 6:
+ * q/out contiguous BF16 `[256,24,N]` and k/v `[256,4,N]`, and group 16 (head 128, BF16 or fq4g32
+ * cache): q/out `[128,32,N]` and k/v `[128,2,N]`, N >= 1.
  * segments is contiguous I32 [2,S] holding (c_s, T_s) pairs with c_0 = 0, T_s >= 1, and
  * c_{s+1} = c_s + T_s, so the S segments tile [0,N) in order. kv_table_rows is contiguous I32 [1]
  * selecting one row of the PagedKVBatchLayerView block-table matrix. prefix is a host value with
@@ -166,8 +177,10 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
  * kGqaAttentionMaximumVisibleKeys.
  *
  * Keys and values below the prefix are the logical cache values; a segment's own keys and values
- * are its columns of k/v at their BF16 storage boundary. For column i of segment s
- * (c_s <= i < c_s + T_s), query head h, and kvh = floor(h/6):
+ * are its columns of k/v at their BF16 storage boundary for group 6, and their logical cache
+ * values (the encoding A2 stores) for head 128, so a branch key there carries exactly the value an
+ * ordinary continuation prefill reads back. For column i of segment s (c_s <= i < c_s + T_s),
+ * query head h, and kvh = floor(h/group):
  *
  *   score[x]     = scale * dot(q[:,h,i], K_cache[:,x,kvh]),  0 <= x < prefix
  *   score[j]     = scale * dot(q[:,h,i], k[:,kvh,j]),        c_s <= j <= i
@@ -176,9 +189,14 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
  *
  * Every segment sees the whole shared prefix and none of another segment's columns. The prefix
  * follows the numerical contract and the BF16-cache/INT8-cache compute profiles of A1 above; the
- * own columns always take the BF16 profile. The segment table and the population of [0, prefix)
- * are caller promises that the host does not read; it checks shapes and ranges only. No cache
- * plane is modified, and a repeated call on identical inputs is bit-identical.
+ * own columns always take the BF16 profile for group 6. Head 128 runs A1's kernel and compute
+ * profile over a per-group virtual key space (committed keys, then the group's own columns with
+ * other segments masked); with S = 1 it is bit-identical to A1 of width N at positions
+ * prefix..prefix+N-1 over the same history. Its split partition follows the call width N, so a
+ * packed segment matches its call alone to rounding, not bit for bit. The segment table and the
+ * population of [0, prefix) are caller promises that the host does not read; it checks shapes and
+ * ranges only. No cache plane is modified, and a repeated call on identical inputs is
+ * bit-identical.
  * q/k/v/segments/kv_table_rows/out, every cache plane/table, and live workspace suballocations are
  * pairwise non-overlapping. The Op owns no persistent frontier, allocation, request identity, or
  * commit authority.

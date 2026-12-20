@@ -19,6 +19,18 @@
 //               once per tile into an FP16 shared tile
 //   Ring      - BF16 cyclic ring [128,padded,2,lanes] of committed keys below the row's first
 //               query position, followed by the row's own BF16 segment [128,2,W,B]; window 2048
+//
+// Segmented form (decision branches): one lane, and the W columns are segments (c_s, T_s) that
+// each continue the lane's `prefix` committed keys on their own, column c of segment s at position
+// prefix + c - c_s. A column group indexes its keys in a virtual space: v < prefix is committed
+// position v (paged history or ring), v >= prefix is own column origin + v - prefix, where origin
+// is the first column of the segment holding the group's first column. Column c sees the committed
+// keys of its causal (or sliding) interval and its own segment's columns [c_s, c] only: the own
+// columns of an earlier segment in the group form a masked gap [prefix, prefix + c_s - origin).
+// Own keys are the call's BF16 k/v (BF16 cache, ring) or private fq4g32 pages that hold the
+// encoding A2 would store (fq4 cache), so every key carries exactly its cached value. With one
+// segment the virtual space is the absolute positions, and the arithmetic is that of the ordinary
+// call of width T over the same history.
 
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
@@ -76,6 +88,15 @@ struct AttentionParams {
     const std::int32_t* lanes;
     const __nv_bfloat16* segment_k;
     const __nv_bfloat16* segment_v;
+    // Segmented form: I32 [2, segment_count] (c_s, T_s) tiling [0, width) in order.
+    const std::int32_t* segments;
+    std::int32_t segment_count;
+    std::int32_t prefix;
+    // Private fq4g32 pages of the own columns (fq4 cache): column c at page c/64, slot c%64.
+    const std::uint8_t* own_k_codes;
+    const std::uint8_t* own_v_codes;
+    const __half* own_k_meta;
+    const __half* own_v_meta;
 };
 
 template <Source S>
@@ -91,10 +112,48 @@ __device__ __forceinline__ int row_valid_columns(const AttentionParams& p, int b
     return valid < 0 ? 0 : (valid > p.width ? p.width : valid);
 }
 
-// Live tiles of one column group (columns [begin, end) of row b, end > begin) and their split
-// partition: tiles [first + s * per_split, min(first + count, first + (s + 1) * per_split)) for
-// s < splits. It reads only that row's positions and the call's policy; the capacity clamp never
-// binds for an envelope that covers the row.
+// First column of the segment that holds `column`.
+__device__ __forceinline__ int segment_first(const AttentionParams& p, int column) {
+    int lo = 0, hi = p.segment_count - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (p.segments[2 * mid] <= column) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return p.segments[2 * lo];
+}
+
+// Live key interval [lo, hi] of one column group (columns [begin, end) of row b, end > begin),
+// the first key of its own columns (first) and, in segmented form, the group's origin column.
+struct GroupKeys {
+    int lo;
+    int hi;
+    int first;
+    int origin;
+};
+
+template <Source Src, bool Segmented>
+__device__ __forceinline__ GroupKeys group_keys(const AttentionParams& p, int b, int column_begin,
+                                                int column_end) {
+    if constexpr (Segmented) {
+        const int origin = segment_first(p, column_begin);
+        // Smallest position in the group: a later segment's first column sits at the prefix.
+        const int local = segment_first(p, column_end - 1) == origin ? column_begin - origin : 0;
+        return {Src == Source::Ring ? max(0, p.prefix + local - (kWindow - 1)) : 0,
+                p.prefix + column_end - 1 - origin, p.prefix, origin};
+    } else {
+        const std::int32_t* row_positions = p.positions + static_cast<std::int64_t>(p.width) * b;
+        return {Src == Source::Ring ? max(0, row_positions[column_begin] - (kWindow - 1)) : 0,
+                row_positions[column_end - 1], row_positions[0], b * p.width};
+    }
+}
+
+// Split partition of a group's live tiles: tiles [first + s * per_split, min(first + count,
+// first + (s + 1) * per_split)) for s < splits. It reads only the group's keys and the call's
+// policy; the capacity clamp never binds for an envelope that covers the row.
 struct GroupSplit {
     int tile_first;
     int tile_count;
@@ -102,16 +161,10 @@ struct GroupSplit {
     int splits;
 };
 
-template <Source Src>
-__device__ __forceinline__ GroupSplit group_split(const AttentionParams& p,
-                                                  const std::int32_t* row_positions,
-                                                  int column_begin, int column_end) {
-    const int live_hi = row_positions[column_end - 1];
-    const int live_lo =
-        Src == Source::Ring ? max(0, row_positions[column_begin] - (kWindow - 1)) : 0;
+__device__ __forceinline__ GroupSplit group_split(const AttentionParams& p, const GroupKeys& keys) {
     GroupSplit split;
-    split.tile_first = live_lo / kTile;
-    split.tile_count = live_hi / kTile - split.tile_first + 1;
+    split.tile_first = keys.lo / kTile;
+    split.tile_count = keys.hi / kTile - split.tile_first + 1;
     const int limit  = min(p.split_limit, p.split_capacity);
     split.per_split  = max(p.split_min_tiles, (split.tile_count + limit - 1) / limit);
     split.splits     = (split.tile_count + split.per_split - 1) / split.per_split;
@@ -192,6 +245,29 @@ __device__ __forceinline__ void load_fq4_raw(char* stage, const std::uint8_t* k_
     }
 }
 
+// Copies a raw fq4 stage record by record. record(row, value, codes, meta) points at the code and
+// metadata records of K (value false) or V of one tile row, or returns false for a row outside the
+// live interval (left unloaded; dequant_fq4_tile zeroes it).
+template <int Threads, class RecordSource>
+__device__ __forceinline__ void load_fq4_rows(char* stage, RecordSource&& record) {
+    constexpr int CodeChunks = kFq4CodeBytes / 16;
+    constexpr int MetaChunks = kFq4MetaBytes / 16;
+    constexpr int RowChunks  = kHeadDim / 2 / 16;
+    constexpr int Chunks     = 2 * (CodeChunks + MetaChunks);
+    for (int index = static_cast<int>(threadIdx.x); index < Chunks; index += Threads) {
+        const int tensor = index / (CodeChunks + MetaChunks);
+        const int local  = index % (CodeChunks + MetaChunks);
+        const bool meta  = local >= CodeChunks;
+        const int row    = meta ? local - CodeChunks : local / RowChunks;
+        const std::uint8_t* codes;
+        const __half* metadata;
+        if (!record(row, tensor != 0, codes, metadata)) { continue; }
+        const void* src = meta ? static_cast<const void*>(metadata)
+                               : static_cast<const void*>(codes + (local % RowChunks) * 16);
+        cp_async<16, Cache::cg>(stage + tensor * (kFq4CodeBytes + kFq4MetaBytes) + local * 16, src);
+    }
+}
+
 // Decodes a raw stage into the swizzled FP16 K and V tiles. Rows outside [live_lo, live_hi]
 // (relative to the tile) are zero.
 template <int Threads>
@@ -234,7 +310,7 @@ __device__ __forceinline__ void dequant_fq4_tile(const char* raw, char* tile, in
     }
 }
 
-template <Source Src, int Warps, int Columns>
+template <Source Src, int Warps, int Columns, bool Segmented>
 __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const AttentionParams p) {
     constexpr bool Fp16       = SourceTraits<Src>::fp16;
     constexpr int Threads     = Warps * 32;
@@ -257,10 +333,9 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
     const int b           = static_cast<int>(blockIdx.z);
     const int width       = p.width;
 
-    const int valid                   = row_valid_columns(p, b);
-    const int column_begin            = group_index * Columns;
-    const int column_end              = min(column_begin + Columns, valid);
-    const std::int32_t* row_positions = p.positions + static_cast<std::int64_t>(width) * b;
+    const int valid        = row_valid_columns(p, b);
+    const int column_begin = group_index * Columns;
+    const int column_end   = min(column_begin + Columns, valid);
 
     // Exact zero for the invalid columns of the group; the split reduction skips them.
     if (split == 0) {
@@ -280,24 +355,43 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
     if (column_begin >= column_end) { return; }
 
     // Live key interval of the CTA and its split's tile range.
-    const GroupSplit partition = group_split<Src>(p, row_positions, column_begin, column_end);
+    const GroupKeys keys       = group_keys<Src, Segmented>(p, b, column_begin, column_end);
+    const GroupSplit partition = group_split(p, keys);
     if (split >= partition.splits) { return; }
-    const bool direct   = partition.splits == 1;
-    const int row_first = row_positions[0];
-    const int live_hi   = row_positions[column_end - 1];
-    const int live_lo =
-        Src == Source::Ring ? max(0, row_positions[column_begin] - (kWindow - 1)) : 0;
+    const bool direct     = partition.splits == 1;
+    const int row_first   = keys.first;
+    const int live_hi     = keys.hi;
+    const int live_lo     = keys.lo;
     const int split_first = partition.tile_first + split * partition.per_split;
     const int split_end =
         min(partition.tile_first + partition.tile_count, split_first + partition.per_split);
 
-    // Warp column and key slice.
+    // Warp column, key slice and visible keys [query_lo, query_hi] minus [gap_lo, gap_hi].
     const int local_column = warp % Columns;
     const int key_slice    = warp / Columns;
     const int column       = column_begin + local_column;
     const bool column_live = column < column_end;
-    const int query_hi     = column_live ? row_positions[column] : -1;
-    const int query_lo     = Src == Source::Ring ? max(0, query_hi - (kWindow - 1)) : 0;
+    int query_hi, query_lo;
+    [[maybe_unused]] int gap_lo = 0, gap_hi = -1;
+    if constexpr (Segmented) {
+        query_hi = -1;
+        query_lo = 0;
+        if (column_live) {
+            const int first    = segment_first(p, column);
+            const int position = p.prefix + column - first;
+            query_hi           = p.prefix + column - keys.origin;
+            if constexpr (Src == Source::Ring) {
+                // A window that starts inside the own columns starts at a virtual key too.
+                query_lo = position - (kWindow - 1) < p.prefix ? max(0, position - (kWindow - 1))
+                                                               : query_hi - (kWindow - 1);
+            }
+            gap_lo = p.prefix;
+            gap_hi = p.prefix + first - keys.origin - 1;
+        }
+    } else {
+        query_hi = column_live ? p.positions[static_cast<std::int64_t>(width) * b + column] : -1;
+        query_lo = Src == Source::Ring ? max(0, query_hi - (kWindow - 1)) : 0;
+    }
 
     // Query fragments of the warp's 16 heads.
     unsigned qa[8][4];
@@ -342,9 +436,45 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
     }
     const int ring_lane = Src == Source::Ring ? p.lanes[b] : 0;
 
+    // Own column of a virtual key at or above row_first (segment columns, ordinary ring route).
+    const auto own_column = [&](int x) {
+        return static_cast<std::int64_t>(keys.origin) + (x - row_first);
+    };
+
     auto issue = [&](int tile, char* stage) {
         const int x0 = tile * kTile;
-        if constexpr (Src == Source::PagedFq4) {
+        if constexpr (Segmented && Src == Source::PagedFq4) {
+            if (x0 + kTile <= row_first) {
+                const std::int64_t page =
+                    static_cast<std::int64_t>(block_table[tile]) * kKVHeads + kv_head;
+                load_fq4_raw<Threads>(
+                    stage, static_cast<const std::uint8_t*>(p.k_pages) + page * kFq4CodeBytes,
+                    static_cast<const std::uint8_t*>(p.v_pages) + page * kFq4CodeBytes,
+                    p.k_meta + page * (kFq4MetaBytes / 2), p.v_meta + page * (kFq4MetaBytes / 2));
+            } else {
+                const std::int64_t page =
+                    x0 < row_first ? static_cast<std::int64_t>(block_table[tile]) : 0;
+                load_fq4_rows<Threads>(stage, [&](int row, bool value, const std::uint8_t*& codes,
+                                                  const __half*& meta) {
+                    const int x = x0 + row;
+                    if (x > live_hi) { return false; }
+                    std::int64_t record;
+                    if (x < row_first) {
+                        record = (page * kKVHeads + kv_head) * kTile + row;
+                        codes  = static_cast<const std::uint8_t*>(value ? p.v_pages : p.k_pages);
+                        meta   = value ? p.v_meta : p.k_meta;
+                    } else {
+                        const std::int64_t c = own_column(x);
+                        record = ((c / kTile) * kKVHeads + kv_head) * kTile + c % kTile;
+                        codes  = value ? p.own_v_codes : p.own_k_codes;
+                        meta   = value ? p.own_v_meta : p.own_k_meta;
+                    }
+                    codes += record * (kHeadDim / 2);
+                    meta += record * (kHeadDim / kFq4Group) * 2;
+                    return true;
+                });
+            }
+        } else if constexpr (Src == Source::PagedFq4) {
             const std::int64_t page =
                 static_cast<std::int64_t>(block_table[tile]) * kKVHeads + kv_head;
             load_fq4_raw<Threads>(
@@ -352,19 +482,40 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
                 static_cast<const std::uint8_t*>(p.v_pages) + page * kFq4CodeBytes,
                 p.k_meta + page * (kFq4MetaBytes / 2), p.v_meta + page * (kFq4MetaBytes / 2));
         } else if constexpr (Src == Source::PagedBf16) {
+            const bool committed = !Segmented || x0 + kTile <= row_first;
             const std::int64_t page =
-                static_cast<std::int64_t>(block_table[tile]) * kKVHeads + kv_head;
+                committed || x0 < row_first
+                    ? static_cast<std::int64_t>(block_table[tile]) * kKVHeads + kv_head
+                    : 0;
             const auto* k_page =
                 static_cast<const __nv_bfloat16*>(p.k_pages) + page * kTile * kHeadDim;
             const auto* v_page =
                 static_cast<const __nv_bfloat16*>(p.v_pages) + page * kTile * kHeadDim;
-            load_bf16_tile<Threads>(
-                stage, [&](int row, const __nv_bfloat16*& k_row, const __nv_bfloat16*& v_row) {
-                    if (x0 + row > live_hi) { return false; }
-                    k_row = k_page + row * kHeadDim;
-                    v_row = v_page + row * kHeadDim;
+            if (committed) {
+                load_bf16_tile<Threads>(
+                    stage, [&](int row, const __nv_bfloat16*& k_row, const __nv_bfloat16*& v_row) {
+                        if (x0 + row > live_hi) { return false; }
+                        k_row = k_page + row * kHeadDim;
+                        v_row = v_page + row * kHeadDim;
+                        return true;
+                    });
+            } else {
+                // Segmented tile reaching the own columns.
+                load_bf16_tile<Threads>(stage, [&](int row, const __nv_bfloat16*& k_row,
+                                                   const __nv_bfloat16*& v_row) {
+                    const int x = x0 + row;
+                    if (x > live_hi) { return false; }
+                    if (x < row_first) {
+                        k_row = k_page + row * kHeadDim;
+                        v_row = v_page + row * kHeadDim;
+                    } else {
+                        const std::int64_t offset = (own_column(x) * kKVHeads + kv_head) * kHeadDim;
+                        k_row                     = p.segment_k + offset;
+                        v_row                     = p.segment_v + offset;
+                    }
                     return true;
                 });
+            }
         } else {
             load_bf16_tile<Threads>(
                 stage, [&](int row, const __nv_bfloat16*& k_row, const __nv_bfloat16*& v_row) {
@@ -378,11 +529,9 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
                         k_row = p.ring_k + slot * kHeadDim;
                         v_row = p.ring_v + slot * kHeadDim;
                     } else {
-                        const std::int64_t column_offset =
-                            (static_cast<std::int64_t>(b) * width + (x - row_first)) * kKVHeads +
-                            kv_head;
-                        k_row = p.segment_k + column_offset * kHeadDim;
-                        v_row = p.segment_v + column_offset * kHeadDim;
+                        const std::int64_t offset = (own_column(x) * kKVHeads + kv_head) * kHeadDim;
+                        k_row                     = p.segment_k + offset;
+                        v_row                     = p.segment_v + offset;
                     }
                     return true;
                 });
@@ -414,8 +563,13 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
 
         const int slice_lo = tile * kTile + key_slice * KeysPerWarp;
         const int slice_hi = slice_lo + KeysPerWarp - 1;
-        if (column_live && slice_hi >= query_lo && slice_lo <= query_hi) {
-            const bool full = slice_lo >= query_lo && slice_hi <= query_hi;
+        bool visible       = column_live && slice_hi >= query_lo && slice_lo <= query_hi;
+        bool full          = slice_lo >= query_lo && slice_hi <= query_hi;
+        if constexpr (Segmented) {
+            visible = visible && !(slice_lo >= gap_lo && slice_hi <= gap_hi);
+            full    = full && (slice_hi < gap_lo || slice_lo > gap_hi);
+        }
+        if (visible) {
             float s[KeyTiles8][4];
 #pragma unroll
             for (int n = 0; n < KeyTiles8; ++n) {
@@ -445,7 +599,11 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
                     float value = s[n][e] * p.scale_log2;
                     if (!full) {
                         const int x = slice_lo + n * 8 + 2 * t4 + (e & 1);
-                        if (x < query_lo || x > query_hi) { value = -INFINITY; }
+                        bool masked = x < query_lo || x > query_hi;
+                        if constexpr (Segmented) {
+                            masked = masked || (x >= gap_lo && x <= gap_hi);
+                        }
+                        if (masked) { value = -INFINITY; }
                     }
                     s[n][e]         = value;
                     row_max[e >> 1] = fmaxf(row_max[e >> 1], value);
@@ -622,7 +780,7 @@ __global__ void __launch_bounds__(Warps * 32, 1) attention_kernel(const Attentio
 // Merges the split partials of every valid column whose group split into BF16 output, in split
 // order. Invalid columns (zeroed by the attention kernel) and unsplit groups (written directly)
 // are left alone.
-template <Source Src>
+template <Source Src, bool Segmented>
 __global__ void __launch_bounds__(kHeadDim) attention_split_reduce_kernel(const AttentionParams p) {
     const std::int64_t row = blockIdx.x;
     const int d            = static_cast<int>(threadIdx.x);
@@ -631,8 +789,8 @@ __global__ void __launch_bounds__(kHeadDim) attention_split_reduce_kernel(const 
     const int valid        = row_valid_columns(p, b);
     if (column >= valid) { return; }
     const int column_begin = column / p.columns * p.columns;
-    const int splits = group_split<Src>(p, p.positions + static_cast<std::int64_t>(p.width) * b,
-                                        column_begin, min(column_begin + p.columns, valid))
+    const int splits       = group_split(p, group_keys<Src, Segmented>(
+                                          p, b, column_begin, min(column_begin + p.columns, valid)))
                            .splits;
     if (splits == 1) { return; }
     const float* ml = p.partial_ml + row * p.split_capacity * 2;
