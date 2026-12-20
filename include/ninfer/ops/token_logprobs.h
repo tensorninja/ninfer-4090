@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/ops/sampling.h"
 #include "ninfer/ops/token_logprob_record.h"
 
 #include <cstddef>
@@ -20,7 +21,7 @@ inline constexpr std::int32_t kTokenLogprobsMaxTokenDomain = 417792;
 // represented: a sampler-mode score describes a draw without presence or frequency penalties.
 struct TokenLogprobSampler {
     float temperature  = 0.0F; // <= 0 => greedy argmax
-    std::int32_t top_k = 0;    // <= 0 or >= 20 => 20 candidates
+    std::int32_t top_k = 0;    // <= 0 or >= K_max => K_max candidates (rows.candidates)
     float top_p        = 1.0F; // >= 1 => disabled
     float min_p        = 0.0F; // <= 0 => disabled
 };
@@ -33,6 +34,8 @@ struct TokenLogprobRows {
     std::uint32_t sampler                     = 0;  // bit b set: row b scores in sampler mode
     TokenLogprobSampler sampling[kTokenLogprobsMaxRows] = {}; // read for sampler-mode rows only
     std::int32_t cols_per_row                 = 1;
+    // The candidate bound K_max of the sample() route whose draws the sampler-mode rows score.
+    SamplerCandidates candidates = SamplerCandidates::Top20;
 };
 
 // Caller-owned transient capacity for every column count in the inclusive interval at the fixed
@@ -40,6 +43,16 @@ struct TokenLogprobRows {
 [[nodiscard]] std::size_t token_logprobs_workspace_capacity_bytes(std::int32_t token_domain,
                                                                   std::int32_t min_columns,
                                                                   std::int32_t max_columns);
+
+// The same capacity for calls whose rows.candidates is `candidates`. Top20 equals the form above;
+// Top64 requires token_domain <= kTokenLogprobsTop64MaxTokenDomain.
+[[nodiscard]] std::size_t token_logprobs_workspace_capacity_bytes(std::int32_t token_domain,
+                                                                  std::int32_t min_columns,
+                                                                  std::int32_t max_columns,
+                                                                  SamplerCandidates candidates);
+
+// Largest token domain of a Top64 call (its final merge holds every tile candidate).
+inline constexpr std::int32_t kTokenLogprobsTop64MaxTokenDomain = 262144;
 
 /**
  * Op: token log probabilities
@@ -60,7 +73,8 @@ struct TokenLogprobRows {
  *   Sampler mode (bit b of rows.sampler set) replaces lp and the alternatives with the
  *   distribution sample() draws from for this column without penalties, using S =
  *   rows.sampling[b]. With S.temperature <= 0, mu puts mass 1 on v_0, the argmax. Otherwise let
- *   K = min(S.top_k in [1,19] ? S.top_k : 20, token_domain) and, for r < K in the order above,
+ *   K = min(S.top_k in [1,K_max-1] ? S.top_k : K_max, token_domain) with K_max =
+ *   rows.candidates (20 or 64) and, for r < K in the order above,
  *     w_r = exp(z_{v_r} / S.temperature - z_{v_0} / S.temperature),  W = sum_{r<K} w_r.
  *   The support keeps ranks r < m, where m is the largest count such that every kept rank has
  *   w_r >= S.min_p * w_0 (when S.min_p > 0) and, when S.top_p < 1, m stops at the first rank
@@ -73,7 +87,8 @@ struct TokenLogprobRows {
  * Logical shapes:
  *   logits [physical_rows,C] with column stride logits.nb[1]; tokens I32 with C elements;
  *   row_counts I32 with C/P elements or null; out LogprobRecord[C]. 1 <= C <= 64, C % P == 0,
- *   C / P <= 8, 1 <= token_domain <= min(physical_rows, kTokenLogprobsMaxTokenDomain).
+ *   C / P <= 8, 1 <= token_domain <= min(physical_rows, kTokenLogprobsMaxTokenDomain), or
+ *   kTokenLogprobsTop64MaxTokenDomain when rows.candidates is Top64.
  *
  * Supported domain:
  *   BF16 or FP32 logits with unit element stride and any column stride of at least
@@ -92,7 +107,8 @@ struct TokenLogprobRows {
  *   read-only; out must not overlap them.
  *
  * Workspace:
- *   token_logprobs_workspace_capacity_bytes(token_domain, C, C) bytes of caller-owned transient
+ *   token_logprobs_workspace_capacity_bytes(token_domain, C, C, rows.candidates) bytes of
+ *   caller-owned transient
  *   scratch, suballocated from `workspace` within the call.
  *
  * Execution:

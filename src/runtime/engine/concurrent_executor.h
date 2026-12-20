@@ -3275,6 +3275,7 @@ private:
         if (!step.holding_kv_tail) {
             request->admission_resources.main_kv_pages -= std::exchange(request->kv_tail_pages, 0U);
         }
+        if (step.release_transient && request->lane) { release_transient(*request->lane); }
         if constexpr (kDecisions) {
             if (request->decision) {
                 resolve_decision_step(request, step, cancel_at_boundary);
@@ -3374,12 +3375,16 @@ private:
         if (holds_transient) { transient_owner_ = lane; }
     }
 
-    void leave_prefill(std::uint32_t lane) noexcept {
-        std::erase(prefill_lanes_, lane);
+    void release_transient(std::uint32_t lane) noexcept {
         if (transient_owner_ && *transient_owner_ == lane) {
             instance_.request_memory->deactivate();
             transient_owner_.reset();
         }
+    }
+
+    void leave_prefill(std::uint32_t lane) noexcept {
+        std::erase(prefill_lanes_, lane);
+        release_transient(lane);
     }
 
     void clear_prefill_lanes() noexcept {
@@ -4252,7 +4257,7 @@ private:
             throw std::logic_error("selected admission lane has no request plan");
         }
         // The request transient region is a single startup-frozen allocation that a Vision
-        // prefill holds across all of its chunks. A second one waits until the holder finishes;
+        // prefill can hold across chunks. A second waits until the holder releases the region;
         // text prefills need no region and admit freely beside it.
         if (transient_owner_ && request->lane_plans[lane]->summary().transient_bytes != 0) {
             return AdmissionProgress::None;

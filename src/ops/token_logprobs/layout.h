@@ -29,10 +29,18 @@ static_assert(kTokenLogprobsMaxTokenDomain / kLogprobTileItems * kTokenLogprobsM
               "final merge must hold every tile candidate of the largest token domain");
 static_assert(kTokenLogprobsMaxTokenDomain % kLogprobTileItems == 0);
 
+// The Top64 route ranks up to 64 keys per tile and merges them in a 16-item-per-thread block sort.
+inline constexpr int kLogprobTop64Rank       = 64;
+inline constexpr int kLogprobTop64MergeItems = 16;
+static_assert(kTokenLogprobsTop64MaxTokenDomain / kLogprobTileItems * kLogprobTop64Rank <=
+                  kLogprobBlock * kLogprobTop64MergeItems,
+              "top-64 final merge must hold every tile candidate of the largest token domain");
+static_assert(kTokenLogprobsTop64MaxTokenDomain % kLogprobTileItems == 0);
+
 struct TokenLogprobsWorkspace {
     float* tile_max                = nullptr; // [C, tiles]
     float* tile_sum                = nullptr; // [C, tiles], exp-sum shifted by tile_max
-    unsigned long long* tile_keys  = nullptr; // [C, tiles, 20], ranked tile candidates
+    unsigned long long* tile_keys  = nullptr; // [C, tiles, rank], ranked tile candidates
     std::int32_t tiles             = 0;
 };
 
@@ -53,8 +61,10 @@ struct TokenLogprobsWorkspaceLayout {
     }
 };
 
+// `rank` is the route's tile candidate stride: kTokenLogprobsMaxTop (Top20) or kLogprobTop64Rank.
 inline TokenLogprobsWorkspaceLayout make_token_logprobs_workspace_layout(std::int32_t token_domain,
-                                                                         std::int32_t columns) {
+                                                                         std::int32_t columns,
+                                                                         std::int32_t rank) {
     TokenLogprobsWorkspaceLayout out;
     out.tiles = token_logprobs_tiles(token_domain);
     LayoutBuilder layout;
@@ -62,7 +72,7 @@ inline TokenLogprobsWorkspaceLayout make_token_logprobs_workspace_layout(std::in
                                       "token logprobs tile maxima");
     out.tile_sum  = layout.add_tensor(DType::FP32, {out.tiles, columns}, 256,
                                       "token logprobs tile exp-sums");
-    out.tile_keys = layout.add_tensor(DType::I64, {kTokenLogprobsMaxTop, out.tiles, columns}, 256,
+    out.tile_keys = layout.add_tensor(DType::I64, {rank, out.tiles, columns}, 256,
                                       "token logprobs tile candidates");
     out.bytes     = layout.finish(256, "token logprobs workspace");
     return out;

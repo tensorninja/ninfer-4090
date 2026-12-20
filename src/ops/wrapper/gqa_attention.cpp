@@ -2,6 +2,7 @@
 #include "ninfer/ops/gqa_attention.h"
 
 #include "core/layout.h"
+#include "ops/gqa_attention_d128/launch.h"
 #include "ops/launcher/gqa_attention.h"
 
 #include <algorithm>
@@ -64,6 +65,9 @@ std::uint32_t validate_cache(const PagedKVLayerView& cache, std::int32_t kv_head
     }
     if (cache.rotate_v && !cache.packed_v) {
         throw std::invalid_argument(std::string(op) + ": rotated V requires packed V4");
+    }
+    if (cache.fractional_q4) {
+        throw std::invalid_argument(std::string(op) + ": fq4g32 is registered for head 128 only");
     }
 
     const std::int32_t physical_pages = cache.k_pages.ne[3];
@@ -128,6 +132,9 @@ std::uint32_t validate_batch_cache(const PagedKVBatchLayerView& cache, std::int3
     }
     if (cache.rotate_v && !cache.packed_v) {
         throw std::invalid_argument(std::string(op) + ": rotated V requires packed V4");
+    }
+    if (cache.fractional_q4) {
+        throw std::invalid_argument(std::string(op) + ": fq4g32 is registered for head 128 only");
     }
 
     const std::int32_t physical_pages = cache.k_pages.ne[3];
@@ -352,6 +359,296 @@ SegmentedWorkspace allocate_segmented_workspace(Allocator& workspace, std::int32
     };
 }
 
+// Head 128, 32 query / 2 KV heads (group 16): BF16 or fq4g32 cache.
+constexpr std::int32_t kD128HeadDim = 128;
+constexpr std::int32_t kD128QHeads  = 32;
+constexpr std::int32_t kD128KVHeads = 2;
+constexpr float kD128Scale          = 0.08838834764831845f;
+
+struct D128Cache {
+    detail::d128::PagedPlanes planes;
+    std::uint32_t capacity  = 0;
+    std::int32_t table_rows = 0;
+};
+
+D128Cache validate_d128_planes(const Tensor& k_pages, const Tensor& v_pages, const Tensor& k_meta,
+                               const Tensor& v_meta, const Tensor& block_tables,
+                               std::int32_t head_dim, std::int32_t kv_heads, DType dtype,
+                               std::int32_t quant_group, bool packed_or_rotated, bool fq4,
+                               const char* op) {
+    if (head_dim != kD128HeadDim || kv_heads != kD128KVHeads || packed_or_rotated) {
+        throw std::invalid_argument(std::string(op) + ": invalid head-128 KV cache geometry");
+    }
+    if (fq4 ? (dtype != DType::I8 || quant_group != 32)
+            : (dtype != DType::BF16 || quant_group != 0)) {
+        throw std::invalid_argument(std::string(op) + ": head-128 KV cache must be BF16 or fq4g32");
+    }
+    const std::int32_t physical_pages = k_pages.ne[3];
+    const std::int32_t logical_pages  = block_tables.ne[0];
+    const std::int64_t capacity       = static_cast<std::int64_t>(logical_pages) * kPagedKVPageSize;
+    if (physical_pages <= 0 || logical_pages <= 0 || block_tables.ne[1] <= 0 ||
+        capacity > std::numeric_limits<std::int32_t>::max()) {
+        throw std::invalid_argument(std::string(op) + ": invalid KV cache capacity");
+    }
+    const DType code_dtype    = fq4 ? DType::U8 : DType::BF16;
+    const std::int32_t extent = fq4 ? kD128HeadDim / 2 : kD128HeadDim;
+    if (k_pages.dtype != code_dtype || v_pages.dtype != code_dtype) {
+        throw std::invalid_argument(std::string(op) + ": invalid KV cache code dtype");
+    }
+    require_shape(k_pages, extent, kPagedKVPageSize, kD128KVHeads, physical_pages, op,
+                  "cache k pages");
+    require_shape(v_pages, extent, kPagedKVPageSize, kD128KVHeads, physical_pages, op,
+                  "cache v pages");
+    require_contiguous_nonnull(k_pages, op, "cache k pages");
+    require_contiguous_nonnull(v_pages, op, "cache v pages");
+    if (block_tables.dtype != DType::I32) {
+        throw std::invalid_argument(std::string(op) + ": block tables must be I32");
+    }
+    require_shape(block_tables, logical_pages, block_tables.ne[1], 1, 1, op, "block tables");
+    require_contiguous_nonnull(block_tables, op, "block tables");
+    if (fq4) {
+        if (k_meta.dtype != DType::FP16 || v_meta.dtype != DType::FP16) {
+            throw std::invalid_argument(std::string(op) + ": invalid fq4g32 metadata dtype");
+        }
+        require_shape(k_meta, 8, kPagedKVPageSize, kD128KVHeads, physical_pages, op,
+                      "cache k metadata");
+        require_shape(v_meta, 8, kPagedKVPageSize, kD128KVHeads, physical_pages, op,
+                      "cache v metadata");
+        require_contiguous_nonnull(k_meta, op, "cache k metadata");
+        require_contiguous_nonnull(v_meta, op, "cache v metadata");
+    } else if (k_meta.data != nullptr || v_meta.data != nullptr) {
+        throw std::invalid_argument(std::string(op) + ": BF16 KV cache must not have scales");
+    }
+    D128Cache out;
+    out.planes = {
+        .k_pages      = k_pages.data,
+        .v_pages      = v_pages.data,
+        .k_meta       = k_meta.data,
+        .v_meta       = v_meta.data,
+        .fq4          = fq4,
+        .block_tables = static_cast<const std::int32_t*>(block_tables.data),
+        .table_stride = logical_pages,
+    };
+    out.capacity   = static_cast<std::uint32_t>(capacity);
+    out.table_rows = block_tables.ne[1];
+    return out;
+}
+
+template <class View>
+D128Cache validate_d128_cache(const View& cache, const Tensor& block_tables, const char* op) {
+    return validate_d128_planes(
+        cache.k_pages, cache.v_pages, cache.k_scale_pages, cache.v_scale_pages, block_tables,
+        cache.head_dim, cache.num_kv_heads, cache.dtype, cache.quant_group,
+        cache.packed_v || cache.rotate_k || cache.rotate_v || cache.packed_k || cache.e8_root,
+        cache.fractional_q4, op);
+}
+
+void validate_d128_scale(float scale, const char* op) {
+    if (!std::isfinite(scale) || std::abs(scale - kD128Scale) > 1.0e-6f) {
+        throw std::invalid_argument(std::string(op) + ": scale must be 1/sqrt(128)");
+    }
+}
+
+void validate_d128_envelope(GqaExecutionEnvelope envelope, std::uint32_t capacity,
+                            std::int32_t width, const char* op) {
+    if (envelope.min_visible_keys == 0 || envelope.min_visible_keys > envelope.max_visible_keys ||
+        envelope.max_visible_keys > kGqaAttentionMaximumVisibleKeys ||
+        envelope.max_visible_keys > capacity ||
+        envelope.max_visible_keys < static_cast<std::uint32_t>(width)) {
+        throw std::invalid_argument(std::string(op) + ": invalid execution envelope");
+    }
+}
+
+std::size_t d128_workspace_capacity(GqaExecutionEnvelope envelope, std::int32_t batch,
+                                    std::int32_t min_width, std::int32_t max_width) {
+    std::size_t maximum = 0;
+    for (std::int32_t width = min_width; width <= max_width; ++width) {
+        const std::int32_t capacity = detail::d128::split_capacity(
+            detail::d128::KeySource::Paged, width, envelope.max_visible_keys);
+        if (capacity == 1 && width > 16) { break; } // wider calls never split again
+        WorkspaceLayoutBuilder layout;
+        (void)detail::d128::allocate_split_workspace(layout, batch, width, capacity);
+        maximum = std::max(maximum, layout.peak_bytes(1));
+    }
+    return maximum;
+}
+
+void gqa_attention_d128(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
+                        const Tensor& valid_columns, const Tensor& kv_table_rows, float scale,
+                        const PagedKVBatchLayerView& cache, GqaExecutionEnvelope envelope,
+                        WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
+    constexpr const char* op = "gqa_attention";
+    if (q.dtype != DType::BF16 || k.dtype != DType::BF16 || v.dtype != DType::BF16 ||
+        out.dtype != DType::BF16) {
+        throw std::invalid_argument("gqa_attention: q/k/v/out must be BF16");
+    }
+    const bool masked = valid_columns.data != nullptr;
+    if (positions.dtype != DType::I32 || kv_table_rows.dtype != DType::I32 ||
+        (masked && valid_columns.dtype != DType::I32)) {
+        throw std::invalid_argument("gqa_attention: batch metadata must be I32");
+    }
+    validate_d128_scale(scale, op);
+    const std::int32_t width = q.ne[2];
+    const std::int32_t batch = q.ne[3];
+    if (q.ne[1] != kD128QHeads || width <= 0 || batch <= 0 || batch > kMaximumBatchSize ||
+        (batch > 1 && width > kMaximumVerifyTokens)) {
+        throw std::invalid_argument("gqa_attention: unsupported head-128 B/W domain");
+    }
+    require_shape(q, kD128HeadDim, kD128QHeads, width, batch, op, "q");
+    require_shape(k, kD128HeadDim, kD128KVHeads, width, batch, op, "k");
+    require_shape(v, kD128HeadDim, kD128KVHeads, width, batch, op, "v");
+    require_shape(out, kD128HeadDim, kD128QHeads, width, batch, op, "out");
+    require_shape(positions, width, batch, 1, 1, op, "positions");
+    if (masked) { require_shape(valid_columns, batch, 1, 1, 1, op, "valid columns"); }
+    require_shape(kv_table_rows, batch, 1, 1, 1, op, "KV table rows");
+    const Tensor& out_view = out;
+    for (const Tensor* tensor : {&q, &k, &v, &out_view, &positions, &kv_table_rows}) {
+        require_contiguous_nonnull(*tensor, op, "input");
+    }
+    if (masked) { require_contiguous_nonnull(valid_columns, op, "valid columns"); }
+    const D128Cache paged = validate_d128_cache(cache, cache.block_tables, op);
+    if (paged.table_rows < batch) {
+        throw std::invalid_argument("gqa_attention: block-table matrix has fewer rows than B");
+    }
+    validate_d128_envelope(envelope, paged.capacity, width, op);
+
+    auto scope = workspace.scope();
+    const std::int32_t capacity = detail::d128::split_capacity(detail::d128::KeySource::Paged,
+                                                               width, envelope.max_visible_keys);
+    const auto split_workspace =
+        detail::d128::allocate_split_workspace(workspace, batch, width, capacity);
+    const auto* rows = static_cast<const std::int32_t*>(kv_table_rows.data);
+    detail::d128::kv_append(k, v, positions, valid_columns, rows, paged.planes, stream);
+    detail::d128::paged_attention(q, positions, valid_columns, rows, paged.planes, scale, capacity,
+                                  split_workspace, out, stream);
+}
+
+void gqa_kv_append_d128(const Tensor& k, const Tensor& v, const Tensor& positions,
+                        const PagedKVLayerView& cache, cudaStream_t stream) {
+    constexpr const char* op = "gqa_kv_append";
+    if (k.dtype != DType::BF16 || v.dtype != DType::BF16 || positions.dtype != DType::I32) {
+        throw std::invalid_argument("gqa_kv_append: k/v must be BF16 and positions I32");
+    }
+    const std::int32_t tokens = k.ne[2];
+    if (tokens <= 0) { throw std::invalid_argument("gqa_kv_append: T must be positive"); }
+    require_shape(k, kD128HeadDim, kD128KVHeads, tokens, 1, op, "k");
+    require_shape(v, kD128HeadDim, kD128KVHeads, tokens, 1, op, "v");
+    require_shape(positions, tokens, 1, 1, 1, op, "positions");
+    require_contiguous_nonnull(k, op, "k");
+    require_contiguous_nonnull(v, op, "v");
+    require_contiguous_nonnull(positions, op, "positions");
+    require_shape(cache.block_table, cache.block_table.ne[0], 1, 1, 1, op, "block table");
+    const D128Cache paged = validate_d128_cache(cache, cache.block_table, op);
+    if (static_cast<std::uint32_t>(tokens) > paged.capacity) {
+        throw std::invalid_argument("gqa_kv_append: T exceeds KV cache capacity");
+    }
+    detail::d128::kv_append(k, v, positions, Tensor(), nullptr, paged.planes, stream);
+}
+
+void gqa_attention_cached_d128(const Tensor& q, const Tensor& positions, float scale,
+                               const PagedKVLayerView& cache, GqaExecutionEnvelope envelope,
+                               WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
+    constexpr const char* op = "gqa_attention_cached";
+    if (q.dtype != DType::BF16 || out.dtype != DType::BF16 || positions.dtype != DType::I32) {
+        throw std::invalid_argument("gqa_attention_cached: q/out must be BF16 and positions I32");
+    }
+    validate_d128_scale(scale, op);
+    const std::int32_t tokens = q.ne[2];
+    if (tokens <= 0) { throw std::invalid_argument("gqa_attention_cached: T must be positive"); }
+    require_shape(q, kD128HeadDim, kD128QHeads, tokens, 1, op, "q");
+    require_shape(out, kD128HeadDim, kD128QHeads, tokens, 1, op, "out");
+    require_shape(positions, tokens, 1, 1, 1, op, "positions");
+    require_contiguous_nonnull(q, op, "q");
+    require_contiguous_nonnull(out, op, "out");
+    require_contiguous_nonnull(positions, op, "positions");
+    require_shape(cache.block_table, cache.block_table.ne[0], 1, 1, 1, op, "block table");
+    const D128Cache paged = validate_d128_cache(cache, cache.block_table, op);
+    validate_d128_envelope(envelope, paged.capacity, tokens, op);
+
+    auto scope = workspace.scope();
+    const std::int32_t capacity = detail::d128::split_capacity(detail::d128::KeySource::Paged,
+                                                               tokens, envelope.max_visible_keys);
+    const auto split_workspace =
+        detail::d128::allocate_split_workspace(workspace, 1, tokens, capacity);
+    detail::d128::paged_attention(q, positions, Tensor(), nullptr, paged.planes, scale, capacity,
+                                  split_workspace, out, stream);
+}
+
+// Segmented head-128 keys span at most prefix + N virtual positions per column group.
+std::int32_t d128_segmented_split_capacity(std::int32_t columns, std::uint32_t max_keys) {
+    return detail::d128::split_capacity(detail::d128::KeySource::Paged, columns, max_keys);
+}
+
+template <class Allocator>
+void allocate_d128_segmented(Allocator& workspace, bool fq4, std::int32_t columns,
+                             std::int32_t capacity) {
+    (void)detail::d128::allocate_split_workspace(workspace, 1, columns, capacity);
+    if (fq4) { (void)detail::d128::allocate_own_pages(workspace, columns); }
+}
+
+std::size_t d128_segmented_workspace_capacity(bool fq4, std::int32_t max_columns) {
+    std::size_t maximum = 0;
+    for (std::int32_t columns = 1; columns <= max_columns; ++columns) {
+        WorkspaceLayoutBuilder layout;
+        allocate_d128_segmented(
+            layout, fq4, columns,
+            d128_segmented_split_capacity(columns, kGqaAttentionMaximumVisibleKeys));
+        maximum = std::max(maximum, layout.peak_bytes(1));
+    }
+    return maximum;
+}
+
+void gqa_attention_segmented_d128(const Tensor& q, const Tensor& k, const Tensor& v,
+                                  const Tensor& segments, const Tensor& kv_table_rows,
+                                  std::int32_t prefix, float scale,
+                                  const PagedKVBatchLayerView& cache, WorkspaceArena& workspace,
+                                  Tensor& out, cudaStream_t stream) {
+    constexpr const char* op = "gqa_attention_segmented";
+    if (q.dtype != DType::BF16 || k.dtype != DType::BF16 || v.dtype != DType::BF16 ||
+        out.dtype != DType::BF16) {
+        throw std::invalid_argument("gqa_attention_segmented: q/k/v/out must be BF16");
+    }
+    if (segments.dtype != DType::I32 || kv_table_rows.dtype != DType::I32) {
+        throw std::invalid_argument("gqa_attention_segmented: segments/KV table rows must be I32");
+    }
+    validate_d128_scale(scale, op);
+    const std::int32_t columns        = q.ne[2];
+    const std::int32_t segments_count = segments.ne[1];
+    if (columns <= 0 || segments_count <= 0 || segments_count > columns) {
+        throw std::invalid_argument("gqa_attention_segmented: invalid N or segment count");
+    }
+    require_shape(q, kD128HeadDim, kD128QHeads, columns, 1, op, "q");
+    require_shape(k, kD128HeadDim, kD128KVHeads, columns, 1, op, "k");
+    require_shape(v, kD128HeadDim, kD128KVHeads, columns, 1, op, "v");
+    require_shape(segments, 2, segments_count, 1, 1, op, "segments");
+    require_shape(kv_table_rows, 1, 1, 1, 1, op, "KV table rows");
+    require_shape(out, kD128HeadDim, kD128QHeads, columns, 1, op, "out");
+    const Tensor& out_view = out;
+    for (const Tensor* tensor : {&q, &k, &v, &segments, &kv_table_rows, &out_view}) {
+        require_contiguous_nonnull(*tensor, op, "input");
+    }
+    const D128Cache paged  = validate_d128_cache(cache, cache.block_tables, op);
+    const std::int64_t end = static_cast<std::int64_t>(prefix) + columns;
+    if (prefix < 0 || static_cast<std::uint32_t>(prefix) > paged.capacity ||
+        end > kGqaAttentionMaximumVisibleKeys) {
+        throw std::invalid_argument(
+            "gqa_attention_segmented: prefix exceeds the KV row or prefix + N the visible keys");
+    }
+
+    auto scope = workspace.scope();
+    const std::int32_t capacity =
+        d128_segmented_split_capacity(columns, static_cast<std::uint32_t>(end));
+    const auto split_workspace =
+        detail::d128::allocate_split_workspace(workspace, 1, columns, capacity);
+    const detail::d128::OwnPages own = paged.planes.fq4
+                                           ? detail::d128::allocate_own_pages(workspace, columns)
+                                           : detail::d128::OwnPages{};
+    detail::d128::segmented_paged_attention(
+        q, k, v, {static_cast<const std::int32_t*>(segments.data), segments_count, prefix},
+        static_cast<const std::int32_t*>(kv_table_rows.data), paged.planes, own, scale, capacity,
+        split_workspace, out, stream);
+}
+
 } // namespace
 
 namespace detail {
@@ -388,6 +685,18 @@ std::size_t gqa_attention_workspace_capacity_bytes(std::int32_t q_heads, DType c
                                                    GqaExecutionEnvelope envelope,
                                                    std::int32_t batch_size, std::int32_t min_width,
                                                    std::int32_t max_width) {
+    if (q_heads == kD128QHeads) {
+        if ((cache_dtype != DType::BF16 && cache_dtype != DType::I8) || batch_size <= 0 ||
+            batch_size > kMaximumBatchSize || min_width <= 0 || max_width < min_width ||
+            (batch_size > 1 && max_width > kMaximumVerifyTokens) ||
+            envelope.min_visible_keys == 0 ||
+            envelope.min_visible_keys > envelope.max_visible_keys ||
+            envelope.max_visible_keys > kGqaAttentionMaximumVisibleKeys ||
+            envelope.max_visible_keys < static_cast<std::uint32_t>(max_width)) {
+            throw std::invalid_argument("gqa_attention workspace: invalid profile or interval");
+        }
+        return d128_workspace_capacity(envelope, batch_size, min_width, max_width);
+    }
     (void)kv_heads_for_q_heads(q_heads, "gqa_attention workspace");
     if ((cache_dtype != DType::BF16 && cache_dtype != DType::I8) || batch_size <= 0 ||
         batch_size > kMaximumBatchSize || min_width <= 0 || max_width < min_width ||
@@ -433,6 +742,11 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
                    PagedKVBatchLayerView cache, GqaExecutionEnvelope envelope,
                    WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
     constexpr const char* op = "gqa_attention";
+    if (q.ne[0] == kD128HeadDim) {
+        gqa_attention_d128(q, k, v, positions, valid_columns, kv_table_rows, scale, cache, envelope,
+                           workspace, out, stream);
+        return;
+    }
     validate_batched_attention_tensors(q, positions, valid_columns, kv_table_rows, out, cache,
                                        envelope, scale, op);
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
@@ -471,6 +785,10 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
 void gqa_kv_append(const Tensor& k, const Tensor& v, const Tensor& positions,
                    PagedKVLayerView cache, cudaStream_t stream) {
     constexpr const char* op = "gqa_kv_append";
+    if (k.ne[0] == kD128HeadDim) {
+        gqa_kv_append_d128(k, v, positions, cache, stream);
+        return;
+    }
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
         throw std::invalid_argument("gqa_kv_append: k/v must be BF16");
     }
@@ -498,6 +816,10 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
                           const PagedKVLayerView& cache, GqaExecutionEnvelope envelope,
                           WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
     constexpr const char* op = "gqa_attention_cached";
+    if (q.ne[0] == kD128HeadDim) {
+        gqa_attention_cached_d128(q, positions, scale, cache, envelope, workspace, out, stream);
+        return;
+    }
     validate_attention_tensors(q, positions, out, cache, envelope, scale, op);
 
     auto scope = workspace.scope();
@@ -531,11 +853,31 @@ std::size_t gqa_attention_segmented_workspace_capacity_bytes(std::int32_t max_co
     return maximum;
 }
 
+std::size_t gqa_attention_segmented_workspace_capacity_bytes(std::int32_t q_heads,
+                                                             DType cache_dtype,
+                                                             std::int32_t max_columns) {
+    if (q_heads == kSegmentedQHeads) {
+        return gqa_attention_segmented_workspace_capacity_bytes(max_columns);
+    }
+    if (q_heads != kD128QHeads || (cache_dtype != DType::BF16 && cache_dtype != DType::I8) ||
+        max_columns <= 0 ||
+        static_cast<std::uint32_t>(max_columns) > kGqaAttentionMaximumVisibleKeys) {
+        throw std::invalid_argument(
+            "gqa_attention_segmented workspace: invalid profile or interval");
+    }
+    return d128_segmented_workspace_capacity(cache_dtype == DType::I8, max_columns);
+}
+
 void gqa_attention_segmented(const Tensor& q, const Tensor& k, const Tensor& v,
                              const Tensor& segments, const Tensor& kv_table_rows,
                              std::int32_t prefix, float scale, PagedKVBatchLayerView cache,
                              WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
     constexpr const char* op = "gqa_attention_segmented";
+    if (q.ne[0] == kD128HeadDim) {
+        gqa_attention_segmented_d128(q, k, v, segments, kv_table_rows, prefix, scale, cache,
+                                     workspace, out, stream);
+        return;
+    }
     if (q.dtype != DType::BF16 || k.dtype != DType::BF16 || v.dtype != DType::BF16 ||
         out.dtype != DType::BF16) {
         throw std::invalid_argument("gqa_attention_segmented: q/k/v/out must be BF16");

@@ -616,6 +616,8 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         prepared.prepare_seconds +
         std::max(0.0, result.timings.first_token_seconds - result.timings.prepare_seconds);
     outcome.metrics.vision_seconds  = result.timings.vision_seconds;
+    outcome.metrics.vision_upload_seconds = result.timings.vision_upload_seconds;
+    outcome.metrics.encoded_vision_tokens = result.timings.encoded_vision_tokens;
     outcome.metrics.queue_seconds   = result.timings.queue_seconds;
     outcome.metrics.suspended_wait  = result.timings.suspended_wait;
     outcome.metrics.restore_seconds = result.timings.restore_seconds;

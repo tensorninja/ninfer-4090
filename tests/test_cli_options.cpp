@@ -43,11 +43,11 @@ int main() {
                   .vision_mode == ninfer::VisionMode::Auto,
           "DFlash without --vision is accepted and left to the Engine");
     for (const char* mode : {"on", "dynamic"}) {
-        try {
-            (void)parse({"ninfer", "model.ninfer", "--prompt", "hello", "--spec", "dflash",
-                         "--draft-tokens", "7", "--vision", mode});
-            check(false, "DFlash accepted together with Vision");
-        } catch (const std::invalid_argument&) {}
+        const auto parsed = parse({"ninfer", "model.ninfer", "--prompt", "hello", "--spec",
+                                   "dflash", "--draft-tokens", "7", "--vision", mode});
+        check(parsed.vision_mode ==
+                  (mode[0] == 'o' ? ninfer::VisionMode::On : ninfer::VisionMode::Dynamic),
+              "the package decides whether DFlash supports Vision");
     }
     check(parse({"ninfer", "model.ninfer", "--prompt", "hello"}).continuation_cache.tiers ==
               ContinuationCacheTiers::Off,

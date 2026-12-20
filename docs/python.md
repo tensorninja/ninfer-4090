@@ -39,9 +39,10 @@ engine = ninfer.Engine(
 )
 ```
 
-The keywords mirror the `ninfer-serve` flags: `device`, `max_context`, `kv_capacity` (default
-`max_context`), `max_concurrency`, `max_pending_requests`, `pending_timeout_ms`, `prefill_chunk`,
-`kv_cache` (`bf16`, `int8`, `rk8v4`, `rk4v4`, `rk2v4-e8`), `spec` (`none`, `mtp`, `dflash`,
+The keywords mirror the `ninfer-serve` flags: `device`, `max_context`, `kv_capacity` (a token
+count or `"auto"`; default `max_context`), `max_concurrency`, `max_pending_requests`,
+`pending_timeout_ms`, `prefill_chunk`, `kv_cache` (`bf16`, `int8`, `rk8v4`, `rk4v4`,
+`rk2v4-e8`, `fq4g32`; omitted selects the package default), `spec` (`none`, `mtp`, `dflash`,
 `dspark`) with `draft_tokens`, `vision` (`off`, `on`, `dynamic`; omitted selects Auto),
 `lora_dir`, `lora_slots`, `lora_rank`, `continuation_cache` (`off`, `l1`, `l1-l2`, `l1-l2-l3`),
 `continuation_cache_dir`, `prefix_reuse`, `repetition_guard` and `cuda_graph`. The module-only
@@ -50,6 +51,14 @@ The keywords mirror the `ninfer-serve` flags: `device`, `max_context`, `kv_capac
 a cache directory without explicit tiers selects `l1-l2-l3`. The directory also holds the artifact
 fingerprint records, so `continuation_cache="off"` with a directory still skips the SHA-256 scan
 of an unchanged artifact on later loads.
+
+`engine.load_summary()` returns the loaded identity, load time, mapped host bytes, the resolved
+`vision_mode` and its `vision_mode_reason`, and the adapter bank. `engine.memory_summary()` returns
+the startup device plan that `ninfer-serve` logs: the resolved `kv_capacity` and its page groups,
+`kv_cache`, the weight, sequence and workspace arena bytes, the runtime reservation, the free bytes
+after weights and after startup, the automatic-capacity headroom, and the CUDA Graph allowance and
+observed bytes. A trainer that shares the GPU can read its own budget from
+`available_after_startup_bytes`.
 
 The constructor, generation waits, `reload_adapter`, `suspend` and `resume` release the GIL. `engine.close()` drops the
 module's reference; the Engine is destroyed when the last weight view or pending handle that holds

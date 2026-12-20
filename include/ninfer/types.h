@@ -21,9 +21,9 @@ using TokenId = std::int32_t;
 
 inline constexpr std::uint32_t kMaximumConcurrency = 8;
 
-// Auto is the unspecified startup default. The Engine resolves it once at load to Dynamic, or to
-// Off when the speculative backend is DFlash, the package has no dynamic Vision, or the artifact
-// carries no Vision weights. An explicit mode is honored exactly.
+// Auto resolves once at startup. Text-only DFlash, packages without dynamic Vision and artifacts
+// without Vision weights select Off. Otherwise the Engine selects Dynamic if the lease fits and
+// On if it does not. An explicit mode is honored exactly.
 enum class VisionMode : std::uint8_t { Auto, Off, On, Dynamic };
 
 enum class KvCacheStorage : std::uint8_t {
@@ -32,6 +32,10 @@ enum class KvCacheStorage : std::uint8_t {
     RotatedInt8KeyInt4ValueGroup64,
     RotatedInt4KeyInt4ValueGroup64,
     RK2V4E8,
+    // Meta's trained fractional_q4 codec: per token and KV head, 4-bit codes with an FP16 scale
+    // and FP16 fractional offset for each 32-element group of the head dimension (`fq4g32`).
+    // Only packages that register it accept it at startup.
+    FractionalQ4Group32,
 };
 
 enum class KvCapacityMode : std::uint8_t {
@@ -295,7 +299,9 @@ struct EngineOptions {
     bool auto_save_evicted = false;
     // Optional observer for auto-save outcomes; called on the writer thread.
     std::function<void(const SlotAutoSaveEvent&)> auto_save_listener;
-    KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
+    // Unset selects the package default at startup (Package::default_kv_cache); every consumer
+    // after the registry reads the resolved value.
+    std::optional<KvCacheStorage> kv_cache;
     SpeculativeOptions speculative;
     RepetitionGuardOptions repetition_guard;
     PrefixCheckpointPolicy prefix_checkpoint_policy = PrefixCheckpointPolicy::RollingTool;
@@ -393,8 +399,9 @@ enum class LogprobMode : std::uint8_t {
     // LoRA correction and before penalties or top-k/top-p/min-p: the model's own confidence.
     Model,
     // log mu(token), where mu is the distribution the sampler drew the committed token from: the
-    // same head logits divided by the temperature, cut to at most 20 candidates (fewer with
-    // top_k in [1,19]), then by min_p and by top_p over the candidates' total weight, and
+    // same head logits divided by the temperature, cut to at most the model's candidate bound K
+    // (64 on Muse Glimmer, 20 on every other package; fewer with top_k in [1,K-1]), then by
+    // min_p and by top_p over the candidates' total weight, and
     // renormalized over what is kept. A greedy request (temperature <= 0) scores its argmax 0.
     // Speculative decoding preserves this distribution, so drafted, corrected and bonus tokens
     // score under the target's verify logits like any other. A token outside the kept support
@@ -735,6 +742,9 @@ struct GenerationTimings {
     double prepare_seconds     = 0.0;
     double first_token_seconds = 0.0;
     double vision_seconds      = 0.0;
+    // Dynamic encoder weight transfer, separate from encode and text prefill.
+    double vision_upload_seconds        = 0.0;
+    std::uint32_t encoded_vision_tokens = 0;
     // Wall time the request spent in the bounded FIFO between submission and the admission that
     // gave it a lane. Under concurrent load this, not prefill, dominates TTFT, so it is a
     // first-class timing rather than a cache diagnostic.

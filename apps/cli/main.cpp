@@ -174,6 +174,7 @@ std::string format_kv_cache(ninfer::KvCacheStorage storage) {
     if (storage == ninfer::KvCacheStorage::RK2V4E8) {
         return "rk2v4-e8";
     }
+    if (storage == ninfer::KvCacheStorage::FractionalQ4Group32) { return "fq4g32"; }
     return "int8";
 }
 
@@ -260,6 +261,10 @@ void print_generation_summary(const ninfer::GenerationResult& result,
                               const ninfer::ResolvedSamplingParameters& sampling,
                               const ninfer::MemorySummary& memory, const RequestEnergy& energy) {
     print_stage("prepare", "render/preprocess", result.timings.prepare_seconds);
+    if (result.timings.encoded_vision_tokens) {
+        print_stage("generate", "vision upload", result.timings.vision_upload_seconds);
+        print_metric("encoded vision tokens", std::to_string(result.timings.encoded_vision_tokens));
+    }
     print_stage("generate", "vision", result.timings.vision_seconds);
     print_stage("generate", "text prefill", result.timings.prefill_seconds);
     print_stage("generate", "decode", result.timings.decode_seconds);
@@ -267,7 +272,8 @@ void print_generation_summary(const ninfer::GenerationResult& result,
 
     const std::size_t generated = result.generated_token_ids.size();
     const std::size_t decoded   = generated == 0 ? 0 : generated - 1;
-    const double model_seconds  = result.timings.vision_seconds + result.timings.prefill_seconds +
+    const double model_seconds  = result.timings.vision_upload_seconds +
+                                 result.timings.vision_seconds + result.timings.prefill_seconds +
                                  result.timings.decode_seconds;
     print_metric("sampling", format_sampling(sampling));
     print_metric("finish reason", format_finish(result.finish_reason));

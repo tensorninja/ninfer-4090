@@ -11,6 +11,8 @@
 #include "ops/kernel/sampling_device.cuh"
 #include "ops/token_logprobs/layout.h"
 
+#include <cub/block/block_merge_sort.cuh>
+
 #include <cuda_bf16.h>
 #include <math_constants.h>
 
@@ -173,6 +175,37 @@ __device__ __forceinline__ float block_sum(float v, float* shared) {
     return r;
 }
 
+// The Top64 route ranks with a block merge sort: after it, thread t holds ranks [16t, 16t + 16).
+using Top64Sort = cub::BlockMergeSort<Key, kLogprobBlock, kLogprobTop64MergeItems>;
+static_assert(kLogprobItemsPerThread == kLogprobTop64MergeItems);
+
+// Block-wide exact top-n for n <= 64. Every thread calls; thread r < n returns the rank-r key.
+__device__ Key block_top_n_sorted(Key (&keys)[kLogprobTop64MergeItems], int n,
+                                  typename Top64Sort::TempStorage& storage, Key* ranked) {
+    Top64Sort(storage).Sort(keys, SamplingKeyGreater{});
+#pragma unroll
+    for (int i = 0; i < kLogprobTop64MergeItems; ++i) {
+        const int rank = static_cast<int>(threadIdx.x) * kLogprobTop64MergeItems + i;
+        if (rank < n) { ranked[rank] = keys[i]; }
+    }
+    __syncthreads();
+    return threadIdx.x < static_cast<unsigned>(n) ? ranked[threadIdx.x] : 0ull;
+}
+
+// Per-route constants: the tile candidate stride and the finalize merge width.
+template <int kRank>
+struct RankRoute;
+
+template <>
+struct RankRoute<kTokenLogprobsMaxTop> {
+    static constexpr int kMergeItems = kLogprobMergeItemsPerThread;
+};
+
+template <>
+struct RankRoute<kLogprobTop64Rank> {
+    static constexpr int kMergeItems = kLogprobTop64MergeItems;
+};
+
 // How one column is scored: `top_n` alternatives (-1 when the column is not scored) and the
 // `ranked` leading keys it needs, which a sampler-mode row raises to its candidate count.
 struct ColumnScore {
@@ -182,6 +215,7 @@ struct ColumnScore {
     bool sampler = false;
 };
 
+template <int kRank>
 __device__ __forceinline__ ColumnScore column_score(int col, const TokenLogprobRows& rows,
                                                     const std::int32_t* row_counts,
                                                     std::int32_t token_domain) {
@@ -197,25 +231,25 @@ __device__ __forceinline__ ColumnScore column_score(int col, const TokenLogprobR
         const TokenLogprobSampler& s = rows.sampling[score.row];
         SamplingConfig cfg;
         cfg.top_k     = s.top_k;
-        const int cap = s.temperature > 0.0f ? sampling_candidate_cap(cfg, token_domain) : 1;
+        const int cap =
+            s.temperature > 0.0f ? sampling_candidate_cap_bounded(cfg, token_domain, kRank) : 1;
         score.ranked  = max(score.ranked, cap);
     }
     return score;
 }
 
-template <typename Logit>
+template <typename Logit, int kRank>
 __launch_bounds__(kLogprobBlock) __global__
     void token_logprobs_tile_kernel(const Logit* logits, std::int64_t column_stride,
                                     const std::int32_t* row_counts, TokenLogprobRows rows,
                                     std::int32_t token_domain, TokenLogprobsWorkspace workspace) {
     const int tile          = static_cast<int>(blockIdx.x);
     const int col           = static_cast<int>(blockIdx.y);
-    const ColumnScore score = column_score(col, rows, row_counts, token_domain);
+    const ColumnScore score = column_score<kRank>(col, rows, row_counts, token_domain);
     if (score.top_n < 0) { return; }
     const int n = score.ranked;
 
     __shared__ float reduce[kLogprobWarps];
-    __shared__ RankScratch rank;
 
     const std::int64_t base = static_cast<std::int64_t>(col) * column_stride;
     const int start         = tile * kLogprobTileItems;
@@ -248,29 +282,35 @@ __launch_bounds__(kLogprobBlock) __global__
         const int v = start + i * kLogprobBlock + static_cast<int>(threadIdx.x);
         keys[i]     = v < token_domain ? sampling_sort_key(x[i], v) : 0ull;
     }
-    const Key top = block_top_n(keys, n, rank);
+    Key top = 0ull;
+    if constexpr (kRank == kTokenLogprobsMaxTop) {
+        __shared__ RankScratch rank;
+        top = block_top_n(keys, n, rank);
+    } else {
+        __shared__ typename Top64Sort::TempStorage sort_storage;
+        __shared__ Key ranked[kRank];
+        top = block_top_n_sorted(keys, n, sort_storage, ranked);
+    }
     if (threadIdx.x < static_cast<unsigned>(n)) {
-        workspace.tile_keys[slot * kTokenLogprobsMaxTop + static_cast<int>(threadIdx.x)] = top;
+        workspace.tile_keys[slot * kRank + static_cast<int>(threadIdx.x)] = top;
     }
 }
 
-template <typename Logit>
+template <typename Logit, int kRank>
 __launch_bounds__(kLogprobBlock) __global__
     void token_logprobs_finalize_kernel(const Logit* logits, std::int64_t column_stride,
-                                        const std::int32_t* tokens,
-                                        const std::int32_t* row_counts, TokenLogprobRows rows,
-                                        std::int32_t token_domain,
+                                        const std::int32_t* tokens, const std::int32_t* row_counts,
+                                        TokenLogprobRows rows, std::int32_t token_domain,
                                         TokenLogprobsWorkspace workspace, LogprobRecord* out) {
     const int col           = static_cast<int>(blockIdx.x);
-    const ColumnScore score = column_score(col, rows, row_counts, token_domain);
+    const ColumnScore score = column_score<kRank>(col, rows, row_counts, token_domain);
     if (score.top_n < 0) { return; }
     const int n = score.ranked;
 
     __shared__ float reduce[kLogprobWarps];
-    __shared__ RankScratch rank;
-    __shared__ float cand_val[kTokenLogprobsMaxTop];
-    __shared__ int cand_idx[kTokenLogprobsMaxTop];
-    __shared__ float prob[kTokenLogprobsMaxTop];
+    __shared__ float cand_val[kRank];
+    __shared__ int cand_idx[kRank];
+    __shared__ float prob[kRank];
     __shared__ int n_support;
 
     const int tiles         = workspace.tiles;
@@ -299,16 +339,23 @@ __launch_bounds__(kLogprobBlock) __global__
 
     Key top = 0ull;
     if (n > 0) {
-        Key keys[kLogprobMergeItemsPerThread];
+        constexpr int kMergeItems = RankRoute<kRank>::kMergeItems;
+        Key keys[kMergeItems];
         const int count = tiles * n;
-        const Key* tile_keys =
-            workspace.tile_keys + static_cast<std::int64_t>(col) * tiles * kTokenLogprobsMaxTop;
+        const Key* tile_keys = workspace.tile_keys + static_cast<std::int64_t>(col) * tiles * kRank;
 #pragma unroll
-        for (int i = 0; i < kLogprobMergeItemsPerThread; ++i) {
+        for (int i = 0; i < kMergeItems; ++i) {
             const int p = static_cast<int>(threadIdx.x) + i * kLogprobBlock;
-            keys[i]     = p < count ? tile_keys[(p / n) * kTokenLogprobsMaxTop + p % n] : 0ull;
+            keys[i]     = p < count ? tile_keys[(p / n) * kRank + p % n] : 0ull;
         }
-        top = block_top_n(keys, n, rank);
+        if constexpr (kRank == kTokenLogprobsMaxTop) {
+            __shared__ RankScratch rank;
+            top = block_top_n(keys, n, rank);
+        } else {
+            __shared__ typename Top64Sort::TempStorage sort_storage;
+            __shared__ Key ranked[kRank];
+            top = block_top_n_sorted(keys, n, sort_storage, ranked);
+        }
     }
     if (!score.sampler) {
         if (threadIdx.x < static_cast<unsigned>(kTokenLogprobsMaxTop)) {
@@ -340,7 +387,7 @@ __launch_bounds__(kLogprobBlock) __global__
         cfg.top_p       = s.top_p;
         cfg.min_p       = s.min_p;
         sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support,
-                                   sampling_candidate_cap(cfg, token_domain));
+                                   sampling_candidate_cap_bounded(cfg, token_domain, kRank));
     } else {
         if (threadIdx.x == 0) {
             prob[0]   = 1.0f;
@@ -372,20 +419,20 @@ __launch_bounds__(kLogprobBlock) __global__
     }
 }
 
-template <typename Logit>
+template <typename Logit, int kRank>
 void launch_typed(const Tensor& logits, const Tensor& tokens, const std::int32_t* row_counts,
                   std::int32_t token_domain, const TokenLogprobRows& rows, LogprobRecord* out,
                   DeviceSpan workspace, cudaStream_t stream) {
     const std::int32_t columns   = logits.ne[1];
     const std::int64_t stride    = logits.nb[1] / static_cast<std::int64_t>(sizeof(Logit));
-    const auto layout            = make_token_logprobs_workspace_layout(token_domain, columns);
+    const auto layout = make_token_logprobs_workspace_layout(token_domain, columns, kRank);
     const TokenLogprobsWorkspace scratch = layout.bind(workspace);
     const auto* data             = static_cast<const Logit*>(logits.data);
     const dim3 tile_grid(static_cast<unsigned>(layout.tiles), static_cast<unsigned>(columns));
-    token_logprobs_tile_kernel<Logit><<<tile_grid, kLogprobBlock, 0, stream>>>(
+    token_logprobs_tile_kernel<Logit, kRank><<<tile_grid, kLogprobBlock, 0, stream>>>(
         data, stride, row_counts, rows, token_domain, scratch);
     CUDA_CHECK(cudaGetLastError());
-    token_logprobs_finalize_kernel<Logit>
+    token_logprobs_finalize_kernel<Logit, kRank>
         <<<static_cast<unsigned>(columns), kLogprobBlock, 0, stream>>>(
             data, stride, static_cast<const std::int32_t*>(tokens.data), row_counts, rows,
             token_domain, scratch, out);
@@ -398,11 +445,21 @@ void token_logprobs_launch(const Tensor& logits, const Tensor& tokens,
                            const std::int32_t* row_counts, std::int32_t token_domain,
                            const TokenLogprobRows& rows, LogprobRecord* out, DeviceSpan workspace,
                            cudaStream_t stream) {
+    const bool top64 = rows.candidates == SamplerCandidates::Top64;
     if (logits.dtype == DType::FP32) {
-        launch_typed<float>(logits, tokens, row_counts, token_domain, rows, out, workspace, stream);
+        if (top64) {
+            launch_typed<float, kLogprobTop64Rank>(logits, tokens, row_counts, token_domain, rows,
+                                                   out, workspace, stream);
+        } else {
+            launch_typed<float, kTokenLogprobsMaxTop>(logits, tokens, row_counts, token_domain,
+                                                      rows, out, workspace, stream);
+        }
+    } else if (top64) {
+        launch_typed<__nv_bfloat16, kLogprobTop64Rank>(logits, tokens, row_counts, token_domain,
+                                                       rows, out, workspace, stream);
     } else {
-        launch_typed<__nv_bfloat16>(logits, tokens, row_counts, token_domain, rows, out,
-                                    workspace, stream);
+        launch_typed<__nv_bfloat16, kTokenLogprobsMaxTop>(logits, tokens, row_counts, token_domain,
+                                                          rows, out, workspace, stream);
     }
 }
 

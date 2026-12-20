@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -53,6 +54,12 @@ struct Video {
 };
 
 Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy);
+// Select strictly increasing indices after probing the stream, then consume RGB frames
+// one at a time. A missing selected frame is an error, not a shorter sample.
+using FrameSelector = std::function<std::vector<int>(int total, double fps)>;
+using FrameConsumer = std::function<void(int index, Image frame)>;
+void decode_selected(std::span<const std::uint8_t> bytes, const Policy& policy,
+                     const FrameSelector& select, const FrameConsumer& consume);
 Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
                    int min_frames, int max_frames);
 

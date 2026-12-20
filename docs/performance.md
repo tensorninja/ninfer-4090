@@ -21,7 +21,8 @@ NVIDIA GeForce RTX 5090. They cover long-context prefill and baseline decode wit
 decoding disabled, plus long-reasoning and cross-scenario decode with MTP and DFlash. The 27B
 results report its `groupwise-int` and `nvfp4` weight profiles separately. The concurrent
 decode-saturation campaign measures the same three artifact profiles at C=1, 2, 4, and 8. The
-[`inkling2_mini`](#inkling2_mini) and [`qwen4_35b_a3b`](#qwen4_35b_a3b) sections, the 27B
+[`inkling2_mini`](#inkling2_mini), [`qwen4_35b_a3b`](#qwen4_35b_a3b) and
+[`muse_glimmer_1_5_30b`](#muse_glimmer_1_5_30b) sections, the 27B
 [DFlash 2 comparison](#dflash-2-vs-mtp3), and the `sm_89` long-context prefill section at the end
 of this file were measured on an RTX 4090 and are not comparable to the RTX 5090 tables.
 
@@ -579,7 +580,7 @@ per-request and cover only the window in which every request was decoding.
 
 ```bash
 build/bench/ninfer_inkling2_decode_bench --weights inkling2_mini.ninfer \
-  -b B -p CONTEXT -n 256 --prompt code --greedy [--kv-dtype bf16]
+  -b B -p CONTEXT -n 256 --prompt code --greedy --kv-dtype rk4v4|bf16
 ```
 
 | Context | KV | B=1 | B=2 | B=3 |
@@ -699,7 +700,7 @@ the same corpus. The prompt kinds are:
 - **chat**: the docs, with a step-by-step reasoning question appended.
 
 ```bash
-build/bench/ninfer_inkling2_decode_bench --weights inkling2_mini.ninfer \
+build/bench/ninfer_inkling2_decode_bench --weights inkling2_mini.ninfer --kv-dtype rk4v4 \
   -b 1 -n 256 --prompt code [--greedy] [--dspark 3]
 ```
 
@@ -959,6 +960,261 @@ saves the lane state to the lane's pinned host buffer.
 A cold OpenAI decision with a 7,180-token state and 20 questions (60 options, 370 branch tokens in
 one packed pass) took 0.84 s on a synthetic decision adapter. The state prefilled at about 9,600
 tok/s and the branches at 5,300 to 5,800 tok/s.
+
+## `muse_glimmer_1_5_30b`
+
+The Muse Glimmer 1.5 30B results were measured from 2026-12-17 to 2026-12-19 on one RTX 4090
+(24 GB, `sm_89`, 480 W power limit, driver 620.70.10) with CUDA 13.5 Release builds of the
+`muse-glimmer` branch and the 16.58 GiB `muse_glimmer_1_5_30b.ninfer` artifact (Text, the DFlash-2
+assistant and Vision). Unless a table says otherwise, runs used `fq4g32` global KV, CUDA Graphs,
+prefix reuse disabled and the continuation cache off. `nvidia-smi` logged the SM clock and board
+power every 200 or 500 ms, and every table states the busy clock and power. Each point is one
+run. Prefill rates come from Engine timings or the `request_done` records, never from HTTP round
+trips.
+
+### Cold prefill
+
+| Prompt | Setting | Prefill | tok/s |
+|---:|---|---:|---:|
+| 4,096 tokens of code | Engine bench, B=1 | 0.520 s | 7,880 |
+| 32,768 tokens of code | Engine bench, B=1 | 4.877 s | 6,720 |
+| 16,559 to 24,750 tokens of source | 8-lane rollout batch below, chunk 8,192 | | 6,790 to 6,530 |
+| 262,129 tokens with one image | dynamic Vision, DFlash-2 K=11, chunk 8,192 | 81.0 s | 3,236 |
+| 1,038,436 tokens of source and docs | one session, chunk 8,192 | 865.7 s | 1,199 |
+
+The rate falls with depth because the 13 global layers attend over the whole history. At 8,192-token
+chunks, global attention is FLOP-bound at about 159 TFLOP/s and accounts for 735 of the 746 s that
+attention takes over a 1M prefill. The projections add about 116 s (17.4 ms per layer per chunk).
+
+### Plain decode
+
+Greedy decode of 256 tokens after a code prompt, measured after the batch-invariant attention
+split (commit `2b6f7cbd`). Batched cells are aggregate / per request over the window in which
+every request was decoding. Busy SM clock median 2,730 MHz (minimum 2,535), power median 297 W.
+
+```bash
+build/bench/ninfer_inkling2_decode_bench --weights muse_glimmer_1_5_30b.ninfer \
+  -b B -p CONTEXT -n 256 --prompt code --greedy [--kv-dtype bf16]
+```
+
+| Context | KV | B=1 | B=4 | B=8 |
+|---:|---|---:|---:|---:|
+| 4,096 | `fq4g32` | 60.31 | 235.2 / 58.8 | 451.8 / 56.5 |
+| 32,768 | `fq4g32` | 59.85 | | |
+| 4,096 | BF16 | 60.37 | | |
+
+The previous split rule gave 60.17, 234.8 / 58.7, 452.7 / 56.6, 59.20 and 60.07 tok/s in the same
+cells, so the new rule moves decode by less than 1.1%. One-lane decode reaches about 76% of the
+weight-bandwidth roofline. `fq4g32` and BF16 KV decode at the same rate at 4K, and one lane loses
+0.8% from 4K to 32K, so attention is not what separates decode from the roofline. That gap has not
+been attributed.
+
+### DFlash-2
+
+One fresh `ninfer-serve` per mode with `--max-context 16384 --kv-capacity auto
+--max-concurrency 8 --prefill-chunk 1024 --vision off --no-prefix-reuse --continuation-cache off`,
+driven by `tools/bench/run_decode_scaling.py`'s method with thinking on at the product sampling
+defaults (temperature 1, top-k 64, top-p 0.95). Each request sent a 988-token chat prompt at one
+lane, 703 to 1,008 tokens at four and 691 to 947 at eight, the same prompt text llama.cpp received
+in [its comparison](llamacpp-comparison.md#2026-12-19-muse-glimmer-15-30b), and sampled 2,048
+output tokens. Every request ran to its limit. Each cell is the mean of two runs with different
+seeds, after the batch-invariant attention split (commit `2b6f7cbd`). Committed tok/s is the sum
+of the requests' `decode_tok_s`. Tokens per round is the per-request mean and round time the median
+round. SM clock median 2,715 to 2,730 MHz (minimum 2,580), power median 282 to 449 W.
+
+| K | 1 lane tok/s | tok/round | round ms | 4 lanes | tok/round | round ms | 8 lanes | tok/round | round ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| plain | 60.1 | 1 | 16.8 | 236.5 | 1 | 17.1 | 457.7 | 1 | 17.6 |
+| 7 | 166.4 | 3.47 | 21.0 | 647.2 | 3.85 | 24.0 | **1,085.6** | 4.06 | 30.5 |
+| 11 | 168.6 | 3.54 | 21.0 | 669.3 | 4.35 | 26.4 | 995.7 | 4.56 | 37.2 |
+| 15 | **175.6** | 3.73 | 21.4 | **684.9** | 4.58 | 27.2 | 1,007.6 | 4.76 | 38.6 |
+
+Use K=15 at one to four lanes and K=7 at eight. They commit 2.9, 2.9 and 2.4 times as many tokens
+per second as plain decode, and the margins between depths are small. K=15 leads K=11 by 4% at one
+lane and 2% at four, and led in both runs at both widths. K=7 leads K=15 at eight lanes by 8%, and
+led in both runs. The two runs of one cell differ by up to 14% (K=11 at four lanes, 713.5 and
+625.0), because tokens per round follow the sampled trajectory. A one-lane round costs 21.0 to 21.4
+ms at every K against 16.8 ms for plain decode, so long blocks cost little at one lane. At eight
+lanes K=15 verifies 128 columns, and the round grows to 38.6 ms. Committed tok/s overstates
+concurrent throughput once requests finish at different times. Counting all generated tokens over
+the wall time of the point, prefill included, K=15 gives 173 and 501 tok/s at one and four lanes and
+K=7 902 at eight, against 59.6, 232 and 444 for plain decode. The drafter's context is fixed at
+2,048 positions, so its cost does not grow with depth. Before the split change, which left round
+times unchanged, greedy CLI decode of a code prompt at one lane gave 194.8 tok/s at K=7 and 213.6 at
+K=15.
+
+### Vision
+
+Encoder-only time, `ninfer_muse_glimmer_1_5_30b_vision_test --staged --bench`, median of five
+CUDA-event measurements after warmup. It includes patch and control upload and excludes source
+decode, Text and the one-time weight upload. Host preparation is one wall-time observation. Busy SM
+clock median 2,715 MHz, power median 402 W.
+
+| Input | Raw patch grid | Host prep ms | Encode ms |
+|---|---|---:|---:|
+| 448×448 image | 32×32 | 5.9 | 43.0 |
+| 473×753 image | 34×54 | 19.3 | 71.3 |
+| 1017×1519 image | 72×108 | 82.0 | 320.1 |
+| 896×896 image | 64×64 | 22.2 | 150.8 |
+| 1792×1792 image | 128×128 | 92.5 | 727.6 |
+| 33 FFV1 frames at 2 fps | 16 groups of 32×32 | 760.7 | 591.5 |
+
+Batched 448×448 video encodes 26.3 temporal groups (52.5 frames) per second.
+
+Through the public Engine (`Engine::prepare` and `generate`), one lane, dynamic Vision, DFlash-2
+K=11, max context 262,144, chunk 8,192, greedy, 16 output tokens. Milliseconds: the first lease,
+then medians of three prefills that reused the leased weights but no cached features. Busy SM clock
+median 2,715 MHz, 401 W.
+
+| Media | Prompt tokens | Prepare | Weight upload | Encode | Text prefill | TTFT |
+|---|---:|---:|---:|---:|---:|---:|
+| 448×448, first lease | 417 | 5.1 | 125.5 | 45.7 | 72.1 | 248.6 |
+| 448×448 | 417 | 7.8 | 0 | 43.1 | 71.4 | 122.3 |
+| 896×896 | 1,185 | 29.3 | 0 | 151.0 | 158.1 | 339.6 |
+| 1792×1792 | 4,257 | 95.7 | 0 | 725.9 | 566.2 | 1,387.4 |
+| 473×753 | 620 | 33.1 | 0 | 71.5 | 94.4 | 199.0 |
+| 16 FFV1 frame pairs | 4,384 | 746.3 | 0 | 590.2 | 582.9 | 1,919.4 |
+
+Only the first image after startup or after text reclaimed the pool pays the 1.54 GiB upload.
+
+### 262,144 positions with an image
+
+The same Engine took a repeated-text prefix followed by a 448×448 image, whose 256 visual rows fell
+inside DFlash-2's final 2,048 positions, and a question about its color: 262,129 prompt tokens and
+16 generated, with the last token sampled at frontier 262,144. Preparation 0.227 s, encode 0.044 s,
+Text prefill 81.0 s, TTFT 81.3 s. Eight speculative rounds accepted 6 of 61 drafts. Busy SM clock
+median 2,700 MHz (2,565 to 2,715), median power 438 W, peak 489 W. Startup with dynamic Vision and
+the assistant: 15.42 GB device weights, 0.69 GB mapped host and 1.66 GB pinned Vision weights,
+a 786,688-position automatic KV pool (3.40 GB payload) and 4.83 GB free after startup. This checks
+capacity and execution, not visual reasoning.
+
+### 1,048,576 positions
+
+```bash
+build/apps/ninfer muse_glimmer_1_5_30b.ninfer --messages msgs-1m.json --max-context 1048576 \
+  --kv-capacity 1048576 --prefill-chunk 8192 --max-new 512 --greedy --reasoning-effort low \
+  --continuation-cache off
+```
+
+A 1,038,436-token prompt of repository source and documentation hid a passphrase at 5% depth. The
+model answered it correctly and stopped after 51 tokens. Prefill took 865.7 s (1,199 tok/s), and
+decode ran at 46.7 tok/s at about 1.04M positions. KV was 4.14 GiB, the workspace peak 880 MiB,
+the planned device total 17.83 GiB, and 5.35 GiB stayed free after startup. That is enough for the
+1.63 GiB assistant, but this run used the text runtime without DFlash-2 or Vision. A run with
+either at 1M has not been measured, and the session stopped at its answer rather than at the
+context boundary.
+
+### RL rollouts: 8 × 32,768
+
+Eight chat prompts of 16,559 to 24,750 tokens (165,234 in total), cut from disjoint slices of the
+repository's source and documentation at commit `9ed51bcf`, each with its own seed (1000 to 1007),
+temperature 1, top-k 64, top-p 0.95, the default `xhigh` effort and 3,072 output tokens. Every
+request carried token ids and logprobs. Both routes used `--max-context 32768 --kv-capacity auto
+--max-concurrency 8 --spec dflash --draft-tokens 7 --prefill-chunk 8192`, prefix reuse disabled,
+the continuation cache off and Vision on Auto. The module route ran `ninfer.Engine` in Python 3.11.
+The OpenAI route sent concurrent `/v1/chat/completions` requests with `seed`, `logprobs` and
+`return_token_ids` to `ninfer-serve`, 50 ms apart so that they reach the queue in submission order.
+Each route ran the batch twice, the second time in reverse submission order. The rows below were
+measured after the batch-invariant attention split (commit `2b6f7cbd`):
+
+```bash
+python3 scripts/rollout_probe.py module --artifact muse_glimmer_1_5_30b.ninfer \
+  --tokenizer tokenizer.json --corpus-rev 9ed51bcf --out module-k7.json
+python3 scripts/rollout_probe.py openai --url http://127.0.0.1:8097 --tokenizer tokenizer.json \
+  --corpus-rev 9ed51bcf --request-log requests.jsonl --compare module-k7.json --out openai-k7.json
+```
+
+Vision resolved to `dynamic` because the lease fits the KV pool. The automatic pool holds 557,312
+`fq4g32` positions in 8,708 page groups with a 3.31 GB payload, of which the assistant's context
+rings take 0.34 GB. The device plan is 15.42 GB of weights, 3.32 GB of sequence state, a 1.16 GB
+workspace and a 5.69 GB runtime reservation, of which 0.48 GB of the 1.21 GB CUDA Graph allowance
+was used. 9.45 GB was free after the weights and 4.49 GB after startup, and 0.69 GB of the token
+table is mapped host memory.
+
+| Route | Draft | Wall s | Committed tok/s | Sum of per-request decode | Per-request decode | Prefill tok/s | tok/round |
+|---|---|---:|---:|---:|---:|---:|---:|
+| module | K=7 | 65.6 | 374.8 | 633.4 | 76.4 to 84.0 | 6,525 to 6,766 | |
+| module | plain | 82.9 | 296.4 | 425.3 | 53.2 | 6,535 to 6,790 | 1 |
+| OpenAI | K=7 | 65.5 | 375.0 | 633.4 | 76.5 to 84.0 | 6,542 to 6,795 | 2.52 to 2.81 |
+| module, 1 request | K=7 | 9.9 | 103.0 | 137.6 | 137.6 | 6,761 | |
+| OpenAI, 1 request | K=7 | 10.0 | 102.6 | 137.3 | 137.3 | 6,750 | 2.90 |
+
+Committed tok/s is all 24,576 generated tokens over the wall time from the first submission to the
+last result, prefill included. Prefills run one chunk at a time, so the last request waited up to
+7.8 s before its prefill started. Prefill slows from about 6,790 tok/s on the shortest prompts to
+6,530 on the longest. Every request ran to its 3,072-token limit. DFlash-2 K=7 raises
+committed throughput by 26% over plain decode. The reverse-order batches took the same wall time
+within 0.1 s. Busy SM clock median 2,715 MHz (minimum 2,520), power median 438 W, peak 494 W.
+
+All 149,504 tokens traced across the five runs and their repeats passed the checks. Each token id
+has one logprob, each logprob is finite and at most 0 (minimum -5.88), and the token ids decode to
+text that contains the published reasoning. At `xhigh` effort every rollout spent all 3,072 tokens
+on reasoning and published no content. Both routes tokenized every prompt to the same ids.
+
+A seeded request's tokens and logprobs depend only on its own inputs. On each route, the
+reverse-order batch reproduced every token id and logprob of the first batch, with DFlash-2 K=7
+and with plain decode. All eight OpenAI rollouts equal their module peers in every token id and
+logprob, and so does the single request. An in-process probe (`ninfer.Engine`, eight prompts of
+2,048 to 4,096 tokens, 256 sampled tokens) submitted the batch in order, in reverse and in order
+again. All three agreed bit for bit, with DFlash-2 K=7 and with plain decode. Under the previous
+split rule, a second OpenAI batch first differed from the first at token 1 to 18, because the
+attention kernel chose a lane's split-KV partition from the round's batch size and longest key
+count.
+
+The contract has limits. The result also depends on the Engine's startup configuration: the KV
+storage, the prefill chunk, the speculative mode and its draft-token count. Plain decode and
+DFlash-2 can commit different tokens for the same seed, because a verify block partitions attention
+differently from a one-token decode step. Prefix reuse and continuation restore split a
+prompt into different prefill calls, so they reproduce the input semantics of a cold prefill, not
+its arithmetic. Run rollouts that must reproduce with prefix reuse and the continuation cache off,
+as these runs did.
+
+### Muse LoRA adapters
+
+Measured on 2026-12-20 with the same card, driver and toolchain on the `muse-embeddings` branch,
+after the LoRA corrections moved into the INT8 projection epilogue. The Engine-level decode
+benchmark ran 1, 4 or 8 lanes after a 4,096-token code prompt, greedy, with CUDA Graphs and
+`fq4g32` KV. "No pool" starts without `--lora-dir`. "Pool with base requests" loads a pool and
+sends only base requests. "Caveman" sends every request to `caveman-1`, a rank-16 adapter on all
+eight sites. Plain columns give milliseconds per token, which is one decode round. DFlash-2 columns
+give milliseconds per round. Each cell lists 1, 4 and 8 lanes from one run each. The SM clock
+stayed between 2,535 and 2,730 MHz.
+
+```bash
+build/bench/ninfer_inkling2_decode_bench --weights muse_glimmer_1_5_30b.ninfer \
+  -b B -p 4096 -n 256 --prompt code --greedy [--dflash 7] \
+  [--lora-dir pool [--adapter caveman-1]]
+```
+
+| Arm | Plain, 1 / 4 / 8 lanes | DFlash-2 K=7, 1 / 4 / 8 lanes |
+|---|---|---|
+| no pool | 16.63 / 17.03 / 17.83 | 20.81 / 24.15 / 29.61 |
+| pool with base requests | 17.03 / 17.47 / 18.20 | 21.26 / 24.58 / 30.03 |
+| caveman | 18.13 / 18.61 / 19.58 | 22.45 / 26.39 / 33.36 |
+
+A pool costs base requests about 0.4 ms per round, about 2%, in every cell. That cost has not been
+attributed. An applied adapter adds 1.10, 1.13 and 1.38 ms per plain round over the pool without
+adapter traffic, about 7%, down from 1.8 to 2.0 ms before the epilogue fusion. Per K = 7 round it
+adds 1.19, 1.80 and 3.33 ms at one, four and eight lanes, down from 1.9, 3.4 and 4.7 ms, where the
+verify block carries 8 to 64 columns through all eight sites.
+
+The assistant drafts on base weights, so an adapter that moves the output distribution lowers
+acceptance. In a `ninfer-serve` smoke with five greedy chats at effort `low` and K = 7, `caveman-1`
+accepted 11.3% of drafts (162 of 1,435) against 27.0% (778 of 2,882) for the base weights, and
+committed 1.81 tokens per round against 2.89. Accepts per draft position were 94, 42, 17, 7, 1, 1
+and 0 for the adapter and 290, 177, 113, 78, 58, 34 and 28 for the base weights. DFlash-2 decoded
+the adapter at 80.9 tok/s against 55.5 for plain decode, 1.46 times, against 2.3 times for the
+base weights.
+
+Decisions and embeddings run prefill-only and eagerly, on `fq4g32` KV, with prefix reuse off:
+
+| Workload | Lanes | Result |
+|---|---:|---|
+| cold decisions, about 970-token state, 8 questions, synthetic decision adapter | 4 | 39 to 40 questions/s; median state prefill 6,251 tok/s, branch passes 3,161 tok/s |
+| embeddings, 3,072 train-68k-v2 development texts averaging 99 tokens, chunk 1,024, Vision off, synthetic D = 4,096 adapter | 3 to 4 | 62 items/s, 6,183 tok/s |
+
+The embedding run held the SM clock at 2,700 to 2,745 MHz. Qwen4-35B-A3B embeds 95.5 items/s and
+Qwen3.8-27B 52.6 items/s on the same development items.
 
 ## RTX 4090 (`sm_89`) long-context prefill
 

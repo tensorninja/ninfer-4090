@@ -101,10 +101,13 @@ struct Package {
     static constexpr bool supports_expert_routing = true;
     // Auto resolves Vision to `dynamic` when the lease and an image prompt fit the planned KV pool.
     static constexpr bool supports_dynamic_vision  = true;
+    static constexpr bool supports_dflash_vision   = false;
     // Device memory automatic KV sizing leaves unplanned when the caller names none. Lower than
     // the other targets' 1 GiB so eight lanes with MTP, two adapter slots and a 262,144-position
     // rk4v4 context start on 24 GB.
     static constexpr std::size_t automatic_kv_headroom_bytes = 176ULL * 1024ULL * 1024ULL;
+    // KV storage when the caller names none.
+    static constexpr KvCacheStorage default_kv_cache = KvCacheStorage::BFloat16;
     static constexpr std::string_view vision_probe = "vision/merger/fc2";
     static constexpr DecisionLimits decision_limits = runtime::decision::kLimits;
 

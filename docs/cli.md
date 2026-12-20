@@ -42,30 +42,38 @@ high and `xhigh` to xhigh, and omitting the option selects high. Add
 GPU residency is frozen when the Engine starts:
 
 - no `--spec` omits every drafter's weights and state and the optimized proposal head;
-- `--spec mtp` loads only MTP, `--spec dflash` loads only the text-only DFlash drafter (the
-  35B-A3B companion, or DFlash 2 on a 27B artifact converted with `--dflash`), and `--spec dspark`
+- `--spec mtp` loads only MTP, `--spec dflash` loads only the DFlash drafter (the
+  35B-A3B companion, DFlash 2 on a 27B artifact converted with `--dflash`, or the Muse Glimmer
+  1.5 30B DFlash-2 assistant), and `--spec dspark`
   loads only the Inkling 2 Mini DSpark drafter;
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - `--vision off` omits the encoder weights, the Vision scratch phase, and the frozen
   request-transient allocation;
-- `--vision on` keeps the encoder on the GPU for image input (and video on Qwen);
-- `--vision dynamic` on Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini pins the encoder weights
-  in host RAM.
+- `--vision on` keeps the encoder on the GPU for image input (and video on Qwen and Muse Glimmer);
+- `--vision dynamic` on Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini and Muse Glimmer 1.5 30B
+  pins the encoder weights in host RAM.
   Encoding borrows free KV pages for weights, scratch and output. Text can reclaim all of them;
   an image needs room for both the lease and its prompt. A small explicit KV pool may not fit,
   and then `--vision dynamic` fails at startup.
-- Without `--vision`, the Engine selects `off` with DFlash, on Qwen3.6-35B-A3B, and for an
-  artifact without Vision weights. Otherwise it selects `dynamic` when the lease fits the KV
+- Without `--vision`, the Engine selects `off` for Qwen DFlash, Qwen3.6-35B-A3B and artifacts
+  without Vision weights. Otherwise it selects `dynamic` when the lease fits the KV
   pool, and `on` when it does not. The startup summary prints the selected mode and the reason.
 
 The complete `.ninfer` inventory is still validated. These choices are not lazy loading: a
-text-only Engine rejects media and cannot enable Vision later. DFlash and Vision are mutually
-exclusive, so an explicit `--vision on` or `--vision dynamic` with `--spec dflash` is an error.
+text-only Engine rejects media and cannot enable Vision later. On Qwen, `--spec dflash` rejects
+`--vision on` and `--vision dynamic`. Muse Glimmer supports both with DFlash-2.
 Compared with `--vision off`, the default `dynamic` pins the encoder weights in host RAM (about
-282 MiB on Qwen3.8-27B, 852 MiB on Qwen4-35B-A3B and 636 MB on Inkling 2 Mini). In the measured
-configurations it costs at most one 64-token KV page per lane
+282 MiB on Qwen3.8-27B, 852 MiB on Qwen4-35B-A3B and 636 MB on Inkling 2 Mini). In those
+measured configurations it costs at most one 64-token KV page per lane
 ([context capacity](performance.md#context-capacity)). Pass `--vision off` for the smallest
 resident profile.
+
+Muse Glimmer pins 1.54 GiB for dynamic Vision. Use `--kv-capacity auto`: the physical pool must
+hold the 1.83 GiB encoder lease, alignment padding and one full `--max-context` prompt. The
+extra physical pages do not raise the per-request context limit. Each image contributes at most
+4,096 visual tokens. A video contributes up to 256 per sampled frame pair. Raise
+`--vision-max-tokens` above its 8,192 default for larger requests; the limit applies across all
+media and does not change the resize or sampling algorithm.
 
 ## Structured messages
 
@@ -150,7 +158,8 @@ The CLI rejects a rendered state over 65,536 tokens, including its delimiter. To
 requests that may truncate, start `ninfer-serve` with `--systemone-truncate-states`. See
 [System One decisions](serving.md#system-one-decisions) for the response fields.
 
-Inkling 2 Mini and Qwen4-35B-A3B answer the same bodies with their own decision adapters:
+Inkling 2 Mini, Qwen4-35B-A3B and Muse Glimmer 1.5 30B answer the same bodies with their own
+decision adapters:
 
 ```bash
 ./build/apps/ninfer models/inkling2_mini.ninfer \
@@ -159,16 +168,27 @@ Inkling 2 Mini and Qwen4-35B-A3B answer the same bodies with their own decision 
 
 ## LoRA adapters
 
-`--lora-dir DIR` loads an adapter pool on Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B, and
-`--adapter NAME` generates with the pool's generative adapter `NAME` instead of the base weights.
-`--lora-slots N` sets the device slots, as on the [server](serving.md#server-options).
-`--spec dflash` cannot be combined with `--lora-dir`. With DSpark on Inkling, the drafter proposes
-from the base weights and the target verifies with the adapter. Qwen4's MTP layer also drafts
-from the base weights, and its verify pass uses the adapter. Only the target commits tokens, so
-speculation stays exact. Each target's adapter authority covers the files and sites:
+`--lora-dir DIR` loads an adapter pool on Qwen3.8-27B, Inkling 2 Mini, Qwen4-35B-A3B and Muse
+Glimmer 1.5 30B, and `--adapter NAME` generates with the pool's generative adapter `NAME` instead
+of the base weights. `--lora-slots N` sets the device slots, as on the
+[server](serving.md#server-options). A rank-16 Muse slot with all eight sites takes 199.88 MiB.
+Qwen3.8-27B refuses `--spec dflash` together with `--lora-dir` at startup. Muse Glimmer runs
+DFlash-2 with an adapter: the assistant drafts from the base weights and the corrected target
+taps, and the target verifies with the adapter. With DSpark on Inkling, the drafter proposes from
+the base weights and the target verifies with the adapter. Qwen4's MTP layer also drafts from the
+base weights, and its verify pass uses the adapter. Only the target commits tokens, so
+speculation stays exact, but an adapter that changes the model's style lowers acceptance. Each
+target's adapter authority covers the files and sites:
 [Qwen3.8-27B](maintainer/qwen3.8-27b-lora-adapters.md),
-[Inkling](maintainer/inkling-2-mini-lora-adapters.md) and
-[Qwen4-35B-A3B](maintainer/qwen4-35b-a3b-lora-adapters.md).
+[Inkling](maintainer/inkling-2-mini-lora-adapters.md),
+[Qwen4-35B-A3B](maintainer/qwen4-35b-a3b-lora-adapters.md) and
+[Muse Glimmer 1.5 30B](maintainer/muse-glimmer-1.5-30b-lora-adapters.md).
+
+```bash
+./build/apps/ninfer models/muse_glimmer_1_5_30b.ninfer \
+  --prompt "Why is the sky blue?" --max-context 16384 --max-new 256 --reasoning-effort low \
+  --lora-dir lora/muse-glimmer-1.5-30b --adapter caveman-1 --spec dflash --draft-tokens 7
+```
 
 The CLI discovers names once per invocation. For a long-running process, use the
 [server reload endpoint](serving.md#reload-an-adapter) to replace a file under an existing name.
@@ -177,8 +197,9 @@ unchanged artifacts for fingerprinting.
 
 ## Speculative decoding
 
-Speculative decoding is disabled by default. Select MTP with one to five draft positions, or the
-text-only DFlash backend with one to seven on Qwen3.8-27B and one to fifteen on Qwen3.6-35B-A3B.
+Speculative decoding is disabled by default. Select MTP with one to five draft positions, or
+DFlash with one to seven on Qwen3.8-27B and one to fifteen on Qwen3.6-35B-A3B
+and Muse Glimmer 1.5 30B.
 `--lm-head-draft` selects the optimized proposal head and requires a selected backend:
 
 ```bash
@@ -254,6 +275,27 @@ reads more experts, so three draft tokens is the measured recommendation for bot
 concurrent requests ([results](performance.md#inkling2_mini)). Greedy output is the same with or
 without DSpark.
 
+Muse Glimmer 1.5 30B drafts with its DFlash-2 assistant, a five-layer block drafter with a block
+of sixteen. It reads five target hidden-state taps over the last 2,048 positions. It accepts one
+to fifteen draft tokens, drafts with the full output head, and rejects `--lm-head-draft`. Its taps
+include visual positions. For a text-only run, omit the encoder with `--vision off`:
+
+```bash
+./build/apps/ninfer models/muse_glimmer_1_5_30b.ninfer \
+  --prompt "Write a short explanation of speculative decoding." \
+  --max-context 16384 --max-new 512 --reasoning-effort low --vision off \
+  --spec dflash --draft-tokens 15
+```
+
+Use fifteen draft tokens for one to four concurrent requests and seven for eight. On an RTX 4090
+with `fq4g32` KV, chat prompts of 691 to 1,008 tokens and 2,048 thinking tokens sampled at the
+model defaults, plain decode commits 60.1, 237 and 458 tok/s at one, four and eight requests.
+Fifteen draft tokens commit 176 tok/s for one request and 685 for four, 2.9 times plain at both.
+Seven commits 1,086 tok/s at eight requests, 2.4 times plain. At eight requests a round with
+fifteen draft tokens takes 38.6 ms and a round with seven takes 30.5 ms, which cancels the extra
+accepted tokens. Each figure is the mean of two sampled runs. Fifteen leads eleven by only 2 to 4%
+at one to four requests, and the two runs of one point differ by up to 14%.
+
 ## Common options
 
 | Option | Meaning | Default |
@@ -263,11 +305,11 @@ without DSpark.
 | `--prefill-chunk N` | positive text-prefill chunk, in multiples of 128 | `1024` |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | CUDA device index | `0` |
-| `--kv-dtype bf16\|int8\|rk8v4\|rk4v4\|rk2v4-e8` | KV-cache storage; the Hadamard-rotated modes trade key/value precision for capacity | `bf16` |
+| `--kv-dtype bf16\|int8\|rk8v4\|rk4v4\|rk2v4-e8\|fq4g32` | KV-cache storage; the Hadamard-rotated modes trade key/value precision for capacity. Muse Glimmer accepts only `fq4g32` and `bf16` | `fq4g32` for Muse Glimmer, `bf16` otherwise |
 | `--spec mtp\|dflash\|dspark` | speculative backend | off |
-| `--draft-tokens N` | MTP `1..5` (`1..3` on Qwen4-35B-A3B); DFlash `1..7` on 27B, `1..15` on 35B-A3B; DSpark `1..7` | unset |
+| `--draft-tokens N` | MTP `1..5` (`1..3` on Qwen4-35B-A3B); DFlash `1..7` on 27B, `1..15` on 35B-A3B and Muse Glimmer; DSpark `1..7` | unset |
 | `--lm-head-draft` | optimized proposal head | off |
-| `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | dynamic; on when the lease does not fit the KV pool; off with DFlash, on Qwen3.6-35B-A3B, or without Vision weights |
+| `--vision off\|on\|dynamic` | disable media, keep Vision resident, or borrow KV capacity for Vision | dynamic; on when the lease does not fit the KV pool; off for Qwen DFlash, Qwen3.6-35B-A3B or artifacts without Vision weights |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-repetition-guard` | let a generation that has locked into a repeating cycle run to its output limit | guard on |
 | `--repetition-guard-window N` | how far back a repeat may reach, which also bounds the detectable period | `512` |

@@ -23,4 +23,12 @@ namespace ninfer::ops {
 void layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias, float eps, Tensor& out,
                 cudaStream_t stream);
 
+// Update the FP32 residual then return its affine LayerNorm (same math as above).
+// residual = initialize ? float(delta) : residual + float(delta), rounded to FP32.
+// Contiguous [1536,T] residual, BF16 delta/out, BF16 [1536] weight/bias. Buffers
+// are disjoint, except that delta and out may be the same matrix. No workspace.
+void residual_layer_norm(Tensor& residual, const Tensor& delta, bool initialize,
+                         const Tensor& weight, const Tensor& bias, float eps, Tensor& out,
+                         cudaStream_t stream);
+
 } // namespace ninfer::ops

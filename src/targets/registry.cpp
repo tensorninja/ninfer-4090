@@ -109,9 +109,10 @@ ConstructedTarget construct_registered(const EngineOptions& requested, DeviceCon
         !options.kv_capacity.automatic_headroom_bytes.has_value()) {
         options.kv_capacity.automatic_headroom_bytes = Target::automatic_kv_headroom_bytes;
     }
+    if (!options.kv_cache.has_value()) { options.kv_cache = Target::default_kv_cache; }
     runtime::VisionModeResolution vision = runtime::resolve_vision_mode(
         requested.vision_mode, requested.speculative.backend, Target::supports_dynamic_vision,
-        artifact::Binder(reader).has_object(Target::vision_probe));
+        Target::supports_dflash_vision, artifact::Binder(reader).has_object(Target::vision_probe));
     options.vision_mode = vision.mode;
 
     const auto plan_weights = [&] {
@@ -263,6 +264,12 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     if (identity.model_id == Qwen4_35BA3B::model_id) {
         return construct_registered<Qwen4_35BA3B>(options, device, reader, load_start,
                                                   Qwen4_35BA3B::target_key);
+    }
+#endif
+#if NINFER_BUILD_MUSE_GLIMMER_1_5_30B
+    if (identity.model_id == MuseGlimmer1_5_30B::model_id) {
+        return construct_registered<MuseGlimmer1_5_30B>(options, device, reader, load_start,
+                                                        MuseGlimmer1_5_30B::target_key);
     }
 #endif
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +

@@ -277,6 +277,12 @@ int main() {
         run_case<64>({0, 769}, 41u, StorageProfile::Contiguous, PublicEntry::UniformSegments);
     failures +=
         run_case<64>({0, 33, 97}, 43u, StorageProfile::InterleavedQkv, PublicEntry::CuSeqlensArena);
+    failures +=
+        run_case<96>({0, 1024}, 88u, StorageProfile::Contiguous, PublicEntry::UniformSegments);
+    failures +=
+        run_case<96>({0, 96, 192}, 89u, StorageProfile::Contiguous, PublicEntry::UniformSegments);
+    failures += run_case<96>({0, 1024, 1728, 1792, 1836}, 90u, StorageProfile::Contiguous,
+                             PublicEntry::CuSeqlensArena, InputProfile::SegmentIsolation);
     if (failures != 0) {
         std::cerr << "vision_attention failures=" << failures << '\n';
         return 1;

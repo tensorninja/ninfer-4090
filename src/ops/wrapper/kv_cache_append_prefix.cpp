@@ -40,7 +40,8 @@ void require_vector_aligned(const Tensor& tensor, const char* name) {
 detail::KVCacheAppendPrefixPlan validate_inputs(const Tensor& k, const Tensor& v,
                                                 const Tensor& positions, const Tensor& counts,
                                                 const Tensor& selectors,
-                                                KVCacheAppendPrefixExecutionEnvelope envelope) {
+                                                KVCacheAppendPrefixExecutionEnvelope envelope,
+                                                std::int32_t kv_heads = kKVHeads) {
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
         throw std::invalid_argument("kv_cache_append_prefix: k/v must be BF16");
     }
@@ -55,8 +56,8 @@ detail::KVCacheAppendPrefixPlan validate_inputs(const Tensor& k, const Tensor& v
     if (batch < 1 || batch > 8) {
         throw std::invalid_argument("kv_cache_append_prefix: B must be 1..8");
     }
-    require_shape(k, kHeadDim, kKVHeads, tokens, batch, "k");
-    require_shape(v, kHeadDim, kKVHeads, tokens, batch, "v");
+    require_shape(k, kHeadDim, kv_heads, tokens, batch, "k");
+    require_shape(v, kHeadDim, kv_heads, tokens, batch, "v");
     require_shape(positions, tokens, batch, 1, 1, "positions");
     require_shape(counts, batch, 1, 1, 1, "counts");
     require_shape(selectors, batch, 1, 1, 1, "selectors");
@@ -95,8 +96,11 @@ void validate_paged_cache(const PagedKVBatchLayerView& cache,
 
 void validate_cyclic_cache(const CyclicKVCacheLayerView& cache,
                            KVCacheAppendPrefixExecutionEnvelope envelope) {
-    if (cache.num_kv_heads != kKVHeads || cache.head_dim != kHeadDim ||
-        (cache.capacity != kWindow && cache.capacity != 2048 && cache.capacity != 1032) ||
+    const bool heads8 =
+        cache.num_kv_heads == kKVHeads &&
+        (cache.capacity == kWindow || cache.capacity == 2048 || cache.capacity == 1032);
+    const bool heads2 = cache.num_kv_heads == 2 && cache.capacity == 2048;
+    if (!(heads8 || heads2) || cache.head_dim != kHeadDim ||
         cache.padded_capacity < cache.capacity ||
         cache.padded_capacity >
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
@@ -105,10 +109,10 @@ void validate_cyclic_cache(const CyclicKVCacheLayerView& cache,
     }
     const auto padded = static_cast<std::int32_t>(cache.padded_capacity);
     if (cache.k.dtype != DType::BF16 || cache.v.dtype != DType::BF16 || cache.k.ne[0] != kHeadDim ||
-        cache.k.ne[1] != padded || cache.k.ne[2] != kKVHeads || cache.v.ne[0] != kHeadDim ||
-        cache.v.ne[1] != padded || cache.v.ne[2] != kKVHeads ||
-        cache.v.ne[3] != cache.lane_capacity || cache.lane_capacity <= 0 ||
-        cache.k.ne[3] != cache.lane_capacity) {
+        cache.k.ne[1] != padded || cache.k.ne[2] != cache.num_kv_heads ||
+        cache.v.ne[0] != kHeadDim || cache.v.ne[1] != padded ||
+        cache.v.ne[2] != cache.num_kv_heads || cache.v.ne[3] != cache.lane_capacity ||
+        cache.lane_capacity <= 0 || cache.k.ne[3] != cache.lane_capacity) {
         throw std::invalid_argument("kv_cache_append_prefix: invalid cyclic cache tensors");
     }
     require_vector_aligned(cache.k, "cache k");
@@ -132,7 +136,7 @@ void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& posi
                             const Tensor& counts, const Tensor& lanes,
                             KVCacheAppendPrefixExecutionEnvelope envelope,
                             CyclicKVCacheLayerView cache, cudaStream_t stream) {
-    const auto plan = validate_inputs(k, v, positions, counts, lanes, envelope);
+    const auto plan = validate_inputs(k, v, positions, counts, lanes, envelope, cache.num_kv_heads);
     validate_cyclic_cache(cache, envelope);
     detail::kv_cache_append_prefix_launch(k, v, positions, counts, lanes, cache, plan, stream);
 }

@@ -7,7 +7,7 @@ assignment, kernels, and runtime-state codecs are defined separately.
 
 ## 1. Registered formats
 
-NInfer has twelve persistent numeric tensor formats in five categories.
+NInfer has fourteen persistent numeric tensor formats in six categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -25,6 +25,24 @@ Grouped quantized-weight formats preserve signed codes plus one scale per logica
 | `Q5G64_F16S` | 5 | 64 | `[-16, 15]` | one binary16 scale/group | 5.25 |
 | `Q6G64_F16S` | 6 | 64 | `[-32, 31]` | one binary16 scale/group | 6.25 |
 | `W8G32_F16S` | 8 | 32 | `[-127, 127]` | one binary16 scale/group | 8.50 |
+
+Two affine formats preserve Muse Glimmer's trained uint4 codes and two binary16 words per
+group. Each group covers consecutive columns of one weight row. Neither format rounds the
+offset to an integer, searches for scales or requantizes the checkpoint:
+
+| Canonical name | Group size | Words, in order | Logical weight (FP32 arithmetic) | Bits/weight |
+|---|---:|---|---|---:|
+| `Q4G256_F16SO` | 256 | scale, fractional offset | `BF16((q + offset) * scale)` | 4.125 |
+| `Q4G32_F16SM` | 32 | scale, minimum | `BF16(q * scale + minimum)` | 5 |
+
+For both formats, `affine-n8-k128-v1` stores an unpadded `[N,K]` matrix in two consecutive
+planes. The first is a byte array `[N/8,K/128,8,4,4,4]` in C order. Byte `[r,h,i,l,j,b]`
+holds row `8*r+i`, column `128*h+32*j+4*l+b` in its low nibble and the column 16 places
+later in its high nibble. The second plane is `[N/8,K/group,8,2]` little-endian binary16,
+indexed by row tile, group, row within the tile and word. Both A8 and BF16 projections read
+this layout. For a `Q4G256_F16SO` embedding, `affine-row-v1` instead stores `[N,K/2]`
+bytes (even column in the low nibble), then `[N,K/256,2]` binary16 words. A gather can
+therefore read a whole row in two contiguous spans over PCIe. All divisions are exact.
 
 The super-block codebook weight format stores 4-bit indices into a fixed 16-entry codebook, a
 signed 6-bit integer scale per sub-block of 32, and a binary16 scale per super-block of 256
@@ -114,7 +132,7 @@ A **quantization scheme** defines only the persistent logical representation of 
 - the validity rules for codes and scales;
 - the mathematical reconstruction of each represented weight.
 
-The six quantized names above identify schemes in this sense. Their meanings are immutable: a
+The eight quantized names above identify schemes in this sense. Their meanings are immutable: a
 consumer must not infer a different zero point, scale geometry, code range, or reconstruction rule
 from context.
 
@@ -790,7 +808,7 @@ The registry contains no implicit or reserved support for:
   integers;
 - other integer widths, including Q2 and Q3;
 - alternate group sizes for the four accepted code widths;
-- asymmetric or affine quantization with zero points;
+- affine quantization other than `Q4G256_F16SO` and `Q4G32_F16SM`;
 - per-channel schemes disguised as an arbitrary group size;
 - codebook formats other than `NL4B256_F16S`, such as NF4;
 - GGUF K-quant, I-quant, or block layouts as scheme aliases; `NL4B256_F16S` represents the same
@@ -897,8 +915,8 @@ This decision leaves directory, metadata encoding, integrity, sharding, and phys
 to the container and layout contracts. This numeric-format decision does not leave the following
 questions open:
 
-- persistent low-bit weights use the four grouped signed-integer identities, the exact
-  `NL4B256_F16S` or `NVFP4` identity, or named expert planes bound by the Inkling contract; no spelling constructs another scheme;
+- persistent low-bit weights use the four grouped signed-integer identities, the two affine
+  identities, `NL4B256_F16S`, `NVFP4`, or named expert planes bound by the Inkling contract;
 - direct persistent tensors use only `BF16`, `FP32`, and `I32`, with the exact logical words in
   Section 3.1;
 - quantization groups run along the final logical dimension and never cross a leading coordinate;

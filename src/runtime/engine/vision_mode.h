@@ -21,13 +21,14 @@ inline constexpr VisionModeResolution kVisionLeaseDoesNotFit{
 
 // Resolves EngineOptions::vision_mode from what is known before planning. An explicit mode passes
 // through unchanged, and the planner or binder rejects a combination it cannot serve. Auto is off
-// for DFlash, a package without dynamic Vision, or an artifact without Vision weights; otherwise
-// it is a tentative kVisionLeaseFits that the caller confirms against the planned KV pool.
+// for text-only DFlash, packages without dynamic Vision and artifacts without Vision weights.
+// Otherwise the caller confirms kVisionLeaseFits against the planned KV pool.
 [[nodiscard]] constexpr VisionModeResolution
 resolve_vision_mode(VisionMode requested, SpeculativeBackend speculative,
-                    bool package_supports_dynamic_vision, bool artifact_has_vision) noexcept {
+                    bool package_supports_dynamic_vision, bool supports_dflash_vision,
+                    bool artifact_has_vision) noexcept {
     if (requested != VisionMode::Auto) { return {requested, "requested"}; }
-    if (speculative == SpeculativeBackend::DFlash) {
+    if (speculative == SpeculativeBackend::DFlash && !supports_dflash_vision) {
         return {VisionMode::Off, "DFlash is text-only"};
     }
     if (!package_supports_dynamic_vision) {

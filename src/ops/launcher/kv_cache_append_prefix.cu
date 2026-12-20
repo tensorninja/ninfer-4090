@@ -55,10 +55,17 @@ void launch_cyclic(const Tensor& k, const Tensor& v, const Tensor& positions, co
     const auto* lane    = static_cast<const std::int32_t*>(lanes.data);
     const int padded    = static_cast<int>(cache.padded_capacity);
 
-    const dim3 grid(1 + (plan.max_count - 1) / 4, k.ne[3], 1);
-    kv_cache_append_prefix_cyclic_kernel<<<grid, kBlock, 0, stream>>>(
-        input_k, input_v, pos, count, lane, cache_k, cache_v, plan.min_count, plan.max_count,
-        plan.tokens, padded, cache.capacity);
+    if (cache.num_kv_heads == 2) {
+        const dim3 grid(1 + (plan.max_count - 1) / 16, k.ne[3], 1);
+        kv_cache_append_prefix_cyclic_kernel<2><<<grid, kBlock, 0, stream>>>(
+            input_k, input_v, pos, count, lane, cache_k, cache_v, plan.min_count, plan.max_count,
+            plan.tokens, padded, cache.capacity);
+    } else {
+        const dim3 grid(1 + (plan.max_count - 1) / 4, k.ne[3], 1);
+        kv_cache_append_prefix_cyclic_kernel<8><<<grid, kBlock, 0, stream>>>(
+            input_k, input_v, pos, count, lane, cache_k, cache_v, plan.min_count, plan.max_count,
+            plan.tokens, padded, cache.capacity);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

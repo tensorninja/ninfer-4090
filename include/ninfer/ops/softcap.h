@@ -30,4 +30,26 @@ namespace ninfer::ops {
  */
 void tanh_softcap(const Tensor& x, float cap, Tensor& out, cudaStream_t stream);
 
+/**
+ * Op: scaled tanh soft cap of a BF16 logit head (Muse Glimmer's output multiplier and cap)
+ *
+ * Math:
+ *   out[i,j] = cap * tanh(float(x[i,j]) * multiplier / cap).
+ *
+ * Logical shapes:
+ *   x contiguous BF16 [N,B] and out contiguous FP32 [N,B].
+ *
+ * Supported domain:
+ *   cap > 0, finite multiplier, N >= 1, B >= 1, x and out disjoint.
+ *
+ * Numeric:
+ *   The oracle evaluates the formula in FP64 from the stored BF16 values; FP32 output rounding and
+ *   the FP32 tanh belong to the criterion. The FP32 output is the sampler's and log-probability
+ *   Op's input, so it carries no further BF16 rounding.
+ *
+ * Effects: writes all of out. Workspace: none. Execution: one launch on `stream`; capturable.
+ */
+void scaled_tanh_softcap(const Tensor& x, float multiplier, float cap, Tensor& out,
+                         cudaStream_t stream);
+
 } // namespace ninfer::ops

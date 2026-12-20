@@ -45,12 +45,11 @@ __global__ void vision_pos_embed_add_d1152_warp_kernel(const __nv_bfloat162* tab
     }
 }
 
-template <int Block>
+template <int Block, int d>
 __launch_bounds__(Block) __global__
-    void vision_pos_embed_add_d1152_kernel(const __nv_bfloat162* table, const std::int32_t* indices,
-                                           const float* weights, __nv_bfloat162* x,
-                                           std::int32_t patches) {
-    constexpr int d     = 1152;
+    void vision_pos_embed_add_paired_kernel(const __nv_bfloat162* table,
+                                            const std::int32_t* indices, const float* weights,
+                                            __nv_bfloat162* x, std::int32_t patches) {
     constexpr int pairs = d / 2;
     const int patch     = static_cast<int>(blockIdx.x);
     if (patch >= patches) { return; }

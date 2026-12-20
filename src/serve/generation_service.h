@@ -30,6 +30,8 @@ struct GenerationMetrics {
     double prepare_seconds = 0.0;
     double ttft_seconds    = 0.0;
     double vision_seconds  = 0.0;
+    double vision_upload_seconds        = 0.0;
+    std::uint32_t encoded_vision_tokens = 0;
     // Engine-side wait between submission and admission, and the continuation import that
     // followed it. Together with prefill they decompose TTFT into queueing, restore, and compute.
     double queue_seconds   = 0.0;

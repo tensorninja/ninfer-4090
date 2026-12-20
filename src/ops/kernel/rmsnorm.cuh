@@ -12,6 +12,7 @@
 namespace ninfer::ops {
 
 enum class RmsEpilogue {
+    Weightless,
     Offset,
     Plain,
     Gated,        // plain weight, then * SiLU(z)
@@ -166,7 +167,9 @@ __launch_bounds__(Block) __global__
         if (k < pairs_per_thread) {
             const int pair  = static_cast<int>(threadIdx.x) + k * Block;
             const float2 xf = __bfloat1622float2(values[k]);
-            const float2 wf = __bfloat1622float2(weight[pair]);
+            const float2 wf = Epilogue == RmsEpilogue::Weightless
+                                  ? float2{1.f, 1.f}
+                                  : __bfloat1622float2(weight[pair]);
             float2 zf{0.0f, 0.0f};
             if constexpr (rms_reads_gate(Epilogue)) {
                 zf = __bfloat1622float2(z[row_base + pair]);
@@ -252,7 +255,7 @@ __launch_bounds__(256) __global__
     for (std::int64_t i = threadIdx.x; i < static_cast<std::int64_t>(d); i += blockDim.x) {
         const std::int64_t index = base + i;
         const float xv           = __bfloat162float(x[index]);
-        const float wv           = __bfloat162float(weight[i]);
+        const float wv = Epilogue == RmsEpilogue::Weightless ? 1.f : __bfloat162float(weight[i]);
         float zv                 = 0.0f;
         if constexpr (rms_reads_gate(Epilogue)) { zv = __bfloat162float(z[index]); }
         out[index] = __float2bfloat16_rn(rmsnorm_epilogue<Epilogue>(xv, inv, wv, zv));

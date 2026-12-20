@@ -11,6 +11,7 @@ inline constexpr int kKVCacheAppendPrefixHeadDim = 128;
 inline constexpr int kKVCacheAppendPrefixHeads   = 8;
 inline constexpr int kKVCacheAppendPrefixPage    = 64;
 
+template <int Heads>
 __device__ __forceinline__ void kv_cache_append_prefix_copy_cyclic_unit(
     const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
     __nv_bfloat16* __restrict__ cache_k, __nv_bfloat16* __restrict__ cache_v, int token,
@@ -20,8 +21,8 @@ __device__ __forceinline__ void kv_cache_append_prefix_copy_cyclic_unit(
     const int kv_head          = unit_in_token / UnitsPerHead;
     const int d                = (unit_in_token - kv_head * UnitsPerHead) * Bf16PerUnit;
     const std::int64_t src =
-        static_cast<std::int64_t>(d) + static_cast<std::int64_t>(kKVCacheAppendPrefixHeadDim) *
-                                           (kv_head + kKVCacheAppendPrefixHeads * token);
+        static_cast<std::int64_t>(d) +
+        static_cast<std::int64_t>(kKVCacheAppendPrefixHeadDim) * (kv_head + Heads * token);
     const std::int64_t dst = static_cast<std::int64_t>(d) +
                              static_cast<std::int64_t>(kKVCacheAppendPrefixHeadDim) *
                                  (slot + static_cast<std::int64_t>(padded_capacity) * kv_head);
@@ -66,21 +67,21 @@ __device__ __forceinline__ void kv_cache_append_prefix_copy_paged_unit(
     *reinterpret_cast<int4*>(&cache_v[dst + 8]) = v1;
 }
 
+template <int Heads>
 __global__ void kv_cache_append_prefix_cyclic_kernel(
     const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ counts,
     const std::int32_t* __restrict__ lanes, __nv_bfloat16* __restrict__ cache_k,
     __nv_bfloat16* __restrict__ cache_v, int min_count, int max_count, int width,
     int padded_capacity, int capacity) {
-    constexpr int UnitsPerToken  = kKVCacheAppendPrefixHeads * 8;
+    constexpr int UnitsPerToken  = Heads * 8;
     constexpr int TokensPerBlock = 256 / UnitsPerToken;
     static_assert(TokensPerBlock * UnitsPerToken == 256);
     const int batch = static_cast<int>(blockIdx.y);
     const int count = counts[batch];
     if (count < min_count || count > max_count) return;
 
-    constexpr std::int64_t ElementsPerToken =
-        kKVCacheAppendPrefixHeadDim * kKVCacheAppendPrefixHeads;
+    constexpr std::int64_t ElementsPerToken = kKVCacheAppendPrefixHeadDim * Heads;
     const std::int64_t input_offset = ElementsPerToken * width * batch;
     const std::int64_t cache_offset =
         ElementsPerToken * static_cast<std::int64_t>(padded_capacity) * lanes[batch];
@@ -98,8 +99,8 @@ __global__ void kv_cache_append_prefix_cyclic_kernel(
     const int position = positions[token];
     const int slot =
         (capacity & (capacity - 1)) == 0 ? position & (capacity - 1) : position % capacity;
-    kv_cache_append_prefix_copy_cyclic_unit(k, v, cache_k, cache_v, token, unit_in_token, slot,
-                                            padded_capacity);
+    kv_cache_append_prefix_copy_cyclic_unit<Heads>(k, v, cache_k, cache_v, token, unit_in_token,
+                                                   slot, padded_capacity);
 }
 
 __global__ void kv_cache_append_prefix_paged_kernel(

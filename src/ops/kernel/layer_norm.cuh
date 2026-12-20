@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ops/common/warp.cuh"
+
 #include <cuda_bf16.h>
 
 #include <cstdint>
@@ -177,6 +179,44 @@ __global__ void layer_norm_kernel(const __nv_bfloat16* x, const __nv_bfloat16* w
         const float value = (__bfloat162float(x[base + i]) - mean) * inv;
         out[base + i] =
             __float2bfloat16_rn(value * __bfloat162float(weight[i]) + __bfloat162float(bias[i]));
+    }
+}
+
+// One CTA holds the entire updated row across the two centered reductions.
+__global__ void residual_layer_norm_kernel(float* residual, const __nv_bfloat16* delta,
+                                           bool initialize, const __nv_bfloat16* weight,
+                                           const __nv_bfloat16* bias, float eps,
+                                           __nv_bfloat16* out) {
+    constexpr int width = 1536, block = 256;
+    const auto base = static_cast<std::int64_t>(blockIdx.x) * width + threadIdx.x;
+    float x[width / block];
+    float sum = 0;
+#pragma unroll
+    for (int j = 0; j < width / block; ++j) {
+        const auto i = base + j * block;
+        x[j]         = __bfloat162float(delta[i]);
+        if (!initialize) { x[j] += residual[i]; }
+        residual[i] = x[j];
+        sum += x[j];
+    }
+    __shared__ float sums[block / 32], mean, inv;
+    sum = block_reduce_sum<block>(sum, sums);
+    if (!threadIdx.x) { mean = sum / width; }
+    __syncthreads();
+    sum = 0;
+#pragma unroll
+    for (auto& value : x) {
+        value -= mean;
+        sum += value * value;
+    }
+    sum = block_reduce_sum<block>(sum, sums);
+    if (!threadIdx.x) { inv = rsqrtf(sum / width + eps); }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < width / block; ++j) {
+        const int d           = threadIdx.x + j * block;
+        out[base + j * block] = __float2bfloat16_rn(x[j] * inv * __bfloat162float(weight[d]) +
+                                                    __bfloat162float(bias[d]));
     }
 }
 

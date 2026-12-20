@@ -27,7 +27,7 @@ inline void enable_logprob_row(ops::TokenLogprobRows& rows, std::int32_t row,
 // Rows [first, first + count) of `rows`, renumbered from zero, for a call over just their columns.
 inline ops::TokenLogprobRows logprob_row_slice(const ops::TokenLogprobRows& rows, std::size_t first,
                                                std::size_t count) {
-    ops::TokenLogprobRows part{.cols_per_row = rows.cols_per_row};
+    ops::TokenLogprobRows part{.cols_per_row = rows.cols_per_row, .candidates = rows.candidates};
     for (std::size_t row = 0; row < count; ++row) {
         const std::size_t source = first + row;
         const std::uint32_t bit  = 1U << row;

@@ -504,9 +504,37 @@ public:
         summary["mapped_host_bytes"]    = load.mapped_host_bytes;
         summary["releasable_weight_bytes"] = load.releasable_weight_bytes;
         summary["vision_mode"]          = ninfer::product::vision_mode_name(load.vision_mode);
+        summary["vision_mode_reason"]      = load.vision_mode_reason;
         summary["logprobs_supported"]   = load.logprobs_supported;
         summary["lora_rank"]            = load.lora_rank;
         summary["lora_slots"]           = load.lora_slots;
+        return summary;
+    }
+
+    // The startup device plan that `ninfer-serve` logs as its capacity and state pools.
+    nb::dict memory_summary() const {
+        const ninfer::MemorySummary memory = engine()->memory_summary();
+        nb::dict summary;
+        summary["max_context"] = memory.max_context;
+        summary["kv_capacity_mode"] =
+            memory.kv_capacity_mode == ninfer::KvCapacityMode::Automatic ? "auto" : "explicit";
+        summary["kv_capacity"]                 = memory.kv_capacity;
+        summary["kv_capacity_page_groups"]     = memory.kv_capacity_page_groups;
+        summary["kv_capacity_max_page_groups"] = memory.kv_capacity_max_page_groups;
+        summary["kv_cache"]        = ninfer::product::kv_cache_storage_name(memory.kv_cache);
+        summary["weights_bytes"]   = memory.weights.capacity_bytes;
+        summary["sequence_bytes"]  = memory.sequence.capacity_bytes;
+        summary["workspace_bytes"] = memory.workspace.capacity_bytes;
+        summary["runtime_reservation_bytes"]     = memory.runtime_reservation_bytes;
+        summary["available_after_weights_bytes"] = memory.available_after_weights_bytes;
+        summary["available_after_startup_bytes"] = memory.available_after_startup_bytes;
+        summary["kv_capacity_headroom_bytes"]    = memory.kv_capacity_headroom_bytes;
+        summary["workspace_logical_peak_bytes"]  = memory.workspace_logical_peak_bytes;
+        summary["cuda_graph_allowance_bytes"]    = memory.cuda_graph_allowance_bytes;
+        summary["cuda_graph_observed_bytes"]     = memory.cuda_graph_observed_bytes;
+        summary["kv_payload_bytes"]              = memory.kv_payload_bytes;
+        summary["text_kv_bytes"]                 = memory.text_kv_bytes;
+        summary["dflash_kv_bytes"]               = memory.dflash_kv_bytes;
         return summary;
     }
 
@@ -681,27 +709,39 @@ private:
     std::thread thread_;
 };
 
+// `kv_capacity` mirrors `--kv-capacity N|auto`.
+using KvCapacityArgument = std::variant<std::uint32_t, std::string>;
+
 ninfer::EngineOptions
 engine_options(std::string artifact, int device, std::uint32_t max_context,
-               std::optional<std::uint32_t> kv_capacity, std::uint32_t max_concurrency,
+               const std::optional<KvCapacityArgument>& kv_capacity, std::uint32_t max_concurrency,
                std::uint32_t max_pending_requests, std::uint32_t pending_timeout_ms,
-               std::uint32_t prefill_chunk, const std::string& kv_cache, const std::string& spec,
-               std::uint32_t draft_tokens, std::optional<std::string> vision,
-               std::optional<std::string> lora_dir, std::uint32_t lora_slots,
-               std::int32_t lora_rank, std::optional<std::string> continuation_cache,
+               std::uint32_t prefill_chunk, const std::optional<std::string>& kv_cache,
+               const std::string& spec, std::uint32_t draft_tokens,
+               std::optional<std::string> vision, std::optional<std::string> lora_dir,
+               std::uint32_t lora_slots, std::int32_t lora_rank,
+               std::optional<std::string> continuation_cache,
                std::optional<std::string> continuation_cache_dir, bool repetition_guard,
                bool cuda_graph, bool releasable_weights) {
     ninfer::EngineOptions options;
     options.artifact_path = std::move(artifact);
     options.device        = device;
     options.max_context   = max_context;
-    options.kv_capacity =
-        ninfer::KvCapacityPolicy::explicit_capacity(kv_capacity.value_or(max_context));
+    options.kv_capacity   = ninfer::KvCapacityPolicy::explicit_capacity(max_context);
+    if (kv_capacity) {
+        if (const auto* tokens = std::get_if<std::uint32_t>(&*kv_capacity)) {
+            options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(*tokens);
+        } else if (std::get<std::string>(*kv_capacity) == "auto") {
+            options.kv_capacity = ninfer::KvCapacityPolicy::automatic();
+        } else {
+            throw std::invalid_argument("kv_capacity must be a token count or 'auto'");
+        }
+    }
     options.max_concurrency      = max_concurrency;
     options.max_pending_requests = max_pending_requests;
     options.pending_timeout_ms   = pending_timeout_ms;
     options.prefill_chunk        = prefill_chunk;
-    options.kv_cache             = ninfer::product::parse_kv_cache_storage(kv_cache);
+    if (kv_cache) { options.kv_cache = ninfer::product::parse_kv_cache_storage(*kv_cache); }
     if (spec != "none") {
         options.speculative.backend      = ninfer::product::parse_speculative_backend(spec);
         options.speculative.draft_tokens = draft_tokens;
@@ -847,12 +887,13 @@ NB_MODULE(ninfer, m) {
         .def(
             "__init__",
             [](PyEngine* self, std::string artifact, int device, std::uint32_t max_context,
-               std::optional<std::uint32_t> kv_capacity, std::uint32_t max_concurrency,
+               const std::optional<KvCapacityArgument>& kv_capacity, std::uint32_t max_concurrency,
                std::uint32_t max_pending_requests, std::uint32_t pending_timeout_ms,
-               std::uint32_t prefill_chunk, const std::string& kv_cache, const std::string& spec,
-               std::uint32_t draft_tokens, std::optional<std::string> vision,
-               std::optional<std::string> lora_dir, std::uint32_t lora_slots,
-               std::int32_t lora_rank, std::optional<std::string> continuation_cache,
+               std::uint32_t prefill_chunk, const std::optional<std::string>& kv_cache,
+               const std::string& spec, std::uint32_t draft_tokens,
+               std::optional<std::string> vision, std::optional<std::string> lora_dir,
+               std::uint32_t lora_slots, std::int32_t lora_rank,
+               std::optional<std::string> continuation_cache,
                std::optional<std::string> continuation_cache_dir, bool prefix_reuse,
                bool repetition_guard, bool cuda_graph, bool releasable_weights) {
                 new (self) PyEngine(
@@ -866,7 +907,7 @@ NB_MODULE(ninfer, m) {
             },
             "artifact"_a, nb::kw_only(), "device"_a = 0, "max_context"_a = 2048,
             "kv_capacity"_a = nb::none(), "max_concurrency"_a = 1, "max_pending_requests"_a = 16,
-            "pending_timeout_ms"_a = 30000, "prefill_chunk"_a = 1024, "kv_cache"_a = "bf16",
+            "pending_timeout_ms"_a = 30000, "prefill_chunk"_a = 1024, "kv_cache"_a = nb::none(),
             "spec"_a = "none", "draft_tokens"_a = 0, "vision"_a = nb::none(),
             "lora_dir"_a = nb::none(), "lora_slots"_a = 2, "lora_rank"_a = 0,
             "continuation_cache"_a = nb::none(), "continuation_cache_dir"_a = nb::none(),
@@ -892,6 +933,7 @@ NB_MODULE(ninfer, m) {
         .def("set_owner_status", &PyEngine::set_owner_status, "status"_a)
         .def("models", &PyEngine::models)
         .def("load_summary", &PyEngine::load_summary)
+        .def("memory_summary", &PyEngine::memory_summary)
         .def("weight_table", &PyEngine::weight_table, nb::kw_only(), "mapped_host_device"_a = "cpu")
         .def("close", &PyEngine::close);
 

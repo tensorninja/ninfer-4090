@@ -41,7 +41,7 @@ template <class Variant>
                                     " exceeds the qualified context " +
                                     std::to_string(Variant::maximum_context));
     }
-    if (!Variant::qualified_kv_storage(options.kv_cache)) {
+    if (!Variant::qualified_kv_storage(options.kv_cache.value())) {
         throw std::invalid_argument("this Qwen4 target is not qualified for the requested KV cache "
                                     "storage; use bf16, int8, rk8v4 or rk4v4");
     }
@@ -49,7 +49,7 @@ template <class Variant>
         .capacity        = options.max_context,
         .max_concurrency = options.max_concurrency,
         .prefill_chunk   = std::min({options.prefill_chunk, options.max_context, kMaximumSpan}),
-        .codec           = kv_codec(options.kv_cache),
+        .codec           = kv_codec(options.kv_cache.value()),
         .features        = startup_features(options),
         .use_cuda_graph  = options.use_cuda_graph,
         .lora            = lora,

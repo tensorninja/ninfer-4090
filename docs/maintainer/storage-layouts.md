@@ -17,12 +17,14 @@ The initial storage registry contains exactly these identities:
 | `superblock-k256-v1` | tensor layout | `NL4B256_F16S` | rank 2 `[N,K]`, `K % 256 == 0` | 256 bytes |
 | `blockscale-k16-m128x4-v1` | tensor layout | `NVFP4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `expert-plane-row-major-v1` | tensor layout | `E2M1`, `E4M3FN`, `UE8M0` | rank 3 `[E,N,W]`; even `W` for `E2M1` | 256 bytes |
+| `affine-n8-k128-v1` | tensor layout | `Q4G256_F16SO`, `Q4G32_F16SM` | rank 2 `[N,K]`, `N % 8 == 0`, `K % 128 == 0`, `K % G == 0` | 256 bytes |
+| `affine-row-v1` | tensor layout | `Q4G256_F16SO` | rank 2 `[N,K]`, `K % 256 == 0` | 256 bytes |
 | `raw-bytes-v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These are closed identities, not templates. A format/layout combination not present in the table is
 unsupported. In particular, a direct format cannot use either quantized layout, grouped
-signed-integer formats cannot use `contiguous-le-v1`, and neither `NL4B256_F16S` nor `NVFP4` can
-use `row-split-k128-v1`.
+signed-integer formats cannot use `contiguous-le-v1`, neither `NL4B256_F16S` nor `NVFP4` can
+use `row-split-k128-v1`, and the affine formats use only the two affine layouts.
 
 Object alignment applies to the object's payload-relative `offset` in the `.ninfer` JSON. Internal
 plane offsets and padding belong to the selected layout. Inter-object padding belongs to the
@@ -349,7 +351,44 @@ and the odd word in bits 4–7. Its length is `E*N*(W/2)`. Dimensions are positi
 internal padding or swizzle. The checkpoint contract identifies the code/scale companions and
 maps each scale word to weight coordinates.
 
-## 7. `raw-bytes-v1`
+## 7. `affine-n8-k128-v1` and `affine-row-v1`
+
+Both layouts store a rank-two affine matrix `[N,K]` with group size `G` (256 for
+`Q4G256_F16SO`, 32 for `Q4G32_F16SM`). Each logical weight has an unsigned 4-bit code
+`q[n,k]` in `0..15`. Each row group `g = floor(k / G)` has two binary16 words: the scale
+first, then the fractional offset (`Q4G256_F16SO`) or the minimum (`Q4G32_F16SM`). Neither
+layout adds logical padding:
+
+```text
+code_plane_bytes  = N * K / 2
+param_plane_bytes = N * (K / G) * 4
+payload_bytes     = code_plane_bytes + param_plane_bytes
+```
+
+The code plane comes first, and the parameter plane starts at `code_plane_bytes` with no gap.
+Under the `affine-n8-k128-v1` constraints that offset is a multiple of 512. In both planes,
+every binary16 word is little-endian.
+
+`affine-n8-k128-v1` is the projection layout. The code plane is a C-order byte array
+`[N/8, K/128, 8, 4, 4, 4]`. Byte `[r,h,i,l,j,b]` holds:
+
+```text
+low nibble   q[8r + i, 128h + 32j + 4l + b]
+high nibble  q[8r + i, 128h + 32j + 4l + b + 16]
+```
+
+One `[r,h]` tile is 512 bytes, eight rows by 128 columns. The parameter plane is a C-order word
+array `[N/8, K/G, 8, 2]`, indexed by row tile, group, row within the tile and word.
+
+`affine-row-v1` is the row-gather layout, registered only for `Q4G256_F16SO`. The code plane is
+`[N, K/2]`. Byte `n*K/2 + c` holds `q[n, 2c]` in its low nibble and `q[n, 2c+1]` in its high
+nibble. The parameter plane is `[N, K/256, 2]`. Row `n` is therefore two contiguous spans:
+`K/2` code bytes at `n*K/2`, and `K/64` parameter bytes at `code_plane_bytes + n*K/64`.
+
+Layout decoding must recover every code and the exact bits of both binary16 words, including
+sign, signed zero and subnormals. The layouts never decode the affine weight.
+
+## 8. `raw-bytes-v1`
 
 `raw-bytes-v1` is a required-resource encoding, not a tensor layout. Its enclosing object payload is
 the resource byte string itself:
@@ -364,7 +403,7 @@ trailing padding. The resource object's JSON `bytes` is its exact nonzero length
 returns the complete span unchanged. A model contract assigns a resource name and interprets those
 bytes; the common encoding does not infer that meaning from the name.
 
-## 8. Decode boundary
+## 9. Decode boundary
 
 Layout decoding yields only persistent logical words:
 
@@ -376,6 +415,8 @@ Layout decoding yields only persistent logical words:
 - `blockscale-k16-m128x4-v1` yields the packed E2M1 words, natural E4M3FN group-scale words, and
   matrix-level FP32 weight divisor;
 - `expert-plane-row-major-v1` yields one natural-order expert code or scale plane;
+- `affine-n8-k128-v1` and `affine-row-v1` yield the natural `[N,K]` unsigned 4-bit codes and
+  the `[N,K/G]` binary16 scale and offset or minimum words;
 - `raw-bytes-v1` yields the enclosing resource bytes.
 
 Dequantized values follow the reconstruction rule in `tensor-formats.md`. This document does

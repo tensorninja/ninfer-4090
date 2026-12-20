@@ -117,8 +117,10 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void vision_attention_flash_kerne
     constexpr int PVNt          = D / 8;
     constexpr int PVKs          = Bc / 16;
     constexpr int RowBytes      = Dp * static_cast<int>(sizeof(__nv_bfloat16));
-    constexpr float ScaleLog2E =
-        (D == 64 ? 0.125f : 0.11785113019775792073f) * 1.4426950408889634074f;
+    constexpr float ScaleLog2E  = (D == 64   ? 0.125f
+                                   : D == 96 ? 0.10206207261596575f
+                                             : 0.11785113019775792073f) *
+                                 1.4426950408889634074f;
     constexpr unsigned FullMask = 0xffffffffu;
 
     VisionAttentionTile tile;

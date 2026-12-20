@@ -105,10 +105,11 @@ intermediate artifacts are excluded unless requested or themselves the deliverab
 ## Current product contract
 
 NInfer is a from-scratch C++/CUDA inference engine for maximum single-GPU inference performance on
-a small set of explicitly registered checkpoint artifacts from three model families. The Qwen3.8
+a small set of explicitly registered checkpoint artifacts from four model families. The Qwen3.8
 family registers `qwen3.8-27b/groupwise-int`, `qwen3.8-27b/nvfp4`, and
 `qwen3.6-35b-a3b/groupwise-int`; the Inkling2 family registers `inkling-2-mini/native`; the Qwen4
-family registers `qwen4-35b-a3b/groupwise-int`. This fork
+family registers `qwen4-35b-a3b/groupwise-int`; the Muse Glimmer family registers
+`muse-glimmer-1.5-30b/int4`. This fork
 is compiled for `sm_89` and tuned and measured on NVIDIA GeForce RTX 4090; `CMakeLists.txt`
 rejects any other `CMAKE_CUDA_ARCHITECTURES`. The Qwen `nvfp4` identity remains registered and its
 artifact contracts remain authoritative, but its NVFP4 A4 execution requires Blackwell FP4 tensor
@@ -133,8 +134,8 @@ checkpoint advertises 1,048,576. Inkling LoRA uses the pinned vLLM attention sit
 On NVFP4 and MXFP8 experts, `w13` reads the BF16 input before quantization and adds its delta to
 FP32 gate/up before softcapped SwiGLU. `w2` reads BF16 SiTU·γ before re-quantization and adds its
 delta to the FP32 down output.
-The current decision adapters are `inkling-2-mini-decision-2`, `qwen3.8-27b-decision-2` and
-`qwen4-35b-a3b-decision-1`.
+The current decision adapters are `inkling-2-mini-decision-2`, `qwen3.8-27b-decision-2`,
+`qwen4-35b-a3b-decision-1` and `muse-glimmer-1.5-30b-decision-1`.
 MTP and DFlash remain out of scope for Inkling.
 
 The Qwen4-35B-A3B target runs Text, image/video Vision (`on`, `dynamic` or Auto), MTP from its own
@@ -159,6 +160,30 @@ corrected main layers. The trained adapters are the generative `qwen4-35b-a3b-ca
 decision adapter `qwen4-35b-a3b-decision-1` and the embedding adapter `qwen4-35b-a3b-embedding-1`.
 DFlash is outside the Qwen4 product.
 
+The Muse Glimmer 1.5 30B target runs Meta's INT4 QAT checkpoint as trained: 52 dense layers (39
+sliding-window RoPE layers and 13 global NoPE layers), `fractional_q4` group-256 weights with an
+FP16 scale and fractional offset, BF16(1+w) centered norms, and per-token symmetric INT8
+activations at every projection input in every phase. That activation codec is the model's
+semantics, not the group-64 `AllowA8` profile, and no `LinearPolicy` selects it. It runs Text,
+image/video Vision (`on`, `dynamic` or Auto, with or without the assistant), DFlash-2 with its INT4
+assistant (`--spec dflash`, `K` in 1..15, full output head; 15 recommended at one to four lanes and
+7 at eight), prefix reuse, tiered L1/L2/L3 continuation reuse, CLI, OpenAI/Anthropic serving with
+its recipient-framed tool calls and reasoning efforts `low` to `xhigh` (thinking cannot be turned
+off), the Python module, and measurement through the same public Engine route. Its global KV is
+`fq4g32` (the checkpoint's trained fractional Q4 group-32 codec) by default, or BF16; the Engine
+rejects every other KV mode. Its context is 262,144 positions by default, and `--max-context`
+addresses up to 1,048,576 for one session. Its Text Program is qualified on both KV storages
+against the trained-profile FP32 oracle on the decoded artifact. It serves generative, decision and
+embedding LoRA adapters on eight sites in every layer: `self_attn.q_proj`, `k_proj`, `v_proj`,
+the attention output gate `self_attn.gate_proj` and `o_proj`, and `mlp.gate_proj`, `up_proj` and
+`down_proj`. Each site reads the BF16 projection input before the per-token INT8 codec and adds
+its delta before the output's BF16 rounding; the FFN gate and up deltas add to FP32 gate and up
+before SwiGLU. `embed_tokens`, `lm_head`, the norms, the assistant and Vision carry no site.
+DFlash-2 runs with adapters: the assistant drafts on base weights from the corrected target taps,
+and verify applies each row's adapter. The trained adapters are the test adapter `caveman-1` and
+the decision adapter `muse-glimmer-1.5-30b-decision-1`; no trained Muse embedding adapter exists
+yet. MTP and DSpark are outside its product.
+
 On Qwen4, `Engine::weight_table()` lends in-process callers read-only views of frozen device
 and mapped-host weights, including the PLE table. With Vision and MTP off, the planes match
 the training-base export. Other packages return an empty span. With
@@ -177,9 +202,10 @@ Python only. `return_routes` forces cold prefill and consumes the final draw in 
 same flags, on an Engine the module shares, so a trainer and the server use one copy of the
 weights. `docs/python.md` owns the module interface.
 
-Inkling 2 Mini, Qwen3.8-27B and Qwen4-35B-A3B discover externally trained LoRA adapters at
-startup in `--lora-dir`. Requests select an adapter by name. The pool is unbounded and costs no
-device memory of its own. `--lora-slots` fixes the number of device slabs. Each covers the union
+Inkling 2 Mini, Qwen3.8-27B, Qwen4-35B-A3B and Muse Glimmer 1.5 30B discover externally trained
+LoRA adapters at startup in `--lora-dir`. Requests select an adapter by name. The pool is
+unbounded and costs no device memory of its own. `--lora-slots` fixes the number of device slabs.
+Each covers the union
 of the pool's sites at its highest rank; admission swaps the least recently used unpinned
 occupant when needed. Adapter training, target profiles, corpora and training reports live
 outside this repository.
@@ -188,10 +214,11 @@ within the original slot profile after earlier requests on it finish. The new SH
 continuation state. Merging into base weights, discovering new names after startup and adapters for
 `qwen3.6-35b-a3b` are outside the current product.
 
-Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B answer decisions through OpenAI's
-`POST /v1/decisions` and TypeSafe's System One API with kev's semantics. OpenAI accepts the GA
-request contract: text, `input_json`, conversation and tool history rendered with each family's
-chat template (Qwen4's native encoder with effort off),
+Qwen3.8-27B, Inkling 2 Mini, Qwen4-35B-A3B and Muse Glimmer 1.5 30B answer decisions through
+OpenAI's `POST /v1/decisions` and TypeSafe's System One API with kev's semantics. OpenAI accepts
+the GA request contract: text, `input_json`, conversation and tool history rendered with each
+family's chat template (Qwen4's native encoder with effort off, Muse's after its compact system
+turn),
 question-instruction images, inline or public HTTP(S) images in input order (with Vision enabled
 at startup), up to 400 questions, and prompt-cache breakpoints, key and options backed by
 partial-state aliases. The decision adapters are qualified only on user-only states with state
@@ -205,9 +232,11 @@ still rejects decision adapters. `jev-latest` is a TypeSafe-only alias, and ther
 `gpt-6-luna` alias. OpenAI compatibility does not promise Luna outputs, image preprocessing,
 confidence calibration, or refusal policy: there is no trained refusal detector or fabricated refusal.
 Inkling accepts and ignores `detail`: images keep their native resolution with padding to multiples
-of 40 pixels. Qwen uses explicit detail profiles: low-area resize, native high/auto resize, and original
-pixels with trailing replicated-edge padding. Capacity limits reject rather than silently downgrade
-an image. Image execution support does not qualify a text-trained adapter's image-task accuracy.
+of 40 pixels. Muse also ignores `detail`: images go through its processor as in chat, and the
+distinct question images of one decision share 4,096 visual rows. Qwen uses explicit detail
+profiles: low-area resize, native high/auto resize, and original pixels with trailing
+replicated-edge padding. Capacity limits reject rather than silently downgrade an image. Image
+execution support does not qualify a text-trained adapter's image-task accuracy.
 Both APIs reject overlong states by default. Only TypeSafe supports opt-in state truncation,
 with the original and used token counts on every answer in that mode. OpenAI reports prefill-only
 usage. `docs/serving.md` owns the exact wire contracts.
@@ -222,41 +251,54 @@ codec. A Qwen4 decision state opens with `<|fim_prefix|>` and the native encoder
 system preamble, user-only states included. Its pointer head reads the final mixer's output,
 since Qwen4 has no final norm. Qwen4 decisions run A16 and eagerly, never in a CUDA Graph or with
 MTP, and are held to the plain-prefill BF16 floor against the Qwen4 FP32 reference, not to kev's
-tolerance. Decision
-training, its corpus and the engine-agnostic System One probe live outside this repository; kev's
-`/permute` and `/separate` endpoints and decisions on `qwen3.6-35b-a3b` are outside the product.
+tolerance. A Muse decision state opens with `<|begin_of_text|>` and the template's identity line as
+its system turn; the other delimiters are reserved special tokens 200009-200012. Its pointer head
+reads the final norm. Muse decisions run the model's W4A8 profile eagerly, never in a CUDA Graph or
+with DFlash-2, and are held to the cold-prefill floor against the Muse trained-profile FP32
+reference. Decision training, its corpus and the engine-agnostic System One probe live outside
+this repository; kev's `/permute` and `/separate` endpoints and decisions on `qwen3.6-35b-a3b`
+are outside the product.
 
-Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B also answer OpenAI `POST /v1/embeddings` with an
+Qwen3.8-27B, Inkling 2 Mini, Qwen4-35B-A3B and Muse Glimmer 1.5 30B also answer OpenAI
+`POST /v1/embeddings` with an
 embedding adapter: a LoRA adapter plus a linear head `[D, hidden]` with bias (converted with
 `--embedding-head`), in the same pool and slots as the other adapters and selected by its pool
 name. An embedding is a
 prefill-only request on the decision route. The state is the family's system turn holding the
 instruction (the adapter's `default_instruction` when the request names none), then the user-turn
 opener. Qwen4 puts its native encoder's effort-off system preamble before both, so its state opens
-like the encoder's own transcript. Each text or image item is a branch that continues the state
-alone and ends with end-of-turn and the pooling token (Qwen `<|endoftext|>`, Inkling EOS 200006).
+like the encoder's own transcript; Muse puts `<|begin_of_text|>` before both. Each text or image
+item is a branch that continues the state alone and ends with end-of-turn and the pooling token
+(Qwen `<|endoftext|>`, Inkling EOS 200006, Muse `<|end_of_text|>` 200001).
 Every family kev-v1 escapes caller text and tokenizes it with added-token parsing. The head
 reads the final-norm hidden state there (on Qwen4, which has no final norm, the final mixer's
 output), and the host truncates to the requested Matryoshka width and L2-normalizes in FP64.
 Qwen3.8 runs embedding passes in `TextPhase::Embedding`, which admits the INT8 activation routes
 of prefill; Inkling keeps its native A4/A8 experts; Qwen4 runs A16, eagerly, without MTP, and is
-held to the plain-prefill BF16 floor against the Qwen4 FP32 reference like its decisions. Image
+held to the plain-prefill BF16 floor against the Qwen4 FP32 reference like its decisions; Muse runs
+its W4A8 profile, eagerly, without DFlash-2, and is held to the cold-prefill floor like its
+decisions. A head has at most the hidden width of rows: up to 6,656 on Muse, whose planned adapter
+uses 4,096 with Matryoshka widths 64 to 4,096. Image
 items follow the Decisions image policy. Embeddings use no prefix reuse or continuation cache, the
 lane retains nothing, and limits reject rather than truncate. There is no CLI embedding command,
 and `qwen3.6-35b-a3b` serves no embeddings. Embedding training lives outside this repository.
 
-KV storage is selected at startup from BF16, INT8, and the Hadamard-rotated codecs (`rk8v4`,
-`rk4v4`, and `rk2v4-e8` with E8-root keys); every packed 4-bit plane uses one midrise codec.
-`rk4v4` is the shipping default and serves Qwen3.8-27B's full native 262,144-token context on
-24 GB. Qwen4-35B-A3B refuses `rk2v4-e8` at startup.
+KV storage is selected at startup from BF16, INT8, the Hadamard-rotated codecs (`rk8v4`,
+`rk4v4`, and `rk2v4-e8` with E8-root keys), and `fq4g32`; every packed 4-bit rotated plane uses one
+midrise codec. An omitted choice selects the package default. `rk4v4` is the shipping choice for
+the Qwen and Inkling targets and serves Qwen3.8-27B's full native 262,144-token context on 24 GB.
+Qwen4-35B-A3B refuses `rk2v4-e8` at startup. `fq4g32` is Muse Glimmer's trained fractional Q4
+group-32 codec and its default; it is never an alias of `rk4v4`, and only Muse Glimmer accepts it.
+Muse Glimmer accepts `fq4g32` and BF16 only.
 
 Vision is selected at startup with `--vision off|on|dynamic`. An unspecified mode
-(`VisionMode::Auto`) resolves once at Engine startup. It is `off` with DFlash, for a package
-without `supports_dynamic_vision` (Qwen3.6-35B-A3B), or for an artifact without Vision weights. It
+(`VisionMode::Auto`) resolves once at Engine startup. It is `off` with the text-only Qwen DFlash,
+for a package without `supports_dynamic_vision` (Qwen3.6-35B-A3B), or for an artifact without
+Vision weights. Muse Glimmer declares Vision with DFlash-2, so its Auto mode ignores the assistant. It
 is `dynamic` when the lease and an image prompt fit the planned KV pool, and `on` otherwise. An
 explicit mode is honored exactly. `LoadSummary` and the startup log report the mode and the
 reason. `on` keeps the encoder weights and workspace on the GPU. `dynamic`, on Qwen3.8-27B,
-Qwen4-35B-A3B and Inkling 2 Mini only, pins the encoder weights in host RAM and, while an uncached
+Qwen4-35B-A3B, Inkling 2 Mini and Muse Glimmer 1.5 30B only, pins the encoder weights in host RAM and, while an uncached
 image is encoded, leases the KV pool's tail pages through a second fixed VMM mapping. No captured
 graph address or block-table entry moves, and text can reclaim the whole pool between leases
 (`docs/maintainer/paged-kv-cache.md`).
@@ -318,10 +360,20 @@ dimensions, model view, LoRA site table, and three leaf families. The Qwen4 fami
 depend on Qwen3.8 family types; both use the shared Qwen-VL code in `src/targets/qwen_vl` and
 `src/media/qwen_vl`.
 
-The normal build enables Qwen3.8-27B, Inkling 2 Mini and Qwen4-35B-A3B
-(`NINFER_BUILD_QWEN4_35B_A3B`, default ON) and disables Qwen3.6-35B-A3B
+The Muse Glimmer 1.5 30B package is the one compile-time Variant of the identity-free Muse Glimmer
+family runtime, split the same way: the family owns the frontend (its native chat encoder,
+reasoning strengths and recipient-framed output), `SequencePlan`/`RequestPlan`/`Program<Variant>`,
+the Text, Vision, DFlash-2 and decision schedules (embeddings included), adapter selection, lane
+state transactions (sliding rings, turn checkpoint, assistant context rings and pending verify
+rows), the dynamic Vision lease, the continuation image, workspace composition, and CUDA Graph
+capture/replay; the package owns its identity, binder, dimensions, model view, LoRA site table,
+and three leaf families. The family depends on no Qwen or Inkling family type.
+
+The normal build enables Qwen3.8-27B, Inkling 2 Mini, Qwen4-35B-A3B
+(`NINFER_BUILD_QWEN4_35B_A3B`, default ON) and Muse Glimmer 1.5 30B
+(`NINFER_BUILD_MUSE_GLIMMER_1_5_30B`, default ON) and disables Qwen3.6-35B-A3B
 (`NINFER_BUILD_QWEN3_6_35B_A3B`, default OFF). Explicit CMake package options compose any non-empty
-subset of the four packages into the closed registry; a build with no package is invalid. A
+subset of the five packages into the closed registry; a build with no package is invalid. A
 family's sources compile only when one of its packages is enabled.
 
 ## Engineering priorities
@@ -371,8 +423,9 @@ routing map, not a mandatory reading list:
   binding;
 - `docs/maintainer/inkling-2-mini-model.md`: Inkling 2 Mini mathematics, dimensions, state,
   DSpark and Vision semantics, the family runtime's realization, and Program qualification;
-- `docs/maintainer/qwen3.8-27b-lora-adapters.md`, `inkling-2-mini-lora-adapters.md` and
-  `qwen4-35b-a3b-lora-adapters.md`: adapter formats and sites, decision and embedding heads,
+- `docs/maintainer/qwen3.8-27b-lora-adapters.md`, `inkling-2-mini-lora-adapters.md`,
+  `qwen4-35b-a3b-lora-adapters.md` and `muse-glimmer-1.5-30b-lora-adapters.md`: adapter formats
+  and sites, decision and embedding heads,
   layouts and qualification, the weights the request types share, and the training hand-off;
 - `tools/reference/inkling2_mini`: the independent FP32 Inkling numerics oracle for Text, DSpark,
   Vision, decisions and embeddings;
@@ -383,6 +436,14 @@ routing map, not a mandatory reading list:
 - `tools/reference/qwen4_35b_a3b`: the independent FP32 Qwen4 numerics oracle at the pinned
   transformers commit, with `tools/parity/qwen4_35b_a3b` scoring NInfer, decoded-artifact arms
   and served decisions and embeddings against it;
+- `docs/maintainer/muse-glimmer-1.5-30b-artifact.md`: the Muse Glimmer 1.5 30B inventory,
+  conversion, verification and binding;
+- `docs/maintainer/muse-glimmer-1.5-30b-model.md`: Muse Glimmer mathematics, dimensions, state,
+  quantization semantics (per-token INT8, `fractional_q4`, `fq4g32`, BF16(1+w) norms), DFlash-2
+  and Vision semantics, the family runtime's realization, and Program qualification;
+- `tools/reference/muse_glimmer_1_5_30b`: the independent FP32 Muse Glimmer numerics oracle for
+  Text, DFlash-2 and Vision, with `tools/parity/muse_glimmer_1_5_30b` scoring Program logits,
+  Vision features, post-media text and served decisions and embeddings against it;
 - `docs/maintainer/op-development.md`: Op admission, contracts, implementation ownership,
   qualification, and performance evidence rules;
 - `docs/maintainer/linear-benchmark.md` and `replayssm-gdn.md`: registered linear suites, the
@@ -462,14 +523,27 @@ them, but must update the corresponding active authorities and affected implemen
   implementation. Its Ops (PLE lookup and mixing, the gated hyper-connection residual, the QSA
   indexer and sparse grouped-query attention, with their segmented decision-branch forms) live in
   `src/ops`.
+- `src/targets/muse_glimmer` owns the identity-free Muse Glimmer family: the native chat encoder
+  (no template runtime), reasoning strengths, sampling defaults and the recipient-framed output
+  session; media placeholder expansion; decision state rendering, delimiter names, the embedding
+  framing and the `final_norm` readout name; the semantic model-view schema; the Program with its
+  Text, Vision, DFlash-2 and decision schedules (embeddings included), adapter selectors, lane
+  state, the dynamic Vision lease and session, workspace and CUDA Graphs (with switched base and
+  LoRA sides); the Vision tower `VisionEncoder<Variant>`; and the continuation image codec with its
+  decision-state kind. Like `qwen3_8`, it has no identity, binder, or leaf implementation. Its Ops
+  (fractional Q4 affine linears with per-token INT8 activations and their LoRA epilogue and fused
+  SwiGLU forms, head-128 global and sliding GQA with the `fq4g32` codec and their segmented
+  decision-branch forms, the Q/K norm-RoPE prologue, matched Top64 speculative acceptance, the
+  Vision window and affine group-32 linears) live in `src/ops`.
 - `src/targets/<package>` owns its registered checkpoint identities, storage profiles, binder,
   `LoadedModel`, configuration, populated family model-view values and private leaf payloads,
   diagnostics, graph frontier values, and exactly three execution-leaf families. The Qwen3.8 and
   Qwen4 packages' leaves are attention projection, GDN projection/control, and post-mixer (for
   `qwen4_35b_a3b`, the router, routed experts and the sigmoid-gated shared expert).
   `inkling2_mini`'s are attention projection (including the byte ranges its decode schedule
-  prefetches into L2), loop controller, and post-mixer (router plus block-scaled experts). A
-  package aliases and
+  prefetches into L2), loop controller, and post-mixer (router plus block-scaled experts).
+  `muse_glimmer_1_5_30b`'s are attention projection, dense FFN, and the DFlash-2 assistant
+  projections. A package aliases and
   instantiates the family runtime types; it does not own a copied Program, Text/Vision/speculative
   schedule, workspace composition, state transaction, or graph-capture algorithm. Leaf Ops remain
   implemented under `src/ops`.
@@ -480,7 +554,8 @@ them, but must update the corresponding active authorities and affected implemen
   descriptor resolution. Candidate selection, retained-lane (L1) policy, publication workers, and
   rollback handling belong to `src/runtime/engine`. The serialization, compatibility, preflight,
   and import/export of actual continuation state belong to the family (`src/targets/qwen3_8`,
-  `src/targets/qwen4` or `src/targets/inkling2`), which owns its image kinds and version; the Qwen
+  `src/targets/qwen4`, `src/targets/inkling2` or `src/targets/muse_glimmer`), which owns its image
+  kinds and version; the Qwen
   families write their container segments through the core `state_image` codec and their prefix
   segment through `src/targets/qwen_vl`. The cache moves opaque images and never
   interprets model state.
@@ -496,6 +571,9 @@ them, but must update the corresponding active authorities and affected implemen
 - `src/media/qwen_vl` owns Qwen-VL host preprocessing: the processor configuration, image and
   video resize into merger-ordered patches, each item's preprocessing identity, and the Vision
   budgets. Like `src/media/decode`, it knows nothing of prompts or tokens.
+- `src/media/muse_glimmer` owns Muse Glimmer host preprocessing: processor validation, Lanczos
+  resize and grid selection, video frame sampling and temporal pairing, raster patch packing, and
+  each temporal group's identity. It also knows nothing of prompts or tokens.
 - `src/media/decode` consumes already-owned bytes. URL/path/data acquisition belongs to
   `src/product/media_acquire`, CLI, or serving and is not linked into a target.
 - `src/product/prompt_input` owns the shared product-side JSON/message-to-owning-input adapter.
@@ -512,11 +590,12 @@ them, but must update the corresponding active authorities and affected implemen
   error shape, field checks, body parse and image sources shared by OpenAI Decisions and
   Embeddings. `src/serve/openai_embeddings_service` owns the route, admission, errors and
   accounting, on the same public Engine route, adapter pool, bounded FIFO and slots.
-- `tools/convert/qwen3_8_27b`, `tools/convert/inkling2_mini` and `tools/convert/qwen4_35b_a3b`
-  each own their package's LoRA conversion and its heads; `tools/convert/common/decision_head.py`
-  owns the decision-head hand-off they share. `src/ops/lora` owns the linear low-rank
-  correction, `block_scaled_experts` the routed per-expert correction, `gdn_gating_proj` and
-  `sparse_moe` the Qwen4 GDN control and shared-expert corrections, and `src/ops/pointer_head`
+- `tools/convert/qwen3_8_27b`, `tools/convert/inkling2_mini`, `tools/convert/qwen4_35b_a3b` and
+  `tools/convert/muse_glimmer_1_5_30b` each own their package's LoRA conversion and its heads;
+  `tools/convert/common/decision_head.py` owns the decision-head hand-off they share.
+  `src/ops/lora` owns the linear low-rank correction, `block_scaled_experts` the routed per-expert
+  correction, `gdn_gating_proj` and `sparse_moe` the Qwen4 GDN control and shared-expert
+  corrections, `affine_linear` the Muse projection corrections, and `src/ops/pointer_head`
   the decision readout and the embedding-head projection. The adapter pool and its device slots
   are package-owned persistent state, and serving
   owns the model-name route table. The family Program drives `runtime::lora::SlotResidency` with
@@ -534,7 +613,11 @@ them, but must update the corresponding active authorities and affected implemen
   corpus and Vision comparisons in `tools/parity/inkling2_mini`. For Qwen4 they are
   `tools/convert/qwen4_35b_a3b` (calibration, conversion and LoRA conversion), the FP32 oracle
   `tools/reference/qwen4_35b_a3b`, and the resident weight check and quality, artifact-arm,
-  Vision, decision and embedding scoring in `tools/parity/qwen4_35b_a3b`.
+  Vision, decision and embedding scoring in `tools/parity/qwen4_35b_a3b`. For Muse Glimmer they
+  are `tools/convert/muse_glimmer_1_5_30b` (conversion, verification and LoRA conversion), the
+  FP32 Text, DFlash-2 and Vision oracles `tools/reference/muse_glimmer_1_5_30b`, and the logit,
+  Vision, post-media, decision and embedding scoring and frontend fixtures in
+  `tools/parity/muse_glimmer_1_5_30b`.
   `tools/convert/qwen_vl` holds the attention, draft-head and Vision conversion code both Qwen
   families share.
 
@@ -606,6 +689,13 @@ decision or embedding route's median readout relL2 must stay within 1.15 times t
 prefill of the same sequences. That
 floor comes from BF16 residual rounding that flips MoE top-8 routes, so kev's 0.03 tolerance is
 not a Qwen4 BF16 target, and a trained head's probability floor must be measured on its own.
+Muse's per-token INT8 activations are model semantics, not `AllowA8`, so its decision and
+embedding states and branches run the same W4A8 profile as chat prefill and its leaves ignore the
+phase. Its served readout is held to the cold-prefill floor the same way: against the Muse
+trained-profile FP32 reference, each route's median readout relL2 must stay within 1.15 times that
+of one cold prefill of the same sequences. That floor comes from BF16 rounding that flips INT8
+activation codes over 52 layers: one cold prefill sits 0.41-0.47 from FP32 at the decision
+readouts, and two cold prefills at different chunk sizes sit 0.37-0.46 apart.
 
 Prefix reuse and continuation restore reproduce the input semantics of full prefill, not its
 arithmetic. They decompose a prompt into different prefill calls, so Qwen's FP32 GDN recurrence

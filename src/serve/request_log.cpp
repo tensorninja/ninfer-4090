@@ -64,6 +64,7 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) noexcept {
     if (storage == ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64) { return "rk8v4"; }
     if (storage == ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64) { return "rk4v4"; }
     if (storage == ninfer::KvCacheStorage::RK2V4E8) { return "rk2v4-e8"; }
+    if (storage == ninfer::KvCacheStorage::FractionalQ4Group32) { return "fq4g32"; }
     return "int8-group64";
 }
 
@@ -863,7 +864,7 @@ std::string format_server_start_json(
     // The discovered adapter pool, so a replayed log can name and classify every selectable
     // adapter even when no request used one, and the System One surface it serves.
     record["adapters"]  = adapter_inventory_json(load, public_model_id);
-    record["systemone"] = systemone_json(load, systemone_binding, options.kv_cache);
+    record["systemone"] = systemone_json(load, systemone_binding, memory.kv_cache);
     record["engine"]    = Json{
            {"device", options.device},
            {"max_context", options.max_context},
@@ -878,7 +879,7 @@ std::string format_server_start_json(
            {"merge_window_us", options.merging.window_us},
            {"prefill_chunk", options.prefill_chunk},
            {"log_stats_interval_ms", options.log_stats_interval_ms},
-           {"kv_cache", kv_cache_name(options.kv_cache)},
+           {"kv_cache", kv_cache_name(memory.kv_cache)},
            {"vision", ninfer::product::vision_mode_name(load.vision_mode)},
            {"vision_reason", load.vision_mode_reason},
            {"cuda_graph", options.use_cuda_graph},
@@ -968,8 +969,7 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
              {"tool_calls_incomplete", counts.incomplete},
              {"tool_calls_invalid_arguments", counts.invalid_arguments},
              {"tool_call_discarded_bytes", outcome.tool_call_discarded_bytes}};
-    // queue + restore + prefill decompose the engine-side part of ttft. prepare and vision are
-    // frontend work that precedes submission.
+    // Preparation precedes submission. Vision runs inside prefill but is timed separately.
     record["timings_seconds"] = Json{{"prepare", outcome.metrics.prepare_seconds},
                                      {"ttft", outcome.metrics.ttft_seconds},
                                      {"vision", outcome.metrics.vision_seconds},
@@ -979,6 +979,10 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
                                      {"prefill", outcome.metrics.prefill_seconds},
                                      {"decode", outcome.metrics.decode_seconds},
                                      {"total", outcome.metrics.total_seconds}};
+    if (outcome.metrics.encoded_vision_tokens) {
+        record["result"]["encoded_vision_tokens"]  = outcome.metrics.encoded_vision_tokens;
+        record["timings_seconds"]["vision_upload"] = outcome.metrics.vision_upload_seconds;
+    }
     add_suspended_wait(record, outcome.metrics.suspended_wait);
     record["speculative"] = speculative_json(outcome.metrics);
     record["continuation_cache"] = continuation_json(outcome.metrics);

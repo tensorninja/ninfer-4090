@@ -378,8 +378,8 @@ form reads B row `draft_head_token_ids[n]` for output row n, so the draft scores
 token with the same adapted head the target uses. The MTP decoder layer itself carries no adapter
 (§6.7). The single-sequence MTP bridge binds the request's adapter the way a prefill chunk does, and
 the batched MTP round binds one per-lane selector for its verify and draft calls. The DFlash
-drafter reads the base embedding and output head and has no LoRA form, so the Engine, the CLI and
-the server refuse `--spec dflash` with a LoRA directory at startup.
+drafter reads the base embedding and output head and has no LoRA form, so the Engine refuses
+`--spec dflash` with a LoRA directory at startup, and the CLI and the server report its error.
 
 A Vision placeholder column first gathers its placeholder token's corrected row and then
 `ops::scatter` overwrites the whole column with the Vision embedding. HF computes

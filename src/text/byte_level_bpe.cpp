@@ -3,6 +3,7 @@
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
+#include <utf8proc/utf8proc.h>
 
 #include <algorithm>
 #include <array>
@@ -275,6 +276,10 @@ void merge_added_tokens_decoder(const Json& root, std::string_view label,
                                 const std::unordered_set<int>& occupied_vocab_ids,
                                 const std::unordered_map<std::string, int>& occupied_vocab_tokens,
                                 std::vector<AddedToken>& tokens) {
+    // Transformers' tokenizers backend stores the complete added-token table in tokenizer.json.
+    if (!root.contains("added_tokens_decoder") && root.value("backend", "") == "tokenizers") {
+        return;
+    }
     const Json& decoder = require_object_field(root, "added_tokens_decoder", label);
     std::unordered_map<int, std::size_t> token_by_id;
     std::unordered_map<std::string, int> token_by_content;
@@ -435,16 +440,65 @@ std::size_t span_end_offset(std::string_view text, const std::vector<uni::Codepo
     return spans.at(end).offset;
 }
 
-std::vector<std::string_view> qwen_split_words(std::string_view text) {
+bool uses_o200k(const Json& root) {
+    constexpr std::string_view pattern =
+        R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|)"
+        R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|)"
+        R"(\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+    const Json::json_pointer path("/pre_tokenizer/pretokenizers/0/pattern/Regex");
+    return root.contains(path) && root.at(path) == pattern;
+}
+
+// The first two o200k alternatives are prefix? U* L+ and prefix? U+ L*. The two classes
+// overlap on marks and uncased letters. If the greedy U* left no L, backtrack to the
+// rightmost overlap before trying the second alternative.
+std::size_t o200k_word_end(std::span<const uni::CodepointSpan> spans, std::size_t i) {
+    const auto overlap = [](utf8proc_category_t category) {
+        return category == UTF8PROC_CATEGORY_LM || category == UTF8PROC_CATEGORY_LO ||
+               category == UTF8PROC_CATEGORY_MN || category == UTF8PROC_CATEGORY_MC ||
+               category == UTF8PROC_CATEGORY_ME;
+    };
+    const auto upper = [overlap](int cp) {
+        const auto category = utf8proc_category(cp);
+        return category == UTF8PROC_CATEGORY_LU || category == UTF8PROC_CATEGORY_LT ||
+               overlap(category);
+    };
+    const auto lower = [overlap](int cp) {
+        const auto category = utf8proc_category(cp);
+        return category == UTF8PROC_CATEGORY_LL || overlap(category);
+    };
+    std::size_t start = i;
+    if (is_non_newline_non_letter_non_number(spans[i].value) && i + 1 < spans.size() &&
+        is_letter_or_mark(spans[i + 1].value)) {
+        ++start;
+    }
+    std::size_t end = start;
+    while (end < spans.size() && upper(spans[end].value)) { ++end; }
+    const std::size_t pivot = end;
+    while (end < spans.size() && lower(spans[end].value)) { ++end; }
+    if (end != pivot) { return end; }
+    while (end > i && !lower(spans[end - 1].value)) { --end; }
+    return end > i ? end : pivot;
+}
+
+std::vector<std::string_view> split_words(std::string_view text, bool o200k) {
     const std::vector<uni::CodepointSpan> spans =
         uni::utf8_codepoints(text, "BytePairTokenizer::encode input");
+    // Oniguruma's Unicode \s also includes NEXT LINE, a control rather than a separator.
+    const auto whitespace = [o200k](int ch) {
+        return uni::is_whitespace(ch) || (o200k && ch == 0x85);
+    };
+    const auto punctuation = [o200k, whitespace](int ch) {
+        if (o200k) { return !whitespace(ch) && !uni::is_letter(ch) && !uni::is_number(ch); }
+        return is_non_space_non_letter_mark_number(ch);
+    };
     std::vector<std::string_view> words;
     for (std::size_t i = 0; i < spans.size();) {
         const std::size_t begin_offset = spans[i].offset;
         const std::int32_t cp          = spans[i].value;
 
-        if (cp == '\'') {
-            constexpr std::string_view suffixes[] = {"s", "t", "re", "ve", "m", "ll", "d"};
+        constexpr std::string_view suffixes[] = {"s", "t", "re", "ve", "m", "ll", "d"};
+        if (!o200k && cp == '\'') {
             for (std::string_view suffix : suffixes) {
                 if (ascii_ci_matches(text, begin_offset + 1, suffix)) {
                     std::size_t end = i + 1;
@@ -464,8 +518,23 @@ std::vector<std::string_view> qwen_split_words(std::string_view text) {
             (is_non_newline_non_letter_non_number(cp) && i + 1 < spans.size() &&
              is_letter_or_mark(spans[i + 1].value))) {
             std::size_t end = i;
-            if (!is_letter_or_mark(spans[end].value)) { ++end; }
-            while (end < spans.size() && is_letter_or_mark(spans[end].value)) { ++end; }
+            if (o200k) {
+                end = o200k_word_end(spans, i);
+                if (end < spans.size() && spans[end].value == '\'') {
+                    for (auto suffix : suffixes) {
+                        // U+017F (long s) also matches the case-insensitive 's alternative.
+                        if (ascii_ci_matches(text, spans[end].offset + 1, suffix) ||
+                            (suffix == "s" && end + 1 < spans.size() &&
+                             spans[end + 1].value == 0x17f)) {
+                            end += 1 + suffix.size();
+                            break;
+                        }
+                    }
+                }
+            } else {
+                if (!is_letter_or_mark(spans[end].value)) { ++end; }
+                while (end < spans.size() && is_letter_or_mark(spans[end].value)) { ++end; }
+            }
             words.emplace_back(
                 text.substr(begin_offset, span_end_offset(text, spans, end) - begin_offset));
             i = end;
@@ -473,30 +542,35 @@ std::vector<std::string_view> qwen_split_words(std::string_view text) {
         }
 
         if (uni::is_number(cp)) {
-            words.emplace_back(text.substr(begin_offset, spans[i].length));
-            ++i;
-            goto next_word;
-        }
-
-        if ((cp == ' ' && i + 1 < spans.size() &&
-             is_non_space_non_letter_mark_number(spans[i + 1].value)) ||
-            is_non_space_non_letter_mark_number(cp)) {
-            std::size_t end = i;
-            if (spans[end].value == ' ') { ++end; }
-            while (end < spans.size() && is_non_space_non_letter_mark_number(spans[end].value)) {
+            std::size_t end = i + 1;
+            while (o200k && end < spans.size() && end < i + 3 && uni::is_number(spans[end].value)) {
                 ++end;
             }
-            while (end < spans.size() && is_newline(spans[end].value)) { ++end; }
             words.emplace_back(
                 text.substr(begin_offset, span_end_offset(text, spans, end) - begin_offset));
             i = end;
             goto next_word;
         }
 
-        if (uni::is_whitespace(cp)) {
+        if ((cp == ' ' && i + 1 < spans.size() && punctuation(spans[i + 1].value)) ||
+            punctuation(cp)) {
+            std::size_t end = i;
+            if (spans[end].value == ' ') { ++end; }
+            while (end < spans.size() && punctuation(spans[end].value)) { ++end; }
+            while (end < spans.size() &&
+                   (is_newline(spans[end].value) || (o200k && spans[end].value == '/'))) {
+                ++end;
+            }
+            words.emplace_back(
+                text.substr(begin_offset, span_end_offset(text, spans, end) - begin_offset));
+            i = end;
+            goto next_word;
+        }
+
+        if (whitespace(cp)) {
             std::size_t run_end      = i;
             std::size_t last_newline = std::string_view::npos;
-            while (run_end < spans.size() && uni::is_whitespace(spans[run_end].value)) {
+            while (run_end < spans.size() && whitespace(spans[run_end].value)) {
                 if (is_newline(spans[run_end].value)) { last_newline = run_end; }
                 ++run_end;
             }
@@ -596,7 +670,7 @@ bool load_normalizer(const Json& root, std::string_view label) {
                                 ".normalizer must be null or {\"type\": \"NFC\"}");
 }
 
-void append_bpe_ids(std::vector<int>& ids, std::string_view text, bool normalize_nfc,
+void append_bpe_ids(std::vector<int>& ids, std::string_view text, bool normalize_nfc, bool o200k,
                     bool has_bpe_merges, const std::unordered_map<std::string, int>& merge_ranks,
                     const std::unordered_map<std::string, int>& token_to_id) {
     if (text.empty()) { return; }
@@ -607,7 +681,7 @@ void append_bpe_ids(std::vector<int>& ids, std::string_view text, bool normalize
 
     std::string composed;
     if (normalize_nfc) { composed = uni::normalize_nfc(text); }
-    for (const std::string_view word : qwen_split_words(normalize_nfc ? composed : text)) {
+    for (const std::string_view word : split_words(normalize_nfc ? composed : text, o200k)) {
         std::vector<std::string> symbols = byte_level_symbols(byte_level_encode(word));
         while (symbols.size() > 1) {
             int best_rank              = std::numeric_limits<int>::max();
@@ -660,6 +734,7 @@ BytePairTokenizer::BytePairTokenizer(TokenizerResources resources) {
             token.special ? TokenKind::Special : TokenKind::Ordinary;
     }
     normalize_nfc_          = load_normalizer(root, tokenizer_label);
+    o200k_                  = uses_o200k(root);
     bpe_merge_ranks_        = load_bpe_merge_ranks(model, tokenizer_label);
     has_bpe_merges_         = true;
     default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
@@ -705,15 +780,15 @@ void BytePairTokenizer::encode_added_token_segments(
 
         if (match_token == nullptr) {
             const std::size_t token_begin = ids.size();
-            append_bpe_ids(ids, text.substr(pos), normalize_nfc_, has_bpe_merges_, bpe_merge_ranks_,
-                           vocab_token_to_id_);
+            append_bpe_ids(ids, text.substr(pos), normalize_nfc_, o200k_, has_bpe_merges_,
+                           bpe_merge_ranks_, vocab_token_to_id_);
             emit(pos, text.size(), token_begin);
             break;
         }
         if (match_pos > pos) {
             const std::size_t token_begin = ids.size();
-            append_bpe_ids(ids, text.substr(pos, match_pos - pos), normalize_nfc_, has_bpe_merges_,
-                           bpe_merge_ranks_, vocab_token_to_id_);
+            append_bpe_ids(ids, text.substr(pos, match_pos - pos), normalize_nfc_, o200k_,
+                           has_bpe_merges_, bpe_merge_ranks_, vocab_token_to_id_);
             emit(pos, match_pos, token_begin);
         }
 
@@ -728,7 +803,7 @@ std::vector<int> BytePairTokenizer::encode(std::string_view text, EncodeOptions 
     if (text.empty()) { return {}; }
     std::vector<int> ids;
     if (!options.parse_added_tokens) {
-        append_bpe_ids(ids, text, normalize_nfc_, has_bpe_merges_, bpe_merge_ranks_,
+        append_bpe_ids(ids, text, normalize_nfc_, o200k_, has_bpe_merges_, bpe_merge_ranks_,
                        vocab_token_to_id_);
         return ids;
     }

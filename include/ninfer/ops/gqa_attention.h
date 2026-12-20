@@ -46,6 +46,20 @@ struct GqaExecutionEnvelope {
  *
  * The logical cache value of a rotated group is H64 applied to its decoded values.
  *
+ * The fractional-Q4-G32 cache (fq4g32, D128 geometry only) encodes each contiguous 32-element
+ * group of K and of V as unsigned 4-bit codes with one FP16 (scale, offset) pair, evaluated in
+ * FP32 from the BF16 source values x:
+ *
+ *   lo, hi     = min_i FP32(x[i]), max_i FP32(x[i])
+ *   span       = hi - lo > 0 ? hi - lo : abs(hi)
+ *   scale_bits = FP16_RNE(max(span / 15, 2^-24));      s = FP32(scale_bits)
+ *   offset_bits= FP16_RNE(lo / s);                     o = FP32(offset_bits)
+ *   code[i]    = clamp(RNE_even(FP32(x[i]) / s - o), 0, 15)
+ *   decode[i]  = (FP32(code[i]) + o) * s
+ *
+ * Code planes store two codes per byte, the even element in the low nibble; the metadata plane
+ * interleaves (scale, offset) FP16 pairs per group (core/paged_kv_layers.h).
+ *
  * A1 and A2 produce identical code and scale bits. The common ideal attention oracle uses BF16 Q
  * and logical cache values (BF16 values for a BF16 cache, the FP32 decode above for INT8-G64 and
  * the rotated caches), then evaluates score dot products, stable softmax, and value reduction in
@@ -81,7 +95,13 @@ gqa_attention_workspace_capacity_bytes(std::int32_t q_heads, DType cache_dtype,
  *   probability   = softmax_x(score)
  *   ideal[:,h,j,b] = sum_x probability[x] * V_cache[b][:,x,kvh].
  *
- * The registered geometries are `[256,24|4,W,B]` group 6 and `[256,16|2,W,B]` group 8.
+ * The registered geometries are `[256,24|4,W,B]` group 6, `[256,16|2,W,B]` group 8, and
+ * `[128,32|2,W,B]` group 16. D128 accepts only BF16 and fq4g32 caches; D256 rejects fq4g32. D128
+ * appends the chunk's K/V first and then reads every visible key, the chunk's own included, from
+ * the cache through its codec, so A1 and A2-then-A3 agree bit for bit. Its workspace holds split-KV
+ * partials and is bounded independently of the visible-key count. D128 is batch invariant: each
+ * row's output bits depend only on its own inputs, W and the cache contents, not on B, the other
+ * rows or the envelope (within the envelope contract).
  * q/k/v/out are contiguous BF16 in request-major order, positions is contiguous I32 [W,B], and
  * kv_table_rows is contiguous I32 [B]. valid_columns is either contiguous I32 [B], or an empty
  * Tensor meaning every row has exactly W valid columns. This dense/masked choice is part of the
@@ -109,7 +129,8 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
                    WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
 
 /**
- * A2: perform only the cache-write part of A1. k/v are contiguous BF16 `[256,4|2,T]`, positions is
+ * A2: perform only the cache-write part of A1. k/v are contiguous BF16 `[256,4|2,T]` or
+ * `[128,2,T]`, positions is
  * contiguous sequential I32 [T], and every addressed code and INT8 scale is overwritten. It reads
  * no unrelated cache row, receives no execution envelope, and owns no persistent frontier.
  */
@@ -118,7 +139,8 @@ void gqa_kv_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 
 /**
  * A3: compute causal attention from an already populated cache without accepting new K/V or
- * mutating any cache plane. q/out are contiguous BF16 `[256,24|16,T]`, positions is contiguous
+ * mutating any cache plane. q/out are contiguous BF16 `[256,24|16,T]` or `[128,32,T]`, positions
+ * is contiguous
  * sequential I32 [T], and the mathematical formula and execution-envelope contract are identical
  * to A1. Caller workspace is reported by gqa_attention_workspace_capacity_bytes().
  */
@@ -127,16 +149,27 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
                           WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
 
 /**
- * Returns the transient arena capacity required by gqa_attention_segmented() for every N in
- * [1, max_columns], every prefix, and every segment table. It does not depend on the prefix.
- * Invalid intervals throw.
+ * Returns the transient arena capacity required by the group-6 gqa_attention_segmented() for
+ * every N in [1, max_columns], every prefix, and every segment table. It does not depend on the
+ * prefix. Invalid intervals throw.
  */
 [[nodiscard]] std::size_t gqa_attention_segmented_workspace_capacity_bytes(std::int32_t max_columns);
 
 /**
+ * The same capacity for either registered geometry: q_heads 24 (head 256, cache_dtype ignored) or
+ * 32 (head 128, cache_dtype BF16 or I8 for fq4g32). Independent of the prefix and the segment
+ * table; the head-128 capacity is 34,140,160 bytes (fq4g32) for every max_columns from 1024 to
+ * 8192.
+ */
+[[nodiscard]] std::size_t
+gqa_attention_segmented_workspace_capacity_bytes(std::int32_t q_heads, DType cache_dtype,
+                                                 std::int32_t max_columns);
+
+/**
  * A4: compute segment-causal grouped-query attention for N columns of one sequence behind a
- * populated shared prefix, without writing the cache. The only registered geometry is group 6:
- * q/out are contiguous BF16 `[256,24,N]` and k/v are contiguous BF16 `[256,4,N]`, N >= 1.
+ * populated shared prefix, without writing the cache. The registered geometries are group 6:
+ * q/out contiguous BF16 `[256,24,N]` and k/v `[256,4,N]`, and group 16 (head 128, BF16 or fq4g32
+ * cache): q/out `[128,32,N]` and k/v `[128,2,N]`, N >= 1.
  * segments is contiguous I32 [2,S] holding (c_s, T_s) pairs with c_0 = 0, T_s >= 1, and
  * c_{s+1} = c_s + T_s, so the S segments tile [0,N) in order. kv_table_rows is contiguous I32 [1]
  * selecting one row of the PagedKVBatchLayerView block-table matrix. prefix is a host value with
@@ -144,8 +177,10 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
  * kGqaAttentionMaximumVisibleKeys.
  *
  * Keys and values below the prefix are the logical cache values; a segment's own keys and values
- * are its columns of k/v at their BF16 storage boundary. For column i of segment s
- * (c_s <= i < c_s + T_s), query head h, and kvh = floor(h/6):
+ * are its columns of k/v at their BF16 storage boundary for group 6, and their logical cache
+ * values (the encoding A2 stores) for head 128, so a branch key there carries exactly the value an
+ * ordinary continuation prefill reads back. For column i of segment s (c_s <= i < c_s + T_s),
+ * query head h, and kvh = floor(h/group):
  *
  *   score[x]     = scale * dot(q[:,h,i], K_cache[:,x,kvh]),  0 <= x < prefix
  *   score[j]     = scale * dot(q[:,h,i], k[:,kvh,j]),        c_s <= j <= i
@@ -154,9 +189,14 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
  *
  * Every segment sees the whole shared prefix and none of another segment's columns. The prefix
  * follows the numerical contract and the BF16-cache/INT8-cache compute profiles of A1 above; the
- * own columns always take the BF16 profile. The segment table and the population of [0, prefix)
- * are caller promises that the host does not read; it checks shapes and ranges only. No cache
- * plane is modified, and a repeated call on identical inputs is bit-identical.
+ * own columns always take the BF16 profile for group 6. Head 128 runs A1's kernel and compute
+ * profile over a per-group virtual key space (committed keys, then the group's own columns with
+ * other segments masked); with S = 1 it is bit-identical to A1 of width N at positions
+ * prefix..prefix+N-1 over the same history. Its split partition follows the call width N, so a
+ * packed segment matches its call alone to rounding, not bit for bit. The segment table and the
+ * population of [0, prefix) are caller promises that the host does not read; it checks shapes and
+ * ranges only. No cache plane is modified, and a repeated call on identical inputs is
+ * bit-identical.
  * q/k/v/segments/kv_table_rows/out, every cache plane/table, and live workspace suballocations are
  * pairwise non-overlapping. The Op owns no persistent frontier, allocation, request identity, or
  * commit authority.

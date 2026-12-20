@@ -197,10 +197,10 @@ The version-2 registry contains:
 
 | Namespace | Registered identities | Authority |
 |---|---|---|
-| tensor numeric format | `BF16`, `FP32`, `I32`, `Q4G64_F16S`, `Q5G64_F16S`, `Q6G64_F16S`, `W8G32_F16S`, `NL4B256_F16S`, `NVFP4`, `E2M1`, `E4M3FN`, `UE8M0` | [`tensor-formats.md`](tensor-formats.md) |
-| `model_id` | `qwen3.8-27b`, `qwen3.6-35b-a3b`, `inkling-2-mini` | target artifact references |
-| `(model_id, weights_id)` | `qwen3.8-27b/groupwise-int`, `qwen3.8-27b/nvfp4`, `qwen3.6-35b-a3b/groupwise-int`, `inkling-2-mini/native` | [27B](qwen3.8-27b-artifact.md), [35B-A3B](qwen3.6-35b-a3b-artifact.md), [Inkling 2 Mini](inkling-2-mini-artifact.md) |
-| tensor layout | `contiguous-le-v1`, `row-split-k128-v1`, `row-record-k128-v1`, `superblock-k256-v1`, `blockscale-k16-m128x4-v1`, `expert-plane-row-major-v1` | [`storage-layouts.md`](storage-layouts.md) |
+| tensor numeric format | `BF16`, `FP32`, `I32`, `Q4G64_F16S`, `Q5G64_F16S`, `Q6G64_F16S`, `W8G32_F16S`, `NL4B256_F16S`, `NVFP4`, `E2M1`, `E4M3FN`, `UE8M0`, `Q4G256_F16SO`, `Q4G32_F16SM` | [`tensor-formats.md`](tensor-formats.md) |
+| `model_id` | `qwen3.8-27b`, `qwen3.6-35b-a3b`, `inkling-2-mini`, `muse-glimmer-1.5-30b` | target artifact references |
+| `(model_id, weights_id)` | `qwen3.8-27b/groupwise-int`, `qwen3.8-27b/nvfp4`, `qwen3.6-35b-a3b/groupwise-int`, `inkling-2-mini/native`, `muse-glimmer-1.5-30b/int4` | [27B](qwen3.8-27b-artifact.md), [35B-A3B](qwen3.6-35b-a3b-artifact.md), [Inkling 2 Mini](inkling-2-mini-artifact.md), [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b-artifact.md) |
+| tensor layout | `contiguous-le-v1`, `row-split-k128-v1`, `row-record-k128-v1`, `superblock-k256-v1`, `blockscale-k16-m128x4-v1`, `expert-plane-row-major-v1`, `affine-n8-k128-v1`, `affine-row-v1` | [`storage-layouts.md`](storage-layouts.md) |
 | resource encoding | `raw-bytes-v1` | [`storage-layouts.md`](storage-layouts.md) |
 
 There are no retired tombstones at this revision.
@@ -338,6 +338,10 @@ gaps between planes. Direct tensors keep their shape and have an empty suffix. R
 has signed `codes` and FP16 `scales`. Q5 and Q6 have unsigned packed `codes_low`, `codes_high`
 and FP16 `scales`. NL4 has unsigned packed `codes` and eight-byte `records` per superblock.
 Row-record tables have one `records` plane of unsigned bytes shaped `[rows, record_bytes]`.
+Affine weights have unsigned packed `codes` and FP16 `scale_offset` (`Q4G256_F16SO`) or
+`scale_min` (`Q4G32_F16SM`) pairs. Under `affine-n8-k128-v1` the planes are
+`[N/8,K/128,8,64]` bytes and `[N/8,K/G,8,2]` words. Under `affine-row-v1` they are `[N,K/2]`
+bytes and `[N,K/256,2]` words.
 
 When one target accepts multiple `weights_id` values, the package resolver produces one typed
 profile and passes that same value to both the exact binder and the sequence/workspace planner. The

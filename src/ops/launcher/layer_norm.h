@@ -9,4 +9,8 @@ namespace ninfer::ops::detail {
 void layer_norm_launch(const Tensor& x, const Tensor& weight, const Tensor& bias, float eps,
                        Tensor& out, cudaStream_t stream);
 
+void residual_layer_norm_launch(Tensor& residual, const Tensor& delta, bool initialize,
+                                const Tensor& weight, const Tensor& bias, float eps, Tensor& out,
+                                cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

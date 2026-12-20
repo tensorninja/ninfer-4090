@@ -98,7 +98,8 @@ std::string usage_text(const char* argv0) {
            "[--systemone-probabilities] [--systemone-dump-prepared FILE]\n"
            "[--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new N]\n"
            "[--device N]\n"
-           "[--kv-dtype bf16|int8|rk8v4|rk4v4|rk2v4-e8] [--spec mtp|dflash|dspark --draft-tokens "
+           "[--kv-dtype bf16|int8|rk8v4|rk4v4|rk2v4-e8|fq4g32] [--spec mtp|dflash|dspark "
+           "--draft-tokens "
            "N]\n"
            "       [--lm-head-draft]\n"
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
@@ -132,12 +133,13 @@ std::string usage_text(const char* argv0) {
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
            "media sources may be local paths, HTTP(S) URLs, or base64 data URIs.\n"
            "--vision on keeps Vision resident; dynamic borrows KV capacity for media; off omits "
-           "Vision GPU allocations. Without --vision the Engine selects off with DFlash, on\n"
-           "Qwen3.6-35B-A3B, or for an artifact without Vision weights; otherwise dynamic when\n"
+           "Vision GPU allocations. Vision defaults to off for Qwen DFlash, Qwen3.6-35B-A3B,\n"
+           "and artifacts without Vision weights. Otherwise it defaults to dynamic when\n"
            "its lease fits the KV pool, else on.\n"
-           "--vision-max-tokens sets the Vision scratchpad token capacity (default 8192).\n"
-           "--draft-tokens accepts 1..5 for MTP (1..3 on Qwen4-35B-A3B), 1..7 for DFlash on Qwen3.8-27B,\n"
-           "1..15 for DFlash on Qwen3.6-35B-A3B, and 1..7 for DSpark.\n"
+           "--vision-max-tokens sets the Vision token budget (default 8192).\n"
+           "--draft-tokens accepts 1..5 for MTP (1..3 on Qwen4-35B-A3B), 1..7 for DFlash on "
+           "Qwen3.8-27B,\n"
+           "1..15 for DFlash on Qwen3.6-35B-A3B and Muse Glimmer 1.5 30B, and 1..7 for DSpark.\n"
            "--kv-capacity auto leaves the target's sizing headroom free: 1 GiB, or 176 MiB on\n"
            "Qwen4-35B-A3B.\n"
            "--prefix-checkpoint-policy defaults to rolling-tool.\n"
@@ -388,15 +390,6 @@ Options parse_options(int argc, char** argv) {
         throw std::invalid_argument("--kv-capacity must be at least --max-context");
     }
     product::validate_speculative_cli_options(options.speculative);
-    if (options.speculative.backend == SpeculativeBackend::DFlash &&
-        (options.vision_mode == VisionMode::On || options.vision_mode == VisionMode::Dynamic)) {
-        throw std::invalid_argument(
-            "--spec dflash cannot be combined with --vision on or --vision dynamic");
-    }
-    if (options.speculative.backend == SpeculativeBackend::DFlash &&
-        !options.lora.directory.empty()) {
-        throw std::invalid_argument("--spec dflash cannot be combined with --lora-dir");
-    }
     if (!options.enable_thinking && options.reasoning_effort) {
         throw std::invalid_argument("--reasoning-effort cannot be combined with --no-thinking");
     }

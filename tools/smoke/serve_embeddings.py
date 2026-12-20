@@ -44,6 +44,13 @@ TEXTS = [
     "Photosynthesis converts light energy into chemical energy.",
 ]
 
+# Least cosine between an item embedded alone and beside another. Batch composition changes BF16
+# GEMM widths, not semantics: a cross-item or wrong-column readout moves a vector far beyond 0.99.
+# Muse's per-token INT8 activations amplify those roundings to the floor of its plain prefill
+# (alone against packed reaches 0.83, tools/parity/muse_glimmer_1_5_30b/embedding.py), so its
+# bar catches only gross failures and its Engine test's bitwise checks carry the readout.
+PACKING_COSINE = {"muse-glimmer-1.5-30b": 0.7}
+
 
 def embed(base_url: str, payload: dict[str, Any]) -> tuple[int, Any]:
     status, _, body = http(base_url, "POST", "/v1/embeddings", payload, headers=authorized())
@@ -117,7 +124,8 @@ def check_discovery(base_url: str, name: str, vision: bool) -> dict[str, Any]:
     return card
 
 
-def check_shapes(base_url: str, name: str, card: dict[str, Any]) -> dict[str, Any]:
+def check_shapes(base_url: str, name: str, card: dict[str, Any],
+                 base_model: str) -> dict[str, Any]:
     width = card["embedding_dimensions"]
     listed = embed_ok(base_url, {"model": name, "input": TEXTS})
     require(listed["object"] == "list" and listed["model"] == name, f"list envelope: {listed}")
@@ -139,10 +147,9 @@ def check_shapes(base_url: str, name: str, card: dict[str, Any]) -> dict[str, An
     parts = vectors(embed_ok(base_url, {"model": name, "input": [
         TEXTS[1], {"content": [{"type": "text", "text": TEXTS[0]}]}]}))
     require(content == single, "a content string differs from the same plain string")
-    # Batch composition changes BF16 GEMM widths, not semantics: a cross-item or wrong-column
-    # readout moves a vector far beyond this bound.
     moved = (cosine(parts[1], single), cosine(parts[0], floats[1]))
-    require(min(moved) > 0.99, f"an item's vector depends on its batch neighbours: cosine {moved}")
+    require(min(moved) > PACKING_COSINE.get(base_model, 0.99),
+            f"an item's vector depends on its batch neighbours: cosine {moved}")
 
     smallest = card["matryoshka_dimensions"][0]
     narrow = vectors(embed_ok(base_url, {"model": name, "input": TEXTS, "dimensions": smallest}))
@@ -355,7 +362,7 @@ def main() -> None:
             card = check_discovery(base_url, name, vision)
             report: dict[str, Any] = {
                 "card": card,
-                "shapes": check_shapes(base_url, name, card),
+                "shapes": check_shapes(base_url, name, card, base_model),
                 "images": check_images(base_url, name, vision),
                 "errors": check_errors(base_url, name, card, base_model),
             }

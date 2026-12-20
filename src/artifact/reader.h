@@ -30,6 +30,8 @@ enum class NumericFormat {
     Q6G64_F16S,
     W8G32_F16S,
     NL4B256_F16S,
+    Q4G256_F16SO,
+    Q4G32_F16SM,
     NVFP4,
     E2M1,
     E4M3FN,
@@ -41,6 +43,8 @@ enum class StorageLayout {
     RowSplitK128V1,
     RowRecordK128V1,
     SuperBlockK256V1,
+    AffineN8K128V1,
+    AffineRowV1,
     BlockScaleK16M128x4V1,
     ExpertPlaneRowMajorV1,
 };
@@ -104,6 +108,25 @@ inline constexpr std::uint64_t kSuperBlockSize        = 256;
 inline constexpr std::uint64_t kSuperBlockRecordBytes = 8;
 
 SuperBlockGeometry superblock_geometry(NumericFormat format, std::span<const std::uint64_t> shape);
+
+// affine-n8-k128-v1 and affine-row-v1 (storage-layouts.md section 7): a Q4G256_F16SO or
+// Q4G32_F16SM [N,K] matrix stored as its N*K/2 code bytes, then immediately its binary16
+// (scale, offset or minimum) pairs, one pair per row group. The N8K128 layout tiles codes as
+// [N/8,K/128,8,4,4,4] and pairs as [N/8,K/G,8,2]; the row layout keeps codes [N,K/2] and pairs
+// [N,K/G,2] so one row is two contiguous spans.
+struct AffineGeometry {
+    std::uint64_t rows               = 0;
+    std::uint64_t columns            = 0;
+    std::uint64_t group_size         = 0;
+    std::uint64_t groups_per_row     = 0;
+    std::uint64_t code_plane_bytes   = 0;
+    std::uint64_t param_plane_offset = 0;
+    std::uint64_t param_plane_bytes  = 0;
+    std::uint64_t encoded_bytes      = 0;
+};
+
+AffineGeometry affine_geometry(StorageLayout layout, NumericFormat format,
+                               std::span<const std::uint64_t> shape);
 
 struct BlockScaleGeometry {
     std::uint64_t rows                  = 0;

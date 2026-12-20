@@ -534,6 +534,110 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen4/export)
   set_tests_properties(ninfer_qwen4_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+if(NINFER_BUILD_MUSE_GLIMMER_FAMILY)
+  ninfer_add_test(ninfer_muse_glimmer_frontend_test
+    SOURCES targets/muse_glimmer/test_frontend.cpp
+    NEEDS_SOURCE_DIR
+    LIBRARIES ninfer_muse_glimmer_frontend)
+  set_tests_properties(ninfer_muse_glimmer_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+if(NINFER_BUILD_MUSE_GLIMMER_1_5_30B)
+  # Real-artifact load; NINFER_MUSE_GLIMMER_{CHECKPOINT,ASSISTANT} add source packing checks.
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_load_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_load.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_load_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  target_link_libraries(ninfer_muse_glimmer_1_5_30b_load_test PRIVATE CUDA::cudart
+    ninfer_muse_glimmer_frontend)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_load_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Site table contract always; slot staging opt-in through NINFER_MUSE_GLIMMER_LORA_{WIDE,NARROW}.
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_lora_pool_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_lora_pool.cpp
+    LIBRARIES ninfer_engine)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_lora_pool_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  target_link_libraries(ninfer_muse_glimmer_1_5_30b_lora_pool_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_lora_pool_test PROPERTIES SKIP_RETURN_CODE 77)
+  ninfer_add_op_test(ninfer_muse_glimmer_1_5_30b_lora_leaves_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_lora_leaves.cpp
+    LIBRARIES ninfer_engine)
+  ninfer_internal_includes(ninfer_muse_glimmer_1_5_30b_lora_leaves_test)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_lora_leaves_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  target_link_libraries(ninfer_muse_glimmer_1_5_30b_lora_leaves_test PRIVATE CUDA::cudart)
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_vision_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_vision.cpp
+    LIBRARIES ninfer_engine ninfer_muse_glimmer_frontend CUDA::cudart)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_vision_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_vision_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Real-artifact Engine route, opt-in through NINFER_MUSE_GLIMMER_WEIGHTS.
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_engine_real_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_engine_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Generative LoRA through the Program and the public Engine, opt-in through
+  # NINFER_MUSE_GLIMMER_WEIGHTS, NINFER_MUSE_GLIMMER_LORA_POOL and NINFER_MUSE_GLIMMER_LORA_LINEAR.
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_engine_lora_real_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_engine_lora_real.cpp
+    LIBRARIES ninfer_engine)
+  ninfer_internal_includes(ninfer_muse_glimmer_1_5_30b_engine_lora_real_test)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_engine_lora_real_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  target_link_libraries(ninfer_muse_glimmer_1_5_30b_engine_lora_real_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_engine_lora_real_test PROPERTIES
+    SKIP_RETURN_CODE 77)
+  # Decisions through the public Engine: packed vs alone, long branches, question images, L1/L2
+  # state reuse, adapter scoping, admission merging, and chat under DFlash-2 beside decisions.
+  # Opt-in through NINFER_MUSE_GLIMMER_WEIGHTS and NINFER_MUSE_GLIMMER_LORA_DECISION_POOL.
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_decision_real_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_engine_decision_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_decision_real_test PROPERTIES
+    SKIP_RETURN_CODE 77)
+  # Embeddings through the public Engine: packed vs alone, long items, Matryoshka widths, image
+  # items, admission merging, chat (plain and DFlash-2) beside embeddings, and adapter kinds.
+  # Opt-in through NINFER_MUSE_GLIMMER_WEIGHTS and NINFER_MUSE_GLIMMER_LORA_EMBEDDING_POOL.
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_embedding_real_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_engine_embedding_real.cpp
+    LIBRARIES ninfer_engine)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_embedding_real_test PROPERTIES
+    SKIP_RETURN_CODE 77)
+  # Decision readouts for tools.parity.muse_glimmer_1_5_30b.decision (not a ctest).
+  add_executable(ninfer_muse_glimmer_1_5_30b_decision_runner
+    targets/muse_glimmer_1_5_30b/decision_runner.cpp)
+  ninfer_internal_includes(ninfer_muse_glimmer_1_5_30b_decision_runner)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_decision_runner PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  target_link_libraries(ninfer_muse_glimmer_1_5_30b_decision_runner PRIVATE ninfer_engine
+    ninfer_muse_glimmer_frontend CUDA::cudart)
+  # Embedding head outputs and hidden vectors for tools.parity.muse_glimmer_1_5_30b.embedding
+  # (not a ctest).
+  add_executable(ninfer_muse_glimmer_1_5_30b_embedding_runner
+    targets/muse_glimmer_1_5_30b/embedding_runner.cpp)
+  ninfer_internal_includes(ninfer_muse_glimmer_1_5_30b_embedding_runner)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_embedding_runner PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  target_link_libraries(ninfer_muse_glimmer_1_5_30b_embedding_runner PRIVATE ninfer_engine
+    ninfer_muse_glimmer_frontend CUDA::cudart)
+  # Teacher-forced Program logits for tools/parity/muse_glimmer_1_5_30b/score.py.
+  add_executable(ninfer_muse_glimmer_1_5_30b_program_runner
+    targets/muse_glimmer_1_5_30b/program_runner.cpp)
+  ninfer_internal_includes(ninfer_muse_glimmer_1_5_30b_program_runner)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_program_runner PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  target_link_libraries(ninfer_muse_glimmer_1_5_30b_program_runner PRIVATE ninfer_engine
+    ninfer_muse_glimmer_frontend CUDA::cudart)
+endif()
 ninfer_add_test(ninfer_serve_options_test
   SOURCES test_serve_options.cpp
   LIBRARIES ninfer_serve)
@@ -595,6 +699,7 @@ set(ninfer_op_tests
   spatial_grid
   spatial_linear
   vision_pos_embed
+  vision_window
   vision_attention
   sampling
   token_logprobs
@@ -644,6 +749,12 @@ ninfer_add_op_test(ninfer_kv_cache_append_prefix_test
 ninfer_add_op_test(ninfer_e8_root_codec_test
   SOURCES ops/test_e8_root_codec.cu
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_gqa_attention_d128_test
+  SOURCES ops/test_gqa_attention_d128.cpp
+  LIBRARIES ninfer_ops Threads::Threads)
+ninfer_add_op_test(ninfer_gqa_attention_d128_segmented_test
+  SOURCES ops/test_gqa_attention_d128_segmented.cpp
+  LIBRARIES ninfer_ops Threads::Threads)
 ninfer_add_op_test(ninfer_prepare_masked_block_test
   SOURCES ops/test_prepare_masked_block.cpp
   LIBRARIES ninfer_ops)
@@ -658,6 +769,9 @@ ninfer_add_op_test(ninfer_mtp_round_test
   LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_speculative_round_test
   SOURCES ops/test_speculative_round.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_speculative_matched_test
+  SOURCES ops/test_speculative_matched.cpp
   LIBRARIES ninfer_ops)
 ninfer_add_linear_test(ninfer_linear_q4_a16_test ops/linear/test_q4_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_q5_a16_test ops/linear/test_q5_a16.cpp)
@@ -701,6 +815,16 @@ ninfer_add_op_test(ninfer_gdn_input_proj_conv_record_test
 ninfer_add_op_test(ninfer_gated_delta_net_replay_record_test
   SOURCES ops/test_gated_delta_net_replay_record.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_token_int8_test
+  SOURCES ops/affine_linear/test_token.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_affine_linear_test
+  SOURCES ops/affine_linear/test_linear.cpp
+  LIBRARIES ninfer_ops)
+add_test(NAME ninfer_affine_checkpoint_test COMMAND ${Python3_EXECUTABLE}
+  ${CMAKE_CURRENT_SOURCE_DIR}/ops/affine_linear/checkpoint.py $<TARGET_FILE:ninfer_affine_linear_test>)
+set_tests_properties(ninfer_affine_checkpoint_test PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}")
 ninfer_add_op_test(ninfer_gdn_replay_fold_test
   SOURCES ops/test_gdn_replay_fold.cpp
   LIBRARIES ninfer_ops)

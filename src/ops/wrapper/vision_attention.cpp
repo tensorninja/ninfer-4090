@@ -33,8 +33,9 @@ Tensor allocate_workspace(Allocator& allocator, std::int32_t patches, std::int32
 }
 
 void require_qkv(const Tensor& tensor, std::int32_t patches, int dim, const char* name) {
-    if (tensor.dtype != DType::BF16 || (dim != 64 && dim != 72) || tensor.ne[0] != dim ||
-        tensor.ne[1] != kHeads || tensor.ne[2] != patches || tensor.ne[3] != 1) {
+    if (tensor.dtype != DType::BF16 || (dim != 64 && dim != 72 && dim != 96) ||
+        tensor.ne[0] != dim || tensor.ne[1] != kHeads || tensor.ne[2] != patches ||
+        tensor.ne[3] != 1) {
         throw std::invalid_argument(std::string("vision_attention: invalid ") + name + " shape");
     }
     constexpr std::int64_t elem = 2;

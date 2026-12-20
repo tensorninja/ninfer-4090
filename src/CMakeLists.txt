@@ -88,6 +88,9 @@ endif()
 # Shared mathematical Ops. The list is intentionally explicit: adding a
 # source is a build-boundary decision, not an accidental recursive-glob side effect.
 add_library(ninfer_ops STATIC
+  ops/affine_linear/token.cu
+  ops/affine_linear/int8.cu
+  ops/affine_linear/bf16.cu
   ops/common/act_quant_g64.cu
   ops/common/int8_proj_launch.cu
   ops/common/lora_expand.cpp
@@ -125,6 +128,8 @@ add_library(ninfer_ops STATIC
   ops/launcher/rmsnorm.cu
   ops/launcher/rope.cu
   ops/launcher/sampling.cu
+  ops/launcher/sampling_top64.cu
+  ops/launcher/speculative_matched_top64.cu
   ops/launcher/scalar.cu
   ops/launcher/scatter.cu
   ops/launcher/short_conv.cu
@@ -136,6 +141,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/spatial_grid.cu
   ops/wrapper/spatial_grid.cpp
   ops/launcher/vision_attention.cu
+  ops/vision_window.cu
   ops/launcher/vision_pos_embed.cu
   # Gated DeltaNet Linear Attention core.
   ops/linear_attention/gated_delta_net/gated_delta_net.cpp
@@ -260,6 +266,9 @@ add_library(ninfer_ops STATIC
   ops/gated_residual/gated_residual.cpp
   ops/sparse_moe/decode/sparse_moe_decode_kernels.cu
   ops/sparse_moe/decode/sparse_moe_decode_plan.cpp
+  ops/gqa_attention_d128/launch.cu
+  ops/gqa_attention_d128/causal_swa.cpp
+  ops/gqa_attention_d128/qk_rmsnorm_rope.cu
   ops/sparse_moe/prefill/sparse_moe_prefill_kernels.cu
   ops/sparse_moe/prefill/sparse_moe_prefill_plan.cpp
   ops/sparse_moe/sparse_moe_shared_lora.cu
@@ -508,6 +517,12 @@ if(NINFER_BUILD_QWEN4_FAMILY)
 endif()
 if(NINFER_BUILD_QWEN4_35B_A3B)
   add_subdirectory(targets/qwen4_35b_a3b)
+endif()
+if(NINFER_BUILD_MUSE_GLIMMER_FAMILY)
+  add_subdirectory(targets/muse_glimmer)
+endif()
+if(NINFER_BUILD_MUSE_GLIMMER_1_5_30B)
+  add_subdirectory(targets/muse_glimmer_1_5_30b)
 endif()
 
 if(NINFER_BUILD_SERVE OR NINFER_BUILD_INKLING2_MINI)

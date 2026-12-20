@@ -87,8 +87,8 @@ std::vector<double> rope_oracle(const std::vector<float>& input, const std::vect
                 int axis        = 0;
                 double exponent = 0.0;
                 if (geometry.axes == 2) {
-                    axis     = pair / 18;
-                    exponent = -2.0 * static_cast<double>(pair % 18) / 36.0;
+                    axis     = pair / (half / 2);
+                    exponent = -2.0 * static_cast<double>(pair % (half / 2)) / half;
                 } else {
                     axis     = geometry.axes == 3 ? pair % 3 : 0;
                     exponent = -2.0 * static_cast<double>(pair) / geometry.rotary_dim;
@@ -442,6 +442,9 @@ int main() {
     failures += run_single_case({"35b mtp k text", 256, 64, 1, 5, kTextTheta}, 2, 16384, 8);
 
     failures += run_vision_packed_case();
+    failures += run_pair_case({"vision D96", 96, 96, 2, 1024, kVisionTheta}, 16, 16, 1);
+    failures += run_single_case({"vision D96 generic", 96, 96, 2, 16, kVisionTheta}, 2, 1);
+    failures += run_single_case({"vision D96", 96, 96, 2, 32, kVisionTheta}, 16, 1);
 
     // Qwen4 QSA: reciprocal-power frequencies at prefill, decode near the qualified context, and
     // the single-tensor MTP K form.

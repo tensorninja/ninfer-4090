@@ -14,7 +14,7 @@ run the CLI or HTTP server.
 | [Dashboard](dashboard.md) | optional web UI over `/telemetry` and `/events`: throughput, queueing, cache, GPU, VRAM, and JSONL replay, plus the chat, decision, and embeddings playgrounds |
 | [Tiered continuation cache](continuation-cache.md) | implemented L1/L2/L3 semantics, OpenCode session routing, stable-prefix sharing, persistence, sizing, metrics, and current limitations |
 | [Turn checkpoint ring](turn-checkpoint-ring.md) | `--turn-checkpoints` sizing, mid-history reuse, slot listing, snapshot persistence, and eviction |
-| [Performance](performance.md) | RTX 5090 single-request and concurrent-decode results, MTP/DFlash measurements, RTX 4090 prefill, Inkling 2 Mini and Qwen4-35B-A3B results, and reproduction commands |
+| [Performance](performance.md) | RTX 5090 single-request and concurrent-decode results, MTP/DFlash measurements, RTX 4090 prefill, Inkling 2 Mini, Qwen4-35B-A3B and Muse Glimmer 1.5 30B results (including the 8 × 32K rollout gate), and reproduction commands |
 | [CLI examples](../examples/cli/) | committed text, multimodal, thinking, long-decode, and long-context inputs |
 
 The executable `--help` output is the source for command-line option spelling and defaults. The
@@ -76,6 +76,10 @@ Runtime and Op references:
 - [Qwen4-35B-A3B LoRA and decision adapters](maintainer/qwen4-35b-a3b-lora-adapters.md) is the
   matching authority for Qwen4: adapter format and the 13 sites, pool and slot costs, the switched
   CUDA Graph capture, the decision row and final-mixer readout, and their qualification.
+- [Muse Glimmer 1.5 30B LoRA, decision and embedding adapters](maintainer/muse-glimmer-1.5-30b-lora-adapters.md)
+  is the matching authority for Muse: adapter format and the eight sites, the LoRA epilogue, pool
+  and slot costs, DFlash-2 with adapters, the decision and embedding rows and `final_norm`
+  readouts, their qualification, and the training hand-off.
 - Adapter training, target profiles, corpora and training reports are outside this repository.
 
 Artifact and model references:
@@ -91,6 +95,8 @@ Artifact and model references:
 - [Inkling 2 Mini artifact contract](maintainer/inkling-2-mini-artifact.md)
 - [Qwen4-35B-A3B model semantics](maintainer/qwen4-35b-a3b-model.md)
 - [Qwen4-35B-A3B artifact contract, conversion and quality qualification](maintainer/qwen4-35b-a3b-artifact.md)
+- [Muse Glimmer 1.5 30B model semantics, runtime realization, and qualification](maintainer/muse-glimmer-1.5-30b-model.md)
+- [Muse Glimmer 1.5 30B artifact contract, conversion and binding](maintainer/muse-glimmer-1.5-30b-artifact.md)
 
 Work record:
 

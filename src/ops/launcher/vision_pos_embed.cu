@@ -26,10 +26,20 @@ void vision_pos_embed_add_launch(const Tensor& table, const Tensor& indices, con
                                  Tensor& x, cudaStream_t stream) {
     constexpr int block = 128;
     const bool paired =
-        x.ne[0] == 1152 &&
+        (x.ne[0] == 1152 || x.ne[0] == 1536) &&
         ((reinterpret_cast<std::uintptr_t>(table.data) | reinterpret_cast<std::uintptr_t>(x.data)) &
          0x3u) == 0;
     if (paired) {
+        if (x.ne[0] == 1536) {
+            vision_pos_embed_add_paired_kernel<256, 1536>
+                <<<static_cast<unsigned>(x.ne[1]), 256, 0, stream>>>(
+                    static_cast<const __nv_bfloat162*>(table.data),
+                    static_cast<const std::int32_t*>(indices.data),
+                    static_cast<const float*>(weights.data), static_cast<__nv_bfloat162*>(x.data),
+                    x.ne[1]);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         if (x.ne[1] < 1024) {
             const int tiles     = small_p_tiles(x.ne[1]);
             const unsigned grid = static_cast<unsigned>(x.ne[1] * tiles);
@@ -41,7 +51,7 @@ void vision_pos_embed_add_launch(const Tensor& table, const Tensor& indices, con
             CUDA_CHECK(cudaGetLastError());
             return;
         }
-        vision_pos_embed_add_d1152_kernel<block>
+        vision_pos_embed_add_paired_kernel<block, 1152>
             <<<static_cast<unsigned>(x.ne[1]), block, 0, stream>>>(
                 static_cast<const __nv_bfloat162*>(table.data),
                 static_cast<const std::int32_t*>(indices.data),

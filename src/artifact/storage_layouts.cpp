@@ -1,6 +1,7 @@
 #include "artifact/reader.h"
 
 #include <limits>
+#include <string>
 
 namespace ninfer::artifact {
 namespace {
@@ -80,6 +81,10 @@ std::string_view format_name(NumericFormat format) noexcept {
         return "W8G32_F16S";
     case NumericFormat::NL4B256_F16S:
         return "NL4B256_F16S";
+    case NumericFormat::Q4G256_F16SO:
+        return "Q4G256_F16SO";
+    case NumericFormat::Q4G32_F16SM:
+        return "Q4G32_F16SM";
     case NumericFormat::NVFP4:
         return "NVFP4";
     case NumericFormat::E2M1:
@@ -102,6 +107,10 @@ std::string_view layout_name(StorageLayout layout) noexcept {
         return "row-record-k128-v1";
     case StorageLayout::SuperBlockK256V1:
         return "superblock-k256-v1";
+    case StorageLayout::AffineN8K128V1:
+        return "affine-n8-k128-v1";
+    case StorageLayout::AffineRowV1:
+        return "affine-row-v1";
     case StorageLayout::BlockScaleK16M128x4V1:
         return "blockscale-k16-m128x4-v1";
     case StorageLayout::ExpertPlaneRowMajorV1:
@@ -161,6 +170,9 @@ std::uint64_t tensor_encoded_size(StorageLayout layout, NumericFormat format,
     }
     if (layout == StorageLayout::SuperBlockK256V1) {
         return superblock_geometry(format, shape).encoded_bytes;
+    }
+    if (layout == StorageLayout::AffineN8K128V1 || layout == StorageLayout::AffineRowV1) {
+        return affine_geometry(layout, format, shape).encoded_bytes;
     }
     if (layout == StorageLayout::BlockScaleK16M128x4V1) {
         return block_scale_geometry(format, shape).encoded_bytes;
@@ -238,6 +250,42 @@ SuperBlockGeometry superblock_geometry(NumericFormat format,
                     kSuperBlockRecordBytes, "super-block scale plane bytes");
     out.encoded_bytes =
         checked_add(out.scale_plane_offset, out.scale_plane_bytes, "super-block encoded size");
+    return out;
+}
+
+AffineGeometry affine_geometry(StorageLayout layout, NumericFormat format,
+                               std::span<const std::uint64_t> shape) {
+    std::uint64_t group = 0;
+    if (format == NumericFormat::Q4G256_F16SO) {
+        group = 256;
+    } else if (format == NumericFormat::Q4G32_F16SM && layout == StorageLayout::AffineN8K128V1) {
+        group = 32;
+    } else {
+        throw ArtifactError(layout == StorageLayout::AffineRowV1
+                                ? "affine-row-v1 requires Q4G256_F16SO"
+                                : "affine-n8-k128-v1 requires Q4G256_F16SO or Q4G32_F16SM");
+    }
+    if (shape.size() != 2 || shape[0] == 0 || shape[1] == 0 || shape[1] % group != 0) {
+        throw ArtifactError(
+            "affine layouts require a positive rank-two shape with K divisible by " +
+            std::to_string(group));
+    }
+    if (layout == StorageLayout::AffineN8K128V1 &&
+        (shape[0] % 8 != 0 || shape[1] % kKAlignment != 0)) {
+        throw ArtifactError("affine-n8-k128-v1 requires N divisible by 8 and K divisible by 128");
+    }
+    AffineGeometry out;
+    out.rows               = shape[0];
+    out.columns            = shape[1];
+    out.group_size         = group;
+    out.groups_per_row     = shape[1] / group;
+    out.code_plane_bytes   = checked_mul(out.rows, out.columns / 2, "affine code plane bytes");
+    out.param_plane_offset = out.code_plane_bytes;
+    out.param_plane_bytes =
+        checked_mul(checked_mul(out.rows, out.groups_per_row, "affine group count"), 4,
+                    "affine parameter plane bytes");
+    out.encoded_bytes =
+        checked_add(out.code_plane_bytes, out.param_plane_bytes, "affine encoded size");
     return out;
 }
 

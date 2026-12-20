@@ -93,6 +93,20 @@ void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
     rmsnorm_impl(x, weight, eps, unit_offset, nullptr, false, out, stream);
 }
 
+void rmsnorm(const Tensor& x, float eps, Tensor& out, cudaStream_t stream) {
+    require_same_shape(x, out, "out");
+    if (x.dtype != DType::BF16 || out.dtype != DType::BF16 || !(eps > 0) || !std::isfinite(eps)) {
+        throw std::invalid_argument("rmsnorm: expected BF16 tensors and positive finite epsilon");
+    }
+    const auto n = numel_allow_zero(x, "x");
+    if (!n) { return; }
+    if (!x.data || !out.data || !x.is_contiguous() || !out.is_contiguous() ||
+        n / x.ne[0] > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("rmsnorm: invalid weightless row layout");
+    }
+    detail::rmsnorm_weightless_launch(x, eps, out, stream);
+}
+
 void gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, float eps,
                    RmsGate gate, Tensor& out, cudaStream_t stream) {
     if (gate != RmsGate::Silu && gate != RmsGate::Sigmoid) {

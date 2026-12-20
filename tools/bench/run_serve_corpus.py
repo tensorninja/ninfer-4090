@@ -239,7 +239,7 @@ class RunningServer:
                         health = json.loads(body)
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         health = None
-                    if health == {"status": "ok"}:
+                    if isinstance(health, dict) and health.get("status") == "ok":
                         break
             except OSError:
                 pass

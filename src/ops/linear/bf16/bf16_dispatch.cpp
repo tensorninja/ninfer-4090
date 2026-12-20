@@ -10,8 +10,11 @@
 namespace ninfer::ops::detail {
 
 Bf16Launch select_bf16_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
-    const bool spatial = (k == 1200 && n == 1024) || (k == 1024 && (n == 1024 || n == 4096)) ||
-                         (k == 4096 && (n == 1024 || n == 4096 || n == 2304));
+    const bool spatial = (k == 1176 && n == 1536) || (k == 6144 && n == 4096) ||
+                         (k == 4096 && n == 6656) || (k == 1200 && n == 1024) ||
+                         (k == 1024 && (n == 1024 || n == 4096)) ||
+                         (k == 4096 && (n == 1024 || n == 4096 || n == 2304)) ||
+                         (k == 6656 && n == 1664); // Muse Glimmer DFlash-2 block convolutions
     const bool text =
         (n == 2304 && (k == 3072 || k == 9216)) ||
         (k == 2304 && (n == 32 || n == 1024 || n == 3072 || n == 9216 || n == 201024));

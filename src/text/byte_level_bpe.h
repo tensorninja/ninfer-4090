@@ -1,7 +1,7 @@
 #pragma once
 
-// Byte-level BPE over a Hugging Face tokenizer.json vocabulary and merge list, with the Qwen
-// pre-tokenizer split, an optional NFC normalizer, and added-token parsing.
+// Byte-level BPE over a Hugging Face tokenizer.json vocabulary and merge list, with Qwen or
+// o200k pre-tokenization, an optional NFC normalizer, and added-token parsing.
 
 #include <cstddef>
 #include <span>
@@ -99,6 +99,8 @@ public:
     [[nodiscard]] bool is_valid_token(int id) const noexcept;
     [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
 
+    [[nodiscard]] bool uses_o200k_split() const noexcept { return o200k_; }
+
 private:
     void encode_added_token_segments(std::string_view text, std::vector<int>& ids,
                                      std::vector<SegmentedEncoding::Segment>* segments) const;
@@ -111,6 +113,7 @@ private:
     bool has_bpe_merges_ = true;
     // tokenizer.json `normalizer`: {"type": "NFC"} or null.
     bool normalize_nfc_ = false;
+    bool o200k_         = false;
     std::vector<AddedToken> added_tokens_;
     std::vector<int> default_stop_token_ids_;
 };

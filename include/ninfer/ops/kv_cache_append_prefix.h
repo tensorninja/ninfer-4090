@@ -44,11 +44,14 @@ void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& posi
 /**
  * Op: append device-selected exact K/V prefixes to lane-owned cyclic cache storage.
  *
- * k/v, positions, and counts have the same batch geometry as the paged overload; lanes[b] selects
- * the destination cache lane. Absolute position p maps to physical slot p mod capacity (4096,
- * 2048 or 1032). The caller guarantees that each row's live interval ends immediately before
- * positions[0,b] and that advancing it by counts[b] makes every overwritten old slot dead. One row
- * may commit at most the ring capacity, so no two live writes race for one physical slot.
+ * k/v, positions, and counts have the batch geometry of the paged overload with Hkv = 8 (ring
+ * capacity 4096, 2048 or 1032) or Hkv = 2 (capacity 2048, the causal_swa ring): k/v are BF16
+ * [128,Hkv,W,B] and the ring is [128,capacity,Hkv,lanes]; lanes[b] selects the destination cache
+ * lane. Absolute position p maps to physical slot p mod capacity. The caller guarantees that
+ * advancing each row's committed interval to end at positions[counts[b]-1,b] makes every
+ * overwritten old slot dead; a prefill chunk wider than the ring commits only its last
+ * `capacity` columns (a contiguous column slice). One row may commit at most the ring capacity,
+ * so no two live writes race for one physical slot.
  */
 void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& positions,
                             const Tensor& counts, const Tensor& lanes,

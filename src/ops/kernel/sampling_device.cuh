@@ -118,6 +118,15 @@ __device__ __forceinline__ int sampling_candidate_cap(const SamplingConfig& cfg,
     return cap;
 }
 
+// The same clamp for a route whose candidate bound is `bound` (SamplerCandidates).
+__device__ __forceinline__ int sampling_candidate_cap_bounded(const SamplingConfig& cfg,
+                                                              std::int32_t vocab, int bound) {
+    int cap = bound;
+    if (cfg.top_k > 0 && cfg.top_k < cap) { cap = cfg.top_k; }
+    if (vocab < cap) { cap = vocab; }
+    return cap;
+}
+
 __device__ __forceinline__ int sampling_partial_offset(const SamplingWorkspace& workspace, int col,
                                                        int partial, int j) {
     return ((col * workspace.partial_stride + partial) * kSamplerCandidateCap) + j;

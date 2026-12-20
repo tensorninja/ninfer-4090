@@ -15,6 +15,9 @@
 #if NINFER_BUILD_QWEN4_35B_A3B
 #    include <ninfer/targets/qwen4_35b_a3b/package.h>
 #endif
+#if NINFER_BUILD_MUSE_GLIMMER_1_5_30B
+#    include <ninfer/targets/muse_glimmer_1_5_30b/package.h>
+#endif
 
 #include <memory>
 #include <optional>
@@ -70,6 +73,11 @@ using Inkling2MiniInstance = TargetInstance<Inkling2Mini>;
 #if NINFER_BUILD_QWEN4_35B_A3B
 using Qwen4_35BA3B = qwen4_35b_a3b::Package;
 using Qwen4_35BA3BInstance = TargetInstance<Qwen4_35BA3B>;
+#endif
+
+#if NINFER_BUILD_MUSE_GLIMMER_1_5_30B
+using MuseGlimmer1_5_30B         = muse_glimmer_1_5_30b::Package;
+using MuseGlimmer1_5_30BInstance = TargetInstance<MuseGlimmer1_5_30B>;
 #endif
 
 // The closed registry as a compile-time list of instance types.
@@ -166,6 +174,9 @@ using RegisteredInstances = typename registry_detail::Concat<
 #endif
 #if NINFER_BUILD_QWEN4_35B_A3B
     InstanceList<Qwen4_35BA3BInstance>,
+#endif
+#if NINFER_BUILD_MUSE_GLIMMER_1_5_30B
+    InstanceList<MuseGlimmer1_5_30BInstance>,
 #endif
     InstanceList<>>::type;
 

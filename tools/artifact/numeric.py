@@ -49,6 +49,20 @@ class SuperBlockFormat:
 
 
 @dataclass(frozen=True, slots=True)
+class AffineFormat:
+    """Unsigned 4-bit codes with a binary16 scale and a second binary16 word per K-axis group.
+
+    ``second`` names that word: ``"offset"`` gives ``BF16((q + offset) * scale)``, ``"min"``
+    gives ``BF16(q * scale + min)``, both evaluated in binary32.
+    """
+
+    name: str
+    bits: int
+    group_size: int
+    second: str
+
+
+@dataclass(frozen=True, slots=True)
 class Nvfp4Format:
     """E2M1 weights with one E4M3FN scale word per K-axis group."""
 
@@ -65,7 +79,12 @@ class ExpertPlaneFormat:
 
 
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | SuperBlockFormat | Nvfp4Format | ExpertPlaneFormat
+    DirectFormat
+    | QuantFormat
+    | SuperBlockFormat
+    | AffineFormat
+    | Nvfp4Format
+    | ExpertPlaneFormat
 )
 
 
@@ -81,6 +100,8 @@ NVFP4 = Nvfp4Format("NVFP4", 16)
 # The 16-entry non-linear codebook of NL4 (the values of llama.cpp's ``kvalues_iq4nl``).
 NL4_CODEBOOK = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
 NL4B256_F16S = SuperBlockFormat("NL4B256_F16S", 4, 256, 32, 6, -32, 31, NL4_CODEBOOK)
+Q4G256_F16SO = AffineFormat("Q4G256_F16SO", 4, 256, "offset")
+Q4G32_F16SM = AffineFormat("Q4G32_F16SM", 4, 32, "min")
 
 
 DIRECT_FORMATS = MappingProxyType(
@@ -93,6 +114,9 @@ QUANT_FORMATS = MappingProxyType(
     }
 )
 SUPER_BLOCK_FORMATS = MappingProxyType({NL4B256_F16S.name: NL4B256_F16S})
+AFFINE_FORMATS = MappingProxyType(
+    {item.name: item for item in (Q4G256_F16SO, Q4G32_F16SM)}
+)
 NVFP4_FORMATS = MappingProxyType({NVFP4.name: NVFP4})
 EXPERT_PLANE_FORMATS = MappingProxyType({
     item.name: item for item in (
@@ -101,8 +125,8 @@ EXPERT_PLANE_FORMATS = MappingProxyType({
     )
 })
 NUMERIC_FORMATS = MappingProxyType(
-    {**DIRECT_FORMATS, **QUANT_FORMATS, **SUPER_BLOCK_FORMATS, **NVFP4_FORMATS,
-     **EXPERT_PLANE_FORMATS}
+    {**DIRECT_FORMATS, **QUANT_FORMATS, **SUPER_BLOCK_FORMATS, **AFFINE_FORMATS,
+     **NVFP4_FORMATS, **EXPERT_PLANE_FORMATS}
 )
 
 
@@ -165,6 +189,8 @@ def get_format(name: str) -> NumericFormat:
 
 
 __all__ = [
+    "AFFINE_FORMATS",
+    "AffineFormat",
     "BF16",
     "DIRECT_FORMATS",
     "DirectFormat",
@@ -177,6 +203,8 @@ __all__ = [
     "NVFP4_FORMATS",
     "Nvfp4Format",
     "NumericFormat",
+    "Q4G256_F16SO",
+    "Q4G32_F16SM",
     "Q4G64_F16S",
     "Q5G64_F16S",
     "Q6G64_F16S",
