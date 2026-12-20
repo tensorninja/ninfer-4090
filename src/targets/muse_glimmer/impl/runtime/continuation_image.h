@@ -20,6 +20,7 @@
 #include <ninfer/targets/muse_glimmer/runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -55,7 +56,11 @@ struct DecodedContinuation {
 namespace ninfer::targets::muse_glimmer::detail::image {
 
 // ContinuationImage::format_version of every Muse Glimmer image.
-inline constexpr std::uint32_t kImageVersion = 2;
+inline constexpr std::uint32_t kImageVersion = 3;
+
+// The content fingerprint of the LoRA adapter whose weights produced a state; all zero for the
+// base weights.
+using AdapterFingerprint = std::array<std::uint8_t, 32>;
 
 // Message-boundary aliases older than this many are not looked up: each costs a prefix hash and
 // a cache probe, and a conversation's reusable state sits at its recent turns.
@@ -395,6 +400,7 @@ boundary_aliases(std::span<const std::uint8_t> key, const PreparedPrompt& prompt
 struct FrontierMetadata {
     std::uint32_t execution_frontier = 0;
     std::uint32_t ledger_frontier    = 0;
+    AdapterFingerprint adapter{};
 };
 
 [[nodiscard]] inline cache::Bytes encode_frontier(const FrontierMetadata& metadata) {
@@ -402,6 +408,7 @@ struct FrontierMetadata {
     write_header(out, "muse-glimmer-frontier");
     out.u32(metadata.execution_frontier);
     out.u32(metadata.ledger_frontier);
+    for (const std::uint8_t byte : metadata.adapter) { out.u8(byte); }
     return std::move(out).finish();
 }
 
@@ -409,6 +416,7 @@ struct FrontierMetadata {
     Reader in(bytes);
     read_header(in, "muse-glimmer-frontier");
     FrontierMetadata out{.execution_frontier = in.u32(), .ledger_frontier = in.u32()};
+    for (std::uint8_t& byte : out.adapter) { byte = in.u8(); }
     in.finish();
     // A prefix-only image ends at its frontier; a session image also carries the sampled token
     // its next round executes.

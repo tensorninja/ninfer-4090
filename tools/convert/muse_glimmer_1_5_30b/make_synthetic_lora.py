@@ -11,6 +11,9 @@ The output is a PEFT directory in the trainer's hand-off form, so fixtures exerc
              ``delta[n0, k0] = c * scale`` and every other entry is zero.
 ``random``   small dense Gaussian factors.
 ``distinct`` ``--variant a|b``: two canaries with different constants and coordinates.
+
+``--layers`` confines the correction to those layers: every other layer gets the ``zero`` kind's
+factors, so its delta is exactly zero.
 """
 
 from __future__ import annotations
@@ -44,7 +47,8 @@ def canary_indices(layer: int, site_index: int, site: inventory.LoraSiteSpec,
 
 
 def build_state_dict(kind: str, rank: int, variant: str, seed: int, site_keys: frozenset[str],
-                     sigma: float) -> dict[str, torch.Tensor]:
+                     sigma: float,
+                     layers: frozenset[int] | None = None) -> dict[str, torch.Tensor]:
     generator = torch.Generator().manual_seed(seed)
     constant = _VARIANT_CONSTANT[variant]
     offset = _VARIANT_OFFSET[variant]
@@ -54,7 +58,7 @@ def build_state_dict(kind: str, rank: int, variant: str, seed: int, site_keys: f
             if site.key not in site_keys:
                 continue
             b = torch.zeros(site.out_features, rank)
-            if kind == "zero":
+            if kind == "zero" or (layers is not None and layer not in layers):
                 bound = 1.0 / math.sqrt(site.in_features)
                 a = torch.empty(rank, site.in_features).uniform_(-bound, bound,
                                                                  generator=generator)
@@ -107,14 +111,19 @@ def build_adapter_config(rank: int, alpha: float, site_keys: frozenset[str],
 
 
 def write_adapter(out_dir: Path, kind: str, rank: int, alpha: float, variant: str, seed: int,
-                  site_keys: frozenset[str], sigma: float, use_rslora: bool) -> dict[str, object]:
+                  site_keys: frozenset[str], sigma: float, use_rslora: bool,
+                  layers: frozenset[int] | None = None) -> dict[str, object]:
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r}; expected one of {list(KINDS)}")
     if variant not in VARIANTS or (kind != "distinct" and variant != "a"):
         raise ValueError("--variant b applies only to --kind distinct")
     inventory.storage_rank(rank)
     inventory.require_sites(site_keys)
-    state = build_state_dict(kind, rank, variant, seed, site_keys, sigma)
+    if layers is not None and (not layers or not layers <= set(range(inventory.LAYERS))):
+        raise ValueError(f"--layers must name layers in 0..{inventory.LAYERS - 1}")
+    if layers is not None and kind in ("canary", "distinct"):
+        raise ValueError("--layers applies only to --kind random")
+    state = build_state_dict(kind, rank, variant, seed, site_keys, sigma, layers)
     out_dir.mkdir(parents=True, exist_ok=True)
     save_file(state, str(out_dir / "adapter_model.safetensors"))
     (out_dir / "adapter_config.json").write_text(
@@ -129,6 +138,7 @@ def write_adapter(out_dir: Path, kind: str, rank: int, alpha: float, variant: st
         "folded_scale": alpha / (math.sqrt(rank) if use_rslora else rank),
         "seed": seed,
         "sites": sorted(site_keys),
+        "layers": sorted(layers) if layers is not None else None,
         "tensors": len(state),
     }
     if kind in ("canary", "distinct"):
@@ -151,10 +161,13 @@ def main() -> None:
     parser.add_argument("--use-rslora", action="store_true")
     parser.add_argument("--sites", nargs="*", default=None,
                         help=f"site keys from {list(inventory.SITE_KEYS)}; default every site")
+    parser.add_argument("--layers", nargs="*", type=int, default=None,
+                        help="layers that carry the correction; default every layer")
     args = parser.parse_args()
     site_keys = frozenset(args.sites) if args.sites else inventory.ALL_SITE_KEYS
+    layers = frozenset(args.layers) if args.layers else None
     manifest = write_adapter(args.out, args.kind, args.rank, args.alpha, args.variant, args.seed,
-                             site_keys, args.sigma, args.use_rslora)
+                             site_keys, args.sigma, args.use_rslora, layers)
     print(f"wrote {args.out}: {manifest['kind']} rank {manifest['rank']}, "
           f"{manifest['tensors']} tensors")
 

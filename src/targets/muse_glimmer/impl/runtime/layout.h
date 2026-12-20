@@ -19,6 +19,7 @@
 #include "ninfer/ops/token_logprobs.h"
 #include "ninfer/types.h"
 #include "runtime/contract/kv_codec.h"
+#include "runtime/lora/slot_residency.h"
 #include <ninfer/targets/muse_glimmer/startup_features.h>
 
 #include <algorithm>
@@ -66,6 +67,9 @@ struct PlanInputs {
     KvCodec codec;
     StartupFeatures features;
     bool use_cuda_graph = true;
+    // The adapter bank's slots and sizing rank; zero slots without a pool, and then no LoRA leaf
+    // is emitted and no LoRA workspace planned.
+    runtime::lora::StartupSlots lora;
 };
 
 // A DFlash-2 round verifies the anchor and K <= 15 drafts: W = K + 1 <= 16 columns per row.
@@ -85,6 +89,9 @@ struct DecodeIngress {
     std::array<std::int32_t, kMaximumConcurrency> commit_counts{};
     std::array<std::int32_t, kMaximumConcurrency> logical_positions{};
     std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
+    // The bank slot of each row's adapter, -1 for the base weights. A DFlash-2 round's entry
+    // covers the row's W verify columns.
+    std::array<std::int32_t, kMaximumConcurrency> adapters{};
 
     // DFlash-2 rounds (W is the engine's fixed round width; [W,B] arrays are column-major with
     // stride W per row).
@@ -105,9 +112,10 @@ struct DecodeIngress {
 };
 
 // Prefill ingress (I32): tokens [chunk], positions [chunk], then the selector, the ring commit
-// count of the chunk and the number of its columns that append to the assistant's context.
+// count of the chunk, the number of its columns that append to the assistant's context and the
+// bank slot of the lane's adapter.
 [[nodiscard]] inline std::int32_t prefill_io_ints(std::uint32_t prefill_chunk) noexcept {
-    return static_cast<std::int32_t>(2U * prefill_chunk + 3U);
+    return static_cast<std::int32_t>(2U * prefill_chunk + 4U);
 }
 
 // The DFlash-2 state. The assistant's context rings hold its per-layer K/V of the target taps
@@ -426,13 +434,20 @@ template <class Variant>
     using Text = typename Variant::TextConfig;
     const std::size_t logprobs =
         ops::token_logprobs_workspace_capacity_bytes(Text::vocab_rows, 1, readout, kCandidates);
+    // A LoRA leaf's scratch is released before the layer's next Op, so it never coexists with
+    // another Op workspace.
+    const std::size_t lora =
+        inputs.lora.slots == 0
+            ? 0U
+            : Variant::lora_workspace_capacity_bytes(
+                  static_cast<std::int32_t>(inputs.lora.sizing_rank), max_width * batch);
     return std::max(
         {ops::causal_swa_workspace_capacity_bytes(batch, min_width, max_width),
          ops::gqa_attention_workspace_capacity_bytes(Text::query_heads, inputs.codec.dtype,
                                                      global_envelope(inputs.capacity), batch,
                                                      min_width, max_width),
          ops::sampling_workspace_capacity_bytes(Text::vocab_rows, readout, readout, kCandidates),
-         logprobs});
+         logprobs, lora});
 }
 
 // Workspace of every span of B rows and width in [min_width, max_width]: the widest span's

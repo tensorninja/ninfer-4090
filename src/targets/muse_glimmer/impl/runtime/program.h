@@ -70,6 +70,8 @@ inline constexpr std::uint32_t kDecodeGrowthChunkTokens = 512;
 inline constexpr std::size_t kGraphExecutableAllowanceBytes = std::size_t{8} << 20;
 // The same for a DFlash-2 round graph (drafter, context append and verify).
 inline constexpr std::size_t kRoundGraphAllowanceBytes = std::size_t{16} << 20;
+// What a pool's switched LoRA side adds to each executable of either kind.
+inline constexpr std::size_t kLoraGraphAllowanceBytes = std::size_t{8} << 20;
 // Pinned staging of each continuation transfer pipeline (two slots).
 inline constexpr std::size_t kContinuationTransferBytes = std::size_t{16} << 20;
 
@@ -105,6 +107,7 @@ struct RequestBasePlanImpl {
     // Depths of the prompt's publish boundaries strictly inside the prompt.
     std::vector<std::uint32_t> publish_depths;
     image::MediaIdentity media;
+    std::int32_t adapter = -1; // pool index, -1: the base weights
 };
 
 template <class Variant>
@@ -121,6 +124,7 @@ struct RequestPlanImpl {
     // Publish boundaries this lane prefills through, each exported as a prefix image.
     std::vector<std::uint32_t> capture_frontiers;
     std::vector<VisionBatch> vision;
+    std::int32_t adapter = -1;
 };
 
 // Decode graph envelopes: the largest execution frontier each captured profile serves (its global
@@ -149,7 +153,8 @@ build_sequence_plan(const PlanInputs& inputs, std::uint32_t page_groups) {
         plan_persistent<Text, typename Variant::AssistantConfig>(inputs, page_groups).bytes;
     plan->workspace_bytes = workspace_bytes<Variant>(inputs);
     const std::size_t per_graph =
-        inputs.features.assistant ? kRoundGraphAllowanceBytes : kGraphExecutableAllowanceBytes;
+        (inputs.features.assistant ? kRoundGraphAllowanceBytes : kGraphExecutableAllowanceBytes) +
+        (inputs.lora.slots != 0 ? kLoraGraphAllowanceBytes : 0U);
     plan->graph_allowance_bytes =
         inputs.use_cuda_graph
             ? per_graph * inputs.max_concurrency * decode_graph_frontiers(inputs.capacity).size()
@@ -171,10 +176,13 @@ build_sequence_plan(const PlanInputs& inputs, std::uint32_t page_groups) {
 // One captured decode round for B rows whose largest frontier is at most `max_frontier`. The
 // attention Ops choose their split-KV schedule (grid and combine pass) from the envelope, so
 // profiles differ in topology and each keeps its own executable.
+// With an adapter pool the LoRA leaves are captured as the on side of the definition's switch
+// and `adapters` is the executable's switch position.
 struct DecodeGraphProfile {
     std::uint32_t max_frontier = 0;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
+    bool adapters = false;
 };
 
 // The profiles of one batch size.
@@ -265,6 +273,12 @@ struct LaneEvents {
     CudaEvent export_fence;
 };
 
+// How a span's Text layers treat the adapter bank. Off runs the base leaves; On runs the corrected
+// leaves, whose rows with a negative selector stay bit-identical to the base; Switched (capture of
+// a decode graph with a pool) records the base leaves as the off side and the corrected leaves as
+// the on side of the graph's switch, which the host flips by whether any row selects an adapter.
+enum class LoraMode : std::uint8_t { Off, On, Switched };
+
 // The rows and addressing of one forward span: W columns for each of B lanes.
 struct SpanControl {
     std::int32_t width = 1;
@@ -296,6 +310,11 @@ struct SpanControl {
     std::int32_t tap_columns = 0;
     Tensor context_counts;
     const VisionSession* vision = nullptr; // eager prefill only
+    // LoRA: the mode, the bank slot of every row (I32 [B]; [1] for a prefill span) and a prefill
+    // lane's adapter, which narrows the corrections to the sites and rank it trained.
+    LoraMode lora = LoraMode::Off;
+    Tensor adapters;
+    const runtime::lora::PoolEntry* occupant = nullptr;
 };
 
 // Qualification hook (tests and parity tools): receives every layer's output residual (BF16
@@ -428,11 +447,8 @@ public:
             }
         }
         require_pool_adapter(options.adapter);
-        if (options.adapter >= 0) {
-            throw std::invalid_argument(
-                "the Muse Glimmer Program does not apply LoRA adapters yet");
-        }
         auto base                             = std::make_unique<RequestBasePlanImpl<Variant>>();
+        base->adapter                         = options.adapter;
         base->summary.prompt_tokens           = static_cast<std::uint32_t>(size);
         base->summary.requested_output_tokens = options.requested_output_tokens;
         const std::uint32_t capacity_output   = capacity - base->summary.prompt_tokens + 1U;
@@ -486,9 +502,12 @@ public:
         plan->kv_page_entitlement                = base.kv_page_entitlement;
         plan->kv_page_ceiling                    = base.kv_page_ceiling;
         plan->reusable                           = base.reusable;
+        plan->adapter                            = base.adapter;
         const LaneState& state                   = lanes[lane];
         const std::span<const TokenId> tokens(prompt.token_ids);
-        if (base.reusable && state.retained && state.kv) {
+        // Retained state encodes the weights of the adapter that produced it; no other adapter
+        // continues it.
+        if (base.reusable && state.retained && state.kv && state.adapter == base.adapter) {
             const auto& media = base.media;
             if (image::continues(tokens, state.ledger, state.execution_frontier, media,
                                  state.media)) {
@@ -642,7 +661,7 @@ public:
                 state.kv->bind_row(static_cast<std::int32_t>(lane), device.stream);
             } else {
                 const bool append = plan.reuse == PrefixReusePath::AppendAtFrontier;
-                if (!state.retained || !state.kv ||
+                if (!state.retained || !state.kv || state.adapter != plan.adapter ||
                     (append ? state.execution_frontier != plan.reuse_base
                             : !state.checkpoint.valid ||
                                   state.checkpoint.frontier != plan.reuse_base)) {
@@ -659,6 +678,8 @@ public:
                 state.checkpoint = {};
             }
             state.retained = false;
+            if (plan.adapter >= 0) { (void)lora_residency.slot_of(plan.adapter); } // resident
+            state.adapter = plan.adapter;
             state.kv->materialize_tokens(prompt_tokens, device.stream);
             install_sampling(lane, plan.sampling);
             state.logprobs = plan.logprobs;
@@ -755,10 +776,13 @@ public:
         if (inputs.features.assistant) { return decode_round(batch_lanes, budgets); }
         const auto start = Clock::now();
         try {
+            round_adapters = false;
             for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
                 const std::uint32_t lane = batch_lanes[row];
                 LaneState& state         = lanes[lane];
                 const auto frontier      = static_cast<std::int32_t>(state.execution_frontier);
+                ingress->adapters[row]   = adapter_slot(state.adapter);
+                round_adapters           = round_adapters || state.adapter >= 0;
                 ingress->tokens[row]     = state.ledger.back();
                 ingress->positions[row]  = frontier;
                 ingress->selectors[row]  = static_cast<std::int32_t>(lane);
@@ -855,9 +879,12 @@ public:
             ingress->commit_lanes.fill(0);
             ingress->pending_counts.fill(0);
             std::uint32_t max_frontier = 0;
+            round_adapters             = false;
             for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
                 const std::uint32_t lane    = batch_lanes[row];
                 LaneState& state            = lanes[lane];
+                ingress->adapters[row]      = adapter_slot(state.adapter);
+                round_adapters              = round_adapters || state.adapter >= 0;
                 const std::uint32_t at      = state.execution_frontier;
                 const auto entitled         = static_cast<std::uint32_t>(std::min<std::uint64_t>(
                     capacity, static_cast<std::uint64_t>(state.kv->page_entitlement()) *
@@ -1057,6 +1084,32 @@ public:
         return false;
     }
 
+    // The bank slot `adapter` occupies, -1 for the base weights.
+    [[nodiscard]] std::int32_t adapter_slot(std::int32_t adapter) const {
+        return adapter < 0 ? -1 : lora_residency.slot_of(adapter);
+    }
+
+    // The content fingerprint of `adapter`, all zero for the base weights.
+    [[nodiscard]] image::AdapterFingerprint adapter_fingerprint(std::int32_t adapter) const {
+        if (adapter < 0) { return {}; }
+        require_pool_adapter(adapter);
+        return model.lora->fingerprints[static_cast<std::size_t>(adapter)];
+    }
+
+    // The pool adapter of `fingerprint` (-1 for all zero); throws when the pool lacks it.
+    [[nodiscard]] std::int32_t adapter_of(const image::AdapterFingerprint& fingerprint) const {
+        if (fingerprint == image::AdapterFingerprint{}) { return -1; }
+        if (!model.lora) {
+            throw std::invalid_argument("continuation names a LoRA adapter but no pool is loaded");
+        }
+        const auto& fingerprints = model.lora->fingerprints;
+        const auto found         = std::find(fingerprints.begin(), fingerprints.end(), fingerprint);
+        if (found == fingerprints.end()) {
+            throw std::invalid_argument("continuation names a LoRA adapter outside the pool");
+        }
+        return static_cast<std::int32_t>(found - fingerprints.begin());
+    }
+
     // ----------------------------------------------------------------- retention and images
 
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept {
@@ -1221,10 +1274,15 @@ public:
             lanes[lane].kv) {
             return Failure::LaneUnavailable;
         }
-        if (adapter != -1) { return Failure::MetadataMismatch; }
         ImageFacts facts;
         try {
             facts = validate_image(candidate);
+            // The image's state encodes its producer's weights: it restores only into a request
+            // of that same adapter. An adapter lane's slot was made resident at admission.
+            if (facts.adapter != adapter_fingerprint(adapter) ||
+                (adapter >= 0 && lora_residency.slot_of(adapter) < 0)) {
+                return Failure::MetadataMismatch;
+            }
         } catch (const std::exception&) { return Failure::MetadataMismatch; }
         if (reusable_depth(facts, prompt) == 0) { return Failure::VerifyDepthMismatch; }
         if (decoded.global_kv.valid_tokens != facts.frontier ||
@@ -1237,7 +1295,7 @@ public:
             std::max(pages_for_tokens(facts.frontier), entitlement.text_pages);
         if (!kv_reservation_fits(pages, 0)) { return Failure::KvReservationExhausted; }
         try {
-            install_image(lane, std::move(facts), decoded, pages);
+            install_image(lane, std::move(facts), decoded, pages, adapter);
         } catch (...) {
             try {
                 device.synchronize();
@@ -1270,10 +1328,10 @@ public:
         return snapshot;
     }
 
-    [[nodiscard]] std::uint32_t restore_retained_lane(std::uint32_t lane,
-                                                      std::span<const std::uint8_t> snapshot,
-                                                      std::string_view binding,
-                                                      const std::function<void(std::uint32_t)>&) {
+    [[nodiscard]] std::uint32_t
+    restore_retained_lane(std::uint32_t lane, std::span<const std::uint8_t> snapshot,
+                          std::string_view binding,
+                          const std::function<void(std::uint32_t)>& release_retained) {
         require_lane(lane);
         if (running(lanes[lane])) {
             throw std::logic_error("cannot restore into a lane with an active request");
@@ -1283,15 +1341,25 @@ public:
         }
         const cache::ContinuationImage restored = image::decode_snapshot(snapshot, binding);
         ImageFacts facts                        = validate_image(restored);
+        // Resolved by content, so an adapter that moved in the pool still matches and another
+        // adapter at its old position cannot.
+        const std::int32_t adapter                         = adapter_of(facts.adapter);
         const std::shared_ptr<DecodedContinuation> decoded = decode_continuation(restored);
         const std::uint32_t pages                          = pages_for_tokens(facts.frontier);
         if (!kv_reservation_fits(pages, 0)) {
             throw std::invalid_argument(
                 "session snapshot does not fit the free KV capacity; evict other sessions first");
         }
+        if (!ensure_adapter_resident(adapter, release_retained, nullptr)) {
+            throw std::invalid_argument("every LoRA slot is held by a running request, so this "
+                                        "snapshot's adapter cannot be made resident; retry later");
+        }
+        if (lanes[lane].retained || lanes[lane].kv) {
+            throw std::logic_error("cannot restore into a lane holding a retained session");
+        }
         const auto tokens = static_cast<std::uint32_t>(facts.ledger.size());
         try {
-            install_image(lane, std::move(facts), *decoded, pages);
+            install_image(lane, std::move(facts), *decoded, pages, adapter);
         } catch (...) {
             try {
                 device.synchronize();
@@ -1390,6 +1458,11 @@ public:
     runtime::lora::SlotResidency no_adapters;
     runtime::lora::SlotResidency& lora_residency =
         model.lora ? model.lora->bank->residency() : no_adapters;
+    // Whether a staged decode row selects an adapter, which sets the round's LoRA mode and the
+    // switch position of its decode graph.
+    bool round_adapters = false;
+    // The definition a decode graph capture is recording, whose switch the LoRA leaves join.
+    DecodeGraphDefinition* capturing = nullptr;
 
     // Decode graphs by batch size (index B-1), captured at construction.
     std::array<DecodeGraphFamily, kMaximumConcurrency> graphs{};
@@ -1487,6 +1560,8 @@ public:
         span.tap_dst = Tensor(pending_features.data, DType::BF16, {Assistant::taps * kD, columns});
         span.tap_first   = 0;
         span.tap_columns = columns;
+        span.lora        = round_lora_mode();
+        span.adapters    = ingress_field(io, offsetof(DecodeIngress, adapters), {rows});
         run_layers(span, buffers);
         compute_logits(span, buffers);
         Tensor licensed = buffers.sampled.view({width, rows});
@@ -1674,6 +1749,7 @@ private:
         state.draft     = {};
         state.pending   = PendingKind::None;
         state.lifecycle = Lifecycle::Empty;
+        state.adapter   = -1;
     }
 
     // A finished request. A reusable one leaves the lane retained: its pages through the
@@ -1868,7 +1944,8 @@ private:
         }
         out.frontier_metadata = image::encode_frontier(
             image::FrontierMetadata{.execution_frontier = frontier,
-                                    .ledger_frontier = static_cast<std::uint32_t>(ledger.size())});
+                                    .ledger_frontier    = static_cast<std::uint32_t>(ledger.size()),
+                                    .adapter            = adapter_fingerprint(state.adapter)});
         out.boundary_metadata = image::encode_boundary(boundary);
         image::emit_paged(out.segments,
                           export_paged_kv_logical(*state.kv, frontier, transfer, stream));
@@ -1917,6 +1994,7 @@ private:
         std::optional<std::uint32_t> boundary;
         std::vector<TokenId> ledger;
         image::MediaIdentity media;
+        image::AdapterFingerprint adapter{};
     };
 
     // Identity, metadata, prefix digests and segment inventory of an image; throws on mismatch.
@@ -1929,6 +2007,7 @@ private:
             image::decode_frontier(candidate.frontier_metadata);
         ImageFacts facts;
         facts.frontier = metadata.execution_frontier;
+        facts.adapter  = metadata.adapter;
         facts.boundary = image::decode_boundary(candidate.boundary_metadata);
         if (facts.frontier > capacity || candidate.frontier_tokens != facts.frontier ||
             candidate.boundary_tokens != facts.boundary.value_or(0) ||
@@ -1999,7 +2078,7 @@ private:
     // Installs a validated, decoded image into a free lane as its retained continuation: the
     // global KV, the rings at the frontier and the turn checkpoint.
     void install_image(std::uint32_t lane, ImageFacts&& facts, const DecodedContinuation& decoded,
-                       std::uint32_t pages) {
+                       std::uint32_t pages, std::int32_t adapter) {
         LaneState& state         = lanes[lane];
         std::uint8_t* checkpoint = settled_checkpoint_host(lane);
         state.checkpoint         = {};
@@ -2022,6 +2101,7 @@ private:
         state.reusable  = false;
         state.retained  = true;
         state.lifecycle = Lifecycle::Complete;
+        state.adapter   = adapter;
     }
 
     // Resolves the lane's pending round with its first `accepted` licensed tokens: a round at
@@ -2100,6 +2180,7 @@ private:
         host[2 * prefill_chunk]     = static_cast<std::int32_t>(lane);
         host[2 * prefill_chunk + 1] = commit;
         host[2 * prefill_chunk + 2] = context;
+        host[2 * prefill_chunk + 3] = adapter_slot(state.adapter);
         CUDA_CHECK(cudaMemcpyAsync(prefill_io.data, host, prefill_io.bytes(),
                                    cudaMemcpyHostToDevice, device.stream));
         if (last) {
@@ -2129,6 +2210,11 @@ private:
         span.tap_first         = static_cast<std::int32_t>(context_first - begin);
         span.tap_columns       = context;
         span.context_counts    = Tensor(io + 2 * base + 2, DType::I32, {1});
+        if (state.adapter >= 0) {
+            span.lora     = LoraMode::On;
+            span.adapters = Tensor(io + 2 * base + 3, DType::I32, {1});
+            span.occupant = &model.lora->bank->pool()[static_cast<std::size_t>(state.adapter)];
+        }
         std::span<const ops::LogprobRecord> logprobs;
         if (last) {
             run_span_and_sample(span);
@@ -2209,6 +2295,8 @@ private:
         span.logical_positions = logical_positions_tensor(rows);
         span.sampling          = sampling_device();
         span.purpose           = ops::kSamplePurposeDecode;
+        span.lora              = round_lora_mode();
+        span.adapters          = ingress_i32(offsetof(DecodeIngress, adapters), {rows});
         return span;
     }
 
@@ -2229,11 +2317,18 @@ private:
                 const auto rows             = static_cast<std::int32_t>(batch);
                 const std::uint32_t visible = frontiers[index] + 1U;
                 profile.definition.capture(device.stream, [&] {
-                    if (inputs.features.assistant) {
-                        run_round(rows, frontiers[index]);
-                    } else {
-                        run_span_and_sample(decode_span(rows, visible));
+                    capturing = model.lora ? &profile.definition : nullptr;
+                    try {
+                        if (inputs.features.assistant) {
+                            run_round(rows, frontiers[index]);
+                        } else {
+                            run_span_and_sample(decode_span(rows, visible));
+                        }
+                    } catch (...) {
+                        capturing = nullptr;
+                        throw;
                     }
+                    capturing = nullptr;
                 });
                 if (index != 0 && (readout.logits.data != family.readout.logits.data ||
                                    readout.reserved != family.readout.reserved)) {
@@ -2241,6 +2336,11 @@ private:
                 }
                 family.readout = readout;
                 profile.executable.instantiate(profile.definition);
+                // Both switch sides are enabled after instantiation; a round starts on the base.
+                if (!profile.definition.switch_nodes().empty()) {
+                    profile.executable.set_switch(profile.definition.switch_nodes(), false);
+                }
+                profile.adapters = false;
                 profile.executable.upload(device.stream);
             }
         }
@@ -2258,6 +2358,10 @@ private:
                                      });
         if (it == family.profiles.end()) {
             throw std::logic_error("decode frontier exceeds CUDA Graph coverage");
+        }
+        if (it->adapters != round_adapters) {
+            it->executable.set_switch(it->definition.switch_nodes(), round_adapters);
+            it->adapters = round_adapters;
         }
         it->executable.launch(device.stream);
     }
@@ -2517,10 +2621,10 @@ private:
         for (int layer = 0; layer < Text::layers; ++layer) {
             if (Text::is_global(layer)) {
                 run_layer<true>(model.global[static_cast<std::size_t>(Text::global_index(layer))],
-                                Text::global_index(layer), span, b);
+                                layer, Text::global_index(layer), span, b);
             } else {
                 run_layer<false>(
-                    model.sliding[static_cast<std::size_t>(Text::sliding_index(layer))],
+                    model.sliding[static_cast<std::size_t>(Text::sliding_index(layer))], layer,
                     Text::sliding_index(layer), span, b);
             }
             if (observer != nullptr) { observer->layer_output(layer, b.x); }
@@ -2535,20 +2639,38 @@ private:
     }
 
     template <bool kGlobal>
-    void run_layer(const Layer& w, int slot, const SpanControl& span, SpanBuffers& b) {
+    void run_layer(const Layer& w, int layer, int slot, const SpanControl& span, SpanBuffers& b) {
         cudaStream_t stream    = device.stream;
         const std::int32_t t   = span.width * span.batch;
         const ops::TokenInt8 x = token_int8<Text>(b, kD, t);
 
         // Attention: centered input norm into the token codec, the four projections, the
         // weightless q/k norm with the query multiplier (and RoPE on sliding layers).
-        ops::rmsnorm_token_int8(b.x, w.input_norm, kEps, true, x, nullptr, stream);
         // A verify span's sliding K/V lands in the pending rows: the next round commits the
         // accepted columns (layout.h AssistantLayout).
         const bool pending = !kGlobal && span.deferred_commit;
         Tensor key         = pending ? pending_plane(slot, false, span.batch) : b.k;
         Tensor value       = pending ? pending_plane(slot, true, span.batch) : b.v;
-        Variant::project_attention(w.attention, x, b.q, key, value, b.gate, stream);
+        // A corrected leaf reads the BF16 matrix its INT8 codec encodes. Each lands in a span
+        // buffer that is free at that point of the layer: `projected` until the output
+        // projection writes it and again before the down projection does, `q` once attention
+        // has read it.
+        const auto* lora = lora_layer(layer);
+        lora_leaf(
+            span,
+            [&] {
+                ops::rmsnorm_token_int8(b.x, w.input_norm, kEps, true, x, nullptr, stream);
+                Variant::project_attention(w.attention, x, b.q, key, value, b.gate, stream);
+            },
+            [&] {
+                ops::rmsnorm_token_int8(b.x, w.input_norm, kEps, true, x, &b.projected, stream);
+                Variant::project_attention_lora(
+                    w.attention, x, b.projected,
+                    lora_group(span, {&lora->query, &lora->key, &lora->value, &lora->gate},
+                               {Text::query_size, Text::kv_size, Text::kv_size, Text::query_size},
+                               kD),
+                    span.adapters, b.q, key, value, b.gate, workspace, stream);
+            });
         Tensor q4 = b.q.view({Text::head_dim, Text::query_heads, span.width, span.batch});
         Tensor k4 = key.view({Text::head_dim, Text::kv_heads, span.width, span.batch});
         Tensor v4 = value.view({Text::head_dim, Text::kv_heads, span.width, span.batch});
@@ -2568,15 +2690,116 @@ private:
 
         // Gated output projection and the post-attention residual.
         const ops::TokenInt8 gated = token_int8<Text>(b, Text::query_size, t);
-        ops::sigmoid_gate_token_int8(b.attention, b.gate, gated, nullptr, stream);
-        Variant::project_output(w.attention, gated, b.projected, stream);
+        lora_leaf(
+            span,
+            [&] {
+                ops::sigmoid_gate_token_int8(b.attention, b.gate, gated, nullptr, stream);
+                Variant::project_output(w.attention, gated, b.projected, stream);
+            },
+            [&] {
+                ops::sigmoid_gate_token_int8(b.attention, b.gate, gated, &b.q, stream);
+                Variant::project_output_lora(
+                    w.attention, gated, b.q,
+                    lora_group(span, {&lora->output}, {kD}, Text::query_size), span.adapters,
+                    b.projected, workspace, stream);
+            });
         ops::centered_rmsnorm_add(b.projected, w.post_attention_norm, kPostEps, b.x, stream);
 
         // Dense SwiGLU feed-forward and the post-feed-forward residual.
-        ops::rmsnorm_token_int8(b.x, w.pre_feedforward_norm, kEps, true, x, nullptr, stream);
         const ops::TokenInt8 product = token_int8<Text>(b, Text::intermediate, t);
-        Variant::feed_forward(w.feed_forward, x, b.mlp, product, b.projected, stream);
+        lora_leaf(
+            span,
+            [&] {
+                ops::rmsnorm_token_int8(b.x, w.pre_feedforward_norm, kEps, true, x, nullptr,
+                                        stream);
+                Variant::feed_forward(w.feed_forward, x, b.mlp, product, b.projected, stream);
+            },
+            [&] {
+                ops::rmsnorm_token_int8(b.x, w.pre_feedforward_norm, kEps, true, x, &b.projected,
+                                        stream);
+                Variant::feed_forward_lora(
+                    w.feed_forward, x, b.projected,
+                    lora_group(span, {&lora->mlp_gate, &lora->mlp_up},
+                               {Text::intermediate, Text::intermediate}, kD),
+                    lora_group(span, {&lora->mlp_down}, {kD}, Text::intermediate), span.adapters,
+                    b.mlp, product, b.projected, workspace, stream);
+            });
         ops::centered_rmsnorm_add(b.projected, w.post_feedforward_norm, kPostEps, b.x, stream);
+    }
+
+    // The LoRA mode of a decode or DFlash-2 round: both sides while a decode graph of an Engine
+    // with a pool is captured; otherwise the corrected leaves exactly when a staged row selects an
+    // adapter, so a round of base rows runs the base leaves and pays no selector cost.
+    [[nodiscard]] LoraMode round_lora_mode() const noexcept {
+        if (!model.lora) { return LoraMode::Off; }
+        if (capturing != nullptr) { return LoraMode::Switched; }
+        return round_adapters ? LoraMode::On : LoraMode::Off;
+    }
+
+    // The adapter sites of Text layer `layer`; null without a pool.
+    [[nodiscard]] const auto* lora_layer(int layer) const noexcept {
+        return model.lora ? &model.lora->layers[static_cast<std::size_t>(layer)] : nullptr;
+    }
+
+    // One LoRA leaf call: the base leaf under Off, the corrected leaf under On, and both under
+    // Switched, as the off and on sides of the capturing definition's switch. A corrected or
+    // switched side runs in its own scope of the workspace, so either side starts at the same
+    // offset and the leaf's scratch is released before the layer's next Op.
+    template <class Base, class Corrected>
+    void lora_leaf(const SpanControl& span, Base&& base, Corrected&& corrected) {
+        switch (span.lora) {
+        case LoraMode::Off:
+            base();
+            return;
+        case LoraMode::On: {
+            auto scope = workspace.scope();
+            corrected();
+            return;
+        }
+        case LoraMode::Switched:
+            capturing->capture_switched(false, [&] {
+                auto scope = workspace.scope();
+                base();
+            });
+            capturing->capture_switched(true, [&] {
+                auto scope = workspace.scope();
+                corrected();
+            });
+            return;
+        }
+    }
+
+    // The banked sites of one LoRA leaf call, site i with rows[i] outputs over `columns` inputs. A
+    // prefill span's occupant is fixed while its lane executes, so the call evaluates only the
+    // sites that adapter trained, at its own rank; an untrained site stays null. A decode or
+    // verify round's selectors are device-resident and its graph replays across occupants, so it
+    // evaluates every site at the bank rank; an untrained site of a slot holds zeros there.
+    [[nodiscard]] ops::LoraGroup
+    lora_group(const SpanControl& span,
+               std::initializer_list<const runtime::lora::SiteWeights*> sites,
+               std::initializer_list<std::int32_t> rows, std::int32_t columns) const {
+        const auto& bank = *model.lora;
+        ops::LoraGroup group;
+        group.rank          = span.occupant != nullptr ? span.occupant->rank : bank.rank;
+        group.stored_rank   = bank.rank;
+        group.adapter_count = static_cast<std::int32_t>(bank.slots);
+        group.site_count    = static_cast<std::int32_t>(sites.size());
+        auto row            = rows.begin();
+        std::size_t index   = 0;
+        for (const runtime::lora::SiteWeights* site : sites) {
+            if (site->present() &&
+                (span.occupant == nullptr || span.occupant->inventory.groups.at(site->group))) {
+                group.sites[index] = ops::LoraSite{.a                = site->a.data,
+                                                   .b                = site->b.data,
+                                                   .n                = *row,
+                                                   .k                = columns,
+                                                   .a_adapter_stride = site->a_adapter_stride,
+                                                   .b_adapter_stride = site->b_adapter_stride};
+            }
+            ++row;
+            ++index;
+        }
+        return group;
     }
 
     // Commits each row's last `commit_columns` K/V columns of a sliding layer to its ring, after

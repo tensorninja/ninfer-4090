@@ -581,6 +581,18 @@ if(NINFER_BUILD_MUSE_GLIMMER_1_5_30B)
     SOURCES targets/muse_glimmer_1_5_30b/test_engine_real.cpp
     LIBRARIES ninfer_engine)
   set_tests_properties(ninfer_muse_glimmer_1_5_30b_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Generative LoRA through the Program and the public Engine, opt-in through
+  # NINFER_MUSE_GLIMMER_WEIGHTS, NINFER_MUSE_GLIMMER_LORA_POOL and NINFER_MUSE_GLIMMER_LORA_LINEAR.
+  ninfer_add_test(ninfer_muse_glimmer_1_5_30b_engine_lora_real_test
+    SOURCES targets/muse_glimmer_1_5_30b/test_engine_lora_real.cpp
+    LIBRARIES ninfer_engine)
+  ninfer_internal_includes(ninfer_muse_glimmer_1_5_30b_engine_lora_real_test)
+  target_include_directories(ninfer_muse_glimmer_1_5_30b_engine_lora_real_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer/export
+    ${PROJECT_SOURCE_DIR}/src/targets/muse_glimmer_1_5_30b/export)
+  target_link_libraries(ninfer_muse_glimmer_1_5_30b_engine_lora_real_test PRIVATE CUDA::cudart)
+  set_tests_properties(ninfer_muse_glimmer_1_5_30b_engine_lora_real_test PROPERTIES
+    SKIP_RETURN_CODE 77)
   # Teacher-forced Program logits for tools/parity/muse_glimmer_1_5_30b/score.py.
   add_executable(ninfer_muse_glimmer_1_5_30b_program_runner
     targets/muse_glimmer_1_5_30b/program_runner.cpp)
