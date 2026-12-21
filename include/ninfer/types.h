@@ -251,7 +251,7 @@ struct EngineStateEvent {
     double transition_seconds = 0.0;
     // Whether the releasable weights are released (always false outside Suspended).
     bool release_weights = false;
-    // Submissions and reloads waiting for admission at the transition.
+    // Submissions waiting for admission at the transition.
     std::uint32_t waiters = 0;
     // Successful resumes so far, this one included.
     std::uint64_t resumes = 0;
@@ -313,9 +313,9 @@ struct EngineOptions {
     // routed experts, 17.19 GiB without MTP), so suspend(true) can free their device memory.
     // Other packages declare none.
     bool releasable_weights = false;
-    // While the Engine is suspended, a submission or adapter reload waits up to this long for
-    // resume() and counts as demand (Engine::demand()); waiters proceed in arrival order once it
-    // resumes. 0 throws RequestError(Unavailable) at once.
+    // While the Engine is suspended, a submission waits up to this long for resume() and counts
+    // as demand (Engine::demand()); waiters proceed in arrival order once it resumes. 0 throws
+    // RequestError(Unavailable) at once. Adapter reloads never wait for resume.
     std::uint32_t suspended_admission_timeout_ms = 0;
     // Optional observer of state transitions, called on the thread that runs suspend() or
     // resume(), in transition order. It must not call suspend() or resume().
@@ -1459,7 +1459,7 @@ struct EngineActivity {
     // Accepted requests not yet finished and consumed: queued, running, or holding a result the
     // caller has not taken.
     std::uint32_t in_flight = 0;
-    // Submissions and adapter reloads waiting for admission while suspended (Engine::demand()).
+    // Submissions waiting for admission while suspended (Engine::demand()).
     std::uint32_t pending = 0;
     // Seconds since an accepted request last finished and its result was consumed, or a caller
     // waiting for admission gave up; empty until either happens.

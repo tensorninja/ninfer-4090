@@ -1012,7 +1012,7 @@ Engine 在整个生命周期内持有 loaded model、frontend、LoRA bank 及其
 - speculative backend 启用时，一份容量为 `C`、宽度为 `draft_window+1` 的 all-layer ReplaySSM record arena；
 - 本次构建捕获的 graph definitions 和 topology executables。
 
-`Engine::suspend()` 先关闭入口，等待已进入的提交、reload 和 slot 操作返回。worker 按正常规则
+`Engine::suspend()` 先关闭入口，等待已进入的提交、运行中的 reload 和 slot 操作返回。worker 按正常规则
 处理 pending 和 active requests，收齐 expert routing 读回结果后退出。executor 逐 lane 等待导出、
 驱逐 L1 并排空 publication 队列。Engine 等待自动保存和设备工作完成，释放 executor、Program
 和 request transient。handle 仍可读取结果，消费前仍占用 ingress 名额，无需持有旧 executor。
@@ -1031,9 +1031,12 @@ Qwen4 释放全部 routed experts，共 17.19 GiB。虚拟地址保持保留，`
 `Engine::resume()` 先把已释放的权重重新映射并从主机副本整块上传，再按启动时的容量重建 Program，
 重新捕获和预热 CUDA Graph，最后绑定新的 executor。执行统计从零开始。两次调用串行且幂等。
 重建时显存不足，已恢复的权重会再次释放，Engine 回到“已暂停、已释放”状态，释放显存后可重试。
-入口关闭期间，slot 操作立即抛出 `RequestError(Unavailable)`。提交和 reload 按
+入口关闭期间，slot 操作立即抛出 `RequestError(Unavailable)`。提交按
 `EngineOptions::suspended_admission_timeout_ms` 等待恢复（0 表示立即抛出），等待中的调用者按到达顺序
-排队，计入 `Engine::demand()`。恢复成功后，队首调用者持有顺序位直到其提交进入 FIFO，因此等待者按
+排队，计入 `Engine::demand()`。reload 从不等待恢复，也不计入 `demand()`：暂停时它立即校验文件、替换
+pool 条目和指纹并清空该 adapter 的 slot，恢复后第一个使用它的请求（包括已在等待的请求）载入新文件；
+suspend 或 resume 进行中到达的 reload 等该转换结束。运行中的 reload 在 `transition_mutex` 下取得
+executor 租约，之后的 suspend 等它换完权重。恢复成功后，队首调用者持有顺序位直到其提交进入 FIFO，因此等待者按
 到达顺序进入 FIFO；排队期间到达的新提交也排在其后。超时或 `cancel_admission_waits()` 时抛出
 `Unavailable`。恢复失败时等待者继续等到各自的截止时间。等待时长不计入提交的 pending deadline。
 排队中的提交与已占 ingress 名额的请求合计不得超过 `max_concurrency + max_pending_requests`，

@@ -565,9 +565,9 @@ public:
         }
     };
 
-    // The lease of a submission (`claims_place`) or an adapter reload. While the Engine is
-    // suspended the caller waits for resume up to suspended_admission_timeout_ms, as demand.
-    Admission admit(bool claims_place) {
+    // The lease of a submission, which claims a request place. While the Engine is suspended the
+    // caller waits for resume up to suspended_admission_timeout_ms, as demand.
+    Admission admit() {
         using Clock        = std::chrono::steady_clock;
         const auto timeout = std::chrono::milliseconds(options.suspended_admission_timeout_ms);
         std::unique_lock lock(wait_mutex);
@@ -580,7 +580,7 @@ public:
             lock.lock();
         }
         if (waits_cancelled) { throw suspended_error("inference engine is suspended"); }
-        if (claims_place) {
+        {
             std::lock_guard places(ingress.mutex);
             if (ingress.outstanding + waiting_submissions >=
                 static_cast<std::size_t>(options.max_concurrency) + options.max_pending_requests) {
@@ -589,11 +589,11 @@ public:
         }
         const std::uint64_t ticket = next_ticket++;
         auto position              = waiters.insert(waiters.end(), ticket);
-        waiting_submissions += claims_place ? 1U : 0U;
+        ++waiting_submissions;
         demand_cv.notify_all();
         const auto leave = [&] {
             waiters.erase(position);
-            waiting_submissions -= claims_place ? 1U : 0U;
+            --waiting_submissions;
         };
         const Clock::time_point arrived  = Clock::now();
         const Clock::time_point deadline = arrived + timeout;
@@ -632,7 +632,7 @@ public:
             lock.lock();
             turn_taken = false;
             position   = waiters.insert(waiters.begin(), ticket);
-            waiting_submissions += claims_place ? 1U : 0U;
+            ++waiting_submissions;
         }
     }
 
@@ -949,8 +949,11 @@ public:
     }
 
     std::deque<std::mutex> adapter_gates;
+    // The startup adapters, never written: names, kinds and the request-shaping metadata a reload
+    // may not change. Their fingerprints are the startup ones; `load` has the current ones.
     std::vector<LoraAdapterInfo> routes;
     std::mutex reload_mutex;
+    // Guards load.lora_adapters and load.lora_file_bytes, which reloads rewrite.
     std::mutex summary_mutex;
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
@@ -1268,7 +1271,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
     const double prepare_seconds = prompt.impl_->prepare_seconds;
 
-    auto admission = impl_->admit(true);
+    auto admission = impl_->admit();
     admission.extend(pending_deadline);
     auto gate = impl_->gate(resolved_options.execution.adapter);
     if (resolved_options.execution.requested_output_tokens == 0) {
@@ -1336,7 +1339,7 @@ DecisionHandle Engine::submit_decision(PreparedDecision decision, DecisionOption
         .adapter = resolve_adapter(impl_->routes, LoraAdapterKind::Decision, options.adapter),
         .allow_prefix_reuse = options.allow_prefix_reuse,
     };
-    auto admission = impl_->admit(true);
+    auto admission = impl_->admit();
     admission.extend(pending_deadline);
     auto gate = impl_->gate(resolved.adapter);
     try {
@@ -1417,7 +1420,8 @@ EmbeddingHandle Engine::submit_embedding(PreparedEmbedding embedding, EmbeddingO
     }
     const std::int32_t adapter =
         resolve_adapter(impl_->routes, LoraAdapterKind::Embedding, options.adapter);
-    const LoraAdapterInfo& info = impl_->load.lora_adapters[static_cast<std::size_t>(adapter)];
+    // Startup metadata: a reload may not change what shapes a request (Bank::require_reload_fit).
+    const LoraAdapterInfo& info = impl_->routes[static_cast<std::size_t>(adapter)];
     const std::uint32_t dimensions =
         runtime::embedding::resolve_dimensions(info, options.dimensions);
     if (summary.longest_item > info.max_item_tokens) {
@@ -1431,7 +1435,7 @@ EmbeddingHandle Engine::submit_embedding(PreparedEmbedding embedding, EmbeddingO
         .readout              = runtime::BranchReadout::Embedding,
         .embedding_dimensions = dimensions,
     };
-    auto admission = impl_->admit(true);
+    auto admission = impl_->admit();
     admission.extend(pending_deadline);
     auto gate = impl_->gate(adapter);
     try {
@@ -1494,18 +1498,20 @@ LoraAdapterInfo Engine::reload_adapter(std::string_view name) {
                                  "unknown LoRA adapter '" + std::string(name) + "'");
     }
     const auto index = static_cast<std::size_t>(found - impl_->routes.begin());
+    // A reload never waits for resume. Under transition_mutex the state cannot change: suspended,
+    // nothing runs or starts until resume, so it applies at once and the submissions waiting for
+    // resume see the new version; serving, the executor lease taken here holds off a suspend
+    // until the reload has swapped the weights.
+    std::shared_lock<std::shared_mutex> lease;
     {
-        // Suspended, nothing runs and nothing can start until resume: apply at once, so the
-        // submissions waiting for resume see the new version.
         std::lock_guard transition(impl_->transition_mutex);
         if (!impl_->admitting) {
             std::lock_guard serialize(impl_->reload_mutex);
             return impl_->reload_suspended(index);
         }
+        lease = impl_->try_borrow_executor();
     }
-    auto admission = impl_->admit(false);
-    // A reload may wait for earlier submissions to drain; later waiters need not wait for it.
-    admission.turn.reset();
+    if (!lease) { throw std::logic_error("serving Engine lent no executor lease"); }
     std::lock_guard serialize(impl_->reload_mutex);
     return std::visit(
         [&](auto& executor) -> LoraAdapterInfo {

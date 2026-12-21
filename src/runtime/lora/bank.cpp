@@ -1009,6 +1009,15 @@ void require_reload_fit(const BankProfile& profile, const PoolEntry& current,
         throw AdapterReloadError(AdapterReloadFailure::ProfileMismatch,
                                  "adapter kind, head width or rank does not fit the startup bank");
     }
+    // Requests are validated and framed with the startup values before they wait for admission,
+    // so these stay what /v1/models advertised: a different set is a different model.
+    if (candidate.embedding.matryoshka_dims != current.embedding.matryoshka_dims ||
+        candidate.embedding.default_instruction != current.embedding.default_instruction ||
+        candidate.embedding.max_item_tokens != current.embedding.max_item_tokens) {
+        throw AdapterReloadError(AdapterReloadFailure::ProfileMismatch,
+                                 "an embedding adapter's Matryoshka widths, default instruction "
+                                 "and item limit cannot change on reload");
+    }
     for (std::size_t i = 0; i < candidate.inventory.groups.size(); ++i) {
         if (candidate.inventory.groups[i] && !profile.inventory.groups.at(i)) {
             throw AdapterReloadError(AdapterReloadFailure::ProfileMismatch,

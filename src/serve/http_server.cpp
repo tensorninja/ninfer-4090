@@ -979,27 +979,17 @@ void HttpServer::register_routes() {
     server_.Post(
         R"(/v1/adapters/(.+)/reload)", [this](const httplib::Request& req, httplib::Response& res) {
             const std::string model = req.matches[1].str();
-            const bool embedding    = embedding_models_->find(model) != nullptr;
             const auto name         = resolve_model(model);
             try {
-                if ((!name || name->empty()) && !embedding && !decision_models_->find(model)) {
+                if ((!name || name->empty()) && !embedding_models_->find(model) &&
+                    !decision_models_->find(model)) {
                     throw AdapterReloadError(AdapterReloadFailure::UnknownAdapter,
                                              "unknown adapter model '" + model + "'");
                 }
-                std::unique_lock lock(embedding_versions_, std::defer_lock);
-                if (embedding) { lock.lock(); }
                 const auto info = service_->reload_adapter(name.value_or(model));
                 res.set_content(make_adapter_reload(model, info), "application/json");
             } catch (const AdapterReloadError& error) {
                 write_error(res, adapter_reload_error(error));
-            } catch (const ninfer::RequestError& error) {
-                if (error.kind() != ninfer::RequestErrorKind::Unavailable) { throw; }
-                ApiError unavailable;
-                unavailable.status  = 503;
-                unavailable.type    = "server_error";
-                unavailable.code    = "service_unavailable";
-                unavailable.message = error.what();
-                write_error(res, unavailable);
             }
         });
     server_.Post("/v1/chat/completions",
@@ -1504,12 +1494,10 @@ void HttpServer::handle_embeddings(const httplib::Request& req, httplib::Respons
     };
     EmbeddingLogContext context;
     context.x_request_id = res.get_header_value("x-request-id");
-    std::shared_lock lock(embedding_versions_);
     std::optional<PreparedOpenAIEmbedding> submitted;
     try {
         submitted.emplace(embeddings_->prepare(req.body, disconnected));
     } catch (const ApiException& error) {
-        lock.unlock();
         if (waited_for_resume(error.error().suspended_wait, error.error().reason)) {
             context.id             = ++request_seq_;
             context.adapter        = body_model(req.body);
@@ -1518,7 +1506,6 @@ void HttpServer::handle_embeddings(const httplib::Request& req, httplib::Respons
         }
         throw;
     }
-    lock.unlock();
     PreparedOpenAIEmbedding& prepared = *submitted;
     context.id                        = ++request_seq_;
     context.adapter                   = prepared.model;

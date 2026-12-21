@@ -38,6 +38,21 @@ int main() {
     current.embedding.dim         = 512;
     candidate.embedding.dim       = 256;
     reject();
+    // Embedding requests are framed and validated with the startup metadata.
+    current.embedding.matryoshka_dims     = {64, 512};
+    current.embedding.default_instruction = "Represent this text.";
+    current.embedding.max_item_tokens     = 512;
+    candidate                             = current;
+    candidate.embedding.description       = "a retrain";
+    lora::require_reload_fit(profile, current, candidate);
+    candidate.embedding.matryoshka_dims = {128, 512};
+    reject();
+    candidate                               = current;
+    candidate.embedding.default_instruction = "Represent this query.";
+    reject();
+    candidate                           = current;
+    candidate.embedding.max_item_tokens = 256;
+    reject();
 
     cache::ContinuationCache cache({});
     cache::ContinuationImage image;

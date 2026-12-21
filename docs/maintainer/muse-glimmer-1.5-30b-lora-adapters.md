@@ -126,9 +126,11 @@ content fingerprint, the SHA-256 of its container, so state computed under one a
 continues under another. Continuation image version 3 records that fingerprint, all zero for the
 base weights.
 
-[Reload](../serving.md#reload-an-adapter) keeps the adapter kind and head geometry fixed. The
-worker waits for earlier submissions on that adapter, discards its retained lanes and overwrites
-its slot between rounds. The new SHA-256 scopes cache lookups. Neither decode nor DFlash-2 verify
+[Reload](../serving.md#reload-an-adapter) keeps the adapter kind, the head geometry and an
+embedding adapter's request metadata fixed. On a serving Engine, the worker waits for earlier
+submissions on that adapter, discards its retained lanes and overwrites its slot between rounds.
+On a suspended Engine, the reload empties the slot and the first request after resume stages the
+new file. The new SHA-256 scopes cache lookups. Neither decode nor DFlash-2 verify
 needs graph recapture.
 
 ## Program integration

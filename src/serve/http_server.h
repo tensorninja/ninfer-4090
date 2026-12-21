@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -131,8 +130,6 @@ private:
     std::vector<std::string> adapter_model_ids_;
     std::vector<std::string> adapter_names_;
     [[nodiscard]] std::vector<OpenAIModel> model_cards() const;
-    // Embedding defaults are applied before Engine submission. Keep both on one version.
-    std::shared_mutex embedding_versions_;
     std::optional<AdapterModels> decision_models_;
     std::optional<AdapterModels> embedding_models_;
     // Present once a service is attached.
