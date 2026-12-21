@@ -2262,7 +2262,8 @@ rebuilds the Program. On Muse Glimmer and Qwen4 it reuses the pinned host buffer
 while suspended, and it captures no CUDA Graph. It sets aside, as far as the device allows, the
 memory each graph took at startup plus an eighth. A graph is captured by the first decode round
 that needs it, which delays every request in that round once, or while the Engine has no work.
-A capture that fails leaves its rounds eager with the same output. On an RTX 4090, Muse Glimmer
+If a capture fails and the CUDA context still works, its rounds run eagerly with the same output;
+a fault that breaks the context fails the Engine. On an RTX 4090, Muse Glimmer
 1.5 30B with DFlash-2 (`--draft-tokens 15`), dynamic Vision and eight lanes suspends in a median
 0.13 s and resumes in 0.018 s. Its first 16-token request after resume took 0.34 s, against
 0.30 s once every graph was captured. During two live SFT runs, requests waited a median 1.78 s

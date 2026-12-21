@@ -1411,14 +1411,18 @@ Muse Glimmer 和 Qwen4 的 resume 以 `runtime::GraphCapture::Deferred` 构建 P
    全部 graph 捕获后为 0.30 s。
 4. Executor 完全空闲时（无 slot、无 pending、无 reload、未 stop），worker 在 `execution_mutex_` 下
    每次捕获一个剩余 profile，然后重新检查队列；这不计入 activity。此时到达的请求最多等一次捕获。
-   `MemorySummary::cuda_graphs_pending` 降到 0 后，Program 不再捕获，steady state 与 startup 的完整
-   graph 集合相同。
+   `MemorySummary::cuda_graphs_pending` 降到 0 后，Program 不再捕获 decode graph：每个 profile 要么
+   已捕获，要么因 capture 失败而 eager。只有全部捕获成功时，steady state 才与 startup 的完整 graph
+   集合相同。sticky fault 之后它停在大于 0 的值。Qwen4 的 traced graphs（`return_routes` 请求用）不计入，
+   仍在首次需要时按需捕获。
 
 Deferred definition 记录的地址与同一 Program 的 eager round 相同：workspace 在每次 capture 和 decode
 round 开始时为空，frame、pool 和 table bases 在 Program 生命周期内不变。新 Program 用新的 arena，
 地址可能与 startup 不同，但 kernel 序列和参数相同，所以 replay 结果与 startup 的 graph 逐位相同。
 real suspend tests 比较 resume 前后的 greedy、seeded、adapter tokens、greedy log probabilities，以及
-两个请求一起 decode（`B=2` 后降到 `B=1`，含 adapter switch）的 tokens。
+两个请求一起 decode（`B=2` 后降到 `B=1`，含 adapter switch）的 tokens；这一对请求必须有 round 真正
+decode 两行（`decode_row_rounds` 的增量大于 `decode_rounds` 的增量），且每个 round 恰好 replay 一个
+graph，two-row round 也不例外。
 
 Deferred capture 在 `CudaErrorScope` 下运行，`CUDA_CHECK` 在其中抛出 `CudaError` 而不是 abort。
 `DecodeGraphDefinition::capture` 在 body 抛出时结束并丢弃 capture。失败后先清掉该 profile 的
@@ -1429,11 +1433,20 @@ definition 和 executable、归还其份额，再用 `cuda_context_usable` 清�
   topology 份额在该 class 不再有能 instantiate 它的未捕获 profile 时归还；`<=2048` class 只有一个
   profile，失败时立即归还。
 - sticky fault（illegal address、launch failure 等）时，异常继续传播，executor 的 `fail_all` 让 Engine
-  进入 failed 状态；不会假装 eager 回退可用。
+  进入 failed 状态；不会假装 eager 回退可用。异常经过的失败与 teardown 路径（decode/prefill 的
+  catch、Program 与 Engine 的析构、suspend）用 `DeviceContext::synchronize_for_cleanup` 同步，
+  记录错误而不 abort；best-effort 的 lane export（publication、L1 demotion、eviction spill）在
+  `CudaErrorScope` 下运行，失败只算 export 失败。之后 `suspend` 仍返回，`resume` 在
+  `CudaErrorScope` 下重建，失败时抛出并保持 suspended，Engine 析构不结束进程。
+
+`CUDA_CHECK` 在 `CudaErrorScope` 下抛出前先清除本线程的 last error，异常接管该错误；`Engine` 构造
+失败时也清除一次，因此 startup capture 失败后同一线程可以再次构造 Engine。
 
 Runtime 没有日志通道，失败的 capture 只体现在 `cuda_graphs_pending`、`cuda_graph_observed_bytes`
 和 replay 计数上。real suspend tests 用 `--wrap=cudaStreamEndCapture` 和 `--wrap=cudaGraphInstantiate`
-注入失败，检查 rounds 不再 replay、输出逐位不变、全部份额归还，下一次 resume 恢复捕获。
+注入失败，检查 rounds 不再 replay、输出逐位不变、全部份额归还，下一次 resume 恢复捕获；还检查 startup
+capture 失败后同线程重新构造成功，以及最后一步：resume 后 two-row round 的 capture 以真实 illegal
+address 结束时，该 round 的请求和之后的请求失败，suspend 返回，resume 抛出，进程不 abort。
 
 `cuda_graph_observed_bytes` 在 deferred Program 上是仍持有的预留加上每次 capture 前后空闲显存之差的
 总和。同一设备上训练进程或其他工作的分配会计入这个差值，所以与 trainer 并存时它只是近似值。

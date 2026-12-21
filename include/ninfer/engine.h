@@ -181,9 +181,10 @@ public:
     // the Program's pinned host staging across suspend, and resume sets aside, best effort, the
     // device memory each decode CUDA Graph took at startup but captures none: a graph is captured
     // by the first decode round that needs it, which delays every lane of that round once, or
-    // while the Engine is idle. A capture that fails leaves its rounds eager.
-    // MemorySummary::cuda_graphs_pending reaches 0 once nothing is left to capture. Both calls are
-    // synchronous, serialized and idempotent. On allocation failure resume throws
+    // while the Engine is idle. A capture that fails leaves its rounds eager while the CUDA context
+    // still works; a fault that breaks the context fails the Engine, after which suspend still
+    // returns and resume throws. MemorySummary::cuda_graphs_pending counts the graphs left. Both
+    // calls are synchronous, serialized and idempotent. On allocation failure resume throws
     // std::runtime_error, leaving the Engine suspended as before; free memory and retry. Existing
     // handles remain consumable and still count against the outstanding limit. From admission
     // close through successful resume, submissions wait for resume up to

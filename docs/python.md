@@ -150,12 +150,17 @@ graph's capture, and in the short gap between that release and the capture anoth
 still take it. A graph is captured by the first decode round that needs it or while the Engine has
 no work. A round that meets a batch size or context range for the first time since resume waits for
 that capture, and so does every request in the round. While idle, the Engine captures one graph at a
-time, so a request that arrives then waits for at most one capture. A capture that fails leaves its
-rounds eager with the same output. `memory_summary()["cuda_graphs_pending"]` counts the graphs left
-to capture and reaches 0 once the Engine is done. `memory_summary()["cuda_graph_observed_bytes"]`
-counts the memory still set aside plus the drop in free device memory across each capture, so
-allocations a trainer makes meanwhile show up in it. Startup still captures every graph, and a
-failed startup capture raises instead of ending the process.
+time, so a request that arrives then waits for at most one capture. If a capture fails and the
+CUDA context still works, its rounds run eagerly with the same output. A fault that breaks the
+context, such as an illegal address, fails the Engine instead: its requests raise, `suspend` still
+returns and `resume` raises. `memory_summary()["cuda_graphs_pending"]` counts the decode graphs
+resume left to capture. It reaches 0 once each one is captured or runs eagerly after a failed
+capture, and stays above 0 after a fault that broke the context. On Qwen4 it leaves out the graphs
+a `return_routes` request captures when it first needs them.
+`memory_summary()["cuda_graph_observed_bytes"]` counts the memory still set aside plus the drop in
+free device memory across each capture, so allocations a trainer makes meanwhile show up in it.
+Startup still captures every graph. A failed startup capture raises instead of ending the
+process, and constructing the Engine again in the same thread works.
 
 Do not run a CUDA Graph capture in global mode, which is the default of `torch.cuda.graph`,
 while the Engine serves. Global capture makes some CUDA calls on the Engine's threads fail.

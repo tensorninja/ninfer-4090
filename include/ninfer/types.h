@@ -1254,9 +1254,11 @@ struct MemorySummary {
     // in free memory across each capture. Allocations by other work in the process or on the
     // device during a capture count too.
     std::size_t cuda_graph_observed_bytes         = 0;
-    // Decode graphs a Program built by resume has neither captured nor given up on (Muse Glimmer
-    // and Qwen4). 0 means every graph is captured or runs eagerly, so the Engine captures no
-    // more until the next resume.
+    // Decode graphs a Program built by resume has neither captured nor, after a failed capture in
+    // a context that still works, left eager (Muse Glimmer and Qwen4). 0 means the Engine captures
+    // no more decode graphs until the next resume; some may run eagerly. A fault that broke the
+    // context leaves it above 0. Qwen4's route-tracing graphs, captured when a request first
+    // returns routes, are not counted.
     std::uint32_t cuda_graphs_pending             = 0;
     std::size_t kv_payload_bytes                  = 0;
     std::size_t text_kv_bytes                     = 0;
