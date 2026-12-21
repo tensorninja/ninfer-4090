@@ -46,8 +46,9 @@ count or `"auto"`; default `max_context`), `max_concurrency`, `max_pending_reque
 `dspark`) with `draft_tokens`, `vision` (`off`, `on`, `dynamic`; omitted selects Auto),
 `lora_dir`, `lora_slots`, `lora_rank`, `continuation_cache` (`off`, `l1`, `l1-l2`, `l1-l2-l3`),
 `continuation_cache_dir`, `prefix_reuse`, `repetition_guard` and `cuda_graph`. The module-only
-`releasable_weights=True` keeps a page-locked host copy of the weights the target can release
-(Qwen4: the routed experts, 17.19 GiB of host RAM on top of the PLE table). As with the server,
+`releasable_weights=True` keeps a page-locked host copy of the weights the target can release.
+Only Qwen4 has any: its routed experts, 17.19 GiB of host RAM on top of the PLE table. On other
+targets the flag keeps nothing. As with the server,
 a cache directory without explicit tiers selects `l1-l2-l3`. The directory also holds the artifact
 fingerprint records, so `continuation_cache="off"` with a directory still skips the SHA-256 scan
 of an unchanged artifact on later loads.
@@ -145,8 +146,8 @@ restart at each resume.
 (`load_summary()["releasable_weight_bytes"]`, about 17.19 GiB on Qwen4). It waits for all device
 work first, PyTorch's included, and applies to an Engine that is already suspended. Their device
 views must not be read until `resume`, which uploads them again from the host copies at the same
-addresses (about 1.4 s over PCIe 3.0). It raises `ValueError` unless the Engine was built with
-`releasable_weights=True`.
+addresses (about 1.4 s over PCIe 3.0). It raises `ValueError` unless the Engine holds releasable
+weights, so it always raises on Muse Glimmer, which keeps all its weights resident.
 
 The Engine never resumes itself. An owner decides from these readings:
 
@@ -206,11 +207,11 @@ server's, or after `stop()`.
 
 ## Weight views
 
-`engine.weight_table()` returns the Engine's frozen weight objects (Qwen4-35B-A3B only; other
-targets return an empty list). Each `WeightObject` has `name`, `format`, the logical `shape`,
-`placement` (`device` or `mapped_host`), `base` and `bytes`, and `planes`. Each `WeightPlane` has
-the export `key`, `suffix`, `dtype`, `shape`, `offset_bytes` and `row_pitch_bytes`, and implements
-the DLPack protocol:
+`engine.weight_table()` returns the Engine's frozen weight objects on Qwen4-35B-A3B and Muse
+Glimmer 1.5 30B. Other targets return an empty list. Each `WeightObject` has `name`, `format`, the
+logical `shape`, `placement` (`device` or `mapped_host`), `base` and `bytes`, and `planes`. Each
+`WeightPlane` has the export `key`, `suffix`, `dtype`, `shape`, `offset_bytes` and
+`row_pitch_bytes`, and implements the DLPack protocol:
 
 ```python
 import torch
@@ -219,10 +220,23 @@ planes = {p.key: torch.from_dlpack(p) for obj in engine.weight_table() for p in 
 ```
 
 A device plane becomes a CUDA tensor on the Engine's device; its stride along axis 0 is
-`row_pitch_bytes`. The keys and bytes match the training-base export
-(`tools/convert/qwen4_35b_a3b/export_training_base.py`). Mapped-host planes, such as the PLE
-table, are CPU tensors over pinned memory; `weight_table(mapped_host_device="cuda")` returns
-CUDA tensors over the same pages instead, for GPU gathers across PCIe.
+`row_pitch_bytes`. Mapped-host planes are CPU tensors over pinned memory;
+`weight_table(mapped_host_device="cuda")` returns CUDA tensors over the same pages instead, for
+GPU gathers across PCIe.
+
+On Qwen4 the keys and bytes match the training-base export
+(`tools/convert/qwen4_35b_a3b/export_training_base.py`), and the PLE table is mapped host memory.
+
+On Muse Glimmer the planes are the stored artifact layout, not a dense export. A plane key is the
+object name, plus `.` and the suffix when the suffix is not empty. The projections and output heads
+of the text and the DFlash-2 assistant use `affine-n8-k128-v1`, with planes `codes` (`uint8`
+`[N/8, K/128, 8, 64]`) and `scale_offset` (`float16` `[N/8, K/256, 8, 2]`). BF16 tensors, such
+as the norms, are single planes keyed by the object name. The token table `text/embedding` is
+mapped host memory in `affine-row-v1`, with `codes` `[V, K/2]` and `scale_offset`
+`[V, K/256, 2]`. Vision objects are listed only with `vision="on"`. With dynamic Vision they sit
+pinned in host RAM and are not listed.
+[Muse Glimmer storage](maintainer/muse-glimmer-1.5-30b-artifact.md) gives the codec and the object
+names.
 
 A releasable object (Qwen4's routed experts with `releasable_weights=True`) also has a
 `host_copy` address, and each of its planes a `host` attribute: a pinned CPU array over the

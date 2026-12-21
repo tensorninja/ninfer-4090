@@ -182,11 +182,17 @@ before SwiGLU. `embed_tokens`, `lm_head`, the norms, the assistant and Vision ca
 DFlash-2 runs with adapters: the assistant drafts on base weights from the corrected target taps,
 and verify applies each row's adapter. The trained adapters are the test adapter `caveman-1` and
 the decision adapter `muse-glimmer-1.5-30b-decision-1`; no trained Muse embedding adapter exists
-yet. MTP and DSpark are outside its product.
+yet. An in-process trainer can train on the served weights between requests (`weight_table()`
+and suspend/resume, below). The training-time server runs DFlash-2 with `K` 15, dynamic Vision
+and `fq4g32`. Muse has no releasable weights. MTP and DSpark are outside its product.
 
-On Qwen4, `Engine::weight_table()` lends in-process callers read-only views of frozen device
-and mapped-host weights, including the PLE table. With Vision and MTP off, the planes match
-the training-base export. Other packages return an empty span. With
+`Engine::weight_table()` lends in-process callers read-only views of the frozen weights on Qwen4
+and Muse Glimmer. Other packages return an empty span. Qwen4 lists its device and mapped-host
+weights, including the PLE table, and with Vision and MTP off the planes match the training-base
+export. Muse lists every device and mapped-host object in its stored layout: the
+`affine-n8-k128-v1` projections and output head of the text and the assistant, BF16 tensors
+such as the norms, and the mapped-host `affine-row-v1` token table. Vision objects are listed
+only with `--vision on`, because dynamic Vision pins them in host RAM. With
 `EngineOptions::releasable_weights`, Qwen4 also keeps an immutable page-locked host copy of its
 routed experts (17.19 GiB) and lists it as each expert object's `host_copy`.
 

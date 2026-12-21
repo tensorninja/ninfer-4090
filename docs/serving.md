@@ -1972,7 +1972,7 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--non-thinking-<field> V` | the same override for non-thinking requests only, for each field above | unset |
 | `--seed N` | fixed seed when a request omits one | fresh random seed per request |
 | `--greedy` | force exact argmax for all requests | off |
-| `--releasable-weights` | keep a page-locked host copy of the weights the target can release while [suspended](#suspended-engine) (Qwen4: the routed experts, 17.19 GiB) | off |
+| `--releasable-weights` | keep a page-locked host copy of the weights the target can release while [suspended](#suspended-engine); only Qwen4 has any (the routed experts, 17.19 GiB) | off |
 | `--suspended-admission-timeout-ms N` | how long a request that arrives while the Engine is [suspended](#suspended-engine) waits for resume | `0` (fail at once) |
 
 Engine selects sampling defaults from the loaded model and the request's resolved thinking mode.
@@ -2243,6 +2243,15 @@ applies at once: the new fingerprint is live, and the adapter's slot is emptied 
 request after resume stages the new file. Requests already waiting on that adapter run the new
 version. A reload that arrives during a suspend or resume waits for that transition to finish. An
 owner that trains while suspended can therefore publish each version before it resumes.
+
+A waiting request pays for the rest of the owner's current pass and then for resume. Resume
+rebuilds the Program and captures every CUDA Graph again, at about 20 ms per graph, so its cost
+grows with `--max-concurrency` and the speculative frontiers. On an RTX 4090, Muse Glimmer 1.5 30B
+with DFlash-2 (`--draft-tokens 15`), dynamic Vision and eight lanes captured 56 graphs. Suspend
+took a median 0.45 s and resume 1.81 s. With one lane, resume took 0.27 s. During a live SFT run,
+requests waited a median 3.85 s: 1.93 s for the pass to end and 1.83 s for resume. Qwen4-35B-A3B
+suspends in 0.1 to 0.4 s and resumes in 0.5 to 1.2 s. In a live test on Qwen4-35B-A3B, requests
+waited a median 1.73 s: 1.14 s for the pass and 0.59 s for resume.
 
 Monitoring routes keep answering and report the state, `serving`, `suspended` or `resuming`:
 

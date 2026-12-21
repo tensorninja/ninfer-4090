@@ -40,12 +40,11 @@ NInfer-4090 runs four models on one 24 GB NVIDIA GeForce RTX 4090. Prefill is on
 - **262K context on every model, 1M on Muse Glimmer.** All four hold 262,144 tokens per request
   on the card. Muse Glimmer also runs one session of 1,048,576 tokens with
   `--max-context 1048576`, and prefills it at 1,199 tok/s. [Speed](#speed-on-one-rtx-4090)
-- **Serve and train on one copy of the weights.** On Qwen4-35B-A3B, the `ninfer` Python module
-  runs the HTTP server and a PyTorch RL or SFT trainer in one process over the same weights. They
-  take turns on the GPU rather than running at the same moment. Suspending the server took 0.1 to
-  0.4 s and resuming it 0.5 to 1.2 s. In a live test, a request that arrived during a training pass
-  waited a median 1.73 s. The pass took 1.14 s to finish and the server 0.59 s to resume.
-  [Python module](docs/python.md)
+- **Serve and train on one copy of the weights.** On Qwen4-35B-A3B and Muse Glimmer 1.5 30B, the
+  `ninfer` Python module runs the HTTP server and a PyTorch GRPO or SFT trainer in one process over
+  the same weights. They take turns on the GPU. On Muse, with DFlash-2 and eight lanes, suspend
+  took 0.45 s and resume 1.8 s. During live SFT, a request waited a median 3.85 s, and a training
+  step took 4.48 s against 4.40 s for a trainer with its own copy. [Python module](docs/python.md)
 
 Each model's artifact is on Hugging Face:
 
