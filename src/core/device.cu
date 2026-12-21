@@ -139,6 +139,14 @@ std::size_t DeviceContext::total_vram() const noexcept { return props.totalGloba
 
 void DeviceContext::synchronize() const { CUDA_CHECK(cudaStreamSynchronize(stream)); }
 
+void DeviceContext::synchronize_for_cleanup() const noexcept {
+    const cudaError_t err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) {
+        log_cuda_error("cudaStreamSynchronize", err);
+        (void)cudaGetLastError();
+    }
+}
+
 CudaEventTimer::CudaEventTimer(const DeviceContext& ctx) : stream_(ctx.stream) {
     cudaError_t err = cudaSetDevice(ctx.device);
     if (err != cudaSuccess) {

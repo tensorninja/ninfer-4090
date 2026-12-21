@@ -790,9 +790,7 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         request.lifecycle      = Lifecycle::Prefilling;
         return advance_prefill(sequence, request);
     } catch (...) {
-        try {
-            device.synchronize();
-        } catch (...) {}
+        device.synchronize_for_cleanup();
         clear_lane(sequence, request);
         throw;
     }
@@ -954,9 +952,7 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
         device.synchronize();
         work.reset();
     } catch (...) {
-        try {
-            device.synchronize();
-        } catch (...) {}
+        device.synchronize_for_cleanup();
         work.reset();
         for (const std::uint32_t lane : lanes) {
             if (lane < max_concurrency) { clear_lane(sequences[lane], requests[lane]); }
@@ -1949,9 +1945,7 @@ ContinuationRestoreFailure ProgramImplCore::import_continuation_lane(
         request.lifecycle = Lifecycle::Complete;
         return Failure::None;
     } catch (...) {
-        try {
-            device.synchronize();
-        } catch (...) {}
+        device.synchronize_for_cleanup();
         clear_lane(sequence, request);
         return Failure::DecodeFailed;
     }
@@ -3115,9 +3109,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             .host_input_consumed     = host_input_consumed,
         };
     } catch (...) {
-        try {
-            device.synchronize();
-        } catch (...) {}
+        device.synchronize_for_cleanup();
         clear_lane(sequence, request);
         throw;
     }
@@ -3225,9 +3217,7 @@ ProgramImplCore::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                                                  lanes.size()),
             .logprobs = logprobs};
     } catch (...) {
-        try {
-            device.synchronize();
-        } catch (...) {}
+        device.synchronize_for_cleanup();
         for (const std::uint32_t lane : lanes) {
             if (lane < max_concurrency) { clear_lane(sequences[lane], requests[lane]); }
         }
@@ -3388,9 +3378,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             .row_stride = width,
             .logprobs   = logprobs};
     } catch (...) {
-        try {
-            device.synchronize();
-        } catch (...) {}
+        device.synchronize_for_cleanup();
         for (const std::uint32_t lane : lanes) {
             if (lane < max_concurrency) { clear_lane(sequences[lane], requests[lane]); }
         }
@@ -3556,9 +3544,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             .row_stride = width,
             .logprobs   = logprobs};
     } catch (...) {
-        try {
-            device.synchronize();
-        } catch (...) {}
+        device.synchronize_for_cleanup();
         for (const std::uint32_t lane : lanes) {
             if (lane < max_concurrency) { clear_lane(sequences[lane], requests[lane]); }
         }

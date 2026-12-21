@@ -57,6 +57,9 @@ struct DeviceContext {
     int sm() const noexcept;
     std::size_t total_vram() const noexcept;
     void synchronize() const;
+    // Waits for `stream` on a failure or teardown path, which a CUDA fault may have reached: logs
+    // a failure to stderr and clears this thread's last error instead of throwing or aborting.
+    void synchronize_for_cleanup() const noexcept;
 };
 
 class CudaEventTimer {

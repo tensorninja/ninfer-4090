@@ -7,10 +7,11 @@
 // probabilities and two requests decoding together are bitwise unchanged), a capture that fails
 // after resume leaves its rounds eager with the same output, and a reload while suspended applies
 // at once, so a submission already waiting on that adapter runs the new file. A failed startup
-// capture fails construction and a second construction on the same thread succeeds. The test
-// links with LINKER:--wrap=cudaGraphLaunch,--wrap=cudaStreamEndCapture,--wrap=cudaGraphInstantiate
-// and includes this header from its one translation unit, which counts graph replays and fails
-// captures on request.
+// capture fails construction and a second construction on the same thread succeeds; a sticky
+// fault at a capture after resume fails the Engine without ending the process. The test links
+// with LINKER:--wrap=cudaGraphLaunch,--wrap=cudaStreamEndCapture,--wrap=cudaGraphInstantiate,
+// builds sticky_fault.cu, and includes this header from its one translation unit, which counts
+// graph replays and fails captures on request.
 
 #include "ninfer/engine.h"
 
@@ -39,6 +40,13 @@ inline std::atomic<unsigned> launches;
 // (through a real failed allocation, which also sets the thread's last CUDA error).
 inline std::atomic<bool> fail_end_capture;
 inline std::atomic<bool> fail_instantiate;
+// While set, the first capture waits for sticky_release and succeeds, and every later one ends
+// in a sticky fault (sticky_fault.cu).
+inline std::atomic<bool> sticky_end_capture;
+inline std::atomic<bool> sticky_release;
+inline std::atomic<unsigned> sticky_captures;
+
+cudaError_t inject_sticky_fault(cudaStream_t stream);
 // EngineOptions::suspended_admission_timeout_ms of the tested Engine.
 constexpr auto kAdmissionWait = 4000ms;
 
@@ -410,6 +418,36 @@ inline Engine construct(const EngineOptions& options) {
     return Engine(options);
 }
 
+// Last, since it poisons the process's CUDA context. After a resume, the first capture (the idle
+// Engine's one-row graph, or the first round's) is held until the pair is submitted, so the next
+// capture is the pair's two-row round's, and it ends in a sticky fault. The Engine fails: both
+// requests of that round and a later one fail, suspend still returns, resume throws, and the
+// Engine is destroyed without ending the process.
+inline void sticky_fault(Engine engine, const Case& c) {
+    const auto fails = [](auto call, const char* what) {
+        try {
+            call();
+        } catch (const std::exception& error) {
+            std::cout << what << ": " << error.what() << std::endl;
+            return;
+        }
+        throw std::runtime_error(what);
+    };
+    engine.suspend();
+    sticky_end_capture = true;
+    engine.resume();
+    auto greedy    = c.submit(engine, {});
+    auto adapted   = c.submit(engine, {.adapter = true, .tokens = 12});
+    sticky_release = true;
+    fails([&] { (void)greedy.wait(); }, "faulted request");
+    fails([&] { (void)adapted.wait(); }, "faulted request");
+    check(sticky_captures >= 2, "no capture met the fault");
+    fails([&] { (void)c.submit(engine, {}).wait(); }, "request after the fault");
+    engine.suspend();
+    check(engine.suspended(), "suspend after the fault");
+    fails([&] { engine.resume(); }, "resume after the fault");
+}
+
 // Four suspend/resume cycles (the second with queued work, the first with a failed resume for
 // lack of memory), then the failed captures, the admission waits and the reload while
 // suspended. `pool` is the
@@ -521,11 +559,17 @@ extern "C" cudaError_t __wrap_cudaGraphLaunch(cudaGraphExec_t graph, cudaStream_
 
 // Ends the capture, so the stream leaves capture mode, and discards what it recorded.
 extern "C" cudaError_t __wrap_cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t* graph) {
+    using namespace ninfer::test::suspend;
     const cudaError_t status = __real_cudaStreamEndCapture(stream, graph);
-    if (status != cudaSuccess || !ninfer::test::suspend::fail_end_capture) { return status; }
+    if (status != cudaSuccess) { return status; }
+    if (sticky_end_capture && sticky_captures++ == 0) {
+        while (!sticky_release) { std::this_thread::yield(); }
+        return status;
+    }
+    if (!fail_end_capture && !sticky_end_capture) { return status; }
     (void)cudaGraphDestroy(*graph);
     *graph = nullptr;
-    return cudaErrorStreamCaptureInvalidated;
+    return sticky_end_capture ? inject_sticky_fault(stream) : cudaErrorStreamCaptureInvalidated;
 }
 
 extern "C" cudaError_t __wrap_cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph,

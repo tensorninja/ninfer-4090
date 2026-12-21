@@ -11,6 +11,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include <unistd.h>
 
@@ -125,4 +126,5 @@ int main() {
     Engine engine = construct(options);
     release_weights(engine, exercise(engine, kCase, dir, zero));
     fs::remove_all(dir);
+    sticky_fault(std::move(engine), kCase);
 }

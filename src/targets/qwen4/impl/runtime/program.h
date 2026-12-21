@@ -1413,11 +1413,7 @@ public:
     ProgramImpl(const ProgramImpl&)            = delete;
     ProgramImpl& operator=(const ProgramImpl&) = delete;
 
-    ~ProgramImpl() noexcept {
-        try {
-            device.synchronize();
-        } catch (...) {}
-    }
+    ~ProgramImpl() noexcept { device.synchronize_for_cleanup(); }
 
     // ----------------------------------------------------------------------------- planning
 
@@ -1775,9 +1771,7 @@ public:
                 std::chrono::duration<double>(Clock::now() - started).count();
             return advance_prefill(lane);
         } catch (...) {
-            try {
-                device.synchronize();
-            } catch (...) {}
+            device.synchronize_for_cleanup();
             clear_lane(lane);
             throw;
         }
@@ -1791,9 +1785,7 @@ public:
         try {
             return decisions[lane] ? advance_decision(lane) : advance_prefill(lane);
         } catch (...) {
-            try {
-                device.synchronize();
-            } catch (...) {}
+            device.synchronize_for_cleanup();
             clear_lane(lane);
             throw;
         }
@@ -1961,9 +1953,7 @@ public:
                                                                          batch_lanes.size())
                                    : std::span<const ops::LogprobRecord>()};
         } catch (...) {
-            try {
-                device.synchronize();
-            } catch (...) {}
+            device.synchronize_for_cleanup();
             for (const std::uint32_t lane : batch_lanes) {
                 if (lane < max_concurrency) { clear_lane(lane); }
             }
@@ -2282,9 +2272,7 @@ public:
         try {
             install_image(lane, std::move(facts), decoded, pages, adapter);
         } catch (...) {
-            try {
-                device.synchronize();
-            } catch (...) {}
+            device.synchronize_for_cleanup();
             clear_lane(lane);
             return Failure::DecodeFailed;
         }
@@ -2349,9 +2337,7 @@ public:
         try {
             install_image(lane, std::move(facts), *decoded, pages, adapter);
         } catch (...) {
-            try {
-                device.synchronize();
-            } catch (...) {}
+            device.synchronize_for_cleanup();
             clear_lane(lane);
             throw;
         }
@@ -3707,9 +3693,7 @@ private:
                                          round_logprobs.data(), static_cast<std::size_t>(n))
                                      : std::span<const ops::LogprobRecord>()};
         } catch (...) {
-            try {
-                device.synchronize();
-            } catch (...) {}
+            device.synchronize_for_cleanup();
             for (const std::uint32_t lane : batch_lanes) {
                 if (lane < max_concurrency) { clear_lane(lane); }
             }
@@ -3812,9 +3796,7 @@ private:
             }
             device.synchronize();
         } catch (...) {
-            try {
-                device.synchronize();
-            } catch (...) {}
+            device.synchronize_for_cleanup();
             for (const std::uint32_t lane : batch_lanes) {
                 if (lane < max_concurrency) { clear_lane(lane); }
             }

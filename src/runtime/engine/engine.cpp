@@ -786,12 +786,19 @@ public:
                 executor.emplace<std::monostate>();
             }
             drain_writes();
-            device->synchronize();
+            // After a sticky fault failed the executor, this and the release below log instead of
+            // aborting; the next resume then fails.
+            device->synchronize_for_cleanup();
             release_execution();
         }
         if (release_weights && !weights_released) {
             // In-process callers may still read the weights on their own streams.
-            CUDA_CHECK(cudaDeviceSynchronize());
+            if (const cudaError_t err = cudaDeviceSynchronize(); err != cudaSuccess) {
+                (void)cudaGetLastError();
+                throw CudaError(err,
+                                std::string("cudaDeviceSynchronize before releasing weights: ") +
+                                    cudaGetErrorName(err));
+            }
             visit_target<void>(active, [](auto& instance) {
                 if constexpr (requires { instance.model->release_weights(); }) {
                     instance.model->release_weights();
@@ -856,6 +863,9 @@ public:
         }
         notify(resuming);
         try {
+            // Any failed CUDA call throws, so resume fails and leaves the Engine suspended, also
+            // after a sticky fault failed the previous Program.
+            const CudaErrorScope throwing;
             device.emplace(options.device);
             if (restore_weights) {
                 visit_target<void>(active, [&](auto& instance) {
@@ -909,9 +919,7 @@ public:
     ~Impl() noexcept {
         executor.emplace<std::monostate>();
         stop_writer();
-        try {
-            if (device) { device->synchronize(); }
-        } catch (...) {}
+        if (device) { device->synchronize_for_cleanup(); }
     }
 
     // Auto-save writer: eviction spills enqueue (path, snapshot) here; one background thread

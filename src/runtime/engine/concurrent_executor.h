@@ -2,6 +2,7 @@
 
 // Small fixed-capacity request scheduling and batched decode execution for every backend.
 
+#include "core/device.h"
 #include "core/power_meter.h"
 #include "ninfer/types.h"
 #include "runtime/cache/continuation_cache.h"
@@ -1416,6 +1417,8 @@ private:
                 // waits on the pending flag before reusing or releasing it.
                 const auto export_started = Clock::now();
                 try {
+                    // A CUDA failure, a sticky fault included, fails this export, not the process.
+                    const CudaErrorScope throwing;
                     item.image = export_lane_background(*item.export_lane, item.decision_state);
                 } catch (...) { export_failed = true; }
                 continuation_stats_.export_operations.fetch_add(1, std::memory_order_relaxed);
@@ -1632,6 +1635,7 @@ private:
             return;
         }
         try {
+            const CudaErrorScope throwing;
             auto snapshot =
                 instance_.program->save_retained_lane(lane, eviction_sink_.model_binding);
             eviction_sink_.write(lane_session_path_[lane], std::move(snapshot));
@@ -2594,6 +2598,7 @@ private:
                                                  : PublicationStatus::Failed;
             if (status == PublicationStatus::Failed) {
                 try {
+                    const CudaErrorScope throwing;
                     auto image      = instance_.program->export_continuation_lane(lane);
                     image.parent_id = lane_sessions_[lane]->expected_head;
                     lane_sessions_[lane]->publication =

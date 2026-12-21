@@ -811,9 +811,7 @@ std::uint32_t ProgramImplCore::restore_retained_lane(
         request.lifecycle = Lifecycle::Complete;
         request.pending   = {};
     } catch (...) {
-        try {
-            device.synchronize();
-        } catch (...) {}
+        device.synchronize_for_cleanup();
         clear_lane(sequence, request);
         throw;
     }

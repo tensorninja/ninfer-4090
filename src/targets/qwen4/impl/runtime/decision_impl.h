@@ -437,9 +437,7 @@ ProgramImpl<Variant>::start_decision_lane(std::uint32_t lane, DecisionPrompt&& p
         state.lifecycle                 = Lifecycle::Prefilling;
         return advance_decision(lane);
     } catch (...) {
-        try {
-            device.synchronize();
-        } catch (...) {}
+        device.synchronize_for_cleanup();
         clear_lane(lane);
         throw;
     }
@@ -1179,9 +1177,7 @@ ContinuationRestoreFailure ProgramImpl<Variant>::import_decision_state_lane(
         state.lifecycle      = Lifecycle::Complete;
         return Failure::None;
     } catch (...) {
-        try {
-            device.synchronize();
-        } catch (...) {}
+        device.synchronize_for_cleanup();
         clear_lane(lane);
         return Failure::DecodeFailed;
     }

@@ -18,6 +18,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include <unistd.h>
 
@@ -134,5 +135,6 @@ int main() {
     } catch (const std::invalid_argument&) { refused = true; }
     check(refused && !engine.suspended(), "suspend(true) without releasable weights");
     fs::remove_all(dir);
+    sticky_fault(std::move(engine), kCase);
     std::cout << "PASS" << std::endl;
 }

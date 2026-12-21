@@ -478,11 +478,7 @@ public:
     ProgramImpl(const ProgramImpl&)            = delete;
     ProgramImpl& operator=(const ProgramImpl&) = delete;
 
-    ~ProgramImpl() noexcept {
-        try {
-            device.synchronize();
-        } catch (...) {}
-    }
+    ~ProgramImpl() noexcept { device.synchronize_for_cleanup(); }
 
     // ----------------------------------------------------------------------------- planning
 
@@ -745,9 +741,7 @@ public:
             encode_uncached_images(lane, *state.prompt, plan.reuse_base);
             return advance_prefill(lane);
         } catch (...) {
-            try {
-                device.synchronize();
-            } catch (...) {}
+            device.synchronize_for_cleanup();
             clear_lane(lane);
             throw;
         }
@@ -764,9 +758,7 @@ public:
             }
             return advance_prefill(lane);
         } catch (...) {
-            try {
-                device.synchronize();
-            } catch (...) {}
+            device.synchronize_for_cleanup();
             clear_lane(lane);
             throw;
         }
@@ -913,9 +905,7 @@ public:
                 .row_stride = static_cast<std::uint32_t>(width),
                 .logprobs   = logprobs};
         } catch (...) {
-            try {
-                device.synchronize();
-            } catch (...) {}
+            device.synchronize_for_cleanup();
             for (const std::uint32_t lane : batch_lanes) {
                 if (lane < max_concurrency) { clear_lane(lane); }
             }
@@ -1276,9 +1266,7 @@ public:
         try {
             install_image(lane, std::move(facts), decoded, pages, adapter);
         } catch (...) {
-            try {
-                device.synchronize();
-            } catch (...) {}
+            device.synchronize_for_cleanup();
             clear_lane(lane);
             return Failure::DecodeFailed;
         }
@@ -1345,9 +1333,7 @@ public:
         try {
             install_image(lane, std::move(facts), *decoded, pages, *adapter);
         } catch (...) {
-            try {
-                device.synchronize();
-            } catch (...) {}
+            device.synchronize_for_cleanup();
             clear_lane(lane);
             throw;
         }
