@@ -132,6 +132,8 @@ struct Package {
     using RequestBasePlan = muse_glimmer::RequestBasePlan<detail::Variant>;
     using RequestPlan     = muse_glimmer::RequestPlan<detail::Variant>;
     using Program         = muse_glimmer::Program<detail::Variant>;
+    // Kept by the Engine across suspend, so a resumed Program rebuilds no pinned host staging.
+    using ProgramHost = muse_glimmer::ProgramHost<detail::Variant>;
 
     [[nodiscard]] static ModelSamplingDefaults sampling_defaults(std::string_view model);
     [[nodiscard]] static WeightsProfile resolve_weights(const artifact::ArtifactIdentity& identity);
@@ -158,7 +160,8 @@ struct Package {
     [[nodiscard]] static std::unique_ptr<Program>
     create_program(const LoadedModel& model, SequencePlan&& plan, DeviceContext& device,
                    std::string_view model_id, std::string_view weights_id,
-                   std::span<const std::uint8_t> artifact_fingerprint);
+                   std::span<const std::uint8_t> artifact_fingerprint, ProgramHost& host,
+                   runtime::GraphCapture capture);
 };
 
 } // namespace ninfer::targets::muse_glimmer_1_5_30b

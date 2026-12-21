@@ -123,6 +123,8 @@ struct Package {
     using RequestBasePlan = qwen4::RequestBasePlan<detail::Variant>;
     using RequestPlan     = qwen4::RequestPlan<detail::Variant>;
     using Program         = qwen4::Program<detail::Variant>;
+    // Kept by the Engine across suspend, so a resumed Program rebuilds no pinned host staging.
+    using ProgramHost = qwen4::ProgramHost<detail::Variant>;
 
     [[nodiscard]] static ModelSamplingDefaults sampling_defaults(std::string_view model);
     [[nodiscard]] static WeightsProfile resolve_weights(const artifact::ArtifactIdentity& identity);
@@ -145,7 +147,8 @@ struct Package {
     [[nodiscard]] static std::unique_ptr<Program>
     create_program(const LoadedModel& model, SequencePlan&& plan, DeviceContext& device,
                    std::string_view model_id, std::string_view weights_id,
-                   std::span<const std::uint8_t> artifact_fingerprint);
+                   std::span<const std::uint8_t> artifact_fingerprint, ProgramHost& host,
+                   runtime::GraphCapture capture);
 };
 
 } // namespace targets::qwen4_35b_a3b

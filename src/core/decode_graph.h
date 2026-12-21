@@ -15,6 +15,38 @@ struct DeviceContext;
 // After all executables have been destroyed, ask the driver to reclaim cached launch storage.
 void trim_graph_launch_cache(const DeviceContext& device) noexcept;
 
+// Device memory held for CUDA Graph executables that are not instantiated yet: one physical
+// allocation per executable, each its planned allowance rounded down to the allocation
+// granularity. Nothing maps it, so nothing can use it.
+// Releasing one right before an instantiation returns its bytes to the driver for that
+// executable, so a deferred capture never depends on memory that another allocation in this
+// process or another one could have taken since the reservation. Release is never ordered after
+// device work.
+class GraphMemoryReservation {
+public:
+    GraphMemoryReservation() = default;
+    // Throws std::runtime_error when the device cannot provide `count` x `bytes`; nothing is
+    // held then.
+    GraphMemoryReservation(int device, std::size_t count, std::size_t bytes);
+    ~GraphMemoryReservation();
+
+    GraphMemoryReservation(const GraphMemoryReservation&)            = delete;
+    GraphMemoryReservation& operator=(const GraphMemoryReservation&) = delete;
+    GraphMemoryReservation(GraphMemoryReservation&& other) noexcept;
+    GraphMemoryReservation& operator=(GraphMemoryReservation&& other) noexcept;
+
+    // Returns one executable's allowance to the driver; nothing once every one is released.
+    void release_one() noexcept;
+
+    [[nodiscard]] std::size_t held_bytes() const noexcept { return handles_.size() * bytes_; }
+
+private:
+    void reset() noexcept;
+
+    std::vector<unsigned long long> handles_; // CUmemGenericAllocationHandle
+    std::size_t bytes_ = 0;
+};
+
 // The nodes of a captured definition that follow one host switch: `on` nodes execute only while
 // the executable's switch is on, `off` nodes only while it is off. A disabled node stays in the
 // topology as a no-op, so flipping the switch enables and disables nodes of the instantiated

@@ -175,7 +175,7 @@ ConstructedTarget construct_registered(const EngineOptions& requested, DeviceCon
     auto instance                = std::make_unique<TargetInstance<Target>>(
         std::move(model), std::move(frontend), weights_profile, slots, options.max_context,
         capacity_resolution);
-    instance->build(std::move(sequence_planner), device, summary);
+    instance->build(std::move(sequence_planner), device, summary, runtime::GraphCapture::Eager);
     instance->kv_capacity_resolution.available_after_startup_bytes = current_free_device_bytes();
     summary.load_seconds         = std::chrono::duration<double>(Clock::now() - load_start).count();
     summary.upload_seconds       = stats.upload_seconds;
@@ -211,7 +211,7 @@ ConstructedTarget construct_registered(const EngineOptions& requested, DeviceCon
 
 template <class Target>
 void TargetInstance<Target>::build(typename Target::SequencePlanner planner, DeviceContext& device,
-                                   const LoadSummary& load) {
+                                   const LoadSummary& load, runtime::GraphCapture graph_capture) {
     auto plan = std::move(planner).finalize(kv_capacity_resolution.main_page_groups);
     if (plan.device_reservation_bytes() != kv_capacity_resolution.runtime_reservation_bytes ||
         plan.kv_capacity() != kv_capacity_resolution.resolved_tokens ||
@@ -219,8 +219,15 @@ void TargetInstance<Target>::build(typename Target::SequencePlanner planner, Dev
         throw std::logic_error("resolved KV capacity does not match the finalized target plan");
     }
     request_memory.emplace(device, plan.request_transient_capacity_bytes());
-    program = Target::create_program(*model, std::move(plan), device, load.model_id,
-                                     load.weights_id, load.artifact_fingerprint);
+    if constexpr (requires { typename Target::ProgramHost; }) {
+        program =
+            Target::create_program(*model, std::move(plan), device, load.model_id, load.weights_id,
+                                   load.artifact_fingerprint, program_host, graph_capture);
+    } else {
+        (void)graph_capture;
+        program = Target::create_program(*model, std::move(plan), device, load.model_id,
+                                         load.weights_id, load.artifact_fingerprint);
+    }
     device.synchronize();
 }
 
@@ -275,5 +282,22 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +
                              "' has no registered target in this NInfer build");
 }
+
+// Engine resume builds through these.
+#if NINFER_BUILD_QWEN3_8_27B
+template struct TargetInstance<Qwen3_8_27B>;
+#endif
+#if NINFER_BUILD_QWEN3_6_35B_A3B
+template struct TargetInstance<Qwen3_6_35BA3B>;
+#endif
+#if NINFER_BUILD_INKLING2_MINI
+template struct TargetInstance<Inkling2Mini>;
+#endif
+#if NINFER_BUILD_QWEN4_35B_A3B
+template struct TargetInstance<Qwen4_35BA3B>;
+#endif
+#if NINFER_BUILD_MUSE_GLIMMER_1_5_30B
+template struct TargetInstance<MuseGlimmer1_5_30B>;
+#endif
 
 } // namespace ninfer::targets

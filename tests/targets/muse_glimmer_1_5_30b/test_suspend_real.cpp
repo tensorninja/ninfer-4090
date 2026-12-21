@@ -40,6 +40,8 @@ RequestOptions options(Run run) {
     options.execution.sampling.seed           = 713;
     options.execution.allow_prefix_reuse      = run.reuse;
     if (run.adapter) { options.execution.adapter = "policy"; }
+    options.execution.logprobs          = run.logprobs;
+    options.execution.top_logprobs      = run.logprobs ? 5U : 0U;
     options.stop.include_model_defaults = false;
     return options;
 }

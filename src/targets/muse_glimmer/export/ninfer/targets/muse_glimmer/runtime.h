@@ -61,6 +61,8 @@ template <class Variant>
 struct RequestBasePlanImpl;
 template <class Variant>
 class ProgramImpl;
+template <class Variant>
+struct ProgramHostImpl;
 } // namespace detail
 
 template <class Variant>
@@ -121,6 +123,21 @@ public:
     [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
 
     std::unique_ptr<detail::RequestPlanImpl<Variant>> impl_;
+};
+
+// The pinned host staging of a Program (decode and prefill I/O frames, every lane's turn
+// checkpoint, the continuation transfer pipelines). The first Program allocates it from its plan
+// and every later Program of the same plan borrows it, so its owner keeps it across suspend and
+// resume rebuilds no host allocation. Empty until then.
+template <class Variant>
+class ProgramHost {
+public:
+    ProgramHost() noexcept;
+    ProgramHost(ProgramHost&&) noexcept;
+    ProgramHost& operator=(ProgramHost&&) noexcept;
+    ~ProgramHost();
+
+    std::unique_ptr<detail::ProgramHostImpl<Variant>> impl_;
 };
 
 // The engine-internal fixed-lane execution surface of the Muse Glimmer family: Text generation
@@ -269,6 +286,9 @@ public:
     [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t lane) const noexcept;
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     void reset_memory_peaks() noexcept;
+    // Captures one decode graph that a Deferred construction has not captured yet, for the
+    // executor's idle time; false when none is left.
+    [[nodiscard]] bool capture_deferred_graph();
 
 private:
     std::unique_ptr<detail::ProgramImpl<Variant>> impl_;
@@ -279,10 +299,12 @@ template <class Variant>
                                                              const EngineOptions& options,
                                                              runtime::lora::StartupSlots lora);
 
+// `host` is empty or holds the staging of an earlier Program of the same plan.
 template <class Variant>
 [[nodiscard]] std::unique_ptr<Program<Variant>>
 create_program(const typename Variant::ModelView& model, SequencePlan<Variant>&& plan,
                DeviceContext& device, std::string_view model_id, std::string_view weights_id,
-               std::span<const std::uint8_t> artifact_fingerprint);
+               std::span<const std::uint8_t> artifact_fingerprint, ProgramHost<Variant>& host,
+               runtime::GraphCapture capture);
 
 } // namespace ninfer::targets::muse_glimmer

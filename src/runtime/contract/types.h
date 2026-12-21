@@ -145,6 +145,13 @@ struct RoundBudget {
     std::uint32_t generated_tokens_remaining = 0;
 };
 
+// When a Program captures its decode CUDA Graphs. Eager captures, instantiates and uploads every
+// one at construction (startup). Deferred (resume after suspend) reserves each one's planned
+// device allowance at construction and captures it on its first round, or one at a time while
+// the executor is idle, so the fully captured set of Eager is reached in steady state. A deferred
+// capture that fails leaves its profile to eager rounds until the next construction.
+enum class GraphCapture : std::uint8_t { Eager, Deferred };
+
 // Target-produced affine reservation curve for one Main KV physical-capacity axis. The byte
 // values come from complete target physical layout plans, not from a model geometry formula in
 // the common runtime.

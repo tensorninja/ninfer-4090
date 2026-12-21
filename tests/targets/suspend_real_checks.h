@@ -2,8 +2,9 @@
 
 // Suspend/resume checks shared by the real-artifact suspend tests of every family that serves an
 // in-process trainer: suspend returns every execution allocation and keeps the weight addresses,
-// admission closes and waits, resume rebuilds the same graphs and adapter slot, cold greedy,
-// seeded and adapter outputs are unchanged, and a reload while suspended applies at once, so a
+// admission closes and waits, resume rebuilds the adapter slot and the graphs it captures on
+// demand replay the same rounds (cold greedy, seeded and adapter tokens and the greedy run's log
+// probabilities are bitwise unchanged), and a reload while suspended applies at once, so a
 // submission already waiting on that adapter runs the new file. The test links with
 // LINKER:--wrap=cudaGraphLaunch and includes this header from its one translation unit, which
 // counts graph replays.
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <exception>
 #include <filesystem>
@@ -63,6 +65,7 @@ struct Run {
     float temperature = 0;
     bool adapter      = false; // the pool adapter "policy"
     bool reuse        = false;
+    bool logprobs     = false; // score every token with 5 alternatives
 };
 
 struct Case {
@@ -84,15 +87,39 @@ inline std::string fingerprint(const Engine& engine) {
 
 struct Outputs {
     std::vector<TokenId> greedy, sampled, adapted;
+    // The bit patterns of the greedy run's scores: each token's log probability, then each
+    // published entry's alternatives as (id, log probability).
+    std::vector<std::uint32_t> scores;
 };
 
-inline std::vector<TokenId> cold(Engine& engine, const Case& c, Run run = {}) {
+inline GenerationResult cold_result(Engine& engine, const Case& c, Run run) {
     launches    = 0;
     auto result = c.submit(engine, run).wait();
     check(!result.reused_prompt_tokens && result.generated_token_ids.size() == 32,
           "not a cold run");
     check(launches >= c.min_launches(result), "decode did not replay graphs");
-    return result.generated_token_ids;
+    return result;
+}
+
+inline std::vector<TokenId> cold(Engine& engine, const Case& c, Run run = {}) {
+    return cold_result(engine, c, run).generated_token_ids;
+}
+
+inline std::vector<std::uint32_t> scores(Engine& engine, const Case& c) {
+    const auto result = cold_result(engine, c, {.logprobs = true});
+    check(result.generated_token_logprobs.size() == 32 && !result.logprobs.empty(),
+          "the greedy run was not scored");
+    std::vector<std::uint32_t> bits;
+    for (const float score : result.generated_token_logprobs) {
+        bits.push_back(std::bit_cast<std::uint32_t>(score));
+    }
+    for (const auto& entry : result.logprobs) {
+        for (const auto& top : entry.top) {
+            bits.push_back(static_cast<std::uint32_t>(top.id));
+            bits.push_back(std::bit_cast<std::uint32_t>(top.logprob));
+        }
+    }
+    return bits;
 }
 
 // A submission made while suspended waits as demand and runs once the owner resumes; runtime
@@ -293,7 +320,8 @@ inline Outputs exercise(Engine& engine, const Case& c, const std::filesystem::pa
                         const std::filesystem::path& alternate) {
     Outputs out{.greedy  = cold(engine, c),
                 .sampled = cold(engine, c, {.temperature = 0.8F}),
-                .adapted = cold(engine, c, {.adapter = true})};
+                .adapted = cold(engine, c, {.adapter = true}),
+                .scores  = scores(engine, c)};
     check(out.adapted != out.greedy && out.sampled != out.greedy,
           "prompt did not exercise adapter and sampling");
     std::vector<TokenId> extra;
@@ -302,7 +330,8 @@ inline Outputs exercise(Engine& engine, const Case& c, const std::filesystem::pa
     const auto memory = engine.memory_summary();
     const auto arenas = memory.sequence.capacity_bytes + memory.workspace.capacity_bytes;
     // The first capture also loads kernel modules lazily, which stay resident; graph memory is
-    // held to what each resume's capture observed.
+    // held to what the Program observed when it was suspended: the reservation it still held and
+    // what its captures took.
     std::size_t graphs = 0;
     std::cout << "arenas=" << arenas << " graphs=" << memory.cuda_graph_observed_bytes << std::endl;
     std::vector<const std::byte*> bases;
@@ -323,8 +352,9 @@ inline Outputs exercise(Engine& engine, const Case& c, const std::filesystem::pa
         engine.suspend();
         const auto suspended = seconds(start);
         const auto available = free_bytes();
+        if (cycle != 0) { graphs = engine.memory_summary().cuda_graph_observed_bytes; }
         std::cout << "cycle=" << cycle << " suspend=" << suspended << " free=" << available
-                  << " freed=" << available - before << std::endl;
+                  << " freed=" << available - before << " graphs=" << graphs << std::endl;
         engine.suspend();
         verify_weights();
         unavailable([&] { c.submit(engine, {}); });
@@ -354,8 +384,7 @@ inline Outputs exercise(Engine& engine, const Case& c, const std::filesystem::pa
         start = Clock::now();
         engine.resume();
         std::cout << "resume=" << seconds(start) << std::endl;
-        graphs = engine.memory_summary().cuda_graph_observed_bytes;
-        std::cout << "graphs=" << graphs << std::endl;
+        std::cout << "graphs=" << engine.memory_summary().cuda_graph_observed_bytes << std::endl;
         engine.resume();
         verify_weights();
         for (auto& handle : busy) {
@@ -365,6 +394,7 @@ inline Outputs exercise(Engine& engine, const Case& c, const std::filesystem::pa
         check(engine.adapter_slot_states().at(0).adapter == "policy", "lost slot occupant");
         if (c.after_resume) { check(c.after_resume(engine) == extra, "resumed output changed"); }
         check(cold(engine, c) == out.greedy, "greedy output changed");
+        check(scores(engine, c) == out.scores, "greedy log probabilities changed");
         check(cold(engine, c, {.temperature = 0.8F}) == out.sampled, "seeded output changed");
         check(cold(engine, c, {.adapter = true}) == out.adapted, "adapter output changed");
         check(engine.runtime_stats().lora_stages == stages, "adapter was restaged");

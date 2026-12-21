@@ -23,6 +23,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -219,6 +220,11 @@ public:
     // The Program scores the tokens of every round a row asked for, and the output session takes
     // those records with the tokens it publishes.
     static constexpr bool kLogprobs = Package::supports_logprobs;
+    // A Program built after resume captures its decode graphs on demand (GraphCapture::Deferred);
+    // the worker captures the rest one at a time while it is idle.
+    static constexpr bool kDeferredGraphs = requires(typename Package::Program& program) {
+        { program.capture_deferred_graph() } -> std::same_as<bool>;
+    };
     static_assert(!kEmbeddings || (kDecisions && kLora));
 
     // `adapters` is the LoRA pool in index order; telemetry names a lane's or a bank slot's adapter
@@ -4943,6 +4949,12 @@ private:
         reload_.reset();
     }
 
+    // Nothing waits for the worker: no stop, pending request or reload.
+    [[nodiscard]] bool quiet() const {
+        std::lock_guard lock(ingress_.mutex);
+        return stop_ == Stop::None && pending_.empty() && !reload_;
+    }
+
     void worker_loop() noexcept {
         bool previous_unit_was_decode = false;
         for (;;) {
@@ -4957,6 +4969,21 @@ private:
                         fail_all(std::current_exception());
                         return;
                     }
+                }
+            }
+            if constexpr (kDeferredGraphs) {
+                if (idle && deferred_graphs_ && quiet()) {
+                    // Not activity: no request is in flight or waiting. A request that arrives
+                    // meanwhile waits for this one capture.
+                    try {
+                        std::scoped_lock execution_lock(execution_mutex_);
+                        deferred_graphs_ = instance_.program->capture_deferred_graph();
+                        publish_runtime_stats();
+                    } catch (...) {
+                        fail_all(std::current_exception());
+                        return;
+                    }
+                    continue;
                 }
             }
             bool have_reload;
@@ -5120,6 +5147,8 @@ private:
     const std::chrono::seconds publication_l3_ttl_;
 
     mutable std::mutex execution_mutex_;
+    // Whether the Program may still hold decode graphs to capture (kDeferredGraphs).
+    bool deferred_graphs_ = true;
     std::optional<Reload> reload_;
     mutable std::mutex stats_mutex_;
     mutable std::mutex stable_flight_mutex_;

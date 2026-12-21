@@ -869,7 +869,7 @@ public:
                 using Target = typename std::remove_cvref_t<decltype(instance)>::Package;
                 instance.build(Target::make_sequence_planner(
                                    *device, options, instance.weights_profile, instance.lora),
-                               *device, load);
+                               *device, load, runtime::GraphCapture::Deferred);
             });
             bind_executor();
         } catch (...) {

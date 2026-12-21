@@ -183,18 +183,23 @@ build_sequence_plan(const PlanInputs& inputs, std::uint32_t page_groups) {
 // profiles differ in topology and each keeps its own executable.
 // With an adapter pool the LoRA leaves are captured as the on side of the definition's switch
 // and `adapters` is the executable's switch position.
+// A Deferred Program captures a profile on its first round; `eager` marks one whose capture
+// failed, which runs its rounds eagerly over the same envelope until the next Program.
 struct DecodeGraphProfile {
     std::uint32_t max_frontier = 0;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     bool adapters = false;
+    bool eager    = false;
 };
 
 // The profiles of one batch size.
 struct DecodeGraphFamily {
     std::vector<DecodeGraphProfile> profiles;
-    // What every profile's round leaves for scoring, recorded at capture (layout.h RoundReadout).
+    // What every profile's round leaves for scoring, recorded at the first capture (layout.h
+    // RoundReadout); `captured` says whether one has happened.
     RoundReadout readout;
+    bool captured = false;
 };
 
 enum class Lifecycle : std::uint8_t {
@@ -384,6 +389,50 @@ public:
                                  const Tensor& /*normed*/) {}
 };
 
+// The sizes of a Program's pinned host staging, fixed by its plan (ProgramImpl::host_sizes).
+struct ProgramHostSizes {
+    std::size_t prefill    = 0;
+    std::size_t logprob    = 0;
+    std::size_t decision   = 0; // zero without a decision head
+    std::size_t embedding  = 0; // zero without an embedding head
+    std::size_t checkpoint = 0; // one lane's turn checkpoint
+    std::uint32_t lanes    = 0;
+    bool assistant         = false;
+
+    bool operator==(const ProgramHostSizes&) const = default;
+};
+
+// The pinned host staging a Program borrows (runtime.h ProgramHost). A Program reinitializes the
+// frames it reads before their first use, and a lane's checkpoint is valid only once that lane
+// captured it, so nothing a previous Program left behind is ever read.
+template <class Variant>
+struct ProgramHostImpl {
+    explicit ProgramHostImpl(const ProgramHostSizes& sizes_in)
+        : sizes(sizes_in), ingress(sizeof(DecodeIngress)), prefill(sizes.prefill),
+          egress(sizeof(std::int32_t) * (kRoundCells + kMaximumConcurrency)),
+          logprob(sizes.logprob) {
+        if (sizes.decision != 0) { decision.emplace(sizes.decision); }
+        if (sizes.embedding != 0) { embedding.emplace(sizes.embedding); }
+        if (sizes.assistant) { flush.emplace(sizeof(DecodeIngress)); }
+        checkpoint.reserve(sizes.lanes);
+        for (std::uint32_t lane = 0; lane < sizes.lanes; ++lane) {
+            checkpoint.emplace_back(sizes.checkpoint);
+        }
+    }
+
+    const ProgramHostSizes sizes;
+    PinnedHostBuffer ingress;
+    PinnedHostBuffer prefill;
+    PinnedHostBuffer egress;
+    PinnedHostBuffer logprob;
+    std::optional<PinnedHostBuffer> decision;
+    std::optional<PinnedHostBuffer> embedding;
+    std::optional<PinnedHostBuffer> flush;
+    std::vector<PinnedHostBuffer> checkpoint;
+    PinnedTransferBuffer continuation{kContinuationTransferBytes};
+    PinnedTransferBuffer exports{kContinuationTransferBytes};
+};
+
 template <class Variant>
 class ProgramImpl {
 public:
@@ -404,23 +453,37 @@ public:
     static_assert(Text::head_dim == 128 && Text::kv_heads == 2 && Text::query_heads == 32,
                   "the family's attention Ops are registered for 32/2 heads of 128");
 
+    // `host` is the staging of an earlier Program of the same plan, or null: the Program then
+    // allocates its own, which take_staging hands to the caller. A Deferred Program captures no
+    // decode graph here (GraphCapture).
     ProgramImpl(const Model& model_in, const SequencePlanImpl<Variant>& plan,
                 DeviceContext& device_in, std::string_view model_id_in,
-                std::string_view weights_id_in, std::span<const std::uint8_t> fingerprint_in)
+                std::string_view weights_id_in, std::span<const std::uint8_t> fingerprint_in,
+                ProgramHostImpl<Variant>* host         = nullptr,
+                runtime::GraphCapture graph_capture_in = runtime::GraphCapture::Eager)
         : model(model_in), device(device_in), model_id(model_id_in), weights_id(weights_id_in),
           artifact_fingerprint(fingerprint_in.begin(), fingerprint_in.end()), inputs(plan.inputs),
           capacity(plan.inputs.capacity), kv_capacity(plan.kv_capacity),
           max_concurrency(plan.inputs.max_concurrency), prefill_chunk(plan.inputs.prefill_chunk),
           codec(plan.inputs.codec),
           layout(plan_persistent<Text, Assistant>(plan.inputs, plan.page_groups)),
+          owned_host(host != nullptr ? nullptr
+                                     : std::make_unique<ProgramHostImpl<Variant>>(
+                                           host_sizes(plan.inputs, layout))),
+          staging(host != nullptr ? *host : *owned_host),
           lease_layout(
               vision_lease_layout<Variant>(model.pinned_vision ? model.pinned_vision->size() : 0)),
           tail(layout.bytes, layout.pool, lease_layout.bytes, pages_for_tokens(capacity)),
           persistent(tail.persistent_arena(layout.bytes)), workspace(plan.workspace_bytes),
-          graph_allowance_bytes(plan.graph_allowance_bytes), ingress_host(sizeof(DecodeIngress)),
-          prefill_host(layout.prefill_io.region.bytes),
-          egress_host(sizeof(std::int32_t) * (kRoundCells + kMaximumConcurrency)),
-          logprob_host(layout.logprob_records.bytes) {
+          graph_allowance_bytes(plan.graph_allowance_bytes), graph_capture(graph_capture_in),
+          ingress_host(staging.ingress), prefill_host(staging.prefill), egress_host(staging.egress),
+          logprob_host(staging.logprob), decision_host(staging.decision),
+          embedding_host(staging.embedding), checkpoint_host(staging.checkpoint),
+          continuation_transfer(staging.continuation), export_transfer(staging.exports),
+          flush_host(staging.flush) {
+        if (!(staging.sizes == host_sizes(plan.inputs, layout))) {
+            throw std::logic_error("Muse Glimmer host staging was sized for another plan");
+        }
         const DeviceSpan backing = persistent.alloc_bytes(layout.bytes, 256);
         rings.emplace(backing, layout.rings);
         pool.emplace(backing, layout.pool);
@@ -442,8 +505,7 @@ public:
             pending_kv       = layout.assistant->pending_kv.bind(backing);
             pending_features = layout.assistant->pending_features.bind(backing);
             flush_device     = layout.assistant->flush_ingress.bind(backing);
-            flush_host.emplace(sizeof(DecodeIngress));
-            flush  = static_cast<DecodeIngress*>(flush_host->data());
+            flush            = static_cast<DecodeIngress*>(flush_host->data());
             *flush = DecodeIngress{};
         }
         CUDA_CHECK(cudaMemsetAsync(backing.data, 0, backing.bytes, device.stream));
@@ -467,21 +529,41 @@ public:
                              .head_dim     = static_cast<std::uint32_t>(Text::head_dim),
                              .token_domain = static_cast<std::uint32_t>(Text::vocab_rows)});
         decision_key = image::decision_state_compatibility_key(continuation_key);
+        if (layout.decision_keys) { decision_keys = layout.decision_keys->bind(backing); }
+        device.synchronize();
+        if (inputs.use_cuda_graph) {
+            if (graph_capture == runtime::GraphCapture::Eager) {
+                prepare_decode_graphs();
+            } else {
+                plan_deferred_graphs();
+            }
+        }
+    }
+
+    // The staging sizes `inputs` and its persistent layout fix.
+    [[nodiscard]] static ProgramHostSizes host_sizes(const PlanInputs& inputs,
+                                                     const PersistentLayout<Text>& layout) {
+        ProgramHostSizes sizes;
+        sizes.prefill = layout.prefill_io.region.bytes;
+        sizes.logprob = layout.logprob_records.bytes;
         if (layout.decision_keys) {
-            decision_keys = layout.decision_keys->bind(backing);
-            decision_host.emplace(sizeof(float) *
-                                  std::max<std::size_t>(prefill_chunk, kMaximumDecisionOptions));
+            sizes.decision = sizeof(float) *
+                             std::max<std::size_t>(inputs.prefill_chunk, kMaximumDecisionOptions);
         }
         if (inputs.lora.embedding_head_dim != 0) {
-            embedding_host.emplace(sizeof(float) * inputs.lora.embedding_head_dim *
-                                   static_cast<std::size_t>(embedding_readouts(prefill_chunk)));
+            sizes.embedding = sizeof(float) * inputs.lora.embedding_head_dim *
+                              static_cast<std::size_t>(embedding_readouts(inputs.prefill_chunk));
         }
-        checkpoint_host.reserve(max_concurrency);
-        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
-            checkpoint_host.emplace_back(lane_state_bytes(Geometry::window_rows));
-        }
-        device.synchronize();
-        if (inputs.use_cuda_graph) { prepare_decode_graphs(); }
+        sizes.assistant  = layout.assistant.has_value();
+        sizes.lanes      = inputs.max_concurrency;
+        sizes.checkpoint = target_state_bytes(Geometry::window_rows) +
+                           (sizes.assistant ? assistant_state_bytes(Geometry::window_rows) : 0U);
+        return sizes;
+    }
+
+    // The staging this Program allocated for want of a caller's; null when it borrows one.
+    [[nodiscard]] std::unique_ptr<ProgramHostImpl<Variant>> take_staging() noexcept {
+        return std::move(owned_host);
     }
 
     // Columns of one decode round per row (layout.h round_width).
@@ -864,15 +946,8 @@ public:
             }
             CUDA_CHECK(cudaMemcpyAsync(ingress_device.data, ingress, sizeof(DecodeIngress),
                                        cudaMemcpyHostToDevice, device.stream));
-            if (inputs.use_cuda_graph) {
-                launch_graph(rows, max_visible - 1U);
-            } else {
-                run_span_and_sample(decode_span(rows, max_visible));
-            }
-            const std::span<const ops::LogprobRecord> logprobs =
-                score_round(batch_lanes, inputs.use_cuda_graph
-                                             ? graphs[static_cast<std::size_t>(rows - 1)].readout
-                                             : readout);
+            const RoundReadout& view = enqueue_decode(rows, max_visible - 1U);
+            const std::span<const ops::LogprobRecord> logprobs = score_round(batch_lanes, view);
             device.synchronize();
             const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
             for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
@@ -1001,15 +1076,8 @@ public:
             }
             CUDA_CHECK(cudaMemcpyAsync(ingress_device.data, ingress, sizeof(DecodeIngress),
                                        cudaMemcpyHostToDevice, device.stream));
-            if (inputs.use_cuda_graph) {
-                launch_graph(rows, max_frontier);
-            } else {
-                run_round(rows, max_frontier);
-            }
-            const std::span<const ops::LogprobRecord> logprobs =
-                score_round(batch_lanes, inputs.use_cuda_graph
-                                             ? graphs[static_cast<std::size_t>(rows - 1)].readout
-                                             : readout);
+            const RoundReadout& view                           = enqueue_decode(rows, max_frontier);
+            const std::span<const ops::LogprobRecord> logprobs = score_round(batch_lanes, view);
             device.synchronize();
             const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
             for (std::size_t row = 0; row < batch_lanes.size(); ++row) {
@@ -1522,6 +1590,21 @@ public:
         workspace.reset_peak();
     }
 
+    // Captures the next profile a Deferred Program has not captured, smallest batch first;
+    // false when every profile is captured or eager.
+    bool capture_deferred_graph() {
+        if (!inputs.use_cuda_graph) { return false; }
+        for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+            auto& profiles = graphs[batch - 1].profiles;
+            for (std::size_t index = 0; index < profiles.size(); ++index) {
+                if (profiles[index].eager || profiles[index].executable.ready()) { continue; }
+                capture_deferred(batch, index);
+                return true;
+            }
+        }
+        return false;
+    }
+
     // ------------------------------------------------------------------------------ state
 
     const Model& model;
@@ -1537,6 +1620,10 @@ public:
     const std::uint32_t prefill_chunk;
     const KvCodec codec;
     const PersistentLayout<Text> layout;
+    // The pinned host staging: borrowed from the Engine (runtime.h ProgramHost), or owned here
+    // when the caller has none. Every host buffer below is a part of it.
+    std::unique_ptr<ProgramHostImpl<Variant>> owned_host;
+    ProgramHostImpl<Variant>& staging;
 
     const runtime::VisionLeaseLayout lease_layout;
     PagedKVTailBacking tail;
@@ -1545,20 +1632,21 @@ public:
     DeviceArena persistent;
     WorkspaceArena workspace;
     const std::size_t graph_allowance_bytes;
+    const runtime::GraphCapture graph_capture;
     std::optional<CyclicKVCache> rings;
     std::optional<PagedKVPool> pool;
     Tensor token_counts;
     Tensor prefill_io;
     DeviceSpan ingress_device;
 
-    PinnedHostBuffer ingress_host;
-    PinnedHostBuffer prefill_host;
-    PinnedHostBuffer egress_host;
+    PinnedHostBuffer& ingress_host;
+    PinnedHostBuffer& prefill_host;
+    PinnedHostBuffer& egress_host;
     DecodeIngress* ingress = nullptr;
     std::int32_t* egress   = nullptr;
     // A round's scores: device records at their round columns and their host copy.
     ops::LogprobRecord* logprob_records = nullptr;
-    PinnedHostBuffer logprob_host;
+    PinnedHostBuffer& logprob_host;
     // What the latest eager round left for scoring (a graph family keeps its own).
     RoundReadout readout;
 
@@ -1573,9 +1661,12 @@ public:
     // The definition a decode graph capture is recording, whose switch the LoRA leaves join.
     DecodeGraphDefinition* capturing = nullptr;
 
-    // Decode graphs by batch size (index B-1), captured at construction.
+    // Decode graphs by batch size (index B-1), captured at construction (Eager) or on demand
+    // (Deferred), when the reservation holds each uncaptured executable's share until its capture.
     std::array<DecodeGraphFamily, kMaximumConcurrency> graphs{};
-    std::size_t graph_observed_bytes = 0;
+    GraphMemoryReservation graph_reservation;
+    std::size_t graph_instantiated_bytes = 0;
+    std::size_t graph_observed_bytes     = 0;
 
     SpanObserver* observer = nullptr;
 
@@ -1586,14 +1677,14 @@ public:
     // With a decision head: each lane's long-branch option keys (layout.h decision_keys) and the
     // pinned host copy of a unit's option probabilities.
     Tensor decision_keys;
-    std::optional<PinnedHostBuffer> decision_host;
+    std::optional<PinnedHostBuffer>& decision_host;
     // With an embedding head: the pinned host copy of a unit's head outputs, FP32 [D, readouts].
-    std::optional<PinnedHostBuffer> embedding_host;
-    // Turn-checkpoint lane states, one pinned buffer per lane, declared before the streams that
-    // write them so the streams drain first on destruction.
-    std::vector<PinnedHostBuffer> checkpoint_host;
-    mutable PinnedTransferBuffer continuation_transfer{kContinuationTransferBytes};
-    mutable PinnedTransferBuffer export_transfer{kContinuationTransferBytes};
+    std::optional<PinnedHostBuffer>& embedding_host;
+    // Turn-checkpoint lane states, one pinned buffer per lane. The staging outlives the streams
+    // that write them.
+    std::vector<PinnedHostBuffer>& checkpoint_host;
+    PinnedTransferBuffer& continuation_transfer;
+    PinnedTransferBuffer& export_transfer;
     CudaStream checkpoint_stream;
     CudaStream export_stream;
     CudaEvent checkpoint_fork;
@@ -1604,7 +1695,7 @@ public:
     Tensor pending_kv;
     Tensor pending_features;
     DeviceSpan flush_device;
-    std::optional<PinnedHostBuffer> flush_host;
+    std::optional<PinnedHostBuffer>& flush_host;
     DecodeIngress* flush = nullptr;
     // Recorded after each flush's ingress copy: the host buffer is free once it completes.
     CudaEvent flush_copied;
@@ -2470,47 +2561,15 @@ private:
     }
 
     // Captures every decode profile of every batch size and instantiates one executable per batch
-    // size, one executable for each global attention envelope. The workspace is empty
-    // here and at every decode round, so the captured scratch addresses are the replayed ones.
+    // size and global attention envelope (GraphCapture::Eager).
     void prepare_decode_graphs() {
         std::size_t free_before = 0;
         std::size_t total       = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
-        const std::vector<std::uint32_t> frontiers = decode_graph_frontiers(capacity);
+        plan_graph_profiles();
         for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
-            DecodeGraphFamily& family = graphs[batch - 1];
-            family.profiles.resize(frontiers.size());
-            for (std::size_t index = 0; index < frontiers.size(); ++index) {
-                DecodeGraphProfile& profile = family.profiles[index];
-                profile.max_frontier        = frontiers[index];
-                const auto rows             = static_cast<std::int32_t>(batch);
-                const std::uint32_t visible = frontiers[index] + 1U;
-                profile.definition.capture(device.stream, [&] {
-                    capturing = model.lora ? &profile.definition : nullptr;
-                    try {
-                        if (inputs.features.assistant) {
-                            run_round(rows, frontiers[index]);
-                        } else {
-                            run_span_and_sample(decode_span(rows, visible));
-                        }
-                    } catch (...) {
-                        capturing = nullptr;
-                        throw;
-                    }
-                    capturing = nullptr;
-                });
-                if (index != 0 && (readout.logits.data != family.readout.logits.data ||
-                                   readout.reserved != family.readout.reserved)) {
-                    throw std::logic_error("decode graph profiles disagree on their readout");
-                }
-                family.readout = readout;
-                profile.executable.instantiate(profile.definition);
-                // Both switch sides are enabled after instantiation; a round starts on the base.
-                if (!profile.definition.switch_nodes().empty()) {
-                    profile.executable.set_switch(profile.definition.switch_nodes(), false);
-                }
-                profile.adapters = false;
-                profile.executable.upload(device.stream);
+            for (std::size_t index = 0; index < graphs[batch - 1].profiles.size(); ++index) {
+                (void)capture_graph(batch, index);
             }
         }
         device.synchronize();
@@ -2519,8 +2578,121 @@ private:
         graph_observed_bytes = free_before > free_after ? free_before - free_after : 0;
     }
 
-    void launch_graph(std::int32_t rows, std::uint32_t max_frontier) {
-        DecodeGraphFamily& family = graphs[static_cast<std::size_t>(rows - 1)];
+    // Plans every profile without capturing one and reserves each executable's share of the
+    // planned allowance until its capture (GraphCapture::Deferred). Observed bytes are then the
+    // reservation still held plus what each capture's instantiation and upload took.
+    void plan_deferred_graphs() {
+        plan_graph_profiles();
+        const std::size_t count =
+            static_cast<std::size_t>(max_concurrency) * graphs[0].profiles.size();
+        graph_reservation =
+            GraphMemoryReservation(device.device, count, graph_allowance_bytes / count);
+        graph_observed_bytes = graph_reservation.held_bytes();
+    }
+
+    void plan_graph_profiles() {
+        const std::vector<std::uint32_t> frontiers = decode_graph_frontiers(capacity);
+        for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+            DecodeGraphFamily& family = graphs[batch - 1];
+            family.profiles.resize(frontiers.size());
+            for (std::size_t index = 0; index < frontiers.size(); ++index) {
+                family.profiles[index].max_frontier = frontiers[index];
+            }
+        }
+    }
+
+    // Captures, instantiates and uploads profile `index` of `batch` rows with its switch on the
+    // base, and returns the device memory instantiation and upload took. Every profile of a batch
+    // leaves its readout at the same workspace offsets because the workspace is empty at every
+    // capture and decode round, so the captured scratch addresses are the replayed ones. Capture
+    // only records: the round reads the decode ingress when it is launched.
+    std::size_t capture_graph(std::uint32_t batch, std::size_t index) {
+        if (workspace.used() != 0) {
+            throw std::logic_error("a decode graph capture needs an empty workspace");
+        }
+        DecodeGraphFamily& family   = graphs[batch - 1];
+        DecodeGraphProfile& profile = family.profiles[index];
+        const auto rows             = static_cast<std::int32_t>(batch);
+        // A qualification tool's observer reads eager spans, never a recording.
+        SpanObserver* const watched = std::exchange(observer, nullptr);
+        try {
+            profile.definition.capture(device.stream, [&] {
+                capturing = model.lora ? &profile.definition : nullptr;
+                try {
+                    run_decode_body(rows, profile.max_frontier);
+                } catch (...) {
+                    capturing = nullptr;
+                    throw;
+                }
+                capturing = nullptr;
+            });
+        } catch (...) {
+            observer = watched;
+            throw;
+        }
+        observer = watched;
+        if (family.captured && (readout.logits.data != family.readout.logits.data ||
+                                readout.reserved != family.readout.reserved)) {
+            throw std::logic_error("decode graph profiles disagree on their readout");
+        }
+        // Return this executable's reserved share to the driver right before it is needed.
+        graph_reservation.release_one();
+        std::size_t free_before = 0;
+        std::size_t free_after  = 0;
+        std::size_t total       = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
+        profile.executable.instantiate(profile.definition);
+        // Both switch sides are enabled after instantiation; a round starts on the base.
+        if (!profile.definition.switch_nodes().empty()) {
+            profile.executable.set_switch(profile.definition.switch_nodes(), false);
+        }
+        profile.adapters = false;
+        profile.executable.upload(device.stream);
+        CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
+        family.readout  = readout;
+        family.captured = true;
+        return free_before > free_after ? free_before - free_after : 0;
+    }
+
+    // capture_graph for a Deferred Program, between rounds or at a round's launch. A failure
+    // captures nothing, returns the profile's reserved share and marks it eager until the next
+    // Program: its rounds run the same body eagerly over the same envelope.
+    void capture_deferred(std::uint32_t batch, std::size_t index) {
+        DecodeGraphProfile& profile = graphs[batch - 1].profiles[index];
+        const std::size_t held      = graph_reservation.held_bytes();
+        try {
+            graph_instantiated_bytes += capture_graph(batch, index);
+        } catch (const std::exception&) {
+            (void)cudaGetLastError();
+            profile.executable.reset();
+            profile.definition.reset();
+            profile.eager = true;
+            if (graph_reservation.held_bytes() == held) { graph_reservation.release_one(); }
+        }
+        graph_observed_bytes = graph_reservation.held_bytes() + graph_instantiated_bytes;
+    }
+
+    // The decode or DFlash-2 round body of `rows` rows whose largest frontier is at most
+    // `max_frontier`, enqueued eagerly or recorded by a capture.
+    void run_decode_body(std::int32_t rows, std::uint32_t max_frontier) {
+        if (inputs.features.assistant) {
+            run_round(rows, max_frontier);
+        } else {
+            run_span_and_sample(decode_span(rows, max_frontier + 1U));
+        }
+    }
+
+    // Enqueues the decode round of `rows` staged rows whose largest frontier is `max_frontier`,
+    // and returns what it leaves for scoring. With CUDA Graphs the round replays the profile
+    // whose envelope covers the frontier, captured here first when a Deferred Program has not.
+    [[nodiscard]] const RoundReadout& enqueue_decode(std::int32_t rows,
+                                                     std::uint32_t max_frontier) {
+        if (!inputs.use_cuda_graph) {
+            run_decode_body(rows, max_frontier);
+            return readout;
+        }
+        const auto batch          = static_cast<std::uint32_t>(rows);
+        DecodeGraphFamily& family = graphs[batch - 1];
         const auto it             = std::find_if(family.profiles.begin(), family.profiles.end(),
                                                  [&](const DecodeGraphProfile& profile) {
                                          return max_frontier <= profile.max_frontier;
@@ -2528,11 +2700,19 @@ private:
         if (it == family.profiles.end()) {
             throw std::logic_error("decode frontier exceeds CUDA Graph coverage");
         }
+        if (!it->eager && !it->executable.ready()) {
+            capture_deferred(batch, static_cast<std::size_t>(it - family.profiles.begin()));
+        }
+        if (it->eager) {
+            run_decode_body(rows, it->max_frontier);
+            return readout;
+        }
         if (it->adapters != round_adapters) {
             it->executable.set_switch(it->definition.switch_nodes(), round_adapters);
             it->adapters = round_adapters;
         }
         it->executable.launch(device.stream);
+        return family.readout;
     }
 
     // Once a round body is enqueued: token_logprobs over the logits `view` left in the workspace

@@ -1172,6 +1172,61 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// The sizes of a Program's pinned host staging that its plan fixes (ProgramImpl::host_sizes).
+struct ProgramHostSizes {
+    std::size_t io         = 0;
+    std::size_t logprob    = 0;
+    std::size_t spec_in    = 0;
+    std::size_t spec_out   = 0;
+    std::size_t commit     = 0;
+    std::size_t mtp_io     = 0;
+    std::size_t decision   = 0;
+    std::size_t embedding  = 0;
+    std::size_t checkpoint = 0; // one lane's state
+    std::uint32_t lanes    = 0;
+
+    bool operator==(const ProgramHostSizes&) const = default;
+};
+
+// The pinned host staging a Program borrows (runtime.h ProgramHost). A Program reinitializes the
+// frames it reads before their first use, and a lane's checkpoint is valid only once that lane
+// saved it, so nothing a previous Program left behind is ever read.
+template <class Variant>
+struct ProgramHostImpl {
+    using Text = typename Variant::TextConfig;
+
+    explicit ProgramHostImpl(const ProgramHostSizes& sizes_in)
+        : sizes(sizes_in), io(sizes.io), egress(sizeof(std::int32_t) * kMaximumConcurrency),
+          ingress(sizeof(DecodeIngress)), sampled(sizeof(std::int32_t) * kMaximumConcurrency),
+          logprob(sizes.logprob), spec_in(sizes.spec_in), spec_out(sizes.spec_out),
+          commit(sizes.commit), mtp_io(sizes.mtp_io), decision(sizes.decision),
+          embedding(sizes.embedding),
+          routes(sizeof(std::uint32_t) * 2U * static_cast<std::size_t>(Text::layers) *
+                 static_cast<std::size_t>(Text::experts)) {
+        checkpoint.reserve(sizes.lanes);
+        for (std::uint32_t lane = 0; lane < sizes.lanes; ++lane) {
+            checkpoint.emplace_back(sizes.checkpoint);
+        }
+    }
+
+    const ProgramHostSizes sizes;
+    PinnedHostBuffer io;
+    PinnedHostBuffer egress;
+    PinnedHostBuffer ingress;
+    PinnedHostBuffer sampled;
+    PinnedHostBuffer logprob;
+    PinnedHostBuffer spec_in;
+    PinnedHostBuffer spec_out;
+    PinnedHostBuffer commit;
+    PinnedHostBuffer mtp_io;
+    PinnedHostBuffer decision;
+    PinnedHostBuffer embedding;
+    PinnedHostBuffer routes;
+    std::vector<PinnedHostBuffer> checkpoint;
+    PinnedTransferBuffer continuation{kContinuationTransferBytes};
+    PinnedTransferBuffer exports{kContinuationTransferBytes};
+};
+
 template <class Variant>
 class ProgramImpl {
 public:
@@ -1183,9 +1238,14 @@ public:
 
     static constexpr float kEps = Text::rms_epsilon;
 
+    // `host` is the staging of an earlier Program of the same plan, or null: the Program then
+    // allocates its own, which take_staging hands to the caller. A Deferred Program captures no
+    // decode graph here (GraphCapture).
     ProgramImpl(const Model& model_in, const SequencePlanImpl<Variant>& plan,
                 DeviceContext& device_in, std::string_view model_id_in,
-                std::string_view weights_id_in, std::span<const std::uint8_t> fingerprint_in)
+                std::string_view weights_id_in, std::span<const std::uint8_t> fingerprint_in,
+                ProgramHostImpl<Variant>* host         = nullptr,
+                runtime::GraphCapture graph_capture_in = runtime::GraphCapture::Eager)
         : model(model_in), device(device_in), model_id(model_id_in), weights_id(weights_id_in),
           artifact_fingerprint(fingerprint_in.begin(), fingerprint_in.end()), inputs(plan.inputs),
           capacity(plan.inputs.capacity), kv_capacity(plan.kv_capacity),
@@ -1193,43 +1253,33 @@ public:
           io_layout{.chunk = static_cast<std::int32_t>(plan.inputs.prefill_chunk)},
           layout(plan_persistent<Variant>(plan.inputs, plan.page_groups)),
           stages(stage_workspace<Variant>(plan.inputs)),
+          owned_host(host != nullptr
+                         ? nullptr
+                         : std::make_unique<ProgramHostImpl<Variant>>(host_sizes(plan.inputs))),
+          staging(host != nullptr ? *host : *owned_host),
           lease_layout(vision_lease_layout<Variant>(
               plan.inputs, model_in.pinned_vision ? model_in.pinned_vision->size() : 0U)),
           tail(layout.bytes, layout.kv.pool, lease_layout.bytes, kVisionLeasePromptPages),
           persistent(tail.persistent_arena(layout.bytes)), workspace(plan.workspace_bytes),
-          io_host(sizeof(std::int32_t) * static_cast<std::size_t>(io_layout.ints())),
-          egress_host(sizeof(std::int32_t) * kMaximumConcurrency),
-          ingress_host(sizeof(DecodeIngress)),
-          sampled_host(sizeof(std::int32_t) * kMaximumConcurrency),
-          logprob_host(sizeof(ops::LogprobRecord) * plan.inputs.max_concurrency *
-                       (plan.inputs.features.mtp_drafts + 1U)),
-          ngram_params(ops::make_ngram_parameters(Text::vocab_rows, Text::eos_token,
-                                                  Text::ple_base, 0, Text::ple_seed)),
+          io_host(staging.io), egress_host(staging.egress), ingress_host(staging.ingress),
+          sampled_host(staging.sampled), logprob_host(staging.logprob),
+          ngram_params(ops::make_ngram_parameters(Text::vocab_rows, Text::eos_token, Text::ple_base,
+                                                  0, Text::ple_seed)),
           decode_profiles(decode_graph_profiles(plan.inputs.capacity)),
-          graph_allowance_bytes(plan.graph_allowance_bytes),
+          graph_allowance_bytes(plan.graph_allowance_bytes), graph_capture(graph_capture_in),
           drafts(plan.inputs.features.mtp_drafts),
           verify_width(static_cast<std::int32_t>(plan.inputs.features.mtp_drafts) + 1),
           headroom(mtp_headroom(plan.inputs.features.mtp_drafts)),
           tail_slot_count(static_cast<std::size_t>(plan.inputs.max_concurrency) *
                           (plan.inputs.features.mtp_drafts == 0 ? 1U : 2U)),
-          lane_state_bytes(Text::gdn_layers * (kConvRun + kRecurrentRun) +
-                           Text::qsa_layers * kTailRun + kNgramRun + kPleRun +
-                           (plan.inputs.features.mtp_drafts == 0 ? 0U : kTailRun + kHiddenRun)),
-          spec_in_host(drafts_enabled(plan) ? sizeof(SpecIngress) : 1),
-          spec_out_host(drafts_enabled(plan) ? sizeof(SpecEgress) : 1),
-          commit_host(drafts_enabled(plan) ? sizeof(CommitIngress) : 1),
-          mtp_io_host(drafts_enabled(plan) ? sizeof(MtpCallIo) * static_cast<std::size_t>(
-                                                                    mtp_io_calls(plan.inputs))
-                                           : 1),
-          decision_host(plan.inputs.lora.has_decision_head
-                            ? sizeof(float) * std::max<std::size_t>(plan.inputs.prefill_chunk,
-                                                                    kMaximumDecisionOptions)
-                            : 1),
-          embedding_host(plan.inputs.lora.embedding_head_dim != 0
-                             ? sizeof(float) * plan.inputs.lora.embedding_head_dim *
-                                   static_cast<std::size_t>(embedding_readouts(
-                                       std::min(plan.inputs.prefill_chunk, plan.inputs.capacity)))
-                             : 1) {
+          lane_state_bytes(lane_bytes(plan.inputs)), spec_in_host(staging.spec_in),
+          spec_out_host(staging.spec_out), commit_host(staging.commit), mtp_io_host(staging.mtp_io),
+          decision_host(staging.decision), embedding_host(staging.embedding),
+          route_host(staging.routes), checkpoint_host(staging.checkpoint),
+          continuation_transfer(staging.continuation), export_transfer(staging.exports) {
+        if (!(staging.sizes == host_sizes(plan.inputs))) {
+            throw std::logic_error("Qwen4 host staging was sized for another plan");
+        }
         if ((model.vision.has_value() || model.pinned_vision != nullptr) !=
                 plan.inputs.features.vision ||
             (model.pinned_vision != nullptr) != plan.inputs.features.dynamic_vision) {
@@ -1299,10 +1349,8 @@ public:
             .gdn_layers           = static_cast<std::uint32_t>(Text::gdn_layers),
             .lane_bytes           = lane_state_bytes,
             .token_domain         = static_cast<std::uint32_t>(Text::token_domain)});
-        decision_key = image::decision_state_compatibility_key(continuation_key);
-        checkpoint_host.reserve(max_concurrency);
+        decision_key     = image::decision_state_compatibility_key(continuation_key);
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
-            checkpoint_host.emplace_back(lane_state_bytes);
             lanes[lane].speculative = runtime::initial_speculative_stats(
                 drafts == 0 ? SpeculativeBackend::None : SpeculativeBackend::Mtp, drafts);
         }
@@ -1311,7 +1359,51 @@ public:
         }
         validate_graph_profiles(decode_profiles, capacity - 1U, "Qwen4 decode");
         device.synchronize();
-        if (inputs.use_cuda_graph) { prepare_decode_graphs(); }
+        if (inputs.use_cuda_graph) {
+            if (graph_capture == runtime::GraphCapture::Eager) {
+                prepare_decode_graphs();
+            } else {
+                plan_deferred_graphs();
+            }
+        }
+    }
+
+    // The bytes of one lane's fixed state (lane_pieces).
+    [[nodiscard]] static std::size_t lane_bytes(const PlanInputs& inputs) noexcept {
+        return Text::gdn_layers * (kConvRun + kRecurrentRun) + Text::qsa_layers * kTailRun +
+               kNgramRun + kPleRun + (inputs.features.mtp_drafts == 0 ? 0U : kTailRun + kHiddenRun);
+    }
+
+    // The staging sizes `inputs` fixes; a frame a plan does not use keeps one byte.
+    [[nodiscard]] static ProgramHostSizes host_sizes(const PlanInputs& inputs) {
+        const bool mtp = inputs.features.mtp_drafts != 0;
+        ProgramHostSizes sizes;
+        sizes.io = sizeof(std::int32_t) *
+                   static_cast<std::size_t>(
+                       IoLayout{.chunk = static_cast<std::int32_t>(inputs.prefill_chunk)}.ints());
+        sizes.logprob =
+            sizeof(ops::LogprobRecord) * inputs.max_concurrency * (inputs.features.mtp_drafts + 1U);
+        sizes.spec_in  = mtp ? sizeof(SpecIngress) : 1;
+        sizes.spec_out = mtp ? sizeof(SpecEgress) : 1;
+        sizes.commit   = mtp ? sizeof(CommitIngress) : 1;
+        sizes.mtp_io = mtp ? sizeof(MtpCallIo) * static_cast<std::size_t>(mtp_io_calls(inputs)) : 1;
+        sizes.decision   = inputs.lora.has_decision_head
+                               ? sizeof(float) * std::max<std::size_t>(inputs.prefill_chunk,
+                                                                       kMaximumDecisionOptions)
+                               : 1;
+        sizes.embedding  = inputs.lora.embedding_head_dim != 0
+                               ? sizeof(float) * inputs.lora.embedding_head_dim *
+                                    static_cast<std::size_t>(embedding_readouts(
+                                        std::min(inputs.prefill_chunk, inputs.capacity)))
+                               : 1;
+        sizes.checkpoint = lane_bytes(inputs);
+        sizes.lanes      = inputs.max_concurrency;
+        return sizes;
+    }
+
+    // The staging this Program allocated for want of a caller's; null when it borrows one.
+    [[nodiscard]] std::unique_ptr<ProgramHostImpl<Variant>> take_staging() noexcept {
+        return std::move(owned_host);
     }
 
     ProgramImpl(const ProgramImpl&)            = delete;
@@ -2299,6 +2391,17 @@ public:
         workspace.reset_peak();
     }
 
+    // Captures the next profile a Deferred Program has not captured, smallest batch first;
+    // false when every profile is captured or eager.
+    bool capture_deferred_graph() {
+        for (std::size_t index = 0; index < graph_eager.size(); ++index) {
+            if (graph_eager[index] || graphs.profiles[index].definition.ready()) { continue; }
+            capture_deferred(index);
+            return true;
+        }
+        return false;
+    }
+
     // ------------------------------------------------------------------ expert routing
 
     [[nodiscard]] static ExpertRouting expert_routing_layout() {
@@ -2348,6 +2451,11 @@ public:
     const IoLayout io_layout;
     const PersistentLayout<Variant> layout;
     const StageWorkspace stages;
+    // The pinned host staging: borrowed from the Engine (runtime.h ProgramHost), or owned here
+    // when the caller has none. Every pinned host buffer below except route_staging is a part of
+    // it.
+    std::unique_ptr<ProgramHostImpl<Variant>> owned_host;
+    ProgramHostImpl<Variant>& staging;
 
     // Vision `dynamic`: the lease's layout over the KV pool's tail pages, which the persistent
     // arena's backing maps a second time (empty layout and tail without a lease).
@@ -2372,16 +2480,16 @@ public:
         egress;
     ops::SamplingConfig* sampling_device = nullptr;
 
-    PinnedHostBuffer io_host;
-    PinnedHostBuffer egress_host;
-    PinnedHostBuffer ingress_host;
-    PinnedHostBuffer sampled_host;
+    PinnedHostBuffer& io_host;
+    PinnedHostBuffer& egress_host;
+    PinnedHostBuffer& ingress_host;
+    PinnedHostBuffer& sampled_host;
     std::array<TokenId, kMaximumConcurrency> egress_rows{};
     // Log probabilities: the device records of the round being scored in its column order, their
     // pinned landing buffer, and the last round's records in the caller's row order (the
     // BatchedGeneratedRound or prefill GeneratedRound it returned).
     ops::LogprobRecord* logprob_records = nullptr;
-    PinnedHostBuffer logprob_host;
+    PinnedHostBuffer& logprob_host;
     std::array<ops::LogprobRecord, kMaximumVerifyColumns> round_logprobs{};
     const ops::NgramHashParameters ngram_params;
 
@@ -2403,6 +2511,7 @@ public:
 
     std::vector<TracedGraph> traced_graphs;
     const std::size_t graph_allowance_bytes;
+    const runtime::GraphCapture graph_capture;
 
     // ------------------------------------------------------------------------------- MTP
     // K, T = K + 1, the positions a round writes past the frontier, QSA tail slots per layer,
@@ -2412,17 +2521,17 @@ public:
     const std::uint32_t headroom;
     const std::size_t tail_slot_count;
     const std::size_t lane_state_bytes;
-    PinnedHostBuffer spec_in_host;
-    PinnedHostBuffer spec_out_host;
-    PinnedHostBuffer commit_host;
-    PinnedHostBuffer mtp_io_host;
+    PinnedHostBuffer& spec_in_host;
+    PinnedHostBuffer& spec_out_host;
+    PinnedHostBuffer& commit_host;
+    PinnedHostBuffer& mtp_io_host;
     // Decisions: the landing buffer of one unit's probabilities, and each lane's long-branch
     // option keys (layout.decision_keys); empty without a decision head.
-    PinnedHostBuffer decision_host;
+    PinnedHostBuffer& decision_host;
     Tensor decision_keys;
     // Embeddings: the landing buffer of one unit's head outputs, FP32 [D, readouts]; one byte
     // without an embedding head.
-    PinnedHostBuffer embedding_host;
+    PinnedHostBuffer& embedding_host;
     void* spec_in_device  = nullptr;
     void* spec_out_device = nullptr;
     void* commit_device   = nullptr;
@@ -2441,6 +2550,13 @@ public:
     std::int32_t mtp_calls = 0; // MtpCallIo entries the current prefill step has staged
 
     std::size_t graph_observed_bytes = 0;
+    // Deferred capture (plan_deferred_graphs): each uncaptured topology's share of the allowance,
+    // the topology classes whose share was released, what instantiations took, and the profiles
+    // whose capture failed.
+    GraphMemoryReservation graph_reservation;
+    std::vector<std::uint32_t> graph_released;
+    std::size_t graph_instantiated_bytes = 0;
+    std::vector<bool> graph_eager;
     // The readout of the decode or MTP round of B rows, recorded where the round body (eager, or
     // at graph capture) allocates it: the head logits BF16 [vocab_rows, B * T] in its column
     // (ascending lane, then verify position) order, which stay intact once the round has run until
@@ -2454,7 +2570,7 @@ public:
 
     static constexpr std::size_t kRouteCounterCells =
         2U * static_cast<std::size_t>(Text::layers) * static_cast<std::size_t>(Text::experts);
-    PinnedHostBuffer route_host{kRouteCounterCells * sizeof(std::uint32_t)};
+    PinnedHostBuffer& route_host;
     CudaEvent route_read;
 
     std::array<LaneState, kMaximumConcurrency> lanes{};
@@ -2513,15 +2629,15 @@ public:
     std::vector<std::int32_t> observed_windows;
     std::vector<std::int32_t> observed_positions;
 
-    // Continuation identity and transfers. The turn-checkpoint buffers are declared before the
-    // streams that write them so the streams drain first on destruction.
+    // Continuation identity and transfers. The staging that holds the turn-checkpoint buffers
+    // outlives the streams that write them.
     cache::Bytes continuation_key;
     cache::Bytes decision_key; // image kind `decision_state` (continuation_image.h)
     // Per lane: the turn checkpoint of a generation, or the saved state a decision's long branch
     // continues from and restores.
-    std::vector<PinnedHostBuffer> checkpoint_host;
-    mutable PinnedTransferBuffer continuation_transfer{kContinuationTransferBytes};
-    mutable PinnedTransferBuffer export_transfer{kContinuationTransferBytes};
+    std::vector<PinnedHostBuffer>& checkpoint_host;
+    PinnedTransferBuffer& continuation_transfer;
+    PinnedTransferBuffer& export_transfer;
     CudaStream checkpoint_stream;
     CudaStream export_stream;
     CudaEvent checkpoint_fork;
@@ -3323,6 +3439,16 @@ private:
         }
         auto& profile = select_graph_profile(graphs, rows, frontier, "Qwen4 decode");
         if (!trace) {
+            const auto index = static_cast<std::size_t>(&profile - graphs.profiles.data());
+            if (!profile.definition.ready() && !graph_eager[index]) { capture_deferred(index); }
+            if (graph_eager[index]) {
+                if (drafts) {
+                    mtp_round(rows, decode_context(frontier));
+                } else {
+                    decode_round(rows, decode_context(frontier));
+                }
+                return;
+            }
             install_graph_profile(graphs, profile, "Qwen4 decode", round_adapters)
                 .launch(device.stream);
             return;
@@ -4464,21 +4590,12 @@ private:
         round(1, static_cast<std::int32_t>(decode_profiles.front().max) + 1);
         device.synchronize();
 
-        graphs.profiles.reserve(decode_profiles.size() * max_concurrency);
-        for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
-            for (const GraphExecutionProfile planned : decode_profiles) {
-                graphs.profiles.emplace_back();
-                DecodeGraphProfile& profile    = graphs.profiles.back();
-                profile.batch_size             = batch;
-                profile.min_execution_frontier = planned.min;
-                profile.max_execution_frontier = planned.max;
-                profile.topology_class = planned.topology_class * max_concurrency + (batch - 1U);
-                const auto rows        = static_cast<std::int32_t>(batch);
-                const auto context     = static_cast<std::int32_t>(planned.max) + 1;
-                // With a pool, every LoRA leaf is captured twice, as the off and on sides of the
-                // definition's switch (round_lora_mode).
-                capture_round(profile.definition, rows, context, false);
-            }
+        plan_graph_profiles();
+        for (DecodeGraphProfile& profile : graphs.profiles) {
+            // With a pool, every LoRA leaf is captured twice, as the off and on sides of the
+            // definition's switch (round_lora_mode).
+            capture_round(profile.definition, static_cast<std::int32_t>(profile.batch_size),
+                          static_cast<std::int32_t>(profile.max_execution_frontier) + 1, false);
         }
         instantiate_graph_family(graphs, "Qwen4 decode", device, prepare);
         device.synchronize();
@@ -4491,6 +4608,94 @@ private:
         *ingress = DecodeIngress{};
         if (drafts != 0) { *spec_in() = SpecIngress{}; }
         device.synchronize();
+    }
+
+    // One profile per exact batch size and planned context profile, batch-major; one executable
+    // serves each batch size and topology class.
+    void plan_graph_profiles() {
+        graphs.profiles.reserve(decode_profiles.size() * max_concurrency);
+        for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+            for (const GraphExecutionProfile planned : decode_profiles) {
+                graphs.profiles.emplace_back();
+                DecodeGraphProfile& profile    = graphs.profiles.back();
+                profile.batch_size             = batch;
+                profile.min_execution_frontier = planned.min;
+                profile.max_execution_frontier = planned.max;
+                profile.topology_class = planned.topology_class * max_concurrency + (batch - 1U);
+            }
+        }
+        graph_eager.assign(graphs.profiles.size(), false);
+    }
+
+    // Plans every profile without capturing one and reserves each executable's share of the
+    // planned allowance until its first profile is captured (GraphCapture::Deferred). Observed
+    // bytes are then the reservation still held plus what each instantiation and upload took.
+    // The context outlived the startup Program, so the warm round and the smoke replays of
+    // prepare_decode_graphs have nothing left to load or prove.
+    void plan_deferred_graphs() {
+        plan_graph_profiles();
+        std::vector<std::uint32_t> classes;
+        for (const DecodeGraphProfile& profile : graphs.profiles) {
+            if (std::find(classes.begin(), classes.end(), profile.topology_class) ==
+                classes.end()) {
+                classes.push_back(profile.topology_class);
+            }
+        }
+        graphs.topologies.reserve(classes.size());
+        graph_reservation    = GraphMemoryReservation(device.device, classes.size(),
+                                                      graph_allowance_bytes / classes.size());
+        graph_observed_bytes = graph_reservation.held_bytes();
+    }
+
+    // Captures profile `index` of a Deferred Program, between rounds or at a round's launch,
+    // and instantiates its topology's executable from it when it is the topology's first; a
+    // later profile of the topology installs through an update at its launch, as every profile
+    // change does. A failure captures nothing and marks the profile eager until the next
+    // Program: its rounds then run the same body eagerly over the same context profile. A
+    // topology's share, once released, stays released.
+    void capture_deferred(std::size_t index) {
+        DecodeGraphProfile& profile = graphs.profiles[index];
+        try {
+            capture_round(profile.definition, static_cast<std::int32_t>(profile.batch_size),
+                          static_cast<std::int32_t>(profile.max_execution_frontier) + 1, false);
+            const bool exists =
+                std::any_of(graphs.topologies.begin(), graphs.topologies.end(),
+                            [&](const DecodeGraphTopology& topology) {
+                                return topology.topology_class == profile.topology_class;
+                            });
+            if (!exists) {
+                // Hand the executable's reserved share back right before it is needed.
+                if (std::find(graph_released.begin(), graph_released.end(),
+                              profile.topology_class) == graph_released.end()) {
+                    graph_reservation.release_one();
+                    graph_released.push_back(profile.topology_class);
+                }
+                std::size_t free_before = 0;
+                std::size_t free_after  = 0;
+                std::size_t total       = 0;
+                CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
+                DecodeGraphExecutable executable;
+                executable.instantiate(profile.definition);
+                // Instantiation enables every node; the switch starts off.
+                if (!profile.definition.switch_nodes().empty()) {
+                    executable.set_switch(profile.definition.switch_nodes(), false);
+                }
+                executable.upload(device.stream);
+                CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
+                DecodeGraphTopology& topology = graphs.topologies.emplace_back();
+                topology.topology_class       = profile.topology_class;
+                topology.executable           = std::move(executable);
+                topology.installed_profile    = index;
+                topology.instantiated_profile = index;
+                topology.switch_on            = false;
+                graph_instantiated_bytes += free_before > free_after ? free_before - free_after : 0;
+            }
+        } catch (const std::exception&) {
+            (void)cudaGetLastError();
+            profile.definition.reset();
+            graph_eager[index] = true;
+        }
+        graph_observed_bytes = graph_reservation.held_bytes() + graph_instantiated_bytes;
     }
 
     // A representative MTP frame: `rows` lanes [0,rows) at `frontier` offering every draft.

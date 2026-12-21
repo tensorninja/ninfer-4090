@@ -50,6 +50,60 @@ void trim_graph_launch_cache(const DeviceContext& device) noexcept {
     if (cuMemAlloc(&probe, device.total_vram()) == CUDA_SUCCESS) { (void)cuMemFree(probe); }
 }
 
+GraphMemoryReservation::GraphMemoryReservation(int device, std::size_t count, std::size_t bytes) {
+    if (count == 0 || bytes == 0) { return; }
+    CUmemAllocationProp prop{};
+    prop.type               = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type      = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id        = device;
+    std::size_t granularity = 0;
+    const auto check        = [this](CUresult status, const char* op) {
+        if (status == CUDA_SUCCESS) { return; }
+        reset();
+        const char* message = nullptr;
+        cuGetErrorString(status, &message);
+        throw std::runtime_error(std::string(op) + ": " +
+                                        (message != nullptr ? message : "CUDA driver error"));
+    };
+    check(cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
+          "CUDA Graph reservation granularity");
+    // Rounded down, so the reservation never exceeds the allowance it holds back.
+    bytes_ = bytes / granularity * granularity;
+    if (bytes_ == 0) { return; }
+    handles_.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        CUmemGenericAllocationHandle handle = 0;
+        check(cuMemCreate(&handle, bytes_, &prop, 0), "reserve CUDA Graph memory");
+        handles_.push_back(handle);
+    }
+}
+
+GraphMemoryReservation::~GraphMemoryReservation() { reset(); }
+
+GraphMemoryReservation::GraphMemoryReservation(GraphMemoryReservation&& other) noexcept
+    : handles_(std::move(other.handles_)), bytes_(other.bytes_) {
+    other.handles_.clear();
+}
+
+GraphMemoryReservation& GraphMemoryReservation::operator=(GraphMemoryReservation&& other) noexcept {
+    if (this == &other) { return *this; }
+    reset();
+    handles_ = std::move(other.handles_);
+    bytes_   = other.bytes_;
+    other.handles_.clear();
+    return *this;
+}
+
+void GraphMemoryReservation::release_one() noexcept {
+    if (handles_.empty()) { return; }
+    (void)cuMemRelease(handles_.back());
+    handles_.pop_back();
+}
+
+void GraphMemoryReservation::reset() noexcept {
+    while (!handles_.empty()) { release_one(); }
+}
+
 DecodeGraphDefinition::~DecodeGraphDefinition() { reset(); }
 
 DecodeGraphDefinition::DecodeGraphDefinition(DecodeGraphDefinition&& other) noexcept

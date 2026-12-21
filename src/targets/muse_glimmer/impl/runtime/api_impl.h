@@ -221,6 +221,15 @@ template <class Variant>
 Program<Variant>::~Program() noexcept = default;
 
 template <class Variant>
+ProgramHost<Variant>::ProgramHost() noexcept = default;
+template <class Variant>
+ProgramHost<Variant>::ProgramHost(ProgramHost&&) noexcept = default;
+template <class Variant>
+ProgramHost<Variant>& ProgramHost<Variant>::operator=(ProgramHost&&) noexcept = default;
+template <class Variant>
+ProgramHost<Variant>::~ProgramHost() = default;
+
+template <class Variant>
 RequestBasePlan<Variant>
 Program<Variant>::plan_request_base(const PreparedPrompt& prompt,
                                     const runtime::ResolvedExecutionOptions& options) {
@@ -570,6 +579,11 @@ void Program<Variant>::reset_memory_peaks() noexcept {
 }
 
 template <class Variant>
+bool Program<Variant>::capture_deferred_graph() {
+    return impl_->capture_deferred_graph();
+}
+
+template <class Variant>
 SequencePlanner<Variant> make_sequence_planner(DeviceContext&, const EngineOptions& options,
                                                runtime::lora::StartupSlots lora) {
     return SequencePlanner<Variant>(detail::make_sequence_planner_impl<Variant>(options, lora));
@@ -579,7 +593,8 @@ template <class Variant>
 std::unique_ptr<Program<Variant>>
 create_program(const typename Variant::ModelView& model, SequencePlan<Variant>&& plan,
                DeviceContext& device, std::string_view model_id, std::string_view weights_id,
-               std::span<const std::uint8_t> artifact_fingerprint) {
+               std::span<const std::uint8_t> artifact_fingerprint, ProgramHost<Variant>& host,
+               runtime::GraphCapture capture) {
     if (plan.impl_ == nullptr) {
         throw std::invalid_argument("Muse Glimmer sequence plan is empty");
     }
@@ -593,7 +608,9 @@ create_program(const typename Variant::ModelView& model, SequencePlan<Variant>&&
         throw std::invalid_argument("Muse Glimmer adapter bank does not match the sequence plan");
     }
     auto impl = std::make_unique<detail::ProgramImpl<Variant>>(model, *plan.impl_, device, model_id,
-                                                               weights_id, artifact_fingerprint);
+                                                               weights_id, artifact_fingerprint,
+                                                               host.impl_.get(), capture);
+    if (host.impl_ == nullptr) { host.impl_ = impl->take_staging(); }
     plan.impl_.reset();
     return std::make_unique<Program<Variant>>(std::move(impl));
 }

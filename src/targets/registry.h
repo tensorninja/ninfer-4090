@@ -32,7 +32,21 @@ struct DeviceContext;
 
 namespace targets {
 
-// The loaded model and frontend outlive any one execution of the frozen startup plan.
+// A package's Program host staging, kept across suspend (Package::ProgramHost); packages without
+// one rebuild all of a Program's host state.
+template <class Target>
+struct ProgramHostOf {
+    using type = std::monostate;
+};
+
+template <class Target>
+    requires requires { typename Target::ProgramHost; }
+struct ProgramHostOf<Target> {
+    using type = typename Target::ProgramHost;
+};
+
+// The loaded model, frontend and Program host staging outlive any one execution of the frozen
+// startup plan.
 template <class Target>
 struct TargetInstance {
     using Package = Target;
@@ -43,11 +57,14 @@ struct TargetInstance {
     const runtime::lora::StartupSlots lora;
     const std::uint32_t capacity;
     runtime::KvCapacityResolution kv_capacity_resolution;
+    // Declared before the Program that borrows it.
+    typename ProgramHostOf<Target>::type program_host{};
     std::optional<runtime::RequestMemory> request_memory;
     std::unique_ptr<typename Target::Program> program;
 
+    // Startup builds with GraphCapture::Eager, resume with Deferred.
     void build(typename Target::SequencePlanner planner, DeviceContext& device,
-               const LoadSummary& load);
+               const LoadSummary& load, runtime::GraphCapture graph_capture);
 
     void release() noexcept {
         program.reset();
