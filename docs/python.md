@@ -142,14 +142,24 @@ If it runs out of memory it raises, the Engine stays suspended, and a later `res
 after the caller frees memory, for example with `torch.cuda.empty_cache()`. Runtime counters
 restart at each resume.
 
-On Muse Glimmer and Qwen4, the Engine keeps its pinned host buffers while suspended, so neither
-call allocates or frees host memory. `resume` also skips CUDA Graph capture. It takes the device
-memory the graphs are planned to use at once, so PyTorch cannot allocate it later. A graph is
-captured the first time a decode round needs it, which adds about 20 ms to that round, or while
-the Engine has no work. The Engine captures one graph at a time while idle, so a request that
-arrives then waits for at most one capture. `memory_summary()["cuda_graph_observed_bytes"]`
-counts the memory still held for uncaptured graphs plus what the captured ones use. Startup
-still captures every graph.
+On Muse Glimmer and Qwen4, the Engine keeps the Program's pinned host buffers while suspended, so
+`suspend` and `resume` do not free and pin them again. `resume` also skips CUDA Graph capture. It
+sets aside the device memory each graph took at startup, plus an eighth, as far as the device can
+provide it. PyTorch cannot allocate that memory until the Engine releases it right before the
+graph's capture, and in the short gap between that release and the capture another allocation can
+still take it. A graph is captured by the first decode round that needs it or while the Engine has
+no work. A round that meets a batch size or context range for the first time since resume waits for
+that capture, and so does every request in the round. While idle, the Engine captures one graph at a
+time, so a request that arrives then waits for at most one capture. A capture that fails leaves its
+rounds eager with the same output. `memory_summary()["cuda_graphs_pending"]` counts the graphs left
+to capture and reaches 0 once the Engine is done. `memory_summary()["cuda_graph_observed_bytes"]`
+counts the memory still set aside plus the drop in free device memory across each capture, so
+allocations a trainer makes meanwhile show up in it. Startup still captures every graph, and a
+failed startup capture raises instead of ending the process.
+
+Do not run a CUDA Graph capture in global mode, which is the default of `torch.cuda.graph`,
+while the Engine serves. Global capture makes some CUDA calls on the Engine's threads fail.
+Capture while the Engine is suspended, or pass `capture_error_mode="thread_local"`.
 
 `engine.suspend(release_weights=True)` also frees the device memory of the releasable weights
 (`load_summary()["releasable_weight_bytes"]`, about 17.19 GiB on Qwen4). It waits for all device

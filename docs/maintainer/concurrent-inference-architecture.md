@@ -1005,8 +1005,8 @@ state 真正释放后才缩短 frontier；若该 boundary 不是 admission turn�
 Engine 在整个生命周期内持有 loaded model、frontend、LoRA bank 及其 slot 占用记录、L2/L3 cache
 和 ingress 计数。Muse Glimmer 和 Qwen4 的 Engine 还持有 family 的 `ProgramHost`：Program 的全部锁页
 主机 staging（decode/prefill I/O frames、每个 lane 的 turn checkpoint、continuation transfer
-pipelines）。首个 Program 按 plan 分配它，之后同一 plan 的 Program 借用它，因此 suspend 不释放、
-resume 不重新分配锁页内存。Program 在首次读取前重新初始化它读取的 frame；lane 的 checkpoint 只在该
+pipelines），以及启动 Program 捕获 graph 时每个 executable 实测占用的显存（9.5）。首个 Program 按
+plan 分配它，之后同一 plan 的 Program 借用它，因此 suspend 不释放、resume 不重新分配这些锁页 buffer。Program 在首次读取前重新初始化它读取的 frame；lane 的 checkpoint 只在该
 lane 保存后有效，所以不会读到上一个 Program 留下的内容。每次启动或恢复时创建一个 Program，独占以下资源：
 
 - target schedule；
@@ -1033,8 +1033,8 @@ Qwen4 释放全部 routed experts，共 17.19 GiB。虚拟地址保持保留，`
 锁页主机副本 `host_copy` 一直可读。
 
 `Engine::resume()` 先把已释放的权重重新映射并从主机副本整块上传，再按启动时的容量重建 Program，
-最后绑定新的 executor。Muse Glimmer 和 Qwen4 的 Program 以 `GraphCapture::Deferred` 重建，只预留
-CUDA Graph 显存，不捕获（9.5）；其他 target 重新捕获和预热全部 graph。执行统计从零开始。两次调用串行且幂等。
+最后绑定新的 executor。Muse Glimmer 和 Qwen4 的 Program 以 `GraphCapture::Deferred` 重建，尽力预留
+启动时各 graph executable 实测占用的显存，不捕获（9.5）；其他 target 重新捕获和预热全部 graph。执行统计从零开始。两次调用串行且幂等。
 重建时显存不足，已恢复的权重会再次释放，Engine 回到“已暂停、已释放”状态，释放显存后可重试。
 入口关闭期间，slot 操作立即抛出 `RequestError(Unavailable)`。提交按
 `EngineOptions::suspended_admission_timeout_ms` 等待恢复（0 表示立即抛出），等待中的调用者按到达顺序
@@ -1383,33 +1383,65 @@ host allocator。不得按 configured KV capacity 清零整个 physical pool，�
 
 ### 9.5 Deferred capture after resume
 
-Startup 仍按 9.1 eager 准备全部 graphs：它在加载时验证每个 executable，加载约 72 s，graph 阶段约
-1.2 s，不到 2%，启动后的 steady-state serving 与此前完全相同。Muse Glimmer 和 Qwen4 的 resume 以
-`runtime::GraphCapture::Deferred` 构建 Program：
+Startup 仍按 9.1 eager 准备全部 graphs：它在加载时验证每个 executable，graph 阶段约 1.2 s，只占加载
+时间的很小一部分，启动后的 steady-state serving 与此前完全相同。Startup 同时记录每个 executable 的
+instantiate 与 upload 前后的空闲显存之差，存进 Engine 持有的 `ProgramHost`（Muse 按 `B`/frontier
+profile，Qwen4 按 `B`/topology class）。Startup 的 capture 失败时抛出异常，Engine 构造失败，不再
+abort 进程：进程内的 trainer 收到异常而不是随进程一起退出。Startup 没有 eager 回退，因为它的职责就是
+在加载时验证每个 graph。
+
+Muse Glimmer 和 Qwen4 的 resume 以 `runtime::GraphCapture::Deferred` 构建 Program：
 
 1. 规划与 startup 相同的全部 exact-`B`/profile definitions，但不捕获；context 在 suspend 后仍存活，
    startup 已完成 lazy code/library materialization，因此不再执行 eager warm round 和 smoke replay。
-2. 为每个尚未实例化的 executable（Muse 每个 `B`/frontier profile，Qwen4 每个 `B`/topology class）
-   用 `cuMemCreate` 持有一份未映射的物理显存，大小为 planned graph allowance 的对应份额，按分配粒度
-   向下取整（`core::GraphMemoryReservation`）。这部分显存在 resume 时就被占用，进程内 PyTorch trainer
-   之后的分配拿不到它。
-3. 某个 profile 首次被 decode round 选中时，在该 round 的 launch 点捕获它的 definition（ingress
-   copy 已入队；capture 是 `cudaStreamCaptureModeThreadLocal`，只记录不执行），在 instantiate 前一刻
-   `cuMemRelease` 该 executable 的份额，再 instantiate、把 switch 置于 base 侧、upload，然后 replay。
-   Qwen4 同一 topology class 的后续 profiles 只捕获 definition，在 launch 时按 9.2 以 update 安装。
+2. `core::GraphMemoryReservation` 为每个 executable 用 `cuMemCreate` 持有一份未映射的物理显存，大小是
+   startup 实测值加八分之一，按累计总量向上取整到分配粒度（不是每份各自取整，所以小 executable
+   不会各占一个粒度）。设备给不出某一份时就停下，保留已拿到的部分，resume 照常成功；之后的
+   executable 不预留，捕获时尽力而为，失败则按下文改为 eager。这部分显存从 resume 起被占用，进程内
+   trainer 在捕获前拿不到它。预留只是尽力把显存转交给 graph，不保证独占：份额在 instantiate 前一刻
+   `cuMemRelease`，release 与 instantiate 之间不再调用 `cudaMemGetInfo`，但这段很短的窗口里其他
+   分配仍可能拿走它。
+3. 某个 profile 首次被 decode round 选中时，在该 round 的 launch 点捕获它的 definition，然后
+   instantiate、把 switch 置于 base 侧、upload，再 replay。Capture 用
+   `cudaStreamCaptureModeThreadLocal`，只记录不执行。Muse 的 ingress copy 在 capture 前已 eager 入队，
+   graph 本身不含它；Qwen4 的 round body 含 workspace reset 和 ingress memcpy，所以 graph 记录了这次
+   copy，replay 时执行它。Qwen4 同一 topology class 的后续 profiles 只捕获 definition，在 launch 时按
+   9.2 以 update 安装。首次出现的 batch size 或 frontier profile 让该 round 的所有 active lanes 都等一次
+   capture。在 Muse 8 lanes、DFlash-2 K=15 的训练配置上，resume 后第一个 16-token 请求中位 0.34 s，
+   全部 graph 捕获后为 0.30 s。
 4. Executor 完全空闲时（无 slot、无 pending、无 reload、未 stop），worker 在 `execution_mutex_` 下
-   每次捕获一个剩余 profile，然后重新检查队列；这不计入 activity。此时到达的请求最多等一次捕获
-   （约 20 ms）。Steady state 收敛到与 startup 相同的完整 graph 集合。
+   每次捕获一个剩余 profile，然后重新检查队列；这不计入 activity。此时到达的请求最多等一次捕获。
+   `MemorySummary::cuda_graphs_pending` 降到 0 后，Program 不再捕获，steady state 与 startup 的完整
+   graph 集合相同。
 
-Captured 地址与 startup 相同：workspace 在每次 capture 和 decode round 开始时为空，frame、pool 和 table
-bases 不变，所以 deferred definition 与 eager definition 记录同一组地址，replay 结果逐位相同（real
-suspend tests 比较 resume 前后的 greedy、seeded、adapter tokens 和 greedy log probabilities）。
-`cuda_graph_observed_bytes` 在 deferred Program 上报告仍持有的预留加上每次 instantiate 和 upload 实测
-占用之和。
+Deferred definition 记录的地址与同一 Program 的 eager round 相同：workspace 在每次 capture 和 decode
+round 开始时为空，frame、pool 和 table bases 在 Program 生命周期内不变。新 Program 用新的 arena，
+地址可能与 startup 不同，但 kernel 序列和参数相同，所以 replay 结果与 startup 的 graph 逐位相同。
+real suspend tests 比较 resume 前后的 greedy、seeded、adapter tokens、greedy log probabilities，以及
+两个请求一起 decode（`B=2` 后降到 `B=1`，含 adapter switch）的 tokens。
 
-捕获或实例化失败时，该 profile 不留下任何 definition 或 executable，其份额已归还，并标记为 eager
-直到下一个 Program：之后选中它的 round 以同一 envelope eager 执行相同 body，数值与 graph 相同。
-Qwen4 的 topology 份额一经释放不再重复释放。
+Deferred capture 在 `CudaErrorScope` 下运行，`CUDA_CHECK` 在其中抛出 `CudaError` 而不是 abort。
+`DecodeGraphDefinition::capture` 在 body 抛出时结束并丢弃 capture。失败后先清掉该 profile 的
+definition 和 executable、归还其份额，再用 `cuda_context_usable` 清除 last error 并同步 stream：
+
+- context 仍可用（invalidated capture、instantiate OOM 等）时，该 profile 标记为 eager，直到下一个
+  Program。之后选中它的 round 以同一 envelope eager 执行相同 body，数值与 graph 相同。Qwen4 的
+  topology 份额在该 class 不再有能 instantiate 它的未捕获 profile 时归还；`<=2048` class 只有一个
+  profile，失败时立即归还。
+- sticky fault（illegal address、launch failure 等）时，异常继续传播，executor 的 `fail_all` 让 Engine
+  进入 failed 状态；不会假装 eager 回退可用。
+
+Runtime 没有日志通道，失败的 capture 只体现在 `cuda_graphs_pending`、`cuda_graph_observed_bytes`
+和 replay 计数上。real suspend tests 用 `--wrap=cudaStreamEndCapture` 和 `--wrap=cudaGraphInstantiate`
+注入失败，检查 rounds 不再 replay、输出逐位不变、全部份额归还，下一次 resume 恢复捕获。
+
+`cuda_graph_observed_bytes` 在 deferred Program 上是仍持有的预留加上每次 capture 前后空闲显存之差的
+总和。同一设备上训练进程或其他工作的分配会计入这个差值，所以与 trainer 并存时它只是近似值。
+
+同一进程的 trainer 不得在 Engine serving 期间运行 `cudaStreamCaptureModeGlobal` 的 capture
+（`torch.cuda.graph` 的默认模式）：Global capture 期间，其他线程中可能隐式同步的 CUDA 调用会失败。
+Deferred capture 遇到这种失败会回退 eager，serving 路径上的同类调用失败时仍会 abort。Trainer 应在 Engine
+暂停时捕获，或使用 `capture_error_mode="thread_local"`。
 
 ---
 

@@ -314,8 +314,11 @@ closes admission, drains accepted work, evicts all L1 lanes and frees the Progra
 request transient and executor. The loaded weights keep their addresses, including every object in
 `weight_table()`. The LoRA bank keeps its slots and occupants. L2/L3 keep their fingerprint rules.
 On Muse Glimmer and Qwen4 the Engine also keeps the Program's pinned host staging, and a resumed
-Program reserves each decode graph's planned device allowance and captures the graph on its first
-round or while the executor is idle; startup still captures every graph. Until
+Program sets aside, best effort, the device memory each decode graph used at startup plus an
+eighth, and captures the graph on its first round or while the executor is idle. Startup still
+captures every graph and fails Engine construction if a capture fails. A failed deferred capture
+leaves that profile eager until the next Program; a sticky context fault fails the Engine.
+`MemorySummary::cuda_graphs_pending` counts the graphs not yet captured. Until
 `Engine::resume()` rebuilds the original configuration, submissions wait in
 arrival order for up to `EngineOptions::suspended_admission_timeout_ms` (default 0) and then fail
 with `RequestError(Unavailable)`. An adapter reload applies at once while suspended: the pool

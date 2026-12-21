@@ -178,13 +178,16 @@ public:
 
     // Close admission, finish accepted work and discard all L1 lanes and execution storage.
     // Resume rebuilds the original capacity and graphs. On Muse Glimmer and Qwen4 the Engine keeps
-    // the pinned host staging across suspend, and resume reserves each decode CUDA Graph's planned
-    // device memory but captures the graph on its first decode round or while the Engine is idle,
-    // so the first rounds after resume may each pay one capture. Both calls are synchronous,
-    // serialized and idempotent. On allocation failure resume throws std::runtime_error, leaving
-    // the Engine suspended as before; free memory and retry. Existing handles remain consumable and
-    // still count against the outstanding limit. From admission close through successful resume,
-    // submissions wait for resume up to EngineOptions::suspended_admission_timeout_ms and then
+    // the Program's pinned host staging across suspend, and resume sets aside, best effort, the
+    // device memory each decode CUDA Graph took at startup but captures none: a graph is captured
+    // by the first decode round that needs it, which delays every lane of that round once, or
+    // while the Engine is idle. A capture that fails leaves its rounds eager.
+    // MemorySummary::cuda_graphs_pending reaches 0 once nothing is left to capture. Both calls are
+    // synchronous, serialized and idempotent. On allocation failure resume throws
+    // std::runtime_error, leaving the Engine suspended as before; free memory and retry. Existing
+    // handles remain consumable and still count against the outstanding limit. From admission
+    // close through successful resume, submissions wait for resume up to
+    // EngineOptions::suspended_admission_timeout_ms and then
     // throw RequestError(Unavailable) with suspended_timeout(); that wait moves a submission's
     // pending deadline later by its length, and its handle, result timings and errors report it.
     // Requests that fail validation throw before they wait. Each transition reaches

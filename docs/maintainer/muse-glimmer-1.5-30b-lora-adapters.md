@@ -523,16 +523,18 @@ measured on an RTX 4090 on 2026-12-21, with the server started with `--spec dfla
 15 --vision dynamic --kv-dtype fq4g32 --kv-capacity auto --max-concurrency 8 --lora-slots 1`.
 That server held 532,736 KV positions and left 5.04 GB free after startup. A rank-16 SFT run on
 all eight sites, with 1,024-token rows and batch 1, peaked at 4.59 GiB allocated and 5.84 GiB
-reserved by PyTorch. At least 2.65 GiB stayed free while it trained, and 3.96 GiB while the
-Engine served. Serving after a resume holds the memory reserved for graphs it has not captured
-yet, so free memory returns to the startup 4.69 GiB only once the idle Engine has captured them.
-The same recipe loading its own checkpoint peaks at 18.03 GiB allocated, more than the card has
-beside a resident Engine.
+reserved by PyTorch. At least 2.65 GiB stayed free while it trained, and 4.60 GiB while the
+Engine served. After a resume, the Engine sets aside what each CUDA Graph took at startup plus an
+eighth, 0.69 GB against the 0.59 GB the graphs use, until the graph is captured. Free memory was
+4.59 GiB right after resume and 4.69 GiB, as at startup, once the idle Engine had captured every
+graph. The same recipe loading its own checkpoint peaks at 18.03 GiB allocated, more than the
+card has beside a resident Engine.
 
 On that server, suspend took a median 0.13 s and resume 0.018 s over 30 cycles. Resume keeps the
 pinned host staging the Engine held before suspend and captures no CUDA Graph, so its time no
-longer grows with lanes times decode frontiers. The first request after resume runs its rounds
-eagerly: 16 tokens took a median 0.35 s, against 0.30 s once the graphs were captured. A request
-that arrived during a training pass waited a median 1.78 s: 1.76 s for the pass to end and 0.02 s
-for resume. The trainer's median step took 4.49 s, against 4.40 s for the trainer that loads its
+longer grows with lanes times decode frontiers. The first request after resume captures the
+graphs its rounds need and then replays them: 16 tokens took a median 0.34 s, against 0.30 s once
+every graph was captured. Over two live SFT runs, a request that arrived during a training pass
+waited a median 1.78 s and 2.13 s. Nearly all of it was the rest of the pass; resume took 0.02 s.
+The trainer's median step took 4.49 s and 4.50 s, against 4.40 s for the trainer that loads its
 own checkpoint.
