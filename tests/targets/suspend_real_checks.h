@@ -92,7 +92,8 @@ inline std::string fingerprint(const Engine& engine) {
 }
 
 // Two cold requests submitted together: a greedy one and a shorter one on the adapter, so decode
-// runs two rows, then one once the shorter finishes.
+// runs two rows, then one once the shorter finishes. Some round decodes both rows; with `graphs`
+// every round replays its one graph, the two-row rounds included, and without none does.
 struct Pair {
     std::vector<TokenId> greedy, adapted;
     bool operator==(const Pair&) const = default;
@@ -124,12 +125,24 @@ inline std::vector<TokenId> cold(Engine& engine, const Case& c, Run run = {}) {
     return cold_result(engine, c, run).generated_token_ids;
 }
 
-inline Pair pair(Engine& engine, const Case& c) {
-    auto greedy  = c.submit(engine, {});
-    auto adapted = c.submit(engine, {.adapter = true, .tokens = 12});
+inline Pair pair(Engine& engine, const Case& c, bool graphs = true) {
+    const auto before = engine.runtime_stats();
+    launches          = 0;
+    auto greedy       = c.submit(engine, {});
+    auto adapted      = c.submit(engine, {.adapter = true, .tokens = 12});
     Pair out{.greedy  = greedy.wait().generated_token_ids,
              .adapted = adapted.wait().generated_token_ids};
     check(out.greedy.size() == 32 && out.adapted.size() == 12, "the pair did not finish");
+    // A round publishes its counts before it completes its requests.
+    const auto after  = engine.runtime_stats();
+    const auto rounds = after.decode_rounds - before.decode_rounds;
+    std::cout << "pair rounds=" << rounds
+              << " rows=" << after.decode_row_rounds - before.decode_row_rounds
+              << " launches=" << launches << std::endl;
+    check(after.decode_row_rounds - before.decode_row_rounds > rounds,
+          "the pair never decoded two rows together");
+    check(launches == (graphs ? rounds : 0U),
+          graphs ? "a round of the pair replayed no graph" : "an eager pair replayed a graph");
     return out;
 }
 
@@ -363,8 +376,7 @@ inline void failed_captures(Engine& engine, const Case& c, const Outputs& out) {
             check(cold_result(engine, c, {.adapter = true}, false).generated_token_ids ==
                       out.adapted,
                   "eager adapter output changed");
-            launches = 0;
-            check(pair(engine, c) == out.pair && launches == 0, "eager pair changed");
+            check(pair(engine, c, false) == out.pair, "eager pair changed");
             wait_for_graphs(engine);
             const auto graphs = engine.memory_summary().cuda_graph_observed_bytes;
             std::cout << "failed captures: graphs=" << graphs << std::endl;
