@@ -969,13 +969,21 @@ void Bank::prepare(std::size_t index) {
     // Reopen through the existing fingerprint cache and verify content identity before copying.
     // A long-lived mmap is not an immutable snapshot: same-inode writes can alter its pages, which
     // would make executed bytes disagree with the fingerprint used by continuation state.
+    // Either failure belongs to the request that selected the adapter: the file was replaced
+    // without a reload, or it can no longer be read.
     const PoolEntry& entry = pool_[index];
-    artifact::Reader reader(entry.path, fingerprint_cache_, artifact::FingerprintProgress{});
-    if (reader.content_fingerprint() != entry.fingerprint) {
-        throw std::runtime_error("LoRA adapter '" + entry.name +
-                                 "' changed on disk after discovery");
+    std::optional<artifact::Reader> reader;
+    try {
+        reader.emplace(entry.path, fingerprint_cache_, artifact::FingerprintProgress{});
+    } catch (const std::exception& error) {
+        throw RequestError(RequestErrorKind::AdapterUnavailable,
+                           "LoRA adapter '" + entry.name + "' cannot be read: " + error.what());
     }
-    assemble(static_cast<unsigned char*>(staging_->data()), entry, reader);
+    if (reader->content_fingerprint() != entry.fingerprint) {
+        throw RequestError(RequestErrorKind::AdapterUnavailable,
+                           "LoRA adapter '" + entry.name + "' changed on disk without a reload");
+    }
+    assemble(static_cast<unsigned char*>(staging_->data()), entry, *reader);
     prepared_index_ = index;
 }
 
@@ -1000,6 +1008,15 @@ void require_reload_fit(const BankProfile& profile, const PoolEntry& current,
         candidate.rank > profile.rank) {
         throw AdapterReloadError(AdapterReloadFailure::ProfileMismatch,
                                  "adapter kind, head width or rank does not fit the startup bank");
+    }
+    // Requests are validated and framed with the startup values before they wait for admission,
+    // so these stay what /v1/models advertised: a different set is a different model.
+    if (candidate.embedding.matryoshka_dims != current.embedding.matryoshka_dims ||
+        candidate.embedding.default_instruction != current.embedding.default_instruction ||
+        candidate.embedding.max_item_tokens != current.embedding.max_item_tokens) {
+        throw AdapterReloadError(AdapterReloadFailure::ProfileMismatch,
+                                 "an embedding adapter's Matryoshka widths, default instruction "
+                                 "and item limit cannot change on reload");
     }
     for (std::size_t i = 0; i < candidate.inventory.groups.size(); ++i) {
         if (candidate.inventory.groups[i] && !profile.inventory.groups.at(i)) {
@@ -1031,8 +1048,17 @@ void Bank::replace(std::uint32_t slot, std::size_t index, Replacement& replaceme
     std::memcpy(staging_->data(), replacement.slab.data(), profile_.slab_bytes);
     prepared_index_ = index;
     commit(slot, device);
-    pool_file_bytes_ = pool_file_bytes_ - pool_[index].file_bytes + replacement.entry.file_bytes;
-    pool_[index]     = std::move(replacement.entry);
+    adopt(index, std::move(replacement.entry));
+}
+
+void Bank::replace_idle(std::size_t index, Replacement& replacement) {
+    residency_.forget(static_cast<std::int32_t>(index));
+    adopt(index, std::move(replacement.entry));
+}
+
+void Bank::adopt(std::size_t index, PoolEntry&& entry) {
+    pool_file_bytes_              = pool_file_bytes_ - pool_[index].file_bytes + entry.file_bytes;
+    pool_[index]                  = std::move(entry);
     fingerprints_[index]          = pool_[index].fingerprint;
     decision_temperatures_[index] = pool_[index].decision.temperature;
 }

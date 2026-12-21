@@ -66,6 +66,10 @@ public:
                                        const Generating& generating, const Displace& displace,
                                        Replacement* replacement = nullptr);
 
+    // Empties the slot `adapter` occupies, if any. Only while no Program executes: its bytes stay
+    // but no lane can select them, and the next selection stages the adapter again.
+    void forget(std::int32_t adapter) noexcept;
+
     [[nodiscard]] std::vector<SlotState> states(const Generating& generating) const;
 
     [[nodiscard]] std::uint64_t stage_count() const noexcept { return stage_count_; }

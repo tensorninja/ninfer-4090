@@ -141,6 +141,8 @@ struct Package {
                                                                 WeightsProfile weights_profile);
     [[nodiscard]] static LoraAttachment
     attach_lora(LoadedModel& model, runtime::lora::Discovery discovery, DeviceContext& device);
+    // The bank attach_lora committed, which outlives every Program; null without a pool.
+    [[nodiscard]] static runtime::lora::Bank* lora_bank(LoadedModel& model) noexcept;
     // Inkling2 has no prefix checkpoint policy: its prompt boundaries are template blocks.
     [[nodiscard]] static Frontend make_frontend(const LoadedModel& model,
                                                 PrefixCheckpointPolicy prefix_checkpoint_policy);

@@ -2,6 +2,7 @@
 
 // Small fixed-capacity request scheduling and batched decode execution for every backend.
 
+#include "core/device.h"
 #include "core/power_meter.h"
 #include "ninfer/types.h"
 #include "runtime/cache/continuation_cache.h"
@@ -23,6 +24,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -189,6 +191,14 @@ struct Ingress {
     }
 };
 
+// The auto-save sink: the model binding save_retained_lane needs, and a consumer that receives
+// (path, snapshot) for each spilled session and writes the file off-thread. Empty without
+// auto-save.
+struct EvictionSink {
+    std::string model_binding;
+    std::function<void(std::string, RetainedSessionSnapshot&&)> write;
+};
+
 template <class Instance>
 class ConcurrentExecutor {
     struct Request;
@@ -219,13 +229,18 @@ public:
     // The Program scores the tokens of every round a row asked for, and the output session takes
     // those records with the tokens it publishes.
     static constexpr bool kLogprobs = Package::supports_logprobs;
+    // A Program built after resume captures its decode graphs on demand (GraphCapture::Deferred);
+    // the worker captures the rest one at a time while it is idle.
+    static constexpr bool kDeferredGraphs = requires(typename Package::Program& program) {
+        { program.capture_deferred_graph() } -> std::same_as<bool>;
+    };
     static_assert(!kEmbeddings || (kDecisions && kLora));
 
     // `adapters` is the LoRA pool in index order; telemetry names a lane's or a bank slot's adapter
     // through it.
     ConcurrentExecutor(Instance& instance, const EngineOptions& options,
                        const std::vector<LoraAdapterInfo>& adapters, Ingress& ingress,
-                       cache::ContinuationCache* cache)
+                       cache::ContinuationCache* cache, EvictionSink eviction_sink = {})
         : instance_(instance), ingress_(ingress), max_concurrency_(options.max_concurrency),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
@@ -244,7 +259,7 @@ public:
           l1_idle_ttl_(std::chrono::seconds(options.continuation_cache.l1_idle_ttl_seconds)),
           publication_l2_ttl_(std::chrono::seconds(options.continuation_cache.l2_idle_ttl_seconds)),
           publication_l3_ttl_(std::chrono::seconds(options.continuation_cache.l3_idle_ttl_seconds)),
-          power_meter_(options.device) {
+          power_meter_(options.device), eviction_sink_(std::move(eviction_sink)) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
             throw std::invalid_argument("concurrent executor bounds are invalid");
@@ -760,15 +775,6 @@ public:
             publish_runtime_stats();
         }
         return tokens;
-    }
-
-    // Installs the auto-save sink: the model binding save_retained_lane needs, and a consumer
-    // that receives (path, snapshot) for each spilled session and writes the file off-thread.
-    void set_eviction_sink(std::string model_binding,
-                           std::function<void(std::string, RetainedSessionSnapshot&&)> sink) {
-        std::scoped_lock lock(execution_mutex_);
-        eviction_model_binding_ = std::move(model_binding);
-        eviction_sink_          = std::move(sink);
     }
 
     // Truthful per-lane occupancy: an active request's prompt size, or the retained session's
@@ -1411,6 +1417,8 @@ private:
                 // waits on the pending flag before reusing or releasing it.
                 const auto export_started = Clock::now();
                 try {
+                    // A CUDA failure, a sticky fault included, fails this export, not the process.
+                    const CudaErrorScope throwing;
                     item.image = export_lane_background(*item.export_lane, item.decision_state);
                 } catch (...) { export_failed = true; }
                 continuation_stats_.export_operations.fetch_add(1, std::memory_order_relaxed);
@@ -1622,13 +1630,15 @@ private:
     // on the Engine's writer thread through the sink. Only sessions bound to a slot file are
     // spilled, and a spill failure never blocks the eviction itself.
     void spill_retained_lane(std::uint32_t lane) noexcept {
-        if (!auto_save_evicted_ || !eviction_sink_ || lane >= kMaximumConcurrency) { return; }
+        if (!auto_save_evicted_ || !eviction_sink_.write || lane >= kMaximumConcurrency) { return; }
         if (lane_session_path_[lane].empty() || !instance_.program->has_retained_lane(lane)) {
             return;
         }
         try {
-            auto snapshot = instance_.program->save_retained_lane(lane, eviction_model_binding_);
-            eviction_sink_(lane_session_path_[lane], std::move(snapshot));
+            const CudaErrorScope throwing;
+            auto snapshot =
+                instance_.program->save_retained_lane(lane, eviction_sink_.model_binding);
+            eviction_sink_.write(lane_session_path_[lane], std::move(snapshot));
         } catch (...) {
             // The session was going to be destroyed either way; losing the spill costs the
             // client one cold prefill, exactly the pre-feature behavior.
@@ -2588,6 +2598,7 @@ private:
                                                  : PublicationStatus::Failed;
             if (status == PublicationStatus::Failed) {
                 try {
+                    const CudaErrorScope throwing;
                     auto image      = instance_.program->export_continuation_lane(lane);
                     image.parent_id = lane_sessions_[lane]->expected_head;
                     lane_sessions_[lane]->publication =
@@ -4943,6 +4954,12 @@ private:
         reload_.reset();
     }
 
+    // Nothing waits for the worker: no stop, pending request or reload.
+    [[nodiscard]] bool quiet() const {
+        std::lock_guard lock(ingress_.mutex);
+        return stop_ == Stop::None && pending_.empty() && !reload_;
+    }
+
     void worker_loop() noexcept {
         bool previous_unit_was_decode = false;
         for (;;) {
@@ -4957,6 +4974,21 @@ private:
                         fail_all(std::current_exception());
                         return;
                     }
+                }
+            }
+            if constexpr (kDeferredGraphs) {
+                if (idle && deferred_graphs_ && quiet()) {
+                    // Not activity: no request is in flight or waiting. A request that arrives
+                    // meanwhile waits for this one capture.
+                    try {
+                        std::scoped_lock execution_lock(execution_mutex_);
+                        deferred_graphs_ = instance_.program->capture_deferred_graph();
+                        publish_runtime_stats();
+                    } catch (...) {
+                        fail_all(std::current_exception());
+                        return;
+                    }
+                    continue;
                 }
             }
             bool have_reload;
@@ -5120,6 +5152,8 @@ private:
     const std::chrono::seconds publication_l3_ttl_;
 
     mutable std::mutex execution_mutex_;
+    // Whether the Program may still hold decode graphs to capture (kDeferredGraphs).
+    bool deferred_graphs_ = true;
     std::optional<Reload> reload_;
     mutable std::mutex stats_mutex_;
     mutable std::mutex stable_flight_mutex_;
@@ -5162,8 +5196,8 @@ private:
     // Slot file each lane's resident session was last saved to or restored from; empty means
     // unbound. Guarded by execution_mutex_ like the lane state it describes.
     std::array<std::string, kMaximumConcurrency> lane_session_path_{};
-    std::string eviction_model_binding_;
-    std::function<void(std::string, RetainedSessionSnapshot&&)> eviction_sink_;
+    // Set before the worker starts and never changed.
+    EvictionSink eviction_sink_;
     Stop stop_     = Stop::None;
     bool failed_   = false;
     std::thread worker_;

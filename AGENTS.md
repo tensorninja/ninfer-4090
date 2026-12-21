@@ -182,11 +182,17 @@ before SwiGLU. `embed_tokens`, `lm_head`, the norms, the assistant and Vision ca
 DFlash-2 runs with adapters: the assistant drafts on base weights from the corrected target taps,
 and verify applies each row's adapter. The trained adapters are the test adapter `caveman-1` and
 the decision adapter `muse-glimmer-1.5-30b-decision-1`; no trained Muse embedding adapter exists
-yet. MTP and DSpark are outside its product.
+yet. An in-process trainer can train on the served weights between requests (`weight_table()`
+and suspend/resume, below). The training-time server runs DFlash-2 with `K` 15, dynamic Vision
+and `fq4g32`. Muse has no releasable weights. MTP and DSpark are outside its product.
 
-On Qwen4, `Engine::weight_table()` lends in-process callers read-only views of frozen device
-and mapped-host weights, including the PLE table. With Vision and MTP off, the planes match
-the training-base export. Other packages return an empty span. With
+`Engine::weight_table()` lends in-process callers read-only views of the frozen weights on Qwen4
+and Muse Glimmer. Other packages return an empty span. Qwen4 lists its device and mapped-host
+weights, including the PLE table, and with Vision and MTP off the planes match the training-base
+export. Muse lists every device and mapped-host object in its stored layout: the
+`affine-n8-k128-v1` projections and output head of the text and the assistant, BF16 tensors
+such as the norms, and the mapped-host `affine-row-v1` token table. Vision objects are listed
+only with `--vision on`, because dynamic Vision pins them in host RAM. With
 `EngineOptions::releasable_weights`, Qwen4 also keeps an immutable page-locked host copy of its
 routed experts (17.19 GiB) and lists it as each expert object's `host_copy`.
 
@@ -210,9 +216,9 @@ of the pool's sites at its highest rank; admission swaps the least recently used
 occupant when needed. Adapter training, target profiles, corpora and training reports live
 outside this repository.
 `Engine::reload_adapter` and `POST /v1/adapters/{model}/reload` replace a startup adapter
-within the original slot profile after earlier requests on it finish. The new SHA-256 scopes
-continuation state. Merging into base weights, discovering new names after startup and adapters for
-`qwen3.6-35b-a3b` are outside the current product.
+within the original slot profile after earlier requests on it finish (at once on a suspended
+Engine). The new SHA-256 scopes continuation state. Merging into base weights, discovering new
+names after startup and adapters for `qwen3.6-35b-a3b` are outside the current product.
 
 Qwen3.8-27B, Inkling 2 Mini, Qwen4-35B-A3B and Muse Glimmer 1.5 30B answer decisions through
 OpenAI's `POST /v1/decisions` and TypeSafe's System One API with kev's semantics. OpenAI accepts
@@ -307,9 +313,17 @@ An in-process caller can alternate inference with training on the same GPU. `Eng
 closes admission, drains accepted work, evicts all L1 lanes and frees the Program, CUDA Graphs,
 request transient and executor. The loaded weights keep their addresses, including every object in
 `weight_table()`. The LoRA bank keeps its slots and occupants. L2/L3 keep their fingerprint rules.
-Until `Engine::resume()` rebuilds and warms the original configuration, submissions and adapter
-reloads wait in arrival order for up to `EngineOptions::suspended_admission_timeout_ms` (default
-0) and then fail with `RequestError(Unavailable)`. The Engine never resumes itself. Its owner
+On Muse Glimmer and Qwen4 the Engine also keeps the Program's pinned host staging, and a resumed
+Program sets aside, best effort, the device memory each decode graph used at startup plus an
+eighth, and captures the graph on its first round or while the executor is idle. Startup still
+captures every graph and fails Engine construction if a capture fails. A failed deferred capture
+leaves that profile eager until the next Program; a sticky context fault fails the Engine.
+`MemorySummary::cuda_graphs_pending` counts the graphs not yet captured. Until
+`Engine::resume()` rebuilds the original configuration, submissions wait in
+arrival order for up to `EngineOptions::suspended_admission_timeout_ms` (default 0) and then fail
+with `RequestError(Unavailable)`. An adapter reload applies at once while suspended: the pool
+entry and fingerprint change and the adapter's slot is emptied, so the first request after resume,
+including one already waiting, stages the new file. The Engine never resumes itself. Its owner
 reads the waiting callers as `demand()` and the in-flight count and idle time from `activity()`,
 and decides. `suspend(true)` also frees the device memory of the releasable weights after all
 device work finishes; their addresses stay reserved, and `resume()` uploads them again from their

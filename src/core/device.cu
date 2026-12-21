@@ -33,10 +33,29 @@ void destroy_event(cudaEvent_t& event) noexcept {
     }
 }
 
+thread_local unsigned cuda_error_scopes = 0;
+
 } // namespace
+
+CudaErrorScope::CudaErrorScope() noexcept { ++cuda_error_scopes; }
+
+CudaErrorScope::~CudaErrorScope() { --cuda_error_scopes; }
+
+bool cuda_context_usable(cudaStream_t stream) noexcept {
+    (void)cudaGetLastError();
+    if (cudaStreamSynchronize(stream) != cudaSuccess) { return false; }
+    return cudaPeekAtLastError() == cudaSuccess;
+}
 
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
     if (err == cudaSuccess) { return; }
+    if (cuda_error_scopes != 0) {
+        // The exception now carries the error: a later launch check on this thread must not see
+        // it again. A sticky fault stays, since every later call reports it anyway.
+        (void)cudaGetLastError();
+        throw CudaError(err, std::string(file) + ":" + std::to_string(line) + ": " + expr + ": " +
+                                 cudaGetErrorName(err) + ": " + cudaGetErrorString(err));
+    }
     std::fprintf(stderr, "%s:%d: CUDA_CHECK(%s) failed: %s: %s\n", file, line, expr,
                  cudaGetErrorName(err), cudaGetErrorString(err));
     std::abort();
@@ -119,6 +138,14 @@ int DeviceContext::sm() const noexcept { return props.major * 10 + props.minor; 
 std::size_t DeviceContext::total_vram() const noexcept { return props.totalGlobalMem; }
 
 void DeviceContext::synchronize() const { CUDA_CHECK(cudaStreamSynchronize(stream)); }
+
+void DeviceContext::synchronize_for_cleanup() const noexcept {
+    const cudaError_t err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) {
+        log_cuda_error("cudaStreamSynchronize", err);
+        (void)cudaGetLastError();
+    }
+}
 
 CudaEventTimer::CudaEventTimer(const DeviceContext& ctx) : stream_(ctx.stream) {
     cudaError_t err = cudaSetDevice(ctx.device);

@@ -104,6 +104,8 @@ const char* request_error_name(ninfer::RequestErrorKind kind) {
         return "unavailable";
     case UnknownAdapter:
         return "unknown_adapter";
+    case AdapterUnavailable:
+        return "adapter_unavailable";
     case Cancelled:
         return "cancelled";
     case IncompatibleOptions:
@@ -532,6 +534,7 @@ public:
         summary["workspace_logical_peak_bytes"]  = memory.workspace_logical_peak_bytes;
         summary["cuda_graph_allowance_bytes"]    = memory.cuda_graph_allowance_bytes;
         summary["cuda_graph_observed_bytes"]     = memory.cuda_graph_observed_bytes;
+        summary["cuda_graphs_pending"]           = memory.cuda_graphs_pending;
         summary["kv_payload_bytes"]              = memory.kv_payload_bytes;
         summary["text_kv_bytes"]                 = memory.text_kv_bytes;
         summary["dflash_kv_bytes"]               = memory.dflash_kv_bytes;

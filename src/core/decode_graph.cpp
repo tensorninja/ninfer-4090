@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace ninfer {
 namespace {
@@ -48,6 +49,65 @@ void trim_graph_launch_cache(const DeviceContext& device) noexcept {
     // alongside the weights. Use the driver API so the expected OOM leaves cudart clean.
     CUdeviceptr probe = 0;
     if (cuMemAlloc(&probe, device.total_vram()) == CUDA_SUCCESS) { (void)cuMemFree(probe); }
+}
+
+GraphMemoryReservation::GraphMemoryReservation(int device, std::span<const std::size_t> bytes)
+    : shares_(bytes.size()) {
+    CUmemAllocationProp prop{};
+    prop.type               = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type      = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id        = device;
+    std::size_t granularity = 0;
+    if (const CUresult status =
+            cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+        status != CUDA_SUCCESS || granularity == 0) {
+        throw std::runtime_error("CUDA Graph reservation granularity is unavailable");
+    }
+    const auto granules = [granularity](std::size_t total) {
+        return (total + granularity - 1) / granularity * granularity;
+    };
+    std::size_t wanted  = 0; // running total of the measured bytes plus one eighth
+    std::size_t covered = 0; // what the shares so far set aside: `wanted` rounded up
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        wanted += bytes[i] + bytes[i] / 8;
+        const std::size_t share = granules(wanted) - covered;
+        if (share == 0) { continue; }
+        CUmemGenericAllocationHandle handle = 0;
+        if (cuMemCreate(&handle, share, &prop, 0) != CUDA_SUCCESS) { return; }
+        shares_[i] = {.handle = handle, .bytes = share};
+        covered += share;
+        held_ += share;
+    }
+}
+
+GraphMemoryReservation::~GraphMemoryReservation() { reset(); }
+
+GraphMemoryReservation::GraphMemoryReservation(GraphMemoryReservation&& other) noexcept
+    : shares_(std::move(other.shares_)), held_(std::exchange(other.held_, 0)) {
+    other.shares_.clear();
+}
+
+GraphMemoryReservation& GraphMemoryReservation::operator=(GraphMemoryReservation&& other) noexcept {
+    if (this == &other) { return *this; }
+    reset();
+    shares_ = std::move(other.shares_);
+    held_   = std::exchange(other.held_, 0);
+    other.shares_.clear();
+    return *this;
+}
+
+std::size_t GraphMemoryReservation::release(std::size_t executable) noexcept {
+    if (executable >= shares_.size() || shares_[executable].bytes == 0) { return 0; }
+    Share& share = shares_[executable];
+    (void)cuMemRelease(share.handle);
+    const std::size_t released = std::exchange(share.bytes, 0);
+    held_ -= released;
+    return released;
+}
+
+void GraphMemoryReservation::reset() noexcept {
+    for (std::size_t i = 0; i < shares_.size(); ++i) { (void)release(i); }
+    shares_.clear();
 }
 
 DecodeGraphDefinition::~DecodeGraphDefinition() { reset(); }
@@ -278,35 +338,16 @@ DecodeGraphExecutable& install_graph_profile(DecodeGraphFamily& family, DecodeGr
     return topology.executable;
 }
 
-void instantiate_graph_family(DecodeGraphFamily& family, const char* label, DeviceContext& device,
-                              const std::function<void(std::uint32_t, std::uint32_t)>& prepare) {
+std::vector<std::size_t>
+instantiate_graph_family(DecodeGraphFamily& family, const char* label, DeviceContext& device,
+                         const std::function<void(std::uint32_t, std::uint32_t)>& prepare) {
     if (family.profiles.empty()) {
         throw std::logic_error(std::string(label) + " CUDA Graph family has no profiles");
     }
-
-    for (std::size_t i = 0; i < family.profiles.size(); ++i) {
-        DecodeGraphProfile& profile = family.profiles[i];
+    for (const DecodeGraphProfile& profile : family.profiles) {
         if (!profile.definition.ready()) {
             throw std::logic_error(std::string(label) + " CUDA Graph definition is empty");
         }
-        const auto existing =
-            std::find_if(family.topologies.begin(), family.topologies.end(),
-                         [&](const DecodeGraphTopology& topology) {
-                             return topology.topology_class == profile.topology_class;
-                         });
-        if (existing != family.topologies.end()) { continue; }
-
-        family.topologies.emplace_back();
-        DecodeGraphTopology& topology = family.topologies.back();
-        topology.topology_class       = profile.topology_class;
-        topology.executable.instantiate(profile.definition);
-        topology.installed_profile    = i;
-        topology.instantiated_profile = i;
-        // Instantiation enables every node; the switch starts off.
-        if (!profile.definition.switch_nodes().empty()) {
-            topology.executable.set_switch(profile.definition.switch_nodes(), false);
-        }
-        topology.switch_on = false;
     }
 
     const auto install_and_upload = [&](DecodeGraphTopology& topology, std::size_t profile_index) {
@@ -322,31 +363,55 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
         device.synchronize();
     };
 
-    for (DecodeGraphTopology& topology : family.topologies) {
-        std::optional<std::size_t> first_profile;
-        for (std::size_t i = 0; i < family.profiles.size(); ++i) {
-            if (family.profiles[i].topology_class == topology.topology_class) {
-                if (!first_profile) {
-                    first_profile = i;
-                    install_and_upload(topology, i);
+    const auto free_memory = [] {
+        std::size_t available = 0;
+        std::size_t total     = 0;
+        CUDA_CHECK(cudaMemGetInfo(&available, &total));
+        return available;
+    };
 
-                    DecodeGraphProfile& profile = family.profiles[i];
-                    prepare(profile.min_execution_frontier, profile.batch_size);
-                    device.synchronize();
-                    topology.executable.launch(device.stream);
-                    device.synchronize();
-                    continue;
-                }
+    // Topologies in the order of their first definition, each instantiated and uploaded before
+    // the next, so the free memory around one is what that executable took.
+    std::vector<std::size_t> bytes;
+    for (std::size_t first = 0; first < family.profiles.size(); ++first) {
+        const std::uint32_t topology_class = family.profiles[first].topology_class;
+        if (std::any_of(family.topologies.begin(), family.topologies.end(),
+                        [&](const DecodeGraphTopology& topology) {
+                            return topology.topology_class == topology_class;
+                        })) {
+            continue;
+        }
+        device.synchronize();
+        const std::size_t free_before = free_memory();
+
+        DecodeGraphProfile& profile   = family.profiles[first];
+        DecodeGraphTopology& topology = family.topologies.emplace_back();
+        topology.topology_class       = topology_class;
+        topology.executable.instantiate(profile.definition);
+        topology.installed_profile    = first;
+        topology.instantiated_profile = first;
+        // Instantiation enables every node; the switch starts off.
+        if (!profile.definition.switch_nodes().empty()) {
+            topology.executable.set_switch(profile.definition.switch_nodes(), false);
+        }
+        topology.switch_on = false;
+
+        install_and_upload(topology, first);
+        prepare(profile.min_execution_frontier, profile.batch_size);
+        device.synchronize();
+        topology.executable.launch(device.stream);
+        device.synchronize();
+        for (std::size_t i = first + 1; i < family.profiles.size(); ++i) {
+            if (family.profiles[i].topology_class == topology_class) {
                 install_and_upload(topology, i);
             }
         }
-        if (!first_profile) {
-            throw std::logic_error(std::string(label) + " CUDA Graph topology has no definitions");
-        }
-        if (topology.installed_profile != *first_profile) {
-            install_and_upload(topology, *first_profile);
-        }
+        if (topology.installed_profile != first) { install_and_upload(topology, first); }
+
+        const std::size_t free_after = free_memory();
+        bytes.push_back(free_before > free_after ? free_before - free_after : 0);
     }
+    return bytes;
 }
 
 } // namespace ninfer

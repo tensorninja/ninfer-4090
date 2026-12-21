@@ -142,11 +142,28 @@ returns `model`, `fingerprint`, `rank` and `sites`, the adapter's trained site k
 layer prefix (for example `gdn/z` or `moe/shared_down`). Reloading identical
 bytes leaves retained state intact. The server does not watch the directory or add new names.
 
-An unknown model or the base model returns 404. A valid adapter that changes kind or embedding
-width, exceeds the startup bank rank or needs sites outside the startup union returns 409.
-An unreadable or invalid file returns 422. Rejection leaves the bank unchanged. Restore the
-previous file before the engine needs to stage that adapter again: admission verifies the file
-against the active fingerprint on every slot miss.
+An unknown model or the base model returns 404. A valid adapter returns 409 if it changes kind or
+embedding width, exceeds the startup bank rank, or needs sites outside the startup union. An
+embedding adapter also returns 409 if it changes its Matryoshka widths, default instruction or
+item limit: requests are validated and framed with the values `GET /v1/models` advertised at
+startup. An unreadable or invalid file returns 422. Rejection leaves the bank unchanged. An
+engine that has [failed](#abandoned-rounds) or is shutting down returns 503 `service_unavailable`.
+
+The engine stages an adapter from its file whenever a request selects it and it holds no slot. It
+checks the file against the active fingerprint first. If the file was replaced without a reload,
+or can no longer be read, that request fails and the slot keeps its previous occupant. A
+non-streaming request gets HTTP 409. A streaming request has already received HTTP 200 when
+staging fails, so the error arrives in the stream. The error's shape follows each API:
+
+| API | Non-streaming (409) | Streaming (200, then) |
+|---|---|---|
+| Chat Completions | `code` `adapter_unavailable`, `param` `model` | a `data:` error event with the same `code` and `param` |
+| Responses | `code` `adapter_unavailable`, `param` `model` | `response.failed` whose `error` holds `code` and `message`, no `param` |
+| Messages | `error.type` `invalid_request_error` and `message`, no `code` | an `event: error` event of the same shape |
+| Decisions, Embeddings | `code` `adapter_unavailable`, `param` `model` | not streamed |
+
+A successful reload or restoring the previous file clears the error. On a
+[suspended engine](#suspended-engine), a reload applies at once (see there).
 
 ### Telemetry and events
 
@@ -1968,7 +1985,7 @@ are errors. Delete and cancel routes accept no query parameters.
 | `--non-thinking-<field> V` | the same override for non-thinking requests only, for each field above | unset |
 | `--seed N` | fixed seed when a request omits one | fresh random seed per request |
 | `--greedy` | force exact argmax for all requests | off |
-| `--releasable-weights` | keep a page-locked host copy of the weights the target can release while [suspended](#suspended-engine) (Qwen4: the routed experts, 17.19 GiB) | off |
+| `--releasable-weights` | keep a page-locked host copy of the weights the target can release while [suspended](#suspended-engine); only Qwen4 has any (the routed experts, 17.19 GiB) | off |
 | `--suspended-admission-timeout-ms N` | how long a request that arrives while the Engine is [suspended](#suspended-engine) waits for resume | `0` (fail at once) |
 
 Engine selects sampling defaults from the loaded model and the request's resolved thinking mode.
@@ -2226,13 +2243,33 @@ There is no admission ETA or unbounded overflow queue.
 may suspend it to use the GPU and resume it when requests arrive. No HTTP route suspends or
 resumes.
 
-While the Engine is suspended or resuming, a generation, decision, embedding or adapter-reload
-request waits for resume in arrival order, up to `--suspended-admission-timeout-ms`. The owner
-sees these waiting requests as demand. The wait counts toward `max_concurrency +
-max_pending_requests`, so a full capacity still returns 429, and it does not consume the
-`--pending-timeout-ms` budget. When the wait expires, or when the owner stops the server, the
-request fails with HTTP 503 `service_unavailable` and `Retry-After: 1` in its protocol's error
-shape. With the default `0`, it fails at once. Slot save, restore and erase fail at once with 503.
+While the Engine is suspended or resuming, a generation, decision or embedding request waits for
+resume in arrival order, up to `--suspended-admission-timeout-ms`. The owner sees these waiting
+requests as demand. The wait counts toward `max_concurrency + max_pending_requests`, so a full
+capacity still returns 429, and it does not consume the `--pending-timeout-ms` budget. When the
+wait expires, or when the owner stops the server, the request fails with HTTP 503
+`service_unavailable` and `Retry-After: 1` in its protocol's error shape. With the default `0`, it
+fails at once. Slot save, restore and erase fail at once with 503.
+
+An adapter reload does not wait for resume and does not count as demand. On a suspended Engine it
+applies at once: the new fingerprint is live, and the adapter's slot is emptied so that the first
+request after resume stages the new file. Requests already waiting on that adapter run the new
+version. A reload that arrives during a suspend or resume waits for that transition to finish. An
+owner that trains while suspended can therefore publish each version before it resumes.
+
+A waiting request pays for the rest of the owner's current pass and then for resume. Resume
+rebuilds the Program. On Muse Glimmer and Qwen4 it reuses the pinned host buffers the Engine kept
+while suspended, and it captures no CUDA Graph. It sets aside, as far as the device allows, the
+memory each graph took at startup plus an eighth. A graph is captured by the first decode round
+that needs it, which delays every request in that round once, or while the Engine has no work.
+If a capture fails and the CUDA context still works, its rounds run eagerly with the same output;
+a fault that breaks the context fails the Engine. On an RTX 4090, Muse Glimmer
+1.5 30B with DFlash-2 (`--draft-tokens 15`), dynamic Vision and eight lanes suspends in a median
+0.13 s and resumes in 0.018 s. Its first 16-token request after resume took 0.34 s, against
+0.30 s once every graph was captured. During two live SFT runs, requests waited a median 1.78 s
+and 2.13 s, nearly all of it for the pass to end; resume took 0.02 s. On Qwen4-35B-A3B, resume
+took 0.02 s in the suspend test, and 1.4 to 1.7 s after `suspend(release_weights=True)`, which
+uploads the routed experts again.
 
 Monitoring routes keep answering and report the state, `serving`, `suspended` or `resuming`:
 

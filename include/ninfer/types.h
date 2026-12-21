@@ -251,7 +251,7 @@ struct EngineStateEvent {
     double transition_seconds = 0.0;
     // Whether the releasable weights are released (always false outside Suspended).
     bool release_weights = false;
-    // Submissions and reloads waiting for admission at the transition.
+    // Submissions waiting for admission at the transition.
     std::uint32_t waiters = 0;
     // Successful resumes so far, this one included.
     std::uint64_t resumes = 0;
@@ -313,9 +313,9 @@ struct EngineOptions {
     // routed experts, 17.19 GiB without MTP), so suspend(true) can free their device memory.
     // Other packages declare none.
     bool releasable_weights = false;
-    // While the Engine is suspended, a submission or adapter reload waits up to this long for
-    // resume() and counts as demand (Engine::demand()); waiters proceed in arrival order once it
-    // resumes. 0 throws RequestError(Unavailable) at once.
+    // While the Engine is suspended, a submission waits up to this long for resume() and counts
+    // as demand (Engine::demand()); waiters proceed in arrival order once it resumes. 0 throws
+    // RequestError(Unavailable) at once. Adapter reloads never wait for resume.
     std::uint32_t suspended_admission_timeout_ms = 0;
     // Optional observer of state transitions, called on the thread that runs suspend() or
     // resume(), in transition order. It must not call suspend() or resume().
@@ -606,6 +606,9 @@ enum class RequestErrorKind : std::uint8_t {
     Unavailable,
     // The request named a LoRA adapter that was not registered at startup.
     UnknownAdapter,
+    // The selected adapter had to be staged from its file, and the file no longer holds the
+    // version the Engine serves (replaced without a reload) or cannot be read.
+    AdapterUnavailable,
     // A decision was cancelled before it produced its result. A cancelled generation instead
     // finishes with FinishReason::Cancelled and keeps what it had produced.
     Cancelled,
@@ -1246,7 +1249,17 @@ struct MemorySummary {
     std::size_t planned_slack_bytes               = 0;
     std::size_t workspace_logical_peak_bytes      = 0;
     std::size_t cuda_graph_allowance_bytes        = 0;
+    // Device memory the decode graphs hold: the change in free device memory across the startup
+    // capture, or after a resume the memory still set aside for uncaptured graphs plus the change
+    // in free memory across each capture. Allocations by other work in the process or on the
+    // device during a capture count too.
     std::size_t cuda_graph_observed_bytes         = 0;
+    // Decode graphs a Program built by resume has neither captured nor, after a failed capture in
+    // a context that still works, left eager (Muse Glimmer and Qwen4). 0 means the Engine captures
+    // no more decode graphs until the next resume; some may run eagerly. A fault that broke the
+    // context leaves it above 0. Qwen4's route-tracing graphs, captured when a request first
+    // returns routes, are not counted.
+    std::uint32_t cuda_graphs_pending             = 0;
     std::size_t kv_payload_bytes                  = 0;
     std::size_t text_kv_bytes                     = 0;
     std::size_t mtp_kv_bytes                      = 0;
@@ -1456,7 +1469,7 @@ struct EngineActivity {
     // Accepted requests not yet finished and consumed: queued, running, or holding a result the
     // caller has not taken.
     std::uint32_t in_flight = 0;
-    // Submissions and adapter reloads waiting for admission while suspended (Engine::demand()).
+    // Submissions waiting for admission while suspended (Engine::demand()).
     std::uint32_t pending = 0;
     // Seconds since an accepted request last finished and its result was consumed, or a caller
     // waiting for admission gave up; empty until either happens.

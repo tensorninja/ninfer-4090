@@ -71,6 +71,8 @@ struct LoadInventory {
 class LoadedModel {
 public:
     ~LoadedModel();
+    // Every device and mapped-host tensor the load committed (pinned dynamic Vision excluded).
+    [[nodiscard]] std::span<const WeightObject> weight_table() const noexcept;
 
     LoadedModel(const LoadedModel&)            = delete;
     LoadedModel& operator=(const LoadedModel&) = delete;
@@ -130,6 +132,8 @@ struct Package {
     using RequestBasePlan = muse_glimmer::RequestBasePlan<detail::Variant>;
     using RequestPlan     = muse_glimmer::RequestPlan<detail::Variant>;
     using Program         = muse_glimmer::Program<detail::Variant>;
+    // Kept by the Engine across suspend, so a resumed Program rebuilds no pinned host staging.
+    using ProgramHost = muse_glimmer::ProgramHost<detail::Variant>;
 
     [[nodiscard]] static ModelSamplingDefaults sampling_defaults(std::string_view model);
     [[nodiscard]] static WeightsProfile resolve_weights(const artifact::ArtifactIdentity& identity);
@@ -145,6 +149,8 @@ struct Package {
                                                                 WeightsProfile weights_profile);
     [[nodiscard]] static LoraAttachment
     attach_lora(LoadedModel& model, runtime::lora::Discovery discovery, DeviceContext& device);
+    // The bank attach_lora committed, which outlives every Program; null without a pool.
+    [[nodiscard]] static runtime::lora::Bank* lora_bank(LoadedModel& model) noexcept;
     // Muse prompt boundaries are message blocks; the family has no prefix checkpoint policy.
     [[nodiscard]] static Frontend make_frontend(const LoadedModel& model,
                                                 PrefixCheckpointPolicy prefix_checkpoint_policy);
@@ -154,7 +160,8 @@ struct Package {
     [[nodiscard]] static std::unique_ptr<Program>
     create_program(const LoadedModel& model, SequencePlan&& plan, DeviceContext& device,
                    std::string_view model_id, std::string_view weights_id,
-                   std::span<const std::uint8_t> artifact_fingerprint);
+                   std::span<const std::uint8_t> artifact_fingerprint, ProgramHost& host,
+                   runtime::GraphCapture capture);
 };
 
 } // namespace ninfer::targets::muse_glimmer_1_5_30b

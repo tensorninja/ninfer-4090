@@ -573,9 +573,7 @@ ProgramImplCore::start_decision_lane(std::uint32_t lane, DecisionPrompt&& prompt
         request.lifecycle                             = Lifecycle::Prefilling;
         return advance_decision(sequence, request);
     } catch (...) {
-        try {
-            device.synchronize();
-        } catch (...) {}
+        device.synchronize_for_cleanup();
         clear_lane(sequence, request);
         throw;
     }
@@ -698,9 +696,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_decision(SequenceState& sequ
                                           .host_input_consumed     = host_input_consumed,
                                           .holding_kv_tail         = bool(request.vision_lease)};
     } catch (...) {
-        try {
-            device.synchronize();
-        } catch (...) {}
+        device.synchronize_for_cleanup();
         clear_lane(sequence, request);
         throw;
     }
@@ -1234,9 +1230,7 @@ ContinuationRestoreFailure ProgramImplCore::import_decision_state_lane(
         request.lifecycle                = Lifecycle::Complete;
         return Failure::None;
     } catch (...) {
-        try {
-            device.synchronize();
-        } catch (...) {}
+        device.synchronize_for_cleanup();
         clear_lane(sequence, request);
         return Failure::DecodeFailed;
     }

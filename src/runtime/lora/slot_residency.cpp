@@ -83,6 +83,15 @@ bool SlotResidency::ensure_resident(std::int32_t adapter, Bank& bank, DeviceCont
     return true;
 }
 
+void SlotResidency::forget(std::int32_t adapter) noexcept {
+    for (std::size_t slot = 0; slot < occupants_.size(); ++slot) {
+        if (occupants_[slot] == adapter) {
+            occupants_[slot] = -1;
+            used_[slot]      = 0;
+        }
+    }
+}
+
 std::vector<SlotState> SlotResidency::states(const Generating& generating) const {
     std::vector<SlotState> out;
     out.reserve(occupants_.size());

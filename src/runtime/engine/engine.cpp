@@ -492,16 +492,16 @@ public:
         std::unique_lock readers(executor_mutex);
         executor = visit_target<Executor>(active, [&](auto& instance) -> Executor {
             using Instance = std::remove_cvref_t<decltype(instance)>;
-            auto worker    = std::make_unique<runtime::ConcurrentExecutor<Instance>>(
-                instance, options, routes, ingress, cache.get());
+            // The sink is set before the worker starts, so neither waits on the other.
+            runtime::EvictionSink sink;
             if (options.auto_save_evicted) {
-                worker->set_eviction_sink(
-                    slot_model_binding(load),
-                    [this](std::string path, runtime::RetainedSessionSnapshot&& snapshot) {
-                        enqueue_write(std::move(path), std::move(snapshot));
-                    });
+                sink.model_binding = slot_model_binding(load);
+                sink.write = [this](std::string path, runtime::RetainedSessionSnapshot&& snapshot) {
+                    enqueue_write(std::move(path), std::move(snapshot));
+                };
             }
-            return worker;
+            return std::make_unique<runtime::ConcurrentExecutor<Instance>>(
+                instance, options, routes, ingress, cache.get(), std::move(sink));
         });
     }
 
@@ -565,9 +565,9 @@ public:
         }
     };
 
-    // The lease of a submission (`claims_place`) or an adapter reload. While the Engine is
-    // suspended the caller waits for resume up to suspended_admission_timeout_ms, as demand.
-    Admission admit(bool claims_place) {
+    // The lease of a submission, which claims a request place. While the Engine is suspended the
+    // caller waits for resume up to suspended_admission_timeout_ms, as demand.
+    Admission admit() {
         using Clock        = std::chrono::steady_clock;
         const auto timeout = std::chrono::milliseconds(options.suspended_admission_timeout_ms);
         std::unique_lock lock(wait_mutex);
@@ -580,7 +580,7 @@ public:
             lock.lock();
         }
         if (waits_cancelled) { throw suspended_error("inference engine is suspended"); }
-        if (claims_place) {
+        {
             std::lock_guard places(ingress.mutex);
             if (ingress.outstanding + waiting_submissions >=
                 static_cast<std::size_t>(options.max_concurrency) + options.max_pending_requests) {
@@ -589,11 +589,11 @@ public:
         }
         const std::uint64_t ticket = next_ticket++;
         auto position              = waiters.insert(waiters.end(), ticket);
-        waiting_submissions += claims_place ? 1U : 0U;
+        ++waiting_submissions;
         demand_cv.notify_all();
         const auto leave = [&] {
             waiters.erase(position);
-            waiting_submissions -= claims_place ? 1U : 0U;
+            --waiting_submissions;
         };
         const Clock::time_point arrived  = Clock::now();
         const Clock::time_point deadline = arrived + timeout;
@@ -632,7 +632,7 @@ public:
             lock.lock();
             turn_taken = false;
             position   = waiters.insert(waiters.begin(), ticket);
-            waiting_submissions += claims_place ? 1U : 0U;
+            ++waiting_submissions;
         }
     }
 
@@ -786,12 +786,19 @@ public:
                 executor.emplace<std::monostate>();
             }
             drain_writes();
-            device->synchronize();
+            // After a sticky fault failed the executor, this and the release below log instead of
+            // aborting; the next resume then fails.
+            device->synchronize_for_cleanup();
             release_execution();
         }
         if (release_weights && !weights_released) {
             // In-process callers may still read the weights on their own streams.
-            CUDA_CHECK(cudaDeviceSynchronize());
+            if (const cudaError_t err = cudaDeviceSynchronize(); err != cudaSuccess) {
+                (void)cudaGetLastError();
+                throw CudaError(err,
+                                std::string("cudaDeviceSynchronize before releasing weights: ") +
+                                    cudaGetErrorName(err));
+            }
             visit_target<void>(active, [](auto& instance) {
                 if constexpr (requires { instance.model->release_weights(); }) {
                     instance.model->release_weights();
@@ -806,6 +813,37 @@ public:
             entered->release_weights = weights_released;
             notify(*entered);
         }
+    }
+
+    // A reload on a suspended Engine (under transition_mutex and reload_mutex). No Program exists,
+    // so the bank adopts the validated file and empties the adapter's slot; the first request
+    // after resume stages the new bytes. L1 lanes were evicted at suspend, and L2/L3 state is
+    // scoped by the new fingerprint.
+    LoraAdapterInfo reload_suspended(std::size_t index) {
+        return visit_target<LoraAdapterInfo>(active, [&](auto& instance) -> LoraAdapterInfo {
+            using Target = typename std::remove_cvref_t<decltype(instance)>::Package;
+            if constexpr (!Target::supports_lora) {
+                throw std::logic_error("target has no LoRA bank");
+            } else {
+                runtime::lora::Bank& bank = *Target::lora_bank(*instance.model);
+                auto replacement          = bank.prepare_reload(index);
+                auto info                 = bank.describe(replacement.entry);
+                if (replacement.entry.fingerprint == bank.pool()[index].fingerprint) {
+                    return info;
+                }
+                bank.replace_idle(index, replacement);
+                {
+                    std::unique_lock readers(executor_mutex);
+                    for (AdapterSlotState& slot : readings.adapter_slots) {
+                        if (slot.adapter == info.name) { slot.adapter.clear(); }
+                    }
+                }
+                std::lock_guard lock(summary_mutex);
+                load.lora_adapters[index] = info;
+                load.lora_file_bytes      = bank.pool_file_bytes();
+                return info;
+            }
+        });
     }
 
     void release_execution() noexcept {
@@ -825,6 +863,9 @@ public:
         }
         notify(resuming);
         try {
+            // Any failed CUDA call throws, so resume fails and leaves the Engine suspended, also
+            // after a sticky fault failed the previous Program.
+            const CudaErrorScope throwing;
             device.emplace(options.device);
             if (restore_weights) {
                 visit_target<void>(active, [&](auto& instance) {
@@ -838,7 +879,7 @@ public:
                 using Target = typename std::remove_cvref_t<decltype(instance)>::Package;
                 instance.build(Target::make_sequence_planner(
                                    *device, options, instance.weights_profile, instance.lora),
-                               *device, load);
+                               *device, load, runtime::GraphCapture::Deferred);
             });
             bind_executor();
         } catch (...) {
@@ -878,9 +919,7 @@ public:
     ~Impl() noexcept {
         executor.emplace<std::monostate>();
         stop_writer();
-        try {
-            if (device) { device->synchronize(); }
-        } catch (...) {}
+        if (device) { device->synchronize_for_cleanup(); }
     }
 
     // Auto-save writer: eviction spills enqueue (path, snapshot) here; one background thread
@@ -918,8 +957,11 @@ public:
     }
 
     std::deque<std::mutex> adapter_gates;
+    // The startup adapters, never written: names, kinds and the request-shaping metadata a reload
+    // may not change. Their fingerprints are the startup ones; `load` has the current ones.
     std::vector<LoraAdapterInfo> routes;
     std::mutex reload_mutex;
+    // Guards load.lora_adapters and load.lora_file_bytes, which reloads rewrite.
     std::mutex summary_mutex;
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
@@ -1021,7 +1063,16 @@ public:
                                     const std::vector<std::uint8_t>& bytes);
 };
 
-Engine::Engine(EngineOptions options) : impl_(std::make_shared<Impl>(std::move(options))) {}
+Engine::Engine(EngineOptions options) {
+    try {
+        impl_ = std::make_shared<Impl>(std::move(options));
+    } catch (...) {
+        // A failed load (a startup capture, an allocation) may leave this thread's last error
+        // set, and the caller may construct again on the same thread.
+        (void)cudaGetLastError();
+        throw;
+    }
+}
 
 Engine::~Engine()                            = default;
 Engine::Engine(Engine&&) noexcept            = default;
@@ -1237,7 +1288,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
     const double prepare_seconds = prompt.impl_->prepare_seconds;
 
-    auto admission = impl_->admit(true);
+    auto admission = impl_->admit();
     admission.extend(pending_deadline);
     auto gate = impl_->gate(resolved_options.execution.adapter);
     if (resolved_options.execution.requested_output_tokens == 0) {
@@ -1305,7 +1356,7 @@ DecisionHandle Engine::submit_decision(PreparedDecision decision, DecisionOption
         .adapter = resolve_adapter(impl_->routes, LoraAdapterKind::Decision, options.adapter),
         .allow_prefix_reuse = options.allow_prefix_reuse,
     };
-    auto admission = impl_->admit(true);
+    auto admission = impl_->admit();
     admission.extend(pending_deadline);
     auto gate = impl_->gate(resolved.adapter);
     try {
@@ -1386,7 +1437,8 @@ EmbeddingHandle Engine::submit_embedding(PreparedEmbedding embedding, EmbeddingO
     }
     const std::int32_t adapter =
         resolve_adapter(impl_->routes, LoraAdapterKind::Embedding, options.adapter);
-    const LoraAdapterInfo& info = impl_->load.lora_adapters[static_cast<std::size_t>(adapter)];
+    // Startup metadata: a reload may not change what shapes a request (Bank::require_reload_fit).
+    const LoraAdapterInfo& info = impl_->routes[static_cast<std::size_t>(adapter)];
     const std::uint32_t dimensions =
         runtime::embedding::resolve_dimensions(info, options.dimensions);
     if (summary.longest_item > info.max_item_tokens) {
@@ -1400,7 +1452,7 @@ EmbeddingHandle Engine::submit_embedding(PreparedEmbedding embedding, EmbeddingO
         .readout              = runtime::BranchReadout::Embedding,
         .embedding_dimensions = dimensions,
     };
-    auto admission = impl_->admit(true);
+    auto admission = impl_->admit();
     admission.extend(pending_deadline);
     auto gate = impl_->gate(adapter);
     try {
@@ -1457,15 +1509,26 @@ std::span<const WeightObject> Engine::weight_table() const {
 
 LoraAdapterInfo Engine::reload_adapter(std::string_view name) {
     if (!impl_) { throw std::logic_error("Engine is moved from"); }
-    auto admission = impl_->admit(false);
-    // A reload may wait for earlier submissions to drain; later waiters need not wait for it.
-    admission.turn.reset();
     const auto found = std::ranges::find(impl_->routes, name, &LoraAdapterInfo::name);
     if (found == impl_->routes.end()) {
         throw AdapterReloadError(AdapterReloadFailure::UnknownAdapter,
                                  "unknown LoRA adapter '" + std::string(name) + "'");
     }
     const auto index = static_cast<std::size_t>(found - impl_->routes.begin());
+    // A reload never waits for resume. Under transition_mutex the state cannot change: suspended,
+    // nothing runs or starts until resume, so it applies at once and the submissions waiting for
+    // resume see the new version; serving, the executor lease taken here holds off a suspend
+    // until the reload has swapped the weights.
+    std::shared_lock<std::shared_mutex> lease;
+    {
+        std::lock_guard transition(impl_->transition_mutex);
+        if (!impl_->admitting) {
+            std::lock_guard serialize(impl_->reload_mutex);
+            return impl_->reload_suspended(index);
+        }
+        lease = impl_->try_borrow_executor();
+    }
+    if (!lease) { throw std::logic_error("serving Engine lent no executor lease"); }
     std::lock_guard serialize(impl_->reload_mutex);
     return std::visit(
         [&](auto& executor) -> LoraAdapterInfo {

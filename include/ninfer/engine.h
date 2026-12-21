@@ -177,20 +177,26 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     // Close admission, finish accepted work and discard all L1 lanes and execution storage.
-    // Resume rebuilds the original capacity and graphs. Both calls are synchronous, serialized
-    // and idempotent. On allocation failure resume throws std::runtime_error, leaving the Engine
-    // suspended as before; free memory and retry. Existing handles remain consumable and still
-    // count against the outstanding limit. From admission close through successful resume,
-    // submissions and reload_adapter wait for resume up to
-    // EngineOptions::suspended_admission_timeout_ms and then throw RequestError(Unavailable)
-    // with suspended_timeout(); that wait moves a submission's pending deadline later by its
-    // length, and its handle, result timings and errors report it. Requests that fail validation
-    // throw before they wait. Each transition reaches EngineOptions::state_listener. Slot
-    // operations throw Unavailable at once. runtime_stats, memory_summary, expert_routing and
-    // adapter_slot_states report their values at suspension, slot_states reports empty lanes,
-    // and reset_memory_peaks does nothing. Preparation, options, load_summary and weight_table
-    // remain available throughout. The Engine never resumes itself: its owner reads demand() and
-    // activity() and decides.
+    // Resume rebuilds the original capacity and graphs. On Muse Glimmer and Qwen4 the Engine keeps
+    // the Program's pinned host staging across suspend, and resume sets aside, best effort, the
+    // device memory each decode CUDA Graph took at startup but captures none: a graph is captured
+    // by the first decode round that needs it, which delays every lane of that round once, or
+    // while the Engine is idle. A capture that fails leaves its rounds eager while the CUDA context
+    // still works; a fault that breaks the context fails the Engine, after which suspend still
+    // returns and resume throws. MemorySummary::cuda_graphs_pending counts the graphs left. Both
+    // calls are synchronous, serialized and idempotent. On allocation failure resume throws
+    // std::runtime_error, leaving the Engine suspended as before; free memory and retry. Existing
+    // handles remain consumable and still count against the outstanding limit. From admission
+    // close through successful resume, submissions wait for resume up to
+    // EngineOptions::suspended_admission_timeout_ms and then
+    // throw RequestError(Unavailable) with suspended_timeout(); that wait moves a submission's
+    // pending deadline later by its length, and its handle, result timings and errors report it.
+    // Requests that fail validation throw before they wait. Each transition reaches
+    // EngineOptions::state_listener. Slot operations throw Unavailable at once. runtime_stats,
+    // memory_summary, expert_routing and adapter_slot_states report their values at suspension,
+    // slot_states reports empty lanes, and reset_memory_peaks does nothing. Preparation, options,
+    // load_summary and weight_table remain available throughout. The Engine never resumes itself:
+    // its owner reads demand() and activity() and decides.
     // `release_weights` also frees the device memory of the releasable weights
     // (EngineOptions::releasable_weights) after waiting for all device work; it applies to an
     // Engine that is already suspended too, and throws std::invalid_argument when the Engine holds
@@ -200,7 +206,7 @@ public:
 
     // True from admission close until resume succeeds.
     [[nodiscard]] bool suspended() const;
-    // Submissions and reloads currently waiting for admission because the Engine is suspended.
+    // Submissions currently waiting for admission because the Engine is suspended.
     [[nodiscard]] std::uint32_t demand() const;
     // Blocks until demand() is positive or the timeout passes; returns whether it is positive.
     bool wait_demand(std::chrono::milliseconds timeout) const;
@@ -262,14 +268,21 @@ public:
 
     [[nodiscard]] const EngineOptions& options() const;
     [[nodiscard]] LoadSummary load_summary() const;
-    // Frozen device and mapped-host objects, excluding adapters and temporary uploads. Qwen4
-    // exposes this table; other packages return an empty span. The loaded model owns the table
-    // and bytes. Addresses survive suspend/resume. Never write them; finish all reads (including
-    // GPU work) before destroying the Engine or calling suspend(true). Releasable objects carry a
-    // host copy (WeightObject::host_copy) that stays readable while their device bytes are freed.
+    // Frozen device and mapped-host objects, excluding adapters and temporary uploads. Qwen4 and
+    // Muse Glimmer expose this table; other packages return an empty span. The loaded model owns
+    // the table and bytes. Addresses survive suspend/resume. Never write them; finish all reads
+    // (including GPU work) before destroying the Engine or calling suspend(true). Releasable
+    // objects carry a host copy (WeightObject::host_copy) that stays readable while their device
+    // bytes are freed.
     [[nodiscard]] std::span<const WeightObject> weight_table() const;
-    // Re-read a startup pool file. Waits for earlier submissions on this adapter to drain,
-    // then replaces its weights at a round boundary. Throws AdapterReloadError on rejection.
+    // Re-read a startup pool file. It never waits for resume or counts as demand. Serving, it
+    // waits for earlier submissions on this adapter to drain, then replaces its weights at a round
+    // boundary. Suspended, it applies at once: the new fingerprint is live and the adapter's slot
+    // is emptied, so the first request after resume, including one already waiting, stages the
+    // new file. During a suspend or resume it waits for that transition. Throws
+    // AdapterReloadError on rejection, including a change to an embedding adapter's Matryoshka
+    // widths, default instruction or item limit (ProfileMismatch), and RequestError(Unavailable)
+    // when the serving engine has failed or is stopping.
     [[nodiscard]] LoraAdapterInfo reload_adapter(std::string_view name);
     [[nodiscard]] MemorySummary memory_summary() const;
     [[nodiscard]] RuntimeStats runtime_stats() const;

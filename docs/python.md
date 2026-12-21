@@ -46,8 +46,9 @@ count or `"auto"`; default `max_context`), `max_concurrency`, `max_pending_reque
 `dspark`) with `draft_tokens`, `vision` (`off`, `on`, `dynamic`; omitted selects Auto),
 `lora_dir`, `lora_slots`, `lora_rank`, `continuation_cache` (`off`, `l1`, `l1-l2`, `l1-l2-l3`),
 `continuation_cache_dir`, `prefix_reuse`, `repetition_guard` and `cuda_graph`. The module-only
-`releasable_weights=True` keeps a page-locked host copy of the weights the target can release
-(Qwen4: the routed experts, 17.19 GiB of host RAM on top of the PLE table). As with the server,
+`releasable_weights=True` keeps a page-locked host copy of the weights the target can release.
+Only Qwen4 has any: its routed experts, 17.19 GiB of host RAM on top of the PLE table. On other
+targets the flag keeps nothing. As with the server,
 a cache directory without explicit tiers selects `l1-l2-l3`. The directory also holds the artifact
 fingerprint records, so `continuation_cache="off"` with a directory still skips the SHA-256 scan
 of an unchanged artifact on later loads.
@@ -114,43 +115,70 @@ With tracing, prefix reuse and the continuation cache off, a request through the
 request through Chat Completions: the same prompt ids, token ids, scores and text.
 
 Errors from the Engine raise `ninfer.RequestError` with a `kind` such as `overloaded`,
-`unknown_adapter` or `incompatible_options`; invalid options raise `ValueError`. Ctrl-C during a
-wait on the main thread cancels that request.
+`unknown_adapter` or `incompatible_options`. A request on an adapter whose file was replaced
+without a reload, or can no longer be read, raises `kind` `adapter_unavailable`. Invalid options
+raise `ValueError`. Ctrl-C during a wait on the main thread cancels that request.
 
 ## Adapters
 
 `engine.models()` lists the base model and every pool adapter with its `fingerprint` (the
 lowercase SHA-256 of the file). `engine.reload_adapter(name)` behaves like
 `POST /v1/adapters/{model}/reload`: it re-reads the adapter's startup file after earlier requests
-on it finish and returns `id`, `kind`, `fingerprint`, `rank` and `sites`. It raises
-`ninfer.AdapterReloadError` with a `reason` of `unknown_adapter`, `profile_mismatch` or
-`invalid_file`.
+on it finish (at once while suspended) and returns `id`, `kind`, `fingerprint`, `rank` and
+`sites`. It raises `ninfer.AdapterReloadError` with a `reason` of `unknown_adapter`,
+`profile_mismatch` or `invalid_file`.
 
 ## Suspend and resume
 
 `engine.suspend()` and `engine.resume()` wrap `Engine::suspend` and `Engine::resume`. A suspend
 waits for admitted requests to finish, drops retained lanes and frees the KV pool, workspace and
 CUDA Graphs; weights, weight views and LoRA slots stay where they are. While suspended, `submit`
-and `reload_adapter` on an Engine built with `ninfer.Engine(...)` raise `ninfer.RequestError`
-with `kind` `unavailable`. On the Engine of a server (below), they wait for `resume` like HTTP
-requests. `resume` rebuilds the execution resources at the original capacity. If it runs out of
-memory it raises, the Engine stays suspended, and a later `resume` can retry after the caller
-frees memory, for example with `torch.cuda.empty_cache()`. Runtime counters restart at each
-resume.
+on an Engine built with `ninfer.Engine(...)` raises `ninfer.RequestError` with `kind`
+`unavailable`. On the Engine of a server (below), it waits for `resume` like HTTP requests.
+`reload_adapter` never waits for `resume`: while suspended it applies at once, and submissions
+already waiting on that adapter run the new file after `resume`. A trainer publishes each version
+this way before it resumes. `resume` rebuilds the execution resources at the original capacity.
+If it runs out of memory it raises, the Engine stays suspended, and a later `resume` can retry
+after the caller frees memory, for example with `torch.cuda.empty_cache()`. Runtime counters
+restart at each resume.
+
+On Muse Glimmer and Qwen4, the Engine keeps the Program's pinned host buffers while suspended, so
+`suspend` and `resume` do not free and pin them again. `resume` also skips CUDA Graph capture. It
+sets aside the device memory each graph took at startup, plus an eighth, as far as the device can
+provide it. PyTorch cannot allocate that memory until the Engine releases it right before the
+graph's capture, and in the short gap between that release and the capture another allocation can
+still take it. A graph is captured by the first decode round that needs it or while the Engine has
+no work. A round that meets a batch size or context range for the first time since resume waits for
+that capture, and so does every request in the round. While idle, the Engine captures one graph at a
+time, so a request that arrives then waits for at most one capture. If a capture fails and the
+CUDA context still works, its rounds run eagerly with the same output. A fault that breaks the
+context, such as an illegal address, fails the Engine instead: its requests raise, `suspend` still
+returns and `resume` raises. `memory_summary()["cuda_graphs_pending"]` counts the decode graphs
+resume left to capture. It reaches 0 once each one is captured or runs eagerly after a failed
+capture, and stays above 0 after a fault that broke the context. On Qwen4 it leaves out the graphs
+a `return_routes` request captures when it first needs them.
+`memory_summary()["cuda_graph_observed_bytes"]` counts the memory still set aside plus the drop in
+free device memory across each capture, so allocations a trainer makes meanwhile show up in it.
+Startup still captures every graph. A failed startup capture raises instead of ending the
+process, and constructing the Engine again in the same thread works.
+
+Do not run a CUDA Graph capture in global mode, which is the default of `torch.cuda.graph`,
+while the Engine serves. Global capture makes some CUDA calls on the Engine's threads fail.
+Capture while the Engine is suspended, or pass `capture_error_mode="thread_local"`.
 
 `engine.suspend(release_weights=True)` also frees the device memory of the releasable weights
 (`load_summary()["releasable_weight_bytes"]`, about 17.19 GiB on Qwen4). It waits for all device
 work first, PyTorch's included, and applies to an Engine that is already suspended. Their device
 views must not be read until `resume`, which uploads them again from the host copies at the same
-addresses (about 1.4 s over PCIe 3.0). It raises `ValueError` unless the Engine was built with
-`releasable_weights=True`.
+addresses (about 1.4 s over PCIe 3.0). It raises `ValueError` unless the Engine holds releasable
+weights, so it always raises on Muse Glimmer, which keeps all its weights resident.
 
 The Engine never resumes itself. An owner decides from these readings:
 
 | Member | Meaning |
 |---|---|
 | `engine.suspended` | `True` from the start of `suspend` until `resume` succeeds |
-| `engine.demand()` | callers (HTTP requests, submissions, reloads) waiting for `resume` right now |
+| `engine.demand()` | callers (HTTP requests and submissions) waiting for `resume` right now |
 | `engine.wait_demand(timeout_s)` | blocks without the GIL until `demand()` is positive or the timeout passes; returns whether it is positive |
 | `engine.activity()` | a dict: `in_flight`, the accepted requests not yet finished (queued, running, or with an unread result); `pending`, the same count as `demand()`; `seconds_since_last_finish`, a float, or `None` until a request has finished or a waiting caller has given up |
 
@@ -203,11 +231,11 @@ server's, or after `stop()`.
 
 ## Weight views
 
-`engine.weight_table()` returns the Engine's frozen weight objects (Qwen4-35B-A3B only; other
-targets return an empty list). Each `WeightObject` has `name`, `format`, the logical `shape`,
-`placement` (`device` or `mapped_host`), `base` and `bytes`, and `planes`. Each `WeightPlane` has
-the export `key`, `suffix`, `dtype`, `shape`, `offset_bytes` and `row_pitch_bytes`, and implements
-the DLPack protocol:
+`engine.weight_table()` returns the Engine's frozen weight objects on Qwen4-35B-A3B and Muse
+Glimmer 1.5 30B. Other targets return an empty list. Each `WeightObject` has `name`, `format`, the
+logical `shape`, `placement` (`device` or `mapped_host`), `base` and `bytes`, and `planes`. Each
+`WeightPlane` has the export `key`, `suffix`, `dtype`, `shape`, `offset_bytes` and
+`row_pitch_bytes`, and implements the DLPack protocol:
 
 ```python
 import torch
@@ -216,10 +244,23 @@ planes = {p.key: torch.from_dlpack(p) for obj in engine.weight_table() for p in 
 ```
 
 A device plane becomes a CUDA tensor on the Engine's device; its stride along axis 0 is
-`row_pitch_bytes`. The keys and bytes match the training-base export
-(`tools/convert/qwen4_35b_a3b/export_training_base.py`). Mapped-host planes, such as the PLE
-table, are CPU tensors over pinned memory; `weight_table(mapped_host_device="cuda")` returns
-CUDA tensors over the same pages instead, for GPU gathers across PCIe.
+`row_pitch_bytes`. Mapped-host planes are CPU tensors over pinned memory;
+`weight_table(mapped_host_device="cuda")` returns CUDA tensors over the same pages instead, for
+GPU gathers across PCIe.
+
+On Qwen4 the keys and bytes match the training-base export
+(`tools/convert/qwen4_35b_a3b/export_training_base.py`), and the PLE table is mapped host memory.
+
+On Muse Glimmer the planes are the stored artifact layout, not a dense export. A plane key is the
+object name, plus `.` and the suffix when the suffix is not empty. The projections and output heads
+of the text and the DFlash-2 assistant use `affine-n8-k128-v1`, with planes `codes` (`uint8`
+`[N/8, K/128, 8, 64]`) and `scale_offset` (`float16` `[N/8, K/256, 8, 2]`). BF16 tensors, such
+as the norms, are single planes keyed by the object name. The token table `text/embedding` is
+mapped host memory in `affine-row-v1`, with `codes` `[V, K/2]` and `scale_offset`
+`[V, K/256, 2]`. Vision objects are listed only with `vision="on"`. With dynamic Vision they sit
+pinned in host RAM and are not listed.
+[Muse Glimmer storage](maintainer/muse-glimmer-1.5-30b-artifact.md) gives the codec and the object
+names.
 
 A releasable object (Qwen4's routed experts with `releasable_weights=True`) also has a
 `host_copy` address, and each of its planes a `host` attribute: a pinned CPU array over the

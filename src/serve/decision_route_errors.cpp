@@ -46,6 +46,11 @@ void throw_decision_request_error(const RequestError& exception) {
         error.param  = "model";
         error.code   = "model_not_found";
         break;
+    case RequestErrorKind::AdapterUnavailable:
+        error.status = 409;
+        error.param  = "model";
+        error.code   = "adapter_unavailable";
+        break;
     case RequestErrorKind::Overloaded:
         error.status = 429;
         error.type   = "rate_limit_error";

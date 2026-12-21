@@ -98,6 +98,10 @@ runtime::lora::Discovery Package::discover_lora(const EngineOptions& options,
                                               options.continuation_cache.cache_namespace});
 }
 
+runtime::lora::Bank* Package::lora_bank(LoadedModel& model) noexcept {
+    return model.impl_->data.lora_bank.get();
+}
+
 LoraAttachment Package::attach_lora(LoadedModel& model, runtime::lora::Discovery discovery,
                                     DeviceContext& device) {
     if (discovery.pool.empty()) { return {}; }
@@ -133,11 +137,12 @@ Package::SequencePlanner Package::make_sequence_planner(DeviceContext& device,
 std::unique_ptr<Package::Program>
 Package::create_program(const LoadedModel& model, SequencePlan&& plan, DeviceContext& device,
                         std::string_view model_id, std::string_view weights_id,
-                        std::span<const std::uint8_t> artifact_fingerprint) {
+                        std::span<const std::uint8_t> artifact_fingerprint, ProgramHost& host,
+                        runtime::GraphCapture capture) {
     if (model.impl_ == nullptr) { throw std::invalid_argument("loaded model is empty"); }
     return qwen4::create_program<detail::Variant>(model.impl_->data.runtime, std::move(plan),
                                                   device, model_id, weights_id,
-                                                  artifact_fingerprint);
+                                                  artifact_fingerprint, host, capture);
 }
 
 } // namespace ninfer::targets::qwen4_35b_a3b

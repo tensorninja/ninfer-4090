@@ -126,9 +126,11 @@ content fingerprint, the SHA-256 of its container, so state computed under one a
 continues under another. Continuation image version 3 records that fingerprint, all zero for the
 base weights.
 
-[Reload](../serving.md#reload-an-adapter) keeps the adapter kind and head geometry fixed. The
-worker waits for earlier submissions on that adapter, discards its retained lanes and overwrites
-its slot between rounds. The new SHA-256 scopes cache lookups. Neither decode nor DFlash-2 verify
+[Reload](../serving.md#reload-an-adapter) keeps the adapter kind, the head geometry and an
+embedding adapter's request metadata fixed. On a serving Engine, the worker waits for earlier
+submissions on that adapter, discards its retained lanes and overwrites its slot between rounds.
+On a suspended Engine, the reload empties the slot and the first request after resume stages the
+new file. The new SHA-256 scopes cache lookups. Neither decode nor DFlash-2 verify
 needs graph recapture.
 
 ## Program integration
@@ -492,3 +494,47 @@ The served adapter's gap to the trainer is no larger than the zero-adapter gap: 
 rises, and ΔNLL is within one standard error of zero. Served NLL on the gold answers falls from
 3.103 to 1.597, as the trainer's does. The table predates the LoRA epilogue fusion. After it, the
 `caveman-1` mean KL measured 0.0372, a paired difference of 0.0004 ± 0.0006 from the value above.
+
+### Training on the served weights
+
+A trainer in the Engine's process can train on the weights the Engine serves instead of loading a
+second copy. It starts the server with [`ninfer.serve`](../python.md#server), views the frozen
+planes through `engine.weight_table()` ([weight views](../python.md#weight-views)), and suspends
+the Engine while it runs a pass. Muse has no releasable weights, so the planes stay resident and
+readable throughout. The trainer reads what the Engine executes:
+
+| Objects | Layout | Planes |
+|---|---|---|
+| `text/layers/{i}/attention/{query,key,value,gate,output}`, `text/layers/{i}/mlp/{gate,up,down}`, `text/output_head` | `affine-n8-k128-v1`, device | `codes` `uint8 [N/8, K/128, 8, 64]`, `scale_offset` `float16 [N/8, K/256, 8, 2]` |
+| `text/layers/{i}/{input_norm,post_attention_norm,pre_feedforward_norm,post_feedforward_norm}`, `text/final_norm` | BF16, device | one plane keyed by the object name |
+| `text/embedding` | `affine-row-v1`, mapped host | `codes` `uint8 [202048, 3328]`, `scale_offset` `float16 [202048, 26, 2]` |
+| `assistant/...` projections | `affine-n8-k128-v1`, device | as the text projections |
+
+The trainer decodes a matrix into BF16 for each matmul, as `fractional_q4` defines
+([storage](muse-glimmer-1.5-30b-artifact.md)), and gathers token rows from the mapped table. A
+trainer that did so matched one that loaded the checkpoint. All 417 text matrices had the same
+stored bytes and decoded values, and the token table and all 209 norms were byte-equal. A
+1,915-token pass gave the same hidden states and loss bit for bit. The 832 LoRA gradients differed
+by at most 0.0165 relative L2 (median 0.0065). Two runs of the checkpoint trainer differ from each
+other by up to 0.0191 (median 0.0070).
+
+The trainer's memory is what suspend frees: the KV pool, workspace and CUDA Graphs. It was
+measured on an RTX 4090 on 2026-12-21, with the server started with `--spec dflash --draft-tokens
+15 --vision dynamic --kv-dtype fq4g32 --kv-capacity auto --max-concurrency 8 --lora-slots 1`.
+That server held 532,736 KV positions and left 5.04 GB free after startup. A rank-16 SFT run on
+all eight sites, with 1,024-token rows and batch 1, peaked at 4.59 GiB allocated and 5.84 GiB
+reserved by PyTorch. At least 2.65 GiB stayed free while it trained, and 4.60 GiB while the
+Engine served. After a resume, the Engine sets aside what each CUDA Graph took at startup plus an
+eighth, 0.69 GB against the 0.59 GB the graphs use, until the graph is captured. Free memory was
+4.59 GiB right after resume and 4.69 GiB, as at startup, once the idle Engine had captured every
+graph. The same recipe loading its own checkpoint peaks at 18.03 GiB allocated, more than the
+card has beside a resident Engine.
+
+On that server, suspend took a median 0.13 s and resume 0.018 s over 30 cycles. Resume keeps the
+pinned host staging the Engine held before suspend and captures no CUDA Graph, so its time no
+longer grows with lanes times decode frontiers. The first request after resume captures the
+graphs its rounds need and then replays them: 16 tokens took a median 0.34 s, against 0.30 s once
+every graph was captured. Over two live SFT runs, a request that arrived during a training pass
+waited a median 1.78 s and 2.13 s. Nearly all of it was the rest of the pass; resume took 0.02 s.
+The trainer's median step took 4.49 s and 4.50 s, against 4.40 s for the trainer that loads its
+own checkpoint.
