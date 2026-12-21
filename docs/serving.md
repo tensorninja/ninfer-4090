@@ -146,15 +146,23 @@ An unknown model or the base model returns 404. A valid adapter returns 409 if i
 embedding width, exceeds the startup bank rank, or needs sites outside the startup union. An
 embedding adapter also returns 409 if it changes its Matryoshka widths, default instruction or
 item limit: requests are validated and framed with the values `GET /v1/models` advertised at
-startup. An unreadable or invalid file returns 422. Rejection leaves the bank unchanged.
+startup. An unreadable or invalid file returns 422. Rejection leaves the bank unchanged. An
+engine that has [failed](#abandoned-rounds) or is shutting down returns 503 `service_unavailable`.
 
 The engine stages an adapter from its file whenever a request selects it and it holds no slot. It
 checks the file against the active fingerprint first. If the file was replaced without a reload,
-or can no longer be read, that request fails with `adapter_unavailable` (`param` `model`) and the
-slot keeps its previous occupant. A non-streaming request gets HTTP 409. A streaming request has
-already received HTTP 200 when staging fails, so the error arrives in the stream: a `data:` error
-event for Chat Completions, an `event: error` event for Messages, and `response.failed` for
-Responses. A successful reload or restoring the previous file clears the error. On a
+or can no longer be read, that request fails and the slot keeps its previous occupant. A
+non-streaming request gets HTTP 409. A streaming request has already received HTTP 200 when
+staging fails, so the error arrives in the stream. The error's shape follows each API:
+
+| API | Non-streaming (409) | Streaming (200, then) |
+|---|---|---|
+| Chat Completions | `code` `adapter_unavailable`, `param` `model` | a `data:` error event with the same `code` and `param` |
+| Responses | `code` `adapter_unavailable`, `param` `model` | `response.failed` whose `error` holds `code` and `message`, no `param` |
+| Messages | `error.type` `invalid_request_error` and `message`, no `code` | an `event: error` event of the same shape |
+| Decisions, Embeddings | `code` `adapter_unavailable`, `param` `model` | not streamed |
+
+A successful reload or restoring the previous file clears the error. On a
 [suspended engine](#suspended-engine), a reload applies at once (see there).
 
 ### Telemetry and events

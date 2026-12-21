@@ -990,6 +990,15 @@ void HttpServer::register_routes() {
                 res.set_content(make_adapter_reload(model, info), "application/json");
             } catch (const AdapterReloadError& error) {
                 write_error(res, adapter_reload_error(error));
+            } catch (const ninfer::RequestError& error) {
+                // A retired or stopping engine cannot swap weights.
+                if (error.kind() != ninfer::RequestErrorKind::Unavailable) { throw; }
+                ApiError unavailable;
+                unavailable.status  = 503;
+                unavailable.type    = "server_error";
+                unavailable.code    = "service_unavailable";
+                unavailable.message = error.what();
+                write_error(res, unavailable);
             }
         });
     server_.Post("/v1/chat/completions",

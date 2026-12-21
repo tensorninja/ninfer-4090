@@ -274,7 +274,8 @@ public:
     // is emptied, so the first request after resume, including one already waiting, stages the
     // new file. During a suspend or resume it waits for that transition. Throws
     // AdapterReloadError on rejection, including a change to an embedding adapter's Matryoshka
-    // widths, default instruction or item limit (ProfileMismatch).
+    // widths, default instruction or item limit (ProfileMismatch), and RequestError(Unavailable)
+    // when the serving engine has failed or is stopping.
     [[nodiscard]] LoraAdapterInfo reload_adapter(std::string_view name);
     [[nodiscard]] MemorySummary memory_summary() const;
     [[nodiscard]] RuntimeStats runtime_stats() const;
