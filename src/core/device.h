@@ -24,8 +24,9 @@ private:
     cudaError_t code_;
 };
 
-// While one is alive on a thread, CUDA_CHECK on that thread throws CudaError instead of aborting,
-// for work that can give up a failed step and continue. Scopes nest.
+// While one is alive on a thread, CUDA_CHECK on that thread clears the thread's last error and
+// throws CudaError instead of aborting, for work that can give up a failed step and continue.
+// Scopes nest.
 class CudaErrorScope {
 public:
     CudaErrorScope() noexcept;

@@ -1055,7 +1055,16 @@ public:
                                     const std::vector<std::uint8_t>& bytes);
 };
 
-Engine::Engine(EngineOptions options) : impl_(std::make_shared<Impl>(std::move(options))) {}
+Engine::Engine(EngineOptions options) {
+    try {
+        impl_ = std::make_shared<Impl>(std::move(options));
+    } catch (...) {
+        // A failed load (a startup capture, an allocation) may leave this thread's last error
+        // set, and the caller may construct again on the same thread.
+        (void)cudaGetLastError();
+        throw;
+    }
+}
 
 Engine::~Engine()                            = default;
 Engine::Engine(Engine&&) noexcept            = default;

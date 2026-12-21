@@ -136,6 +136,19 @@ int main() {
                 ++failures;
             }
         }
+        // The exception takes the error over: a failed allocation sets this thread's last error,
+        // and the next launch check must not see it again.
+        try {
+            const ninfer::CudaErrorScope throwing;
+            void* memory = nullptr;
+            CUDA_CHECK(cudaMalloc(&memory, std::size_t{1} << 50U));
+            ++failures;
+        } catch (const ninfer::CudaError&) {
+            if (cudaPeekAtLastError() != cudaSuccess) {
+                std::cerr << "a thrown CudaError left the last error set\n";
+                ++failures;
+            }
+        }
 
         // Shares are rounded up over the running total, not one by one: with 2 MiB granules,
         // 1, 1, 1 and 10 MiB plus an eighth each cover 2, 4, 4 and 16 MiB in total.

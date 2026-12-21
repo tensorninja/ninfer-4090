@@ -122,7 +122,7 @@ int main() {
     if (const auto* cache = std::getenv("NINFER_CONTINUATION_CACHE_DIR")) {
         options.continuation_cache.directory = cache;
     }
-    Engine engine(options);
+    Engine engine = construct(options);
     release_weights(engine, exercise(engine, kCase, dir, zero));
     fs::remove_all(dir);
 }

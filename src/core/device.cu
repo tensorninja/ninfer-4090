@@ -50,6 +50,9 @@ bool cuda_context_usable(cudaStream_t stream) noexcept {
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
     if (err == cudaSuccess) { return; }
     if (cuda_error_scopes != 0) {
+        // The exception now carries the error: a later launch check on this thread must not see
+        // it again. A sticky fault stays, since every later call reports it anyway.
+        (void)cudaGetLastError();
         throw CudaError(err, std::string(file) + ":" + std::to_string(line) + ": " + expr + ": " +
                                  cudaGetErrorName(err) + ": " + cudaGetErrorString(err));
     }

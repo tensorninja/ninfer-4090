@@ -6,9 +6,10 @@
 // demand replay the same rounds (cold greedy, seeded and adapter tokens, the greedy run's log
 // probabilities and two requests decoding together are bitwise unchanged), a capture that fails
 // after resume leaves its rounds eager with the same output, and a reload while suspended applies
-// at once, so a submission already waiting on that adapter runs the new file. The test links with
-// LINKER:--wrap=cudaGraphLaunch,--wrap=cudaStreamEndCapture,--wrap=cudaGraphInstantiate and
-// includes this header from its one translation unit, which counts graph replays and fails
+// at once, so a submission already waiting on that adapter runs the new file. A failed startup
+// capture fails construction and a second construction on the same thread succeeds. The test
+// links with LINKER:--wrap=cudaGraphLaunch,--wrap=cudaStreamEndCapture,--wrap=cudaGraphInstantiate
+// and includes this header from its one translation unit, which counts graph replays and fails
 // captures on request.
 
 #include "ninfer/engine.h"
@@ -34,7 +35,8 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
 inline std::atomic<unsigned> launches;
-// While set, every graph capture ends invalidated, or every instantiation runs out of memory.
+// While set, every graph capture ends invalidated, or every instantiation runs out of memory
+// (through a real failed allocation, which also sets the thread's last CUDA error).
 inline std::atomic<bool> fail_end_capture;
 inline std::atomic<bool> fail_instantiate;
 // EngineOptions::suspended_admission_timeout_ms of the tested Engine.
@@ -392,6 +394,22 @@ inline void failed_captures(Engine& engine, const Case& c, const Outputs& out) {
     }
 }
 
+// A startup capture that fails throws out of the constructor without leaving this thread's last
+// CUDA error set, so the second construction on the same thread loads and serves.
+inline Engine construct(const EngineOptions& options) {
+    bool failed      = false;
+    fail_instantiate = true;
+    try {
+        Engine failing(options);
+    } catch (const std::exception& error) {
+        std::cout << "construction failure: " << error.what() << std::endl;
+        failed = true;
+    }
+    fail_instantiate = false;
+    check(failed, "a failed startup capture did not fail construction");
+    return Engine(options);
+}
+
 // Four suspend/resume cycles (the second with queued work, the first with a failed resume for
 // lack of memory), then the failed captures, the admission waits and the reload while
 // suspended. `pool` is the
@@ -513,8 +531,9 @@ extern "C" cudaError_t __wrap_cudaStreamEndCapture(cudaStream_t stream, cudaGrap
 extern "C" cudaError_t __wrap_cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph,
                                                    unsigned long long flags) {
     if (ninfer::test::suspend::fail_instantiate) {
-        *exec = nullptr;
-        return cudaErrorMemoryAllocation;
+        *exec        = nullptr;
+        void* memory = nullptr;
+        return cudaMalloc(&memory, std::size_t{1} << 50);
     }
     return __real_cudaGraphInstantiate(exec, graph, flags);
 }

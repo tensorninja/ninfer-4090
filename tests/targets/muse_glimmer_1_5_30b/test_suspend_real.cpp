@@ -120,7 +120,7 @@ int main() {
     options.speculative.draft_tokens       = 15;
     options.continuation_cache.tiers       = ContinuationCacheTiers::Off;
     options.suspended_admission_timeout_ms = static_cast<std::uint32_t>(kAdmissionWait.count());
-    Engine engine(options);
+    Engine engine                          = construct(options);
     check(engine.load_summary().vision_mode == VisionMode::Dynamic, "Vision is not dynamic");
     check(!engine.weight_table().empty(), "Muse exposes no weight table");
     (void)exercise(engine, kCase, dir, fs::path(pool) / "zero.lora.ninfer");
