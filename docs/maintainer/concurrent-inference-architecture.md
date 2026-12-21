@@ -33,7 +33,7 @@ model execution：一次 model traversal、一次 CUDA Graph replay 和一组 ba
 - 多 GPU 或 distributed inference；
 - priority、tenant QoS 或 deadline-aware GPU scheduling；
 - 面向数十至数百请求的通用 continuous batching；
-- serving 期间为新 shape 动态捕获 CUDA Graph。
+- serving 期间为新 shape 动态捕获 CUDA Graph（resume 后按需捕获的是同一组预先规划的 definitions，见 9.5）。
 
 ### 1.3 Required sequence-state substrate
 
@@ -1003,7 +1003,11 @@ state 真正释放后才缩短 frontier；若该 boundary 不是 admission turn�
 ### 8.1 Runtime ownership
 
 Engine 在整个生命周期内持有 loaded model、frontend、LoRA bank 及其 slot 占用记录、L2/L3 cache
-和 ingress 计数。每次启动或恢复时创建一个 Program，独占以下资源：
+和 ingress 计数。Muse Glimmer 和 Qwen4 的 Engine 还持有 family 的 `ProgramHost`：Program 的全部锁页
+主机 staging（decode/prefill I/O frames、每个 lane 的 turn checkpoint、continuation transfer
+pipelines）。首个 Program 按 plan 分配它，之后同一 plan 的 Program 借用它，因此 suspend 不释放、
+resume 不重新分配锁页内存。Program 在首次读取前重新初始化它读取的 frame；lane 的 checkpoint 只在该
+lane 保存后有效，所以不会读到上一个 Program 留下的内容。每次启动或恢复时创建一个 Program，独占以下资源：
 
 - target schedule；
 - shared Sequence-State Store；
@@ -1029,7 +1033,8 @@ Qwen4 释放全部 routed experts，共 17.19 GiB。虚拟地址保持保留，`
 锁页主机副本 `host_copy` 一直可读。
 
 `Engine::resume()` 先把已释放的权重重新映射并从主机副本整块上传，再按启动时的容量重建 Program，
-重新捕获和预热 CUDA Graph，最后绑定新的 executor。执行统计从零开始。两次调用串行且幂等。
+最后绑定新的 executor。Muse Glimmer 和 Qwen4 的 Program 以 `GraphCapture::Deferred` 重建，只预留
+CUDA Graph 显存，不捕获（9.5）；其他 target 重新捕获和预热全部 graph。执行统计从零开始。两次调用串行且幂等。
 重建时显存不足，已恢复的权重会再次释放，Engine 回到“已暂停、已释放”状态，释放显存后可重试。
 入口关闭期间，slot 操作立即抛出 `RequestError(Unavailable)`。提交按
 `EngineOptions::suspended_admission_timeout_ms` 等待恢复（0 表示立即抛出），等待中的调用者按到达顺序
@@ -1335,7 +1340,8 @@ key。无法同时表示任意合法 per-row lengths 的 profile 不能作为 co
 保持 whole-batch execution 的 route。
 
 Prefill 是 single-request work，可以使用 target-specific fixed execution profile。它不改变 decode-batch
-graph model，也不能在 serving 时触发会阻塞 active decode 的 graph capture。
+graph model，也不能在 serving 时触发会阻塞 active decode 的 graph capture。9.5 的 deferred capture 只发生在
+decode round 的 launch 点（该 round 自己的 graph）或 executor 空闲时，不阻塞其他 round。
 
 ### 9.4 Stable execution memory
 
@@ -1364,15 +1370,46 @@ graph key。Graph-off mode 按相同顺序 eager 提交这些动作。
 
 不得为每个 `B`、profile 或 captured definition 复制 logits、hidden、workspace 或 per-sequence state。
 Model/control ingress、forward 和 result egress 不存在 per-row CUDA submission；跨 page 时的 table
-publication 属于 state substrate materialization。Serving 期间不 capture、instantiate 或扩展 graph family。
-Startup graph allowance 必须计入全部 reachable exact-`B` definitions，以及每个 exact `B`、每个实际
-topology class 的一份 executable，不能沿用只覆盖 `B=1` definitions 的 reservation。
+publication 属于 state substrate materialization。Serving 期间不扩展 graph family；除 9.5 的 deferred
+capture 外，也不 capture 或 instantiate。Startup graph allowance 必须计入全部 reachable exact-`B`
+definitions，以及每个 exact `B`、每个实际 topology class 的一份 executable，不能沿用只覆盖 `B=1`
+definitions 的 reservation。
 
 Capture/smoke 使用的 temporary Paged-KV allocation 每个有效 row 只 materialize 一个 private physical
 page，并把该 page 重复发布到 temporary block-table row。准备一次 eager/smoke 时只清零 `[0,B)` 对应的
 temporary pages、fixed-state lanes 和 typed controls；definition capture 本身只 reset shared workspace 的
 host allocator。不得按 configured KV capacity 清零整个 physical pool，也不得为每个 definition 清零全部
 `C` 行 state。
+
+### 9.5 Deferred capture after resume
+
+Startup 仍按 9.1 eager 准备全部 graphs：它在加载时验证每个 executable，加载约 72 s，graph 阶段约
+1.2 s，不到 2%，启动后的 steady-state serving 与此前完全相同。Muse Glimmer 和 Qwen4 的 resume 以
+`runtime::GraphCapture::Deferred` 构建 Program：
+
+1. 规划与 startup 相同的全部 exact-`B`/profile definitions，但不捕获；context 在 suspend 后仍存活，
+   startup 已完成 lazy code/library materialization，因此不再执行 eager warm round 和 smoke replay。
+2. 为每个尚未实例化的 executable（Muse 每个 `B`/frontier profile，Qwen4 每个 `B`/topology class）
+   用 `cuMemCreate` 持有一份未映射的物理显存，大小为 planned graph allowance 的对应份额，按分配粒度
+   向下取整（`core::GraphMemoryReservation`）。这部分显存在 resume 时就被占用，进程内 PyTorch trainer
+   之后的分配拿不到它。
+3. 某个 profile 首次被 decode round 选中时，在该 round 的 launch 点捕获它的 definition（ingress
+   copy 已入队；capture 是 `cudaStreamCaptureModeThreadLocal`，只记录不执行），在 instantiate 前一刻
+   `cuMemRelease` 该 executable 的份额，再 instantiate、把 switch 置于 base 侧、upload，然后 replay。
+   Qwen4 同一 topology class 的后续 profiles 只捕获 definition，在 launch 时按 9.2 以 update 安装。
+4. Executor 完全空闲时（无 slot、无 pending、无 reload、未 stop），worker 在 `execution_mutex_` 下
+   每次捕获一个剩余 profile，然后重新检查队列；这不计入 activity。此时到达的请求最多等一次捕获
+   （约 20 ms）。Steady state 收敛到与 startup 相同的完整 graph 集合。
+
+Captured 地址与 startup 相同：workspace 在每次 capture 和 decode round 开始时为空，frame、pool 和 table
+bases 不变，所以 deferred definition 与 eager definition 记录同一组地址，replay 结果逐位相同（real
+suspend tests 比较 resume 前后的 greedy、seeded、adapter tokens 和 greedy log probabilities）。
+`cuda_graph_observed_bytes` 在 deferred Program 上报告仍持有的预留加上每次 instantiate 和 upload 实测
+占用之和。
+
+捕获或实例化失败时，该 profile 不留下任何 definition 或 executable，其份额已归还，并标记为 eager
+直到下一个 Program：之后选中它的 round 以同一 envelope eager 执行相同 body，数值与 graph 相同。
+Qwen4 的 topology 份额一经释放不再重复释放。
 
 ---
 

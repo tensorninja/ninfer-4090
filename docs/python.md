@@ -142,6 +142,15 @@ If it runs out of memory it raises, the Engine stays suspended, and a later `res
 after the caller frees memory, for example with `torch.cuda.empty_cache()`. Runtime counters
 restart at each resume.
 
+On Muse Glimmer and Qwen4, the Engine keeps its pinned host buffers while suspended, so neither
+call allocates or frees host memory. `resume` also skips CUDA Graph capture. It takes the device
+memory the graphs are planned to use at once, so PyTorch cannot allocate it later. A graph is
+captured the first time a decode round needs it, which adds about 20 ms to that round, or while
+the Engine has no work. The Engine captures one graph at a time while idle, so a request that
+arrives then waits for at most one capture. `memory_summary()["cuda_graph_observed_bytes"]`
+counts the memory still held for uncaptured graphs plus what the captured ones use. Startup
+still captures every graph.
+
 `engine.suspend(release_weights=True)` also frees the device memory of the releasable weights
 (`load_summary()["releasable_weight_bytes"]`, about 17.19 GiB on Qwen4). It waits for all device
 work first, PyTorch's included, and applies to an Engine that is already suspended. Their device

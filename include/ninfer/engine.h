@@ -177,10 +177,13 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     // Close admission, finish accepted work and discard all L1 lanes and execution storage.
-    // Resume rebuilds the original capacity and graphs. Both calls are synchronous, serialized
-    // and idempotent. On allocation failure resume throws std::runtime_error, leaving the Engine
-    // suspended as before; free memory and retry. Existing handles remain consumable and still
-    // count against the outstanding limit. From admission close through successful resume,
+    // Resume rebuilds the original capacity and graphs. On Muse Glimmer and Qwen4 the Engine keeps
+    // the pinned host staging across suspend, and resume reserves each decode CUDA Graph's planned
+    // device memory but captures the graph on its first decode round or while the Engine is idle,
+    // so the first rounds after resume may each pay one capture. Both calls are synchronous,
+    // serialized and idempotent. On allocation failure resume throws std::runtime_error, leaving
+    // the Engine suspended as before; free memory and retry. Existing handles remain consumable and
+    // still count against the outstanding limit. From admission close through successful resume,
     // submissions wait for resume up to EngineOptions::suspended_admission_timeout_ms and then
     // throw RequestError(Unavailable) with suspended_timeout(); that wait moves a submission's
     // pending deadline later by its length, and its handle, result timings and errors report it.

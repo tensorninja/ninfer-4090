@@ -1249,6 +1249,8 @@ struct MemorySummary {
     std::size_t planned_slack_bytes               = 0;
     std::size_t workspace_logical_peak_bytes      = 0;
     std::size_t cuda_graph_allowance_bytes        = 0;
+    // Device memory the decode graphs hold: what capture took at startup, or after a resume the
+    // reservation still held for uncaptured graphs plus what each capture took.
     std::size_t cuda_graph_observed_bytes         = 0;
     std::size_t kv_payload_bytes                  = 0;
     std::size_t text_kv_bytes                     = 0;

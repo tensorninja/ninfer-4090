@@ -43,8 +43,8 @@ NInfer-4090 runs four models on one 24 GB NVIDIA GeForce RTX 4090. Prefill is on
 - **Serve and train on one copy of the weights.** On Qwen4-35B-A3B and Muse Glimmer 1.5 30B, the
   `ninfer` Python module runs the HTTP server and a PyTorch GRPO or SFT trainer in one process over
   the same weights. They take turns on the GPU. On Muse, with DFlash-2 and eight lanes, suspend
-  took 0.45 s and resume 1.8 s. During live SFT, a request waited a median 3.85 s, and a training
-  step took 4.48 s against 4.40 s for a trainer with its own copy. [Python module](docs/python.md)
+  took 0.13 s and resume 0.018 s. During live SFT, a request waited a median 1.78 s, and a training
+  step took 4.49 s against 4.40 s for a trainer with its own copy. [Python module](docs/python.md)
 
 Each model's artifact is on Hugging Face:
 

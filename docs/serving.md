@@ -2258,13 +2258,15 @@ version. A reload that arrives during a suspend or resume waits for that transit
 owner that trains while suspended can therefore publish each version before it resumes.
 
 A waiting request pays for the rest of the owner's current pass and then for resume. Resume
-rebuilds the Program and captures every CUDA Graph again, at about 20 ms per graph, so its cost
-grows with `--max-concurrency` and the speculative frontiers. On an RTX 4090, Muse Glimmer 1.5 30B
-with DFlash-2 (`--draft-tokens 15`), dynamic Vision and eight lanes captured 56 graphs. Suspend
-took a median 0.45 s and resume 1.81 s. With one lane, resume took 0.27 s. During a live SFT run,
-requests waited a median 3.85 s: 1.93 s for the pass to end and 1.83 s for resume. Qwen4-35B-A3B
-suspends in 0.1 to 0.4 s and resumes in 0.5 to 1.2 s. In a live test on Qwen4-35B-A3B, requests
-waited a median 1.73 s: 1.14 s for the pass and 0.59 s for resume.
+rebuilds the Program. On Muse Glimmer and Qwen4 it reuses the pinned host buffers the Engine kept
+while suspended. It reserves the device memory of every CUDA Graph but captures none. Each graph is
+captured, at about 20 ms, by the first decode round that needs it, or while the Engine has no work.
+On an RTX 4090, Muse Glimmer 1.5 30B with DFlash-2 (`--draft-tokens 15`), dynamic Vision and eight
+lanes suspends in a median 0.13 s and resumes in 0.018 s. Its first 16-token request after resume
+took 0.35 s, against 0.30 s once every graph was captured. During a live SFT run, requests waited
+a median 1.78 s: 1.76 s for the pass to end and 0.019 s for resume. On Qwen4-35B-A3B, resume took
+0.02 s in the suspend test, and 1.4 to 1.7 s after `suspend(release_weights=True)`, which uploads
+the routed experts again.
 
 Monitoring routes keep answering and report the state, `serving`, `suspended` or `resuming`:
 

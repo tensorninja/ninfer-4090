@@ -313,7 +313,10 @@ An in-process caller can alternate inference with training on the same GPU. `Eng
 closes admission, drains accepted work, evicts all L1 lanes and frees the Program, CUDA Graphs,
 request transient and executor. The loaded weights keep their addresses, including every object in
 `weight_table()`. The LoRA bank keeps its slots and occupants. L2/L3 keep their fingerprint rules.
-Until `Engine::resume()` rebuilds and warms the original configuration, submissions wait in
+On Muse Glimmer and Qwen4 the Engine also keeps the Program's pinned host staging, and a resumed
+Program reserves each decode graph's planned device allowance and captures the graph on its first
+round or while the executor is idle; startup still captures every graph. Until
+`Engine::resume()` rebuilds the original configuration, submissions wait in
 arrival order for up to `EngineOptions::suspended_admission_timeout_ms` (default 0) and then fail
 with `RequestError(Unavailable)`. An adapter reload applies at once while suspended: the pool
 entry and fingerprint change and the adapter's slot is emptied, so the first request after resume,

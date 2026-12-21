@@ -523,12 +523,16 @@ measured on an RTX 4090 on 2026-12-21, with the server started with `--spec dfla
 15 --vision dynamic --kv-dtype fq4g32 --kv-capacity auto --max-concurrency 8 --lora-slots 1`.
 That server held 532,736 KV positions and left 5.04 GB free after startup. A rank-16 SFT run on
 all eight sites, with 1,024-token rows and batch 1, peaked at 4.59 GiB allocated and 5.84 GiB
-reserved by PyTorch. At least 2.65 GiB stayed free while it trained, and 4.69 GiB while the
-Engine served. The same recipe loading its own checkpoint peaks at 18.03 GiB allocated, more than
-the card has beside a resident Engine.
+reserved by PyTorch. At least 2.65 GiB stayed free while it trained, and 3.96 GiB while the
+Engine served. Serving after a resume holds the memory reserved for graphs it has not captured
+yet, so free memory returns to the startup 4.69 GiB only once the idle Engine has captured them.
+The same recipe loading its own checkpoint peaks at 18.03 GiB allocated, more than the card has
+beside a resident Engine.
 
-On that server, suspend took a median 0.45 s and resume 1.81 s. A request that arrived during a
-training pass waited a median 3.85 s: 1.93 s for the pass to end and 1.83 s for resume. The
-trainer's median step took 4.48 s, against 4.40 s for the trainer that loads its own checkpoint.
-Resume time grows with the number of CUDA Graphs, about 20 ms each, which is lanes times decode
-frontiers. At `--max-concurrency 1`, the same server resumes in 0.27 s.
+On that server, suspend took a median 0.13 s and resume 0.018 s over 30 cycles. Resume keeps the
+pinned host staging the Engine held before suspend and captures no CUDA Graph, so its time no
+longer grows with lanes times decode frontiers. The first request after resume runs its rounds
+eagerly: 16 tokens took a median 0.35 s, against 0.30 s once the graphs were captured. A request
+that arrived during a training pass waited a median 1.78 s: 1.76 s for the pass to end and 0.02 s
+for resume. The trainer's median step took 4.49 s, against 4.40 s for the trainer that loads its
+own checkpoint.
