@@ -3,11 +3,13 @@
 // Suspend/resume checks shared by the real-artifact suspend tests of every family that serves an
 // in-process trainer: suspend returns every execution allocation and keeps the weight addresses,
 // admission closes and waits, resume rebuilds the adapter slot and the graphs it captures on
-// demand replay the same rounds (cold greedy, seeded and adapter tokens and the greedy run's log
-// probabilities are bitwise unchanged), and a reload while suspended applies at once, so a
-// submission already waiting on that adapter runs the new file. The test links with
-// LINKER:--wrap=cudaGraphLaunch and includes this header from its one translation unit, which
-// counts graph replays.
+// demand replay the same rounds (cold greedy, seeded and adapter tokens, the greedy run's log
+// probabilities and two requests decoding together are bitwise unchanged), a capture that fails
+// after resume leaves its rounds eager with the same output, and a reload while suspended applies
+// at once, so a submission already waiting on that adapter runs the new file. The test links with
+// LINKER:--wrap=cudaGraphLaunch,--wrap=cudaStreamEndCapture,--wrap=cudaGraphInstantiate and
+// includes this header from its one translation unit, which counts graph replays and fails
+// captures on request.
 
 #include "ninfer/engine.h"
 
@@ -32,6 +34,9 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
 inline std::atomic<unsigned> launches;
+// While set, every graph capture ends invalidated, or every instantiation runs out of memory.
+inline std::atomic<bool> fail_end_capture;
+inline std::atomic<bool> fail_instantiate;
 // EngineOptions::suspended_admission_timeout_ms of the tested Engine.
 constexpr auto kAdmissionWait = 4000ms;
 
@@ -66,6 +71,7 @@ struct Run {
     bool adapter      = false; // the pool adapter "policy"
     bool reuse        = false;
     bool logprobs     = false; // score every token with 5 alternatives
+    std::uint32_t tokens = 32;
 };
 
 struct Case {
@@ -85,19 +91,32 @@ inline std::string fingerprint(const Engine& engine) {
     throw std::runtime_error("no policy adapter");
 }
 
+// Two cold requests submitted together: a greedy one and a shorter one on the adapter, so decode
+// runs two rows, then one once the shorter finishes.
+struct Pair {
+    std::vector<TokenId> greedy, adapted;
+    bool operator==(const Pair&) const = default;
+};
+
 struct Outputs {
     std::vector<TokenId> greedy, sampled, adapted;
     // The bit patterns of the greedy run's scores: each token's log probability, then each
     // published entry's alternatives as (id, log probability).
     std::vector<std::uint32_t> scores;
+    Pair pair;
 };
 
-inline GenerationResult cold_result(Engine& engine, const Case& c, Run run) {
+// A cold run that replays graphs, or with `graphs` false one that replays none.
+inline GenerationResult cold_result(Engine& engine, const Case& c, Run run, bool graphs = true) {
     launches    = 0;
     auto result = c.submit(engine, run).wait();
-    check(!result.reused_prompt_tokens && result.generated_token_ids.size() == 32,
+    check(!result.reused_prompt_tokens && result.generated_token_ids.size() == run.tokens,
           "not a cold run");
-    check(launches >= c.min_launches(result), "decode did not replay graphs");
+    if (graphs) {
+        check(launches >= c.min_launches(result), "decode did not replay graphs");
+    } else {
+        check(launches == 0, "decode replayed a graph");
+    }
     return result;
 }
 
@@ -105,8 +124,17 @@ inline std::vector<TokenId> cold(Engine& engine, const Case& c, Run run = {}) {
     return cold_result(engine, c, run).generated_token_ids;
 }
 
-inline std::vector<std::uint32_t> scores(Engine& engine, const Case& c) {
-    const auto result = cold_result(engine, c, {.logprobs = true});
+inline Pair pair(Engine& engine, const Case& c) {
+    auto greedy  = c.submit(engine, {});
+    auto adapted = c.submit(engine, {.adapter = true, .tokens = 12});
+    Pair out{.greedy  = greedy.wait().generated_token_ids,
+             .adapted = adapted.wait().generated_token_ids};
+    check(out.greedy.size() == 32 && out.adapted.size() == 12, "the pair did not finish");
+    return out;
+}
+
+inline std::vector<std::uint32_t> scores(Engine& engine, const Case& c, bool graphs = true) {
+    const auto result = cold_result(engine, c, {.logprobs = true}, graphs);
     check(result.generated_token_logprobs.size() == 32 && !result.logprobs.empty(),
           "the greedy run was not scored");
     std::vector<std::uint32_t> bits;
@@ -312,8 +340,49 @@ inline void embedding_reload_while_suspended(Engine& engine, const std::filesyst
     fs::remove(original);
 }
 
+// Until the idle Engine has captured, or given up on, every graph of the Program resume built.
+inline void wait_for_graphs(Engine& engine) {
+    const auto deadline = Clock::now() + 120s;
+    while (engine.memory_summary().cuda_graphs_pending != 0) {
+        check(Clock::now() < deadline, "the idle Engine did not settle its graphs");
+        std::this_thread::sleep_for(20ms);
+    }
+}
+
+// After a resume, every capture fails, first when it ends and then when it is instantiated. Each
+// failure leaves its profile eager: rounds replay no graph and keep their tokens and log
+// probabilities, the idle Engine gives up on the rest and returns all the memory it set aside,
+// and serving goes on. The next resume captures again.
+inline void failed_captures(Engine& engine, const Case& c, const Outputs& out) {
+    for (auto* fault : {&fail_end_capture, &fail_instantiate}) {
+        engine.suspend();
+        *fault = true;
+        engine.resume();
+        try {
+            check(scores(engine, c, false) == out.scores, "eager log probabilities changed");
+            check(cold_result(engine, c, {.adapter = true}, false).generated_token_ids ==
+                      out.adapted,
+                  "eager adapter output changed");
+            launches = 0;
+            check(pair(engine, c) == out.pair && launches == 0, "eager pair changed");
+            wait_for_graphs(engine);
+            const auto graphs = engine.memory_summary().cuda_graph_observed_bytes;
+            std::cout << "failed captures: graphs=" << graphs << std::endl;
+            check(graphs == 0, "failed captures kept memory set aside");
+        } catch (...) {
+            *fault = false;
+            throw;
+        }
+        *fault = false;
+        engine.suspend();
+        engine.resume();
+        check(cold(engine, c) == out.greedy, "output changed once captures worked again");
+    }
+}
+
 // Four suspend/resume cycles (the second with queued work, the first with a failed resume for
-// lack of memory), then the admission waits and the reload while suspended. `pool` is the
+// lack of memory), then the failed captures, the admission waits and the reload while
+// suspended. `pool` is the
 // Engine's adapter directory holding policy.lora.ninfer; `alternate` is another adapter of the
 // same kind and profile.
 inline Outputs exercise(Engine& engine, const Case& c, const std::filesystem::path& pool,
@@ -321,9 +390,11 @@ inline Outputs exercise(Engine& engine, const Case& c, const std::filesystem::pa
     Outputs out{.greedy  = cold(engine, c),
                 .sampled = cold(engine, c, {.temperature = 0.8F}),
                 .adapted = cold(engine, c, {.adapter = true}),
-                .scores  = scores(engine, c)};
+                .scores  = scores(engine, c),
+                .pair    = pair(engine, c)};
     check(out.adapted != out.greedy && out.sampled != out.greedy,
           "prompt did not exercise adapter and sampling");
+    check(pair(engine, c) == out.pair, "the pair is not reproducible");
     std::vector<TokenId> extra;
     if (c.after_resume) { extra = c.after_resume(engine); }
     const auto stages = engine.runtime_stats().lora_stages;
@@ -392,6 +463,7 @@ inline Outputs exercise(Engine& engine, const Case& c, const std::filesystem::pa
         }
         for (const auto& slot : engine.slot_states()) { check(!slot.retained, "retained L1"); }
         check(engine.adapter_slot_states().at(0).adapter == "policy", "lost slot occupant");
+        check(pair(engine, c) == out.pair, "output of two rows decoding together changed");
         if (c.after_resume) { check(c.after_resume(engine) == extra, "resumed output changed"); }
         check(cold(engine, c) == out.greedy, "greedy output changed");
         check(scores(engine, c) == out.scores, "greedy log probabilities changed");
@@ -399,6 +471,7 @@ inline Outputs exercise(Engine& engine, const Case& c, const std::filesystem::pa
         check(cold(engine, c, {.adapter = true}) == out.adapted, "adapter output changed");
         check(engine.runtime_stats().lora_stages == stages, "adapter was restaged");
     }
+    failed_captures(engine, c, out);
     admission_wait(engine, c, out.greedy);
     reload_while_suspended(engine, c, out, pool, alternate);
     return out;
@@ -407,8 +480,29 @@ inline Outputs exercise(Engine& engine, const Case& c, const std::filesystem::pa
 } // namespace ninfer::test::suspend
 
 extern "C" cudaError_t __real_cudaGraphLaunch(cudaGraphExec_t, cudaStream_t);
+extern "C" cudaError_t __real_cudaStreamEndCapture(cudaStream_t, cudaGraph_t*);
+extern "C" cudaError_t __real_cudaGraphInstantiate(cudaGraphExec_t*, cudaGraph_t,
+                                                   unsigned long long);
 
 extern "C" cudaError_t __wrap_cudaGraphLaunch(cudaGraphExec_t graph, cudaStream_t stream) {
     ++ninfer::test::suspend::launches;
     return __real_cudaGraphLaunch(graph, stream);
+}
+
+// Ends the capture, so the stream leaves capture mode, and discards what it recorded.
+extern "C" cudaError_t __wrap_cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t* graph) {
+    const cudaError_t status = __real_cudaStreamEndCapture(stream, graph);
+    if (status != cudaSuccess || !ninfer::test::suspend::fail_end_capture) { return status; }
+    (void)cudaGraphDestroy(*graph);
+    *graph = nullptr;
+    return cudaErrorStreamCaptureInvalidated;
+}
+
+extern "C" cudaError_t __wrap_cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph,
+                                                   unsigned long long flags) {
+    if (ninfer::test::suspend::fail_instantiate) {
+        *exec = nullptr;
+        return cudaErrorMemoryAllocation;
+    }
+    return __real_cudaGraphInstantiate(exec, graph, flags);
 }

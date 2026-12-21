@@ -1249,9 +1249,15 @@ struct MemorySummary {
     std::size_t planned_slack_bytes               = 0;
     std::size_t workspace_logical_peak_bytes      = 0;
     std::size_t cuda_graph_allowance_bytes        = 0;
-    // Device memory the decode graphs hold: what capture took at startup, or after a resume the
-    // reservation still held for uncaptured graphs plus what each capture took.
+    // Device memory the decode graphs hold: the change in free device memory across the startup
+    // capture, or after a resume the memory still set aside for uncaptured graphs plus the change
+    // in free memory across each capture. Allocations by other work in the process or on the
+    // device during a capture count too.
     std::size_t cuda_graph_observed_bytes         = 0;
+    // Decode graphs a Program built by resume has neither captured nor given up on (Muse Glimmer
+    // and Qwen4). 0 means every graph is captured or runs eagerly, so the Engine captures no
+    // more until the next resume.
+    std::uint32_t cuda_graphs_pending             = 0;
     std::size_t kv_payload_bytes                  = 0;
     std::size_t text_kv_bytes                     = 0;
     std::size_t mtp_kv_bytes                      = 0;

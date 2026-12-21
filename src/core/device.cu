@@ -33,10 +33,26 @@ void destroy_event(cudaEvent_t& event) noexcept {
     }
 }
 
+thread_local unsigned cuda_error_scopes = 0;
+
 } // namespace
+
+CudaErrorScope::CudaErrorScope() noexcept { ++cuda_error_scopes; }
+
+CudaErrorScope::~CudaErrorScope() { --cuda_error_scopes; }
+
+bool cuda_context_usable(cudaStream_t stream) noexcept {
+    (void)cudaGetLastError();
+    if (cudaStreamSynchronize(stream) != cudaSuccess) { return false; }
+    return cudaPeekAtLastError() == cudaSuccess;
+}
 
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
     if (err == cudaSuccess) { return; }
+    if (cuda_error_scopes != 0) {
+        throw CudaError(err, std::string(file) + ":" + std::to_string(line) + ": " + expr + ": " +
+                                 cudaGetErrorName(err) + ": " + cudaGetErrorString(err));
+    }
     std::fprintf(stderr, "%s:%d: CUDA_CHECK(%s) failed: %s: %s\n", file, line, expr,
                  cudaGetErrorName(err), cudaGetErrorString(err));
     std::abort();

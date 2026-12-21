@@ -249,7 +249,8 @@ if(NINFER_BUILD_QWEN4_35B_A3B)
   ninfer_add_test(ninfer_qwen4_35b_a3b_suspend_real_test
     SOURCES targets/qwen4_35b_a3b/test_suspend_real.cpp
     LIBRARIES ninfer_engine CUDA::cudart)
-  target_link_options(ninfer_qwen4_35b_a3b_suspend_real_test PRIVATE LINKER:--wrap=cudaGraphLaunch)
+  target_link_options(ninfer_qwen4_35b_a3b_suspend_real_test PRIVATE
+    LINKER:--wrap=cudaGraphLaunch,--wrap=cudaStreamEndCapture,--wrap=cudaGraphInstantiate)
   set_tests_properties(ninfer_qwen4_35b_a3b_suspend_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
   # Generative LoRA: zero/linearity logits through the Program, MTP mixed batches, prefix and
@@ -587,7 +588,7 @@ if(NINFER_BUILD_MUSE_GLIMMER_1_5_30B)
     SOURCES targets/muse_glimmer_1_5_30b/test_suspend_real.cpp
     LIBRARIES ninfer_engine CUDA::cudart)
   target_link_options(ninfer_muse_glimmer_1_5_30b_suspend_real_test PRIVATE
-    LINKER:--wrap=cudaGraphLaunch)
+    LINKER:--wrap=cudaGraphLaunch,--wrap=cudaStreamEndCapture,--wrap=cudaGraphInstantiate)
   set_tests_properties(ninfer_muse_glimmer_1_5_30b_suspend_real_test PROPERTIES
     SKIP_RETURN_CODE 77)
   # Generative LoRA through the Program and the public Engine, opt-in through

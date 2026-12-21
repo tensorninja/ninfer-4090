@@ -3,12 +3,41 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <stdexcept>
+#include <string>
 
 namespace ninfer {
 
+// Aborts on a failed call, or throws CudaError while a CudaErrorScope is active on this thread.
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line);
 
 #define CUDA_CHECK(expr) ::ninfer::cuda_check((expr), #expr, __FILE__, __LINE__)
+
+class CudaError final : public std::runtime_error {
+public:
+    CudaError(cudaError_t code, const std::string& message)
+        : std::runtime_error(message), code_(code) {}
+
+    [[nodiscard]] cudaError_t code() const noexcept { return code_; }
+
+private:
+    cudaError_t code_;
+};
+
+// While one is alive on a thread, CUDA_CHECK on that thread throws CudaError instead of aborting,
+// for work that can give up a failed step and continue. Scopes nest.
+class CudaErrorScope {
+public:
+    CudaErrorScope() noexcept;
+    ~CudaErrorScope();
+    CudaErrorScope(const CudaErrorScope&)            = delete;
+    CudaErrorScope& operator=(const CudaErrorScope&) = delete;
+};
+
+// After a CUDA failure was caught: clears this thread's last error, waits for `stream` and reports
+// whether the context still works. A sticky fault, such as an illegal address or a failed launch,
+// fails every later call, so a false answer means the context cannot be used again.
+[[nodiscard]] bool cuda_context_usable(cudaStream_t stream) noexcept;
 
 struct DeviceContext {
     int device               = 0;

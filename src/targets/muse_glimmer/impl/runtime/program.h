@@ -431,6 +431,10 @@ struct ProgramHostImpl {
     std::vector<PinnedHostBuffer> checkpoint;
     PinnedTransferBuffer continuation{kContinuationTransferBytes};
     PinnedTransferBuffer exports{kContinuationTransferBytes};
+    // The device memory each decode graph executable took when the startup Program captured it,
+    // by executable (batch-major, then profile). A later Program with deferred graphs sets that
+    // much aside for each.
+    std::vector<std::size_t> graph_bytes;
 };
 
 template <class Variant>
@@ -1574,6 +1578,11 @@ public:
             ArenaMemorySummary{workspace.capacity(), workspace.used(), workspace.peak_used()};
         out.cuda_graph_allowance_bytes = graph_allowance_bytes;
         out.cuda_graph_observed_bytes  = graph_observed_bytes;
+        for (std::uint32_t batch = 1; batch <= max_concurrency && inputs.use_cuda_graph; ++batch) {
+            for (const DecodeGraphProfile& profile : graphs[batch - 1].profiles) {
+                out.cuda_graphs_pending += profile.eager || profile.executable.ready() ? 0U : 1U;
+            }
+        }
         out.kv_payload_bytes = layout.pool.payload_bytes() + layout.rings.payload_bytes() +
                                (layout.assistant ? layout.assistant->rings.payload_bytes() : 0U);
         out.text_kv_bytes              = layout.pool.payload_bytes();
@@ -2561,33 +2570,49 @@ private:
     }
 
     // Captures every decode profile of every batch size and instantiates one executable per batch
-    // size and global attention envelope (GraphCapture::Eager).
+    // size and global attention envelope (GraphCapture::Eager), and records what each took in the
+    // staging for later Programs. A failed capture throws, so the Program is not built, rather
+    // than aborting the process.
     void prepare_decode_graphs() {
-        std::size_t free_before = 0;
-        std::size_t total       = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
+        const CudaErrorScope throwing;
+        const std::size_t free_before = free_device_memory();
         plan_graph_profiles();
+        staging.graph_bytes.assign(graph_executables(), 0);
         for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
             for (std::size_t index = 0; index < graphs[batch - 1].profiles.size(); ++index) {
-                (void)capture_graph(batch, index);
+                staging.graph_bytes[graph_executable(batch, index)] = capture_graph(batch, index);
             }
         }
         device.synchronize();
-        std::size_t free_after = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
+        const std::size_t free_after = free_device_memory();
         graph_observed_bytes = free_before > free_after ? free_before - free_after : 0;
     }
 
-    // Plans every profile without capturing one and reserves each executable's share of the
-    // planned allowance until its capture (GraphCapture::Deferred). Observed bytes are then the
-    // reservation still held plus what each capture's instantiation and upload took.
+    // Plans every profile without capturing one and sets aside, best effort, what each executable
+    // took at the startup capture until its own capture (GraphCapture::Deferred). Observed bytes
+    // are then the memory still set aside plus what each capture's instantiation and upload took.
     void plan_deferred_graphs() {
         plan_graph_profiles();
-        const std::size_t count =
-            static_cast<std::size_t>(max_concurrency) * graphs[0].profiles.size();
-        graph_reservation =
-            GraphMemoryReservation(device.device, count, graph_allowance_bytes / count);
+        if (staging.graph_bytes.size() != graph_executables()) {
+            throw std::logic_error("deferred Muse Glimmer graphs need the startup capture's sizes");
+        }
+        graph_reservation    = GraphMemoryReservation(device.device, staging.graph_bytes);
         graph_observed_bytes = graph_reservation.held_bytes();
+    }
+
+    [[nodiscard]] std::size_t graph_executables() const noexcept {
+        return static_cast<std::size_t>(max_concurrency) * graphs[0].profiles.size();
+    }
+
+    [[nodiscard]] std::size_t graph_executable(std::uint32_t batch, std::size_t index) const {
+        return static_cast<std::size_t>(batch - 1U) * graphs[0].profiles.size() + index;
+    }
+
+    [[nodiscard]] static std::size_t free_device_memory() {
+        std::size_t available = 0;
+        std::size_t total     = 0;
+        CUDA_CHECK(cudaMemGetInfo(&available, &total));
+        return available;
     }
 
     void plan_graph_profiles() {
@@ -2635,12 +2660,10 @@ private:
                                 readout.reserved != family.readout.reserved)) {
             throw std::logic_error("decode graph profiles disagree on their readout");
         }
-        // Return this executable's reserved share to the driver right before it is needed.
-        graph_reservation.release_one();
-        std::size_t free_before = 0;
-        std::size_t free_after  = 0;
-        std::size_t total       = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
+        // Hand this executable's share back to the driver right before it is instantiated, with
+        // nothing in between, and count the share as freed in what the executable took.
+        const std::size_t free_before = free_device_memory();
+        const std::size_t released    = graph_reservation.release(graph_executable(batch, index));
         profile.executable.instantiate(profile.definition);
         // Both switch sides are enabled after instantiation; a round starts on the base.
         if (!profile.definition.switch_nodes().empty()) {
@@ -2648,26 +2671,29 @@ private:
         }
         profile.adapters = false;
         profile.executable.upload(device.stream);
-        CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
-        family.readout  = readout;
-        family.captured = true;
-        return free_before > free_after ? free_before - free_after : 0;
+        const std::size_t free_after = free_device_memory();
+        family.readout               = readout;
+        family.captured              = true;
+        return free_before + released > free_after ? free_before + released - free_after : 0;
     }
 
-    // capture_graph for a Deferred Program, between rounds or at a round's launch. A failure
-    // captures nothing, returns the profile's reserved share and marks it eager until the next
-    // Program: its rounds run the same body eagerly over the same envelope.
+    // capture_graph for a Deferred Program, between rounds or at a round's launch. A failed CUDA
+    // call throws here rather than aborting. When the context still works, the failure captures
+    // nothing, returns the profile's share and marks the profile eager until the next Program:
+    // its rounds run the same body eagerly over the same envelope. After a sticky fault the error
+    // propagates and fails the Engine.
     void capture_deferred(std::uint32_t batch, std::size_t index) {
         DecodeGraphProfile& profile = graphs[batch - 1].profiles[index];
-        const std::size_t held      = graph_reservation.held_bytes();
         try {
+            const CudaErrorScope throwing;
             graph_instantiated_bytes += capture_graph(batch, index);
         } catch (const std::exception&) {
-            (void)cudaGetLastError();
             profile.executable.reset();
             profile.definition.reset();
+            (void)graph_reservation.release(graph_executable(batch, index));
+            graph_observed_bytes = graph_reservation.held_bytes() + graph_instantiated_bytes;
+            if (!cuda_context_usable(device.stream)) { throw; }
             profile.eager = true;
-            if (graph_reservation.held_bytes() == held) { graph_reservation.release_one(); }
         }
         graph_observed_bytes = graph_reservation.held_bytes() + graph_instantiated_bytes;
     }

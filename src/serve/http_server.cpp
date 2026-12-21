@@ -1282,6 +1282,7 @@ void HttpServer::handle_telemetry(const httplib::Request&, httplib::Response& re
           {"dflash_kv_bytes", memory.dflash_kv_bytes},
           {"replay_records_bytes", memory.replay_records_bytes},
           {"cuda_graph_observed_bytes", memory.cuda_graph_observed_bytes},
+          {"cuda_graphs_pending", memory.cuda_graphs_pending},
           {"cuda_graph_allowance_bytes", memory.cuda_graph_allowance_bytes},
           {"available_after_startup_bytes", memory.available_after_startup_bytes},
           {"available_after_weights_bytes", memory.available_after_weights_bytes},

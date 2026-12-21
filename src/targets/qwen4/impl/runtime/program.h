@@ -1225,6 +1225,10 @@ struct ProgramHostImpl {
     std::vector<PinnedHostBuffer> checkpoint;
     PinnedTransferBuffer continuation{kContinuationTransferBytes};
     PinnedTransferBuffer exports{kContinuationTransferBytes};
+    // The device memory each decode graph executable took when the startup Program instantiated
+    // and uploaded it, by topology in the order of each class's first profile. A later Program
+    // with deferred graphs sets that much aside for each.
+    std::vector<std::size_t> graph_bytes;
 };
 
 template <class Variant>
@@ -2379,6 +2383,10 @@ public:
         out.text_kv_bytes              = layout.kv.payload_bytes();
         out.cuda_graph_allowance_bytes = graph_allowance_bytes;
         out.cuda_graph_observed_bytes  = graph_observed_bytes;
+        for (std::size_t index = 0; index < graph_eager.size(); ++index) {
+            out.cuda_graphs_pending +=
+                graph_eager[index] || graphs.profiles[index].definition.ready() ? 0U : 1U;
+        }
         // The adapter bank lives in a package-owned arena outside `weights`; zero without a pool.
         out.lora_bank_bytes =
             model.lora ? static_cast<std::size_t>(model.lora->device_bytes) : std::size_t{0};
@@ -2550,11 +2558,11 @@ public:
     std::int32_t mtp_calls = 0; // MtpCallIo entries the current prefill step has staged
 
     std::size_t graph_observed_bytes = 0;
-    // Deferred capture (plan_deferred_graphs): each uncaptured topology's share of the allowance,
-    // the topology classes whose share was released, what instantiations took, and the profiles
-    // whose capture failed.
+    // Deferred capture (plan_deferred_graphs): the memory set aside for each uncaptured topology,
+    // the topology classes in reservation order, what instantiations took, and the profiles whose
+    // capture failed.
     GraphMemoryReservation graph_reservation;
-    std::vector<std::uint32_t> graph_released;
+    std::vector<std::uint32_t> graph_classes;
     std::size_t graph_instantiated_bytes = 0;
     std::vector<bool> graph_eager;
     // The readout of the decode or MTP round of B rows, recorded where the round body (eager, or
@@ -4526,8 +4534,11 @@ private:
     // Captures one definition per exact batch size and context profile and instantiates one
     // executable per batch size and topology class. Capture rows own one private KV page each,
     // repeated across their block-table row so every representative address is valid; they are
-    // released afterwards and a request rebinds its row on admission.
+    // released afterwards and a request rebinds its row on admission. Records what each executable
+    // took in the staging for later Programs. A failed CUDA call throws, so the Program is not
+    // built, rather than aborting the process.
     void prepare_decode_graphs() {
+        const CudaErrorScope throwing;
         PagedKVPool& pool = kv->pool();
         if (pool.page_group_count() < max_concurrency) {
             throw std::invalid_argument("Qwen4 KV cannot provide one page per concurrent request");
@@ -4597,7 +4608,7 @@ private:
             capture_round(profile.definition, static_cast<std::int32_t>(profile.batch_size),
                           static_cast<std::int32_t>(profile.max_execution_frontier) + 1, false);
         }
-        instantiate_graph_family(graphs, "Qwen4 decode", device, prepare);
+        staging.graph_bytes = instantiate_graph_family(graphs, "Qwen4 decode", device, prepare);
         device.synchronize();
         std::size_t free_after = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
@@ -4627,53 +4638,68 @@ private:
         graph_eager.assign(graphs.profiles.size(), false);
     }
 
-    // Plans every profile without capturing one and reserves each executable's share of the
-    // planned allowance until its first profile is captured (GraphCapture::Deferred). Observed
-    // bytes are then the reservation still held plus what each instantiation and upload took.
-    // The context outlived the startup Program, so the warm round and the smoke replays of
-    // prepare_decode_graphs have nothing left to load or prove.
+    // Plans every profile without capturing one and sets aside, best effort, what each
+    // topology's executable took at the startup capture until its first profile is captured
+    // (GraphCapture::Deferred). Observed bytes are then the memory still set aside plus what each
+    // instantiation and upload took. The context outlived the startup Program, so the warm round
+    // and the smoke replays of prepare_decode_graphs have nothing left to load or prove.
     void plan_deferred_graphs() {
         plan_graph_profiles();
-        std::vector<std::uint32_t> classes;
+        graph_classes.clear();
         for (const DecodeGraphProfile& profile : graphs.profiles) {
-            if (std::find(classes.begin(), classes.end(), profile.topology_class) ==
-                classes.end()) {
-                classes.push_back(profile.topology_class);
+            if (std::find(graph_classes.begin(), graph_classes.end(), profile.topology_class) ==
+                graph_classes.end()) {
+                graph_classes.push_back(profile.topology_class);
             }
         }
-        graphs.topologies.reserve(classes.size());
-        graph_reservation    = GraphMemoryReservation(device.device, classes.size(),
-                                                      graph_allowance_bytes / classes.size());
+        if (staging.graph_bytes.size() != graph_classes.size()) {
+            throw std::logic_error("deferred Qwen4 graphs need the startup capture's sizes");
+        }
+        graphs.topologies.reserve(graph_classes.size());
+        graph_reservation    = GraphMemoryReservation(device.device, staging.graph_bytes);
         graph_observed_bytes = graph_reservation.held_bytes();
+    }
+
+    // The reservation index of `topology_class`.
+    [[nodiscard]] std::size_t graph_topology(std::uint32_t topology_class) const {
+        return static_cast<std::size_t>(
+            std::find(graph_classes.begin(), graph_classes.end(), topology_class) -
+            graph_classes.begin());
+    }
+
+    [[nodiscard]] static std::size_t free_device_memory() {
+        std::size_t available = 0;
+        std::size_t total     = 0;
+        CUDA_CHECK(cudaMemGetInfo(&available, &total));
+        return available;
     }
 
     // Captures profile `index` of a Deferred Program, between rounds or at a round's launch,
     // and instantiates its topology's executable from it when it is the topology's first; a
     // later profile of the topology installs through an update at its launch, as every profile
-    // change does. A failure captures nothing and marks the profile eager until the next
-    // Program: its rounds then run the same body eagerly over the same context profile. A
-    // topology's share, once released, stays released.
+    // change does. A failed CUDA call throws here rather than aborting. When the context still
+    // works, the failure captures nothing and marks the profile eager until the next Program:
+    // its rounds then run the same body eagerly over the same context profile. The topology's
+    // memory goes back to the driver once no profile that could still instantiate it remains.
+    // After a sticky fault the error propagates and fails the Engine.
     void capture_deferred(std::size_t index) {
         DecodeGraphProfile& profile = graphs.profiles[index];
+        const auto instantiated     = [&] {
+            return std::any_of(graphs.topologies.begin(), graphs.topologies.end(),
+                                   [&](const DecodeGraphTopology& topology) {
+                                   return topology.topology_class == profile.topology_class;
+                               });
+        };
         try {
+            const CudaErrorScope throwing;
             capture_round(profile.definition, static_cast<std::int32_t>(profile.batch_size),
                           static_cast<std::int32_t>(profile.max_execution_frontier) + 1, false);
-            const bool exists =
-                std::any_of(graphs.topologies.begin(), graphs.topologies.end(),
-                            [&](const DecodeGraphTopology& topology) {
-                                return topology.topology_class == profile.topology_class;
-                            });
-            if (!exists) {
-                // Hand the executable's reserved share back right before it is needed.
-                if (std::find(graph_released.begin(), graph_released.end(),
-                              profile.topology_class) == graph_released.end()) {
-                    graph_reservation.release_one();
-                    graph_released.push_back(profile.topology_class);
-                }
-                std::size_t free_before = 0;
-                std::size_t free_after  = 0;
-                std::size_t total       = 0;
-                CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
+            if (!instantiated()) {
+                // Hand the executable's share back to the driver right before it is instantiated,
+                // with nothing in between, and count the share as freed in what it took.
+                const std::size_t free_before = free_device_memory();
+                const std::size_t released =
+                    graph_reservation.release(graph_topology(profile.topology_class));
                 DecodeGraphExecutable executable;
                 executable.instantiate(profile.definition);
                 // Instantiation enables every node; the switch starts off.
@@ -4681,19 +4707,30 @@ private:
                     executable.set_switch(profile.definition.switch_nodes(), false);
                 }
                 executable.upload(device.stream);
-                CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
+                const std::size_t free_after  = free_device_memory();
                 DecodeGraphTopology& topology = graphs.topologies.emplace_back();
                 topology.topology_class       = profile.topology_class;
                 topology.executable           = std::move(executable);
                 topology.installed_profile    = index;
                 topology.instantiated_profile = index;
                 topology.switch_on            = false;
-                graph_instantiated_bytes += free_before > free_after ? free_before - free_after : 0;
+                graph_instantiated_bytes +=
+                    free_before + released > free_after ? free_before + released - free_after : 0;
             }
         } catch (const std::exception&) {
-            (void)cudaGetLastError();
             profile.definition.reset();
             graph_eager[index] = true;
+            bool candidate     = false; // an uncaptured profile that could still instantiate it
+            for (std::size_t other = 0; other < graphs.profiles.size(); ++other) {
+                candidate = candidate ||
+                            (graphs.profiles[other].topology_class == profile.topology_class &&
+                             !graph_eager[other] && !graphs.profiles[other].definition.ready());
+            }
+            if (!instantiated() && !candidate) {
+                (void)graph_reservation.release(graph_topology(profile.topology_class));
+            }
+            graph_observed_bytes = graph_reservation.held_bytes() + graph_instantiated_bytes;
+            if (!cuda_context_usable(device.stream)) { throw; }
         }
         graph_observed_bytes = graph_reservation.held_bytes() + graph_instantiated_bytes;
     }

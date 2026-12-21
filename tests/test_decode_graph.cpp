@@ -121,6 +121,46 @@ int main() {
             failures += expect_value(switched, replicate(values[step.profile][step.on ? 2 : 1]),
                                      step.label);
         }
+
+        // Under a CudaErrorScope a failed call throws, and the context stays usable after a
+        // failure that is not sticky.
+        try {
+            const ninfer::CudaErrorScope throwing;
+            CUDA_CHECK(cudaErrorMemoryAllocation);
+            std::cerr << "CUDA_CHECK did not throw under a CudaErrorScope\n";
+            ++failures;
+        } catch (const ninfer::CudaError& error) {
+            if (error.code() != cudaErrorMemoryAllocation ||
+                !ninfer::cuda_context_usable(device.stream)) {
+                std::cerr << "CudaError lost its code or the context\n";
+                ++failures;
+            }
+        }
+
+        // Shares are rounded up over the running total, not one by one: with 2 MiB granules,
+        // 1, 1, 1 and 10 MiB plus an eighth each cover 2, 4, 4 and 16 MiB in total.
+        {
+            constexpr std::size_t kMiB = std::size_t{1} << 20U;
+            const std::size_t bytes[]  = {kMiB, kMiB, kMiB, 10 * kMiB};
+            ninfer::GraphMemoryReservation reservation(device.device, bytes);
+            if (reservation.held_bytes() != 16 * kMiB || reservation.release(2) != 0 ||
+                reservation.release(0) != 2 * kMiB || reservation.release(0) != 0 ||
+                reservation.release(3) != 12 * kMiB || reservation.held_bytes() != 2 * kMiB) {
+                std::cerr << "graph memory reservation shares are wrong\n";
+                ++failures;
+            }
+        }
+        // More than the device has: the reservation holds what it got and does not throw.
+        {
+            const std::size_t bytes[] = {std::size_t{64} << 20U, 2 * device.total_vram(),
+                                         std::size_t{64} << 20U};
+            ninfer::GraphMemoryReservation reservation(device.device, bytes);
+            if (reservation.held_bytes() != (std::size_t{72} << 20U) ||
+                reservation.release(1) != 0 || reservation.release(2) != 0) {
+                std::cerr << "a reservation the device cannot hold is not kept partially\n";
+                ++failures;
+            }
+        }
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "decode graph test failed: " << error.what() << '\n';

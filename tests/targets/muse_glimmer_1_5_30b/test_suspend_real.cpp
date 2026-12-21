@@ -35,7 +35,7 @@ ChatMessage user(std::string text) {
 
 RequestOptions options(Run run) {
     RequestOptions options;
-    options.execution.requested_output_tokens = 32;
+    options.execution.requested_output_tokens = run.tokens;
     options.execution.sampling.temperature    = run.temperature;
     options.execution.sampling.seed           = 713;
     options.execution.allow_prefix_reuse      = run.reuse;

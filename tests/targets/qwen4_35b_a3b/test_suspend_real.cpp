@@ -26,7 +26,7 @@ GenerationHandle submit(Engine& engine, Run run) {
          .parts = {{.text = "Explain how a printing press works in five detailed paragraphs."}}});
     input.options.enable_thinking = false;
     RequestOptions options;
-    options.execution.requested_output_tokens = 32;
+    options.execution.requested_output_tokens = run.tokens;
     options.execution.sampling.temperature    = run.temperature;
     options.execution.sampling.seed           = 713;
     options.execution.allow_prefix_reuse      = run.reuse;
