@@ -492,16 +492,16 @@ public:
         std::unique_lock readers(executor_mutex);
         executor = visit_target<Executor>(active, [&](auto& instance) -> Executor {
             using Instance = std::remove_cvref_t<decltype(instance)>;
-            auto worker    = std::make_unique<runtime::ConcurrentExecutor<Instance>>(
-                instance, options, routes, ingress, cache.get());
+            // The sink is set before the worker starts, so neither waits on the other.
+            runtime::EvictionSink sink;
             if (options.auto_save_evicted) {
-                worker->set_eviction_sink(
-                    slot_model_binding(load),
-                    [this](std::string path, runtime::RetainedSessionSnapshot&& snapshot) {
-                        enqueue_write(std::move(path), std::move(snapshot));
-                    });
+                sink.model_binding = slot_model_binding(load);
+                sink.write = [this](std::string path, runtime::RetainedSessionSnapshot&& snapshot) {
+                    enqueue_write(std::move(path), std::move(snapshot));
+                };
             }
-            return worker;
+            return std::make_unique<runtime::ConcurrentExecutor<Instance>>(
+                instance, options, routes, ingress, cache.get(), std::move(sink));
         });
     }
 

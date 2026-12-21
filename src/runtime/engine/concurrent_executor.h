@@ -190,6 +190,14 @@ struct Ingress {
     }
 };
 
+// The auto-save sink: the model binding save_retained_lane needs, and a consumer that receives
+// (path, snapshot) for each spilled session and writes the file off-thread. Empty without
+// auto-save.
+struct EvictionSink {
+    std::string model_binding;
+    std::function<void(std::string, RetainedSessionSnapshot&&)> write;
+};
+
 template <class Instance>
 class ConcurrentExecutor {
     struct Request;
@@ -231,7 +239,7 @@ public:
     // through it.
     ConcurrentExecutor(Instance& instance, const EngineOptions& options,
                        const std::vector<LoraAdapterInfo>& adapters, Ingress& ingress,
-                       cache::ContinuationCache* cache)
+                       cache::ContinuationCache* cache, EvictionSink eviction_sink = {})
         : instance_(instance), ingress_(ingress), max_concurrency_(options.max_concurrency),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
@@ -250,7 +258,7 @@ public:
           l1_idle_ttl_(std::chrono::seconds(options.continuation_cache.l1_idle_ttl_seconds)),
           publication_l2_ttl_(std::chrono::seconds(options.continuation_cache.l2_idle_ttl_seconds)),
           publication_l3_ttl_(std::chrono::seconds(options.continuation_cache.l3_idle_ttl_seconds)),
-          power_meter_(options.device) {
+          power_meter_(options.device), eviction_sink_(std::move(eviction_sink)) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
             throw std::invalid_argument("concurrent executor bounds are invalid");
@@ -766,15 +774,6 @@ public:
             publish_runtime_stats();
         }
         return tokens;
-    }
-
-    // Installs the auto-save sink: the model binding save_retained_lane needs, and a consumer
-    // that receives (path, snapshot) for each spilled session and writes the file off-thread.
-    void set_eviction_sink(std::string model_binding,
-                           std::function<void(std::string, RetainedSessionSnapshot&&)> sink) {
-        std::scoped_lock lock(execution_mutex_);
-        eviction_model_binding_ = std::move(model_binding);
-        eviction_sink_          = std::move(sink);
     }
 
     // Truthful per-lane occupancy: an active request's prompt size, or the retained session's
@@ -1628,13 +1627,14 @@ private:
     // on the Engine's writer thread through the sink. Only sessions bound to a slot file are
     // spilled, and a spill failure never blocks the eviction itself.
     void spill_retained_lane(std::uint32_t lane) noexcept {
-        if (!auto_save_evicted_ || !eviction_sink_ || lane >= kMaximumConcurrency) { return; }
+        if (!auto_save_evicted_ || !eviction_sink_.write || lane >= kMaximumConcurrency) { return; }
         if (lane_session_path_[lane].empty() || !instance_.program->has_retained_lane(lane)) {
             return;
         }
         try {
-            auto snapshot = instance_.program->save_retained_lane(lane, eviction_model_binding_);
-            eviction_sink_(lane_session_path_[lane], std::move(snapshot));
+            auto snapshot =
+                instance_.program->save_retained_lane(lane, eviction_sink_.model_binding);
+            eviction_sink_.write(lane_session_path_[lane], std::move(snapshot));
         } catch (...) {
             // The session was going to be destroyed either way; losing the spill costs the
             // client one cold prefill, exactly the pre-feature behavior.
@@ -5191,8 +5191,8 @@ private:
     // Slot file each lane's resident session was last saved to or restored from; empty means
     // unbound. Guarded by execution_mutex_ like the lane state it describes.
     std::array<std::string, kMaximumConcurrency> lane_session_path_{};
-    std::string eviction_model_binding_;
-    std::function<void(std::string, RetainedSessionSnapshot&&)> eviction_sink_;
+    // Set before the worker starts and never changed.
+    EvictionSink eviction_sink_;
     Stop stop_     = Stop::None;
     bool failed_   = false;
     std::thread worker_;
