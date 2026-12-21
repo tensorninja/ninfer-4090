@@ -6,7 +6,10 @@
 //
 // Needs NINFER_MUSE_GLIMMER_WEIGHTS (an artifact with the assistant and Vision) and
 // NINFER_MUSE_GLIMMER_LORA_POOL holding strong.lora.ninfer and zero.lora.ninfer, the adapter the
-// suspended reload swaps in; skips otherwise.
+// suspended reload swaps in; skips otherwise. With NINFER_MUSE_GLIMMER_EMBEDDING_FIXTURES, a
+// directory holding embedding.lora.ninfer, reframed.lora.ninfer (other default instruction and
+// Matryoshka widths) and retrained.lora.ninfer (same metadata, another head), it also reloads an
+// embedding adapter while an embedding request waits.
 
 #include "../suspend_real_checks.h"
 
@@ -97,6 +100,10 @@ int main() {
     const auto dir = fs::temp_directory_path() / ("ninfer-suspend-" + std::to_string(getpid()));
     check(fs::create_directory(dir), "test directory exists");
     fs::copy_file(fs::path(pool) / "strong.lora.ninfer", dir / "policy.lora.ninfer");
+    const auto* embedding = std::getenv("NINFER_MUSE_GLIMMER_EMBEDDING_FIXTURES");
+    if (embedding) {
+        fs::copy_file(fs::path(embedding) / "embedding.lora.ninfer", dir / "embedding.lora.ninfer");
+    }
     EngineOptions options;
     options.artifact_path                  = weights;
     options.lora.directory                 = dir;
@@ -115,6 +122,10 @@ int main() {
     check(engine.load_summary().vision_mode == VisionMode::Dynamic, "Vision is not dynamic");
     check(!engine.weight_table().empty(), "Muse exposes no weight table");
     (void)exercise(engine, kCase, dir, fs::path(pool) / "zero.lora.ninfer");
+    if (embedding) {
+        embedding_reload_while_suspended(engine, dir, fs::path(embedding) / "reframed.lora.ninfer",
+                                         fs::path(embedding) / "retrained.lora.ninfer");
+    }
     bool refused = false;
     try {
         engine.suspend(true);

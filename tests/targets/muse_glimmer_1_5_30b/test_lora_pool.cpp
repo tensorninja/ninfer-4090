@@ -11,8 +11,11 @@
 //     zero when a lower-rank adapter is staged into a wider bank;
 //   - restaging must leave no residue of the slot's previous occupant.
 //
-// All three produce plausible output when wrong, so a text-level check cannot see them. The test
-// never loads the base model and needs two slabs of device memory.
+// Staging an entry whose file changed on disk without a reload, or can no longer be read, fails
+// with RequestError(AdapterUnavailable), and the entry stages again once its file is back.
+//
+// The first three produce plausible output when wrong, so a text-level check cannot see them. The
+// test never loads the base model and needs two slabs of device memory.
 #include "targets/muse_glimmer_1_5_30b/impl/load/lora_bindings.h"
 
 #include "runtime/lora/bank.h"
@@ -89,6 +92,14 @@ public:
         std::filesystem::create_symlink(std::filesystem::absolute(path),
                                         root_ / (std::string(name) + ".lora.ninfer"));
         return *this;
+    }
+
+    void repoint(const char* name, const char* path) {
+        const auto link = root_ / (std::string(name) + ".lora.ninfer");
+        std::filesystem::remove(link);
+        if (path != nullptr) {
+            std::filesystem::create_symlink(std::filesystem::absolute(path), link);
+        }
     }
 
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return root_; }
@@ -287,6 +298,24 @@ int main() {
     bank.stage(1, 0, device);
     check(read_slot(bank, 1) == narrow_first,
           "restaging leaves no residue of the previous occupant");
+
+    const auto unavailable = [&](const std::string& what) {
+        try {
+            bank.prepare(0);
+        } catch (const ninfer::RequestError& error) {
+            check(error.kind() == ninfer::RequestErrorKind::AdapterUnavailable, what);
+            std::cout << "  " << error.what() << '\n';
+            return;
+        }
+        check(false, what);
+    };
+    pool.repoint("narrow", wide);
+    unavailable("a file changed without a reload fails staging as AdapterUnavailable");
+    pool.repoint("narrow", nullptr);
+    unavailable("a missing file fails staging as AdapterUnavailable");
+    pool.repoint("narrow", narrow);
+    bank.stage(1, 0, device);
+    check(read_slot(bank, 1) == narrow_first, "the restored file stages again");
     std::cout << "  staging: " << bank.stage_count() << " stages, "
               << (bank.stage_seconds() / static_cast<double>(bank.stage_count())) * 1e3
               << " ms each\n";

@@ -197,16 +197,10 @@ def free_port():
         return probe.getsockname()[1]
 
 
-def chat(url):
-    body = {
-        "model": "test",
-        "messages": [{"role": "user", "content": "Name three rivers in Europe."}],
-        "max_tokens": 24,
-        "temperature": 0.0,
-    }
+def post(url, path, body=None, stream=False):
     request = urllib.request.Request(
-        url + "/v1/chat/completions",
-        data=json.dumps(body).encode(),
+        url + path,
+        data=json.dumps(body or {}).encode(),
         headers={"Content-Type": "application/json"},
     )
     try:
@@ -216,10 +210,28 @@ def chat(url):
         return error.code, error.read()
 
 
-def test_serve_suspended_admission(engine):
+def chat(url, model="test", stream=False):
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Name three rivers in Europe."}],
+        "max_tokens": 24,
+        "temperature": 0.0,
+        "stream": stream,
+    }
+    return post(url, "/v1/chat/completions", body)
+
+
+def error_code(status, body):
+    return status, json.loads(body)["error"]["code"]
+
+
+def test_serve_suspended_admission(engine, tmp_path):
     """ninfer.serve on its own Muse Engine (after the shared fixture's Engine closes) in the
     training configuration: a request made while suspended waits and completes after resume, and
-    the owner status passes through without a `mode`."""
+    the owner status passes through without a `mode`. With an adapter pool, an HTTP reload while a
+    request on that adapter waits applies at once, and an adapter file changed without a reload,
+    or removed, fails the request that stages it with 409 `adapter_unavailable` (an SSE error
+    event on a stream that has already started)."""
     import gc
 
     import ninfer
@@ -238,6 +250,9 @@ def test_serve_suspended_admission(engine):
     ]
     if CACHE_DIR:
         argv += ["--continuation-cache-dir", CACHE_DIR]
+    if LORA_POOL:
+        shutil.copyfile(Path(LORA_POOL) / "strong.lora.ninfer", tmp_path / "policy.lora.ninfer")
+        argv += ["--lora-dir", str(tmp_path), "--lora-slots", "1"]
     with ninfer.serve(argv) as server, concurrent.futures.ThreadPoolExecutor(2) as threads:
         url, shared = server.url, server.engine
         status, expected = chat(url)
@@ -258,4 +273,49 @@ def test_serve_suspended_admission(engine):
         print(f"\nresume and waiting request: {time.monotonic() - started:.2f} s")
         assert status == 200, body
         assert json.loads(body)["choices"][0]["message"] == expected
+        if LORA_POOL:
+            check_served_reload(url, shared, threads, tmp_path, expected)
         server.stop()
+
+
+def check_served_reload(url, shared, threads, pool, expected):
+    path = pool / "policy.lora.ninfer"
+
+    def replace(name):
+        shutil.copyfile(Path(LORA_POOL) / f"{name}.lora.ninfer", pool / "replacement.tmp")
+        (pool / "replacement.tmp").replace(path)
+
+    status, body = chat(url, "test-policy")
+    assert status == 200, body
+    assert json.loads(body)["choices"][0]["message"] != expected
+
+    # The zero adapter adds nothing, so the waiter's answer is the base model's.
+    shared.suspend()
+    waiting = threads.submit(chat, url, "test-policy")
+    assert shared.wait_demand(10.0)
+    replace("zero")
+    started = time.monotonic()
+    status, body = post(url, "/v1/adapters/test-policy/reload")
+    assert status == 200, body
+    assert time.monotonic() - started < 2.0 and shared.suspended and shared.demand() == 1
+    shared.resume()
+    status, body = waiting.result()
+    assert status == 200, body
+    assert json.loads(body)["choices"][0]["message"] == expected
+
+    # A suspended reload to other bytes empties the one slot (a serving one restages it at once),
+    # so the next request stages the file.
+    shared.suspend()
+    replace("strong")
+    status, body = post(url, "/v1/adapters/test-policy/reload")
+    assert status == 200, body
+    replace("zero")  # without a reload
+    shared.resume()
+    assert error_code(*chat(url, "test-policy")) == (409, "adapter_unavailable")
+    status, body = chat(url, "test-policy", stream=True)
+    assert status == 200 and b"adapter_unavailable" in body, body
+    path.unlink()
+    assert error_code(*chat(url, "test-policy")) == (409, "adapter_unavailable")
+    replace("strong")
+    status, body = chat(url, "test-policy")
+    assert status == 200, body

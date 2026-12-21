@@ -199,8 +199,89 @@ inline void reload_while_suspended(Engine& engine, const Case& c, const Outputs&
     check(engine.reload_adapter("policy").fingerprint == before,
           "original fingerprint not restored");
     engine.resume();
+    // The reload emptied the slot, so the next request stages the file: one changed on disk
+    // without a reload, or one that cannot be read, fails that request alone.
+    const auto adapter_unavailable = [&](const char* what) {
+        try {
+            c.submit(engine, {.adapter = true}).wait();
+        } catch (const RequestError& error) {
+            check(error.kind() == RequestErrorKind::AdapterUnavailable, what);
+            std::cout << "adapter unavailable: " << error.what() << std::endl;
+            return;
+        }
+        throw std::runtime_error(what);
+    };
+    replace(alternate);
+    adapter_unavailable("a file changed without a reload was staged");
+    fs::remove(policy);
+    adapter_unavailable("a missing file was staged");
+    replace(original);
     check(cold(engine, c, {.adapter = true}) == out.adapted, "original adapter output changed");
     check(cold(engine, c) == out.greedy, "base output changed by the reloads");
+    fs::remove(original);
+}
+
+// An embedding request on the pool's adapter "embedding" waits while the Engine is suspended. Its
+// width and instruction come from the adapter's startup metadata, so a reload that changes the
+// metadata (`reframed`: another default instruction and Matryoshka widths) is refused with
+// ProfileMismatch at once and leaves the waiter alone; a reload with the same metadata
+// (`retrained`: another head) applies at once, and the waiter runs it after resume. `pool` holds
+// embedding.lora.ninfer; the original bytes are restored before returning.
+inline void embedding_reload_while_suspended(Engine& engine, const std::filesystem::path& pool,
+                                             const std::filesystem::path& reframed,
+                                             const std::filesystem::path& retrained) {
+    namespace fs        = std::filesystem;
+    const auto file     = pool / "embedding.lora.ninfer";
+    const auto original = pool / "embedding.original";
+    const auto replace  = [&](const fs::path& source) {
+        fs::copy_file(source, pool / "embedding.tmp", fs::copy_options::overwrite_existing);
+        fs::rename(pool / "embedding.tmp", file);
+    };
+    const auto embed = [&] {
+        EmbeddingInput input{.items = {{.parts = {{.text = "A printing press presses inked type "
+                                                           "onto paper."}}}}};
+        return engine.submit_embedding(engine.prepare_embedding(std::move(input)),
+                                       {.adapter = "embedding"});
+    };
+    fs::copy_file(file, original, fs::copy_options::overwrite_existing);
+    const auto before = embed().wait();
+    check(before.embeddings.size() == 1 && before.embeddings[0].size() == before.dimensions,
+          "embedding before the reload");
+
+    engine.suspend();
+    EmbeddingResult waited;
+    std::exception_ptr failure;
+    std::thread waiter([&] {
+        try {
+            waited = embed().wait();
+        } catch (...) { failure = std::current_exception(); }
+    });
+    check(engine.wait_demand(2000ms), "the waiting embedding raised no demand");
+    replace(reframed);
+    bool refused = false;
+    try {
+        (void)engine.reload_adapter("embedding");
+    } catch (const AdapterReloadError& error) {
+        std::cout << "reframed reload: " << error.what() << std::endl;
+        refused = error.reason() == AdapterReloadFailure::ProfileMismatch;
+    }
+    check(refused && engine.suspended() && engine.demand() == 1,
+          "a reload that changes embedding metadata was not refused at once");
+    replace(retrained);
+    (void)engine.reload_adapter("embedding");
+    check(engine.suspended() && engine.demand() == 1, "the embedding reload waited for resume");
+    engine.resume();
+    waiter.join();
+    if (failure) { std::rethrow_exception(failure); }
+    check(waited.dimensions == before.dimensions && waited.embeddings.size() == 1 &&
+              waited.embeddings != before.embeddings,
+          "the waiting embedding did not run the reloaded adapter at its startup width");
+    check(embed().wait().embeddings == waited.embeddings,
+          "the waiting embedding differs from a fresh one");
+
+    replace(original);
+    (void)engine.reload_adapter("embedding");
+    check(embed().wait().embeddings == before.embeddings, "original embedding not restored");
     fs::remove(original);
 }
 
