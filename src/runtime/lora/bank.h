@@ -264,11 +264,17 @@ public:
     void stage(std::uint32_t slot, std::size_t index, DeviceContext& device);
     // Two-phase form used by admission: all file access, fingerprint verification and host
     // assembly happen before retained lanes are displaced; commit is only the bounded upload.
+    // A file that cannot be read or no longer matches the entry's fingerprint fails the
+    // selecting request with RequestErrorKind::AdapterUnavailable.
     void prepare(std::size_t index);
     void commit(std::uint32_t slot, DeviceContext& device);
     [[nodiscard]] Replacement prepare_reload(std::size_t index) const;
     void replace(std::uint32_t slot, std::size_t index, Replacement& replacement,
                  DeviceContext& device);
+    // Adopts a validated replacement while no Program executes against the bank (a suspended
+    // Engine): the entry and its fingerprint change at once, and the slot that held the previous
+    // bytes is emptied, so the next selection stages the new file.
+    void replace_idle(std::size_t index, Replacement& replacement);
     [[nodiscard]] LoraAdapterInfo describe(const PoolEntry& entry) const;
 
     [[nodiscard]] std::uint64_t stage_count() const noexcept { return stage_count_; }
@@ -278,6 +284,7 @@ public:
 private:
     void assemble(unsigned char* slab, const PoolEntry& entry,
                   const artifact::Reader& reader) const;
+    void adopt(std::size_t index, PoolEntry&& entry);
 
     PoolSpec spec_;
     std::vector<PoolEntry> pool_;

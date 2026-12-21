@@ -5,7 +5,8 @@
 // weights.
 //
 // Needs NINFER_MUSE_GLIMMER_WEIGHTS (an artifact with the assistant and Vision) and
-// NINFER_MUSE_GLIMMER_LORA_POOL holding strong.lora.ninfer; skips otherwise.
+// NINFER_MUSE_GLIMMER_LORA_POOL holding strong.lora.ninfer and zero.lora.ninfer, the adapter the
+// suspended reload swaps in; skips otherwise.
 
 #include "../suspend_real_checks.h"
 
@@ -88,7 +89,8 @@ const Case kCase{
 int main() {
     const auto* weights = std::getenv("NINFER_MUSE_GLIMMER_WEIGHTS");
     const auto* pool    = std::getenv("NINFER_MUSE_GLIMMER_LORA_POOL");
-    if (!weights || !pool || !fs::exists(fs::path(pool) / "strong.lora.ninfer")) {
+    if (!weights || !pool || !fs::exists(fs::path(pool) / "strong.lora.ninfer") ||
+        !fs::exists(fs::path(pool) / "zero.lora.ninfer")) {
         std::cout << "SKIP: NINFER_MUSE_GLIMMER_WEIGHTS and NINFER_MUSE_GLIMMER_LORA_POOL\n";
         return 77;
     }
@@ -112,7 +114,7 @@ int main() {
     Engine engine(options);
     check(engine.load_summary().vision_mode == VisionMode::Dynamic, "Vision is not dynamic");
     check(!engine.weight_table().empty(), "Muse exposes no weight table");
-    (void)exercise(engine, kCase);
+    (void)exercise(engine, kCase, dir, fs::path(pool) / "zero.lora.ninfer");
     bool refused = false;
     try {
         engine.suspend(true);

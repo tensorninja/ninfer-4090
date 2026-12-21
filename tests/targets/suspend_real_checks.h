@@ -2,9 +2,11 @@
 
 // Suspend/resume checks shared by the real-artifact suspend tests of every family that serves an
 // in-process trainer: suspend returns every execution allocation and keeps the weight addresses,
-// admission closes and waits, resume rebuilds the same graphs and adapter slot, and cold greedy,
-// seeded and adapter outputs are unchanged. The test links with LINKER:--wrap=cudaGraphLaunch and
-// includes this header from its one translation unit, which counts graph replays.
+// admission closes and waits, resume rebuilds the same graphs and adapter slot, cold greedy,
+// seeded and adapter outputs are unchanged, and a reload while suspended applies at once, so a
+// submission already waiting on that adapter runs the new file. The test links with
+// LINKER:--wrap=cudaGraphLaunch and includes this header from its one translation unit, which
+// counts graph replays.
 
 #include "ninfer/engine.h"
 
@@ -14,9 +16,11 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -70,6 +74,13 @@ struct Case {
     // change (Muse: a dynamic Vision image).
     std::function<std::vector<TokenId>(Engine&)> after_resume;
 };
+
+inline std::string fingerprint(const Engine& engine) {
+    for (const auto& adapter : engine.load_summary().lora_adapters) {
+        if (adapter.name == "policy") { return adapter.fingerprint; }
+    }
+    throw std::runtime_error("no policy adapter");
+}
 
 struct Outputs {
     std::vector<TokenId> greedy, sampled, adapted;
@@ -126,10 +137,10 @@ inline void admission_wait(Engine& engine, const Case& c, const std::vector<Toke
 
     std::thread cancelled([&] {
         try {
-            unavailable([&] { (void)engine.reload_adapter("policy"); });
+            unavailable([&] { c.submit(engine, {}); });
         } catch (...) { failure = std::current_exception(); }
     });
-    check(engine.wait_demand(2000ms), "a waiting reload raised no demand");
+    check(engine.wait_demand(2000ms), "a waiting submission raised no demand");
     engine.cancel_admission_waits();
     cancelled.join();
     if (failure) { std::rethrow_exception(failure); }
@@ -138,9 +149,67 @@ inline void admission_wait(Engine& engine, const Case& c, const std::vector<Toke
           "output changed after the waits");
 }
 
+// The owner replaces policy.lora.ninfer in `pool` with `alternate` and reloads it while suspended,
+// with a submission on that adapter already waiting: the reload applies at once (it neither waits
+// for resume nor counts as demand), empties the one slot, and the waiter stages and runs the new
+// file after resume. Reloading the original bytes back restores the original output.
+inline void reload_while_suspended(Engine& engine, const Case& c, const Outputs& out,
+                                   const std::filesystem::path& pool,
+                                   const std::filesystem::path& alternate) {
+    namespace fs        = std::filesystem;
+    const auto policy   = pool / "policy.lora.ninfer";
+    const auto original = pool / "policy.original";
+    fs::copy_file(policy, original, fs::copy_options::overwrite_existing);
+    const auto replace = [&](const fs::path& source) {
+        fs::copy_file(source, pool / "policy.tmp", fs::copy_options::overwrite_existing);
+        fs::rename(pool / "policy.tmp", policy);
+    };
+    const std::string before = fingerprint(engine);
+    const auto stages        = engine.runtime_stats().lora_stages;
+
+    engine.suspend();
+    std::vector<TokenId> waited;
+    std::exception_ptr failure;
+    std::thread waiter([&] {
+        try {
+            waited = c.submit(engine, {.adapter = true}).wait().generated_token_ids;
+        } catch (...) { failure = std::current_exception(); }
+    });
+    check(engine.wait_demand(2000ms), "the waiting submission raised no demand");
+    replace(alternate);
+    const auto start      = Clock::now();
+    const auto info       = engine.reload_adapter("policy");
+    const double reloaded = seconds(start);
+    std::cout << "suspended reload=" << reloaded << std::endl;
+    check(engine.suspended() && engine.demand() == 1, "the reload waited for resume");
+    check(info.fingerprint != before && fingerprint(engine) == info.fingerprint,
+          "the reload did not publish the new fingerprint");
+    check(engine.adapter_slot_states().at(0).adapter.empty(),
+          "the replaced slot still names policy");
+    engine.resume();
+    waiter.join();
+    if (failure) { std::rethrow_exception(failure); }
+    check(waited.size() == 32 && waited != out.adapted, "the waiter ran the previous adapter");
+    check(engine.runtime_stats().lora_stages == stages + 1, "the new file was not staged once");
+    check(engine.adapter_slot_states().at(0).adapter == "policy", "policy is not resident");
+    check(cold(engine, c, {.adapter = true}) == waited, "the reloaded output is not reproducible");
+
+    engine.suspend();
+    replace(original);
+    check(engine.reload_adapter("policy").fingerprint == before,
+          "original fingerprint not restored");
+    engine.resume();
+    check(cold(engine, c, {.adapter = true}) == out.adapted, "original adapter output changed");
+    check(cold(engine, c) == out.greedy, "base output changed by the reloads");
+    fs::remove(original);
+}
+
 // Four suspend/resume cycles (the second with queued work, the first with a failed resume for
-// lack of memory), then the admission waits.
-inline Outputs exercise(Engine& engine, const Case& c) {
+// lack of memory), then the admission waits and the reload while suspended. `pool` is the
+// Engine's adapter directory holding policy.lora.ninfer; `alternate` is another adapter of the
+// same kind and profile.
+inline Outputs exercise(Engine& engine, const Case& c, const std::filesystem::path& pool,
+                        const std::filesystem::path& alternate) {
     Outputs out{.greedy  = cold(engine, c),
                 .sampled = cold(engine, c, {.temperature = 0.8F}),
                 .adapted = cold(engine, c, {.adapter = true})};
@@ -178,7 +247,9 @@ inline Outputs exercise(Engine& engine, const Case& c) {
         engine.suspend();
         verify_weights();
         unavailable([&] { c.submit(engine, {}); });
-        unavailable([&] { (void)engine.reload_adapter("policy"); });
+        // The same bytes: applies at once and keeps the slot occupant (no restage below).
+        check(engine.reload_adapter("policy").fingerprint == fingerprint(engine),
+              "identical reload changed the fingerprint");
         check(available >= before + arenas + graphs, "execution allocations not returned");
         if (!cycle) {
             baseline = available;
@@ -218,6 +289,7 @@ inline Outputs exercise(Engine& engine, const Case& c) {
         check(engine.runtime_stats().lora_stages == stages, "adapter was restaged");
     }
     admission_wait(engine, c, out.greedy);
+    reload_while_suspended(engine, c, out, pool, alternate);
     return out;
 }
 

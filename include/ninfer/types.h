@@ -606,6 +606,9 @@ enum class RequestErrorKind : std::uint8_t {
     Unavailable,
     // The request named a LoRA adapter that was not registered at startup.
     UnknownAdapter,
+    // The selected adapter had to be staged from its file, and the file no longer holds the
+    // version the Engine serves (replaced without a reload) or cannot be read.
+    AdapterUnavailable,
     // A decision was cancelled before it produced its result. A cancelled generation instead
     // finishes with FinishReason::Cancelled and keeps what it had produced.
     Cancelled,

@@ -808,6 +808,37 @@ public:
         }
     }
 
+    // A reload on a suspended Engine (under transition_mutex and reload_mutex). No Program exists,
+    // so the bank adopts the validated file and empties the adapter's slot; the first request
+    // after resume stages the new bytes. L1 lanes were evicted at suspend, and L2/L3 state is
+    // scoped by the new fingerprint.
+    LoraAdapterInfo reload_suspended(std::size_t index) {
+        return visit_target<LoraAdapterInfo>(active, [&](auto& instance) -> LoraAdapterInfo {
+            using Target = typename std::remove_cvref_t<decltype(instance)>::Package;
+            if constexpr (!Target::supports_lora) {
+                throw std::logic_error("target has no LoRA bank");
+            } else {
+                runtime::lora::Bank& bank = *Target::lora_bank(*instance.model);
+                auto replacement          = bank.prepare_reload(index);
+                auto info                 = bank.describe(replacement.entry);
+                if (replacement.entry.fingerprint == bank.pool()[index].fingerprint) {
+                    return info;
+                }
+                bank.replace_idle(index, replacement);
+                {
+                    std::unique_lock readers(executor_mutex);
+                    for (AdapterSlotState& slot : readings.adapter_slots) {
+                        if (slot.adapter == info.name) { slot.adapter.clear(); }
+                    }
+                }
+                std::lock_guard lock(summary_mutex);
+                load.lora_adapters[index] = info;
+                load.lora_file_bytes      = bank.pool_file_bytes();
+                return info;
+            }
+        });
+    }
+
     void release_execution() noexcept {
         visit_target<void>(active, [](auto& instance) { instance.release(); });
         if (options.use_cuda_graph) { trim_graph_launch_cache(*device); }
@@ -1457,15 +1488,24 @@ std::span<const WeightObject> Engine::weight_table() const {
 
 LoraAdapterInfo Engine::reload_adapter(std::string_view name) {
     if (!impl_) { throw std::logic_error("Engine is moved from"); }
-    auto admission = impl_->admit(false);
-    // A reload may wait for earlier submissions to drain; later waiters need not wait for it.
-    admission.turn.reset();
     const auto found = std::ranges::find(impl_->routes, name, &LoraAdapterInfo::name);
     if (found == impl_->routes.end()) {
         throw AdapterReloadError(AdapterReloadFailure::UnknownAdapter,
                                  "unknown LoRA adapter '" + std::string(name) + "'");
     }
     const auto index = static_cast<std::size_t>(found - impl_->routes.begin());
+    {
+        // Suspended, nothing runs and nothing can start until resume: apply at once, so the
+        // submissions waiting for resume see the new version.
+        std::lock_guard transition(impl_->transition_mutex);
+        if (!impl_->admitting) {
+            std::lock_guard serialize(impl_->reload_mutex);
+            return impl_->reload_suspended(index);
+        }
+    }
+    auto admission = impl_->admit(false);
+    // A reload may wait for earlier submissions to drain; later waiters need not wait for it.
+    admission.turn.reset();
     std::lock_guard serialize(impl_->reload_mutex);
     return std::visit(
         [&](auto& executor) -> LoraAdapterInfo {

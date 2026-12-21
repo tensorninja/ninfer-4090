@@ -1,5 +1,7 @@
 // Qwen4-35B-A3B suspend/resume on the real artifact (suspend_real_checks.h), and suspend(true)
-// releasing and restoring its routed experts.
+// releasing and restoring its routed experts. Needs NINFER_QWEN4_35B_A3B_WEIGHTS,
+// NINFER_QWEN4_35B_A3B_LORA_TRAINED and NINFER_QWEN4_35B_A3B_LORA_ZERO, the adapter the suspended
+// reload swaps in; skips otherwise.
 
 #include "../suspend_real_checks.h"
 
@@ -97,7 +99,8 @@ void release_weights(Engine& engine, const Outputs& expected) {
 int main() {
     const auto* weights = std::getenv("NINFER_QWEN4_35B_A3B_WEIGHTS");
     const auto* trained = std::getenv("NINFER_QWEN4_35B_A3B_LORA_TRAINED");
-    if (!weights || !trained) { return 77; }
+    const auto* zero    = std::getenv("NINFER_QWEN4_35B_A3B_LORA_ZERO");
+    if (!weights || !trained || !zero) { return 77; }
     const auto dir = fs::temp_directory_path() / ("ninfer-suspend-" + std::to_string(getpid()));
     check(fs::create_directory(dir), "test directory exists");
     fs::copy_file(trained, dir / "policy.lora.ninfer");
@@ -118,6 +121,6 @@ int main() {
         options.continuation_cache.directory = cache;
     }
     Engine engine(options);
-    release_weights(engine, exercise(engine, kCase));
+    release_weights(engine, exercise(engine, kCase, dir, zero));
     fs::remove_all(dir);
 }

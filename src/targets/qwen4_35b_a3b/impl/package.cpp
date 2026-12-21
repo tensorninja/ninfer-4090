@@ -98,6 +98,10 @@ runtime::lora::Discovery Package::discover_lora(const EngineOptions& options,
                                               options.continuation_cache.cache_namespace});
 }
 
+runtime::lora::Bank* Package::lora_bank(LoadedModel& model) noexcept {
+    return model.impl_->data.lora_bank.get();
+}
+
 LoraAttachment Package::attach_lora(LoadedModel& model, runtime::lora::Discovery discovery,
                                     DeviceContext& device) {
     if (discovery.pool.empty()) { return {}; }

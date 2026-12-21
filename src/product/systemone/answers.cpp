@@ -226,6 +226,8 @@ std::string error_body(const nlohmann::ordered_json& detail) {
 int request_error_status(RequestErrorKind kind) noexcept {
     switch (kind) {
     case RequestErrorKind::UnknownAdapter: return 404;
+    case RequestErrorKind::AdapterUnavailable:
+        return 409;
     case RequestErrorKind::ContextLengthExceeded:
     case RequestErrorKind::MediaBudgetExceeded:
     case RequestErrorKind::IncompatibleOptions:

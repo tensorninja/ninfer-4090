@@ -210,9 +210,9 @@ of the pool's sites at its highest rank; admission swaps the least recently used
 occupant when needed. Adapter training, target profiles, corpora and training reports live
 outside this repository.
 `Engine::reload_adapter` and `POST /v1/adapters/{model}/reload` replace a startup adapter
-within the original slot profile after earlier requests on it finish. The new SHA-256 scopes
-continuation state. Merging into base weights, discovering new names after startup and adapters for
-`qwen3.6-35b-a3b` are outside the current product.
+within the original slot profile after earlier requests on it finish (at once on a suspended
+Engine). The new SHA-256 scopes continuation state. Merging into base weights, discovering new
+names after startup and adapters for `qwen3.6-35b-a3b` are outside the current product.
 
 Qwen3.8-27B, Inkling 2 Mini, Qwen4-35B-A3B and Muse Glimmer 1.5 30B answer decisions through
 OpenAI's `POST /v1/decisions` and TypeSafe's System One API with kev's semantics. OpenAI accepts
@@ -307,9 +307,11 @@ An in-process caller can alternate inference with training on the same GPU. `Eng
 closes admission, drains accepted work, evicts all L1 lanes and frees the Program, CUDA Graphs,
 request transient and executor. The loaded weights keep their addresses, including every object in
 `weight_table()`. The LoRA bank keeps its slots and occupants. L2/L3 keep their fingerprint rules.
-Until `Engine::resume()` rebuilds and warms the original configuration, submissions and adapter
-reloads wait in arrival order for up to `EngineOptions::suspended_admission_timeout_ms` (default
-0) and then fail with `RequestError(Unavailable)`. The Engine never resumes itself. Its owner
+Until `Engine::resume()` rebuilds and warms the original configuration, submissions wait in
+arrival order for up to `EngineOptions::suspended_admission_timeout_ms` (default 0) and then fail
+with `RequestError(Unavailable)`. An adapter reload applies at once while suspended: the pool
+entry and fingerprint change and the adapter's slot is emptied, so the first request after resume,
+including one already waiting, stages the new file. The Engine never resumes itself. Its owner
 reads the waiting callers as `demand()` and the in-flight count and idle time from `activity()`,
 and decides. `suspend(true)` also frees the device memory of the releasable weights after all
 device work finishes; their addresses stay reserved, and `resume()` uploads them again from their

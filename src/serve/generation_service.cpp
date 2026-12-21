@@ -258,6 +258,11 @@ void check_submission_control(Clock::time_point deadline,
         error.status = 404;
         error.code   = "model_not_found";
         break;
+    case ninfer::RequestErrorKind::AdapterUnavailable:
+        error.param  = "model";
+        error.status = 409;
+        error.code   = "adapter_unavailable";
+        break;
     case ninfer::RequestErrorKind::Cancelled:
         error.param.clear();
         error.status = 499;

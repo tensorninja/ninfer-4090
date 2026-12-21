@@ -114,29 +114,32 @@ With tracing, prefix reuse and the continuation cache off, a request through the
 request through Chat Completions: the same prompt ids, token ids, scores and text.
 
 Errors from the Engine raise `ninfer.RequestError` with a `kind` such as `overloaded`,
-`unknown_adapter` or `incompatible_options`; invalid options raise `ValueError`. Ctrl-C during a
-wait on the main thread cancels that request.
+`unknown_adapter` or `incompatible_options`. A request on an adapter whose file was replaced
+without a reload, or can no longer be read, raises `kind` `adapter_unavailable`. Invalid options
+raise `ValueError`. Ctrl-C during a wait on the main thread cancels that request.
 
 ## Adapters
 
 `engine.models()` lists the base model and every pool adapter with its `fingerprint` (the
 lowercase SHA-256 of the file). `engine.reload_adapter(name)` behaves like
 `POST /v1/adapters/{model}/reload`: it re-reads the adapter's startup file after earlier requests
-on it finish and returns `id`, `kind`, `fingerprint`, `rank` and `sites`. It raises
-`ninfer.AdapterReloadError` with a `reason` of `unknown_adapter`, `profile_mismatch` or
-`invalid_file`.
+on it finish (at once while suspended) and returns `id`, `kind`, `fingerprint`, `rank` and
+`sites`. It raises `ninfer.AdapterReloadError` with a `reason` of `unknown_adapter`,
+`profile_mismatch` or `invalid_file`.
 
 ## Suspend and resume
 
 `engine.suspend()` and `engine.resume()` wrap `Engine::suspend` and `Engine::resume`. A suspend
 waits for admitted requests to finish, drops retained lanes and frees the KV pool, workspace and
 CUDA Graphs; weights, weight views and LoRA slots stay where they are. While suspended, `submit`
-and `reload_adapter` on an Engine built with `ninfer.Engine(...)` raise `ninfer.RequestError`
-with `kind` `unavailable`. On the Engine of a server (below), they wait for `resume` like HTTP
-requests. `resume` rebuilds the execution resources at the original capacity. If it runs out of
-memory it raises, the Engine stays suspended, and a later `resume` can retry after the caller
-frees memory, for example with `torch.cuda.empty_cache()`. Runtime counters restart at each
-resume.
+on an Engine built with `ninfer.Engine(...)` raises `ninfer.RequestError` with `kind`
+`unavailable`. On the Engine of a server (below), it waits for `resume` like HTTP requests.
+`reload_adapter` never waits for `resume`: while suspended it applies at once, and submissions
+already waiting on that adapter run the new file after `resume`. A trainer publishes each version
+this way before it resumes. `resume` rebuilds the execution resources at the original capacity.
+If it runs out of memory it raises, the Engine stays suspended, and a later `resume` can retry
+after the caller frees memory, for example with `torch.cuda.empty_cache()`. Runtime counters
+restart at each resume.
 
 `engine.suspend(release_weights=True)` also frees the device memory of the releasable weights
 (`load_summary()["releasable_weight_bytes"]`, about 17.19 GiB on Qwen4). It waits for all device
@@ -150,7 +153,7 @@ The Engine never resumes itself. An owner decides from these readings:
 | Member | Meaning |
 |---|---|
 | `engine.suspended` | `True` from the start of `suspend` until `resume` succeeds |
-| `engine.demand()` | callers (HTTP requests, submissions, reloads) waiting for `resume` right now |
+| `engine.demand()` | callers (HTTP requests and submissions) waiting for `resume` right now |
 | `engine.wait_demand(timeout_s)` | blocks without the GIL until `demand()` is positive or the timeout passes; returns whether it is positive |
 | `engine.activity()` | a dict: `in_flight`, the accepted requests not yet finished (queued, running, or with an unread result); `pending`, the same count as `demand()`; `seconds_since_last_finish`, a float, or `None` until a request has finished or a waiting caller has given up |
 

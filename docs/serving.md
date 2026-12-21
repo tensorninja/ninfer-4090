@@ -144,9 +144,13 @@ bytes leaves retained state intact. The server does not watch the directory or a
 
 An unknown model or the base model returns 404. A valid adapter that changes kind or embedding
 width, exceeds the startup bank rank or needs sites outside the startup union returns 409.
-An unreadable or invalid file returns 422. Rejection leaves the bank unchanged. Restore the
-previous file before the engine needs to stage that adapter again: admission verifies the file
-against the active fingerprint on every slot miss.
+An unreadable or invalid file returns 422. Rejection leaves the bank unchanged.
+
+The engine stages an adapter from its file whenever a request selects it and it holds no slot. It
+checks the file against the active fingerprint first. If the file was replaced without a reload,
+or can no longer be read, that request fails with 409 `adapter_unavailable` (`param` `model`) and
+the slot keeps its previous occupant. A successful reload or restoring the previous file clears the
+error. On a [suspended engine](#suspended-engine), a reload applies at once (see there).
 
 ### Telemetry and events
 
@@ -2226,13 +2230,19 @@ There is no admission ETA or unbounded overflow queue.
 may suspend it to use the GPU and resume it when requests arrive. No HTTP route suspends or
 resumes.
 
-While the Engine is suspended or resuming, a generation, decision, embedding or adapter-reload
-request waits for resume in arrival order, up to `--suspended-admission-timeout-ms`. The owner
-sees these waiting requests as demand. The wait counts toward `max_concurrency +
-max_pending_requests`, so a full capacity still returns 429, and it does not consume the
-`--pending-timeout-ms` budget. When the wait expires, or when the owner stops the server, the
-request fails with HTTP 503 `service_unavailable` and `Retry-After: 1` in its protocol's error
-shape. With the default `0`, it fails at once. Slot save, restore and erase fail at once with 503.
+While the Engine is suspended or resuming, a generation, decision or embedding request waits for
+resume in arrival order, up to `--suspended-admission-timeout-ms`. The owner sees these waiting
+requests as demand. The wait counts toward `max_concurrency + max_pending_requests`, so a full
+capacity still returns 429, and it does not consume the `--pending-timeout-ms` budget. When the
+wait expires, or when the owner stops the server, the request fails with HTTP 503
+`service_unavailable` and `Retry-After: 1` in its protocol's error shape. With the default `0`, it
+fails at once. Slot save, restore and erase fail at once with 503.
+
+An adapter reload does not wait for resume and does not count as demand. On a suspended Engine it
+applies at once: the new fingerprint is live, and the adapter's slot is emptied so that the first
+request after resume stages the new file. Requests already waiting on that adapter run the new
+version. A reload that arrives during a suspend or resume waits for that transition to finish. An
+owner that trains while suspended can therefore publish each version before it resumes.
 
 Monitoring routes keep answering and report the state, `serving`, `suspended` or `resuming`:
 

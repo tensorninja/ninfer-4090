@@ -104,6 +104,8 @@ const char* request_error_name(ninfer::RequestErrorKind kind) {
         return "unavailable";
     case UnknownAdapter:
         return "unknown_adapter";
+    case AdapterUnavailable:
+        return "adapter_unavailable";
     case Cancelled:
         return "cancelled";
     case IncompatibleOptions:
