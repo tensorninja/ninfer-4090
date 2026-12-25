@@ -180,11 +180,12 @@ the attention output gate `self_attn.gate_proj` and `o_proj`, and `mlp.gate_proj
 its delta before the output's BF16 rounding; the FFN gate and up deltas add to FP32 gate and up
 before SwiGLU. `embed_tokens`, `lm_head`, the norms, the assistant and Vision carry no site.
 DFlash-2 runs with adapters: the assistant drafts on base weights from the corrected target taps,
-and verify applies each row's adapter. The trained adapters are the test adapter `caveman-1` and
-the decision adapter `muse-glimmer-1.5-30b-decision-1`; no trained Muse embedding adapter exists
-yet. An in-process trainer can train on the served weights between requests (`weight_table()`
-and suspend/resume, below). The training-time server runs DFlash-2 with `K` 15, dynamic Vision
-and `fq4g32`. Muse has no releasable weights. MTP and DSpark are outside its product.
+and verify applies each row's adapter. The trained adapters are the test adapter `caveman-1`, the
+decision adapter `muse-glimmer-1.5-30b-decision-1` and the embedding adapter
+`muse-glimmer-1.5-30b-embedding-1`. An in-process trainer can train on the served weights between
+requests (`weight_table()` and suspend/resume, below). The training-time server runs DFlash-2 with
+`K` 15, dynamic Vision and `fq4g32`. Muse has no releasable weights. MTP and DSpark are outside its
+product.
 
 `Engine::weight_table()` lends in-process callers read-only views of the frozen weights on Qwen4
 and Muse Glimmer. Other packages return an empty span. Qwen4 lists its device and mapped-host
@@ -283,7 +284,7 @@ Qwen3.8 runs embedding passes in `TextPhase::Embedding`, which admits the INT8 a
 of prefill; Inkling keeps its native A4/A8 experts; Qwen4 runs A16, eagerly, without MTP, and is
 held to the plain-prefill BF16 floor against the Qwen4 FP32 reference like its decisions; Muse runs
 its W4A8 profile, eagerly, without DFlash-2, and is held to the cold-prefill floor like its
-decisions. A head has at most the hidden width of rows: up to 6,656 on Muse, whose planned adapter
+decisions. A head has at most the hidden width of rows: up to 6,656 on Muse, whose trained adapter
 uses 4,096 with Matryoshka widths 64 to 4,096. Image
 items follow the Decisions image policy. Embeddings use no prefix reuse or continuation cache, the
 lane retains nothing, and limits reject rather than truncate. There is no CLI embedding command,

@@ -1212,9 +1212,11 @@ Decisions and embeddings run prefill-only and eagerly, on `fq4g32` KV, with pref
 |---|---:|---|
 | cold decisions, about 970-token state, 8 questions, synthetic decision adapter | 4 | 39 to 40 questions/s; median state prefill 6,251 tok/s, branch passes 3,161 tok/s |
 | embeddings, 3,072 train-68k-v2 development texts averaging 99 tokens, chunk 1,024, Vision off, synthetic D = 4,096 adapter | 3 to 4 | 62 items/s, 6,183 tok/s |
+| embeddings, all 17,369 train-68k-v2 development texts, 64 per request, Vision off, `muse-glimmer-1.5-30b-embedding-1`, 2026-12-25 | 3 | 72.0 items/s, 6,990 tok/s |
 
-The embedding run held the SM clock at 2,700 to 2,745 MHz. Qwen4-35B-A3B embeds 95.5 items/s and
-Qwen3.8-27B 52.6 items/s on the same development items.
+The synthetic-adapter embedding run held the SM clock at 2,700 to 2,745 MHz. The trained-adapter
+run stayed between 2,505 and 2,730 MHz near the 480 W power limit. Qwen4-35B-A3B embeds
+95.5 items/s and Qwen3.8-27B 52.6 items/s on the same development items.
 
 ## RTX 4090 (`sm_89`) long-context prefill
 

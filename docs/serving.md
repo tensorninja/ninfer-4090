@@ -69,8 +69,10 @@ decision and embedding adapters
 ([adapter authority](maintainer/muse-glimmer-1.5-30b-lora-adapters.md)). A rank-16 slot with all
 eight sites is 199.88 MiB. DFlash-2 runs with adapters: the assistant drafts from the base
 weights and the target verifies with the adapter. An adapter that changes the model's style
-lowers acceptance. The test adapter `muse-glimmer-1.5-30b-caveman-1` accepted 11.3% of K = 7
-drafts against 27.0% for the base weights.
+lowers acceptance: the test adapter `muse-glimmer-1.5-30b-caveman-1` accepted 11.3% of K = 7
+drafts against 27.0% for the base weights. That adapter, the decision adapter
+`muse-glimmer-1.5-30b-decision-1` and the embedding adapter `muse-glimmer-1.5-30b-embedding-1` are
+on Hugging Face.
 
 Without `--vision`, the server selects `off` for Qwen DFlash, Qwen3.6-35B-A3B and artifacts
 without Vision weights. Otherwise it selects `dynamic` if the lease and the required prompt
@@ -1367,7 +1369,7 @@ token. Every family escapes text with the kev-v1 rule and tokenizes it with adde
 The adapter's head reads the final hidden state at the pooling token. On Qwen4-35B-A3B, which has
 no final norm, that is the final mixer's output. On Muse Glimmer 1.5 30B an item ends with
 `<|eot|><|end_of_text|>`, and the head reads the final norm at `<|end_of_text|>`. A Muse head has
-up to 6,656 rows, the model's hidden width; its planned embedding adapter has 4,096 with
+up to 6,656 rows, the model's hidden width; `muse-glimmer-1.5-30b-embedding-1` has 4,096 with
 Matryoshka widths from 64 to 4,096. The server truncates the head output to `dimensions` and
 divides it by its Euclidean norm, in FP64, then rounds to FP32. A zero vector stays zero.
 
@@ -1380,8 +1382,8 @@ MRR@10 moved by at most 0.002 at every width, and throughput rose from 2,215 to 
 ([performance](performance.md#embedding-passes-on-the-a8-route)). Inkling 2 Mini runs its native
 4-bit and 8-bit experts for embeddings, as it does for everything else. Qwen4-35B-A3B runs BF16
 activations, eagerly and without MTP, as for decisions. Muse Glimmer 1.5 30B runs its trained
-per-token INT8 activations, as it does for everything else, eagerly and without DFlash-2. It ran
-62 items/s on development texts averaging 99 tokens
+per-token INT8 activations, as it does for everything else, eagerly and without DFlash-2.
+`muse-glimmer-1.5-30b-embedding-1` ran 72.0 items/s on the 17,369 development texts
 ([performance](performance.md#muse-lora-adapters)). Its image items follow the Muse decision image
 policy, so the distinct images of one request share 4,096 visual rows.
 
