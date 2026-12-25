@@ -50,6 +50,7 @@ artifact with the opt-in DFlash 2 drafter.
 | `qwen4-35b-a3b-embedding-1` | Qwen4-35B-A3B | [Hugging Face](https://huggingface.co/tensorninja2/qwen4-35b-a3b-embedding-1) | [model card](../model-cards/qwen4-35b-a3b-embedding-1/README.md) |
 | `muse-glimmer-1.5-30b-caveman-1` | Muse Glimmer 1.5 30B | [Hugging Face](https://huggingface.co/tensorninja2/muse-glimmer-1.5-30b-caveman-1) | [model card](../model-cards/muse-glimmer-1.5-30b-caveman-1/README.md) |
 | `muse-glimmer-1.5-30b-decision-1` | Muse Glimmer 1.5 30B | [Hugging Face](https://huggingface.co/tensorninja2/muse-glimmer-1.5-30b-decision-1) | [model card](../model-cards/muse-glimmer-1.5-30b-decision-1/README.md) |
+| `muse-glimmer-1.5-30b-embedding-1` | Muse Glimmer 1.5 30B | [Hugging Face](https://huggingface.co/tensorninja2/muse-glimmer-1.5-30b-embedding-1) | [model card](../model-cards/muse-glimmer-1.5-30b-embedding-1/README.md) |
 
 ## Repository-local guides
 

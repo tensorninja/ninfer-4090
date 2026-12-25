@@ -163,7 +163,9 @@ The artifact supports:
 - DFlash-2 speculative decoding with one to fifteen draft tokens;
 - `fq4g32` and BF16 KV cache;
 - LoRA adapters selected per request, such as the decision adapter
-  [muse-glimmer-1.5-30b-decision-1](https://huggingface.co/tensorninja2/muse-glimmer-1.5-30b-decision-1)
+  [muse-glimmer-1.5-30b-decision-1](https://huggingface.co/tensorninja2/muse-glimmer-1.5-30b-decision-1),
+  the embedding adapter
+  [muse-glimmer-1.5-30b-embedding-1](https://huggingface.co/tensorninja2/muse-glimmer-1.5-30b-embedding-1)
   and the test adapter
   [muse-glimmer-1.5-30b-caveman-1](https://huggingface.co/tensorninja2/muse-glimmer-1.5-30b-caveman-1);
 - OpenAI- and Anthropic-compatible serving, OpenAI Decisions and Embeddings, and TypeSafe System

@@ -4,10 +4,10 @@
 [base artifact](muse-glimmer-1.5-30b-artifact.md) supplies the weights, tokenizer, image processor
 and DFlash-2 assistant. The adapter supplies decoder factors and, for decisions, a pointer head or,
 for embeddings, a linear embedding head. The test adapter `caveman-1`
-(`model-cards/muse-glimmer-1.5-30b-caveman-1`) qualifies the generative path, and
+(`model-cards/muse-glimmer-1.5-30b-caveman-1`) qualifies the generative path,
 `muse-glimmer-1.5-30b-decision-1` (`model-cards/muse-glimmer-1.5-30b-decision-1`) the decision
-path. No trained embedding adapter exists yet, so the embedding qualification below uses synthetic
-adapters. Adapter training lives outside this repository.
+path, and `muse-glimmer-1.5-30b-embedding-1` (`model-cards/muse-glimmer-1.5-30b-embedding-1`) the
+embedding path. Adapter training lives outside this repository.
 
 ## Adapter format
 
@@ -45,9 +45,9 @@ every converter, `tools/convert/common/decision_head.py`. The metadata follows t
 `--embedding-head` instead adds the BF16 head weight `[D,6656]`, its bias `[D]` and
 `embedding/metadata`, through `tools/convert/common/embedding_head.py`. The metadata follows the
 [Qwen3.8 contract](qwen3.8-27b-lora-adapters.md#47-embedding-adapters) with `hidden_size` 6656,
-`readout` `final_norm` and `pooling_token` `<|end_of_text|>`. D is 1 to 6656. The planned
-embedding adapter uses D = 4096 with Matryoshka widths 64 to 4096. An adapter carries one head or
-none, and the converter rejects both together.
+`readout` `final_norm` and `pooling_token` `<|end_of_text|>`. D is 1 to 6656.
+`muse-glimmer-1.5-30b-embedding-1` uses D = 4096 with Matryoshka widths 64 to 4096. An adapter
+carries one head or none, and the converter rejects both together.
 
 `tools/convert/muse_glimmer_1_5_30b/make_synthetic_lora.py` writes synthetic PEFT directories for
 tests and bring-up: `zero`, `canary` (one known entry per layer and site), `random` and a
@@ -406,7 +406,33 @@ pooled hidden state and requires every served head output of the packed and alon
 within relative L2 1e-5. The largest measured difference was 2.4e-7. A run without served outputs
 for both routes fails. The oracle cache is keyed like the decision cache.
 
-<!-- TODO(muse-embedding-1): trained-adapter gate ratios and served development MRR@10 per width. -->
+`muse-glimmer-1.5-30b-embedding-1` passes the same gate, measured on 2026-12-25 with a prefill chunk
+of 256. Each ratio is a route's median relative L2 over the control's:
+
+| KV | Route | Item positions | Full-width unit vectors |
+|---|---|---:|---:|
+| BF16 | packed | 0.998 | 0.997 |
+| BF16 | alone | 1.001 | 1.005 |
+| `fq4g32` | packed | 0.996 | 0.992 |
+| `fq4g32` | alone | 1.000 | 1.000 |
+
+The control's unit vectors sit at cosine 0.989 (median) from the oracle's on both KV storages, with
+a minimum of 0.980. The served head outputs match within relative L2 3.2e-7.
+
+`muse-glimmer-1.5-30b-embedding-1` scores this MRR@10 on the 2,808 development queries, each ranked
+against 14,561 documents. The served column was measured on 2026-12-25 with `fq4g32` KV:
+
+| Width | Trainer, last step | Served |
+|---:|---:|---:|
+| 64 | 0.9065 | 0.9087 |
+| 128 | 0.9303 | 0.9305 |
+| 256 | 0.9394 | 0.9393 |
+| 512 | 0.9448 | 0.9448 |
+| 1,024 | 0.9472 | 0.9469 |
+| 2,048 | 0.9495 | 0.9480 |
+| 4,096 | 0.9495 | 0.9499 |
+
+The widest gap at any width is 0.0022.
 
 `tests/targets/muse_glimmer_1_5_30b/test_engine_embedding_real.cpp` checks the observable contract
 on a real artifact:
@@ -434,7 +460,9 @@ base requests costs about 0.4 ms per round, about 2%, in plain decode and in DFl
 has not been attributed. Over such a pool, a request on `caveman-1` costs 1.10, 1.13 and 1.38 ms
 per plain decode round and 1.19, 1.80 and 3.33 ms per K = 7 DFlash-2 round at one, four and eight
 lanes. At four lanes on `fq4g32` KV, cold decisions with a state of about 970 tokens and 8
-questions answered 39 to 40 questions/s, and embeddings ran at 62 items/s.
+questions answered 39 to 40 questions/s, and embeddings with a
+synthetic adapter ran at 62 items/s. `muse-glimmer-1.5-30b-embedding-1` ran at 72.0 items/s on three
+lanes.
 [Muse LoRA adapters](../performance.md#muse-lora-adapters) has the tables.
 
 ## Verification
